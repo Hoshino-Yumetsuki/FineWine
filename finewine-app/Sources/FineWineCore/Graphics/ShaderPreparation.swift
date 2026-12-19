@@ -348,8 +348,14 @@ public final class ShaderPreparer {
                     d.isRasterizationEnabled = int(f["raster"]) != 0
                     d.maxVertexAmplificationCount = int(f["amp"])
                     d.supportIndirectCommandBuffers = MTL4IndirectCommandBufferSupportState(rawValue: int(f["icb"])) ?? .disabled
+                    var attachmentsOK = true
                     for case let a as [NSNumber] in (f["ca"] as? [Any] ?? []) where a.count == 10 {
-                        let att = d.colorAttachments[a[0].intValue]!
+                        // Metal stops the process on an index it does not have; lists also come
+                        // from other Macs and runtime builds.
+                        guard (0..<8).contains(a[0].intValue), let att = d.colorAttachments[a[0].intValue] else {
+                            attachmentsOK = false
+                            break
+                        }
                         att.pixelFormat = MTLPixelFormat(rawValue: a[1].uintValue) ?? .invalid
                         att.writeMask = MTLColorWriteMask(rawValue: a[2].uintValue)
                         att.blendingState = MTL4BlendState(rawValue: a[3].intValue) ?? .disabled
@@ -360,7 +366,7 @@ public final class ShaderPreparer {
                         att.destinationAlphaBlendFactor = MTLBlendFactor(rawValue: a[8].uintValue) ?? .zero
                         att.alphaBlendOperation = MTLBlendOperation(rawValue: a[9].uintValue) ?? .add
                     }
-                    ok = fragmentOK && (try? compiler.makeRenderPipelineState(descriptor: d)) != nil
+                    ok = fragmentOK && attachmentsOK && (try? compiler.makeRenderPipelineState(descriptor: d)) != nil
                 }
                 lock.lock()
                 if ok {
