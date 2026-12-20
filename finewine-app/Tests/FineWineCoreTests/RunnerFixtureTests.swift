@@ -25,7 +25,9 @@ final class RunnerFixtureTests: XCTestCase {
     }
 
     private func cases() throws -> [[String: Any]] {
-        try XCTUnwrap(load("cases.json")["cases"] as? [[String: Any]])
+        // Load outside XCTUnwrap: it records any error its expression throws, XCTSkip included, as a failure.
+        let file = try load("cases.json")
+        return try XCTUnwrap(file["cases"] as? [[String: Any]])
     }
 
     private static let runCommands: Set<String> = ["launch", "run-file", "tool", "play"]
@@ -101,7 +103,8 @@ final class RunnerFixtureTests: XCTestCase {
     }
 
     func testHelloFixtureIsAccepted() throws {
-        let hello = try XCTUnwrap(try cases().first { $0["name"] as? String == "hello" }?["json"] as? [String: Any])
+        let all = try cases()
+        let hello = try XCTUnwrap(all.first { $0["name"] as? String == "hello" }?["json"] as? [String: Any])
         let decoded = try JSONDecoder().decode(RunnerHello.self, from: JSONSerialization.data(withJSONObject: hello))
         XCTAssertEqual(decoded.protocol, RuntimeManifest.runnerProtocolVersion)
         XCTAssertTrue(decoded.has("channel.v1"))
@@ -110,7 +113,8 @@ final class RunnerFixtureTests: XCTestCase {
     /// vm-progress.json: every `vm:` line is read, in step order, and the loading window opens
     /// only for a line other than `ready` and closes at `ready` or the final line (§2A.12).
     func testVMProgressTranscripts() throws {
-        let transcripts = try XCTUnwrap(load("vm-progress.json")["transcripts"] as? [[String: Any]])
+        let file = try load("vm-progress.json")
+        let transcripts = try XCTUnwrap(file["transcripts"] as? [[String: Any]])
         XCTAssertGreaterThan(transcripts.count, 5)
         for transcript in transcripts {
             let name = transcript["name"] as? String ?? "?"
