@@ -373,7 +373,7 @@
 "config.debug_logging_title" = "Registro de depuración";
 "config.debug_logging_desc" = "Para averiguar por qué falla un juego. Wine, las capas gráficas, el controlador de Vulkan y el emulador anotan los errores y lo que estaban haciendo en una carpeta de registros por cada arranque, junto a su registro de inicio. Recopilar registros los agrega, con los mensajes de GPU de macOS de la última sesión. Los juegos pueden cargar o ir un poco más lentos, así que desactívalo cuando termines. Se conservan tus propios canales de depuración de Wine de arriba.";
 "config.msync_note" = "MSync necesita un runtime compilado con él; el runtime propio de FineWine lo está. Todos los programas de un prefijo deben usar el mismo ajuste, así que detén los programas en ejecución antes de cambiarlo.";
-"config.graphics_note" = "“%@” no incluye %@, así que los programas usarán WineD3D hasta que se elija un runtime que lo tenga.";
+"config.graphics_note" = "“%@” no incluye %@ para Direct3D 10/11. Los programas usarán %@ en su lugar.";
 "config.changes_running" = "Los cambios se aplican a los programas que se inicien a partir de ahora. Los que están en ejecución mantienen sus ajustes anteriores.";
 "config.changes_pending" = "Tienes cambios que aún no se han aplicado.";
 "config.settings_applied" = "Estos ajustes están aplicados.";
@@ -492,7 +492,8 @@
 "d3d12backend.vkd3d_proton" = "vkd3d-proton";
 "d3d12backend.vkd3d_desc" = "El Direct3D 12 propio de Wine. El predeterminado con MoltenVK.";
 "d3d12backend.vkd3d_proton_desc" = "El Direct3D 12 de Proton, para juegos nuevos que el vkd3d de Wine no puede arrancar (un juego puede decir que a la GPU le falta Shader Model 6.5 o resource binding tier 3). Para programas de 64 bits; los de 32 bits siguen con el vkd3d de Wine. Nuevo: si un juego se dibuja mal o no arranca, elige el otro.";
-"backend.scope_note" = "Esto elige cómo se dibujan Direct3D 9, 10 y 11. Direct3D 12 y Vulkan siempre están disponibles, mediante el controlador Vulkan elegido abajo.";
+"backend.scope_note" = "Elige cómo se dibujan Direct3D 10 y 11. Direct3D 9 y anteriores tienen un ajuste aparte. Direct3D 12 y Vulkan usan el controlador de Vulkan del prefijo.";
+"steamsettings.graphics_runtime_note" = "El runtime del juego debe ofrecer el backend elegido para Direct3D 10/11. Un runtime con DXVK solo para Direct3D 9 no admite esta opción de DXVK. Si eliges una opción no disponible, los ajustes del prefijo no cambian.";
 
 /* Modos de pantalla completa */
 "fullscreen.space" = "Pantalla completa de la Mac (en su propio Espacio)";
