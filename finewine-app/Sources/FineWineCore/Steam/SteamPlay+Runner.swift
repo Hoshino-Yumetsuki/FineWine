@@ -353,13 +353,25 @@ extension PrefixService {
             ?? tr("runner.err_runner", setup.runtime.name, error.description)
     }
 
+    /// resolvingSymlinksInPath drops a leading /private only when the path exists, so a log
+    /// folder not made yet under /private/var looked outside a logs root that exists. Resolve the
+    /// deepest folder that exists and add the rest back, so both sides are read the same way.
+    private static func resolvedComponents(of url: URL) -> [String] {
+        var existing = url.standardizedFileURL
+        var rest: [String] = []
+        while !FileManager.default.fileExists(atPath: existing.path), existing.pathComponents.count > 1 {
+            rest.insert(existing.lastPathComponent, at: 0)
+            existing.deleteLastPathComponent()
+        }
+        return existing.resolvingSymlinksInPath().standardizedFileURL.pathComponents + rest
+    }
+
     /// Starts one of the bridge's Mac programs with its output in `log`; returns its pid.
     static func startMacHelper(_ executable: URL, arguments: [String], environment: [String: String], directory: URL, log: URL,
                                logsRoot: URL, onExit: @escaping @Sendable (Int32) -> Void) throws -> Int32 {
-        let logDirectory = log.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
-        let root = logsRoot.resolvingSymlinksInPath().standardizedFileURL
-        let dirParts = logDirectory.pathComponents
-        let rootParts = root.pathComponents
+        let logDirectory = log.deletingLastPathComponent().standardizedFileURL
+        let dirParts = Self.resolvedComponents(of: logDirectory)
+        let rootParts = Self.resolvedComponents(of: logsRoot)
         guard dirParts.count >= rootParts.count, Array(dirParts.prefix(rootParts.count)) == rootParts else {
             throw FineWineError(tr("error.step_failed", log.lastPathComponent, EINVAL))
         }
