@@ -39,6 +39,7 @@
 "donate.title" = "Wine 후원";
 "donate.msg" = "FineWine은 자원봉사자와 기여자 커뮤니티가 만드는 Wine을 기반으로 합니다. 기부는 Wine 개발을 이어가는 데 도움이 됩니다. FineWine이 유용하다면 Wine 프로젝트에 기부를 고려해 주세요. 기부금은 FineWine이 아닌 Wine에 전달됩니다.\n\n다음 페이지가 기본 브라우저에서 열립니다:\n%@";
 "donate.open_btn" = "기부 페이지 열기";
+"menu.quit" = "FineWine 종료";
 "menu.quit_help" = "FineWine을 종료합니다. 실행 중인 프로그램이 있으면 먼저 확인 후 종료합니다.";
 "menu.shut_down" = "시스템 종료";
 "menu.upscaling_on_help" = "MetalFX 업스케일이 켜져 있습니다. 클릭하면 실행 중인 프로그램에서 끕니다.";
@@ -342,6 +343,16 @@
 "config.add_override" = "재정의 추가";
 "config.env_card" = "프리픽스 환경 변수";
 "config.env_footnote" = "이 프리픽스의 모든 프로그램에 공통으로 설정됩니다.";
+"command.title" = "실행";
+"command.detail" = "프리픽스에 적용된 설정으로 프로그램, 폴더, 문서 또는 URL을 엽니다.";
+"command.line" = "열기";
+"command.browse" = "찾아보기…";
+"command.log" = "이번 실행의 Wine 로그 저장";
+"command.channels" = "추가 Wine 로그 채널";
+"command.file" = "로그 파일";
+"command.save" = "프로그램 목록에 저장…";
+"command.invalid" = "올바른 Windows 명령을 입력하세요. 공백이 있는 경로는 큰따옴표로 묶으세요.";
+"command.reserved" = "FineWine이 선택한 프리픽스에 맞게 %@ 변수를 설정합니다. 프로그램별로 변경할 수 없습니다.";
 "config.debug_card" = "디버그 출력";
 "config.debug_footnote" = "Wine 디버그 채널(WINEDEBUG). “-all”은 출력을 끄고 가장 빠르며, “err+all”은 오류만 기록합니다.";
 "config.streamline_log_title" = "DLSS 레이어(NVIDIA Streamline) 로그 기록";
@@ -861,6 +872,14 @@
 "config.skip_unreal_setup_title" = "Unreal Engine 셰이더 준비 건너뛰기";
 "config.skip_unreal_setup_desc" = "Unreal Engine 게임이 모든 셰이더를 먼저 컴파일하지 않고 시작합니다(\"Setup in progress\"). 더 빨리 시작하지만, 각 셰이더를 처음 쓸 때 만들기 때문에 플레이 중 끊김이 생깁니다.";
 "shadercache.card" = "컴파일된 셰이더";
+"shadercache.archive_limit" = "Metal 파이프라인 아카이브 한도";
+"shadercache.mesa_limit" = "Mesa 셰이더 캐시 한도";
+"shadercache.presets" = "프리셋 선택";
+"shadercache.unlimited" = "무제한";
+"shadercache.limits" = "정수를 입력하거나 프리셋을 선택하세요. 프로그램을 다시 시작하면 한도가 각각 적용됩니다. 무제한으로 설정하면 디스크가 가득 찰 수 있습니다.";
+"shadercache.legacy" = "이 런타임에서는 용량을 직접 입력하세요. Metal 아카이브 파일 수에도 제한이 있을 수 있습니다.";
+"shadercache.shared_running" = "공유 캐시를 지우려면 모든 프리픽스의 프로그램을 종료하세요.";
+"validation.shader_cache_limit" = "각 셰이더 캐시에 1~%@ GiB 사이의 정수를 입력하세요.";
 "shadercache.footnote" = "캐시를 지워도 잃는 것은 시간뿐입니다. 게임이 다음에 필요할 때 다시 컴파일합니다.";
 "shadercache.none" = "이 프리픽스에는 아직 컴파일된 셰이더가 없습니다.";
 "shadercache.shared_header" = "다른 프리픽스와 공유";
@@ -1399,7 +1418,7 @@
 "env_known.FINEWINE_MAC_DROPDOWNS" = "0이면 드롭다운 목록을 Mac 메뉴 대신 Windows 방식으로 표시합니다.";
 "env_known.FINEWINE_AUDIO_FOLLOW_OUTPUT" = "0이면 Mac의 출력 장치가 바뀌어도 소리를 원래 장치에 유지합니다.";
 "env_known.FINEWINE_GAME_PRESENCE" = "0이면 Discord에 플레이 중인 게임을 표시하지 않습니다.";
-"env_known.MESA_SHADER_CACHE_MAX_SIZE" = "프리픽스별 KosmicKrisp 셰이더 캐시의 크기 한도(기본 8G). 큰 게임이 시작할 때마다 셰이더를 컴파일하면 늘리세요.";
+"env_known.MESA_SHADER_CACHE_MAX_SIZE" = "프리픽스별 KosmicKrisp 셰이더 캐시의 크기 한도(기본 16G). 큰 게임이 시작할 때마다 셰이더를 컴파일하면 늘리세요.";
 "env_known.FINEWINE_PRECISE_PAGES" = "0이면 Mac의 16KB 페이지에서 프로그램 이미지의 Windows 4KB 접근 금지 조각을 더 이상 지키지 않습니다(Silver Palace 같은 보호 기능에 필요).";
 
 /* Settings > About (AboutSettings.swift) */

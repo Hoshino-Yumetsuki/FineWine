@@ -5,6 +5,7 @@
  * reference), a Windows ARM64 program (Wine alone) and a Windows x64 program (Wine and FEX).
  * The CPU tests are the same code everywhere; the Windows-only ones time system calls and
  * synchronisation. Prints one line per test, in milliseconds; lower is better.
+ * Windows also has an opt-in sync-detail group with per-operation and process CPU times.
  * Run by scripts/bench-finewine-runtime.sh. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -164,6 +165,245 @@ static void bench_sync(void)
     REPORT("SRW lock (20M)", t0);
 }
 
+/* Smaller, checked sync workloads for targeted comparisons, not part of the default run. */
+enum { SYNC_WARMUP = 512, SYNC_OPS = 500000, SYNC_WORKER_OPS = 100000,
+       SYNC_BATON_ROUNDS = 5000, SYNC_TIMEOUT_MS = 5000 };
+
+static void sync_check(BOOL ok, const char *what)
+{
+    if (!ok) {
+        fprintf(stderr, "sync-detail: %s failed (error %lu)\n", what, (unsigned long)GetLastError());
+        exit(EXIT_FAILURE);
+    }
+}
+
+static void sync_check_wait(DWORD result, DWORD expected, const char *what)
+{
+    sync_check(result != WAIT_FAILED, what);
+    if (result != expected) {
+        fprintf(stderr, "sync-detail: %s returned %#lx, expected %#lx\n",
+                what, (unsigned long)result, (unsigned long)expected);
+        exit(EXIT_FAILURE);
+    }
+}
+
+static void sync_wait(HANDLE handle, DWORD timeout)
+{
+    sync_check_wait(WaitForSingleObject(handle, timeout), WAIT_OBJECT_0, "wait");
+}
+
+static void sync_wait_all(HANDLE *handles, DWORD count)
+{
+    sync_check_wait(WaitForMultipleObjects(count, handles, TRUE, SYNC_TIMEOUT_MS), WAIT_OBJECT_0, "wait for all workers");
+}
+
+struct sync_stamp { double wall_ms; uint64_t user, kernel; };
+
+static uint64_t sync_ticks(FILETIME time)
+{
+    return (uint64_t)time.dwHighDateTime << 32 | time.dwLowDateTime;
+}
+
+static struct sync_stamp sync_cpu_time(void)
+{
+    FILETIME created, exited, kernel, user;
+    sync_check(GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user), "GetProcessTimes");
+    return (struct sync_stamp){0, sync_ticks(user), sync_ticks(kernel)};
+}
+
+static struct sync_stamp sync_start(void)
+{
+    struct sync_stamp start = sync_cpu_time();
+    start.wall_ms = now_ms();
+    return start;
+}
+
+static void sync_report(const char *name, struct sync_stamp start, unsigned count)
+{
+    double elapsed = now_ms() - start.wall_ms;
+    struct sync_stamp end = sync_cpu_time();
+    printf("%-34s %8.3f ms  %9.1f ns/op  %6.2f ms user  %6.2f ms kernel  (%u ops)\n",
+           name, elapsed, elapsed * 1e6 / count,
+           (end.user - start.user) / 1e4, (end.kernel - start.kernel) / 1e4, count);
+}
+
+static void sync_mutex_pairs(HANDLE mutex, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        sync_wait(mutex, 0);
+        sync_check(ReleaseMutex(mutex), "ReleaseMutex");
+    }
+}
+
+static void sync_semaphore_pairs(HANDLE sem, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        sync_wait(sem, 0);
+        sync_check(ReleaseSemaphore(sem, 1, NULL), "ReleaseSemaphore");
+    }
+}
+
+static void sync_event_pairs(HANDLE event, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        sync_check(SetEvent(event), "SetEvent");
+        sync_wait(event, 0);
+    }
+}
+
+static void sync_poll(HANDLE event, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i)
+        sync_check_wait(WaitForSingleObject(event, 0), WAIT_TIMEOUT, "unsignaled event poll");
+}
+
+typedef BOOL (WINAPI *wait_on_address_fn)(volatile void *, void *, SIZE_T, DWORD);
+
+static void sync_address_mismatches(wait_on_address_fn wait_on_address, unsigned count)
+{
+    LONG value = 1, compare = 0;
+    for (unsigned i = 0; i < count; ++i)
+        sync_check(wait_on_address(&value, &compare, sizeof(compare), 0), "WaitOnAddress mismatch");
+}
+
+struct sync_mutex_worker { HANDLE mutex, ready, go, done; };
+
+THREAD_FN(sync_mutex_worker)
+{
+    const struct sync_mutex_worker *worker = arg;
+    sync_mutex_pairs(worker->mutex, SYNC_WARMUP);
+    sync_check(SetEvent(worker->ready), "SetEvent ready");
+    sync_wait(worker->go, SYNC_TIMEOUT_MS);
+    sync_mutex_pairs(worker->mutex, SYNC_WORKER_OPS);
+    sync_check(SetEvent(worker->done), "SetEvent worker done");
+    THREAD_RET;
+}
+
+static void sync_parallel_mutexes(const HANDLE *mutexes, unsigned stride, const char *name)
+{
+    enum { WORKERS = 4 };
+    HANDLE go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE ready[WORKERS], done[WORKERS], threads[WORKERS];
+    struct sync_mutex_worker worker[WORKERS];
+    sync_check(go != NULL, "CreateEventW start gate");
+    for (unsigned i = 0; i < WORKERS; ++i) {
+        ready[i] = CreateEventW(NULL, FALSE, FALSE, NULL);
+        sync_check(ready[i] != NULL, "CreateEventW worker ready");
+        done[i] = CreateEventW(NULL, FALSE, FALSE, NULL);
+        sync_check(done[i] != NULL, "CreateEventW worker done");
+        worker[i] = (struct sync_mutex_worker){mutexes[i * stride], ready[i], go, done[i]};
+        threads[i] = start_thread(sync_mutex_worker, &worker[i]);
+        sync_check(threads[i] != NULL, "CreateThread mutex worker");
+    }
+    sync_wait_all(ready, WORKERS);
+    struct sync_stamp start = sync_start();
+    sync_check(SetEvent(go), "SetEvent start gate");
+    sync_wait_all(done, WORKERS);
+    sync_report(name, start, WORKERS * SYNC_WORKER_OPS);
+    sync_wait_all(threads, WORKERS);
+    for (unsigned i = 0; i < WORKERS; ++i) {
+        sync_check(CloseHandle(ready[i]), "CloseHandle worker ready");
+        sync_check(CloseHandle(done[i]), "CloseHandle worker done");
+        sync_check(CloseHandle(threads[i]), "CloseHandle mutex worker");
+    }
+    sync_check(CloseHandle(go), "CloseHandle start gate");
+}
+
+struct sync_baton { HANDLE ping, pong; };
+
+THREAD_FN(sync_baton_worker)
+{
+    const struct sync_baton *baton = arg;
+    for (unsigned i = 0; i < SYNC_WARMUP + SYNC_BATON_ROUNDS; ++i) {
+        sync_wait(baton->ping, SYNC_TIMEOUT_MS);
+        sync_check(SetEvent(baton->pong), "SetEvent pong");
+    }
+    THREAD_RET;
+}
+
+static void sync_baton_rounds(const struct sync_baton *baton, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        sync_check(SetEvent(baton->ping), "SetEvent ping");
+        sync_wait(baton->pong, SYNC_TIMEOUT_MS);
+    }
+}
+
+static void bench_sync_detail(void)
+{
+    enum { HANDLE_STRIDE = 32, MUTEXES = 3 * HANDLE_STRIDE + 1 };
+    HANDLE mutexes[MUTEXES], sem, event, worker;
+    struct sync_baton baton;
+    struct sync_stamp start;
+    HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+    sync_check(kernelbase != NULL, "GetModuleHandleW kernelbase.dll");
+    wait_on_address_fn wait_on_address = (wait_on_address_fn)GetProcAddress(kernelbase, "WaitOnAddress");
+    sync_check(wait_on_address != NULL, "GetProcAddress WaitOnAddress");
+
+    /* Keep intervening mutex handles live so they cannot be reused between worker handles. */
+    for (unsigned i = 0; i < MUTEXES; ++i) {
+        mutexes[i] = CreateMutexW(NULL, FALSE, NULL);
+        sync_check(mutexes[i] != NULL, "CreateMutexW");
+    }
+    sem = CreateSemaphoreW(NULL, 1, 1, NULL);
+    sync_check(sem != NULL, "CreateSemaphoreW");
+    event = CreateEventW(NULL, FALSE, FALSE, NULL);
+    sync_check(event != NULL, "CreateEventW");
+
+    puts("sync-detail: op = pair, call, or baton round trip as named; CPU ms sum this process's threads (OS granularity).");
+    sync_mutex_pairs(mutexes[0], SYNC_WARMUP);
+    start = sync_start();
+    sync_mutex_pairs(mutexes[0], SYNC_OPS);
+    sync_report("mutex wait/release pair", start, SYNC_OPS);
+    sync_semaphore_pairs(sem, SYNC_WARMUP);
+    start = sync_start();
+    sync_semaphore_pairs(sem, SYNC_OPS);
+    sync_report("semaphore wait/release pair", start, SYNC_OPS);
+    sync_event_pairs(event, SYNC_WARMUP);
+    start = sync_start();
+    sync_event_pairs(event, SYNC_OPS);
+    sync_report("auto event set/consume pair", start, SYNC_OPS);
+    sync_poll(event, SYNC_WARMUP);
+    start = sync_start();
+    sync_poll(event, SYNC_OPS);
+    sync_report("unsignaled event poll (0 ms)", start, SYNC_OPS);
+
+    /* Separately measure signaling without a wait or a state transition. */
+    sync_check(SetEvent(event), "SetEvent");
+    for (unsigned i = 0; i < SYNC_WARMUP; ++i) sync_check(SetEvent(event), "SetEvent");
+    start = sync_start();
+    for (unsigned i = 0; i < SYNC_OPS; ++i) sync_check(SetEvent(event), "SetEvent");
+    sync_report("SetEvent (already signaled)", start, SYNC_OPS);
+    sync_wait(event, 0);
+    sync_address_mismatches(wait_on_address, SYNC_WARMUP);
+    start = sync_start();
+    sync_address_mismatches(wait_on_address, SYNC_OPS);
+    sync_report("WaitOnAddress mismatch", start, SYNC_OPS);
+
+    sync_parallel_mutexes(mutexes, 1, "4 mutex pairs (nearby handles)");
+    sync_parallel_mutexes(mutexes, HANDLE_STRIDE, "4 mutex pairs (spaced handles)");
+
+    baton.ping = CreateEventW(NULL, FALSE, FALSE, NULL);
+    sync_check(baton.ping != NULL, "CreateEventW ping");
+    baton.pong = CreateEventW(NULL, FALSE, FALSE, NULL);
+    sync_check(baton.pong != NULL, "CreateEventW pong");
+    worker = start_thread(sync_baton_worker, &baton);
+    sync_check(worker != NULL, "CreateThread baton worker");
+    sync_baton_rounds(&baton, SYNC_WARMUP);
+    start = sync_start();
+    sync_baton_rounds(&baton, SYNC_BATON_ROUNDS);
+    sync_report("auto event baton round trip", start, SYNC_BATON_ROUNDS);
+    sync_wait(worker, SYNC_TIMEOUT_MS);
+
+    sync_check(CloseHandle(worker), "CloseHandle baton worker");
+    sync_check(CloseHandle(baton.pong), "CloseHandle pong");
+    sync_check(CloseHandle(baton.ping), "CloseHandle ping");
+    sync_check(CloseHandle(event), "CloseHandle event");
+    sync_check(CloseHandle(sem), "CloseHandle semaphore");
+    for (unsigned i = 0; i < MUTEXES; ++i)
+        sync_check(CloseHandle(mutexes[i]), "CloseHandle mutex");
+}
+
 /* Calls into Windows: timers a game reads every frame, and calls that have to reach Wine's
  * Unix side or its server. */
 static void bench_system(void)
@@ -220,6 +460,7 @@ int main(int argc, char **argv)
     GROUP("memory", bench_memory); GROUP("calls", bench_calls); GROUP("atomics", bench_atomics);
 #ifdef _WIN32
     GROUP("system", bench_system); GROUP("sync", bench_sync); GROUP("jit", bench_jit);
+    if (only && !strcmp(only, "sync-detail")) bench_sync_detail();
 #endif
     return 0;
 }

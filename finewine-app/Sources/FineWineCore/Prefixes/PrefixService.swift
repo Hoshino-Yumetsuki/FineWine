@@ -392,12 +392,13 @@ public struct PrefixService {
 
     // MARK: Programs
 
-    /// Adds a program to the prefix's list; one with the same executable is updated instead.
+    /// Installed programs are updated by executable; saved commands are independent entries.
     @discardableResult
     public func addProgram(_ program: Program, to prefix: Prefix) throws -> Prefix {
         var updated = prefix
         if let index = updated.metadata.programs.firstIndex(where: {
-            $0.windowsPath.caseInsensitiveCompare(program.windowsPath) == .orderedSame
+            $0.id == program.id || (!program.isCommand && !$0.isCommand
+                && $0.windowsPath.caseInsensitiveCompare(program.windowsPath) == .orderedSame)
         }) {
             var merged = program
             merged.id = updated.metadata.programs[index].id
@@ -630,36 +631,56 @@ public struct PrefixService {
         guard let program = prefix.program(id: programID) else {
             throw FineWineError(tr("error.program_gone", prefix.name))
         }
+        return try launch(program, in: prefix, memoryTrace: memoryTrace, runnerEvents: runnerEvents, onExit: onExit)
+    }
+
+    /// Starts a program or an unsaved command. A command never needs a temporary entry in finewine.json.
+    @discardableResult
+    public func launch(_ program: Program, in prefix: Prefix, memoryTrace: Bool = false, commandLog: CommandLog? = nil,
+                       runnerEvents: (@Sendable (RunnerEvent) -> Void)? = nil,
+                       onExit: @escaping @Sendable (Int32) -> Void = { _ in }) throws -> Int32 {
         if let setup = try runnerSetup(for: prefix) {
             return try launchOnRunner(program, in: prefix, setup: setup, events: runnerEvents, onExit: onExit)
         }
-        guard let exe = WindowsPath.macURL(for: program.windowsPath, inPrefix: prefix.directory),
-              FileManager.default.fileExists(atPath: exe.path) else {
-            throw FineWineError(tr("error.program_missing", program.windowsPath, prefix.name))
+        // Leave names, extension lookup and environment expansion to Windows Run.
+        let path = program.windowsPath
+        if !program.isCommand || (WindowsPath.driveLetter(path) != nil && !path.contains("%")
+            && !((path as NSString).pathExtension).isEmpty) {
+            guard let exe = WindowsPath.macURL(for: program.windowsPath, inPrefix: prefix.directory),
+                  FileManager.default.fileExists(atPath: exe.path) else {
+                throw FineWineError(tr("error.program_missing", program.windowsPath, prefix.name))
+            }
         }
+        let temporary = program.isCommand && prefix.program(id: program.id) == nil
         let log = logFile(for: prefix, name: program.name)
         var planner = try planner(for: prefix)
+        // Layer log retention may prune folders. Never run it in a user-selected directory.
         let debugFolder = plannedDebugLogFolder(forLog: log, in: prefix)
         planner.debugLogFolder = debugFolder
-        // The folder the runtime writes its "this program rendered" marker into.
-        try? FileManager.default.createDirectory(at: planner.gameMarker(for: program).deletingLastPathComponent(),
-                                                 withIntermediateDirectories: true)
         keepDesktopInPrefix(prefix)
         refreshEmulator(in: prefix, from: planner.runtime)
-        if planner.steamAppID(for: program) != nil { try installSteamStandIn(from: planner.runtime, in: prefix) }
+        if !program.isCommand, planner.steamAppID(for: program) != nil { try installSteamStandIn(from: planner.runtime, in: prefix) }
         var traceFolder: URL?
         if memoryTrace {
             let folder = memoryTraceFolder(forLog: log)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             traceFolder = folder
         }
-        // GLDirect's two files beside the program while its choice is on, gone when it is off.
-        // A foreign opengl32.dll there stops the start before anything runs.
-        let glDirect = try GLDirect.sync(program, in: prefix, runtime: planner.runtime)
-        if planner.usesGLDirect(program) { GLDirect.prepareCache(inPrefix: prefix.directory, runtime: planner.runtime) }
-        storeProgramIcon(for: program, planner: planner, in: prefix)
+        var notes: [String] = []
+        if !temporary {
+            try? FileManager.default.createDirectory(at: planner.gameMarker(for: program).deletingLastPathComponent(),
+                                                     withIntermediateDirectories: true)
+            notes = try GLDirect.sync(program, in: prefix, runtime: planner.runtime).notes
+            if planner.usesGLDirect(program) { GLDirect.prepareCache(inPrefix: prefix.directory, runtime: planner.runtime) }
+            storeProgramIcon(for: program, planner: planner, in: prefix)
+        }
         var plan = try planner.plan(for: program, memoryTraceFolder: traceFolder)
-        plan.notes = glDirect.notes + plan.notes + applyUnrealEngineSettings(for: program, planner: planner, in: prefix)
+        plan.notes = notes + plan.notes
+        if program.isCommand {
+            commandLog?.apply(to: &plan)
+        } else {
+            plan.notes += applyUnrealEngineSettings(for: program, planner: planner, in: prefix)
+        }
         if let debugFolder { plan.notes.append(Self.debugLoggingNote(folder: debugFolder)) }
         prepareToStart(plan, planner: planner, in: prefix)
         if planner.startsWineAhead {
@@ -674,8 +695,11 @@ public struct PrefixService {
                 endWineStartedAhead(in: prefix)
             }
         }
-        let pid = try start(plan, log: log, debugFolder: debugFolder, onExit: onExit)
-        startDialogAnswerer(for: program, planner: planner, in: prefix)
+        if temporary, commandLog == nil, debugFolder == nil {
+            return try runner.start(plan, logFile: nil, onExit: onExit)
+        }
+        let pid = try start(plan, log: commandLog?.file ?? log, debugFolder: debugFolder, onExit: onExit)
+        if !program.isCommand { startDialogAnswerer(for: program, planner: planner, in: prefix) }
         return pid
     }
 

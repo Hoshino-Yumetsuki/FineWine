@@ -104,8 +104,8 @@ for lproj in "$HERE/Sources/FineWineCore/Resources/"*.lproj; do
   fi
 done
 
-# LSUIElement makes FineWine a menu bar app with no Dock icon (it shows one only while its
-# manager window is open). CFBundleURLTypes registers finewine://, which shortcut apps use.
+# LSUIElement starts FineWine in the menu bar, without a Dock icon until a window opens.
+# CFBundleURLTypes registers finewine://, which shortcut apps use.
 # CFBundleDocumentTypes lists FineWine under "Open With" for .exe and .msi files; the rank is
 # Alternate so it never becomes their default app unless the user turns that on in Settings.
 # .msi has no system-declared type, so one is declared here (and named in WindowsExecutable.swift).

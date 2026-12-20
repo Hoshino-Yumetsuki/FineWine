@@ -36,6 +36,25 @@ final class RuntimeIntegrationTests: XCTestCase {
         super.tearDown()
     }
 
+    func testRunCommandInSelectedPrefixWithLog() throws {
+        let (service, runtime) = try makeService()
+        let prefix = try service.createPrefix(name: "Command", runtime: runtime)
+        defer { try? service.stopAll(in: prefix) }
+        let file = service.paths.logs.appendingPathComponent("Command output.log")
+        let command = try Program.command(#"cmd /c echo %FINEWINE_TEST_VALUE% & echo %FINEWINE_TEST_VALUE% > C:\result.txt & exit 7"#, in: prefix,
+                                          environment: [.init(name: "FINEWINE_TEST_VALUE", value: "one run only")])
+        let ended = expectation(description: "cmd exits")
+        try service.launch(command, in: prefix, commandLog: CommandLog(file: file, extraChannels: "+pid,+console"), onExit: { status in
+            XCTAssertEqual(status, 7)
+            ended.fulfill()
+        })
+        wait(for: [ended], timeout: 25)
+        let result = try String(contentsOf: prefix.driveC.appendingPathComponent("result.txt"), encoding: .utf8)
+        XCTAssertEqual(result.trimmingCharacters(in: .whitespacesAndNewlines), "one run only")
+        XCTAssertTrue(try String(decoding: Data(contentsOf: file), as: UTF8.self).contains("one run only"))
+        XCTAssertEqual(service.prefixes.prefix(id: prefix.id)?.metadata.programs, [])
+    }
+
     func testCreateConfigureAndRestyleAPrefix() throws {
         let (service, runtime) = try makeService()
         let dark = MacAppearance(isDark: true, accentRed: 255, accentGreen: 45, accentBlue: 85)

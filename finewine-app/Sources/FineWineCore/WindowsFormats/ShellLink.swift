@@ -179,24 +179,47 @@ public enum ProgramScanner {
         return !["uninstall", "unins0", "uninst"].contains(where: haystack.contains)
     }
 
-    /// Splits a Windows command-line argument string into arguments, honouring double quotes.
     public static func splitArguments(_ text: String) -> [String] {
+        parseArguments(text).arguments
+    }
+
+    /// Backslashes are literal except just before a quote. There, pairs stand for one
+    /// backslash, and an odd one left over makes the quote literal.
+    static func parseArguments(_ text: String) -> (arguments: [String], balanced: Bool) {
         var out: [String] = []
         var current = ""
-        var inQuotes = false
-        var hasToken = false
+        var inQuotes = false, hasToken = false
+        var slashes = 0
         for ch in text {
+            if ch == "\\" { slashes += 1; continue }
+            if slashes > 0 { current += String(repeating: "\\", count: ch == "\"" ? slashes / 2 : slashes) }
             if ch == "\"" {
-                inQuotes.toggle()
+                if slashes.isMultiple(of: 2) { inQuotes.toggle() } else { current.append(ch) }
                 hasToken = true
             } else if ch == " " || ch == "\t", !inQuotes {
-                if hasToken { out.append(current); current = ""; hasToken = false }
+                if hasToken || slashes > 0 { out.append(current); current = ""; hasToken = false }
             } else {
                 current.append(ch)
                 hasToken = true
             }
+            slashes = 0
         }
-        if hasToken { out.append(current) }
-        return out
+        if slashes > 0 { current += String(repeating: "\\", count: slashes) }
+        if hasToken || slashes > 0 { out.append(current) }
+        return (out, !inQuotes)
+    }
+
+    /// One argument as editable command-line text, including an empty argument or a path
+    /// ending in a backslash before the closing quote.
+    public static func quotedArgument(_ argument: String) -> String {
+        guard argument.isEmpty || argument.contains(where: { $0 == " " || $0 == "\t" || $0 == "\"" }) else { return argument }
+        var result = "\""
+        var slashes = 0
+        for ch in argument {
+            if ch == "\"" { result += String(repeating: "\\", count: slashes + 1) }
+            result.append(ch)
+            slashes = ch == "\\" ? slashes + 1 : 0
+        }
+        return result + String(repeating: "\\", count: slashes) + "\""
     }
 }

@@ -355,6 +355,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose),
+                                               name: NSWindow.willCloseNotification, object: nil)
+        updateDockIcon()
+    }
+
+    // The menu bar item, its popover and the status splash are windows too.
+    private func isAppWindow(_ window: NSWindow) -> Bool {
+        window.styleMask.contains(.titled) && !(window is NSPanel) && !window.isSheet
+    }
+
+    @objc private func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, isAppWindow(window) else { return }
+        // AppKit still reports the closing window as visible during willClose.
+        DispatchQueue.main.async { self.updateDockIcon() }
+    }
+
+    @objc private func windowDidUpdate(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow, window.isVisible, isAppWindow(window) else { return }
+        showInDock()
+    }
+
+    private func showInDock() {
+        NotificationCenter.default.removeObserver(self, name: NSWindow.didUpdateNotification, object: nil)
+        if NSApp.activationPolicy() != .regular { NSApp.setActivationPolicy(.regular) }
+    }
+
+    private func updateDockIcon() {
+        if NSApp.windows.contains(where: { isAppWindow($0) && ($0.isVisible || $0.isMiniaturized) }) {
+            showInDock()
+            return
+        }
+        if NSApp.activationPolicy() != .accessory { NSApp.setActivationPolicy(.accessory) }
+        // Only watch for the first window. It can open behind another app, without becoming main.
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: NSWindow.didUpdateNotification, object: nil)
+        center.addObserver(self, selector: #selector(windowDidUpdate), name: NSWindow.didUpdateNotification, object: nil)
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         MainActor.assumeIsolated { AppModel.shared.wasAskedToOpenSomething = true }
         Task { @MainActor in
@@ -369,7 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // Quitting, however it was asked for (the power button, Command-Q, logging out): if
+    // Quitting, however it was asked for (the menu bar, Command-Q, logging out): if
     // programs are running the user is asked first, and they are closed before FineWine goes.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // The updater has asked already and closed the programs.

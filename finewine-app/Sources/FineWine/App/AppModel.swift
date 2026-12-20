@@ -316,7 +316,15 @@ final class AppModel: ObservableObject {
 
     /// Removes the prefix's shader caches; Metal's shared ones too when asked.
     func clearShaderCaches(for prefix: Prefix, includingShared: Bool) async {
-        let caches = service.shaderCaches
+        guard !isRunning(prefix), !includingShared || !hasRunningPrograms else { return }
+        // A launcher might have started a game since the last process poll or confirmation.
+        let targets = includingShared ? prefixes : [prefix]
+        let service = UncheckedBox(service)
+        let active = await Task.detached(priority: .utility) {
+            targets.contains { !service.value.runningProgramNames(in: $0).isEmpty }
+        }.value
+        guard !active, !isRunning(prefix), !includingShared || !hasRunningPrograms else { return }
+        let caches = service.value.shaderCaches
         _ = await Task.detached(priority: .utility) { caches.clear(for: prefix, includingShared: includingShared) }.value
     }
 
@@ -1044,11 +1052,11 @@ final class AppModel: ObservableObject {
         running[prefixID, default: []].insert(pid)
     }
 
-    private func exitHandler(prefixID: UUID, pidBox: PIDBox, then: (@MainActor @Sendable () -> Void)? = nil) -> @Sendable (Int32) -> Void {
-        { _ in
+    private func exitHandler(prefixID: UUID, pidBox: PIDBox, then: @escaping @MainActor @Sendable (Int32) -> Void) -> @Sendable (Int32) -> Void {
+        { code in
             Task { @MainActor in
                 if let pid = pidBox.pid { AppModel.shared.running[prefixID]?.remove(pid) }
-                then?()
+                then(code)
             }
         }
     }
@@ -1136,7 +1144,15 @@ final class AppModel: ObservableObject {
         } catch { show(error, title: tr("dialog.err_settings_save")) }
     }
 
-    private func start(_ program: Program, in prefix: Prefix, memoryTrace: Bool) {
+    func runCommand(_ program: Program, in prefix: Prefix, log: CommandLog?) {
+        ShaderPreparationScheduler.shared.stop()
+        Task {
+            guard let ready = await MacFolderPermissions.shared.prepare(toStart: program.name, in: prefix) else { return }
+            start(program, in: ready, memoryTrace: false, commandLog: log)
+        }
+    }
+
+    private func start(_ program: Program, in prefix: Prefix, memoryTrace: Bool, commandLog: CommandLog? = nil) {
         let box = PIDBox()
         let prefixID = prefix.id
         // The icon of the program's shortcut app, when it has one: that is the program's own.
@@ -1146,15 +1162,18 @@ final class AppModel: ObservableObject {
         let onRunner = isOnRunner(prefix)
         let status = onRunner ? nil : startingStatus(program.name, icon: icon, in: prefix)
         do {
-            let pid = try service.launch(programID: program.id, in: prefix, memoryTrace: memoryTrace,
-                                         runnerEvents: onRunner ? runnerEvents(starting: program.name) : nil, onExit: exitHandler(prefixID: prefix.id, pidBox: box) {
+            let pid = try service.launch(program, in: prefix, memoryTrace: memoryTrace, commandLog: commandLog,
+                                         runnerEvents: onRunner ? runnerEvents(starting: program.name) : nil, onExit: exitHandler(prefixID: prefix.id, pidBox: box) { code in
                 StatusSplash.shared.hide(status)
                 AppModel.shared.adoptNewPrograms(in: prefixID)
+                if program.isCommand, !onRunner, code != 0 {
+                    AppModel.shared.alert = AppAlert(title: tr("command.title"), message: tr("error.step_failed", program.name, code))
+                }
             })
             box.pid = pid
             track(pid, in: prefix.id)
             if allowsWineAhead(prefix) { warmPrefixes.insert(prefix.id) }
-            notePlaying(program, in: prefix)
+            if !program.isCommand { notePlaying(program, in: prefix) }
         } catch {
             StatusSplash.shared.hide(status)
             show(error, title: tr("dialog.err_prog_start", program.name))
@@ -1184,7 +1203,7 @@ final class AppModel: ObservableObject {
         let status = onRunner ? nil : startingStatus(tool.displayName, in: prefix)
         do {
             let pid = try service.launch(tool: tool, in: prefix,
-                                         runnerEvents: onRunner ? runnerEvents(starting: tool.displayName) : nil, onExit: exitHandler(prefixID: prefix.id, pidBox: box) {
+                                         runnerEvents: onRunner ? runnerEvents(starting: tool.displayName) : nil, onExit: exitHandler(prefixID: prefix.id, pidBox: box) { _ in
                 StatusSplash.shared.hide(status)
             })
             box.pid = pid
@@ -1217,7 +1236,7 @@ final class AppModel: ObservableObject {
         let status = onRunner ? nil : startingStatus(url.deletingPathExtension().lastPathComponent, in: prefix)
         do {
             let pid = try service.launch(executable: url, in: prefix,
-                                         runnerEvents: onRunner ? runnerEvents(starting: url.lastPathComponent) : nil, onExit: exitHandler(prefixID: prefixID, pidBox: box) {
+                                         runnerEvents: onRunner ? runnerEvents(starting: url.lastPathComponent) : nil, onExit: exitHandler(prefixID: prefixID, pidBox: box) { _ in
                 StatusSplash.shared.hide(status)
                 AppModel.shared.adoptNewPrograms(in: prefixID)
             })
@@ -1680,13 +1699,15 @@ enum Panels {
         return alert.runModal() == .alertFirstButtonReturn
     }
 
-    /// Asks for an installer or other Windows executable.
-    @MainActor static func chooseExecutable(in directory: URL? = nil, message: String) -> URL? {
+    /// Windows Run also accepts folders and files with a shell association.
+    @MainActor static func chooseExecutable(in directory: URL? = nil, message: String, shellTarget: Bool = false) -> URL? {
         let panel = NSOpenPanel()
         panel.message = message
-        panel.allowedContentTypes = ["exe", "msi", "bat"].compactMap { .init(filenameExtension: $0) }
-        panel.allowsOtherFileTypes = true
-        panel.canChooseDirectories = false
+        if !shellTarget {
+            panel.allowedContentTypes = ["exe", "msi", "bat"].compactMap { .init(filenameExtension: $0) }
+            panel.allowsOtherFileTypes = true
+        }
+        panel.canChooseDirectories = shellTarget
         panel.directoryURL = directory
         return panel.runModal() == .OK ? panel.url : nil
     }

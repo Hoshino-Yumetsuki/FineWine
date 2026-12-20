@@ -1,0 +1,559 @@
+kk, wsi/metal: present drawables in submit order after their blits finish
+
+The hardware WSI used to ask the layer to present as soon as it had handed
+in the blit. Metal 4's drawable signal communicates GPU readiness, but the
+immediate request still went to the compositor while the GPU was working.
+In a burst of real and generated frames this lets unready drawables enter
+presentation and compete with ready ones. Queue-scheduling a drawable
+signal is not the same as receiving completion of the blit.
+
+Prepare the drawable's presented handler and timing before submission. Keep
+an owning reference in the driver's queue until Metal reports that the
+blit has completed, then request presentation. Feedback can arrive on
+multiple threads, so retire only the ready prefix in submit order. A failed
+blit is retired but not presented. Leave the Metal drawable wait and signal
+in place and do not wait on a GPU fence or on the compositor to issue a
+present. FIFO still uses the screen's minimum duration and the existing
+CPU pacing for unshown frames. An acquire without a drawable still submits
+its empty blit and completes as unshown, without a Metal present request.
+The software driver's Metal command buffer still owns its own present.
+
+To exercise with the rebuilt runtime, use tests/runtime/vulkan-upscale.c
+in FIFO and with MESA_VK_WSI_PRESENT_MODE=immediate, then use alternating
+frame colours with multiple frames in flight (including paired real and
+generated frames). Check that displayed frames advance in order (immediate
+may replace frames), FIFO is still refresh-limited, and minimizing and
+restoring during both modes resumes presentation without hanging. Repeat
+with MetalFX upscaling enabled to cover that drawable-writing path.
+
+diff --git a/src/kosmickrisp/bridge/mtl_command_queue.h b/src/kosmickrisp/bridge/mtl_command_queue.h
+index 11b2ba2..dbb7b42 100644
+--- a/src/kosmickrisp/bridge/mtl_command_queue.h
++++ b/src/kosmickrisp/bridge/mtl_command_queue.h
+@@ -42,4 +42,7 @@ void mtl_command_queue_wait_for_drawable(mtl_command_queue *queue,
+ void mtl_command_queue_signal_drawable(mtl_command_queue *queue,
+                                        void *drawable);
+ 
++/* Request presentation after the drawable's Metal 4 rendering completes. */
++void mtl_present_drawable(void *drawable, double min_duration);
++
+ #endif /* MTL_COMMAND_QUEUE_H */
+\ No newline at end of file
+diff --git a/src/kosmickrisp/bridge/mtl_command_queue.m b/src/kosmickrisp/bridge/mtl_command_queue.m
+index a74544e..599e0c6 100644
+--- a/src/kosmickrisp/bridge/mtl_command_queue.m
++++ b/src/kosmickrisp/bridge/mtl_command_queue.m
+@@ -135,3 +135,15 @@ mtl_command_queue_signal_drawable(mtl_command_queue *queue, void *drawable)
+       [q signalDrawable:d];
+    }
+ }
++
++void
++mtl_present_drawable(void *drawable, double min_duration)
++{
++   @autoreleasepool {
++      id<MTLDrawable> d = (id<MTLDrawable>)drawable;
++      if (min_duration > 0.0)
++         [d presentAfterMinimumDuration:min_duration];
++      else
++         [d present];
++   }
++}
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_command_queue.c b/src/kosmickrisp/bridge/stubs/mtl_command_queue.c
+index e5687e5..7a81191 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_command_queue.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_command_queue.c
+@@ -65,3 +65,8 @@ void
+ mtl_command_queue_signal_drawable(mtl_command_queue *queue, void *drawable)
+ {
+ }
++
++void
++mtl_present_drawable(void *drawable, double min_duration)
++{
++}
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index befd51d..32bf019 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -276,6 +276,7 @@ struct kk_cmd_buffer {
+    struct util_dynarray post_render_writes;
+ 
+    void *drawable;
++   double drawable_present_duration;
+    mtl_argument_table *argument_table;
+ 
+    struct {
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index 7bc3ceb..59a459c 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -29,6 +29,15 @@ struct kk_commit_data {
+    struct kk_cmd_buffer *cmd;
+ };
+ 
++struct kk_present {
++   struct list_head link;
++   struct kk_queue *queue;
++   void *drawable;
++   double min_duration;
++   bool ready;
++   bool failed;
++};
++
+ void
+ kk_queue_wait_for_idle(struct kk_queue *queue)
+ {
+@@ -108,6 +117,36 @@ commit_callback(struct mtl_feedback_data *data)
+    mtx_unlock(&dev->queue.mutex);
+ }
+ 
++static void
++present_commit_callback(struct mtl_feedback_data *data)
++{
++   struct kk_present *present = data->user_data;
++   struct kk_queue *queue = present->queue;
++   struct kk_device *dev = kk_queue_device(queue);
++   check_device_lost(dev, data);
++   kk_heap_check_demand(dev);
++   kk_dgc_icb_check_overflow(dev);
++
++   mtx_lock(&queue->mutex);
++   present->ready = true;
++   present->failed = data->error != MTL_COMMAND_QUEUE_ERROR_NONE;
++   /* Metal feedback runs on multiple threads. Don't let a later callback
++    * present its drawable before an earlier blit whose callback is delayed. */
++   while (!list_is_empty(&queue->presents)) {
++      present = list_first_entry(&queue->presents, struct kk_present, link);
++      if (!present->ready)
++         break;
++
++      list_del(&present->link);
++      if (!present->failed)
++         mtl_present_drawable(present->drawable, present->min_duration);
++      mtl_release(present->drawable);
++      vk_free(&dev->vk.alloc, present);
++      kk_queue_work_done_locked(queue);
++   }
++   mtx_unlock(&queue->mutex);
++}
++
+ static void
+ rerecord_commit_callback(struct mtl_feedback_data *data)
+ {
+@@ -195,10 +234,6 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
+    if (result != VK_SUCCESS)
+       goto release;
+ 
+-   /* The drawable is not part of the recorded commands. */
+-   if (cmd->drawable)
+-      mtl_command_buffer_use_drawable_residency(rerecord->metal.cmd_buf,
+-                                                cmd->drawable);
+    /* FineWine (patch 0033): nothing is preprocessed ahead in a replay */
+    rerecord->fw_rerecording = true;
+    vk_cmd_queue_execute(&cmd->vk.cmd_queue, rerecord_handle,
+@@ -279,8 +314,29 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
+          container_of(submit->command_buffers[i], struct kk_cmd_buffer, vk);
+ 
+       if (cmd_buffer->drawable) {
+-         mtl_command_queue_wait_for_drawable(queue->mtl_handle,
+-                                             cmd_buffer->drawable);
++         /* WSI records a new blit for each drawable it acquires. */
++         assert(!cmd_buffer->submitted && kk_cmd_buffer_has_work(cmd_buffer));
++         struct kk_present *present = vk_zalloc(&dev->vk.alloc, sizeof(*present),
++                                                8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++         if (!present)
++            return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
++
++         present->queue = queue;
++         present->drawable = cmd_buffer->drawable;
++         present->min_duration = cmd_buffer->drawable_present_duration;
++         cmd_buffer->drawable = NULL;
++         cmd_buffer->submitted = true;
++
++         mtx_lock(&queue->mutex);
++         list_addtail(&present->link, &queue->presents);
++         queue->work_in_flight++;
++         mtl_command_queue_wait_for_drawable(queue->mtl_handle, present->drawable);
++         kk_queue_commit(queue, cmd_buffer, present_commit_callback, present);
++         /* Feedback may already be running on another thread. Keep it from
++          * calling present before we have enqueued the Metal drawable signal. */
++         mtl_command_queue_signal_drawable(queue->mtl_handle, present->drawable);
++         mtx_unlock(&queue->mutex);
++         continue;
+       }
+ 
+       /* Metal's command buffers are one time use, re-record multiple
+@@ -297,13 +353,6 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
+       }
+ 
+       cmd_buffer->submitted = true;
+-
+-      if (cmd_buffer->drawable) {
+-         mtl_command_queue_signal_drawable(queue->mtl_handle,
+-                                           cmd_buffer->drawable);
+-         mtl_release(cmd_buffer->drawable);
+-         cmd_buffer->drawable = NULL;
+-      }
+    }
+ 
+    for (uint32_t i = 0u; i < submit->signal_count; ++i) {
+@@ -367,6 +416,7 @@ kk_queue_init(struct kk_device *dev, struct kk_queue *queue,
+    queue->free_cmd_buffers = UTIL_DYNARRAY_INIT;
+    queue->commits_in_flight = 0u;
+    queue->work_in_flight = 0u;
++   list_inithead(&queue->presents);
+    mtx_init(&queue->mutex, mtx_plain);
+    cnd_init(&queue->cond);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_queue.h b/src/kosmickrisp/vulkan/kk_queue.h
+index 7bde750..3931201 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.h
++++ b/src/kosmickrisp/vulkan/kk_queue.h
+@@ -30,6 +30,8 @@ struct kk_queue {
+    struct util_dynarray free_cmd_buffers;
+    uint32_t commits_in_flight;
+    uint32_t work_in_flight;
++   /* Drawable blits in submit order, protected by mutex. */
++   struct list_head presents;
+    mtx_t mutex;
+    cnd_t cond;
+ };
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index 2fe6ac1..4253495 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -173,6 +173,13 @@ kk_encode_drawable_present(VkCommandBuffer vk_cmd, void *drawable)
+    mtl_command_buffer_use_drawable_residency(cmd->metal.cmd_buf, drawable);
+ }
+ 
++static void
++kk_set_drawable_present_duration(VkCommandBuffer vk_cmd, double duration)
++{
++   VK_FROM_HANDLE(kk_cmd_buffer, cmd, vk_cmd);
++   cmd->drawable_present_duration = duration;
++}
++
+ static struct vk_queue *
+ kk_get_blit_queue(VkDevice device)
+ {
+@@ -200,6 +207,7 @@ kk_init_wsi(struct kk_physical_device *pdev)
+ 
+    wsi->metal.bind_drawable_to_vkimage = kk_bind_drawable_to_vkimage;
+    wsi->metal.encode_drawable_present = kk_encode_drawable_present;
++   wsi->metal.set_drawable_present_duration = kk_set_drawable_present_duration;
+    wsi->metal.cmd_blit_image = kk_wsi_cmd_blit_image;
+    wsi->metal.cmd_upscale_image = kk_wsi_cmd_upscale_image;
+    wsi->metal.destroy_upscale_state = kk_wsi_destroy_upscale_state;
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index c3953b1..717c078 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2714,6 +2714,12 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+       }
+    }
+ 
++   const VkSwapchainPresentModeInfoKHR *present_mode_info =
++      vk_find_struct_const(pPresentInfo->pNext, SWAPCHAIN_PRESENT_MODE_INFO_KHR);
++   const VkPresentModeKHR *present_modes =
++      present_mode_info && wsi->override_present_mode == VK_PRESENT_MODE_MAX_ENUM_KHR ?
++      present_mode_info->pPresentModes : NULL;
++
+    /* Wait on the semaphores from the client, do any blits on this queue, and
+     * signal the per-image semaphores/fences.  If a swapchain uses a separate
+     * blit queue, we just signal the blit semaphores here and wait to signal
+@@ -2782,10 +2788,14 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+          }
+ 
+          if (swapchain->blit.type != WSI_SWAPCHAIN_NO_BLIT) {
++            VkCommandBuffer blit = image->blit.cmd_buffers[queue->queue_family_index];
++            if (swapchain->prepare_present)
++               swapchain->prepare_present(swapchain, image_index, blit,
++                  image_signal_infos[i].present_id,
++                  present_modes ? present_modes[i] : swapchain->present_mode);
+             command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
+                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+-               .commandBuffer =
+-                  image->blit.cmd_buffers[queue->queue_family_index],
++               .commandBuffer = blit,
+             };
+          }
+ 
+@@ -2846,9 +2856,14 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+       VkCommandBufferSubmitInfo command_buffer_infos[2];
+       uint32_t command_buffer_count = 0;
+ 
++      VkCommandBuffer blit = image->blit.cmd_buffers[0];
++      if (swapchain->prepare_present)
++         swapchain->prepare_present(swapchain, image_index, blit,
++            image_signal_infos[i].present_id,
++            present_modes ? present_modes[i] : swapchain->present_mode);
+       command_buffer_infos[command_buffer_count++] = (VkCommandBufferSubmitInfo) {
+          .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+-         .commandBuffer = image->blit.cmd_buffers[0],
++         .commandBuffer = blit,
+       };
+ 
+       if (needs_timing_command_buffer) {
+@@ -2876,8 +2891,6 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+    /* Finally, we can present */
+    const VkPresentRegionsKHR *regions =
+       vk_find_struct_const(pPresentInfo->pNext, PRESENT_REGIONS_KHR);
+-   const VkSwapchainPresentModeInfoKHR *present_mode_info =
+-      vk_find_struct_const(pPresentInfo->pNext, SWAPCHAIN_PRESENT_MODE_INFO_KHR);
+ 
+    for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+       VK_FROM_HANDLE(wsi_swapchain, swapchain, pPresentInfo->pSwapchains[i]);
+@@ -2892,10 +2905,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+        * Only update the present mode when MESA_VK_WSI_PRESENT_MODE is not used.
+        * We should also turn any VkSwapchainPresentModesCreateInfoEXT into a nop,
+        * but none of the WSI backends use that currently. */
+-      if (present_mode_info && present_mode_info->pPresentModes &&
+-          swapchain->set_present_mode && wsi->override_present_mode == VK_PRESENT_MODE_MAX_ENUM_KHR) {
+-         swapchain->set_present_mode(swapchain, present_mode_info->pPresentModes[i]);
+-      }
++      if (present_modes && swapchain->set_present_mode)
++         swapchain->set_present_mode(swapchain, present_modes[i]);
+ 
+       /* The app can only submit images they have acquired. */
+       assert(image->acquired);
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index f069d53..e0bd0b0 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -160,6 +160,8 @@ struct wsi_device {
+        * to its drawables, and the driver makes it so for the command buffer
+        * rather than its queue, which takes at most 32 residency sets. */
+       void (*encode_drawable_present)(VkCommandBuffer cmd, void *drawable);
++      /* Set the requested duration on that blit before it is submitted. */
++      void (*set_drawable_present_duration)(VkCommandBuffer cmd, double duration);
+       /* Required to work around Metal4 presentation bug. */
+       void (*cmd_blit_image)(VkCommandBuffer cmd,
+                              const VkBlitImageInfo2 *blit_info,
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -912,7 +912,8 @@
+ }
+ 
+ static double
+-wsi_metal_swapchain_min_present_duration(const struct wsi_metal_swapchain *chain);
++wsi_metal_swapchain_min_present_duration(const struct wsi_metal_swapchain *chain,
++                                         VkPresentModeKHR mode);
+ static void
+ wsi_metal_swapchain_query_refresh_rate(struct wsi_metal_swapchain *chain);
+ 
+@@ -926,6 +927,6 @@ wsi_metal_swapchain_frame_period_ns(const struct wsi_metal_swapchain *chain)
+ {
+    const double refresh_period =
+       1.0 / p_atomic_read(&chain->present_info->refresh_rate);
+-   return MAX2(wsi_metal_swapchain_min_present_duration(chain),
++   return MAX2(wsi_metal_swapchain_min_present_duration(chain, chain->base.present_mode),
+                refresh_period) * 1e9;
+ }
+@@ -1196,9 +1197,10 @@ wsi_metal_swapchain_query_refresh_rate(struct wsi_metal_swapchain *chain)
+  * are paced the same way, should the surface ever offer them; the other
+  * modes present as soon as they can. */
+ static double
+-wsi_metal_swapchain_min_present_duration(const struct wsi_metal_swapchain *chain)
++wsi_metal_swapchain_min_present_duration(const struct wsi_metal_swapchain *chain,
++                                         VkPresentModeKHR mode)
+ {
+-   switch (chain->base.present_mode) {
++   switch (mode) {
+    case VK_PRESENT_MODE_FIFO_KHR:
+    case VK_PRESENT_MODE_FIFO_RELAXED_KHR:
+    case VK_PRESENT_MODE_FIFO_LATEST_READY_KHR:
+@@ -1285,64 +1287,81 @@ wsi_metal_swapchain_hold_unshown(struct wsi_metal_swapchain *chain,
+    chain->unshown_release_ns = at;
+ }
+ 
+-static VkResult
+-wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+-                                     uint32_t image_index,
+-                                     uint64_t present_id,
+-                                     const VkPresentRegionKHR *damage)
++static double
++wsi_metal_prepare_drawable_present(struct wsi_metal_swapchain *chain,
++                                   CAMetalDrawable *drawable,
++                                   uint64_t present_id, VkPresentModeKHR mode)
+ {
+-   struct wsi_metal_swapchain *chain =
+-      (struct wsi_metal_swapchain *)wsi_chain;
+-
+-   assert(image_index < chain->base.image_count);
+-
+-   struct wsi_metal_image *image = &chain->images[image_index];
+-   /* Acquire checks the fence of this image's GPU work, which the common
+-    * code submitted before this call. */
+-   chain->last_presented_index = image_index;
+-
+    if (++chain->presents_since_refresh_rate >= WSI_METAL_REFRESH_RATE_PRESENTS)
+       wsi_metal_swapchain_query_refresh_rate(chain);
+-   const double min_duration = wsi_metal_swapchain_min_present_duration(chain);
++   const double min_duration = wsi_metal_swapchain_min_present_duration(chain, mode);
+    const bool paced = min_duration > 0.0;
++   struct wsi_metal_present_info *present_info = chain->present_info;
+ 
+-   if (!wsi_chain->present_wait_enabled)
++   if (!chain->base.present_wait_enabled)
+       present_id = 0;
+ 
+-   if (image->drawable) {
+-      /* Every present gets a handler: it says whether the present was shown,
+-       * and a window whose handlers stop coming shows nothing. */
+-      struct wsi_metal_present_info *present_info = chain->present_info;
++   if (drawable) {
++      /* Register before submission: the blit can complete immediately. */
+       mtx_lock(&present_info->hold->mutex);
+       if (!present_info->hold->outstanding++)
+          present_info->hold->last_progress_ns = os_time_get_nano();
+       mtx_unlock(&present_info->hold->mutex);
+       wsi_metal_retain_present_info(present_info);
+-      wsi_metal_layer_add_presented_handler(
+-         image->drawable, wsi_metal_present_complete, present_info,
+-         present_id, paced);
++      wsi_metal_layer_add_presented_handler(drawable, wsi_metal_present_complete,
++                                             present_info, present_id, paced);
+    } else {
+       /* Acquired without a drawable: the frame is not shown. */
+-      wsi_metal_present_info_complete(chain->present_info, present_id, paced,
+-                                      0.0, false);
++      wsi_metal_present_info_complete(present_info, present_id, paced, 0.0, false);
+    }
+ 
+-   if (paced &&
+-       p_atomic_read(&chain->present_info->undisplayed_run) >=
+-          WSI_METAL_UNDISPLAYED_LIMIT)
++   if (paced && p_atomic_read(&present_info->undisplayed_run) >=
++                   WSI_METAL_UNDISPLAYED_LIMIT)
+       wsi_metal_swapchain_hold_unshown(chain, min_duration);
+ 
+-   if (!image->drawable) {
+-      /* Nothing to present. */
+-   } else if (wsi_chain->wsi->sw) {
+-      wsi_metal_layer_blit_and_present(chain->blit_context,
+-         &image->drawable,
+-         image->base.cpu_map,
+-         chain->extent.width, chain->extent.height,
+-         image->base.row_pitches[0], min_duration);
++   return min_duration;
++}
++
++static void
++wsi_metal_swapchain_prepare_present(struct wsi_swapchain *wsi_chain,
++                                     uint32_t image_index, VkCommandBuffer blit,
++                                     uint64_t present_id, VkPresentModeKHR mode)
++{
++   struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
++   CAMetalDrawable *drawable = chain->images[image_index].drawable;
++   if (drawable) {
++      double min_duration =
++         wsi_metal_prepare_drawable_present(chain, drawable, present_id, mode);
++      wsi_chain->wsi->metal.set_drawable_present_duration(blit, min_duration);
++   }
++}
++
++static VkResult
++wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
++                                     uint32_t image_index,
++                                     uint64_t present_id,
++                                     const VkPresentRegionKHR *damage)
++{
++   struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
++   assert(image_index < chain->base.image_count);
++   struct wsi_metal_image *image = &chain->images[image_index];
++
++   /* Acquire checks the fence of this image's GPU work, which the common
++    * code submitted before this call. */
++   chain->last_presented_index = image_index;
++
++   if (!image->drawable || wsi_chain->wsi->sw) {
++      const double min_duration = wsi_metal_prepare_drawable_present(
++         chain, image->drawable, present_id, wsi_chain->present_mode);
++      if (image->drawable)
++         wsi_metal_layer_blit_and_present(chain->blit_context,
++            &image->drawable, image->base.cpu_map,
++            chain->extent.width, chain->extent.height,
++            image->base.row_pitches[0], min_duration);
+    } else {
+-      /* Blit is already recorded, just present now */
+-      wsi_metal_layer_present(&image->drawable, min_duration);
++      /* The submitting driver owns a reference through GPU completion. */
++      wsi_metal_release_drawable(image->drawable);
++      image->drawable = NULL;
+    }
+ 
+    /* The application asked for its images to be stretched to the surface, so
+@@ -1630,6 +1648,8 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    chain->base.acquire_next_image = wsi_metal_swapchain_acquire_next_image;
+    chain->base.release_images = wsi_metal_swapchain_release_images;
+    chain->base.set_present_mode = wsi_metal_swapchain_set_present_mode;
++   if (!is_sw_driver)
++      chain->base.prepare_present = wsi_metal_swapchain_prepare_present;
+    chain->base.queue_present = wsi_metal_swapchain_queue_present;
+    chain->base.wait_for_present = wsi_metal_swapchain_wait_for_present;
+    chain->base.wait_for_present2 = wsi_metal_swapchain_wait_for_present;
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
+index 95c95bb..597c15e 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.h
++++ b/src/vulkan/wsi/wsi_common_metal_layer.h
+@@ -116,10 +116,4 @@ wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
+    uint32_t width, uint32_t height, uint32_t row_pitch,
+    double min_duration);
+ 
+-/* Presents the drawable no sooner than min_duration seconds after the
+- * previous drawable of the layer was shown, or as soon as it can when
+- * min_duration is 0. */
+-void
+-wsi_metal_layer_present(CAMetalDrawable **drawable_ptr, double min_duration);
+-
+ #endif // WSI_COMMON_METAL_LAYER_H
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index 81aab05..64c69c3 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -260,7 +260,7 @@ wsi_metal_layer_configure(const CAMetalLayer *metal_layer,
+       metal_layer.drawableSize = (CGSize){.width = width, .height = height};
+       metal_layer.opaque = enable_opaque;
+       /* Display sync stays off in every present mode. FIFO presents are
+-       * paced with a minimum duration instead (wsi_metal_layer_present).
++       * paced with a minimum duration instead.
+        * When the layer goes straight to the display (fullscreen), that lets
+        * a variable refresh rate panel follow an application that renders
+        * below its maximum rate rather than holding each frame to the next
+@@ -618,19 +618,3 @@ wsi_metal_layer_blit_and_present(struct wsi_metal_layer_blit_context *context,
+       *drawable_ptr = nil;
+    }
+ }
+-
+-void
+-wsi_metal_layer_present(CAMetalDrawable **drawable_ptr, double min_duration)
+-{
+-   @autoreleasepool {
+-      id<CAMetalDrawable> drawable = [(id<CAMetalDrawable>)*drawable_ptr autorelease];
+-      /* The duration counts from when the previous drawable of the layer was
+-       * shown. */
+-      if (min_duration > 0.0)
+-         [drawable presentAfterMinimumDuration:min_duration];
+-      else
+-         [drawable present];
+-
+-      *drawable_ptr = nil;
+-   }
+-}
+diff --git a/src/vulkan/wsi/wsi_common_private.h b/src/vulkan/wsi/wsi_common_private.h
+index e1980a7..474fce8 100644
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -307,6 +307,10 @@ struct wsi_swapchain {
+    VkResult (*acquire_next_image)(struct wsi_swapchain *swap_chain,
+                                   const VkAcquireNextImageInfoKHR *info,
+                                   uint32_t *image_index);
++   /* Optional: attach presentation state to the blit before submitting it. */
++   void (*prepare_present)(struct wsi_swapchain *swapchain,
++                            uint32_t image_index, VkCommandBuffer blit,
++                            uint64_t present_id, VkPresentModeKHR mode);
+    VkResult (*queue_present)(struct wsi_swapchain *swap_chain,
+                              uint32_t image_index,
+                              uint64_t present_id,

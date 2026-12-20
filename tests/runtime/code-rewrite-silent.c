@@ -3,12 +3,8 @@
  * A program that generates code (a regular-expression or script engine's compiler) writes it
  * into memory that is writable and executable, runs it, and later writes other code to the same
  * place. On x86 it has nothing more to do: no call to FlushInstructionCache, no change of
- * protection. An emulator has to notice the write by itself. FEX does it by taking the write
- * permission off a page it has translated code from. The host can only do that for a page of its
- * own, which is 16K on Apple silicon, four of the 4K pages the program sees, and Wine gives the
- * host page every permission any of its four pages has. So the trap only works when it covers
- * the whole host page (patches/fex/0013). Before that, the second program written to a page ran
- * as the first: HoYoPlay crashed in a regular expression (issue 128).
+ * protection. On 16K hosts FEX checks the instructions fetched from writable pages in line:
+ * a 4K write trap can miss a write when a neighbour is writable (HoYoPlay, issue 128).
  *
  * tests/runtime/code-rewrite.c covers rewrites that are announced; here none is. Each case
  * calls small functions ("mov eax, value; ret"), rewrites them in place and calls them again.
@@ -74,19 +70,50 @@ static void straddling(void)
 {
     static const unsigned boundary[] = { PAGE, 3 * PAGE, HOST, 2 * HOST };
     unsigned char *mem = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    for (int rx = 0; rx <= 1; rx++)
     for (int b = 0; b < 4; b++)
     {
         unsigned char *at = mem + boundary[b] - 3;     /* b8 i0 i1 | i2 i3 c3 */
+        DWORD old;
         put(at, 0x00010001);
+        if (rx && !VirtualProtect(mem + boundary[b] - PAGE, PAGE, PAGE_EXECUTE_READ, &old))
+        {
+            printf("straddling: could not make first page RX: %lu\n", GetLastError());
+            bad++;
+            break;
+        }
         for (unsigned gen = 2; gen <= 40; gen++)
         {
             expect("straddling, before", at, ((gen - 1) << 16) | 1);
             *(unsigned short *)(at + 3) = gen;         /* the upper half of the value */
             expect("straddling, after", at, (gen << 16) | 1);
         }
+        if (rx && !VirtualProtect(mem + boundary[b] - PAGE, PAGE, old, &old)) bad++;
     }
     VirtualFree(mem, 0, MEM_RELEASE);
 }
+
+#ifdef _WIN64
+/* A store rewrites the very next instruction, within a single translated block. */
+static void following_instruction(void)
+{
+    static const unsigned char code[] = {
+        0x89, 0x0d, 1, 0, 0, 0,     /* mov [rip+1], ecx */
+        0xb8, 0, 0, 0, 0,           /* mov eax, imm32 */
+        0xc3
+    };
+    unsigned char *p = VirtualAlloc(NULL, HOST, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    unsigned (*volatile fn)(unsigned) = (void *)p;
+    if (!p) { bad++; return; }
+    memcpy(p, code, sizeof(code));
+    for (unsigned i = 1; i <= 40; i++)
+    {
+        calls++;
+        if (fn(i) != i) { printf("following instruction: stale immediate at %u\n", i); bad++; break; }
+    }
+    VirtualFree(p, 0, MEM_RELEASE);
+}
+#endif
 
 /* code on one page with ordinary writable data on the pages around it: a write to the code cannot
  * be trapped while the data is writable, so the code has to be checked as it runs */
@@ -150,22 +177,33 @@ static DWORD WINAPI worker(void *arg)
     return 0;
 }
 
-static void with_a_thread(void)
+static void with_a_thread(int mixed)
 {
     HANDLE thread;
+    DWORD old;
+    stop = worker_bad = worker_calls = 0;
     shared = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
     put(shared + PAGE + 0x40, 777);
+    if (mixed && !VirtualProtect(shared + 2 * PAGE, PAGE, PAGE_NOACCESS, &old)) { bad++; goto done; }
     thread = CreateThread(NULL, 0, worker, NULL, 0, NULL);
     while (worker_calls < 1000) Sleep(1);
-    for (unsigned gen = 1; gen <= 3000; gen++)
+    for (unsigned gen = 1; gen <= (mixed ? 64 : 3000); gen++)
     {
+        /* Retire the alias while the other thread is validating code on the same host page. */
+        if (mixed && !VirtualProtect(shared + 3 * PAGE, PAGE, gen & 1 ? PAGE_READONLY : PAGE_READWRITE, &old))
+        {
+            bad++;
+            break;
+        }
         put(shared + 0x40, gen);
         expect("with a thread", shared + 0x40, gen);
     }
     stop = 1;
-    WaitForSingleObject(thread, 5000);
+    if (WaitForSingleObject(thread, 5000) != WAIT_OBJECT_0) { puts("with a thread: stalled"); ExitProcess(1); }
+    CloseHandle(thread);
     if (worker_bad) { printf("with a thread: the other thread's code returned a wrong value %ld times\n", worker_bad); bad++; }
     calls += worker_calls;
+done:
     VirtualFree(shared, 0, MEM_RELEASE);
 }
 
@@ -174,9 +212,15 @@ int main(void)
     alone();
     neighbours();
     straddling();
+#ifdef _WIN64
+    following_instruction();
+#endif
     next_to_data();
     data_later();
-    with_a_thread();
+    with_a_thread(0);
+#ifdef _WIN64
+    with_a_thread(1);
+#endif
     if (bad) { printf("code-rewrite-silent: FAIL %ld of %ld calls ran old code\n", bad, calls); return 1; }
     printf("code-rewrite-silent: ok %ld\n", calls);
     return 0;

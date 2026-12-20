@@ -1,0 +1,144 @@
+ntdll: check instructions on mixed pages without repeatedly faulting
+
+Checking writable x64 code every time it runs can cost several signals per
+instruction when another 4K part of its 16K host page is inaccessible. A
+three-instruction loop took 25 ms for 3000 calls instead of 0.006 ms.
+
+Let the ARM64EC translator query a live instruction CRC on this process's
+already cached mixed pages. Check readability and executability, bound the
+read to one 4K piece, and never expose a mapping. Block suspend only while
+pinning and reading. On a miss FEX 0022 uses its usual faultable loads.
+Tests: code-remap.c, code-rewrite-silent.c, precise-pages.c, straddle-fault.c.
+
+diff --git a/include/winternl.h b/include/winternl.h
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -2439,6 +2439,7 @@
+     MemoryWineLoadUnixLibByName,
+     MemoryWineLoadUnixLibByNameWow64,
+     MemoryWineUnloadUnixLib,
++    MemoryFineWineCodeCRC = 0x4657,
+ #endif
+ } MEMORY_INFORMATION_CLASS;
+ 
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -71,6 +71,9 @@
+ # include <mach/thread_state.h>
+ # include <mach/vm_map.h>
+ #undef host_page_size
++# ifdef __aarch64__
++#  include <arm_acle.h>
++# endif
+ #endif
+ 
+ #if defined(HAVE_LINUX_USERFAULTFD_H) && defined(HAVE_LINUX_FS_H) && !defined(__ANDROID__)
+@@ -1006,7 +1009,7 @@
+     return image && (char *)view->base <= (char *)image && (char *)image < (char *)view->base + view->size;
+ }
+ 
+-/* A cached alias is never executable. Only the signal handler uses it, and only for the
++/* A cached alias is never executable. The signal handler and code validator use only
+  * pieces approved at publication. Readers pin the entry without taking virtual_mutex.
+  * Writers hold virtual_mutex, withdraw the key, then drain existing readers before unmapping.
+  * No reader may enter Wine or wait on a lock while pinned. */
+@@ -1015,7 +1018,7 @@
+     ULONG_PTR page;
+     unsigned int readers;
+     BYTE *mapping;
+-    unsigned int readable, writable;
++    unsigned int readable, writable, code;
+ };
+ static struct page_alias aliases[256];
+ static unsigned int alias_count;
+@@ -5337,11 +5340,13 @@
+         discard_alias( slot );
+         if (!(mapping = map_alias( page, host_page_size, write ))) goto refuse;
+         slot->mapping = mapping;
+-        slot->readable = slot->writable = 0;
++        slot->readable = slot->writable = slot->code = 0;
+         for (i = 0; i < host_page_size / page_size; i++)
+         {
+-            int prot = get_unix_prot( get_page_vprot( (void *)(page + i * page_size) ) );
++            BYTE vprot = get_page_vprot( (void *)(page + i * page_size) );
++            int prot = get_unix_prot( vprot );
+             if (prot & PROT_READ) slot->readable |= 1u << i;
++            if ((prot & PROT_READ) && (vprot & VPROT_EXEC)) slot->code |= 1u << i;
+             if (write && (prot & PROT_WRITE)) slot->writable |= 1u << i;
+         }
+         alias_count++;
+@@ -5365,6 +5370,60 @@
+         mutex_unlock( &virtual_mutex );
+     }
+ }
++
++/* FEX's ValidateCode: one x86 instruction on a single readable executable piece.
++ * This is a cache lookup only. Never map memory, expose an alias or touch the caller's
++ * buffer while pinned. Unlike signal handlers, syscalls can be interrupted by suspend. */
++static NTSTATUS query_code_crc( ULONG_PTR addr, ULONG *buffer, SIZE_T len )
++{
++    ULONG_PTR page = addr & ~host_page_mask;
++    struct page_alias *slot;
++    unsigned int mask, size, crc = 0;
++    const BYTE *ptr;
++    sigset_t sigset;
++    NTSTATUS status = STATUS_NOT_FOUND;
++
++    if (host_page_size != 0x4000 || !is_arm64ec()) return STATUS_NOT_SUPPORTED;
++    if (!addr && !buffer && !len) return STATUS_SUCCESS;  /* capability probe */
++    if (!page || !buffer || len != sizeof(*buffer)) return STATUS_INVALID_PARAMETER;
++    __TRY
++    {
++        size = *buffer;
++    }
++    __EXCEPT
++    {
++        return STATUS_ACCESS_VIOLATION;
++    }
++    __ENDTRY
++    if (!size || size > 15 || (addr & page_mask) + size > page_size) return STATUS_INVALID_PARAMETER;
++
++    mask = 1u << ((addr - page) >> page_shift);
++    slot = alias_slot( page );
++    if (__atomic_load_n( &slot->page, __ATOMIC_RELAXED ) != page) return STATUS_NOT_FOUND;
++    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++    if ((ptr = pin_alias( slot, page, mask, FALSE )))
++    {
++        if (slot->code & mask)
++        {
++            ptr += addr - page;
++            while (size--) crc = __crc32b( crc, *ptr++ );
++            status = STATUS_SUCCESS;
++        }
++        __atomic_sub_fetch( &slot->readers, 1, __ATOMIC_SEQ_CST );
++    }
++    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++    if (status) return status;
++    __TRY
++    {
++        *buffer = crc;
++    }
++    __EXCEPT
++    {
++        return STATUS_ACCESS_VIOLATION;
++    }
++    __ENDTRY
++    return STATUS_SUCCESS;
++}
+ #endif
+ 
+ 
+@@ -6883,6 +6942,12 @@
+         case MemoryImageInformation:
+             return get_memory_image_info( process, addr, buffer, len, res_len );
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++        case MemoryFineWineCodeCRC:
++            if (process != GetCurrentProcess()) return STATUS_INVALID_HANDLE;
++            return query_code_crc( (ULONG_PTR)addr, buffer, len );
++#endif
++
+         case MemoryWineLoadUnixLib:
+         case MemoryWineLoadUnixLibWow64:
+             if (len != sizeof(unixlib_handle_t)) return STATUS_INFO_LENGTH_MISMATCH;

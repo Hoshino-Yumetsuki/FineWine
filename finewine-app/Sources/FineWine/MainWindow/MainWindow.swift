@@ -187,15 +187,11 @@ struct MainWindow: View {
         .alert(item: $model.alert) { alert in
             Alert(title: Text(alert.title), message: Text(alert.message), dismissButton: .default(Text(l10n.tr("app.ok"))))
         }
-        // While the manager is open FineWine behaves like a regular app (Dock icon, ⌘-Tab);
-        // with it closed it goes back to being only a menu bar item.
         .onAppear {
-            NSApp.setActivationPolicy(.regular)
             NSApp.activate()
             model.reload()
             takeRequestedSection()
         }
-        .onDisappear { NSApp.setActivationPolicy(.accessory) }
     }
 
     /// Goes to the prefix and section a link or the menu bar asked for, once.

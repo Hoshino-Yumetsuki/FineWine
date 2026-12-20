@@ -23,6 +23,9 @@ public struct Program: Codable, Equatable, Identifiable, Sendable {
     /// For a prefix on a runner runtime: the program's `key` from `runner programs`. When set,
     /// it is started with `--app-key`; else with `--path windowsPath` (runner contract §2A.2).
     public var runnerKey: String?
+    /// A command entered by the user, not a game to hand back to Steam or an installed
+    /// program to merge by executable. Its first argument can be a name on the Windows PATH.
+    public var isCommand = false
 
     public init(id: UUID = UUID(), name: String, windowsPath: String, arguments: [String] = [],
                 workingDirectory: String = "", environment: [EnvironmentVariable] = [],
@@ -53,6 +56,7 @@ public struct Program: Codable, Equatable, Identifiable, Sendable {
         iconPath = try c.decodeIfPresent(String.self, forKey: .iconPath)
         openGLThroughDirect3D9 = try c.decodeIfPresent(Bool.self, forKey: .openGLThroughDirect3D9) ?? false
         runnerKey = try? c.decodeIfPresent(String.self, forKey: .runnerKey)
+        isCommand = try c.decodeIfPresent(Bool.self, forKey: .isCommand) ?? false
     }
 }
 

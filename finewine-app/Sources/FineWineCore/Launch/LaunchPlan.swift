@@ -266,18 +266,21 @@ public struct LaunchPlanner {
         if vulkan.driver == .kosmickrisp, let settings = runtime.kosmicKrispSettingsFolder {
             env[Self.mesaSettingsFolderVariable] = settings.path
         }
-        // KosmicKrisp's pipeline archive (patch 0036) in the prefix, where FineWine can show
-        // and clear it. A KosmicKrisp without the patch ignores the variable.
-        if vulkan.driver == .kosmickrisp, prefix.metadata.settings.metalPipelineArchive {
-            env[Self.pipelineArchiveVariable] = ShaderCaches.kosmicKrispArchiveDirectory(inPrefix: prefix.directory).path
-        }
-        // Mesa's disk cache for KosmicKrisp's compiled shaders (patch 0044) in the prefix, with
-        // room for a large game: in Mesa's shared default folder, at its default 1 GB, one
-        // Unreal Engine game pushes its own shaders out, so every start compiles again. Set
-        // before the settings and the program's variables, so that the user's own still win.
+        // Older drivers interpret zero as their small built-in default, not unlimited.
+        // The prefix and program environment overrides below still take precedence.
         if vulkan.driver == .kosmickrisp {
+            let settings = prefix.metadata.settings
+            let supportsLimits = runtime.supportsShaderCacheLimits
+            let archive = settings.pipelineArchiveLimit
+            if settings.metalPipelineArchive, let gib = archive.gib {
+                env[Self.pipelineArchiveVariable] = ShaderCaches.kosmicKrispArchiveDirectory(inPrefix: prefix.directory).path
+                env[Self.pipelineArchiveSizeVariable] = supportsLimits && archive.unlimited ? "0" : String(gib * 1024)
+            }
+            let mesa = settings.mesaShaderLimit
             env[Self.mesaCacheVariable] = ShaderCaches.mesaDirectory(inPrefix: prefix.directory).path
-            env[Self.mesaCacheSizeVariable] = Self.mesaCacheSize
+            if let gib = mesa.gib {
+                env[Self.mesaCacheSizeVariable] = supportsLimits && mesa.unlimited ? "unlimited" : "\(gib)G"
+            }
         }
         // The lists of what KosmicKrisp builds (patch 0038), for shader preparation and the
         // shared shader lists: only when one of those app-wide switches is on.
@@ -427,11 +430,10 @@ public struct LaunchPlanner {
     public static let vkd3dProtonCacheVariable = "VKD3D_SHADER_CACHE_PATH"
     /// The folder KosmicKrisp keeps its pipeline archive in (a Mac path).
     public static let pipelineArchiveVariable = "FW_KK_PIPELINE_ARCHIVE_DIR"
+    public static let pipelineArchiveSizeVariable = "FW_KK_PIPELINE_ARCHIVE_MAX_MB"
     /// The folder Mesa keeps KosmicKrisp's compiled shaders in (a Mac path), and its limit.
     public static let mesaCacheVariable = "MESA_SHADER_CACHE_DIR"
     public static let mesaCacheSizeVariable = "MESA_SHADER_CACHE_MAX_SIZE"
-    /// Per prefix. Mesa only takes what is used; a game that needs more evicts its oldest.
-    public static let mesaCacheSize = "8G"
     /// Asks Metal for as many compiler threads as it can use, in KosmicKrisp.
     public static let maximumCompilationVariable = "FW_KK_MAX_CONCURRENT_COMPILATION"
     /// The folder Mesa reads its per-game settings from.
@@ -748,14 +750,17 @@ public struct LaunchPlanner {
     /// it starts into that folder: its large allocations with their likely callers, and running
     /// totals with the memory footprint (see `memoryTraceVariable`).
     public func plan(for program: Program, memoryTraceFolder: URL? = nil) throws -> LaunchPlan {
-        var arguments = [program.windowsPath]
-        // What the game needs on its command line (GameFixes.launchArguments), before the
-        // program's own arguments.
-        if prefix.metadata.settings.gameFixes {
-            arguments += GameFixes.launchArguments(forWindowsPath: program.windowsPath)
-                .filter { !program.arguments.contains($0) }
+        var arguments: [String]
+        if program.isCommand {
+            arguments = program.wineCommand
+        } else {
+            arguments = [program.windowsPath]
+            if prefix.metadata.settings.gameFixes {
+                arguments += GameFixes.launchArguments(forWindowsPath: program.windowsPath)
+                    .filter { !program.arguments.contains($0) }
+            }
+            arguments += program.arguments
         }
-        arguments += program.arguments
 
         let windowsDirectory = program.workingDirectory.isEmpty
             ? WindowsPath.directory(program.windowsPath) : program.workingDirectory
@@ -776,17 +781,17 @@ public struct LaunchPlanner {
         } else if program.openGLThroughDirect3D9 {
             notes.append("FineWine: OpenGL through Direct3D 9 is on, but not offered for this program with this runtime; Wine's OpenGL is used")
         }
-        if let standIn = paradoxDowserStandIn(for: program) {
+        if !program.isCommand, let standIn = paradoxDowserStandIn(for: program) {
             arguments.insert(WindowsPath.windowsPath(for: standIn, inPrefix: prefix.directory), at: 0)
             notes.append(ParadoxDowser.note)
         }
-        if let steamID = steamAppID(for: program) {
+        if !program.isCommand, let steamID = steamAppID(for: program) {
             arguments.insert(SteamStandIn.windowsPath, at: 0)
             for name in ["SteamGameId", "SteamAppId"] where env[name] == nil { env[name] = steamID }
         }
         // What the game is known to need (Proton's table). The prefix's and the program's own
         // variables keep the last word; a DLL the user has an override for is left alone.
-        let fixes = gameFixes(for: program)
+        let fixes = program.isCommand ? GameFixes() : gameFixes(for: program)
         for (name, value) in fixes.environment where env[name] == nil { env[name] = value }
         // The dialog answerer clicks the game's Windows message boxes. Shown as Mac alerts
         // (runtime 0103, the macMessageBoxes setting) there is no Windows box for it to find,
@@ -817,7 +822,10 @@ public struct LaunchPlanner {
             }
         }
         // The program's own variables keep the last word, as everywhere else.
-        for (name, value) in gameModeEnvironment(for: program) where env[name] == nil { env[name] = value }
+        if !program.isCommand || prefix.program(id: program.id) != nil {
+            for (name, value) in gameModeEnvironment(for: program) where env[name] == nil { env[name] = value }
+        }
+        if program.isCommand { env["WINEPREFIX"] = prefix.directory.path }
         for (name, value) in dpiAwareEnvironment(for: program) where env[name] == nil { env[name] = value }
         // How much the shader-compile overlay shows: the app-wide choice (Metal HUD window).
         for (name, value) in ShaderOverlay.environment where env[name] == nil { env[name] = value }

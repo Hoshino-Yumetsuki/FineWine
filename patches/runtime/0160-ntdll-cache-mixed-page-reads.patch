@@ -1,0 +1,185 @@
+ntdll: cache mixed-page reads without repeated host faults
+
+Pages spaced 4 MiB apart used to evict one another on every access. Fold
+higher bits into the index, cap aliases at 16 MiB of virtual address space,
+and scan every slot when retiring a large mapping. Report successful read
+sites and guest page numbers as hints only. Check subpage rights on each
+read, pin as in the signal handler and drop the pin before copying out.
+See tests/runtime/code-remap.c.
+
+diff --git a/include/winternl.h b/include/winternl.h
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -2440,6 +2440,7 @@
+     MemoryWineLoadUnixLibByNameWow64,
+     MemoryWineUnloadUnixLib,
+     MemoryFineWineCodeCRC = 0x4657,
++    MemoryFineWineMixedRead = 0x4658,
+ #endif
+ } MEMORY_INFORMATION_CLASS;
+ 
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1020,17 +1020,37 @@
+     BYTE *mapping;
+     unsigned int readable, writable, code;
+ };
+-static struct page_alias aliases[256];
++static struct page_alias aliases[1024];
+ static unsigned int alias_count;
+ 
++/* Shared with FEX 0023. Both tables are advisory: a collision can only send
++ * a load through query_mixed_read(), which checks the actual page and rights. */
++static struct
++{
++    ULONG64 sites[4096];
++    ULONG_PTR pages[ARRAY_SIZE(aliases)];
++} read_hints;
++static BOOL track_mixed_reads;
++
++void virtual_note_mixed_read( ULONG_PTR pc )
++{
++    ULONG64 *word, bit;
++    if (!__atomic_load_n( &track_mixed_reads, __ATOMIC_RELAXED )) return;
++    word = &read_hints.sites[(pc >> 8) & (ARRAY_SIZE(read_hints.sites) - 1)];
++    bit = (ULONG64)1 << ((pc >> 2) & 63);
++    if (!(__atomic_load_n( word, __ATOMIC_RELAXED ) & bit)) __atomic_fetch_or( word, bit, __ATOMIC_RELAXED );
++}
++
+ static struct page_alias *alias_slot( ULONG_PTR page )
+ {
+-    return &aliases[(page / host_page_size) % ARRAY_SIZE(aliases)];
++    ULONG_PTR index = page >> 14;
++    return &aliases[(index ^ (index >> 10)) & (ARRAY_SIZE(aliases) - 1)];
+ }
+ 
+ static void discard_alias( struct page_alias *slot )
+ {
+     if (!slot->mapping) return;
++    __atomic_store_n( &read_hints.pages[slot - aliases], 0, __ATOMIC_RELAXED );
+     __atomic_store_n( &slot->page, 0, __ATOMIC_SEQ_CST );
+     while (__atomic_load_n( &slot->readers, __ATOMIC_SEQ_CST )) __asm__ volatile( "yield" );
+     mach_vm_deallocate( mach_task_self(), (mach_vm_address_t)slot->mapping, host_page_size );
+@@ -1041,12 +1061,16 @@
+ static void invalidate_aliases( const void *addr, size_t size )
+ {
+     ULONG_PTR start = (ULONG_PTR)addr & ~host_page_mask, end = (ULONG_PTR)addr + size, page;
++    BOOL scan;
+     size_t i;
+ 
+     if (!alias_count || !size) return;
+-    for (i = 0; i < ARRAY_SIZE(aliases) && start + i * host_page_size < end; i++)
++    /* A long range can cross a hash boundary. Its first 1024 pages need not
++     * visit every slot, so walk the table instead of truncating the range. */
++    scan = end - start >= ARRAY_SIZE(aliases) * host_page_size;
++    for (i = 0; i < ARRAY_SIZE(aliases) && (scan || start + i * host_page_size < end); i++)
+     {
+-        struct page_alias *slot = alias_slot( start + i * host_page_size );
++        struct page_alias *slot = scan ? &aliases[i] : alias_slot( start + i * host_page_size );
+         page = __atomic_load_n( &slot->page, __ATOMIC_RELAXED );
+         if (page >= start && page < end) discard_alias( slot );
+     }
+@@ -5352,6 +5376,7 @@
+         alias_count++;
+         __atomic_add_fetch( &slot->readers, 1, __ATOMIC_SEQ_CST );
+         __atomic_store_n( &slot->page, page, __ATOMIC_SEQ_CST );
++        __atomic_store_n( &read_hints.pages[slot - aliases], page >> 14, __ATOMIC_RELAXED );
+     }
+     mutex_unlock( &virtual_mutex );
+     return mapping + (addr - page);
+@@ -5371,6 +5396,61 @@
+     }
+ }
+ 
++/* The null-address probe returns the address of the hint table. For actual loads,
++ * use the same pin as the signal handler and copy out only after dropping it.
++ * A miss, including a split load, leaves the faultable instruction to FEX. */
++static NTSTATUS query_mixed_read( ULONG_PTR addr, void *buffer, SIZE_T len )
++{
++    ULONG_PTR page = addr & ~host_page_mask;
++    struct page_alias *slot;
++    unsigned int mask;
++    const BYTE *ptr;
++    ULONG64 value = 0;
++    sigset_t sigset;
++
++    if (host_page_size != 0x4000 || !is_arm64ec()) return STATUS_NOT_SUPPORTED;
++    if (!buffer) return STATUS_INVALID_PARAMETER;
++    if (!addr && len == sizeof(value))
++    {
++        __atomic_store_n( &track_mixed_reads, TRUE, __ATOMIC_RELAXED );
++        value = (ULONG_PTR)&read_hints;
++    }
++    else
++    {
++        if (!page || (len != 1 && len != 2 && len != 4 && len != 8) ||
++            (addr & page_mask) + len > page_size) return STATUS_INVALID_PARAMETER;
++        slot = alias_slot( page );
++        mask = 1u << ((addr - page) >> page_shift);
++        pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
++        if ((ptr = pin_alias( slot, page, mask, FALSE )))
++        {
++            ptr += addr - page;
++            /* One load even for an unaligned address. Preserve acquire loads. */
++            switch (len)
++            {
++            case 1: value = *ptr; break;
++            case 2: memcpy( &value, ptr, 2 ); break;
++            case 4: memcpy( &value, ptr, 4 ); break;
++            case 8: memcpy( &value, ptr, 8 ); break;
++            }
++            __atomic_thread_fence( __ATOMIC_ACQUIRE );
++            __atomic_sub_fetch( &slot->readers, 1, __ATOMIC_SEQ_CST );
++        }
++        pthread_sigmask( SIG_SETMASK, &sigset, NULL );
++        if (!ptr) return STATUS_NOT_FOUND;
++    }
++    __TRY
++    {
++        memcpy( buffer, &value, len );
++    }
++    __EXCEPT
++    {
++        return STATUS_ACCESS_VIOLATION;
++    }
++    __ENDTRY
++    return STATUS_SUCCESS;
++}
++
+ /* FEX's ValidateCode: one x86 instruction on a single readable executable piece.
+  * This is a cache lookup only. Never map memory, expose an alias or touch the caller's
+  * buffer while pinned. Unlike signal handlers, syscalls can be interrupted by suspend. */
+@@ -6946,6 +7026,9 @@
+         case MemoryFineWineCodeCRC:
+             if (process != GetCurrentProcess()) return STATUS_INVALID_HANDLE;
+             return query_code_crc( (ULONG_PTR)addr, buffer, len );
++        case MemoryFineWineMixedRead:
++            if (process != GetCurrentProcess()) return STATUS_INVALID_HANDLE;
++            return query_mixed_read( (ULONG_PTR)addr, buffer, len );
+ #endif
+ 
+         case MemoryWineLoadUnixLib:
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -359,6 +359,7 @@
+ extern BYTE *virtual_begin_locked_access( ULONG_PTR addr, SIZE_T len, BOOL write, EXCEPTION_RECORD *rec,
+                                           struct locked_access *access );
+ extern void virtual_end_locked_access( struct locked_access *access );
++extern void virtual_note_mixed_read( ULONG_PTR pc );
+ #endif
+ extern unsigned int virtual_locked_server_call( void *req_ptr );
+ extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1628,6 +1628,8 @@
+         if (!store) __atomic_thread_fence( __ATOMIC_ACQUIRE );
+     }
+     virtual_end_locked_access( &access );
++    if (ret && !store && op == op_normal && len <= 8 && access.slot)
++        virtual_note_mixed_read( PC_sig(ctx) - sizeof(insn) );
+     return ret;
+ }
+ 

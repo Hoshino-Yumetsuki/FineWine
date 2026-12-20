@@ -40,6 +40,13 @@ final class ShellLinkTests: XCTestCase {
         }
     }
 
+    func testEditableArgumentsPreserveQuotesEmptyValuesAndTrailingSlashes() {
+        let arguments = [#"C:\Program Files\Tool.exe"#, "", "one\ttwo", #"C:\My Files\"#, #"a\"b"#, #"--title="My Game""#, #"\\server\docs\"#]
+        let line = arguments.map(ProgramScanner.quotedArgument).joined(separator: " ")
+        XCTAssertEqual(ProgramScanner.splitArguments(line), arguments)
+        XCTAssertEqual(ProgramScanner.splitArguments(#""c:\two words\\" \"literal\""#), [#"c:\two words\"#, #""literal""#])
+    }
+
     func testSplitArguments() {
         XCTAssertEqual(ProgramScanner.splitArguments(""), [])
         XCTAssertEqual(ProgramScanner.splitArguments("  -a   -b "), ["-a", "-b"])

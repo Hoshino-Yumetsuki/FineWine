@@ -39,6 +39,7 @@
 "donate.title" = "Wine を支援";
 "donate.msg" = "FineWine は、ボランティアと貢献者のコミュニティが開発している Wine をもとに作られています。寄付は Wine の開発を支えています。FineWine を役立てていただけているなら、Wine プロジェクトへの寄付をご検討ください。寄付は FineWine ではなく Wine に届きます。\n\n次のページがデフォルトのブラウザで開きます:\n%@";
 "donate.open_btn" = "寄付ページを開く";
+"menu.quit" = "FineWine を終了";
 "menu.quit_help" = "FineWine を終了します。実行中のアプリがある場合は確認後に終了されます。";
 "menu.shut_down" = "シャットダウン";
 "menu.upscaling_on_help" = "MetalFX アップスケールはオンです。クリックすると実行中のプログラムでオフにします。";
@@ -342,6 +343,16 @@
 "config.add_override" = "オーバーライドを追加";
 "config.env_card" = "環境変数";
 "config.env_footnote" = "このプレフィックス内の全プログラムに設定されます。";
+"command.title" = "ファイル名を指定して実行";
+"command.detail" = "プレフィックスに適用済みの設定でプログラム、フォルダ、文書、URL を開きます。";
+"command.line" = "名前";
+"command.browse" = "参照…";
+"command.log" = "今回の実行の Wine ログを保存";
+"command.channels" = "追加の Wine ログチャンネル";
+"command.file" = "ログファイル";
+"command.save" = "アプリ一覧に保存…";
+"command.invalid" = "有効な Windows コマンドを入力してください。空白を含むパスは半角の二重引用符で囲んでください。";
+"command.reserved" = "FineWine は選択したプレフィックスに合わせて %@ を設定します。アプリごとには変更できません。";
 "config.debug_card" = "デバッグ";
 "config.debug_footnote" = "Wine デバッグチャンネル (WINEDEBUG)。「-all」は完全非表示で最速、「err+all」はエラーを記録します。";
 "config.streamline_log_title" = "DLSS レイヤー（NVIDIA Streamline）のログを記録";
@@ -861,6 +872,14 @@
 "config.skip_unreal_setup_title" = "Unreal Engine のシェーダー準備を省く";
 "config.skip_unreal_setup_desc" = "Unreal Engine のゲームは最初にすべてのシェーダーをコンパイルせずに起動します（「Setup in progress」）。早く起動しますが、各シェーダーを初めて使うときにコンパイルするため、プレイ中にカクつきます。";
 "shadercache.card" = "コンパイル済みシェーダー";
+"shadercache.archive_limit" = "Metal パイプラインアーカイブの上限";
+"shadercache.mesa_limit" = "Mesa シェーダーキャッシュの上限";
+"shadercache.presets" = "プリセットを選択";
+"shadercache.unlimited" = "無制限";
+"shadercache.limits" = "整数を入力するかプリセットを選択します。上限はそれぞれプログラムの再起動後に適用されます。無制限にするとディスクの空き容量がなくなる場合があります。";
+"shadercache.legacy" = "このランタイムでは容量を直接入力します。Metal アーカイブのファイル数にも制限がある場合があります。";
+"shadercache.shared_running" = "共有キャッシュを消去するには、すべてのプレフィックスのプログラムを終了してください。";
+"validation.shader_cache_limit" = "各シェーダーキャッシュに 1〜%@ GiB の整数を入力してください。";
 "shadercache.footnote" = "キャッシュを削除しても失うのは時間だけです。次にゲームが必要としたときに再コンパイルされます。";
 "shadercache.none" = "このプレフィックスにはまだコンパイル済みシェーダーがありません。";
 "shadercache.shared_header" = "ほかのプレフィックスと共有";
@@ -1399,7 +1418,7 @@
 "env_known.FINEWINE_MAC_DROPDOWNS" = "0 にすると、ドロップダウンリストを Mac のメニューではなく Windows の形で表示します。";
 "env_known.FINEWINE_AUDIO_FOLLOW_OUTPUT" = "0 にすると、Mac の出力先が変わってもサウンドを元の装置に残します。";
 "env_known.FINEWINE_GAME_PRESENCE" = "0 にすると、プレイ中のゲームを Discord に表示しません。";
-"env_known.MESA_SHADER_CACHE_MAX_SIZE" = "プレフィックスごとの KosmicKrisp シェーダーキャッシュの上限（既定 8G）。大きなゲームが起動のたびにシェーダーをコンパイルする場合は増やしてください。";
+"env_known.MESA_SHADER_CACHE_MAX_SIZE" = "プレフィックスごとの KosmicKrisp シェーダーキャッシュの上限（既定 16G）。大きなゲームが起動のたびにシェーダーをコンパイルする場合は増やしてください。";
 "env_known.FINEWINE_PRECISE_PAGES" = "0 にすると、プログラムのイメージ内の Windows の 4 KB アクセス禁止部分を Mac の 16 KB ページ上で守らなくなります（Silver Palace などの保護機構に必要です）。";
 
 /* Settings > About (AboutSettings.swift) */

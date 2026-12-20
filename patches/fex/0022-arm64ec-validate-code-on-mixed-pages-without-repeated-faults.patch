@@ -1,0 +1,201 @@
+ARM64EC: avoid repeated faults checking code on mixed pages (FineWine)
+
+Local patch. FEX does not accept AI-written code: do not send upstream.
+
+A tiny writable x64 function next to a no-access page spent most of its
+time in the signal handler checking its own bytes. Probe once per page
+while compiling. For a hit, ask runtime 0158 for each instruction's current
+CRC. A miss still takes the original loads. Preserve all live state, including
+flags; do not specialize persistent code or change guest page permissions.
+A neighbouring protection change can change which path is useful.
+
+Tests: code-remap.c and code-rewrite-silent.c in default and full SMC modes,
+including live flags, cache eviction and concurrent protection changes.
+
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -531,6 +531,12 @@
+   bool HasCustomIR {};
+ 
+   bool WantsDiskCachePatching = DiskCache.IsReadingDiskCache() || DiskCache.IsWritingDiskCache();
++#ifdef ARCHITECTURE_arm64ec
++  const auto QueryCRC = Thread->CurrentFrame->Pointers.QueryCodeCRC;
++  const bool ProbePages = QueryCRC && !WantsDiskCachePatching && !CodeCache.IsGeneratingCache && !CodeCache.EnableCodeCacheValidation;
++  uint64_t ProbedPage = ~0ULL;
++  bool HasAlias = false;
++#endif
+ 
+   if (HasCustomIRHandlers.load(std::memory_order_relaxed)) {
+     std::shared_lock lk(CustomIRMutex);
+@@ -651,7 +657,20 @@
+           auto CRC = WantsDiskCachePatching ?
+                        Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, SMCCheckSize) :
+                        Thread->OpDispatcher->Constant(Value);
+-          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, SMCCheckSize);
++          bool MixedPage = false;
++#ifdef ARCHITECTURE_arm64ec
++          // A permitted decoder read on a locked host page populates Wine's alias cache.
++          // Probe once per guest page, never baking the mapping or its contents into the JIT.
++          if (ProbePages && (InstAddress & ~Utils::FEX_PAGE_MASK) + SMCCheckSize <= Utils::FEX_PAGE_SIZE) {
++            const auto Page = InstAddress & Utils::FEX_PAGE_MASK;
++            if (ProbedPage != Page) {
++              ProbedPage = Page;
++              HasAlias = QueryCRC(InstAddress, SMCCheckSize) != 0;
++            }
++            MixedPage = HasAlias;
++          }
++#endif
++          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, SMCCheckSize, MixedPage);
+ 
+           auto InvalidateCodeCond = Thread->OpDispatcher->CondJump(CodeChanged);
+ 
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -350,6 +350,23 @@
+   const auto Dst = GetReg(Node);
+   const auto CRC32Reg = GetReg(Op->crc);
+ 
++#ifdef ARCHITECTURE_arm64ec
++  ARMEmitter::ForwardLabel Compare;
++  if (Op->MixedPage) {
++    PushDynamicRegs(TMP4);
++    SpillStaticRegs(TMP4);
++    mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, Base);
++    LoadConstant(ARMEmitter::Size::i32Bit, ARMEmitter::Reg::r1, len);
++    ldr(ARMEmitter::XReg::x2, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.QueryCodeCRC));
++    blr(ARMEmitter::Reg::r2);
++    mov(ARMEmitter::Size::i64Bit, TMP1, ARMEmitter::Reg::r0);
++    FillStaticRegs();
++    PopDynamicRegs();
++    // On eviction or reprotection use the original faultable loads, at their original PC.
++    cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, &Compare);
++  }
++#endif
++
+   // Changes to TMP1
+   auto WorkingReg = ARMEmitter::XReg::zr;
+   auto BaseReg = TMP2;
+@@ -384,6 +401,11 @@
+     WorkingReg = TMP1;
+   }
+ 
++#ifdef ARCHITECTURE_arm64ec
++  if (Op->MixedPage) {
++    BindOrRestart(&Compare);
++  }
++#endif
+   sub(ARMEmitter::Size::i32Bit, Dst, TMP1, CRC32Reg);
+ 
+   ARMEmitter::ForwardLabel End;
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -195,7 +195,7 @@
+         "HasSideEffects": true
+       },
+ 
+-      "GPR = ValidateCode GPR:$crc, GPR:$Address, u8:$CodeLength": {
++      "GPR = ValidateCode GPR:$crc, GPR:$Address, u8:$CodeLength, i1:$MixedPage": {
+         "HasSideEffects": true,
+         "HasDest": true,
+         "DestSize": "OpSize::i64Bit"
+diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
+--- a/FEXCore/include/FEXCore/Core/CoreState.h
++++ b/FEXCore/include/FEXCore/Core/CoreState.h
+@@ -434,6 +434,10 @@
+ 
+   // Copy of process-wide named vector constants data.
+   alignas(16) uint64_t NamedVectorConstants[FEXCore::IR::NamedVectorConstant::NAMED_VECTOR_CONST_POOL_MAX][2];
++#ifdef ARCHITECTURE_arm64ec
++  // Nonzero high word on success; low word is the live instruction CRC.
++  uint64_t (*QueryCodeCRC)(uint64_t Address, uint32_t Length) {};
++#endif
+ };
+ 
+ // Each guest JIT frame has one of these
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -740,6 +740,16 @@
+   Exception::LoadStateFromECContext(Thread, *Context);
+ }
+ 
++static bool HasCodeCRC;
++
++static uint64_t QueryCodeCRC(uint64_t Address, uint32_t Length) {
++  ULONG CRC = Length;
++  if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<const void*>(Address), MemoryFineWineCodeCRC, &CRC, sizeof(CRC), nullptr)) {
++    return 0;
++  }
++  return (1ULL << 32) | CRC;
++}
++
+ NTSTATUS ProcessInit() {
+   if (!InitSyscalls()) {
+     return STATUS_NOT_SUPPORTED;
+@@ -765,6 +775,7 @@
+   const auto NtDll = GetModuleHandleW(L"ntdll.dll");
+   // FineWine: the first name stays when a prefix hides Wine's own exports from programs.
+   const bool IsWine = GetProcAddress(NtDll, "__finewine_get_version") || GetProcAddress(NtDll, "wine_get_version");
++  HasCodeCRC = IsWine && !NtQueryVirtualMemory(NtCurrentProcess(), nullptr, MemoryFineWineCodeCRC, nullptr, 0, nullptr);
+   // FineWine: FEX_EAGERCOMMIT=1 turns off committing emulator memory a piece at a time (the
+   // lookup tables, the allocator's pages, call-return stacks and compile buffers), to rule it in
+   // or out when something misbehaves.
+@@ -1307,6 +1318,7 @@
+ 
+   FEX::Windows::CallRetStack::InitializeThread(Thread);
+   Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
++  Thread->CurrentFrame->Pointers.QueryCodeCRC = HasCodeCRC ? QueryCodeCRC : nullptr;
+   Thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);
+   CPUArea.StateFrame() = Thread->CurrentFrame;
+ 
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -89,9 +89,18 @@
+ 
+   const FEXCore::IntervalList<uint64_t>::Interval Interval {AlignedBase, AlignedBase + AlignedSize};
+   const bool HasExec = ProtHasExec(Prot);
++  // A protection change can lock or reopen a neighbouring instruction's host page.
++  // Retire its choice of validation path, but update permissions only for Interval.
++  auto Affected = Interval;
++#ifdef ARCHITECTURE_arm64ec
++  if (InlineSMC) {
++    Affected.Offset &= ~0x3fffULL;
++    Affected.End = (Affected.End + 0x3fff) & ~0x3fffULL;
++  }
++#endif
+   if (!HasExec) {
+     std::shared_lock Lock(IntervalsLock);
+-    if (!DEPDisabled && !XIntervals.Intersect(Interval)) {
++    if (!DEPDisabled && !XIntervals.Intersect(Interval) && !RWXIntervals.Intersect(Affected)) {
+       return;
+     }
+   }
+@@ -119,11 +128,11 @@
+       DEPPromotedIntervals.Remove(Interval);
+     }
+ 
+-    return WasExec || EffectiveExec;
++    return WasExec || EffectiveExec || RWXIntervals.Intersect(Affected);
+   }();
+ 
+   if (NeedsInvalidate) {
+-    InvalidateIntervalInternalLocked(AlignedBase, AlignedSize);
++    InvalidateIntervalInternalLocked(Affected.Offset, Affected.End - Affected.Offset);
+   }
+ }
+ 
+diff --git a/Source/Windows/include/winternl.h b/Source/Windows/include/winternl.h
+--- a/Source/Windows/include/winternl.h
++++ b/Source/Windows/include/winternl.h
+@@ -483,6 +483,7 @@
+   MemoryWineUnloadUnixLib,
+ #endif
+   MemoryFexStatsShm = 2000,
++  MemoryFineWineCodeCRC = 0x4657,
+ } MEMORY_INFORMATION_CLASS;
+ 
+ #define SystemEmulationBasicInformation (SYSTEM_INFORMATION_CLASS)62

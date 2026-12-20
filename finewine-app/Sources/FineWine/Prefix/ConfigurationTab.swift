@@ -51,12 +51,12 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
     private var keys: [String] {
         switch self {
         case .general: return ["app.default", "app.none", "config.build_number_detail", "config.build_number_label", "config.nonunicode_detail", "config.nonunicode_label", "config.runtime_label", "config.runtime_upgrade_ask_again", "config.runtime_upgrade_off_detail", "config.runtime_upgrade_off_label", "config.win_version_label", "config.windows_card", "profile.card", "profile.card_footnote", "profile.delete", "profile.detach", "profile.export", "profile.import", "profile.label", "profile.manage", "profile.no_profiles", "profile.none", "profile.rename", "profile.save_new", "profile.update"]
-        case .graphics: return ["config.auto_dpi_desc_normal", "config.auto_dpi_desc_retina", "config.auto_dpi_title", "config.d3d12_label", "config.d3d9_label", "config.direct3d_label", "config.dlss_metalfx_dxmt_desc", "config.dlss_metalfx_general_desc", "config.dlss_metalfx_title", "config.fullscreen_detail", "config.fullscreen_label", "config.game_fixes_desc", "config.game_fixes_title", "config.game_mode_desc", "config.game_mode_title", "config.graphics_card", "config.height_label", "config.hide_wine_desc", "config.hide_wine_title", "config.hoyoverse_steam_desc", "config.hoyoverse_steam_title", "config.metal_hud_desc", "config.metal_hud_title", "config.metalfx_upscale_desc", "config.metalfx_upscale_title", "config.native_display_mode_desc", "config.native_display_mode_title", "config.pipeline_archive_desc", "config.pipeline_archive_title", "config.render_size_desc", "config.render_size_title", "config.report_nvidia_desc", "config.report_nvidia_title", "config.restore_gamma_desc", "config.restore_gamma_title", "config.retina_desc", "config.retina_title", "config.rounded_windows_desc", "config.rounded_windows_title", "config.screen_dpi_detail", "config.screen_dpi_label", "config.skip_unreal_setup_desc", "config.skip_unreal_setup_title", "config.star_rail_desc", "config.star_rail_title", "config.start_wine_ahead_desc", "config.start_wine_ahead_title", "config.trust_finewine_nvngx_desc", "config.trust_finewine_nvngx_title", "config.tune_compile_desc", "config.tune_compile_title", "config.virtual_desktop_desc", "config.virtual_desktop_title", "config.vulkan_driver_detail", "config.vulkan_driver_label", "config.width_label", "shadercache.card", "shadercache.clear", "shadercache.clear_all", "shadercache.clear_all_message", "shadercache.clear_all_title", "shadercache.footnote", "shadercache.none", "shadercache.running", "shadercache.shared_header", "shadercache.show", "shadercache.total"]
+        case .graphics: return ["config.auto_dpi_desc_normal", "config.auto_dpi_desc_retina", "config.auto_dpi_title", "config.d3d12_label", "config.d3d9_label", "config.direct3d_label", "config.dlss_metalfx_dxmt_desc", "config.dlss_metalfx_general_desc", "config.dlss_metalfx_title", "config.fullscreen_detail", "config.fullscreen_label", "config.game_fixes_desc", "config.game_fixes_title", "config.game_mode_desc", "config.game_mode_title", "config.graphics_card", "config.height_label", "config.hide_wine_desc", "config.hide_wine_title", "config.hoyoverse_steam_desc", "config.hoyoverse_steam_title", "config.metal_hud_desc", "config.metal_hud_title", "config.metalfx_upscale_desc", "config.metalfx_upscale_title", "config.native_display_mode_desc", "config.native_display_mode_title", "config.pipeline_archive_desc", "config.pipeline_archive_title", "config.render_size_desc", "config.render_size_title", "config.report_nvidia_desc", "config.report_nvidia_title", "config.restore_gamma_desc", "config.restore_gamma_title", "config.retina_desc", "config.retina_title", "config.rounded_windows_desc", "config.rounded_windows_title", "config.screen_dpi_detail", "config.screen_dpi_label", "config.skip_unreal_setup_desc", "config.skip_unreal_setup_title", "config.star_rail_desc", "config.star_rail_title", "config.start_wine_ahead_desc", "config.start_wine_ahead_title", "config.trust_finewine_nvngx_desc", "config.trust_finewine_nvngx_title", "config.tune_compile_desc", "config.tune_compile_title", "config.virtual_desktop_desc", "config.virtual_desktop_title", "config.vulkan_driver_detail", "config.vulkan_driver_label", "config.width_label", "shadercache.card", "shadercache.limits", "shadercache.legacy", "shadercache.archive_limit", "shadercache.mesa_limit", "shadercache.presets", "shadercache.unlimited", "shadercache.clear", "shadercache.clear_all", "shadercache.clear_all_message", "shadercache.clear_all_title", "shadercache.footnote", "shadercache.none", "shadercache.running", "shadercache.shared_header", "shadercache.show", "shadercache.total"]
         case .performance: return ["config.audio_period_desc", "config.audio_period_title", "config.compact_records_desc", "config.compact_records_title", "config.fast_x87_desc", "config.fast_x87_title", "config.hide_hypervisor_desc", "config.hide_hypervisor_title", "config.perf_card", "config.sync_detail", "config.sync_label", "config.zero_pages_desc", "config.zero_pages_title"]
         case .appearance: return ["config.appearance_card", "config.appearance_footnote", "config.live_controls_desc", "config.live_controls_title", "config.mac_appearance_desc", "config.mac_appearance_title", "config.mac_file_dialogs_desc", "config.mac_file_dialogs_title", "config.mac_font_desc", "config.mac_font_title", "config.mac_icons_desc", "config.mac_icons_title", "config.mac_menu_bar_desc", "config.mac_menu_bar_title", "config.mac_menus_desc", "config.mac_menus_title", "config.mac_message_boxes_desc", "config.mac_message_boxes_title", "config.mac_pickers_desc", "config.mac_pickers_title", "config.mac_progress_desc", "config.mac_progress_title", "config.mac_shell_desc", "config.mac_shell_title", "config.native_troubleshooting_desc", "config.native_troubleshooting_title"]
         case .folders: return ["config.folder_keep_desc", "config.folder_keep_title", "config.folders_card", "config.folders_footnote"]
         case .input: return ["config.ds_bluetooth_desc", "config.ds_bluetooth_title", "config.ds_ds4_desc", "config.ds_ds4_title", "config.ds_edge_desc", "config.ds_edge_title", "config.ds_rumble_improved_desc", "config.ds_rumble_improved_title", "config.ds_trigger_l2_label", "config.ds_trigger_r2_label", "config.ds_trigger_replace_desc", "config.ds_trigger_replace_title", "config.ds_xinput_detail", "config.ds_xinput_label", "config.ds_xinput_pad_note", "config.dualsense_card", "config.dualsense_footnote", "config.keyboard_card", "config.left_opt_alt", "config.raw_mouse_desc", "config.raw_mouse_title", "config.right_opt_alt"]
-        case .advanced: return ["config.add_override", "config.dll_overrides_card", "config.dll_overrides_footnote", "config.env_card", "config.env_footnote", "config.order_label", "config.remove_override"]
+        case .advanced: return ["config.add_override", "config.dll_overrides_card", "config.dll_overrides_footnote", "config.env_card", "config.env_footnote", "config.order_label", "config.remove_override", "command.title", "command.detail"]
         case .diagnostics: return ["config.debug_card", "config.debug_footnote", "config.debug_logging_desc", "config.debug_logging_title", "config.hang_capture", "config.hang_card", "config.hang_desc", "config.hang_footnote", "config.hang_show", "config.streamline_log_desc", "config.streamline_log_title"]
         }
     }
@@ -78,6 +78,7 @@ struct ConfigurationTab: View {
     /// The toolbar's search text: it narrows the categories to those with a matching setting.
     let search: String
     @State private var category: ConfigCategory = .general
+    @State private var showingRunCommand = false
     @State private var draft: PrefixSettings
     @State private var runtimeID: String?
     /// The profile the prefix uses once applied (`PrefixMetadata.profileID`).
@@ -533,7 +534,9 @@ struct ConfigurationTab: View {
 
             ShaderOverlayCard(showsScope: true)
 
-            ShaderCacheCard(prefix: prefix)
+            ShaderCacheCard(prefix: prefix, settings: $draft,
+                            supportsLimits: selectedRuntime?.supportsShaderCacheLimits == true)
+                .id(prefix.id)
             }
 
             if category == .performance {
@@ -728,6 +731,19 @@ struct ConfigurationTab: View {
                 EnvironmentEditor(variables: $draft.environment)
             }
 
+            HStack(spacing: 12) {
+                Image(systemName: "play.rectangle").foregroundStyle(Look.accent)
+                Text(l10n.tr("command.detail"))
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button(l10n.tr("command.title") + "…") { showingRunCommand = true }
+                    .fwButton().fixedSize()
+            }
+            .glassCard()
+            .sheet(isPresented: $showingRunCommand) {
+                RunCommandSheet(prefixID: prefix.id)
+            }
             }
 
             if category == .diagnostics {
@@ -955,11 +971,47 @@ private func renderSizeLabel(_ percent: Int) -> String {
 }
 
 
+private struct ShaderCacheLimitRow: View {
+    let label: String
+    @Binding var limit: ShaderCacheLimit
+    let supportsLimits: Bool
+
+    var body: some View {
+        Row(label: label) {
+            HStack(spacing: 6) {
+                TextField(label, text: Binding(get: { limit.input }, set: {
+                    limit.input = $0
+                    limit.unlimited = false
+                }))
+                .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing).frame(width: 80)
+                .disabled(supportsLimits && limit.unlimited)
+                Text("GiB").foregroundStyle(.secondary)
+                if supportsLimits {
+                    Menu {
+                        ForEach([1, 2, 4, 8, 16, 32, 64, 128, 256], id: \.self) { size in
+                            Button("\(size) GiB") { limit = ShaderCacheLimit(gib: size) }
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down.circle")
+                    }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                    .accessibilityLabel(tr("shadercache.presets")).help(tr("shadercache.presets"))
+                    Toggle(tr("shadercache.unlimited"), isOn: $limit.unlimited)
+                        .toggleStyle(.checkbox).disabled(limit.gib == nil && !limit.unlimited)
+                }
+            }
+        }
+    }
+}
+
 /// The compiled shaders kept for a prefix, with their sizes, and a way to remove them.
 struct ShaderCacheCard: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var l10n = LanguageManager.shared
     let prefix: Prefix
+    @Binding var settings: PrefixSettings
+    let supportsLimits: Bool
+    @State private var refresh = 0
     @State private var entries: [ShaderCaches.Entry]?
     @State private var busy = false
     @State private var confirmShared = false
@@ -970,12 +1022,31 @@ struct ShaderCacheCard: View {
 
     private func name(_ kind: ShaderCaches.Kind) -> String { l10n.tr("shadercache.kind.\(kind.rawValue)") }
 
-    private func reload() async {
-        entries = await model.shaderCacheEntries(for: prefix)
+    private func clear(includingShared: Bool) {
+        busy = true
+        Task {
+            await model.clearShaderCaches(for: prefix, includingShared: includingShared)
+            busy = false
+            refresh += 1
+        }
     }
 
     var body: some View {
         Card(title: l10n.tr("shadercache.card"), symbol: "cpu", footnote: l10n.tr("shadercache.footnote")) {
+            if settings.vulkanDriver == .kosmickrisp || settings.pipelineArchiveLimit.gib == nil || settings.mesaShaderLimit.gib == nil {
+                ShaderCacheLimitRow(label: l10n.tr("shadercache.archive_limit"), limit: $settings.pipelineArchiveLimit,
+                                    supportsLimits: supportsLimits)
+                    .disabled(!settings.metalPipelineArchive && settings.pipelineArchiveLimit.gib != nil)
+                ShaderCacheLimitRow(label: l10n.tr("shadercache.mesa_limit"), limit: $settings.mesaShaderLimit,
+                                    supportsLimits: supportsLimits)
+                if settings.pipelineArchiveLimit.gib == nil || settings.mesaShaderLimit.gib == nil {
+                    Text(l10n.tr("validation.shader_cache_limit", String(ShaderCacheLimit.maximumGiB)))
+                        .font(.footnote).foregroundStyle(.orange)
+                }
+                Text(l10n.tr(supportsLimits ? "shadercache.limits" : "shadercache.legacy"))
+                    .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Divider()
+            }
             if let entries {
                 if entries.isEmpty {
                     Text(l10n.tr("shadercache.none")).foregroundStyle(.secondary)
@@ -991,25 +1062,37 @@ struct ShaderCacheCard: View {
                     Text(l10n.tr("shadercache.total", size(own.reduce(0) { $0 + $1.bytes })))
                         .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                     Spacer()
-                    Button(l10n.tr("shadercache.clear")) {
-                        Task { busy = true; await model.clearShaderCaches(for: prefix, includingShared: false); await reload(); busy = false }
+                    Button { refresh += 1 } label: {
+                        Image(systemName: "arrow.clockwise")
                     }
-                    .fwButton().disabled(own.isEmpty || busy || model.isRunning(prefix))
+                    .fwButton().disabled(busy).help(l10n.tr("runtime_dl.refresh"))
+                    .accessibilityLabel(l10n.tr("runtime_dl.refresh"))
+                    Button(l10n.tr("shadercache.clear")) { clear(includingShared: false) }
+                        .fwButton().disabled(own.isEmpty || busy || model.isRunning(prefix))
                     Button(l10n.tr("shadercache.clear_all")) { confirmShared = true }
-                        .fwButton().disabled(entries.isEmpty || busy || model.isRunning(prefix))
+                        .fwButton().disabled(shared.isEmpty || busy || model.hasRunningPrograms)
                 }
-                if model.isRunning(prefix) {
-                    Label(l10n.tr("shadercache.running"), systemImage: "info.circle")
+                if model.isRunning(prefix) || (!shared.isEmpty && model.hasRunningPrograms) {
+                    Label(l10n.tr(model.isRunning(prefix) ? "shadercache.running" : "shadercache.shared_running"), systemImage: "info.circle")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             } else {
                 ProgressView().controlSize(.small)
             }
         }
-        .task(id: prefix.id) { await reload() }
+        .task(id: [refresh, model.isRunning(prefix) ? 1 : 0, busy ? 1 : 0]) {
+            guard !busy else { return }
+            repeat {
+                let updated = await model.shaderCacheEntries(for: prefix)
+                guard !Task.isCancelled else { return }
+                entries = updated
+                guard model.isRunning(prefix) else { return }
+                try? await Task.sleep(for: .seconds(15))
+            } while !Task.isCancelled
+        }
         .confirmationDialog(l10n.tr("shadercache.clear_all_title"), isPresented: $confirmShared) {
             Button(l10n.tr("shadercache.clear_all"), role: .destructive) {
-                Task { busy = true; await model.clearShaderCaches(for: prefix, includingShared: true); await reload(); busy = false }
+                clear(includingShared: true)
             }
         } message: {
             Text(l10n.tr("shadercache.clear_all_message"))

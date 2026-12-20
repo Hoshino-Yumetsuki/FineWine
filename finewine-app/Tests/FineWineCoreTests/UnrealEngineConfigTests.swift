@@ -130,6 +130,9 @@ final class ShaderCacheEntriesTests: XCTestCase {
         let mesa = ShaderCaches.mesaDirectory(inPrefix: prefixDir).appendingPathComponent("mesa_shader_cache/00")
         try fm.createDirectory(at: mesa, withIntermediateDirectories: true)
         try Data(count: 3000).write(to: mesa.appendingPathComponent("entry"))
+        let vkd3d = ShaderCaches.vkd3dProtonDirectory(inPrefix: prefixDir)
+        try fm.createDirectory(at: vkd3d, withIntermediateDirectories: true)
+        try Data(count: 8500).write(to: vkd3d.appendingPathComponent("vkd3d-proton.游戏.exe.cache.write"))
         let dxmt = system.appendingPathComponent("dxmt/MGSDelta-Win64-Shipping.exe/com.apple.metal")
         try fm.createDirectory(at: dxmt, withIntermediateDirectories: true)
         try Data(count: 9000).write(to: dxmt.appendingPathComponent("libraries.data"))
@@ -141,7 +144,7 @@ final class ShaderCacheEntriesTests: XCTestCase {
         prefix.metadata.programs = [Program(name: "MGS", windowsPath: WindowsPath.windowsPath(for: game.launcher, inPrefix: prefixDir))]
         let caches = ShaderCaches(systemCacheDirectory: system)
         let entries = caches.entries(for: prefix)
-        XCTAssertEqual(Set(entries.map(\.kind)), Set<ShaderCaches.Kind>([.kosmicKrispArchive, .kosmicKrispShaders, .dxmt, .metal]))
+        XCTAssertEqual(Set(entries.map(\.kind)), Set<ShaderCaches.Kind>([.kosmicKrispArchive, .kosmicKrispShaders, .vkd3dProton, .dxmt, .metal]))
         XCTAssertTrue(entries.allSatisfy { $0.bytes > 0 })
         XCTAssertEqual(entries.filter(\.shared).map(\.kind), [.metal])
 
@@ -150,5 +153,9 @@ final class ShaderCacheEntriesTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: ShaderCaches.mesaDirectory(inPrefix: prefixDir).path))
         XCTAssertFalse(fm.fileExists(atPath: dxmt.deletingLastPathComponent().path))
         XCTAssertTrue(fm.fileExists(atPath: shared.path))
+        XCTAssertFalse(fm.fileExists(atPath: vkd3d.path))
+        XCTAssertEqual(caches.entries(for: prefix).map(\.kind), [.metal])
+        caches.clear(for: prefix, includingShared: true)
+        XCTAssertTrue(caches.entries(for: prefix).isEmpty)
     }
 }

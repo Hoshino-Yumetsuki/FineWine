@@ -1,0 +1,474 @@
+Subject: [PATCH] vkd3d: use Unicode paths for the shader cache
+
+GetEnvironmentVariableA replaces characters outside the active ANSI code page
+before the archive can open. Keep the directory and executable name in UTF-16 through creation, mapping, and merging on Windows.
+
+diff --git a/include/private/vkd3d_file_utils.h b/include/private/vkd3d_file_utils.h
+index 013ac1d..726626c 100644
+--- a/include/private/vkd3d_file_utils.h
++++ b/include/private/vkd3d_file_utils.h
+@@ -23,6 +23,14 @@
+ #include <stdio.h>
+ #include <stdbool.h>
+ 
++#ifdef _WIN32
++typedef wchar_t vkd3d_path_char;
++#define VKD3D_PATH_DEBUG(path) debugstr_w(path)
++#else
++typedef char vkd3d_path_char;
++#define VKD3D_PATH_DEBUG(path) (path)
++#endif
++
+ struct vkd3d_memory_mapped_file
+ {
+     void *mapped;
+@@ -31,12 +39,12 @@ struct vkd3d_memory_mapped_file
+ 
+ /* On failure, ensures the struct is cleared to zero.
+  * A reference to the file is kept through the memory mapping. */
+-bool vkd3d_file_map_read_only(const char *path, struct vkd3d_memory_mapped_file *file);
++bool vkd3d_file_map_read_only(const vkd3d_path_char *path, struct vkd3d_memory_mapped_file *file);
+ /* Clears out file on unmap. */
+ void vkd3d_file_unmap(struct vkd3d_memory_mapped_file *file);
+-bool vkd3d_file_rename_overwrite(const char *from_path, const char *to_path);
+-bool vkd3d_file_rename_no_replace(const char *from_path, const char *to_path);
+-bool vkd3d_file_delete(const char *path);
+-FILE *vkd3d_file_open_exclusive_write(const char *path);
++bool vkd3d_file_rename_overwrite(const vkd3d_path_char *from_path, const vkd3d_path_char *to_path);
++bool vkd3d_file_rename_no_replace(const vkd3d_path_char *from_path, const vkd3d_path_char *to_path);
++bool vkd3d_file_delete(const vkd3d_path_char *path);
++FILE *vkd3d_file_open_exclusive_write(const vkd3d_path_char *path);
+ 
+ #endif
+diff --git a/libs/vkd3d-common/file_utils.c b/libs/vkd3d-common/file_utils.c
+index 2eb31fd..42ca3ec 100644
+--- a/libs/vkd3d-common/file_utils.c
++++ b/libs/vkd3d-common/file_utils.c
+@@ -35,18 +35,18 @@
+ #include <sys/stat.h>
+ #include <stdio.h>
+ 
+-bool vkd3d_file_rename_overwrite(const char *from_path, const char *to_path)
++bool vkd3d_file_rename_overwrite(const vkd3d_path_char *from_path, const vkd3d_path_char *to_path)
+ {
+ #ifdef _WIN32
+     DWORD code = ERROR_SUCCESS;
+ 
+-    if (!MoveFileA(from_path, to_path))
++    if (!MoveFileW(from_path, to_path))
+     {
+         code = GetLastError();
+         if (code == ERROR_ALREADY_EXISTS)
+         {
+             code = ERROR_SUCCESS;
+-            if (!ReplaceFileA(to_path, from_path, NULL, 0, NULL, NULL))
++            if (!ReplaceFileW(to_path, from_path, NULL, 0, NULL, NULL))
+                 code = GetLastError();
+         }
+     }
+@@ -57,11 +57,11 @@ bool vkd3d_file_rename_overwrite(const char *from_path, const char *to_path)
+ #endif
+ }
+ 
+-bool vkd3d_file_rename_no_replace(const char *from_path, const char *to_path)
++bool vkd3d_file_rename_no_replace(const vkd3d_path_char *from_path, const vkd3d_path_char *to_path)
+ {
+ #ifdef _WIN32
+     DWORD code = ERROR_SUCCESS;
+-    if (!MoveFileA(from_path, to_path))
++    if (!MoveFileW(from_path, to_path))
+         code = GetLastError();
+     return code == ERROR_SUCCESS;
+ #else
+@@ -69,11 +69,11 @@ bool vkd3d_file_rename_no_replace(const char *from_path, const char *to_path)
+ #endif
+ }
+ 
+-bool vkd3d_file_delete(const char *path)
++bool vkd3d_file_delete(const vkd3d_path_char *path)
+ {
+ #ifdef _WIN32
+     DWORD code = ERROR_SUCCESS;
+-    if (!DeleteFileA(path))
++    if (!DeleteFileW(path))
+         code = GetLastError();
+     return code == ERROR_SUCCESS;
+ #else
+@@ -81,7 +81,7 @@ bool vkd3d_file_delete(const char *path)
+ #endif
+ }
+ 
+-FILE *vkd3d_file_open_exclusive_write(const char *path)
++FILE *vkd3d_file_open_exclusive_write(const vkd3d_path_char *path)
+ {
+ #ifdef _WIN32
+     /* From Fossilize. AFAIK, there is no direct way to make this work with FILE interface, so have to roundtrip
+@@ -90,7 +90,7 @@ FILE *vkd3d_file_open_exclusive_write(const char *path)
+      * Older MSVC runtimes do not support wbx. */
+     FILE *file = NULL;
+     int fd;
+-    fd = _open(path, _O_BINARY | _O_WRONLY | _O_CREAT | _O_EXCL | _O_TRUNC | _O_SEQUENTIAL,
++    fd = _wopen(path, _O_BINARY | _O_WRONLY | _O_CREAT | _O_EXCL | _O_TRUNC | _O_SEQUENTIAL,
+             _S_IWRITE | _S_IREAD);
+     if (fd >= 0)
+     {
+@@ -118,7 +118,7 @@ void vkd3d_file_unmap(struct vkd3d_memory_mapped_file *file)
+     memset(file, 0, sizeof(*file));
+ }
+ 
+-bool vkd3d_file_map_read_only(const char *path, struct vkd3d_memory_mapped_file *file)
++bool vkd3d_file_map_read_only(const vkd3d_path_char *path, struct vkd3d_memory_mapped_file *file)
+ {
+ #ifdef _WIN32
+     DWORD size_hi, size_lo;
+@@ -133,7 +133,7 @@ bool vkd3d_file_map_read_only(const char *path, struct vkd3d_memory_mapped_file
+     file->mapped_size = 0;
+ 
+ #ifdef _WIN32
+-    handle = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
++    handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
+             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+             INVALID_HANDLE_VALUE);
+     if (handle == INVALID_HANDLE_VALUE)
+@@ -151,7 +151,7 @@ bool vkd3d_file_map_read_only(const char *path, struct vkd3d_memory_mapped_file
+     file_mapping = INVALID_HANDLE_VALUE;
+     if (!file->mapped)
+     {
+-        ERR("Failed to MapViewOfFile for %s.\n", path);
++        ERR("Failed to MapViewOfFile for %s.\n", VKD3D_PATH_DEBUG(path));
+         goto out;
+     }
+ 
+diff --git a/libs/vkd3d/cache.c b/libs/vkd3d/cache.c
+index 2ab97aa..484fb8d 100644
+--- a/libs/vkd3d/cache.c
++++ b/libs/vkd3d/cache.c
+@@ -2938,14 +2938,14 @@ static bool disk_cache_entry_compare_cb(const void *key, const struct hash_map_e
+ }
+ 
+ static void vkd3d_pipeline_library_disk_cache_merge(struct vkd3d_pipeline_library_disk_cache *cache,
+-        const char *read_path, const char *write_path)
++        const vkd3d_path_char *read_path, const vkd3d_path_char *write_path)
+ {
+     const struct vkd3d_serialized_pipeline_library_stream *write_cache_header;
+     const struct vkd3d_serialized_pipeline_stream_entry *write_entries;
+     struct vkd3d_serialized_pipeline_stream_entry stream_entry;
+     struct vkd3d_serialized_pipeline_library_stream header;
+     struct vkd3d_memory_mapped_file mapped_write_cache;
+-    char merge_path[VKD3D_PATH_MAX];
++    vkd3d_path_char merge_path[VKD3D_PATH_MAX];
+     unsigned int existing_entries;
+     struct disk_cache_entry entry;
+     uint8_t *tmp_buffer = NULL;
+@@ -2959,7 +2959,11 @@ static void vkd3d_pipeline_library_disk_cache_merge(struct vkd3d_pipeline_librar
+     HRESULT hr;
+ 
+     memset(&mapped_write_cache, 0, sizeof(mapped_write_cache));
++#ifdef _WIN32
++    swprintf(merge_path, ARRAY_SIZE(merge_path), L"%ls.merge", read_path);
++#else
+     snprintf(merge_path, sizeof(merge_path), "%s.merge", read_path);
++#endif
+     hash_map_init(&map, disk_cache_entry_key_cb, disk_cache_entry_compare_cb, sizeof(struct disk_cache_entry));
+     merge_file = NULL;
+ 
+@@ -2994,7 +2998,11 @@ static void vkd3d_pipeline_library_disk_cache_merge(struct vkd3d_pipeline_librar
+     if (vkd3d_file_rename_no_replace(read_path, merge_path))
+     {
+         INFO("Merging disk caches.\n");
++#ifdef _WIN32
++        merge_file = _wfopen(merge_path, L"rb+");
++#else
+         merge_file = fopen(merge_path, "rb+");
++#endif
+ 
+         /* Shouldn't happen, but can happen if another process races us and deletes the merge file
+          * in the interim. */
+@@ -3180,7 +3188,7 @@ static void vkd3d_pipeline_library_disk_cache_initial_setup(struct vkd3d_pipelin
+ 
+     if (!vkd3d_file_map_read_only(cache->read_path, &cache->mapped_file))
+     {
+-        INFO("Failed to map read-only cache: %s.\n", cache->read_path);
++        INFO("Failed to map read-only cache: %s.\n", VKD3D_PATH_DEBUG(cache->read_path));
+     }
+     else
+     {
+@@ -3207,15 +3215,77 @@ static void vkd3d_pipeline_library_disk_cache_initial_setup(struct vkd3d_pipelin
+     cache->library->disk_cache_listener = cache;
+ }
+ 
++static bool vkd3d_pipeline_library_disk_cache_init_paths(struct vkd3d_pipeline_library_disk_cache *cache)
++{
++    /* Reserve space for both the .write and .merge suffixes. */
++    size_t read_capacity = ARRAY_SIZE(cache->read_path) - (sizeof(".write") - 1);
++    int len;
++
++    /* An explicit directory gets one cache per executable. Without one, use the
++     * working directory and the historical vkd3d-proton.cache name. */
++#ifdef _WIN32
++    WCHAR path[VKD3D_PATH_MAX], exe_path[VKD3D_PATH_MAX];
++    const WCHAR *drive, *separator, *app_name;
++    DWORD path_len, exe_len;
++    WCHAR *p;
++
++    /* The Windows process already has a UTF-16 environment. Do not make the
++     * filesystem path round-trip through the (possibly lossy) ANSI code page. */
++    path_len = GetEnvironmentVariableW(L"VKD3D_SHADER_CACHE_PATH", path, ARRAY_SIZE(path));
++    if (path_len >= ARRAY_SIZE(path))
++        return false;
++
++    if (!path_len)
++        len = swprintf(cache->read_path, read_capacity, L"vkd3d-proton.cache");
++    else
++    {
++        exe_len = GetModuleFileNameW(NULL, exe_path, ARRAY_SIZE(exe_path));
++        if (!exe_len || exe_len >= ARRAY_SIZE(exe_path))
++            return false;
++        app_name = wcsrchr(exe_path, L'\\');
++        if (!app_name)
++            app_name = wcsrchr(exe_path, L'/');
++        app_name = app_name ? app_name + 1 : exe_path;
++
++        /* Use DOS paths with backslashes for Wine's rename operations. */
++        drive = path[0] == L'/' ? L"Z:" : L"";
++        separator = path[path_len - 1] == L'/' || path[path_len - 1] == L'\\' ? L"" : L"\\";
++        len = swprintf(cache->read_path, read_capacity, L"%ls%ls%lsvkd3d-proton.%ls.cache",
++                drive, path, separator, app_name);
++    }
++
++    if (len < 0 || (size_t)len >= read_capacity)
++        return false;
++    for (p = cache->read_path; *p; ++p)
++        if (*p == L'/')
++            *p = L'\\';
++    swprintf(cache->write_path, ARRAY_SIZE(cache->write_path), L"%ls.write", cache->read_path);
++#else
++    char path[VKD3D_PATH_MAX], app_name[VKD3D_PATH_MAX];
++    const char *separator = "";
++    const char *suffix = "";
++    size_t path_len;
++
++    vkd3d_get_env_var("VKD3D_SHADER_CACHE_PATH", path, sizeof(path));
++    app_name[0] = '\0';
++    if ((path_len = strlen(path)))
++    {
++        separator = path[path_len - 1] == '/' || path[path_len - 1] == '\\' ? "" : "/";
++        if (vkd3d_get_program_name(app_name))
++            suffix = ".";
++    }
++    len = snprintf(cache->read_path, read_capacity, "%s%svkd3d-proton%s%s.cache",
++            path, separator, suffix, app_name);
++    if (len < 0 || (size_t)len >= read_capacity)
++        return false;
++    snprintf(cache->write_path, sizeof(cache->write_path), "%s.write", cache->read_path);
++#endif
++    return true;
++}
++
+ HRESULT vkd3d_pipeline_library_init_disk_cache(struct vkd3d_pipeline_library_disk_cache *cache,
+         struct d3d12_device *device)
+ {
+-    const char *app_name_str = NULL;
+-    char path_buf[VKD3D_PATH_MAX];
+-    char app_name[VKD3D_PATH_MAX];
+-    VKD3D_UNUSED size_t i, n;
+-    const char *separator;
+-    const char *path;
+     uint32_t flags;
+     HRESULT hr;
+     int rc;
+@@ -3225,63 +3295,13 @@ HRESULT vkd3d_pipeline_library_init_disk_cache(struct vkd3d_pipeline_library_dis
+     if (VKD3D_CONFIG_FLAG_IS_SET(PIPELINE_LIBRARY_APP_CACHE_ONLY))
+         return S_OK;
+ 
+-    /* Match DXVK style here. The environment variable is a directory.
+-     * If not set, it is in current working directory. */
+-    vkd3d_get_env_var("VKD3D_SHADER_CACHE_PATH", path_buf, sizeof(path_buf));
+-    path = *path_buf != '\0' ? path_buf : NULL;
+-
+-    if (path)
+-    {
+-        separator = &path[strlen(path) - 1];
+-        separator = (*separator == '/' || *separator == '\\') ? "" : "/";
+-
+-        /* If we're using explicit cache directory, multiple games are likely pointing to it,
+-         * so split the caches up by name. */
+-        if (vkd3d_get_program_name(app_name))
+-            app_name_str = app_name;
+-    }
+-    else
+-        separator = "";
+-
+-#ifdef _WIN32
+-    /* Wine has some curious bugs when it comes to MoveFileA, DeleteFileA and RenameFileA.
+-     * RenameFileA only works if we use Windows style paths with back-slashes (not forward slashes) for whatever reason.
+-     * Seems to be related to drive detection (Rename fails with drive mismatch in some cases for example).
+-     * Manually remap Unix style paths to conservative Win32.
+-     * Normally Wine accepts Unix style paths, but not here for whatever reason. */
+-
+-    if (path && path[0] == '/')
+-        snprintf(cache->read_path, sizeof(cache->read_path), "Z:\\%s%svkd3d-proton", path + 1, separator);
+-    else if (path)
+-        snprintf(cache->read_path, sizeof(cache->read_path), "%s%svkd3d-proton", path, separator);
+-    else
+-        strcpy(cache->read_path, "vkd3d-proton");
+-
+-    for (i = 0, n = strlen(cache->read_path); i < n; i++)
+-        if (cache->read_path[i] == '/')
+-            cache->read_path[i] = '\\';
+-#else
+-    if (path)
+-        snprintf(cache->read_path, sizeof(cache->read_path), "%s%svkd3d-proton", path, separator);
+-    else
+-        strcpy(cache->read_path, "vkd3d-proton");
+-#endif
+-
+-    if (app_name_str)
++    if (!vkd3d_pipeline_library_disk_cache_init_paths(cache))
+     {
+-        vkd3d_strlcat(cache->read_path, sizeof(cache->read_path), ".");
+-        vkd3d_strlcat(cache->read_path, sizeof(cache->read_path), app_name_str);
++        WARN("Cannot construct shader cache paths. Disabling the disk cache.\n");
++        return S_OK;
+     }
+-    vkd3d_strlcat(cache->read_path, sizeof(cache->read_path), ".cache");
+-
+-#ifdef _WIN32
+-    INFO("Remapping VKD3D_SHADER_CACHE to: %s.\n", cache->read_path);
+-#endif
+-
+-    INFO("Attempting to load disk cache from: %s.\n", cache->read_path);
+ 
+-    /* Split the reader and writer. */
+-    snprintf(cache->write_path, sizeof(cache->write_path), "%s.write", cache->read_path);
++    INFO("Attempting to load disk cache from: %s.\n", VKD3D_PATH_DEBUG(cache->read_path));
+ 
+     flags = VKD3D_PIPELINE_LIBRARY_FLAG_INTERNAL_KEYS | VKD3D_PIPELINE_LIBRARY_FLAG_STREAM_ARCHIVE;
+ 
+@@ -3397,7 +3417,7 @@ void vkd3d_pipeline_library_disk_cache_notify_blob_insert(struct vkd3d_pipeline_
+             }
+         }
+         else
+-            ERR("Failed to open stream archive write file exclusively: %s.\n", disk_cache->write_path);
++            ERR("Failed to open stream archive write file exclusively: %s.\n", VKD3D_PATH_DEBUG(disk_cache->write_path));
+     }
+ 
+     if (disk_cache->stream_archive_write_file)
+diff --git a/libs/vkd3d/device_workarounds.c b/libs/vkd3d/device_workarounds.c
+index 8e574ac..aecf77f 100644
+--- a/libs/vkd3d/device_workarounds.c
++++ b/libs/vkd3d/device_workarounds.c
+@@ -418,6 +418,9 @@ void vkd3d_instance_apply_application_workarounds(void)
+ void vkd3d_instance_deduce_config_flags_from_environment(void)
+ {
+     char env[VKD3D_PATH_MAX];
++#ifdef _WIN32
++    WCHAR cache_path[2];
++#endif
+ 
+     if (vkd3d_get_env_var("VKD3D_SHADER_OVERRIDE", env, sizeof(env)) ||
+             vkd3d_get_env_var("VKD3D_SHADER_DUMP_PATH", env, sizeof(env)) ||
+@@ -434,8 +437,13 @@ void vkd3d_instance_deduce_config_flags_from_environment(void)
+         vkd3d_config_flag_global_add(VKD3D_CONFIG_FLAG(PIPELINE_LIBRARY_IGNORE_SPIRV));
+     }
+ 
++#ifdef _WIN32
++    if (GetEnvironmentVariableW(L"VKD3D_SHADER_CACHE_PATH", cache_path, ARRAY_SIZE(cache_path)) == 1
++            && cache_path[0] == L'0')
++#else
+     vkd3d_get_env_var("VKD3D_SHADER_CACHE_PATH", env, sizeof(env));
+     if (strcmp(env, "0") == 0)
++#endif
+     {
+         INFO("Shader cache is explicitly disabled, relying solely on application caches.\n");
+         vkd3d_config_flag_global_add(VKD3D_CONFIG_FLAG(PIPELINE_LIBRARY_APP_CACHE_ONLY));
+diff --git a/libs/vkd3d/timestamp_profiler.c b/libs/vkd3d/timestamp_profiler.c
+index 67ed189..42bb982 100644
+--- a/libs/vkd3d/timestamp_profiler.c
++++ b/libs/vkd3d/timestamp_profiler.c
+@@ -270,40 +270,41 @@ static bool vkd3d_timestamp_profiler_resolve_timestamp(struct vkd3d_timestamp_pr
+ static void vkd3d_timestamp_profiler_flush(struct vkd3d_timestamp_profiler *profiler)
+ {
+     struct vkd3d_timestamp_profiler_pso_state *state;
+-    char final_path_tmp[VKD3D_PATH_MAX];
+-    char final_path[VKD3D_PATH_MAX];
+-    char env[VKD3D_PATH_MAX];
+-    VKD3D_UNUSED size_t n;
++    vkd3d_path_char final_path_tmp[VKD3D_PATH_MAX];
++    vkd3d_path_char final_path[VKD3D_PATH_MAX];
++    vkd3d_path_char env[VKD3D_PATH_MAX];
+     unsigned int j;
+     FILE *file;
+     size_t i;
+ 
+-    if (!vkd3d_get_env_var("VKD3D_TIMESTAMP_PROFILE", env, sizeof(env)))
+-        return;
++#ifdef _WIN32
++    DWORD env_len = GetEnvironmentVariableW(L"VKD3D_TIMESTAMP_PROFILE", env, ARRAY_SIZE(env));
++    int len;
+ 
+-    INFO("Flushing timestamp profile to \"%s\"\n", env);
++    if (!env_len || env_len >= ARRAY_SIZE(env))
++        return;
+ 
+-#ifdef _WIN32
+     /* Wine workaround. See pipeline cache implementation for rationale. */
+-    if (env[0] == '/')
+-        snprintf(final_path, sizeof(final_path), "Z:\\%s", env + 1);
+-    else
+-        strcpy(final_path, env);
+-
+-    for (i = 0, n = strlen(final_path); i < n; i++)
+-        if (final_path[i] == '/')
+-            final_path[i] = '\\';
++    len = swprintf(final_path, ARRAY_SIZE(final_path), L"%ls%ls", env[0] == L'/' ? L"Z:" : L"", env);
++    if (len < 0 || (size_t)len >= ARRAY_SIZE(final_path) - (sizeof(".tmp") - 1))
++        return;
++    for (i = 0; i < (size_t)len; i++)
++        if (final_path[i] == L'/')
++            final_path[i] = L'\\';
++    swprintf(final_path_tmp, ARRAY_SIZE(final_path_tmp), L"%ls.tmp", final_path);
++    file = _wfopen(final_path_tmp, L"w");
+ #else
++    if (!vkd3d_get_env_var("VKD3D_TIMESTAMP_PROFILE", env, sizeof(env)))
++        return;
+     strcpy(final_path, env);
+-#endif
+-
+     strcpy(final_path_tmp, final_path);
+     vkd3d_strlcat(final_path_tmp, sizeof(final_path_tmp), ".tmp");
+-
+     file = fopen(final_path_tmp, "w");
++#endif
++    INFO("Flushing timestamp profile to %s.\n", VKD3D_PATH_DEBUG(env));
+     if (!file)
+     {
+-        ERR("Failed to open \"%s\".\n", final_path_tmp);
++        ERR("Failed to open %s.\n", VKD3D_PATH_DEBUG(final_path_tmp));
+         return;
+     }
+ 
+@@ -387,7 +388,7 @@ static void vkd3d_timestamp_profiler_flush(struct vkd3d_timestamp_profiler *prof
+     fclose(file);
+ 
+     if (!vkd3d_file_rename_overwrite(final_path_tmp, final_path))
+-        ERR("Failed to rename %s to %s.\n", final_path_tmp, final_path);
++        ERR("Failed to rename %s to %s.\n", VKD3D_PATH_DEBUG(final_path_tmp), VKD3D_PATH_DEBUG(final_path));
+ }
+ 
+ static void *vkd3d_timestamp_profiler_thread(void *arg)
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index d9957e5..56e8659 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -2589,8 +2589,8 @@ struct vkd3d_pipeline_library_disk_cache
+     size_t items_count;
+     size_t items_size;
+ 
+-    char read_path[VKD3D_PATH_MAX];
+-    char write_path[VKD3D_PATH_MAX];
++    vkd3d_path_char read_path[VKD3D_PATH_MAX];
++    vkd3d_path_char write_path[VKD3D_PATH_MAX];
+ 
+     /* The stream archive is designed to be safe against concurrent readers and writers, ala Fossilize.
+      * There is a read-only portion, and a write-only portion which can be merged back to the read-only archive

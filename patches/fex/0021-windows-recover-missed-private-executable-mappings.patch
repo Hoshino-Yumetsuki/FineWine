@@ -1,0 +1,43 @@
+Windows: check for a missed private code mapping on a decoder miss (FineWine)
+
+Local patch. FEX does not accept AI-written code: this is not to be sent upstream.
+
+A private replacement made inside a syscall callback can lack a notification.
+Ask the memory manager on a miss, and recover only the current committed,
+executable, non-guard page. Keep protection and invalidation callbacks as
+the normal path. The query must not take the thread creation lock while
+the decoder holds the code invalidation lock.
+
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -310,7 +310,28 @@
+   std::shared_lock Lock(IntervalsLock);
+   const auto X = XIntervals.Query(Address);
+   if (!X.Enclosed) {
+-    return {};
++    // Wine can replace an image from inside another syscall callback, where it
++    // cannot recursively notify us. The decoder holds the code invalidation lock:
++    // don't call the notification handler (or acquire ThreadCreationMutex) here.
++    Lock.unlock();
++    // Serialize the query and insertion with the non-executable notification's
++    // fast rejection. Otherwise a concurrent downgrade can miss this insertion.
++    std::unique_lock Update(IntervalsLock);
++    MEMORY_BASIC_INFORMATION Info;
++    if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<void*>(Address), MemoryBasicInformation, &Info, sizeof(Info), nullptr) ||
++        Info.State != MEM_COMMIT || Info.Type != MEM_PRIVATE || !ProtHasExec(Info.Protect) || (Info.Protect & PAGE_GUARD)) {
++      return {};
++    }
++    const auto Page = Address & FEXCore::Utils::FEX_PAGE_MASK;
++    const FEXCore::IntervalList<uint64_t>::Interval Interval {Page, Page + FEXCore::Utils::FEX_PAGE_SIZE};
++    XIntervals.Insert(Interval);
++    const bool Writable = ProtIsWritable(Info.Protect);
++    if (Writable) {
++      RWXIntervals.Insert(Interval);
++    } else {
++      RWXIntervals.Remove(Interval);
++    }
++    return {Page, FEXCore::Utils::FEX_PAGE_SIZE, Writable, Writable && InlineSMC};
+   }
+ 
+   const auto RWX = RWXIntervals.Query(Address);

@@ -1,0 +1,7 @@
+{
+    "search.followSymlinks": false,
+    "files.exclude": {
+        "**/build": true,
+        "**/.build": true
+    }
+}

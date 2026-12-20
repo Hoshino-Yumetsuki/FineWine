@@ -338,15 +338,18 @@ private struct ProgramEditor: View {
         self.prefix = prefix
         original = program
         _program = State(initialValue: program)
-        _arguments = State(initialValue: program.arguments.map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " "))
+        _arguments = State(initialValue: program.arguments.map(ProgramScanner.quotedArgument).joined(separator: " "))
     }
 
     /// Finder's panel, opened where the executable is now. The field stays editable for a
     /// path that cannot be picked.
     private func chooseExecutable() {
         let start = WindowsPath.folderToBrowse(from: program.windowsPath, inPrefix: prefix.directory)
-        guard let url = Panels.chooseExecutable(in: start, message: l10n.tr("dialog.choose_program_in_prefix")) else { return }
-        program.windowsPath = WindowsPath.windowsPath(for: url, inPrefix: prefix.directory)
+        let shellTarget = program.isCommand && !model.isOnRunner(prefix)
+        let message = shellTarget ? l10n.tr("command.detail") : l10n.tr("dialog.choose_program_in_prefix")
+        guard let url = Panels.chooseExecutable(in: start, message: message, shellTarget: shellTarget) else { return }
+        program.windowsPath = program.isCommand && model.isOnRunner(prefix)
+            ? url.path : WindowsPath.windowsPath(for: url, inPrefix: prefix.directory)
     }
 
     /// The program as it will be saved. A new executable brings its own icon: the icon file
@@ -425,7 +428,7 @@ private struct ProgramEditor: View {
             Card(title: l10n.tr("editor.program_card"), symbol: "macwindow") {
                 LabeledField(l10n.tr("editor.name_label"), text: $program.name)
                 HStack {
-                    LabeledField(l10n.tr("editor.executable_label"), text: $program.windowsPath)
+                    LabeledField(program.isCommand ? l10n.tr("command.line") : l10n.tr("editor.executable_label"), text: $program.windowsPath)
                     Button(l10n.tr("editor.choose_executable")) { chooseExecutable() }.fwButton()
                 }
                 iconRow

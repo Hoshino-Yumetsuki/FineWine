@@ -11,6 +11,8 @@ public struct GraphicsBackendSpec: Codable, Equatable, Sendable {
     /// FineWine's MetalFX request, the one nvngx.dll records for DLSS in Direct3D 12 and Vulkan
     /// programs (`"metalfx": true`). Missing means it does not. Other entries leave it out.
     public var metalfx: Bool?
+    /// KosmicKrisp supports byte-only retention and explicit unlimited mode for both caches.
+    public var shaderCacheLimits: Bool?
 
     public init(dllPath: String, overrides: [String: String], metalfx: Bool? = nil) {
         self.dllPath = dllPath
@@ -532,6 +534,10 @@ public struct WineRuntime: Equatable, Identifiable, Sendable {
     /// Vulkan programs on it.
     public var kosmicKrispTakesMetalFXRequests: Bool {
         manifest.graphics[Self.kosmicKrispKey]?.metalfx == true && kosmicKrispLibrary != nil
+    }
+
+    public var supportsShaderCacheLimits: Bool {
+        manifest.graphics[Self.kosmicKrispKey]?.shaderCacheLimits == true && kosmicKrispLibrary != nil
     }
 
     /// The text KosmicKrisp patch 0026 puts into the driver: its `MESA_LOG_FILE` then takes

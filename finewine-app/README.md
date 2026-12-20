@@ -43,7 +43,8 @@ and the licences of what it ships.
 ### The window
 
 - **Menu bar item.** Lists every prefix and its programs (as a list or a grid); one click starts
-  a program. FineWine has no Dock icon unless its manager window is open.
+  a program. FineWine appears in the Dock while a manager, settings, update or tool window is
+  open. Closing the last window leaves FineWine running in the menu bar.
 - **Manager window.** The sidebar has **Home** at the top, then the prefixes, shown as a
   **List** or a **Grid**. Each prefix row shows its name, its number of programs and size, and
   whether it is running. **Filters** at the bottom narrows the list (Steam, Other, tags, runtime,
@@ -124,7 +125,8 @@ See [57-main-window-redesign.md](../docs/project-information/57-main-window-rede
 - **Status window.** While a prefix is set up or changed and while a program starts, a small
   window says what FineWine is doing and for how long. It takes no focus and can be turned off
   (Settings > General > Status).
-- **Quitting.** If programs are running when FineWine is asked to quit, it lists them and asks.
+- **Quitting.** Right-click the menu bar icon and choose **Quit FineWine**, or press ⌘Q in a
+  FineWine window. If programs are running, FineWine lists them and asks for confirmation.
   On a yes every program is asked to close; whatever has not closed after 5 seconds is ended.
 - **Languages.** English, Arabic, Japanese, Korean, Simplified Chinese and Traditional Chinese,
   following the system language or chosen in Settings.
@@ -142,7 +144,15 @@ does. Changes are kept in the editor until **Apply**.
 | Appearance | "Match macOS" (controls drawn by AppKit), Mac-style app icons, the Mac's open and save panels, Mac alerts, menus and menu bar, Dock progress and notifications, colour and font panels, progress panels, the system font, live Mac controls (experimental) |
 | Folders | Keeping Documents and other folders inside the prefix |
 | Keyboard and Controllers | Option-as-Alt (left and right), raw mouse movement, DualSense settings |
-| Advanced | DLL overrides, environment variables, Wine debug channels, debug logging, Streamline logging |
+| Advanced | DLL overrides, environment variables, Run |
+| Diagnostics | Wine debug channels, debug logging, Streamline logging, hang snapshots |
+
+**Run…** uses the settings already applied to the selected prefix. In Wine prefixes it works
+like Windows Run (Win+R): open a program, folder, document or URL. For example, enter
+`notepad "C:\My Files\notes.txt"` or browse for `pwsh.exe` and add `-NoProfile`.
+Console programs get an interactive window. To use CMD syntax, enter `cmd /c` followed by
+the command. The optional log records Wine diagnostics, not a transcript of the window.
+**Save to Programs…** keeps the target, arguments and variables without starting it.
 
 A setting the prefix's runtime cannot carry out is greyed out (see [Runtimes](#runtimes)).
 
@@ -180,6 +190,21 @@ patches 0095-0097). See
   MoltenVK whatever the setting or the runtime's description says.
 - Each launch log starts with the driver and backend used and, when a choice was not followed,
   why.
+
+### Shader cache sizes
+
+In a prefix's Configuration > Graphics > Compiled shaders, KosmicKrisp has two separate
+limits: Metal pipeline archives (32 GiB) and Mesa shaders (16 GiB). These are disk budgets,
+not reservations. Type a positive whole number in GiB, choose a preset from 1 to 256 GiB,
+or select Unlimited for either cache. Apply and restart the program. Unlimited stops
+size-based eviction and can fill the disk. It does not change macOS' own Metal caches or
+vkd3d-proton's separate Direct3D 12 cache. Changing a limit does not clear the caches.
+
+On older runtimes only the numeric fields are available. They use the last finite sizes and
+may still enforce a file-count limit. Explicit environment variables override the controls.
+The list refreshes every 15 seconds while the prefix runs, on exit and on request. Quit the
+prefix's programs before using Clear. To also clear the shared Metal caches, quit programs
+in every prefix and confirm the shared clear. Games rebuild missing shaders when needed.
 
 ### OpenGL through Direct3D 9 (GLDirect)
 

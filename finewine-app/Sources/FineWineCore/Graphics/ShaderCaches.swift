@@ -1,5 +1,21 @@
 import Foundation
 
+/// Keep the finite value when a user selects unlimited: a runtime without that
+/// feature still needs a valid size. Keep edits as text until Apply validates them.
+public struct ShaderCacheLimit: Codable, Equatable, Sendable {
+    public static let maximumGiB = Int.max >> 30
+    public var input: String
+    public var unlimited = false
+
+    public init(gib: Int) { input = String(gib) }
+
+    public var gib: Int? {
+        guard input.utf8.allSatisfy({ (48...57).contains($0) }), let value = Int(input),
+              (1...Self.maximumGiB).contains(value) else { return nil }
+        return value
+    }
+}
+
 /// The compiled shaders kept on disk for the programs of a prefix, and their removal.
 ///
 /// Several things keep them. Metal keeps what it compiled per program that draws, by the

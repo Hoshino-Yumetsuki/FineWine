@@ -36,6 +36,7 @@
 #      (tests/runtime/native-thread-fault.c)
 #   6a. draws Chinese, Japanese and Korean text, and uses each language's code page when asked
 #      (tests/runtime/cjk.c); "Lucida Console" is a fixed-pitch Mac font (lucida-console.c)
+#      and a Chinese console fits Latin and full-width text into columns (console-cells.c)
 #   6b. gives the Dock a program's largest icon, drawn as a Mac app icon (tests/runtime/app-icon.c)
 #   6c. with FINEWINE_TEST_ACTIVATE=1 (it switches apps three times): switching to a program does
 #      not make Wine read the displays again when they have not changed (tests/runtime/idle-window.c)
@@ -65,7 +66,7 @@
 #      mac-dialogs.c)
 #   6i. with FINEWINE_LIVE_CONTROLS=1, shows push buttons, check boxes, radio buttons and progress
 #      bars as live AppKit controls, and only then (tests/runtime/mac-look.c)
-#   7. boots a second prefix with MSync on
+#   7. boots a second prefix with MSync on and exercises shared waits, timeouts and abandonment
 # Wine writes .update-timestamp as soon as a prefix is set up; the registry files only appear
 # when its server exits, so they are not a usable marker. Some checks show a small window for a few
 # seconds (it never takes the focus); no dialogs are shown. Exit status is 0 only if every check passes.
@@ -260,6 +261,22 @@ else
       *) fail "suspending a spinning x64 thread hangs or fails: $out" ;; esac
   else
     fail "could not build tests/runtime/suspend-spin.c"; tail -n 3 "$WORK/suspend-spin-build.log"
+  fi
+  # Reuse private and mapped code addresses, and enforce the permissions seen by the guest.
+  if "$MINGW" -O1 -o "$WORK/code-remap.exe" "$REPO/tests/runtime/code-remap.c" >"$WORK/code-remap-build.log" 2>&1; then
+    for smc in default full; do
+      for reads in 0 1; do
+        if [ "$smc" = full ]; then
+          out="$(FINEWINE_MIXED_READS=$reads FEX_SMCCHECKS=full "$RT/bin/wine" "$WORK/code-remap.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
+        else
+          out="$(FINEWINE_MIXED_READS=$reads "$RT/bin/wine" "$WORK/code-remap.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
+        fi
+        case "$out" in "code-remap: ok") pass "x64: same-address code remaps and protection faults ($smc SMC, mixed reads $reads)" ;;
+          *) fail "x64 code remaps ($smc SMC, mixed reads $reads): $out" ;; esac
+      done
+    done
+  else
+    fail "could not build tests/runtime/code-remap.c"; tail -n 3 "$WORK/code-remap-build.log"
   fi
   # An instruction that begins in executable memory and runs into a page that is not must name
   # that page in its access violation, as Windows does: protectors decrypt the page it names.
@@ -1648,6 +1665,19 @@ else
   fail "could not build tests/runtime/lucida-console.c"; tail -n 3 "$WORK/lucida-console-build.log"
 fi
 
+# Start a window, not the Unix terminal backend. The child reports failures by exit code.
+if "$REPO/build/llvm-mingw/bin/aarch64-w64-mingw32-clang" -O1 -o "$WINEPREFIX/drive_c/console-cells.exe" \
+     "$REPO/tests/runtime/console-cells.c" >"$WORK/console-cells-build.log" 2>&1; then
+  "$RT/bin/wineserver" -k 2>/dev/null
+  if env -u LANG -u LC_ALL LC_CTYPE=zh_CN.UTF-8 "$RT/bin/wine" start /wait 'C:\console-cells.exe' </dev/null; then
+    pass "Chinese console fits Latin text and wraps wide characters without splitting them"
+  else
+    fail "windowed console cells (console-cells.exe exit $?)"
+  fi
+else
+  fail "could not build tests/runtime/console-cells.c"; tail -n 3 "$WORK/console-cells-build.log"
+fi
+
 # The Dock icon (tests/runtime/app-icon.c, icons from tests/runtime/make-icons.py): every size of
 # a program's own icon reaches the Dock, a window's larger icon replaces a small one (from a file,
 # and from another module's group), Wine's stand-in logo never does, and the icon is drawn as a
@@ -2791,6 +2821,23 @@ export WINEPREFIX="$WORK/pfx2" WINEMSYNC=1 WINEDEBUG=-all
 if "$RT/bin/wine" wineboot --init </dev/null >"$WORK/msync.log" 2>&1 && [ -f "$WINEPREFIX/.update-timestamp" ] \
    && [ "$("$RT/bin/wine" cmd /c echo msync-ok </dev/null 2>/dev/null | tr -d '\r')" = "msync-ok" ]; then
   pass "boots with MSync on"
+  for arch in aarch64 x86_64; do
+    cc="$REPO/build/llvm-mingw/bin/$arch-w64-mingw32-clang"
+    if [ ! -x "$cc" ]; then
+      echo "  - MSync $arch skipped: no llvm-mingw in build/"
+      continue
+    fi
+    if [ "$arch" = x86_64 ] && [ ! -f "$RT/lib/wine/aarch64-windows/xtajit64.dll.winestub" ]; then
+      echo "  - MSync x86_64 skipped: no FEX in runtime"
+      continue
+    fi
+    if "$cc" -O2 -o "$WORK/msync-$arch.exe" "$REPO/tests/runtime/msync.c" >"$WORK/msync-$arch.log" 2>&1 &&
+       out=$("$RT/bin/wine" "$WORK/msync-$arch.exe" </dev/null 2>>"$WORK/msync-$arch.log") && [[ "$out" == *"msync: ok"* ]]; then
+      pass "MSync $arch: single, multiple and cross-process waits, timeout, abandoned mutex and APC"
+    else
+      fail "MSync $arch"; tail -n 8 "$WORK/msync-$arch.log"
+    fi
+  done
 else fail "MSync boot failed (see below)"; tail -n 5 "$WORK/msync.log"; fi
 
 [ "$failed" = 0 ] && echo "all runtime checks passed" || echo "some runtime checks FAILED"

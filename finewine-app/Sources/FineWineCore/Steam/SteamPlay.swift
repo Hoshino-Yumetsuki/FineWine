@@ -602,7 +602,7 @@ extension PrefixService {
             return (prefix, Program(name: run.executable.deletingPathExtension().lastPathComponent, windowsPath: windowsPath))
         }
         if let program = prefix.metadata.programs.first(where: {
-            $0.windowsPath.caseInsensitiveCompare(windowsPath) == .orderedSame }) {
+            !$0.isCommand && $0.windowsPath.caseInsensitiveCompare(windowsPath) == .orderedSame }) {
             return (prefix, program)
         }
         let name = client.appName(appID: run.appID, installPath: run.installPath)
@@ -617,7 +617,7 @@ extension PrefixService {
     @discardableResult
     public func removeSteamHelperPrograms(from prefix: Prefix) throws -> Prefix {
         guard prefix.isSteamPrefix else { return prefix }
-        let helpers = prefix.metadata.programs.filter { SteamRun.isListedSteamHelper($0, inPrefix: prefix.directory) }
+        let helpers = prefix.metadata.programs.filter { !$0.isCommand && SteamRun.isListedSteamHelper($0, inPrefix: prefix.directory) }
         guard !helpers.isEmpty else { return prefix }
         var updated = prefix
         for helper in helpers { updated = try removeProgram(id: helper.id, from: updated) }
@@ -629,6 +629,7 @@ extension PrefixService {
     /// no Steam to talk to). `nil` for a program that is not the prefix's game.
     /// On a runner, the game as Windows sees it (under `SteamVM.guestGameFolder`) is the game too.
     public func steamLaunchURL(for program: Program, in prefix: Prefix) -> URL? {
+        guard !program.isCommand else { return nil }
         if prefix.isSteamPrefix, let appID = prefix.metadata.steamAppID,
            program.windowsPath.lowercased().hasPrefix(SteamVM.guestGameFolder(appID: appID).lowercased() + "\\") {
             return SteamRun.steamLaunchURL(appID: appID)

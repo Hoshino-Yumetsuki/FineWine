@@ -206,6 +206,10 @@ extension PrefixService {
                         setup: (runtime: WineRuntime, client: RunnerClient, target: String),
                         events: (@Sendable (RunnerEvent) -> Void)?,
                         onExit: @escaping @Sendable (Int32) -> Void) throws -> Int32 {
+        if program.isCommand, program.windowsPath.hasPrefix("/") {
+            return try launchOnRunner(executable: URL(fileURLWithPath: program.windowsPath), arguments: program.arguments,
+                                      in: prefix, setup: setup, events: events, onExit: onExit)
+        }
         let item: RunnerClient.LaunchItem
         if let key = program.runnerKey, !key.isEmpty { item = .appKey(key) }
         else if !program.windowsPath.isEmpty { item = .path(program.windowsPath) }
@@ -230,7 +234,7 @@ extension PrefixService {
                                  events: events, onExit: onExit)
     }
 
-    func launchOnRunner(executable: URL, in prefix: Prefix,
+    func launchOnRunner(executable: URL, arguments: [String] = [], in prefix: Prefix,
                         setup: (runtime: WineRuntime, client: RunnerClient, target: String),
                         events: (@Sendable (RunnerEvent) -> Void)?,
                         onExit: @escaping @Sendable (Int32) -> Void) throws -> Int32 {
@@ -238,8 +242,9 @@ extension PrefixService {
         guard ext == "exe" || ext == "msi" else { throw FineWineError(tr("runner.err_file_kind", executable.lastPathComponent)) }
         let log = logFile(for: prefix, name: executable.lastPathComponent)
         let result = runnerResultFile(forLog: log)
-        let arguments = RunnerClient.runFileArguments(prefix: prefix.directory, target: setup.target, file: executable, result: result)
-        return try startOnRunner(arguments, name: executable.lastPathComponent, setup: setup, in: prefix, log: log, result: result,
+        let command = RunnerClient.runFileArguments(prefix: prefix.directory, target: setup.target, file: executable,
+                                                    arguments: arguments, result: result)
+        return try startOnRunner(command, name: executable.lastPathComponent, setup: setup, in: prefix, log: log, result: result,
                                  events: events, onExit: onExit)
     }
 

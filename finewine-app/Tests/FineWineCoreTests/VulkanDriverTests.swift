@@ -262,14 +262,15 @@ final class VulkanDriverTests: XCTestCase {
         XCTAssertNil(env["VKD3D_SHADER_CACHE_PATH"])
         // Mesa's disk cache for KosmicKrisp's shaders (patch 0044) in the prefix, with room for a large game
         XCTAssertEqual(env["MESA_SHADER_CACHE_DIR"], f.prefix.directory.appendingPathComponent(".finewine-mesa-cache").path)
-        XCTAssertEqual(env["MESA_SHADER_CACHE_MAX_SIZE"], "8G")
+        XCTAssertEqual(env["MESA_SHADER_CACHE_MAX_SIZE"], "16G")
+        XCTAssertEqual(env["FW_KK_PIPELINE_ARCHIVE_MAX_MB"], "32768")
         // KosmicKrisp's pipeline archive in the prefix, and Metal's compiler threads (patch 0036)
         XCTAssertEqual(env["FW_KK_PIPELINE_ARCHIVE_DIR"], f.prefix.directory.appendingPathComponent(".finewine-metal-pipelines").path)
         XCTAssertEqual(env["FW_KK_MAX_CONCURRENT_COMPILATION"], "1")
         // and nothing else differs from a prefix on MoltenVK
         var rest = env
         for name in ["FINEWINE_VULKAN_DRIVER", "DRIRC_CONFIGDIR", "FW_KK_PIPELINE_ARCHIVE_DIR", "FW_KK_MAX_CONCURRENT_COMPILATION",
-                     "MESA_SHADER_CACHE_DIR", "MESA_SHADER_CACHE_MAX_SIZE"] {
+                     "FW_KK_PIPELINE_ARCHIVE_MAX_MB", "MESA_SHADER_CACHE_DIR", "MESA_SHADER_CACHE_MAX_SIZE"] {
             rest.removeValue(forKey: name)
         }
         var expected = before
@@ -493,6 +494,60 @@ final class VulkanDriverTests: XCTestCase {
         // a metadata file written before the key existed decodes to off
         let decoded = try JSONDecoder().decode(PrefixSettings.self, from: Data("{}".utf8))
         XCTAssertFalse(decoded.trustFineWineNVNGX)
+    }
+
+    func testShaderBudgetsFollowTheDriverAndDoNotClearOtherCaches() throws {
+        var f = Fixture()
+        var settings = try decoded("{}")
+        settings.vulkanDriver = .kosmickrisp
+        let before = settings
+        settings.pipelineArchiveLimit.input = "48"
+        settings.mesaShaderLimit.input = "7"
+        settings.pipelineArchiveLimit.unlimited = true
+        settings.mesaShaderLimit.unlimited = true
+        let stored = try JSONEncoder().encode(settings)
+        f.prefix.metadata.settings = try JSONDecoder().decode(PrefixSettings.self, from: stored)
+        XCTAssertFalse(ShaderCaches.rendererChanged(from: before, to: settings, planner: f.planner()))
+        let metal = "FW_KK_PIPELINE_ARCHIVE_MAX_MB", mesa = "MESA_SHADER_CACHE_MAX_SIZE"
+        let legacy = f.planner().environment()
+        XCTAssertEqual(legacy[metal], "49152")
+        XCTAssertEqual(legacy[mesa], "7G")
+        let spec = #"{"dllPath":"lib/kosmickrisp","overrides":{},"shaderCacheLimits":true}"#
+        f.runtime.manifest.graphics[WineRuntime.kosmicKrispKey] = try JSONDecoder().decode(GraphicsBackendSpec.self, from: Data(spec.utf8))
+        let modern = f.planner().environment()
+        XCTAssertEqual(modern[metal], "0")
+        XCTAssertEqual(modern[mesa], "unlimited")
+        XCTAssertNil(modern["FW_KK_PIPELINE_ARCHIVE_MAX_FILES"])
+        f.prefix.metadata.settings.mesaShaderLimit.unlimited = false
+        XCTAssertEqual(f.planner().environment()[mesa], "7G")
+        f.prefix.metadata.settings.environment = [EnvironmentVariable(name: metal, value: "128")]
+        let custom = f.planner().environment(extra: [EnvironmentVariable(name: mesa, value: "256M")])
+        XCTAssertEqual(custom[metal], "128")
+        XCTAssertEqual(custom[mesa], "256M")
+        f.prefix.metadata.settings.environment = []
+        f.prefix.metadata.settings.metalPipelineArchive = false
+        let off = f.planner().environment()
+        XCTAssertNil(off[metal])
+        XCTAssertNil(off["FW_KK_PIPELINE_ARCHIVE_DIR"])
+        XCTAssertEqual(off[mesa], "7G")
+        let fallback = f.planner(macOS: 15).environment()
+        XCTAssertNil(fallback[metal])
+        XCTAssertNil(fallback[mesa])
+    }
+
+    func testShaderBudgetRejectsBadInputBeforeConvertingToBytes() throws {
+        var settings = try decoded("{}")
+        for value in ["", "-1", "+8", "0", "0.5", "8g", " 8", "abc", String(ShaderCacheLimit.maximumGiB + 1), String(repeating: "9", count: 50)] {
+            settings.pipelineArchiveLimit.input = value
+            XCTAssertFalse(settings.validationProblems().isEmpty, value)
+        }
+        for value in [1, 2, 4, 8, 16, 32, 48, 64, 128, 256, ShaderCacheLimit.maximumGiB] {
+            settings.pipelineArchiveLimit.input = String(value)
+            XCTAssertTrue(settings.validationProblems().isEmpty)
+            XCTAssertEqual(settings.pipelineArchiveLimit.gib, value)
+        }
+        settings.mesaShaderLimit.input = "0"
+        XCTAssertFalse(settings.validationProblems().isEmpty)
     }
 
     /// runtime.json's `"metalfx": true` in the KosmicKrisp entry, as scripts/build-kosmickrisp.sh

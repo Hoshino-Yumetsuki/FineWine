@@ -1,0 +1,24 @@
+{
+  "configurations": [
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:FineWine}/finewine-app",
+      "name": "Debug FineWine (finewine-app)",
+      "target": "FineWine",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug FineWine (finewine-app)"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:FineWine}/finewine-app",
+      "name": "Release FineWine (finewine-app)",
+      "target": "FineWine",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release FineWine (finewine-app)"
+    }
+  ]
+}

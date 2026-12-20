@@ -39,6 +39,7 @@
 "donate.title" = "支持 Wine";
 "donate.msg" = "FineWine 基于 Wine 构建，Wine 由志愿者和贡献者社区开发，捐款帮助其持续发展。如果 FineWine 对你有用，请考虑向 Wine 项目捐款。你的捐款将交给 Wine，而不是 FineWine。\n\n将在你的默认浏览器中打开以下网页：\n%@";
 "donate.open_btn" = "打开捐款页面";
+"menu.quit" = "退出 FineWine";
 "menu.quit_help" = "退出 FineWine。如果仍有程序在运行，会先提示确认并将其关闭。";
 "menu.shut_down" = "关闭";
 "menu.upscaling_on_help" = "MetalFX 放大已开启。点按可在正在运行的程序中关闭。";
@@ -342,6 +343,16 @@
 "config.add_override" = "添加规则";
 "config.env_card" = "容器环境变量";
 "config.env_footnote" = "对该容器内的所有程序统一生效。";
+"command.title" = "运行";
+"command.detail" = "使用容器已应用的设置打开程序、文件夹、文档或网址。";
+"command.line" = "打开";
+"command.browse" = "浏览…";
+"command.log" = "保存本次运行的 Wine 日志";
+"command.channels" = "额外的 Wine 日志通道";
+"command.file" = "日志文件";
+"command.save" = "保存到程序面板…";
+"command.invalid" = "请输入有效的 Windows 命令。路径含空格时，请用成对的英文双引号括起来。";
+"command.reserved" = "FineWine 根据所选容器设置 %@，不能为单个程序更改。";
 "config.debug_card" = "调试输出";
 "config.debug_footnote" = "Wine 调试输出通道 (WINEDEBUG)。“-all”完全静默且速度最快；“err+all”记录错误信息。";
 "config.streamline_log_title" = "记录 DLSS 层（NVIDIA Streamline）日志";
@@ -861,6 +872,14 @@
 "config.skip_unreal_setup_title" = "跳过 Unreal Engine 着色器准备";
 "config.skip_unreal_setup_desc" = "Unreal Engine 游戏启动时不再先编译全部着色器（“Setup in progress”）。启动更快，但每个着色器在首次需要时才构建，游戏过程中会出现卡顿。";
 "shadercache.card" = "已编译的着色器";
+"shadercache.archive_limit" = "Metal 管线归档上限";
+"shadercache.mesa_limit" = "Mesa 着色器缓存上限";
+"shadercache.presets" = "选择预设容量";
+"shadercache.unlimited" = "无限制";
+"shadercache.limits" = "输入整数或选择预设。两项上限独立计算，重启程序后生效。选择“无限制”可能占满磁盘。";
+"shadercache.legacy" = "此运行时只支持输入容量，Metal 归档可能仍有文件数限制。";
+"shadercache.shared_running" = "请先退出所有容器中的程序，再清除共享缓存。";
+"validation.shader_cache_limit" = "请为每个着色器缓存输入 1 到 %@ 之间的整数（GiB）。";
 "shadercache.footnote" = "删除缓存只会花费时间：游戏下次需要时会重新编译着色器。";
 "shadercache.none" = "此前缀尚未保存已编译的着色器。";
 "shadercache.shared_header" = "与其他前缀共享";
@@ -1415,7 +1434,7 @@
 "env_known.FINEWINE_MAC_DROPDOWNS" = "0 以 Windows 方式显示下拉列表，而不是 Mac 菜单。";
 "env_known.FINEWINE_AUDIO_FOLLOW_OUTPUT" = "0 在 Mac 输出设备改变时，声音仍留在原来的设备上。";
 "env_known.FINEWINE_GAME_PRESENCE" = "0 不让 Discord 显示正在玩的游戏。";
-"env_known.MESA_SHADER_CACHE_MAX_SIZE" = "每个前缀的 KosmicKrisp 着色器缓存大小上限（默认 8G）。如果大型游戏每次启动仍在编译着色器，请调高。";
+"env_known.MESA_SHADER_CACHE_MAX_SIZE" = "每个前缀的 KosmicKrisp 着色器缓存大小上限（默认 16G）。如果大型游戏每次启动仍在编译着色器，请调高。";
 "env_known.FINEWINE_PRECISE_PAGES" = "0 不再在 Mac 的 16 KB 页面上强制执行程序映像中 Windows 4 KB 的禁止访问区块（《Silver Palace》等游戏的保护需要它）。";
 
 /* Settings > About (AboutSettings.swift) */

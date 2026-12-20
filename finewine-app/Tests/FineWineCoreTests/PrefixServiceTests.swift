@@ -210,6 +210,116 @@ final class PrefixServiceTests: XCTestCase {
         XCTAssertThrowsError(try f.service.runtime(for: prefix)) { XCTAssertTrue($0.localizedDescription.contains("no longer installed")) }
     }
 
+    func testTemporaryCommandUsesAppliedPrefixWithoutSavingOrLogging() throws {
+        let f = Fixture()
+        var prefix = try f.prefixWithGame()
+        prefix.metadata.settings.environment = [EnvironmentVariable(name: "MODE", value: "prefix")]
+        try f.service.prefixes.save(prefix)
+        let program = try Program.command(#"cmd /c echo "two words" "" & %MODE%"#, in: prefix,
+                                          environment: [EnvironmentVariable(name: "MODE", value: "once")])
+        try f.service.launch(program, in: prefix)
+        let run = try XCTUnwrap(f.runner.started.last)
+        XCTAssertEqual(run.plan.arguments, ["start", "/wait", "cmd", "/c", "echo", "two words", "", "&", "%MODE%"])
+        XCTAssertEqual(run.plan.environment["WINEPREFIX"], prefix.directory.path)
+        XCTAssertEqual(run.plan.environment["MODE"], "once")
+        XCTAssertNil(run.logFile)
+        let stored = try XCTUnwrap(f.service.prefixes.prefix(id: prefix.id))
+        XCTAssertEqual(stored.metadata.programs, prefix.metadata.programs)
+        XCTAssertEqual(try f.service.planner(for: stored).environment()["MODE"], "prefix")
+    }
+
+    func testCommandLogAddsChannelsOnlyToThisLaunch() throws {
+        let f = Fixture()
+        var prefix = try f.prefixWithGame()
+        prefix.metadata.settings.debugChannels = "-all,+pid"
+        let file = f.sandbox.root.appendingPathComponent("chosen folder/trace.log")
+        let log = CommandLog(file: file, extraChannels: " +seh, ,+loaddll ")
+        let command = try Program.command("notepad", in: prefix)
+        try f.service.launch(command, in: prefix, commandLog: log)
+        XCTAssertEqual(f.runner.started.last?.logFile, file)
+        XCTAssertEqual(f.runner.started.last?.plan.environment["WINEDEBUG"], "-all,+pid,+seh,+loaddll")
+        prefix.metadata.settings.debugLogging = true
+        try f.service.launch(command, in: prefix, commandLog: log)
+        XCTAssertEqual(f.runner.started.last?.logFile, file)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.service.debugLogFolder(forLog: file).path))
+        try f.service.launch(command, in: prefix)
+        XCTAssertTrue(try XCTUnwrap(f.runner.started.last?.logFile).path.hasPrefix(f.service.paths.logs.path))
+        XCTAssertEqual(f.runner.started.last?.plan.environment["WINEDEBUG"], "-all,+pid")
+    }
+
+    func testCommandPathsArgumentsAndInvalidInput() throws {
+        let f = Fixture()
+        let prefix = try f.prefixWithGame()
+        for text in ["", "\t  ", "\"\" /c", "\"C:\\unclosed path", "cmd\0.exe", "cmd\nnotepad"] {
+            XCTAssertThrowsError(try Program.command(text, in: prefix))
+        }
+        for name in ["WINEPREFIX", "FINEWINE_DS_XINPUT", "NOT VALID", ""] {
+            XCTAssertThrowsError(try Program.command("cmd", in: prefix, environment: [.init(name: name, value: "other")]))
+        }
+        let missing = try Program.command(#""C:\Missing File.exe""#, in: prefix)
+        XCTAssertThrowsError(try f.service.launch(missing, in: prefix))
+        let file = prefix.driveC.appendingPathComponent("With Spaces/Setup.MSI")
+        f.sandbox.write("", to: file)
+        let package = try Program.command(ProgramScanner.quotedArgument(file.path) + " /quiet", in: prefix)
+        try f.service.launch(package, in: prefix)
+        XCTAssertEqual(f.runner.started.last?.plan.arguments, ["start", "/wait", #"C:\With Spaces\Setup.MSI"#, "/quiet"])
+        XCTAssertEqual(f.runner.started.last?.plan.workingDirectory?.resolvingSymlinksInPath().path,
+                       file.deletingLastPathComponent().resolvingSymlinksInPath().path)
+        let batch = f.sandbox.root.appendingPathComponent("My Script.cmd")
+        f.sandbox.write("", to: batch)
+        try f.service.launch(Program.command(ProgramScanner.quotedArgument(batch.path) + " /test", in: prefix), in: prefix)
+        XCTAssertEqual(f.runner.started.last?.plan.arguments, ["start", "/wait", WindowsPath.windowsPath(for: batch, inPrefix: prefix.directory), "/test"])
+    }
+
+    func testRunOpensShellTargetsWithoutInterpretingThemAsCmdSyntax() throws {
+        let f = Fixture()
+        let prefix = try f.prefixWithGame()
+        let folder = prefix.driveC.appendingPathComponent("My Files")
+        let document = folder.appendingPathComponent("Notes & Ideas.txt")
+        f.sandbox.write("text", to: document)
+        for (input, target) in [(folder.path, #"C:\My Files"#), (#"C:\My Files\Notes & Ideas.txt"#, #"C:\My Files\Notes & Ideas.txt"#),
+                                ("%TEMP%", "%TEMP%"), (#"C:\windows\system32\notepad"#, #"C:\windows\system32\notepad"#),
+                                ("https://example.org/?a=1&b=2", "https://example.org/?a=1&b=2")] {
+            let command = try Program.command(input, in: prefix)
+            try f.service.launch(command, in: prefix)
+            XCTAssertEqual(f.runner.started.last?.plan.arguments, ["start", "/wait", target])
+        }
+    }
+
+    func testDownloadedConsoleProgramKeepsItsWindowAndArgumentsWhenSaved() throws {
+        let f = Fixture()
+        var prefix = try f.prefixWithGame()
+        let file = f.sandbox.root.appendingPathComponent("Downloads/PowerShell 7/pwsh.exe")
+        f.sandbox.write("", to: file)
+        let text = ProgramScanner.quotedArgument(file.path) + #" -NoProfile -File "C:\My Files\wait.ps1""#
+        let command = try Program.command(text, in: prefix)
+        let target = WindowsPath.windowsPath(for: file, inPrefix: prefix.directory)
+        let expected = ["start", "/wait", target, "-NoProfile", "-File", #"C:\My Files\wait.ps1"#]
+        try f.service.launch(command, in: prefix)
+        XCTAssertEqual(f.runner.started.last?.plan.arguments, expected)
+        prefix = try f.service.addProgram(command, to: prefix)
+        try f.service.launch(programID: command.id, in: prefix)
+        XCTAssertEqual(f.runner.started.last?.plan.arguments, expected)
+        XCTAssertEqual(f.runner.started.last?.plan.workingDirectory?.resolvingSymlinksInPath().path,
+                       file.deletingLastPathComponent().resolvingSymlinksInPath().path)
+    }
+
+    func testSavedCommandsDoNotReplaceInstalledProgramsOrEachOther() throws {
+        let f = Fixture()
+        var prefix = try f.prefixWithGame()
+        let original = prefix.metadata.programs[0]
+        let game = try Program.command(#"C:\Game\Game.exe --debug"#, in: prefix)
+        let first = try Program.command("cmd /c ver", in: prefix, environment: [.init(name: "TEST", value: "saved")])
+        let second = try Program.command("cmd /c dir", in: prefix)
+        for program in [game, first, second] { prefix = try f.service.addProgram(program, to: prefix) }
+        let stored = try XCTUnwrap(f.service.prefixes.prefix(id: prefix.id))
+        XCTAssertEqual(stored.metadata.programs, [original, game, first, second])
+        XCTAssertTrue(f.runner.started.isEmpty)
+        try f.service.launch(programID: first.id, in: stored)
+        XCTAssertEqual(f.runner.started.last?.plan.arguments, ["start", "/wait", "cmd", "/c", "ver"])
+        XCTAssertEqual(f.runner.started.last?.plan.environment["TEST"], "saved")
+    }
+
     func testAddProgramUpdatesAnExistingEntryForTheSameExecutable() throws {
         let f = Fixture()
         var prefix = try f.prefixWithGame()

@@ -289,6 +289,22 @@ final class RunnerTests: XCTestCase {
         }
     }
 
+    func testCommandsOnRunnerKeepGuestAndMacPathsDistinct() throws {
+        let sandbox = Sandbox()
+        let (service, fake, prefix) = try setUpPrefix(sandbox)
+        let file = sandbox.root.appendingPathComponent("Test File.exe")
+        sandbox.write("", to: file)
+        for (path, verb, flag) in [(file.path, "run-file", "--file"), (#"C:\Tools\Test File.exe"#, "launch", "--path")] {
+            let line = ProgramScanner.quotedArgument(path) + #" --name "two words""#
+            let command = try Program.command(line, in: prefix, onRunner: true)
+            let status = LockedBox<Int32?>(nil)
+            try service.launch(command, in: prefix, onExit: { status.set($0) })
+            XCTAssertTrue(waitUntil { status.get() != nil })
+            let call = try XCTUnwrap(fake.calls(verb).first)
+            XCTAssertEqual(Array(call[5...10]), [flag, path, "--arg", "--name", "--arg", "two words"])
+        }
+    }
+
     func testLaunchByKey() throws {
         try run("", key: "Microsoft.Photos_8wekyb3d8bbwe!App") { _, fake, _, outcome, _, _ in
             let call = try XCTUnwrap(fake.calls("launch").first)

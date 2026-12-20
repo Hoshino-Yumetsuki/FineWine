@@ -16,6 +16,9 @@ FIXTURE = Path(__file__).parent / 'fixtures/msync-waitall.c'
 def extract_wait_objs(wine_source):
     source = (wine_source / 'dlls/ntdll/unix/msync.c').read_text()
     start = source.index('NTSTATUS msync_wait_objs(')
+    if 'static inline NTSTATUS msync_try_acquire(' in source:
+        start = source.index('static inline NTSTATUS msync_try_acquire(')
+        return source[start:source.index('NTSTATUS msync_wait_one(', start)]
     return source[start:source.index('\n#else', start)]
 
 

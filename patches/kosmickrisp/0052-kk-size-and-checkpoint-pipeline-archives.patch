@@ -1,0 +1,557 @@
+kk, metal: keep pipeline archives within a byte budget
+
+Read and retain the newest usable chunks under a MiB budget, with zero
+meaning unlimited. Trim after each atomic publish using an eviction queue
+that reloads on changes from other writers. Keep in-flight files in a
+locked private staging directory, and scavenge only abandoned sessions.
+
+If active builds do not drain in three seconds, cool down forced drain
+attempts while still allowing a natural idle checkpoint. Batch requests
+are scheduled on completion and compiler release and exit still flush.
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -21,6 +21,9 @@
+ #include <Foundation/Foundation.h>
+ 
+ #include <errno.h>
++#include <fcntl.h>
++#include <sys/file.h>
++#include <sys/stat.h>
+ #include <mach-o/dyld.h>
+ #include <mach-o/loader.h>
+ #include <objc/runtime.h>
+@@ -51,11 +54,11 @@
+  * FW_KK_PIPELINE_ARCHIVE_FLUSH_S seconds old (default 60), but does not wait for idle once
+  * pending data reaches that age. A batch limit also schedules a checkpoint during bursts.
+  * The last compiler release and exit checkpoint any remaining data. If builds do not drain
+- * within 3 seconds, the write is skipped and the gate reopened. At startup, left-over .tmp
+- * and .metallib files go, and the oldest chunks are deleted beyond
+- * FW_KK_PIPELINE_ARCHIVE_MAX_FILES (default 128) or FW_KK_PIPELINE_ARCHIVE_MAX_MB (default
+- * 2048), and chunks Metal will not load (another macOS or GPU) are deleted too. A pipeline that
+- * came from an archive is recorded again, so what a game still uses keeps moving into the
++ * within 3 seconds, the gate reopens. Until the forced-drain cooldown ends, a checkpoint can
++ * still take a naturally idle gate. At startup and after publishing a chunk, the archive
++ * keeps the most recent chunks within FW_KK_PIPELINE_ARCHIVE_MAX_MB (default 32768 MiB,
++ * 0 unlimited). Chunks Metal will not load (another macOS or GPU) are deleted at startup.
++ * A pipeline that came from an archive is recorded again, so what a game still uses keeps moving into the
+  * newest chunks. FW_KK_PIPELINE_ARCHIVE_DIR unset, empty or "0" leaves Metal as it was.
+  *
+  * Also FW_KK_MAX_CONCURRENT_COMPILATION=1: MTLDevice.shouldMaximizeConcurrentCompilation, more
+@@ -67,17 +70,28 @@
+    MTL4CompilerTaskOptions *options;
+    NSString *dir;
+    NSString *session;
++   NSString *staging;
+    uint32_t chunk;
++   int dir_fd;
++   int staging_fd;
++   uint64_t max_bytes;
++   uint64_t kept_bytes;
++   NSMutableArray<NSDictionary *> *chunks; /* oldest first, consumed at head */
++   NSUInteger head;
++   struct timespec dir_mtime;
++   bool catalog_valid;
+    uint64_t flush_ns;
+    uint64_t idle_ns;
+    uint64_t last_write_ns;
+    uint64_t retry_ns;
++   uint64_t drain_retry_ns;
+    dispatch_source_t timer;
+ } fw_archive;
+ 
+ /* Metal does not expose the serializer's pending size. Bound the batch by build
+  * calls instead; a single call (notably MetalFX) may record more than one binary. */
+ #define FW_ARCHIVE_BATCH_LIMIT 64
++#define FW_ARCHIVE_DRAIN_COOLDOWN_NS (30 * NSEC_PER_SEC)
+ 
+ enum fw_archive_checkpoint {
+    FW_ARCHIVE_TICK,
+@@ -93,6 +107,7 @@
+ static unsigned fw_building;
+ static unsigned fw_pending;
+ static bool fw_gate_closed;
++static bool fw_batch_queued;
+ static bool fw_archive_stopping;
+ static uint64_t fw_first_build_ns;
+ static uint64_t fw_last_build_ns;
+@@ -125,12 +140,218 @@
+    return (*end || n <= 0) ? fallback : n;
+ }
+ 
++static uint64_t
++fw_archive_max_bytes(void)
++{
++   const uint64_t fallback = UINT64_C(32768) << 20;
++   const char *v = getenv("FW_KK_PIPELINE_ARCHIVE_MAX_MB");
++   if (!v || !*v)
++      return fallback;
++
++   uint64_t mb = 0;
++   for (; *v; v++) {
++      if (*v < '0' || *v > '9')
++         return fallback;
++      unsigned digit = *v - '0';
++      if (mb > ((UINT64_MAX >> 20) - digit) / 10)
++         return fallback;
++      mb = mb * 10 + digit;
++   }
++   return mb << 20;
++}
++
++static bool
++fw_archive_lock(void)
++{
++   int ret;
++   do {
++      ret = flock(fw_archive.dir_fd, LOCK_EX);
++   } while (ret && errno == EINTR);
++   return ret == 0;
++}
++
++static NSDictionary *
++fw_archive_chunk(NSFileManager *fm, NSString *file)
++{
++   NSDictionary *a = [fm attributesOfItemAtPath:file error:nil];
++   if (![a.fileType isEqualToString:NSFileTypeRegular])
++      return nil;
++   return @{ @"file": file, @"date": a.fileModificationDate, @"size": @(a.fileSize) };
++}
++
++static NSComparisonResult
++fw_archive_chunk_order(NSDictionary *a, NSDictionary *b)
++{
++   NSComparisonResult order = [a[@"date"] compare:b[@"date"]];
++   return order == NSOrderedSame ? [a[@"file"] compare:b[@"file"] options:NSLiteralSearch] : order;
++}
++
++static bool
++fw_archive_unlink(NSString *file)
++{
++   return unlink(file.fileSystemRepresentation) == 0 || errno == ENOENT;
++}
++
++/* Writers serialize maintenance with a directory lock. Only a directory change
++ * from another process (or a failed removal) invalidates this process's index.
++ * Serialization itself writes in a private subdirectory, outside this index. */
++static void
++fw_archive_record_mtime(bool valid)
++{
++   struct stat st;
++   fw_archive.catalog_valid = valid && fstat(fw_archive.dir_fd, &st) == 0;
++   if (fw_archive.catalog_valid)
++      fw_archive.dir_mtime = st.st_mtimespec;
++}
++
++/* Rescan at startup or when the shared directory changed. Read the newest
++ * archives first, without summing unbounded file sizes. Only startup attempts
++ * to open archives; checkpoint maintenance must not call Metal. */
++static void
++fw_archive_scan(id<MTLDevice> dev, NSMutableArray<id<MTL4Archive>> *archives,
++                uint64_t *dropped)
++{
++   NSFileManager *fm = [NSFileManager defaultManager];
++   NSMutableArray<NSDictionary *> *found = [NSMutableArray array];
++   NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:fw_archive.dir error:nil];
++   for (NSString *name in names) {
++      if (![name hasSuffix:@".mtl4archive"])
++         continue;
++      NSDictionary *chunk = fw_archive_chunk(fm, [fw_archive.dir stringByAppendingPathComponent:name]);
++      if (chunk)
++         [found addObject:chunk];
++   }
++   [found sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
++      return fw_archive_chunk_order(a, b);
++   }];
++
++   bool valid = names != nil;
++   bool full = false;
++   uint64_t kept = 0;
++   [fw_archive.chunks removeAllObjects];
++   fw_archive.head = 0;
++   for (NSDictionary *chunk in found.reverseObjectEnumerator) {
++      NSString *file = chunk[@"file"];
++      uint64_t size = [chunk[@"size"] unsignedLongLongValue];
++      bool keep = !full && (!fw_archive.max_bytes || size <= fw_archive.max_bytes);
++      id<MTL4Archive> archive = nil;
++      if (keep && dev) {
++         archive = [dev newArchiveWithURL:[NSURL fileURLWithPath:file] error:nil];
++         keep = archive != nil;
++      }
++      /* A chunk too big to cache on its own never displaces other chunks.
++       * Otherwise retain a newest-first prefix so scan and live eviction agree. */
++      if (keep && fw_archive.max_bytes && size > fw_archive.max_bytes - kept) {
++         full = true;
++         keep = false;
++      }
++      if (!keep) {
++         [archive release];
++         if (fw_archive_unlink(file)) {
++            if (dropped)
++               (*dropped)++;
++         } else {
++            valid = false;
++         }
++         continue;
++      }
++
++      if (archive) {
++         [archives addObject:archive];
++         [archive release];
++      }
++      if (fw_archive.max_bytes)
++         [fw_archive.chunks addObject:chunk];
++      kept += MIN(size, UINT64_MAX - kept);
++   }
++   if (fw_archive.chunks.count > 1) {
++      /* Reverse the retained list into eviction order without copying it. */
++      for (NSUInteger i = 0, j = fw_archive.chunks.count - 1; i < j; i++, j--)
++         [fw_archive.chunks exchangeObjectAtIndex:i withObjectAtIndex:j];
++   }
++   fw_archive.kept_bytes = kept;
++   fw_archive_record_mtime(valid);
++}
++
++static bool
++fw_archive_catalog_current(void)
++{
++   struct stat st;
++   return fw_archive.catalog_valid && fstat(fw_archive.dir_fd, &st) == 0 &&
++          st.st_mtimespec.tv_sec == fw_archive.dir_mtime.tv_sec &&
++          st.st_mtimespec.tv_nsec == fw_archive.dir_mtime.tv_nsec;
++}
++
++/* Called after serialization and after reopening the build gate. Publish by
++ * atomic rename; never touch another writer's temporary files. */
++static void
++fw_archive_publish(NSString *tmp, NSString *name, unsigned built, const char *why)
++{
++   NSFileManager *fm = [NSFileManager defaultManager];
++   NSString *file = [fw_archive.dir stringByAppendingPathComponent:name];
++   NSDictionary *chunk = fw_archive_chunk(fm, tmp);
++   uint64_t size = [chunk[@"size"] unsignedLongLongValue];
++   if (!chunk) {
++      mesa_logw("FineWine pipeline archive: no archive to publish for %s", name.UTF8String);
++      return;
++   }
++   if (fw_archive.max_bytes && size > fw_archive.max_bytes) {
++      mesa_logi("FineWine pipeline archive: skipping %s (%" PRIu64 " KB, exceeds budget)",
++                name.UTF8String, size / 1024);
++      return;
++   }
++   if (!fw_archive_lock()) {
++      mesa_logw("FineWine pipeline archive: cannot lock %s: %s", fw_archive.dir.UTF8String, strerror(errno));
++      return;
++   }
++   bool current = fw_archive.max_bytes && fw_archive_catalog_current();
++   if (rename(tmp.fileSystemRepresentation, file.fileSystemRepresentation)) {
++      mesa_logw("FineWine pipeline archive: could not publish %s: %s", file.UTF8String, strerror(errno));
++      flock(fw_archive.dir_fd, LOCK_UN);
++      return;
++   }
++   if (fw_archive.max_bytes) {
++      NSDictionary *published = @{ @"file": file, @"date": chunk[@"date"], @"size": chunk[@"size"] };
++      NSDictionary *newest = fw_archive.chunks.lastObject;
++      if (!current || (newest && fw_archive_chunk_order(published, newest) == NSOrderedAscending)) {
++         fw_archive_scan(nil, nil, NULL);
++      } else {
++         bool valid = true;
++         while (size > fw_archive.max_bytes - fw_archive.kept_bytes) {
++            NSDictionary *oldest = fw_archive.chunks[fw_archive.head];
++            if (!fw_archive_unlink(oldest[@"file"])) {
++               valid = false;
++               break;
++            }
++            fw_archive.kept_bytes -= [oldest[@"size"] unsignedLongLongValue];
++            fw_archive.head++;
++         }
++         if (valid) {
++            /* Compact only after consuming at least half of the array, so
++             * publishing/evicting a chunk has amortized constant index cost. */
++            if (fw_archive.head && fw_archive.head >= fw_archive.chunks.count - fw_archive.head) {
++               [fw_archive.chunks removeObjectsInRange:NSMakeRange(0, fw_archive.head)];
++               fw_archive.head = 0;
++            }
++            [fw_archive.chunks addObject:published];
++            fw_archive.kept_bytes += size;
++         }
++         fw_archive_record_mtime(valid);
++      }
++   }
++   flock(fw_archive.dir_fd, LOCK_UN);
++   mesa_logi("FineWine pipeline archive: wrote %s (%u pipelines, %" PRIu64 " KB, %s)",
++             name.UTF8String, built, size / 1024, why);
++}
++
+ /* Runs only on fw_archive_queue. Builds may drain while the checkpoint waits,
+- * but cannot enter Metal until the serializer is done. */
++ * but cannot enter Metal until serialization ends. */
+ static void
+ fw_archive_checkpoint(enum fw_archive_checkpoint reason)
+ {
+    pthread_mutex_lock(&fw_gate_lock);
++   if (reason == FW_ARCHIVE_BATCH)
++      fw_batch_queued = false;
+    if (fw_archive_stopping) {
+       pthread_mutex_unlock(&fw_gate_lock);
+       return;
+@@ -155,7 +376,7 @@
+          break;
+       case FW_ARCHIVE_BATCH:
+          /* A timer or release may already have flushed this batch. */
+-         if (fw_pending >= FW_ARCHIVE_BATCH_LIMIT && fw_gate_closed)
++         if (now >= fw_archive.retry_ns && fw_pending >= FW_ARCHIVE_BATCH_LIMIT)
+             why = "batch";
+          break;
+       case FW_ARCHIVE_RELEASE:
+@@ -166,7 +387,8 @@
+          break;
+       }
+    }
+-   if (!why) {
++   if (!why || ((reason == FW_ARCHIVE_TICK || reason == FW_ARCHIVE_BATCH) &&
++                fw_building && now < fw_archive.drain_retry_ns)) {
+       pthread_mutex_unlock(&fw_gate_lock);
+       return;
+    }
+@@ -176,7 +398,7 @@
+    while (fw_building) {
+       now = fw_now_ns();
+       if (now >= deadline) {
+-         fw_archive.retry_ns = now + NSEC_PER_SEC;
++         fw_archive.drain_retry_ns = now + FW_ARCHIVE_DRAIN_COOLDOWN_NS;
+          fw_gate_open();
+          pthread_mutex_unlock(&fw_gate_lock);
+          mesa_logw("FineWine pipeline archive: builds still running at %s, not written", why);
+@@ -192,10 +414,12 @@
+ 
+    @autoreleasepool {
+       NSString *name = [NSString stringWithFormat:@"%@-%04u.mtl4archive", fw_archive.session, fw_archive.chunk++];
+-      NSString *final = [fw_archive.dir stringByAppendingPathComponent:name];
+-      NSString *tmp = [final stringByAppendingString:@".tmp"];
++      NSFileManager *fm = [NSFileManager defaultManager];
++      NSString *working = [fw_archive.staging stringByAppendingPathComponent:name];
++      NSString *tmp = [working stringByAppendingPathComponent:name];
+       NSError *error = nil;
+-      bool flushed = [fw_archive.serializer serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:tmp] error:&error];
++      bool ready = [fm createDirectoryAtPath:working withIntermediateDirectories:NO attributes:nil error:&error];
++      bool flushed = ready && [fw_archive.serializer serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:tmp] error:&error];
+ 
+       pthread_mutex_lock(&fw_gate_lock);
+       now = fw_now_ns();
+@@ -203,23 +427,20 @@
+          fw_pending = 0;
+          fw_archive.last_write_ns = now;
+          fw_archive.retry_ns = 0;
++         fw_archive.drain_retry_ns = 0;
+       } else {
+          fw_archive.retry_ns = now + NSEC_PER_SEC;
+       }
+       fw_gate_open();
+       pthread_mutex_unlock(&fw_gate_lock);
+ 
+-      if (flushed && rename(tmp.UTF8String, final.UTF8String) == 0) {
+-         NSDictionary *a = [[NSFileManager defaultManager] attributesOfItemAtPath:final error:nil];
+-         mesa_logi("FineWine pipeline archive: wrote %s (%u pipelines, %llu KB, %s)", name.UTF8String,
+-                   built, [a fileSize] / 1024, why);
+-      } else {
+-         int err = errno;
+-         unlink(tmp.UTF8String);
+-         mesa_logw("FineWine pipeline archive: could not write %s: %s", final.UTF8String,
+-                   error ? error.localizedDescription.UTF8String :
+-                   flushed ? strerror(err) : "Metal serialization failed");
+-      }
++      if (flushed)
++         fw_archive_publish(tmp, name, built, why);
++      else
++         mesa_logw("FineWine pipeline archive: could not write %s: %s", name.UTF8String,
++                   error ? error.localizedDescription.UTF8String : "Metal serialization failed");
++      if (ready)
++         [fm removeItemAtPath:working error:nil];
+    }
+ }
+ 
+@@ -236,9 +457,47 @@
+    dispatch_sync(fw_archive_queue, ^{
+       dispatch_source_cancel(fw_archive.timer);
+       fw_archive_checkpoint(FW_ARCHIVE_EXIT);
++      @autoreleasepool {
++         [[NSFileManager defaultManager] removeItemAtPath:fw_archive.staging error:nil];
++      }
++      close(fw_archive.staging_fd);
+    });
+ }
+ 
++/* The archive directory lock protects staging creation against scavenging. A
++ * session keeps its staging directory locked until exit; the kernel releases
++ * the lock after a crash. Never guess whether a legacy writer is still live. */
++static bool
++fw_archive_make_staging(NSFileManager *fm)
++{
++   NSString *root = [fw_archive.dir stringByAppendingPathComponent:@".staging"];
++   if (![fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:nil])
++      return false;
++   for (NSString *name in [fm contentsOfDirectoryAtPath:root error:nil]) {
++      NSString *path = [root stringByAppendingPathComponent:name];
++      int fd = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++      if (fd < 0)
++         continue;
++      if (flock(fd, LOCK_EX | LOCK_NB) == 0)
++         [fm removeItemAtPath:path error:nil];
++      close(fd);
++   }
++
++   NSString *path = [root stringByAppendingPathComponent:fw_archive.session];
++   if (![fm createDirectoryAtPath:path withIntermediateDirectories:NO attributes:nil error:nil])
++      return false;
++   int fd = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++   if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0) {
++      if (fd >= 0)
++         close(fd);
++      [fm removeItemAtPath:path error:nil];
++      return false;
++   }
++   fw_archive.staging = [path retain];
++   fw_archive.staging_fd = fd;
++   return true;
++}
++
+ static void
+ fw_archive_init(id<MTLDevice> dev)
+ {
+@@ -253,63 +512,43 @@
+          return;
+       }
+ 
+-      /* The chunks there, newest first; the oldest go beyond the limits. */
+-      NSMutableArray<NSDictionary *> *chunks = [NSMutableArray array];
+-      for (NSString *name in [fm contentsOfDirectoryAtPath:path error:nil]) {
+-         NSString *file = [path stringByAppendingPathComponent:name];
+-         if ([name hasSuffix:@".tmp"] || [name hasSuffix:@".metallib"]) {
+-            /* a write that did not finish, or Metal's own working file from one */
+-            [fm removeItemAtPath:file error:nil];
+-            continue;
+-         }
+-         if (![name hasSuffix:@".mtl4archive"])
+-            continue;
+-         NSDictionary *a = [fm attributesOfItemAtPath:file error:nil];
+-         if (a)
+-            [chunks addObject:@{ @"file": file, @"date": a.fileModificationDate, @"size": @(a.fileSize) }];
++      fw_archive.dir_fd = open(path.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++      if (fw_archive.dir_fd < 0 || !fw_archive_lock()) {
++         mesa_logw("FineWine pipeline archive: cannot lock %s: %s", dir, strerror(errno));
++         if (fw_archive.dir_fd >= 0)
++            close(fw_archive.dir_fd);
++         return;
+       }
+-      [chunks sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) {
+-         return [y[@"date"] compare:x[@"date"]];
+-      }];
+-      long max_files = fw_env_long("FW_KK_PIPELINE_ARCHIVE_MAX_FILES", 128);
+-      unsigned long long max_bytes = (unsigned long long)fw_env_long("FW_KK_PIPELINE_ARCHIVE_MAX_MB", 2048) << 20;
+-      unsigned long long kept_bytes = 0, dropped = 0;
+-      NSMutableArray<id<MTL4Archive>> *archives = [NSMutableArray array];
+-      for (NSDictionary *c in chunks) {
+-         unsigned long long size = [c[@"size"] unsignedLongLongValue];
+-         if ((long)archives.count >= max_files || kept_bytes + size > max_bytes) {
+-            [fm removeItemAtPath:c[@"file"] error:nil];
+-            dropped++;
+-            continue;
+-         }
+-         NSError *error = nil;
+-         id<MTL4Archive> archive = [dev newArchiveWithURL:[NSURL fileURLWithPath:c[@"file"]] error:&error];
+-         if (!archive) {
+-            /* Made by another macOS or for another GPU. */
+-            [fm removeItemAtPath:c[@"file"] error:nil];
+-            dropped++;
+-            continue;
+-         }
+-         [archives addObject:archive];
+-         [archive release];
+-         kept_bytes += size;
++      fw_archive.dir = [path retain];
++      fw_archive.session = [[[NSUUID UUID] UUIDString] retain];
++      bool can_write = fw_archive_make_staging(fm);
++      fw_archive.max_bytes = fw_archive_max_bytes();
++      if (fw_archive.max_bytes) {
++         mesa_logi("FineWine archive byte budget: %" PRIu64 " MiB", fw_archive.max_bytes >> 20);
++         fw_archive.chunks = [NSMutableArray new];
++      } else {
++         mesa_logi("FineWine archive byte budget: unlimited");
+       }
++      uint64_t dropped = 0;
++      NSMutableArray<id<MTL4Archive>> *archives = [NSMutableArray array];
++      fw_archive_scan(dev, archives, &dropped);
++      flock(fw_archive.dir_fd, LOCK_UN);
+ 
+       MTL4PipelineDataSetSerializerDescriptor *sd = [[MTL4PipelineDataSetSerializerDescriptor new] autorelease];
+       sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+-      fw_archive.serializer = [dev newPipelineDataSetSerializerWithDescriptor:sd];
++      if (can_write)
++         fw_archive.serializer = [dev newPipelineDataSetSerializerWithDescriptor:sd];
+       if (!fw_archive.serializer) {
+-         mesa_logw("FineWine pipeline archive: Metal made no serializer; archives are only read");
++         mesa_logw("FineWine pipeline archive: cannot %s; archives are only read",
++                   can_write ? "create Metal serializer" : "create staging directory");
+       }
+       if (archives.count) {
+          fw_archive.options = [MTL4CompilerTaskOptions new];
+          fw_archive.options.lookupArchives = archives;
+       }
+-      fw_archive.dir = [path retain];
+-      fw_archive.session = [[NSString stringWithFormat:@"%ld-%d", (long)time(NULL), getpid()] retain];
+       fw_archive.on = fw_archive.serializer != nil;
+-      fw_archive_queue = dispatch_queue_create("FineWine pipeline archive", DISPATCH_QUEUE_SERIAL);
+       if (fw_archive.on) {
++         fw_archive_queue = dispatch_queue_create("FineWine pipeline archive", DISPATCH_QUEUE_SERIAL);
+          uint64_t check = NSEC_PER_SEC;
+          fw_archive.flush_ns = (uint64_t)fw_env_long("FW_KK_PIPELINE_ARCHIVE_FLUSH_S", 60) * NSEC_PER_SEC;
+          fw_archive.idle_ns = (uint64_t)fw_env_long("FW_KK_PIPELINE_ARCHIVE_IDLE_S", 5) * NSEC_PER_SEC;
+@@ -319,9 +558,15 @@
+          dispatch_source_set_event_handler(fw_archive.timer, ^{ fw_archive_checkpoint(FW_ARCHIVE_TICK); });
+          dispatch_resume(fw_archive.timer);
+          atexit(fw_archive_at_exit);
++      } else {
++         if (can_write) {
++            [fm removeItemAtPath:fw_archive.staging error:nil];
++            close(fw_archive.staging_fd);
++         }
++         close(fw_archive.dir_fd);
+       }
+-      mesa_logi("FineWine pipeline archive: %s, %lu archives read (%llu MB), %llu dropped",
+-                dir, (unsigned long)archives.count, kept_bytes >> 20, dropped);
++      mesa_logi("FineWine pipeline archive: %s, %lu archives read (%" PRIu64 " MB), %" PRIu64 " dropped",
++                dir, (unsigned long)archives.count, fw_archive.kept_bytes >> 20, dropped);
+    }
+ }
+ 
+@@ -353,12 +598,6 @@
+    fw_building++;
+    if (!fw_pending++)
+       fw_first_build_ns = fw_now_ns();
+-   if (fw_pending >= FW_ARCHIVE_BATCH_LIMIT && !fw_archive_stopping &&
+-       (!fw_archive.retry_ns || fw_now_ns() >= fw_archive.retry_ns)) {
+-      /* The last build in the batch proceeds; later ones wait for the writer. */
+-      fw_gate_closed = true;
+-      dispatch_async(fw_archive_queue, ^{ fw_archive_checkpoint(FW_ARCHIVE_BATCH); });
+-   }
+    pthread_mutex_unlock(&fw_gate_lock);
+    return fw_archive.options;
+ }
+@@ -433,8 +672,14 @@
+    pthread_mutex_lock(&fw_gate_lock);
+    fw_building--;
+    fw_last_build_ns = fw_now_ns();
+-   if (!fw_building)
++   if (!fw_building && fw_gate_closed)
+       pthread_cond_broadcast(&fw_gate_cond);
++   if (fw_pending >= FW_ARCHIVE_BATCH_LIMIT && !fw_gate_closed && !fw_batch_queued &&
++       !fw_archive_stopping && fw_last_build_ns >= fw_archive.retry_ns &&
++       (!fw_building || fw_last_build_ns >= fw_archive.drain_retry_ns)) {
++      fw_batch_queued = true;
++      dispatch_async(fw_archive_queue, ^{ fw_archive_checkpoint(FW_ARCHIVE_BATCH); });
++   }
+    pthread_mutex_unlock(&fw_gate_lock);
+ }
+ 

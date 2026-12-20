@@ -1,0 +1,316 @@
+conhost: Use normal console columns on East Asian code pages.
+
+PowerShell 7.7.1 in a Chinese prefix showed only part of each line. Wine used
+the maximum glyph width of Arial Unicode MS for every character, even spaces:
+the saved font size was 58 by 17. Use the normal cell advance for the window
+and font preview. For a new console or an oversized proportional default,
+use the Lucida Console mapping from 0129 without overwriting registry settings.
+
+Reserve two cells for wide East Asian text in the window buffer, including
+line editing and wrapping. Draw and copy each pair once. Leave Unix terminal
+output alone. No switch is needed. Test with tests/runtime/console-cells.c
+and Run with an interactive PowerShell script that waits for Enter.
+
+Generated-by: LLM
+
+diff --git a/programs/conhost/conhost.c b/programs/conhost/conhost.c
+--- a/programs/conhost/conhost.c
++++ b/programs/conhost/conhost.c
+@@ -439,8 +439,22 @@
+     }
+ }
+ 
+-static void write_char( struct screen_buffer *screen_buffer, WCHAR ch, RECT *update_rect, unsigned int *home_y )
++/* The Unix terminal lays out its own text. In a window, reserve two cells for
++ * wide East Asian characters, even after a Unicode program switches to CP_UTF8. */
++static BOOL is_wide_char( const struct screen_buffer *screen_buffer, WCHAR ch )
++{
++    if (ch < 0x1100 || !screen_buffer->console->window || screen_buffer->width < 2) return FALSE;
++    return ch <= 0x115f || (ch >= 0x2e80 && ch <= 0xa4cf && ch != 0x303f) ||
++           (ch >= 0xac00 && ch <= 0xd7a3) || (ch >= 0xf900 && ch <= 0xfaff) ||
++           (ch >= 0xfe10 && ch <= 0xfe19) || (ch >= 0xfe30 && ch <= 0xfe6f) ||
++           (ch >= 0xff01 && ch <= 0xff60) || (ch >= 0xffe0 && ch <= 0xffe6);
++}
++
++static void write_cell( struct screen_buffer *screen_buffer, WCHAR ch, unsigned short attr,
++                        RECT *update_rect, unsigned int *home_y )
+ {
++    char_info_t *cell;
++
+     if (screen_buffer->cursor_x == screen_buffer->width)
+     {
+         screen_buffer->cursor_x = 0;
+@@ -456,8 +470,23 @@
+         new_line( screen_buffer, update_rect );
+     }
+ 
+-    screen_buffer->data[screen_buffer->cursor_y * screen_buffer->width + screen_buffer->cursor_x].ch = ch;
+-    screen_buffer->data[screen_buffer->cursor_y * screen_buffer->width + screen_buffer->cursor_x].attr = screen_buffer->attr;
++    cell = &screen_buffer->data[screen_buffer->cursor_y * screen_buffer->width + screen_buffer->cursor_x];
++    if ((cell->attr & COMMON_LVB_LEADING_BYTE) && screen_buffer->cursor_x + 1 < screen_buffer->width &&
++        (cell[1].attr & COMMON_LVB_TRAILING_BYTE))
++    {
++        cell[1].attr &= ~COMMON_LVB_TRAILING_BYTE;
++        cell[1].ch = ' ';
++        update_rect->right = max( update_rect->right, screen_buffer->cursor_x + 1 );
++    }
++    if ((cell->attr & COMMON_LVB_TRAILING_BYTE) && screen_buffer->cursor_x &&
++        (cell[-1].attr & COMMON_LVB_LEADING_BYTE) && !(attr & COMMON_LVB_TRAILING_BYTE))
++    {
++        cell[-1].attr &= ~COMMON_LVB_LEADING_BYTE;
++        cell[-1].ch = ' ';
++        update_rect->left = min( update_rect->left, screen_buffer->cursor_x - 1 );
++    }
++    cell->ch = ch;
++    cell->attr = attr;
+     update_rect->left   = min( update_rect->left,   screen_buffer->cursor_x );
+     update_rect->top    = min( update_rect->top,    screen_buffer->cursor_y );
+     update_rect->right  = max( update_rect->right,  screen_buffer->cursor_x );
+@@ -465,6 +494,28 @@
+     screen_buffer->cursor_x++;
+ }
+ 
++static unsigned int write_char( struct screen_buffer *screen_buffer, WCHAR ch, RECT *update_rect,
++                                unsigned int *home_y )
++{
++    unsigned short attr = screen_buffer->attr;
++    BOOL pad;
++
++    if (!is_wide_char( screen_buffer, ch ))
++    {
++        write_cell( screen_buffer, ch, attr, update_rect, home_y );
++        return 1;
++    }
++    pad = screen_buffer->cursor_x == screen_buffer->width - 1;
++    if (pad)
++    {
++        write_cell( screen_buffer, ' ', attr, update_rect, home_y );
++        if (!home_y && !(screen_buffer->mode & ENABLE_WRAP_AT_EOL_OUTPUT)) return 1;
++    }
++    write_cell( screen_buffer, ch, attr | COMMON_LVB_LEADING_BYTE, update_rect, home_y );
++    write_cell( screen_buffer, ch, attr | COMMON_LVB_TRAILING_BYTE, update_rect, home_y );
++    return 2 + pad;
++}
++
+ static NTSTATUS read_complete( struct console *console, NTSTATUS status, const void *buf, size_t size, int signal )
+ {
+     struct condrv_ioctl_complete *req;
+@@ -1227,10 +1278,16 @@
+ };
+ #undef CTRL
+ 
+-static unsigned int edit_line_string_width( const WCHAR *str, unsigned int len)
++static unsigned int edit_line_string_width( const struct screen_buffer *screen_buffer, unsigned int home_x,
++                                            const WCHAR *str, unsigned int len )
+ {
+     unsigned int i, offset = 0;
+-    for (i = 0; i < len; i++) offset += str[i] < ' ' ? 2 : 1;
++    for (i = 0; i < len; i++)
++    {
++        if (is_wide_char( screen_buffer, str[i] ))
++            offset += 2 + ((home_x + offset) % screen_buffer->width == screen_buffer->width - 1);
++        else offset += str[i] < ' ' ? 2 : 1;
++    }
+     return offset;
+ }
+ 
+@@ -1250,7 +1307,7 @@
+ 
+         hide_tty_cursor( screen_buffer->console );
+ 
+-        offset = edit_line_string_width( ctx->buf, ctx->update_begin );
++        offset = edit_line_string_width( screen_buffer, ctx->home_x, ctx->buf, ctx->update_begin );
+         screen_buffer->cursor_x = (ctx->home_x + offset) % screen_buffer->width;
+         screen_buffer->cursor_y = ctx->home_y + (ctx->home_x + offset) / screen_buffer->width;
+         for (j = ctx->update_begin; j <= ctx->update_end; j++)
+@@ -1263,11 +1320,7 @@
+                 write_char( screen_buffer, '@' + ctx->buf[j], &update_rect, &ctx->home_y );
+                 offset += 2;
+             }
+-            else
+-            {
+-                write_char( screen_buffer, ctx->buf[j], &update_rect, &ctx->home_y );
+-                offset++;
+-            }
++            else offset += write_char( screen_buffer, ctx->buf[j], &update_rect, &ctx->home_y );
+         }
+         end_offset = ctx->end_offset;
+         ctx->end_offset = offset;
+@@ -1284,7 +1337,7 @@
+ 
+     if (newline)
+     {
+-        offset = edit_line_string_width( ctx->buf, ctx->len );
++        offset = edit_line_string_width( screen_buffer, ctx->home_x, ctx->buf, ctx->len );
+         screen_buffer->cursor_x = 0;
+         screen_buffer->cursor_y = ctx->home_y + (ctx->home_x + offset) / screen_buffer->width;
+         if (++screen_buffer->cursor_y >= screen_buffer->height)
+@@ -1292,7 +1345,7 @@
+     }
+     else
+     {
+-        offset = edit_line_string_width( ctx->buf, ctx->cursor );
++        offset = edit_line_string_width( screen_buffer, ctx->home_x, ctx->buf, ctx->cursor );
+         screen_buffer->cursor_y = ctx->home_y + (ctx->home_x + offset) / screen_buffer->width;
+         if (screen_buffer->cursor_y < screen_buffer->height)
+         {
+@@ -1498,7 +1551,8 @@
+     ctx->status = STATUS_PENDING;
+     if (initial_len && edit_line_grow( console, initial_len + 1 ))
+     {
+-        unsigned offset = edit_line_string_width( initial, initial_len );
++        unsigned offset = edit_line_string_width( console->active, 0, initial, initial_len );
++        ctx->end_offset = offset;
+         if (offset > ctx->home_x)
+         {
+             int deltay;
+@@ -1519,7 +1573,6 @@
+         memcpy( ctx->buf, initial, initial_len * sizeof(WCHAR) );
+         ctx->buf[initial_len] = 0;
+         ctx->len = initial_len;
+-        ctx->end_offset = initial_len;
+     }
+     else if (edit_line_grow( console, 1 )) ctx->buf[0] = 0;
+     ctx->ctrl_mask = ctrl_mask;
+diff --git a/programs/conhost/window.c b/programs/conhost/window.c
+--- a/programs/conhost/window.c
++++ b/programs/conhost/window.c
+@@ -451,7 +451,8 @@
+ /* fill memory DC with current cells values */
+ static void fill_mem_dc( struct console *console, const RECT *update )
+ {
+-    unsigned int i, j, k;
++    unsigned int i, j, k, count;
++    const unsigned int pair = COMMON_LVB_LEADING_BYTE | COMMON_LVB_TRAILING_BYTE;
+     unsigned int attr;
+     char_info_t *cell;
+     HFONT old_font;
+@@ -472,16 +473,23 @@
+         cell = &console->active->data[j * console->active->width];
+         for (i = update->left; i <= update->right; i++)
+         {
+-            attr = cell[i].attr;
++            attr = cell[i].attr & ~pair;
+             SetBkColor( console->window->mem_dc, console->active->color_map[(attr >> 4) & 0x0F] );
+             SetTextColor( console->window->mem_dc, console->active->color_map[attr & 0x0F] );
+-            for (k = i; k <= update->right && cell[k].attr == attr; k++)
++            for (k = i, count = 0; k <= update->right && (cell[k].attr & ~pair) == attr; k++)
+             {
+-                line[k - i] = cell[k].ch;
+-                dx[k - i] = console->active->font.width;
++                line[count] = cell[k].ch;
++                dx[count] = console->active->font.width;
++                if ((cell[k].attr & COMMON_LVB_LEADING_BYTE) && k < update->right &&
++                    (cell[k + 1].attr & COMMON_LVB_TRAILING_BYTE))
++                {
++                    dx[count] *= 2;
++                    k++;
++                }
++                count++;
+             }
+             ExtTextOutW( console->window->mem_dc, i * console->active->font.width,
+-                         j * console->active->font.height, 0, NULL, line, k - i, dx );
++                         j * console->active->font.height, 0, NULL, line, count, dx );
+             if (console->window->ext_leading &&
+                 (brush = CreateSolidBrush( console->active->color_map[(attr >> 4) & 0x0F] )))
+             {
+@@ -697,12 +705,10 @@
+ }
+ 
+ /* get the relevant information from the font described in lf and store them in config */
+-static HFONT select_font_config( struct console_config *config, unsigned int cp, HWND hwnd,
+-                                 const LOGFONTW *lf )
++static HFONT select_font_config( struct console_config *config, HWND hwnd, const LOGFONTW *lf )
+ {
+     HFONT font, old_font;
+     TEXTMETRICW tm;
+-    CPINFO cpinfo;
+     HDC dc;
+ 
+     if (!(dc = GetDC( hwnd ))) return NULL;
+@@ -721,10 +727,6 @@
+     config->cell_height = tm.tmHeight + tm.tmExternalLeading;
+     config->font_weight = tm.tmWeight;
+     lstrcpyW( config->face_name, lf->lfFaceName );
+-
+-    /* FIXME: use maximum width for DBCS codepages since some chars take two cells */
+-    if (GetCPInfo( cp, &cpinfo ) && cpinfo.MaxCharSize == 2)
+-        config->cell_width  = tm.tmMaxCharWidth;
+ 
+     return font;
+ }
+@@ -756,7 +758,6 @@
+     HFONT font, old_font;
+     TEXTMETRICW tm;
+     WCHAR face_name[LF_FACESIZE];
+-    CPINFO cpinfo;
+     HDC dc;
+ 
+     TRACE( "%s\n", debugstr_logfont( logfont, 0 ));
+@@ -794,10 +795,6 @@
+     font_info->face_name = malloc( font_info->face_len * sizeof(WCHAR) );
+     memcpy( font_info->face_name, face_name, font_info->face_len * sizeof(WCHAR) );
+ 
+-    /* FIXME: use maximum width for DBCS codepages since some chars take two cells */
+-    if (GetCPInfo( console->output_cp, &cpinfo ) && cpinfo.MaxCharSize == 2)
+-        font_info->width  = tm.tmMaxCharWidth;
+-
+     if (console->window->font) DeleteObject( console->window->font );
+     console->window->font = font;
+     console->window->ext_leading = tm.tmExternalLeading;
+@@ -827,7 +824,7 @@
+     else if (!(type & RASTER_FONTTYPE))
+     {
+         w |= 0x2;
+-        if (tm->tmMaxCharWidth * (console->active->win.right - console->active->win.left + 1)
++        if (tm->tmAveCharWidth * (console->active->win.right - console->active->win.left + 1)
+                 < GetSystemMetrics(SM_CXSCREEN)
+                 && tm->tmHeight * (console->active->win.bottom - console->active->win.top + 1)
+                 < GetSystemMetrics(SM_CYSCREEN))
+@@ -1024,13 +1021,13 @@
+ 
+         for (y = c.Y; y < c.Y + h; y++)
+         {
+-            WCHAR *end;
++            const char_info_t *row = console->active->data + y * console->active->width;
++            WCHAR *end = p;
+ 
+             for (x = c.X; x < c.X + w; x++)
+-                p[x - c.X] = console->active->data[y * console->active->width + x].ch;
++                if (!(row[x].attr & COMMON_LVB_TRAILING_BYTE)) *end++ = row[x].ch;
+ 
+             /* strip spaces from the end of the line */
+-            end = p + w;
+             while (end > p && *(end - 1) == ' ')
+                 end--;
+             *end = (y < c.Y + h - 1) ? '\n' : '\0';
+@@ -1526,7 +1523,7 @@
+     font_height = _wtoi( height_buf );
+ 
+     fill_logfont( &lf, face_name, len * sizeof(WCHAR), font_height, FW_NORMAL );
+-    font = select_font_config( &di->config, di->console->output_cp, di->console->win, &lf );
++    font = select_font_config( &di->config, di->console->win, &lf );
+     if (!font) return FALSE;
+ 
+     if (di->config.cell_height != font_height)
+@@ -2450,9 +2447,18 @@
+                         0, 0, 0, 0, wndclass.hInstance, console ))
+         return FALSE;
+ 
+-    if (!config.face_name[0])
+-        set_first_font( console, &config );
++    /* The old DBCS default could save a proportional face and a cell wider than
++     * it is tall. Use the fixed-pitch replacement without rewriting HKCU. */
++    if (!config.face_name[0] || (config.cell_width > config.cell_height &&
++                                 (config.font_pitch_family & TMPF_FIXED_PITCH)))
++    {
++        LOGFONTW lf;
+ 
++        lstrcpyW( config.face_name, L"Lucida Console" );
++        fill_logfont( &lf, config.face_name, sizeof(L"Lucida Console"), config.cell_height, config.font_weight );
++        if (!set_console_font( console, &lf )) set_first_font( console, &config );
++    }
++
+     apply_config( console, &config );
+     return TRUE;
+ }

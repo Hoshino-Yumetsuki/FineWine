@@ -1,0 +1,337 @@
+kk: checkpoint pipeline archives during compilation
+
+The idle-only timer could be starved throughout sustained shader compilation.
+Silver Palace reportedly overran Metal's 10 MB capture buffer before the driver
+wrote a chunk, losing cached pipelines. Keep the idle write, but checkpoint when
+the oldest pending build reaches FW_KK_PIPELINE_ARCHIVE_FLUSH_S (default 60 s)
+even if compilation is still busy. During bursts, schedule an asynchronous
+checkpoint after 64 build calls. This bounds ordinary batches by build calls,
+not bytes: Metal does not expose the pending byte count, and MetalFX can build
+multiple pipelines in one call.
+
+Close admission before draining the in-flight builds, so they cannot be replaced
+by new ones as they finish. Builds stay concurrent between checkpoints. A drain
+that exceeds 3 s reopens admission and defers the next automatic attempt; it
+never writes concurrently with Metal compilation. Reopen admission as soon as
+Metal finishes flushing, before publishing the chunk by rename. Compiler release
+and exit still write the remainder; exit cancels the timer. Archive lookup,
+startup pruning and the FW_KK_PIPELINE_ARCHIVE_DIR opt-out are unchanged.
+
+Checked on Apple Silicon with six concurrent workers compiling distinct compute
+pipelines through the Mesa bridge. With IDLE_S=120, FLUSH_S=1 wrote a loadable
+chunk before the 25-pipeline workload finished; FLUSH_S=120 and a 48-pipeline
+workload (including a second gated section per pipeline) did the same via the
+batch trigger. Compiler release and process exit published the respective tails.
+A held build timed out at compiler release after 3 s; another build and write
+then succeeded. To check in the runtime, enable the prefix archive on a cold
+cache, exercise continuous shader compilation and look for periodic/batch writes
+before compilation ends. Relaunch with the same archive directory and verify
+that startup loads the chunks. No game session was run for this patch.
+
+Generated-by: LLM
+---
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -45,12 +45,14 @@
+  * archives earlier sessions left (MTL4CompilerTaskOptions.lookupArchives). A serializer empties
+  * itself when it writes, so each write is a "chunk" file of its own. Metal crashes when a
+  * serializer writes while pipelines are being built into it (seen in Metal Gear Solid Delta's
+- * shader setup, and reproduced with Metal alone), so writes happen only when no build runs:
+- * when nothing has been built for FW_KK_PIPELINE_ARCHIVE_IDLE_S seconds (default 5) and the
+- * last write is FW_KK_PIPELINE_ARCHIVE_FLUSH_S seconds old (default 60), checked every 5 s;
+- * and when the last compiler is released and at exit, after waiting up to 3 s for builds still
+- * running (else that write is skipped). A build that starts during a write waits for it. At
+- * start left-over .tmp and .metallib files go, and the oldest chunks are deleted beyond
++ * shader setup, and reproduced with Metal alone), so checkpoints close the gate to new builds
++ * and let those already running drain before calling Metal. The timer prefers a quiet period
++ * of FW_KK_PIPELINE_ARCHIVE_IDLE_S seconds (default 5) once the last write is
++ * FW_KK_PIPELINE_ARCHIVE_FLUSH_S seconds old (default 60), but does not wait for idle once
++ * pending data reaches that age. A batch limit also schedules a checkpoint during bursts.
++ * The last compiler release and exit checkpoint any remaining data. If builds do not drain
++ * within 3 seconds, the write is skipped and the gate reopened. At startup, left-over .tmp
++ * and .metallib files go, and the oldest chunks are deleted beyond
+  * FW_KK_PIPELINE_ARCHIVE_MAX_FILES (default 128) or FW_KK_PIPELINE_ARCHIVE_MAX_MB (default
+  * 2048), and chunks Metal will not load (another macOS or GPU) are deleted too. A pipeline that
+  * came from an archive is recorded again, so what a game still uses keeps moving into the
+@@ -66,18 +68,33 @@
+    NSString *dir;
+    NSString *session;
+    uint32_t chunk;
+-   _Atomic uint32_t built;
+-   uint32_t written;
++   uint64_t flush_ns;
++   uint64_t idle_ns;
+    uint64_t last_write_ns;
++   uint64_t retry_ns;
+    dispatch_source_t timer;
+ } fw_archive;
+ 
+-/* Builds running now, and whether a write is: a write starts only with no build running, and
+- * a build waits while a write runs. */
++/* Metal does not expose the serializer's pending size. Bound the batch by build
++ * calls instead; a single call (notably MetalFX) may record more than one binary. */
++#define FW_ARCHIVE_BATCH_LIMIT 64
++
++enum fw_archive_checkpoint {
++   FW_ARCHIVE_TICK,
++   FW_ARCHIVE_BATCH,
++   FW_ARCHIVE_RELEASE,
++   FW_ARCHIVE_EXIT,
++};
++
++/* The gate is closed from checkpoint request through serialization, so new
++ * builds cannot replace those draining. All state below is under fw_gate_lock. */
+ static pthread_mutex_t fw_gate_lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t fw_gate_cond = PTHREAD_COND_INITIALIZER;
+ static unsigned fw_building;
+-static bool fw_writing;
++static unsigned fw_pending;
++static bool fw_gate_closed;
++static bool fw_archive_stopping;
++static uint64_t fw_first_build_ns;
+ static uint64_t fw_last_build_ns;
+ 
+ static uint64_t
+@@ -86,43 +103,14 @@
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+ }
+ 
+-/* Starts a write once no build has run for idle_ns, waiting up to wait_ns for that. */
+-static bool
+-fw_gate_begin_write(uint64_t idle_ns, uint64_t wait_ns)
+-{
+-   uint64_t deadline = fw_now_ns() + wait_ns;
+-   pthread_mutex_lock(&fw_gate_lock);
+-   for (;;) {
+-      uint64_t now = fw_now_ns();
+-      if (fw_building == 0 && now - fw_last_build_ns >= idle_ns)
+-         break;
+-      if (now >= deadline) {
+-         pthread_mutex_unlock(&fw_gate_lock);
+-         return false;
+-      }
+-      uint64_t until = deadline - now;
+-      if (until > 100000000)
+-         until = 100000000;   /* look again every 100 ms */
+-      struct timespec ts;
+-      clock_gettime(CLOCK_REALTIME, &ts);
+-      uint64_t t = (uint64_t)ts.tv_nsec + until;
+-      ts.tv_sec += t / 1000000000;
+-      ts.tv_nsec = t % 1000000000;
+-      pthread_cond_timedwait(&fw_gate_cond, &fw_gate_lock, &ts);
+-   }
+-   fw_writing = true;
+-   pthread_mutex_unlock(&fw_gate_lock);
+-   return true;
+-}
+-
++/* Called with fw_gate_lock held. */
+ static void
+-fw_gate_end_write(void)
++fw_gate_open(void)
+ {
+-   pthread_mutex_lock(&fw_gate_lock);
+-   fw_writing = false;
++   fw_gate_closed = false;
+    pthread_cond_broadcast(&fw_gate_cond);
+-   pthread_mutex_unlock(&fw_gate_lock);
+ }
++
+ static dispatch_once_t fw_archive_once;
+ static dispatch_queue_t fw_archive_queue;
+ 
+@@ -137,64 +125,118 @@
+    return (*end || n <= 0) ? fallback : n;
+ }
+ 
+-/* Writes what was built since the last write into a new chunk, once no build is running (see
+- * fw_gate_begin_write). On fw_archive_queue. */
++/* Runs only on fw_archive_queue. Builds may drain while the checkpoint waits,
++ * but cannot enter Metal until the serializer is done. */
+ static void
+-fw_archive_write_locked(const char *why, uint64_t idle_ns, uint64_t wait_ns)
++fw_archive_checkpoint(enum fw_archive_checkpoint reason)
+ {
+-   if (!fw_archive.on || atomic_load(&fw_archive.built) == fw_archive.written)
++   pthread_mutex_lock(&fw_gate_lock);
++   if (fw_archive_stopping) {
++      pthread_mutex_unlock(&fw_gate_lock);
+       return;
+-   if (!fw_gate_begin_write(idle_ns, wait_ns)) {
+-      if (wait_ns)
+-         mesa_logw("FineWine pipeline archive: builds still running at %s, not written", why);
++   }
++   if (reason == FW_ARCHIVE_EXIT)
++      fw_archive_stopping = true;
++
++   uint64_t now = fw_now_ns();
++   const char *why = NULL;
++   if (fw_pending) {
++      switch (reason) {
++      case FW_ARCHIVE_TICK:
++         if (now < fw_archive.retry_ns)
++            break;
++         if (fw_pending >= FW_ARCHIVE_BATCH_LIMIT)
++            why = "batch";
++         else if (now - fw_archive.last_write_ns >= fw_archive.flush_ns &&
++                  !fw_building && now - fw_last_build_ns >= fw_archive.idle_ns)
++            why = "idle";
++         else if (now - fw_first_build_ns >= fw_archive.flush_ns)
++            why = "periodic";
++         break;
++      case FW_ARCHIVE_BATCH:
++         /* A timer or release may already have flushed this batch. */
++         if (fw_pending >= FW_ARCHIVE_BATCH_LIMIT && fw_gate_closed)
++            why = "batch";
++         break;
++      case FW_ARCHIVE_RELEASE:
++         why = "compiler released";
++         break;
++      case FW_ARCHIVE_EXIT:
++         why = "exit";
++         break;
++      }
++   }
++   if (!why) {
++      pthread_mutex_unlock(&fw_gate_lock);
+       return;
+    }
+-   /* Read under the gate: nothing is built while it is held. */
+-   uint32_t built = atomic_load(&fw_archive.built);
++
++   fw_gate_closed = true;
++   uint64_t deadline = now + 3 * NSEC_PER_SEC;
++   while (fw_building) {
++      now = fw_now_ns();
++      if (now >= deadline) {
++         fw_archive.retry_ns = now + NSEC_PER_SEC;
++         fw_gate_open();
++         pthread_mutex_unlock(&fw_gate_lock);
++         mesa_logw("FineWine pipeline archive: builds still running at %s, not written", why);
++         return;
++      }
++      uint64_t remaining = deadline - now;
++      struct timespec wait = { .tv_sec = remaining / NSEC_PER_SEC,
++                               .tv_nsec = remaining % NSEC_PER_SEC };
++      pthread_cond_timedwait_relative_np(&fw_gate_cond, &fw_gate_lock, &wait);
++   }
++   unsigned built = fw_pending;
++   pthread_mutex_unlock(&fw_gate_lock);
++
+    @autoreleasepool {
+       NSString *name = [NSString stringWithFormat:@"%@-%04u.mtl4archive", fw_archive.session, fw_archive.chunk++];
+       NSString *final = [fw_archive.dir stringByAppendingPathComponent:name];
+       NSString *tmp = [final stringByAppendingString:@".tmp"];
+       NSError *error = nil;
+-      if ([fw_archive.serializer serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:tmp] error:&error] &&
+-          rename(tmp.UTF8String, final.UTF8String) == 0) {
++      bool flushed = [fw_archive.serializer serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:tmp] error:&error];
++
++      pthread_mutex_lock(&fw_gate_lock);
++      now = fw_now_ns();
++      if (flushed) {
++         fw_pending = 0;
++         fw_archive.last_write_ns = now;
++         fw_archive.retry_ns = 0;
++      } else {
++         fw_archive.retry_ns = now + NSEC_PER_SEC;
++      }
++      fw_gate_open();
++      pthread_mutex_unlock(&fw_gate_lock);
++
++      if (flushed && rename(tmp.UTF8String, final.UTF8String) == 0) {
+          NSDictionary *a = [[NSFileManager defaultManager] attributesOfItemAtPath:final error:nil];
+          mesa_logi("FineWine pipeline archive: wrote %s (%u pipelines, %llu KB, %s)", name.UTF8String,
+-                   built - fw_archive.written, [a fileSize] / 1024, why);
++                   built, [a fileSize] / 1024, why);
+       } else {
++         int err = errno;
+          unlink(tmp.UTF8String);
+          mesa_logw("FineWine pipeline archive: could not write %s: %s", final.UTF8String,
+-                   error ? error.localizedDescription.UTF8String : strerror(errno));
++                   error ? error.localizedDescription.UTF8String :
++                   flushed ? strerror(err) : "Metal serialization failed");
+       }
+-      fw_archive.written = built;
+-      fw_archive.last_write_ns = fw_now_ns();
+    }
+-   fw_gate_end_write();
+ }
+ 
+-/* The timer: a write when the builds have paused and the last write is old enough. */
+-static void
+-fw_archive_tick(void)
+-{
+-   uint64_t every = (uint64_t)fw_env_long("FW_KK_PIPELINE_ARCHIVE_FLUSH_S", 60) * NSEC_PER_SEC;
+-   if (fw_now_ns() - fw_archive.last_write_ns < every)
+-      return;
+-   uint64_t idle = (uint64_t)fw_env_long("FW_KK_PIPELINE_ARCHIVE_IDLE_S", 5) * NSEC_PER_SEC;
+-   fw_archive_write_locked("idle", idle, 0);
+-}
+-
+ void
+ mtl_fw_pipeline_archive_write(void)
+ {
+    if (fw_archive.on)
+-      dispatch_sync(fw_archive_queue, ^{ fw_archive_write_locked("compiler released", 0, 3 * NSEC_PER_SEC); });
++      dispatch_sync(fw_archive_queue, ^{ fw_archive_checkpoint(FW_ARCHIVE_RELEASE); });
+ }
+ 
+ static void
+ fw_archive_at_exit(void)
+ {
+-   if (fw_archive.on)
+-      dispatch_sync(fw_archive_queue, ^{ fw_archive_write_locked("exit", 0, 3 * NSEC_PER_SEC); });
++   dispatch_sync(fw_archive_queue, ^{
++      dispatch_source_cancel(fw_archive.timer);
++      fw_archive_checkpoint(FW_ARCHIVE_EXIT);
++   });
+ }
+ 
+ static void
+@@ -268,11 +310,13 @@
+       fw_archive.on = fw_archive.serializer != nil;
+       fw_archive_queue = dispatch_queue_create("FineWine pipeline archive", DISPATCH_QUEUE_SERIAL);
+       if (fw_archive.on) {
+-         uint64_t check = 5 * NSEC_PER_SEC;
++         uint64_t check = NSEC_PER_SEC;
++         fw_archive.flush_ns = (uint64_t)fw_env_long("FW_KK_PIPELINE_ARCHIVE_FLUSH_S", 60) * NSEC_PER_SEC;
++         fw_archive.idle_ns = (uint64_t)fw_env_long("FW_KK_PIPELINE_ARCHIVE_IDLE_S", 5) * NSEC_PER_SEC;
+          fw_archive.last_write_ns = fw_now_ns();
+          fw_archive.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, fw_archive_queue);
+          dispatch_source_set_timer(fw_archive.timer, dispatch_time(DISPATCH_TIME_NOW, check), check, check / 10);
+-         dispatch_source_set_event_handler(fw_archive.timer, ^{ fw_archive_tick(); });
++         dispatch_source_set_event_handler(fw_archive.timer, ^{ fw_archive_checkpoint(FW_ARCHIVE_TICK); });
+          dispatch_resume(fw_archive.timer);
+          atexit(fw_archive_at_exit);
+       }
+@@ -281,7 +325,7 @@
+    }
+ }
+ 
+-/* Around every pipeline build: waits while a write runs, and counts the build as running. */
++/* Around every pipeline build: waits for a checkpoint and counts the build as running. */
+ static MTL4CompilerTaskOptions *fw_build_begin(void);
+ static void fw_build_end(void);
+ 
+@@ -304,10 +348,17 @@
+    if (!fw_archive.serializer)
+       return fw_archive.options;
+    pthread_mutex_lock(&fw_gate_lock);
+-   while (fw_writing)
++   while (fw_gate_closed)
+       pthread_cond_wait(&fw_gate_cond, &fw_gate_lock);
+    fw_building++;
+-   atomic_fetch_add(&fw_archive.built, 1);
++   if (!fw_pending++)
++      fw_first_build_ns = fw_now_ns();
++   if (fw_pending >= FW_ARCHIVE_BATCH_LIMIT && !fw_archive_stopping &&
++       (!fw_archive.retry_ns || fw_now_ns() >= fw_archive.retry_ns)) {
++      /* The last build in the batch proceeds; later ones wait for the writer. */
++      fw_gate_closed = true;
++      dispatch_async(fw_archive_queue, ^{ fw_archive_checkpoint(FW_ARCHIVE_BATCH); });
++   }
+    pthread_mutex_unlock(&fw_gate_lock);
+    return fw_archive.options;
+ }

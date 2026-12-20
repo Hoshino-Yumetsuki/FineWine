@@ -39,6 +39,7 @@
 "donate.title" = "Apoyar a Wine";
 "donate.msg" = "FineWine está hecho sobre Wine, creado por una comunidad de voluntarios y colaboradores. Las donaciones ayudan a que su desarrollo siga adelante. Si FineWine te resulta útil, considera donar al proyecto Wine. Tu donación va a Wine, no a FineWine.\n\nEsta página se abrirá en tu navegador predeterminado:\n%@";
 "donate.open_btn" = "Abrir página de donación";
+"menu.quit" = "Salir de FineWine";
 "menu.quit_help" = "Salir de FineWine. Si hay programas en ejecución, primero se te pregunta y luego se cierran.";
 "menu.shut_down" = "Apagar";
 "menu.upscaling_on_help" = "El escalado MetalFX está activado. Haz clic para desactivarlo en los programas en ejecución.";
@@ -355,6 +356,16 @@
 "config.add_override" = "Agregar reemplazo";
 "config.env_card" = "Variables de entorno";
 "config.env_footnote" = "Se aplican a todos los programas de este prefijo.";
+"command.title" = "Ejecutar";
+"command.detail" = "Abre un programa, carpeta, documento o URL con los ajustes aplicados al prefijo.";
+"command.line" = "Abrir";
+"command.browse" = "Explorar…";
+"command.log" = "Guardar el registro de Wine de esta ejecución";
+"command.channels" = "Canales adicionales de Wine";
+"command.file" = "Archivo de registro";
+"command.save" = "Guardar en Programas…";
+"command.invalid" = "Introduce un comando de Windows válido. Pon las rutas con espacios entre comillas dobles.";
+"command.reserved" = "FineWine establece %@ para el prefijo seleccionado. No se puede cambiar para un solo programa.";
 "config.debug_card" = "Depuración";
 "config.debug_footnote" = "Canales de depuración de Wine (WINEDEBUG). “-all” es silencioso y el más rápido; “err+all” registra los errores. La salida va a los registros del prefijo.";
 "config.streamline_log_title" = "Registrar la capa de DLSS (NVIDIA Streamline)";
@@ -967,6 +978,14 @@
 "shaderoverlay.compact" = "Compacto";
 "shaderoverlay.detailed" = "Detallado";
 "shadercache.card" = "Shaders compilados";
+"shadercache.archive_limit" = "Límite del archivo de pipelines de Metal";
+"shadercache.mesa_limit" = "Límite de la caché de shaders de Mesa";
+"shadercache.presets" = "Elegir un tamaño";
+"shadercache.unlimited" = "Sin límite";
+"shadercache.limits" = "Introduce un número entero o elige un tamaño. Cada límite se aplica por separado al reiniciar el programa. Sin límite, la caché puede llenar el disco.";
+"shadercache.legacy" = "Este entorno de ejecución usa los tamaños introducidos y también puede limitar el número de archivos de Metal.";
+"shadercache.shared_running" = "Cierra los programas de todos los prefijos antes de borrar las cachés compartidas.";
+"validation.shader_cache_limit" = "Introduce un número entero entre 1 y %@ GiB para cada caché de shaders.";
 "shadercache.footnote" = "Borrar una caché solo cuesta tiempo: los shaders se vuelven a compilar la próxima vez que un juego los necesite.";
 "shadercache.none" = "Aún no se guardan shaders compilados para este prefijo.";
 "shadercache.shared_header" = "Compartidas con otros prefijos";
@@ -1468,7 +1487,7 @@
 "env_known.FINEWINE_MAC_DROPDOWNS" = "0 muestra las listas desplegables al estilo de Windows en lugar de como menús de Mac.";
 "env_known.FINEWINE_AUDIO_FOLLOW_OUTPUT" = "0 mantiene el sonido en el dispositivo con el que empezó cuando cambia la salida de la Mac.";
 "env_known.FINEWINE_GAME_PRESENCE" = "0 impide que Discord muestre el juego al que estás jugando.";
-"env_known.MESA_SHADER_CACHE_MAX_SIZE" = "Límite de tamaño de la caché de shaders de KosmicKrisp de cada prefijo (8G por defecto). Súbelo si un juego grande sigue compilando shaders en cada arranque.";
+"env_known.MESA_SHADER_CACHE_MAX_SIZE" = "Límite de tamaño de la caché de shaders de KosmicKrisp de cada prefijo (16G por defecto). Súbelo si un juego grande sigue compilando shaders en cada arranque.";
 "env_known.FINEWINE_PRECISE_PAGES" = "0 deja de aplicar los fragmentos sin acceso de 4 KB de Windows de la imagen de un programa sobre las páginas de 16 KB de la Mac (los necesita una protección como la de Silver Palace).";
 
 /* Ajustes > Acerca de (AboutSettings.swift) */

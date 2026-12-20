@@ -201,7 +201,7 @@ extension PrefixService {
 
         // The game in the prefix's list, as Windows sees it, so FineWine can start it (through Steam).
         let name = steam.appName(appID: run.appID, installPath: run.installPath) ?? run.executable.deletingPathExtension().lastPathComponent
-        if !prefix.metadata.programs.contains(where: { $0.windowsPath.caseInsensitiveCompare(guestExecutable) == .orderedSame }) {
+        if !prefix.metadata.programs.contains(where: { !$0.isCommand && $0.windowsPath.caseInsensitiveCompare(guestExecutable) == .orderedSame }) {
             prefix = try addProgram(Program(name: name, windowsPath: guestExecutable), to: prefix)
         }
 

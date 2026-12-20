@@ -194,6 +194,11 @@ struct MenuBarView: View {
             .help(l10n.tr("menu.settings"))
             .accessibilityLabel(l10n.tr("menu.settings"))
             powerMenu
+            Button(l10n.tr("menu.quit")) {
+                RunLoop.main.perform(inModes: [.common]) { NSApp.terminate(nil) }
+            }
+            .fwButton()
+            .help(l10n.tr("menu.quit_help"))
         }
     }
 

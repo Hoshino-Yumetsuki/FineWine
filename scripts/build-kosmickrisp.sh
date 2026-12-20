@@ -472,15 +472,19 @@ C
 # driverInfo, which is also what nvngx.dll looks for before it sends a request.
 METALFX_MARKER="FineWine MetalFX"
 register_in_runtime_json(){   # <runtime.json> <dylib>
-  local metalfx=false
+  local metalfx=false limits=false
   if LC_ALL=C grep -a -q -F "$METALFX_MARKER" "$2"; then metalfx=true; fi
-  python3 - "$1" "$metalfx" <<'PY'
+  if LC_ALL=C grep -a -q -F 'FineWine archive byte budget' "$2" &&
+     LC_ALL=C grep -a -q -F 'FineWine shader cache: unlimited' "$2"; then limits=true; fi
+  python3 - "$1" "$metalfx" "$limits" <<'PY'
 import json, sys
 path = sys.argv[1]
 manifest = json.load(open(path))
 entry = {"dllPath": "lib/kosmickrisp", "overrides": {}}
 if sys.argv[2] == "true":
     entry["metalfx"] = True
+if sys.argv[3] == "true":
+    entry["shaderCacheLimits"] = True
 manifest.setdefault("graphics", {})["vulkan-kosmickrisp"] = entry
 json.dump(manifest, open(path, "w"), indent=2)
 open(path, "a").write("\n")

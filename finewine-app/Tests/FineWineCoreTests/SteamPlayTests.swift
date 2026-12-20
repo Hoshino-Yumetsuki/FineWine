@@ -297,6 +297,17 @@ final class SteamPlayTests: XCTestCase {
         // FineWine starts the game through Steam; other prefixes' programs as before
         XCTAssertEqual(service.steamLaunchURL(for: program, in: again.prefix)?.absoluteString, "steam://rungameid/1623730")
         XCTAssertNil(service.steamLaunchURL(for: helper, in: again.prefix))
+        let command = try Program.command(ProgramScanner.quotedArgument(game.path) + " -test", in: again.prefix)
+        XCTAssertNil(service.steamLaunchURL(for: command, in: again.prefix))
+        let explicitHelper = try Program.command(ProgramScanner.quotedArgument(evaluator.path), in: again.prefix)
+        var commands = again.prefix
+        commands.metadata.programs = [command, explicitHelper]
+        try service.prefixes.save(commands)
+        let prepared = try service.prepareSteamPrefix(for: second, client: client)
+        XCTAssertNotEqual(prepared.program.id, command.id)
+        XCTAssertEqual(prepared.program.arguments, [])
+        XCTAssertEqual(prepared.prefix.program(id: explicitHelper.id), explicitHelper)
+        XCTAssertEqual(prepared.prefix.program(id: command.id), command)
         var plain = again.prefix
         plain.metadata.steamAppID = nil
         XCTAssertNil(service.steamLaunchURL(for: program, in: plain))
