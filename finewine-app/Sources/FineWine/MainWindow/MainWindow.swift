@@ -1370,6 +1370,8 @@ struct SteamCard: View {
                 Text(l10n.tr("steam.hide_prefixes_title"))
                 Text(l10n.tr("steam.hide_prefixes_desc"))
             }
+            // The games themselves are tiles on Home (SteamGameTile), with their tool in the
+            // right-click menu.
             if installed {
                 Divider()
                 SteamSettingsPageRow()
