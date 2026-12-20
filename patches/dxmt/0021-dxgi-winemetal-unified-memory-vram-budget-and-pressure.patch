@@ -1,0 +1,232 @@
+dxgi, winemetal: align unified-memory VRAM budget and react to macOS memory pressure
+
+On Apple Silicon unified memory, DXMT's MTLDXGIAdapter reported two conflicting
+VRAM figures: GetDesc()->DedicatedVideoMemory returned recommendedMaxWorkingSetSize / 2
+(6062 MiB on a 16 GiB M1 Pro), while QueryVideoMemoryInfo() returned the full
+recommendedMaxWorkingSetSize (12124 MiB) for both LOCAL and NON_LOCAL (24248 MiB
+combined). RegisterVideoMemoryBudgetChangeNotificationEvent was also a stub that
+returned cookie 0 and never signaled budget drops.
+
+On 16 GiB Macs, Metal allocations become wired (non-compressible) system memory.
+Engines that size texture streaming pools from QueryVideoMemoryInfo().Budget or
+wait on budget change events kept allocating until macOS's VM compressor thrashed.
+
+Changes:
+- winemetal_unix.c: subscribe to DISPATCH_SOURCE_TYPE_MEMORYPRESSURE once on UMA
+  and scale the dynamic working set to 75% on WARN and 55% on CRITICAL (with
+  DXMT_TEST_MEMORY_PRESSURE=0|1|2 for deterministic testing).
+- dxgi_adapter.cpp: on unified memory, report LOCAL.Budget = working_set / 2
+  (matching DedicatedVideoMemory) and NON_LOCAL.Budget = working_set - LOCAL so
+  LOCAL + NON_LOCAL never exceeds recommendedMaxWorkingSetSize; allow per-prefix
+  override via DXMT_VRAM_BUDGET_MB; implement real cookie-tracked budget change
+  notification listeners signaled when LOCAL.Budget drops; opt out with
+  DXMT_UMA_BUDGET_MODE=stock.
+
+Tested on Apple M1 Pro (16 GiB, macOS 27.2.1) with tests/runtime/d3d11-vram-budget.c
+and tests/runtime/d3d11-clear.c:
+- Stock: dedicated=6062 local=12124 nonlocal=12124 sum=24248 cookie=0
+- Default UMA: dedicated=6062 local=6062 nonlocal=6062 sum=12124 cookie=1
+- DXMT_VRAM_BUDGET_MB=4096: dedicated=4096 local=4096 nonlocal=8028 sum=12124
+- WARN (1): local=4546 (75%); CRITICAL (2): local=3334 (55%)
+- DXMT_UMA_BUDGET_MODE=stock: local=12124 nonlocal=12124 sum=24248
+- d3d11-clear: ok
+
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -10,6 +10,12 @@
+ #include "d3d10_1.h"
+ #include "Metal.hpp"
+ #include "util_d3dkmt.h"
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <utility>
++#include <vector>
+ 
+ namespace dxmt {
+ 
+@@ -180,7 +186,7 @@
+     pDesc->SubSysId = 0;
+     pDesc->Revision = 0;
+     if (device_.hasUnifiedMemory())
+-      pDesc->DedicatedVideoMemory = device_.recommendedMaxWorkingSetSize() / 2; // FIXME: use a more appropriate value
++      pDesc->DedicatedVideoMemory = ComputeUnifiedLocalBudget(device_.recommendedMaxWorkingSetSize());
+     else
+       pDesc->DedicatedVideoMemory = device_.recommendedMaxWorkingSetSize();
+     pDesc->DedicatedSystemMemory = 0;
+@@ -249,8 +255,18 @@
+         MemorySegmentGroup != DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)
+       return E_INVALIDARG;
+ 
+-    // we don't actually care about MemorySegmentGroup
+-    pVideoMemoryInfo->Budget = device_.recommendedMaxWorkingSetSize();
++    uint64_t working_set = device_.recommendedMaxWorkingSetSize();
++    uint64_t budget = working_set;
++    if (device_.hasUnifiedMemory() && !UseStockUmaBudget()) {
++      uint64_t local_budget = ComputeUnifiedLocalBudget(working_set);
++      if (MemorySegmentGroup == DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
++        budget = local_budget;
++      else
++        budget = (working_set > local_budget) ? (working_set - local_budget) : 0;
++      NotifyBudgetChangeIfNeeded(local_budget);
++    }
++
++    pVideoMemoryInfo->Budget = budget;
+     pVideoMemoryInfo->CurrentUsage = device_.currentAllocatedSize();
+     pVideoMemoryInfo->AvailableForReservation = 0;
+     pVideoMemoryInfo->CurrentReservation =
+@@ -274,25 +290,75 @@
+ 
+   HRESULT STDMETHODCALLTYPE RegisterVideoMemoryBudgetChangeNotificationEvent(
+       HANDLE event, DWORD *cookie) override {
+-    *cookie = 0;
++    if (!event || !cookie)
++      return E_INVALIDARG;
++    std::lock_guard<std::mutex> lock(budget_mutex_);
++    DWORD id = ++next_budget_cookie_;
++    if (id == 0)
++      id = ++next_budget_cookie_;
++    budget_listeners_.emplace_back(id, event);
++    *cookie = id;
+     SetEvent(event);
+     return S_OK;
+   }
+ 
+   void STDMETHODCALLTYPE
+   UnregisterVideoMemoryBudgetChangeNotification(DWORD cookie) override {
+-    // no op
++    std::lock_guard<std::mutex> lock(budget_mutex_);
++    budget_listeners_.erase(
++        std::remove_if(budget_listeners_.begin(), budget_listeners_.end(),
++                       [cookie](const std::pair<DWORD, HANDLE> &p) {
++                         return p.first == cookie;
++                       }),
++        budget_listeners_.end());
+   }
+ 
+   WMT::Device STDMETHODCALLTYPE GetMTLDevice() final { return device_; }
+   D3DKMT_HANDLE STDMETHODCALLTYPE GetLocalD3DKMT() final { return local_kmt_; }
+ 
+ private:
++  static bool UseStockUmaBudget() {
++    static const bool stock = [] {
++      const char *mode = std::getenv("DXMT_UMA_BUDGET_MODE");
++      return mode && std::strcmp(mode, "stock") == 0;
++    }();
++    return stock;
++  }
++
++  static uint64_t ComputeUnifiedLocalBudget(uint64_t working_set) {
++    static const uint64_t custom_bytes = [] {
++      const char *env = std::getenv("DXMT_VRAM_BUDGET_MB");
++      if (!env || !env[0])
++        return uint64_t(0);
++      unsigned long long mb = std::strtoull(env, nullptr, 10);
++      if (mb < 256 || mb > 262144)
++        return uint64_t(0);
++      return uint64_t(mb) * 1024ull * 1024ull;
++    }();
++    uint64_t half = working_set / 2;
++    if (custom_bytes)
++      return std::min(custom_bytes, working_set);
++    return half;
++  }
++
++  void NotifyBudgetChangeIfNeeded(uint64_t local_budget) {
++    std::lock_guard<std::mutex> lock(budget_mutex_);
++    if (last_local_budget_ != 0 && last_local_budget_ != local_budget) {
++      for (const auto &entry : budget_listeners_)
++        SetEvent(entry.second);
++    }
++    last_local_budget_ = local_budget;
++  }
++
+   WMT::Reference<WMT::Device> device_;
+   D3DKMT_HANDLE local_kmt_ = 0;
+   Com<IDXGIFactory> factory_;
+   DxgiOptions options_;
+   uint64_t mem_reserved_[2] = {0, 0};
++  std::mutex budget_mutex_;
++  std::vector<std::pair<DWORD, HANDLE>> budget_listeners_;
++  DWORD next_budget_cookie_ = 0;
++  uint64_t last_local_budget_ = 0;
+ };
+ 
+ Com<IMTLDXGIAdapter> CreateAdapter(WMT::Device Device,
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -9,6 +9,7 @@
+ #include "objc/objc-runtime.h"
+ #include <bootstrap.h>
+ #include <mach/mach_port.h>
++#include <dispatch/dispatch.h>
+ #include <notify.h>
+ #include <time.h>
+ #define WINEMETAL_API
+@@ -133,10 +134,64 @@
+   return STATUS_SUCCESS;
+ }
+ 
++/* FineWine: track macOS unified-memory pressure (NORMAL=0, WARN=1, CRITICAL=2) via
++ * DISPATCH_SOURCE_TYPE_MEMORYPRESSURE so DXGI QueryVideoMemoryInfo can lower Budget before
++ * macOS thrashes the VM compressor on 16 GB Macs. DXMT_UMA_BUDGET_MODE=stock disables scaling;
++ * DXMT_TEST_MEMORY_PRESSURE=1|2 overrides for automated tests. */
++static _Atomic uint32_t finewine_mem_pressure_level = 0;
++
++static uint32_t
++finewine_get_memory_pressure_level(void) {
++  static dispatch_once_t once;
++  static int stock_mode = 0;
++  static int test_override = -1;
++  dispatch_once(&once, ^{
++    const char *mode = getenv("DXMT_UMA_BUDGET_MODE");
++    if (mode && strcmp(mode, "stock") == 0)
++      stock_mode = 1;
++    const char *test = getenv("DXMT_TEST_MEMORY_PRESSURE");
++    if (test && (test[0] == '0' || test[0] == '1' || test[0] == '2'))
++      test_override = test[0] - '0';
++    if (!stock_mode && test_override < 0) {
++      dispatch_source_t src = dispatch_source_create(
++          DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
++          DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN |
++              DISPATCH_MEMORYPRESSURE_CRITICAL,
++          dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
++      if (src) {
++        dispatch_source_set_event_handler(src, ^{
++          unsigned long flags = dispatch_source_get_data(src);
++          uint32_t level = 0;
++          if (flags & DISPATCH_MEMORYPRESSURE_CRITICAL)
++            level = 2;
++          else if (flags & DISPATCH_MEMORYPRESSURE_WARN)
++            level = 1;
++          atomic_store_explicit(&finewine_mem_pressure_level, level, memory_order_relaxed);
++        });
++        dispatch_resume(src);
++      }
++    }
++  });
++  if (stock_mode)
++    return 0;
++  if (test_override >= 0)
++    return (uint32_t)test_override;
++  return atomic_load_explicit(&finewine_mem_pressure_level, memory_order_relaxed);
++}
++
+ static NTSTATUS
+ _MTLDevice_recommendedMaxWorkingSetSize(void *obj) {
+   struct unixcall_generic_obj_uint64_ret *params = obj;
+-  params->ret = [(id<MTLDevice>)params->handle recommendedMaxWorkingSetSize];
++  id<MTLDevice> dev = (id<MTLDevice>)params->handle;
++  uint64_t ws = [dev recommendedMaxWorkingSetSize];
++  if ([dev hasUnifiedMemory]) {
++    uint32_t level = finewine_get_memory_pressure_level();
++    if (level == 1)
++      ws = (ws * 3) / 4;       /* WARN: 75% of working set */
++    else if (level >= 2)
++      ws = (ws * 11) / 20;     /* CRITICAL: 55% of working set */
++  }
++  params->ret = ws;
+   return STATUS_SUCCESS;
+ }
+ 
