@@ -1294,8 +1294,11 @@ input-method ones:
   for the checksum of one instruction on a readable executable 4K page. The neighbour stays
   protected. No game or prefix setting is needed.
 - `0160-ntdll-cache-mixed-page-reads.patch`: pages 4 MiB apart no longer keep evicting one
-  another. FEX 0023 can also ask Wine to read a scalar from a cached page. Wine checks the
-  current permissions on every read. Split and denied reads still take the normal fault path.
+  another. Wine checks current permissions for each cached scalar or vector read; split and
+  denied reads take the original fault path. `FINEWINE_MIXED_STATS=1` prints a `mixed-stats:`
+  line on normal process exit. `read`, `write` and `atomic` count successful signal emulations;
+  `vector` and `split` are subsets. `hot` counts notifications, `hit` and `hit128` count checked
+  reads up to 8 bytes and of 16 bytes, and `miss` counts rejected queries, not page-tag misses.
 - `0161-ntdll-streamline-sync-waits.patch`: `FINEWINE_SYNC_STATS=1` writes cumulative per-thread
   `msync-stats:` lines to stderr every 1,048,576 counted events and on normal exit. Compare
   successive lines for the same PID and thread. `user_us` and `system_us` include all work on
@@ -1351,7 +1354,7 @@ in both precision modes.
 | `0020` | track remaps and validate individual instructions from writable executable pages |
 | `0021` | check private executable mappings on an interval miss |
 | `0022` | avoid repeated faults checking writable x64 code on mixed host pages |
-| `0023` | opt in to checked scalar reads on mixed host pages |
+| `0023` | specialize repeated x64 scalar and vector reads on mixed host pages |
 
 - `0001-arm64ec-read-the-teb-from-thread-specific-data-on-macos.patch` replaces FEX's ten reads
   of the TEB through x18 with the thread-specific data lookup the runtime uses.
@@ -1459,11 +1462,12 @@ in both precision modes.
   bytes without a fault on every check. Older runtimes, split instructions and cache misses
   use the original loads. `code-remap.c` and `code-rewrite-silent.c` cover changes of protection,
   code replacement and concurrent execution.
-- `0023`: set `FINEWINE_MIXED_READS=1` with runtime patch 0160 for x64 games spending CPU
-  time on repeated reads next to inaccessible pages. Only sites where Wine has emulated a
-  read (or sites sharing the same hint bit) try a checked read. Off by default because even
-  ordinary loads have to test that bit. `tests/runtime/code-remap.c` covers both settings, including
-  unaligned reads, changing permissions and reusing large allocations.
+- `0023`: paired with runtime 0160, repeated x64 reads next to inaccessible pages automatically
+  use checked reads. Ordinary load sites have no runtime lookup. A site that returns to ordinary
+  memory drops its checks after a sustained run of misses and can become hot again. The hint
+  identifies an instruction, not a permission. Older components keep using signal emulation.
+  `tests/runtime/code-remap.c` covers unaligned scalar and vector loads, live flags, loops,
+  returning to ordinary memory, suspending a reader, changing permissions and reusing large allocations.
 
 ## `dxmt/` — Direct3D 10 and 11 on Metal
 
@@ -1801,6 +1805,7 @@ user's decision). See [37-kosmickrisp-and-vkd3d-proton.md](../docs/project-infor
 | `0051` | present completed drawable blits in submission order | FineWine |
 | `0052` | retain Metal archives by size, not file count, and back off after a busy checkpoint | FineWine |
 | `0053` | support unlimited Mesa shader caches | FineWine |
+| `0054` | avoid recording Metal pipelines served by an indexed archive | FineWine |
 
 - `0001-kk-transform-feedback.patch`: VK_EXT_transform_feedback, which vkd3d-proton will not
   create a device without ("Lacking support for transform feedback") and Direct3D stream
@@ -1965,6 +1970,8 @@ Each patch says how it was checked; all four are FineWine's own.
   `MESA_LOG_FILE` / `MESA_LOG_FILE_AUTO` set, the instance prints Vulkan error and device-lost
   reasons (`enable_debug_logging`), failed command buffers with the whole Metal error (its
   userInfo says which fault) and command buffers slower than `FINEWINE_KK_SLOW_MS` (250 ms).
+  Missing or invalid GPU timestamps do not trigger slow or hang reports. A failed submission
+  still reports the Metal error, with GPU time marked unavailable if necessary.
   `MESA_LOG_FILE` takes `%n` (program) and `%p` (pid) and is then opened for appending, so the
   Steam stand-in's process no longer truncates the game's file. The driver carries the text
   `FineWine log files %n %p`, which the app looks for before it uses `%n-%p`; keep it. Off,
@@ -2244,6 +2251,9 @@ Each patch says how it was checked; all four are FineWine's own.
 - `0053`: `MESA_SHADER_CACHE_MAX_SIZE=unlimited` disables size eviction. Numeric zero
   retains Mesa's 1 GiB fallback. The app offers unlimited only with both 0052 and 0053
   (`shaderCacheLimits` in the `vulkan-kosmickrisp` entry of `runtime.json`).
+- `0054`: new archive chunks carry a pipeline index. A matching Metal pipeline can be reused
+  without writing it again on every launch. Older chunks and missing or stale indexes still use
+  the compiler lookup path. See the replay and stale-index cases in `tests/kosmickrisp/pipeline-archive.m`.
 
 ## `vkd3d-proton/` — Direct3D 12 on KosmicKrisp
 

@@ -44,10 +44,10 @@ What it does (vulkan/kk_fw_hang.c, .h):
   default 128), and libkk_dgc_unroll copies the draws it made from them; the memory is
   pooled per device and is not the command buffer's, because a game may reset its pool as
   soon as its fence signals, before the report runs.
-- When a command buffer fails, or runs longer than FW_KK_HANG_MS (default 1000 ms; at most
-  1000 slow reports), its report is logged: "FineWine hang:" lines with where the GPU was
-  slow (the slowest spans or encoders, or the ones a failed buffer never finished), then
-  every encoder of the buffer in order (kind, timing, draws, dispatches, generated
+- When a command buffer fails, or a valid Metal GPU duration exceeds FW_KK_HANG_MS (default
+  1000 ms; at most 1000 slow reports), its report is logged: "FineWine hang:" lines with
+  where the GPU was slow (the slowest spans or encoders, or the ones a failed buffer never
+  finished), then every encoder of the buffer in order (kind, timing, draws, dispatches, generated
   sequences, libkk kernels, and each pipeline with its debug name and MSL hashes; at most
   4096 lines), then every pipeline and libkk kernel of the buffer, whose MSL is written to
   kk-shaders/<hash>.<stage>.metal in the folder of MESA_LOG_FILE (or FW_KK_HANG_DIR), once
@@ -736,7 +736,7 @@ new file mode 100644
 index 0000000..30aeab5
 --- /dev/null
 +++ b/src/kosmickrisp/vulkan/kk_fw_hang.c
-@@ -0,0 +1,1955 @@
+@@ -0,0 +1,1958 @@
 +/*
 + * FineWine: hang diagnostics for KosmicKrisp (patch 0029). See kk_fw_hang.h.
 + */
@@ -744,6 +744,7 @@ index 0000000..30aeab5
 +
 +#include "kk_cmd_buffer.h"
 +#include "kk_cmd_dgc.h"
++#include "kk_debug.h"
 +#include "kk_device.h"
 +#include "kk_bo.h"
 +#include "kk_entrypoints.h"
@@ -2388,13 +2389,13 @@ index 0000000..30aeab5
 +         resolved |= mtl_counter_heap_resolve_cpu(
 +            heap, index, KK_FW_TS_BLOCK, vals + (size_t)j * KK_FW_TS_BLOCK);
 +      }
-+      if (resolved) {
-+         for (uint32_t i = 0; i < n; i++) {
-+            const struct kk_fw_enc *e = fw_enc(rec, i);
-+            for (uint32_t k = 0; k < 2; k++) {
-+               if (e->ts[k] == KK_FW_NO_SLOT || e->ts[k] >= rec->slots_used)
-+                  continue;
-+               ts_planned++;
++      for (uint32_t i = 0; i < n; i++) {
++         const struct kk_fw_enc *e = fw_enc(rec, i);
++         for (uint32_t k = 0; k < 2; k++) {
++            if (e->ts[k] == KK_FW_NO_SLOT || e->ts[k] >= rec->slots_used)
++               continue;
++            ts_planned++;
++            if (resolved) {
 +               ts[2 * i + k] = vals[e->ts[k]];
 +               ts_written += ts[2 * i + k] != 0;
 +            }
@@ -2431,12 +2432,14 @@ index 0000000..30aeab5
 +   if (rec->ts_missed)
 +      snprintf(missed, sizeof(missed), ", %u timestamps not written (no free "
 +               "block)", rec->ts_missed);
++   char time[32];
 +   mesa_logw("FineWine hang: %s command buffer '%s' (submission %llu): GPU time "
-+             "%.1f ms; %u encoders (%u with timestamps of their own, timestamps "
++             "%s; %u encoders (%u with timestamps of their own, timestamps "
 +             "%s%s), %llu draws, %llu dispatches, %llu generated sequences, %u "
 +             "pipelines; %u of %u timestamps came back%s",
 +             failed ? "FAILED" : "slow", rec->label ? rec->label : "",
-+             (unsigned long long)seq, ms, n, timed, fw_mode_name(), missed,
++             (unsigned long long)seq, kk_gpu_time_string(time, sizeof(time), ms),
++             n, timed, fw_mode_name(), missed,
 +             (unsigned long long)draws, (unsigned long long)dispatches,
 +             (unsigned long long)dgc, npipes, ts_written, ts_planned,
 +             nblocks && !resolved ? " (resolve gave nothing)" : "");
@@ -2545,17 +2548,17 @@ index 0000000..30aeab5
 +   struct kk_fw_rec *rec = c->rec;
 +
 +   bool failed = d->error != MTL_COMMAND_QUEUE_ERROR_NONE;
-+   double ms = (d->gpu_end - d->gpu_start) * 1000.0;
-+   if (failed || ms > fw_cfg.threshold_ms) {
-+      static uint32_t fw_reports;
-+      uint32_t nr = failed ? 0 : p_atomic_inc_return(&fw_reports);
-+      if (failed || nr <= KK_FW_SLOW_REPORT_CAP)
-+         fw_report(rec, d, c->seq, failed, ms);
-+      if (nr == KK_FW_SLOW_REPORT_CAP) {
-+         mesa_logw("FineWine hang: that was slow-buffer report %u, the last one; "
-+                   "failed buffers are still reported", KK_FW_SLOW_REPORT_CAP);
-+         fflush(NULL);
-+      }
++   double ms = kk_gpu_time_ms(d->gpu_start, d->gpu_end);
++   static uint32_t slow_reports;
++   uint32_t nr = !failed && ms > fw_cfg.threshold_ms
++                    ? kk_log_reserve_report(&slow_reports, KK_FW_SLOW_REPORT_CAP)
++                    : 0;
++   if (failed || nr)
++      fw_report(rec, d, c->seq, failed, ms);
++   if (nr == KK_FW_SLOW_REPORT_CAP) {
++      mesa_logw("FineWine hang: that was slow-buffer report %u, the last one; "
++                "failed buffers are still reported", KK_FW_SLOW_REPORT_CAP);
++      fflush(NULL);
 +   }
 +   fw_rec_free(rec);
 +   p_atomic_inc(&fw_finished_reports);

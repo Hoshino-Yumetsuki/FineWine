@@ -1,35 +1,23 @@
-ARM64EC: check cached mixed-page reads before taking a signal (FineWine)
+ARM64EC: specialize repeated mixed-page reads in the JIT (FineWine)
 
 Local patch. FEX does not accept AI-written code: do not send upstream.
 
-FINEWINE_MIXED_READS=1 uses runtime 0160's read-site bitmap to keep page
-lookups and calls out of the ordinary load path. Resolve the guards before
-publishing a block. Neither a stale bit nor a matching page grants access:
-Wine checks each read. Preserve registers and flags, and fall back to the
-original instruction on a miss, revoked access or a split load. Skip stack
-and persistent-cache paths. See tests/runtime/code-remap.c.
+Wine 0160 reports a hot load after emulating it. Preserve that native
+continuation, invalidate the guest translation and leave a running loop
+at a normal safe point. Only marked guest instructions get a checked
+load; misses execute the original instruction. Drop the check on sustained
+misses. See tests/runtime/code-remap.c.
 
 diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Interface/Core/JIT/JITClass.h
 --- a/FEXCore/Source/Interface/Core/JIT/JITClass.h
 +++ b/FEXCore/Source/Interface/Core/JIT/JITClass.h
-@@ -340,6 +340,21 @@
+@@ -340,6 +340,10 @@
    // FineWine 32-bit: the register to use as the base of a guest memory access. With a
    // guest base, that is a scratch register holding the address moved into the window.
    ARMEmitter::Register GuestMemBase(ARMEmitter::Register Addr, ARMEmitter::XRegister Tmp = GUEST_ADDR_TMP1);
 +#ifdef ARCHITECTURE_arm64ec
-+  struct MixedRead {
-+    IR::OpSize Size;
-+    ARMEmitter::Register Dst, Base;
-+    IR::OrderedNodeWrapper Offset;
-+    IR::MemOffsetType OffsetType;
-+    uint8_t OffsetScale;
-+    ARMEmitter::BackwardLabel Load, Done, Check;
-+  };
-+  fextl::vector<MixedRead> MixedReads;
-+  MixedRead* QueueMixedRead(IR::OpSize Size, ARMEmitter::Register Dst, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset,
-+                            IR::MemOffsetType OffsetType, uint8_t OffsetScale);
-+  void EmitMixedReads();
-+  void ResolveMixedReads(uint8_t* Buffer);
++  void EmitMixedRead(IR::Ref Node, IR::OpSize Size, IR::RegClass Class, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset,
++                     IR::MemOffsetType OffsetType, uint8_t OffsetScale, ARMEmitter::ForwardLabel& Done);
 +#endif
    ARMEmitter::ExtendedMemOperand GenerateMemOperand(IR::OpSize AccessSize, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset,
                                                      IR::MemOffsetType OffsetType, uint8_t OffsetScale);
@@ -37,138 +25,176 @@ diff --git a/FEXCore/Source/Interface/Core/JIT/JITClass.h b/FEXCore/Source/Inter
 diff --git a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
 --- a/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/MemoryOps.cpp
-@@ -12,6 +12,7 @@
+@@ -10,8 +10,10 @@
+ #include "Interface/Context/Context.h"
+ #include "Interface/Core/ArchHelpers/Arm64Emitter.h"
  #include "Interface/Core/CPUID.h"
++#include "Interface/Core/JIT/DebugData.h"
  #include "Interface/Core/JIT/JITClass.h"
  #include "Interface/IR/RegisterAllocationData.h"
 +#include <FEXCore/Debug/InternalThreadState.h>
  #include <FEXCore/Utils/CompilerDefs.h>
  #include <FEXCore/Utils/MathUtils.h>
  
-@@ -711,6 +712,68 @@
+@@ -711,6 +713,73 @@
    return ARMEmitter::SVEMemOperand(Base.X(), RegOffset.X());
  }
  
 +#ifdef ARCHITECTURE_arm64ec
-+Arm64JITCore::MixedRead* Arm64JITCore::QueueMixedRead(IR::OpSize Size, ARMEmitter::Register Dst, ARMEmitter::Register Base,
-+                                                       IR::OrderedNodeWrapper Offset, IR::MemOffsetType OffsetType, uint8_t OffsetScale) {
-+  if (!ThreadState->CurrentFrame->Pointers.MixedReadSites || Base == StaticRegisters[X86State::REG_RSP] || RequiresFarARM64Jumps ||
-+      CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache() || CTX->CodeCache.IsGeneratingCache ||
-+      CTX->CodeCache.EnableCodeCacheValidation) {
-+    return nullptr;
++void Arm64JITCore::EmitMixedRead(IR::Ref Node, IR::OpSize Size, IR::RegClass Class, ARMEmitter::Register Base, IR::OrderedNodeWrapper Offset,
++                                 IR::MemOffsetType OffsetType, uint8_t OffsetScale, ARMEmitter::ForwardLabel& Done) {
++  const auto Lookup = ThreadState->CurrentFrame->Pointers.MixedReadSite;
++  if (!Lookup || DebugData->GuestOpcodes.empty() || Size == IR::OpSize::i256Bit || Base == StaticRegisters[X86State::REG_RSP] ||
++      RequiresFarARM64Jumps || CTX->DiskCache.IsReadingDiskCache() || CTX->DiskCache.IsWritingDiskCache() ||
++      CTX->CodeCache.IsGeneratingCache || CTX->CodeCache.EnableCodeCacheValidation) {
++    return;
 +  }
 +
-+  auto& Read = MixedReads.emplace_back(MixedRead {Size, Dst, Base, Offset, OffsetType, OffsetScale, {}, {}, {}});
-+  ldr(TMP3, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.MixedReadSites));
-+  CursorIncrement(8); // LDR and TBNZ depend on the final address of the faultable load.
-+  BindOrRestart(&Read.Load);
-+  return &Read;
-+}
-+
-+void Arm64JITCore::EmitMixedReads() {
++  const auto Site = Lookup(Entry + DebugData->GuestOpcodes.back().GuestEntryOffset);
++  if (!Site) {
++    return;
++  }
 +  constexpr auto X = ARMEmitter::Size::i64Bit;
-+  for (auto& Read : MixedReads) {
-+    BindOrRestart(&Read.Check);
-+    // If the site cannot reach its check with TBNZ, re-emit without site checks.
-+    if (Read.Check.Location - Read.Load.Location + 4 > 32764) {
-+      FEXCore::UncheckedLongJump::LongJump(ThreadState->RestartJump, FEXCore::ToUnderlying(RestartOptions::Control::EnableFarARM64Jumps));
-+    }
-+    uint64_t Const;
-+    if (Read.Offset.IsInvalid()) {
-+      mov(TMP1, Read.Base.X());
-+    } else if (IsInlineConstant(Read.Offset, &Const)) {
-+      // GenerateMemOperand uses byte displacements even for scaled register forms.
-+      if (Const <= 4095) {
-+        add(X, TMP1, Read.Base, Const);
-+      } else if (-Const <= 4095) {
-+        sub(X, TMP1, Read.Base, -Const);
-+      } else {
-+        LoadConstant(X, TMP1, Const);
-+        add(X, TMP1, Read.Base, TMP1);
-+      }
++  constexpr auto W = ARMEmitter::Size::i32Bit;
++  uint64_t Const;
++  if (Offset.IsInvalid()) {
++    mov(TMP1, Base.X());
++  } else if (IsInlineConstant(Offset, &Const)) {
++    // Inline offsets are bytes, even when an index would have been scaled.
++    if (Const <= 4095) {
++      add(X, TMP1, Base, Const);
++    } else if (-Const <= 4095) {
++      sub(X, TMP1, Base, -Const);
 +    } else {
-+      (void)ApplyMemOperand(Read.Size, Read.Base, TMP1, Read.Offset, Read.OffsetType, Read.OffsetScale);
++      LoadConstant(X, TMP1, Const);
++      add(X, TMP1, Base, TMP1);
 +    }
-+    LoadConstant(ARMEmitter::Size::i32Bit, TMP2, IR::OpSizeToSize(Read.Size));
-+    ldr(TMP3, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatchMixedRead));
-+    str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
-+    blr(TMP3);
-+    ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
-+    cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP2, &Read.Load);
-+    mov(Read.Dst.X(), TMP1);
-+    b_OrRestart(&Read.Done);
++  } else {
++    (void)ApplyMemOperand(Size, Base, TMP1, Offset, OffsetType, OffsetScale);
 +  }
-+}
-+
-+void Arm64JITCore::ResolveMixedReads(uint8_t* Buffer) {
-+  for (const auto& Read : MixedReads) {
-+    const auto PC = reinterpret_cast<uintptr_t>(Buffer + (Read.Load.Location - CodeData.BlockBegin));
-+    // Only edit the temporary buffer. Wine sets bits in its own table, never in JIT code.
-+    ARMEmitter::Emitter Guard(Read.Load.Location - 8, 8);
-+    Guard.ldr(TMP3, TMP3, ((PC >> 8) & 4095) * 8);
-+    (void)Guard.tbnz(TMP3, (PC >> 2) & 63, &Read.Check);
++  LoadConstant(ARMEmitter::Size::i32Bit, TMP2, IR::OpSizeToSize(Size));
++  ldr(TMP3, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.DispatchMixedRead));
++  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, -16);
++  blr(TMP3);
++  ldr<ARMEmitter::IndexType::POST>(ARMEmitter::XReg::lr, ARMEmitter::Reg::rsp, 16);
++  // Keep a short tagged history per thread. On success TMP2 is already zero.
++  const auto Slot = (Site & 63) * sizeof(uint32_t);
++  ldr(TMP3, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.MixedReadMisses));
++  ARMEmitter::ForwardLabel Miss;
++  cbnz_OrRestart(W, TMP2, &Miss);
++  str(TMP2.W(), TMP3, Slot);
++  if (Class == IR::RegClass::GPR) {
++    mov(GetReg(Node).X(), TMP1);
++  } else {
++    mov(GetVReg(Node).Q(), VTMP1.Q());
 +  }
++  b_OrRestart(&Done);
++  BindOrRestart(&Miss);
++  // Drop specialization after 16K consecutive misses at this site. Don't
++  // change NZCV or leave the block until the original load has executed.
++  ARMEmitter::ForwardLabel Same, Resume;
++  ldr(TMP1.W(), TMP3, Slot);
++  LoadConstant(W, TMP2, Site);
++  eor(W, TMP4, TMP2, TMP1, ARMEmitter::ShiftType::LSR, 16);
++  cbz_OrRestart(W, TMP4, &Same);
++  LoadConstant(W, TMP1, Site << 16);
++  BindOrRestart(&Same);
++  add(W, TMP1, TMP1, 1);
++  str(TMP1.W(), TMP3, Slot);
++  tbz_OrRestart(TMP1, 14, &Resume);
++  str(TMP2.W(), STATE, offsetof(FEXCore::Core::CpuStateFrame, MixedReadPending));
++  BindOrRestart(&Resume);
 +}
 +#endif
 +
  DEF_OP(LoadMem) {
    const auto Op = IROp->C<IR::IROp_LoadMem>();
    const auto OpSize = IROp->Size;
-@@ -720,7 +783,9 @@
+@@ -718,9 +787,12 @@
+   const auto MemReg = GuestMemBase(GetReg(Op->Addr));
+   const auto MemSrc = GenerateMemOperand(OpSize, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
  
++#ifdef ARCHITECTURE_arm64ec
++  ARMEmitter::ForwardLabel Done;
++  EmitMixedRead(Node, OpSize, Op->Class, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, Done);
++#endif
    if (Op->Class == IR::RegClass::GPR) {
      const auto Dst = GetReg(Node);
 -
-+#ifdef ARCHITECTURE_arm64ec
-+    auto* Mixed = QueueMixedRead(OpSize, Dst, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale);
-+#endif
      switch (OpSize) {
      case IR::OpSize::i8Bit: ldrb(Dst, MemSrc); break;
      case IR::OpSize::i16Bit: ldrh(Dst, MemSrc); break;
-@@ -728,6 +793,11 @@
-     case IR::OpSize::i64Bit: ldr(Dst.X(), MemSrc); break;
+@@ -746,6 +818,9 @@
      default: LOGMAN_MSG_A_FMT("Unhandled LoadMem size: {}", OpSize); break;
      }
+   }
 +#ifdef ARCHITECTURE_arm64ec
-+    if (Mixed) {
-+      BindOrRestart(&Mixed->Done);
-+    }
++  BindOrRestart(&Done);
 +#endif
-   } else {
-     const auto Dst = GetVReg(Node);
+ }
  
-@@ -786,6 +856,10 @@
+ DEF_OP(LoadMemPair) {
+@@ -786,6 +861,10 @@
      LOGMAN_THROW_A_FMT(Op->OffsetType == IR::MemOffsetType::SXTX, "unexpected offset type");
    }
  
 +#ifdef ARCHITECTURE_arm64ec
-+  auto* Mixed = Op->Class == IR::RegClass::GPR ?
-+                  QueueMixedRead(OpSize, GetReg(Node), MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale) : nullptr;
++  ARMEmitter::ForwardLabel Done;
++  EmitMixedRead(Node, OpSize, Op->Class, MemReg, Op->Offset, Op->OffsetType, Op->OffsetScale, Done);
 +#endif
    if (CTX->HostFeatures.SupportsTSOImm9 && Op->Class == IR::RegClass::GPR) {
      const auto Dst = GetReg(Node);
      uint64_t Offset = 0;
-@@ -860,6 +934,11 @@
+@@ -860,6 +939,9 @@
        dmb(ARMEmitter::BarrierScope::ISHLD);
      }
    }
 +#ifdef ARCHITECTURE_arm64ec
-+  if (Mixed) {
-+    BindOrRestart(&Mixed->Done);
-+  }
++  BindOrRestart(&Done);
 +#endif
  }
  
  DEF_OP(VLoadVectorMasked) {
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -793,9 +793,15 @@
+ #ifdef _WIN32
+   static constexpr uint16_t SuspendMagic {0xCAFE};
+ 
+-  ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
+   ARMEmitter::ForwardLabel l_NoSuspend;
++#ifdef ARCHITECTURE_arm64ec
++  static_assert(offsetof(Core::CpuStateFrame, MixedReadPending) == offsetof(Core::CpuStateFrame, SuspendDoorbell) + 4);
++  ldr(TMP2, STATE_PTR(CpuStateFrame, SuspendDoorbell));
++  (void)cbz(ARMEmitter::Size::i64Bit, TMP2, &l_NoSuspend);
++#else
++  ldr(TMP2.W(), STATE_PTR(CpuStateFrame, SuspendDoorbell));
+   (void)cbz(ARMEmitter::Size::i32Bit, TMP2, &l_NoSuspend);
++#endif
+   brk(SuspendMagic);
+   (void)Bind(&l_NoSuspend);
+ #endif
+@@ -887,6 +893,10 @@
+   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
+ 
+   CodeData.EntryPoints.clear();
++  // A retry can change every host offset. RestoreRIPFromHostPC stops at the
++  // first later PC, so no entries from an abandoned attempt may precede ours.
++  DebugData->GuestOpcodes.clear();
++  DebugData->Subblocks.clear();
+ 
+   // Fairly excessive buffer range to make sure we don't overflow
+   // One page baseline, plus SSANodeMultipler bytes, plus another page for guard page.
 diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 --- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
 +++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
-@@ -681,6 +681,35 @@
+@@ -681,6 +681,36 @@
      (void)b(&LoopTop);
    }
  
 +#ifdef ARCHITECTURE_arm64ec
-+  // TMP1: address -> zero-extended value. TMP2: byte count -> NTSTATUS.
++  // TMP1: address -> low word. VTMP1: full result. TMP2: size -> NTSTATUS.
 +  // PushDynamicRegs saves our return address; the caller saves the guest's x30.
 +  DispatchMixedRead = GetCursorAddress<uint64_t>();
 +  // A site that once faulted may also read ordinary pages. Check the guest page
@@ -184,11 +210,12 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
 +  SpillStaticRegs(TMP4);
 +  mov(ARMEmitter::XReg::x0, TMP1);
 +  mov(ARMEmitter::XReg::x1, TMP2);
-+  str<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::Reg::rsp, -16);
++  stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, ARMEmitter::Reg::rsp, -16);
 +  add(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r2, ARMEmitter::Reg::rsp, 0);
 +  ldr(TMP3, STATE_PTR(CpuStateFrame, Pointers.ReadMixedPage));
 +  blr(TMP3);
 +  mov(TMP2, ARMEmitter::XReg::x0);
++  ldr(VTMP1.Q(), ARMEmitter::Reg::rsp, 0);
 +  ldr<ARMEmitter::IndexType::POST>(TMP1, ARMEmitter::Reg::rsp, 16);
 +  FillStaticRegs();
 +  PopDynamicRegs();
@@ -199,7 +226,7 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/S
    EmitF64Sin();
    EmitF64Cos();
    EmitF64Tan();
-@@ -2759,6 +2788,9 @@
+@@ -2759,6 +2789,9 @@
      Ptrs.ThreadDispatchSyscallHandler = ThreadDispatchSyscallHandler;
      Ptrs.ThreadDispatchCPUIDHandler = ThreadDispatchCPUIDHandler;
      Ptrs.ThreadDispatchRemoveCodeEntry = ThreadDispatchRemoveCodeEntry;
@@ -225,26 +252,69 @@ diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.h b/FEXCore/Sou
 diff --git a/FEXCore/include/FEXCore/Core/CoreState.h b/FEXCore/include/FEXCore/Core/CoreState.h
 --- a/FEXCore/include/FEXCore/Core/CoreState.h
 +++ b/FEXCore/include/FEXCore/Core/CoreState.h
-@@ -437,6 +437,10 @@
+@@ -437,6 +437,11 @@
  #ifdef ARCHITECTURE_arm64ec
    // Nonzero high word on success; low word is the live instruction CRC.
    uint64_t (*QueryCodeCRC)(uint64_t Address, uint32_t Length) {};
-+  const uint64_t* MixedReadSites {};
++  uint32_t (*MixedReadSite)(uint64_t RIP) {};
 +  const uint64_t* MixedPageHints {};
 +  uint64_t ReadMixedPage {};
 +  uint64_t DispatchMixedRead {};
++  uint32_t* MixedReadMisses {};
  #endif
  };
  
+@@ -478,7 +483,11 @@
+ #ifdef _WIN32
+   // Set by the kernel on ARM64EC whenever the JIT should cooperatively suspend running guest code.
+   uint32_t SuspendDoorbell {};
++#ifdef ARCHITECTURE_arm64ec
++  // A separate word in the safe-point load: 1 to re-enter, site ID >= 2 to cool.
++  uint32_t MixedReadPending {};
+ #endif
++#endif
+ 
+   // Pointers that the JIT needs to load to remove relocations
+   JITPointers Pointers;
 diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
 --- a/Source/Windows/ARM64EC/Module.cpp
 +++ b/Source/Windows/ARM64EC/Module.cpp
-@@ -741,7 +741,16 @@
+@@ -50,6 +50,7 @@
+ #include "BTInterface.h"
+ #include "Windows/Common/SHMStats.h"
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <cstdio>
+ #include <type_traits>
+@@ -143,6 +144,7 @@
+ struct FrontendThreadData {
+   FEX::Windows::ScopedHandle ThreadHandle;
+   bool InLockedRWXRead {};
++  uint32_t MixedReadMisses[64] {};
+   FrontendThreadData(FEX::Windows::ScopedHandle&& ThreadHandle)
+     : ThreadHandle {std::move(ThreadHandle)} {}
+ };
+@@ -741,7 +743,30 @@
  }
  
  static bool HasCodeCRC;
-+static const uint64_t* MixedReadSites;
++static const uint64_t* MixedPageHints;
  
++// Shared code can be compiled on a different thread. Keep full guest addresses,
++// not host PCs, and never evict another site and repeatedly invalidate its page.
++static std::atomic<uint64_t> MixedSites[16384] {};
++static constexpr uint64_t ColdSite = 1ULL << 63;
++
++static uint32_t MixedIndex(uint64_t RIP) {
++  return (RIP ^ (RIP >> 14) ^ (RIP >> 28)) & 16383;
++}
++
++static uint32_t MixedReadSite(uint64_t RIP) {
++  const auto Index = MixedIndex(RIP);
++  return MixedSites[Index].load(std::memory_order_relaxed) == RIP ? Index + 2 : 0;
++}
++
 +static NTSTATUS ReadMixedPage(uint64_t Address, uint32_t Length, uint64_t* Value) {
 +  // Address zero is the capability probe, never a successful guest load.
 +  if (!Address) {
@@ -256,32 +326,98 @@ diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.c
  static uint64_t QueryCodeCRC(uint64_t Address, uint32_t Length) {
    ULONG CRC = Length;
    if (NtQueryVirtualMemory(NtCurrentProcess(), reinterpret_cast<const void*>(Address), MemoryFineWineCodeCRC, &CRC, sizeof(CRC), nullptr)) {
-@@ -776,6 +785,13 @@
+@@ -776,6 +801,9 @@
    // FineWine: the first name stays when a prefix hides Wine's own exports from programs.
    const bool IsWine = GetProcAddress(NtDll, "__finewine_get_version") || GetProcAddress(NtDll, "wine_get_version");
    HasCodeCRC = IsWine && !NtQueryVirtualMemory(NtCurrentProcess(), nullptr, MemoryFineWineCodeCRC, nullptr, 0, nullptr);
-+  const char* MixedReads = getenv("FINEWINE_MIXED_READS");
-+  if (HasCodeCRC && MixedReads && MixedReads[0] == '1' && !MixedReads[1]) {
-+    const uint64_t* Hints {};
-+    if (!NtQueryVirtualMemory(NtCurrentProcess(), nullptr, MemoryFineWineMixedRead, &Hints, sizeof(Hints), nullptr)) {
-+      MixedReadSites = Hints;
-+    }
++  if (HasCodeCRC && NtQueryVirtualMemory(NtCurrentProcess(), nullptr, MemoryFineWineMixedRead, &MixedPageHints, sizeof(MixedPageHints), nullptr)) {
++    MixedPageHints = nullptr;
 +  }
    // FineWine: FEX_EAGERCOMMIT=1 turns off committing emulator memory a piece at a time (the
    // lookup tables, the allocator's pages, call-return stacks and compile buffers), to rule it in
    // or out when something misbehaves.
-@@ -1319,6 +1335,11 @@
+@@ -922,6 +950,31 @@
+   FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedSignalTime);
+   LogMan::Msg::DFmt("Exception: Code: {:X} Address: {:X}", Exception->ExceptionCode, reinterpret_cast<uintptr_t>(Exception->ExceptionAddress));
+ 
++  // Wine has already emulated the load and advanced the native PC. Keep this
++  // context intact: guest registers may still be live in temporary registers.
++  if (MixedPageHints && Exception->ExceptionCode == 0x40004659 &&
++      reinterpret_cast<uintptr_t>(Exception->ExceptionAddress) + 4 == NativeContext->Pc) {
++    const auto PC = NativeContext->Pc - 4;
++    if (CTX->IsAddressInCodeBuffer(Thread, PC) && NativeContext->X28 == reinterpret_cast<uintptr_t>(Thread->CurrentFrame)) {
++      const auto RIP = CTX->RestoreRIPFromHostPC(Thread, PC);
++      if (RIP) {
++        // Only one thread invalidates, but every thread already in the old
++        // loop must re-enter after that invalidation has finished.
++        std::scoped_lock Lock(ThreadCreationMutex);
++        auto& Site = MixedSites[MixedIndex(RIP)];
++        const auto Previous = Site.load(std::memory_order_relaxed);
++        if (!Previous || Previous == (RIP | ColdSite)) {
++          Site.store(RIP, std::memory_order_relaxed);
++          InvalidationTracker->InvalidateAlignedInterval(RIP, 1, false);
++        } else if (Previous != RIP) {
++          return true;
++        }
++        Thread->CurrentFrame->MixedReadPending = 1;
++      }
++    }
++    return true;
++  }
++
+   if (NativeContext->Pc == reinterpret_cast<uint64_t>(&ExitFunctionSuspendPoint)) {
+     // A suspend interrupt can occur in ExitFunctionEC before InSimulation is unset and set SuspendDoorbell. If this
+     // occurs then it is still our duty to cooperatively suspend with an appropriate context. To support this, after
+@@ -999,6 +1052,29 @@
+   static constexpr uint32_t SuspendTrapMagic {0xD4395FC0}; // brk #0xCAFE
+   if (Exception->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && *reinterpret_cast<uint32_t*>(NativeContext->Pc) == SuspendTrapMagic) {
+     Exception::ReconstructThreadState(Thread, *NativeContext);
++    if (const auto Pending = std::exchange(Thread->CurrentFrame->MixedReadPending, 0u)) {
++      if (Pending >= 2 && !*CPUArea.Area->SuspendDoorbell) {
++        // Keep the address reserved so a stale translation on another thread
++        // can never cool a different load with the same hash.
++        GetFrontendThreadData(Thread)->MixedReadMisses[Pending & 63] = 0;
++        std::scoped_lock Lock(ThreadCreationMutex);
++        auto& Site = MixedSites[Pending - 2];
++        const auto RIP = Site.load(std::memory_order_relaxed);
++        if (!(RIP & ColdSite)) {
++          Site.store(RIP | ColdSite, std::memory_order_relaxed);
++          InvalidationTracker->InvalidateAlignedInterval(RIP, 1, false);
++        }
++      }
++      if (!*CPUArea.Area->SuspendDoorbell) {
++        // Leave an already-running loop at the same boundary as a suspend.
++        Thread->CurrentFrame->State.callret_sp = NativeContext->X17;
++        NativeContext->Pc = CPUArea.DispatcherLoopTopEnterECFillSRA();
++        NativeContext->Sp = CPUArea.EmulatorStackBase();
++        NativeContext->X11 = 0;
++        NativeContext->X17 = reinterpret_cast<uint64_t>(CPUArea.Area);
++        return true;
++      }
++    }
+     *NativeContext = Exception::StoreStateToPackedECContext(Thread, NativeContext->Fpcr, NativeContext->Fpsr);
+     LogMan::Msg::DFmt("Suspending: RIP: {:X} SP: {:X}", NativeContext->Pc, NativeContext->Sp);
+     CPUArea.Area->InSimulation = 0;
+@@ -1319,6 +1395,11 @@
    FEX::Windows::CallRetStack::InitializeThread(Thread);
    Thread->CurrentFrame->Pointers.ExitFunctionEC = reinterpret_cast<uintptr_t>(&ExitFunctionEC);
    Thread->CurrentFrame->Pointers.QueryCodeCRC = HasCodeCRC ? QueryCodeCRC : nullptr;
-+  if (MixedReadSites) {
-+    Thread->CurrentFrame->Pointers.MixedReadSites = MixedReadSites;
-+    Thread->CurrentFrame->Pointers.MixedPageHints = MixedReadSites + 4096;
++  if (MixedPageHints) {
++    Thread->CurrentFrame->Pointers.MixedReadSite = MixedReadSite;
++    Thread->CurrentFrame->Pointers.MixedPageHints = MixedPageHints;
 +    Thread->CurrentFrame->Pointers.ReadMixedPage = reinterpret_cast<uintptr_t>(&ReadMixedPage);
 +  }
    Thread->CurrentFrame->Pointers.SynchronousExceptionHandler = reinterpret_cast<uintptr_t>(&Exception::SynchronousExceptionHandler);
    CPUArea.StateFrame() = Thread->CurrentFrame;
  
+@@ -1343,6 +1424,7 @@
+ 
+   Thread->FrontendPtr =
+     new FrontendThreadData(FEX::Windows::DupHandle(GetCurrentThread(), THREAD_QUERY_INFORMATION | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT));
++  Frame->Pointers.MixedReadMisses = GetFrontendThreadData(Thread)->MixedReadMisses;
+ 
+   {
+     auto ThreadTID = GetCurrentThreadId();
 diff --git a/Source/Windows/include/winternl.h b/Source/Windows/include/winternl.h
 --- a/Source/Windows/include/winternl.h
 +++ b/Source/Windows/include/winternl.h
@@ -289,48 +425,7 @@ diff --git a/Source/Windows/include/winternl.h b/Source/Windows/include/winternl
  #endif
    MemoryFexStatsShm = 2000,
    MemoryFineWineCodeCRC = 0x4657,
-+  MemoryFineWineMixedRead = 0x4658,
++  MemoryFineWineMixedRead = 0x4659,
  } MEMORY_INFORMATION_CLASS;
  
  #define SystemEmulationBasicInformation (SYSTEM_INFORMATION_CLASS)62
-diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
---- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-+++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-@@ -883,10 +883,17 @@
-   JumpTargets.clear();
-   CallReturnTargets.clear();
-   PendingJumpThunks.clear();
-+#ifdef ARCHITECTURE_arm64ec
-+  MixedReads.clear();
-+#endif
-   JumpTargets.resize(IR->GetHeader()->BlockCount, {});
-   Relocations.resize(PrevNumAllocations, FEXCore::CPU::Relocation::Default()); // Discard any relocations generated from a previous attempt
- 
-   CodeData.EntryPoints.clear();
-+  // A retry can change every host offset. RestoreRIPFromHostPC stops at the
-+  // first later PC, so no entries from an abandoned attempt may precede ours.
-+  DebugData->GuestOpcodes.clear();
-+  DebugData->Subblocks.clear();
- 
-   // Fairly excessive buffer range to make sure we don't overflow
-   // One page baseline, plus SSANodeMultipler bytes, plus another page for guard page.
-@@ -1015,6 +1022,9 @@
-   }
-   PendingTargetLabel = nullptr;
- 
-+#ifdef ARCHITECTURE_arm64ec
-+  EmitMixedReads();
-+#endif
-   ARMEmitter::ForwardLabel l_ExitLink;
-   for (auto& PendingJumpThunk : PendingJumpThunks) {
-     // Align as 64-bit atomics are used on the HostCode field.
-@@ -1126,6 +1136,9 @@
-     LOGMAN_THROW_A_FMT((reinterpret_cast<uintptr_t>(AllocatedInfo.BufferAllocationOffset) % 16) == 0, "Allocated buffer wasn't 16B "
-                                                                                                       "aligned?");
- 
-+#ifdef ARCHITECTURE_arm64ec
-+    ResolveMixedReads(AllocatedInfo.BufferAllocationOffset);
-+#endif
-     // Adjust host addresses
-     const auto Delta = AllocatedInfo.BufferAllocationOffset - CodeData.BlockBegin;
-     CodeData.BlockBegin += Delta;
