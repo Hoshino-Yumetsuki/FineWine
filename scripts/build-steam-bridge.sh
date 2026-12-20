@@ -12,11 +12,13 @@
 #
 #   scripts/build-steam-bridge.sh fetch     download Valve's sources and assemble the trees
 #   scripts/build-steam-bridge.sh place     put them in the Wine tree and register them
-#   scripts/build-steam-bridge.sh build     build lsteamclient.dll, lsteamclient.so, steam.exe
+#   scripts/build-steam-bridge.sh build     build lsteamclient.dll, lsteamclient.so, steam.exe and the
+#                                           bridge across a VM (runtime-extras/steam-bridge/vm)
 #   scripts/build-steam-bridge.sh install   copy them into build/finewine-runtime/lib/steam-bridge
 #   scripts/build-steam-bridge.sh all       everything above, in order
 #
-# Env: BUILD_DIR (default ./build), JOBS, FINEWINE_UNLOCKED (see finewine-sources.lock)
+# Env: BUILD_DIR (default ./build), JOBS, FINEWINE_UNLOCKED (see finewine-sources.lock),
+#      LLVM_MINGW (an llvm-mingw folder to use instead of downloading the pinned one)
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 . "$REPO/scripts/lib/sources-lock.sh"; lock_load
@@ -39,6 +41,33 @@ toolchain(){
   export PATH="$("$BREW" --prefix bison)/bin:$("$BREW" --prefix llvm)/bin:$("$BREW" --prefix lld)/bin:$PATH"
 }
 sha(){ shasum -a 256 "$1" | cut -d' ' -f1; }
+# The bridge across a VM is built with llvm-mingw (finewine-sources.lock).
+LLVM_MINGW="${LLVM_MINGW:-$WORK/cache/llvm-mingw-$STEAM_BRIDGE_LLVM_MINGW_TAG}"
+# What FineWine needs in lib/steam-bridge/vm (WineRuntime.steamVMBridge).
+vm_complete(){
+  local d="$1"
+  [ -x "$d/fwsteam-proxy" ] && [ -x "$d/fwsteam-send" ] && [ -f "$d/ntdll.so" ] \
+    && [ -f "$d/fwsteam.exe" ] && [ -f "$d/guest/steamclient64.dll" ] && [ -f "$d/guest/steamclient.dll" ]
+}
+
+fetch_llvm_mingw(){
+  [ -x "$LLVM_MINGW/bin/aarch64-w64-mingw32-clang" ] && return 0
+  local tarball="$WORK/cache/$STEAM_BRIDGE_LLVM_MINGW_ASSET"
+  mkdir -p "$WORK/cache"
+  if [ ! -f "$tarball" ]; then
+    echo "fetching llvm-mingw $STEAM_BRIDGE_LLVM_MINGW_TAG"
+    curl -fsSL -o "$tarball.part" \
+      "https://github.com/mstorsjo/llvm-mingw/releases/download/$STEAM_BRIDGE_LLVM_MINGW_TAG/$STEAM_BRIDGE_LLVM_MINGW_ASSET"
+    mv "$tarball.part" "$tarball"
+  fi
+  local got; got="$(sha "$tarball")"
+  if [ "$got" != "$STEAM_BRIDGE_LLVM_MINGW_SHA256" ]; then
+    rm -f "$tarball"; lock_fail "$STEAM_BRIDGE_LLVM_MINGW_ASSET is $got, but finewine-sources.lock pins $STEAM_BRIDGE_LLVM_MINGW_SHA256"
+  fi
+  rm -rf "$LLVM_MINGW.part"; mkdir -p "$LLVM_MINGW.part"
+  tar xJf "$tarball" -C "$LLVM_MINGW.part" --strip-components=1
+  mv "$LLVM_MINGW.part" "$LLVM_MINGW"
+}
 
 # One file from a Valve repository at a commit, checked against the lock file.
 fetch_header(){
@@ -56,6 +85,8 @@ fetch_header(){
 }
 
 cmd_fetch(){
+  log "Fetching llvm-mingw $STEAM_BRIDGE_LLVM_MINGW_TAG (for the bridge across a VM)"
+  fetch_llvm_mingw
   log "Fetching Valve's lsteamclient (Proton ${STEAM_BRIDGE_PROTON_COMMIT:0:12})"
   local tarball="$WORK/cache/proton-$STEAM_BRIDGE_PROTON_COMMIT.tar.gz" base="$WORK/cache/lsteamclient-$STEAM_BRIDGE_PROTON_COMMIT"
   mkdir -p "$WORK/cache"
@@ -248,7 +279,16 @@ cmd_build(){
     -o "$WORK/out/overlay-shim.dylib" "$HERE/overlay-shim/overlay_shim.m"
   codesign --force --sign - "$WORK/out/overlay-shim.dylib" 2>/dev/null
   case "$(pe_info "$dll/$A/lsteamclient.dll")" in *builtin) ;; *) die "lsteamclient.dll is not a Wine module" ;; esac
-  ls -l "$dll/$A/lsteamclient.dll" "$dll/lsteamclient.so" "$out/steam.exe"
+
+  # The bridge for a game in a VM (a Seemless runner): the guest's steamclient stand-ins send
+  # their calls to fwsteam-proxy, which makes them with this lsteamclient.so's Mac half.
+  echo "the Steam bridge across a VM (runtime-extras/steam-bridge/vm)"
+  fetch_llvm_mingw
+  "$HERE/vm/build.sh" --lsteamclient-src "$SRC/$dll" --wine-src "$SRC" --wine-obj "$OBJ" --llvm-mingw "$LLVM_MINGW" \
+    --out "$WORK/out/vm" >"$BUILD_DIR/steam-bridge-vm.log" 2>&1 \
+    || die "the bridge across a VM failed: see $BUILD_DIR/steam-bridge-vm.log"
+  vm_complete "$WORK/out/vm" || die "the bridge across a VM is incomplete: see $BUILD_DIR/steam-bridge-vm.log"
+  ls -l "$dll/$A/lsteamclient.dll" "$dll/lsteamclient.so" "$out/steam.exe" "$WORK/out/vm" "$WORK/out/vm/guest"
 }
 
 # Into the runtime, in a folder of their own: nothing here is loaded unless FineWine's Steam
@@ -257,6 +297,7 @@ cmd_build(){
 #   lib/steam-bridge/overlay-shim.dylib   named to lsteamclient, which loads it with Steam's overlay
 #   lib/steam-bridge/steam   copied into a prefix's Steam folder: lsteamclient.dll (a file must
 #                            be there for Wine to load it outside prefix setup) and steam.exe
+#   lib/steam-bridge/vm      the bridge for a game in a VM (runtime-extras/steam-bridge/vm)
 # Valve's own Windows client files (steamclient64.dll and its two libraries) are not part of
 # this: they are Valve's, and are fetched from Valve on the user's Mac.
 cmd_install(){
@@ -272,6 +313,10 @@ cmd_install(){
         "$OUT/lib/wine/aarch64-unix/lsteamclient.so" \
         "$OUT/lib/wine/i386-windows/steam.exe" "$OUT/lib/wine/i386-windows/lsteamclient.dll"
   rm -rf "$dest"; mkdir -p "$dest/wine" "$dest/steam"
+  vm_complete "$WORK/out/vm" || die "no bridge across a VM in $WORK/out/vm: run \`$0 build\` first"
+  ditto "$WORK/out/vm" "$dest/vm"
+  cp "$HERE/lsteamclient/LICENSE" "$dest/vm/LICENSE.steamworks"
+  cp "$SRC/COPYING.LIB" "$dest/vm/LICENSE.wine-lgpl"
   cp "$OBJ/dlls/lsteamclient/aarch64-windows/lsteamclient.dll" "$dest/wine/lsteamclient.dll"
   cp "$OBJ/dlls/lsteamclient/lsteamclient.so" "$dest/wine/lsteamclient.so"
   # For 32-bit games, in the folder Wine looks in for a 32-bit program's libraries.

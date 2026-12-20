@@ -1,0 +1,116 @@
+--- a/steamclient_main.c	2026-12-20 14:55:03
++++ b/steamclient_main.c	2026-12-20 14:55:03
+@@ -49,6 +49,11 @@
+ 
+ static char temp_path_buffer[TEMP_PATH_BUFFER_LENGTH];
+ 
++/* FineWine, the VM bridge: unix calls go to fwsteam-proxy on the Mac (vm/standin/fws_standin.c). */
++extern NTSTATUS fws_unix_call( unsigned int code, void *args );
++extern void fws_init( HINSTANCE instance );
++extern void fws_detach( void );
++
+ static CRITICAL_SECTION steamclient_cs = { NULL, -1, 0, 0, 0, 0 };
+ static HANDLE steam_overlay_event;
+ static BOOL wsa_initialized;
+@@ -66,9 +71,10 @@
+             init_type_info_rtti( (char *)instance );
+             init_rtti( (char *)instance );
+ #endif
+-            __wine_init_unix_call();
++            fws_init( instance );
+             break;
+         case DLL_PROCESS_DETACH:
++            fws_detach();
+             CloseHandle(steam_overlay_event);
+             if (wsa_initialized)
+             {
+@@ -83,7 +89,7 @@
+ 
+ NTSTATUS steamclient_call( unsigned int code, void *args, const char *name )
+ {
+-    NTSTATUS status = WINE_UNIX_CALL( code, args );
++    NTSTATUS status = fws_unix_call( code, args );
+ 
+     if (status == STATUS_ACCESS_VIOLATION)
+     {
+@@ -152,50 +158,15 @@
+ 
+     if (!alloc_base)
+     {
+-        static const WCHAR steamclient64W[] = {'s','t','e','a','m','c','l','i','e','n','t','6','4','.','d','l','l',0};
+-        static const WCHAR steamclientW[] = {'s','t','e','a','m','c','l','i','e','n','t','.','d','l','l',0};
+-        const IMAGE_SECTION_HEADER *sec;
+-        const IMAGE_NT_HEADERS *nt;
+-        HMODULE mod;
+-
+-        /* A 64 bit game loads steamclient64.dll, a 32 bit one steamclient.dll. */
+-        if (!(mod = GetModuleHandleW(steamclient64W)) && !(mod = GetModuleHandleW(steamclientW)))
+-        {
+-            WARN("Module not found, err %lu.\n", GetLastError());
+-            alloc_base = error_ptr;
+-            return NULL;
+-        }
+-        if (!(nt = RtlImageNtHeader(mod)))
+-        {
+-            FIXME("Got NULL NT image headers.\n");
+-            alloc_base = error_ptr;
+-            return NULL;
+-        }
+-        sec = (const IMAGE_SECTION_HEADER *)((const BYTE *)&nt->OptionalHeader + nt->FileHeader.SizeOfOptionalHeader);
+-        for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+-        {
+-            if (!memcmp(sec[i].Name, ".data", 5))
+-            {
+-                alloc_start = alloc_base = (BYTE *)mod + sec[i].VirtualAddress;
+-                alloc_end = alloc_base + sec[i].SizeOfRawData;
+-                if (alloc_end - alloc_start < sizeof(magic))
+-                {
+-                    ERR(".data section is too small.\n");
+-                    alloc_base = error_ptr;
+-                    return NULL;
+-                }
+-                TRACE("Found .data section, start %p, end %p.\n", alloc_base, alloc_end);
+-                *(unsigned int *)alloc_base = magic;
+-                alloc_base += sizeof(unsigned int);
+-                break;
+-            }
+-        }
+-        if (i == nt->FileHeader.NumberOfSections)
+-        {
+-            FIXME(".data section not found.\n");
+-            alloc_base = error_ptr;
+-            return NULL;
+-        }
++        /* FineWine, the VM bridge: this DLL is steamclient(64).dll itself, so the interfaces
++         * go in a pool of its own (still inside the module, as games check), not over its
++         * own .data section, which holds its vtables. */
++        static BYTE pool[0x80000] __attribute__((aligned(16)));
++        alloc_start = alloc_base = pool;
++        alloc_end = pool + sizeof(pool);
++        *(unsigned int *)alloc_base = magic;
++        alloc_base += 16;
++        TRACE("interface pool %p-%p\n", alloc_start, alloc_end);
+     }
+ 
+     if (alloc_end - alloc_base < size)
+@@ -337,11 +308,17 @@
+     struct steamclient_get_unix_buffer_params params = {.buf = buf};
+     void *ret;
+ 
+-    if ((UINT_PTR)buf.ptr == buf.ptr && (UINT_PTR)(buf.ptr + buf.len) == (buf.ptr + buf.len))
+-        return (void *)(UINT_PTR)buf.ptr;
++    /* FineWine, the VM bridge: a Mac address is never one of this process, so the buffer is
++     * always copied, and one the Mac side cannot copy is no buffer. */
++    if (!buf.ptr) return NULL;
+ 
+     if (!(params.ptr = ret = HeapAlloc( GetProcessHeap(), 0, buf.len ))) return NULL;
+-    if (STEAMCLIENT_CALL( steamclient_get_unix_buffer, &params ) || (ret != params.ptr))
++    if (STEAMCLIENT_CALL( steamclient_get_unix_buffer, &params ))
++    {
++        HeapFree( GetProcessHeap(), 0, ret );
++        return NULL;
++    }
++    if (ret != params.ptr)
+     {
+         HeapFree( GetProcessHeap(), 0, ret );
+         ret = params.ptr;

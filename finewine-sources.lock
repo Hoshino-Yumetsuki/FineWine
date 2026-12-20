@@ -116,6 +116,13 @@ STEAM_BRIDGE_OPENVR_H_SHA256=4f1242febb91d23e1a8317b988dbecec63476603f67458872d3
 STEAM_BRIDGE_IVRCLIENTCORE_H_SHA256=07c8ce981a59fb7cd1dc30572f0c9972d98e6275e95527f0f7a74a18bc0cf846
 STEAM_BRIDGE_VALVE_WINE_COMMIT=015230dc0f78a543032dea0907f6c97304b25ca3
 STEAM_BRIDGE_WINE_HEAP_H_SHA256=e51df7c87744e3cbea4cd03d1e08573205252eb275166c0d01f87340991550e7
+# The bridge across a VM (runtime-extras/steam-bridge/vm) builds its Windows files (the
+# guest helper and the steamclient stand-ins) with llvm-mingw, from github.com/mstorsjo/llvm-mingw:
+# the release at this tag (its commit), the macOS asset by its checksum.
+STEAM_BRIDGE_LLVM_MINGW_TAG=20261202
+STEAM_BRIDGE_LLVM_MINGW_COMMIT=10242c0ae0aa9b25d29b26065d04165da17d1f90
+STEAM_BRIDGE_LLVM_MINGW_ASSET=llvm-mingw-20261202-ucrt-macos-universal.tar.xz
+STEAM_BRIDGE_LLVM_MINGW_SHA256=cbf33e0d169989c45f250c01e22f6db85471def1c53474a9b408419de2f2e4fa
 
 # GLDirect 5, OpenGL 1.x on Direct3D 9 for 32-bit OpenGL games (scripts/build-gldirect.sh),
 # from github.com/MrRendroc/gldirect, with Siliconium's patch (patches/gldirect/0001).

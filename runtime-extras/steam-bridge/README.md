@@ -60,24 +60,71 @@ and installs them into `build/finewine-runtime/lib/steam-bridge`.
 
 For a game whose prefix runs on a runner (a Seemless VM), FineWine's Steam tool shows the game's
 Mac folder to Windows with the runner's `play` and starts it through a guest helper, while a Mac
-proxy answers its Steam calls over a runner channel (`SteamPlay+Runner.swift`, Seemless
-`docs/spikes/finewine-runner.md` §2A.9 and §2A.11). It needs these files in the runtime's
-`lib/steam-bridge/vm`:
+proxy makes its Steam calls over a runner channel (`SteamPlay+Runner.swift`, Seemless
+`docs/spikes/finewine-runner.md` §2A.9 and §2A.11). Its sources are in [`vm/`](vm/) (rebuilt
+2026-12-20; the first bridge's sources were lost, and its protocol is not this one).
+`build-steam-bridge.sh build` builds it with `vm/build.sh` and llvm-mingw (pinned in
+`finewine-sources.lock`, downloaded by `fetch`; `LLVM_MINGW=<folder>` uses another copy), and
+`install` puts it in the runtime's `lib/steam-bridge/vm`:
 
-- `fwsteam-proxy`, `ntdll.so`: the Mac proxy, built with Valve's lsteamclient;
-- `fwsteam-send`: sends a folder over a channel;
-- `fwsteam.exe`: the guest helper (x86-64; with no arguments it installs itself in
-  `C:\FineWine\steam` and receives the rest over the `files` channel);
-- `guest/steamclient64.dll`: the guest's stand-in for Steam's client library;
-- `NOTICE`, `LICENSE.steamworks`, `LICENSE.wine-lgpl`.
+- `fwsteam-proxy` + `ntdll.so` (`vm/proxy/`, Mac): loads the runtime's own `lsteamclient.so`
+  (so both must come from the same build: the call table's hash is checked at both ends) with a
+  small `ntdll.so` in place of Wine's, and makes each call the guest sends with it;
+- `fwsteam-send` (`vm/send/`, Mac): sends `guest/` over the `files` channel;
+- `fwsteam.exe` (`vm/helper/`, Windows on ARM): with no arguments it installs itself in
+  `C:\FineWine\steam` and receives `guest/` (`fwsteam-copy.json` records it); with
+  `--port … --appid … -- game.exe` it sets up Steam's registry keys (`ActiveProcess`: `pid`,
+  `SteamClientDll64`, `SteamClientDll`, `SteamPath`, `Universe`), Steam's events and window,
+  starts the game in a job that allows breakaway (`CREATE_BREAKAWAY_FROM_JOB`, which Ubisoft's
+  starter uses), carries every game process's calls between its pipe and the channel, and exits
+  with the game's code once the job is empty;
+- `guest/steamclient64.dll` and `guest/steamclient.dll` (`vm/standin/`, x64 and 32-bit): Valve's
+  lsteamclient Windows half, built with llvm-mingw, with its unix calls sent to the helper's pipe
+  (`standin/main.patch`, `standin/fws_standin.c`). The 32-bit one is for programs such as
+  Ubisoft's `UbisoftGameLauncher.exe`.
 
-**The sources and the build script for these were lost (2026-12) before they were committed.**
-Only the built files of 2026-12-15 survive. Nothing here builds them: keep them in
-`build/finewine-runtime/lib/steam-bridge/vm` (a fresh `build-finewine-runtime.sh` run does not put
-them back; copy them in again from a saved copy). The guest and the proxy must come from the same
-build. Rebuilding them from source is a separate piece of work.
+How a call travels (`vm/protocol.h`): the stand-in sends the call's params; the proxy makes the
+call with them, and when the Mac half reads memory of the game it asks for that page (FETCH,
+16 KiB, mapped in on the fault), then sends back the bytes the call changed (STORE) and the
+result. A 64-bit game's pointers are moved into arenas in the proxy; a 32-bit game gets a 4 GB
+window at a multiple of 4 GB, which `lsteamclient.so`'s wow64 thunks use (the `__wine_wow_window_base`
+of runtime patch 0043). The guest is untrusted: the proxy takes only interface handles, buffers,
+callback tokens and result pairs it gave out, params of the exact size, at most 20000 calls a
+second, and refuses calls whose arguments it cannot carry across (server lists, networking
+messages, `char **` lists: 125 of 6568, listed when the proxy ends).
+
+Each game process gets a worker of its own in the proxy (`fwsteam-proxy --worker`, forked when
+the guest opens a connection, ended when it closes): its own `lsteamclient.so` and Mac Steam
+client library, as each Windows process has its own `steamclient64.dll`. Sharing one broke Rainbow
+Six Siege: Ubisoft's starter holds pipe 1 and user 1, the game then got pipe 2, and it passes
+pipe and user the wrong way round (`GetISteamUser(user, pipe)`), which only works while both are 1
+("CreateFn failed for SteamUser020 User"). The proxy always logs each connection's first 300
+calls and every failure with the start of their params (`--verbose`: every call).
+
+Tests without a VM: `vm/test/run.sh build/steam-bridge/out/vm build/finewine-runtime/lib/steam-bridge/wine/lsteamclient.so`
+(Steam running here): `fwsteam-send` against a fake receiver, and the proxy against the Mac's
+Steam as a 64-bit and a 32-bit game (app 480): interfaces, SteamID, app id, a returned buffer,
+made-up handles refused.
+
+`finewine-app/scripts/build-app.sh` warns when the runtime it bundles has no `vm/`
+(`REQUIRE_STEAM_VM_BRIDGE=1` makes that fatal). A new build changes the bridge's fingerprint, so
+FineWine puts the guest files into the VM again on the next Play.
 
 ## Limits
+
+- **Bridge across a VM:** checked in the VM with `vm/test/steamcheck.c` (2026-12-20: a 64-bit and
+  a 32-bit program get SteamClient020, a pipe, the user, SteamID, app id and country through
+  `fwsteam.exe` and the proxy), with a game's own `steam_api64.dll` (`vm/test/apicheck.c`:
+  SteamAPI_Init, SteamUser020, SteamID) and with Rainbow Six Siege (Ubisoft's 32-bit starter and
+  the game both start Steam and get the user). Siege itself still cannot run on Windows on ARM:
+  its boot chain ends in `sen_launcher.exe`, which needs Ubisoft Anti-Cheat's service and kernel
+  driver (`sen_driver.sys`), and both are x64 only; Windows on ARM cannot load x64 kernel drivers.
+  Two lessons from the first VM run:
+  the guest's channel reads must never be cancelled (bytes arriving then were lost, so the
+  install failed with "nothing arrived"), and Proton's interface allocator, which borrows the
+  real `steamclient64.dll`'s `.data`, must not run in a stand-in that *is* that DLL (it wrote
+  over its own vtables; `standin/main.patch` gives it a pool of its own). The Steam overlay cannot draw into a game in a VM; the proxy turns it off.
+  Calls listed as refused when the proxy ends return as failed in the game.
 
 - 32-bit games: FineWine's Steam settings describe the tool as for 64-bit games. A 32-bit `lsteamclient.dll` is built and loads in a 32-bit program, but has not been tried with a real game started from Steam ([doc 52](../../docs/project-information/52-proton-11.0-3-update.md)).
 - The Steam overlay is untested with this runtime. The helper for it is built and passed to the game, as NotProton does for CrossOver's ARM64 Wine.
@@ -93,6 +140,7 @@ Most of these parts are **not** under this repository's GPL-3.0-or-later:
 | `steam-helper/steam.cpp`, `posix_compat.h`, `dlfcn.h`, `Makefile.in` | BSD 3-Clause, Valve Corporation: [`steam-helper/LICENSE`](steam-helper/LICENSE) |
 | `steam-helper/jsoncpp.cpp`, `steam-helper/json/` | JsonCpp: public domain or MIT, as their headers say |
 | `overlay-shim/` | GPL-3.0, from NotProton (the same licence as this repository) |
+| `vm/` | GPL-3.0-or-later; the stand-ins built from it contain Valve's lsteamclient (Steamworks SDK licence) and Wine headers (LGPL-2.1-or-later), whose texts go beside them (`lib/steam-bridge/vm/LICENSE.*`) |
 
 `steam.exe` is compiled against Steamworks SDK headers (Steamworks SDK licence), OpenVR
 headers (BSD 3-Clause) and Wine headers (LGPL-2.1-or-later). The built files carry both licence

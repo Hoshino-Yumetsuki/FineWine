@@ -1,0 +1,11 @@
+FineWine's Steam bridge across a VM (runtime-extras/steam-bridge/vm in FineWine's sources).
+
+  guest/steamclient64.dll,  Valve's lsteamclient Windows half (Steamworks SDK licence:
+  guest/steamclient.dll     LICENSE.steamworks), built with Wine's headers (LGPL-2.1-or-later:
+                            LICENSE.wine-lgpl), with FineWine's transport (GPL-3.0-or-later)
+  fwsteam-proxy, ntdll.so   FineWine's code (GPL-3.0-or-later) with call tables generated from
+                            Valve's lsteamclient headers and Wine's headers
+  fwsteam.exe, fwsteam-send FineWine's code (GPL-3.0-or-later)
+
+No Microsoft or Valve Windows binary is included: the steamclient DLLs here are FineWine's
+stand-ins, which send each call to the Mac's Steam client through fwsteam-proxy.
