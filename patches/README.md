@@ -523,6 +523,9 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0159` | skip empty MSync wakes, block instead of spinning on multi-object registration and let WaitAll take abandoned mutexes (restart the prefix before switching builds) | FineWine |
 | `0160` | reduce mixed-page cache collisions and check individual x64 data reads | FineWine |
 | `0161` | shorten single-object and address waits, spread independent locks across cache lines and avoid duplicate multi-wait notifications | FineWine |
+| `0163` | read a native DLL's own version and resources when Wine has a builtin of its name | FineWine |
+| `0164` | msi: set UPGRADINGPRODUCTCODE when removing an older product | FineWine |
+| `0165` | end the Visual C++ redistributable with 0 when a newer runtime is installed (`FINEWINE_VCREDIST_STRICT=1` keeps 1638) | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (dropped, upstream in Wine 12).
 
@@ -1308,6 +1311,20 @@ input-method ones:
   longer space every letter as wide as the font's widest symbol on East Asian code pages.
   Full-width text takes two columns. Existing prefixes don't need a font reset.
   Test: `tests/runtime/console-cells.c`.
+- `0163-ntdll-kernelbase-read-a-native-dlls-own-resources.patch`: `GetFileVersionInfo` of a
+  native DLL that Wine also builds (a Visual C++ runtime) read Wine's builtin: image views of
+  Microsoft DLLs were swapped for the builtin, and a data file load returned a loaded builtin of
+  the same name. Windows Installer then removed newer VC++ DLLs it took for older ones. Views
+  that can run code still get the builtin. Test: `tests/runtime/native-version.c`.
+- `0164-msi-tell-an-older-product-who-is-upgrading-it.patch`: `RemoveExistingProducts` passes
+  `UPGRADINGPRODUCTCODE`, so a WiX dependency check in the older package no longer keeps it
+  (VC++ 2019 stayed registered beside VC++ 2022). Checked by hand on a Cities: Skylines II
+  prefix: no automated test, as it needs two upgrade-related MSI packages.
+- `0165-ntdll-report-success-when-vc-redist-finds-a-newer-runtime.patch`: `vc_redist*.exe` and
+  `vcredist*.exe` end with 0 instead of 1638 ("a newer version is installed"). On ARM64 the x64
+  redistributable installs the ARM64 runtime, which installers that check for the x64 one miss;
+  those that chain VC_redist without accepting 1638 (the Paradox Launcher) failed. Test:
+  `tests/runtime/native-version.c`.
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:

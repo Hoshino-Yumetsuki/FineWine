@@ -1,0 +1,79 @@
+msi: Tell an older product who is upgrading it.
+
+Windows sets UPGRADINGPRODUCTCODE when RemoveExistingProducts removes an older product. Wine
+didn't, so a WiX dependency check in the older package (Visual C++ runtimes have one) found the
+new product as a dependent and kept the old one, quietly. VC++ 2019 x64 14.28 stayed registered
+beside VC++ 2022 14.52 on ARM64, and installers that look it up by upgrade code (Paradox Launcher
+for Cities: Skylines II) installed VC++ again. Pass the property and log a removal that fails.
+
+Generated-by: LLM
+
+diff --git a/dlls/msi/action.c b/dlls/msi/action.c
+--- a/dlls/msi/action.c
++++ b/dlls/msi/action.c
+@@ -7484,41 +7484,60 @@ static UINT ITERATE_RemoveExistingProducts( MSIRECORD *rec, LPVOID param )
+     MSIPACKAGE *package = param;
+     const WCHAR *property = MSI_RecordGetString( rec, 7 );
+     int attrs = MSI_RecordGetInteger( rec, 5 );
+-    UINT len = ARRAY_SIZE( L"msiexec /qn /i %s REMOVE=%s" );
+-    WCHAR *product, *features, *cmd;
++    /* Windows tells the old product who is upgrading it. Without UPGRADINGPRODUCTCODE, a WiX
++     * dependency check (Visual C++ runtimes have one) sees the new product as a dependent and
++     * keeps the old one, which then misleads every installer that looks for it. */
++    UINT len = ARRAY_SIZE( L"msiexec /qn /i %s REMOVE=%s UPGRADINGPRODUCTCODE=%s" );
++    WCHAR *product, *features, *upgrading, *cmd;
+     STARTUPINFOW si;
+     PROCESS_INFORMATION info;
++    DWORD code = 0;
+     BOOL ret;
+ 
+     if (attrs & msidbUpgradeAttributesOnlyDetect) return ERROR_SUCCESS;
+     if (!(product = msi_dup_property( package->db, property ))) return ERROR_SUCCESS;
+ 
+     deformat_string( package, MSI_RecordGetString( rec, 6 ), &features );
++    upgrading = msi_dup_property( package->db, L"ProductCode" );
+ 
+     len += lstrlenW( product );
+     if (features)
+         len += lstrlenW( features );
+     else
+         len += ARRAY_SIZE( L"ALL" );
++    if (upgrading) len += lstrlenW( upgrading );
+ 
+     if (!(cmd = malloc( len * sizeof(WCHAR) )))
+     {
+         free( product );
+         free( features );
++        free( upgrading );
+         return ERROR_OUTOFMEMORY;
+     }
+-    swprintf( cmd, len, L"msiexec /qn /i %s REMOVE=%s", product, features ? features : L"ALL" );
+-    free( product );
++    if (upgrading)
++        swprintf( cmd, len, L"msiexec /qn /i %s REMOVE=%s UPGRADINGPRODUCTCODE=%s", product,
++                  features ? features : L"ALL", upgrading );
++    else
++        swprintf( cmd, len, L"msiexec /qn /i %s REMOVE=%s", product, features ? features : L"ALL" );
++    TRACE( "%s\n", debugstr_w(cmd) );
+     free( features );
++    free( upgrading );
+ 
+     memset( &si, 0, sizeof(STARTUPINFOW) );
+     ret = CreateProcessW( NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &info );
+     free( cmd );
+-    if (!ret) return GetLastError();
++    if (!ret)
++    {
++        free( product );
++        return GetLastError();
++    }
+     CloseHandle( info.hThread );
+ 
+     WaitForSingleObject( info.hProcess, INFINITE );
++    GetExitCodeProcess( info.hProcess, &code );
+     CloseHandle( info.hProcess );
++    if (code) WARN( "removing %s ended with %lu\n", debugstr_w(product), code );
++    free( product );
+     return ERROR_SUCCESS;
+ }
+ 

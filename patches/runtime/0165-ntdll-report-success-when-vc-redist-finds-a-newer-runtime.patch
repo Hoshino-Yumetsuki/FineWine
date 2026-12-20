@@ -1,0 +1,44 @@
+ntdll: Report success when the Visual C++ redistributable finds a newer runtime.
+
+Microsoft's VC_redist ends with 1638 (ERROR_PRODUCT_VERSION) when a newer runtime of its family
+is installed. On ARM64 Windows its x64 package installs the ARM64 runtime, which installers that
+look for the x64 one don't find, so they run VC_redist and fail on 1638 (Paradox Launcher's for
+Cities: Skylines II). The newer runtime serves the older one's programs: end vc_redist*.exe and
+vcredist*.exe with 0 instead. FINEWINE_VCREDIST_STRICT=1 keeps 1638. Test with
+tests/runtime/native-version.c.
+
+Generated-by: LLM
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4123,8 +4123,29 @@ void WINAPI LdrShutdownProcess(void)
+ /******************************************************************
+  *		RtlExitUserProcess (NTDLL.@)
+  */
++/* FineWine: Microsoft's Visual C++ redistributable ends with 1638 (ERROR_PRODUCT_VERSION) when
++ * a newer runtime of its family is installed. Installers that chain it and don't expect that
++ * fail. Windows on x64 rarely gets there, as they skip the redistributable on seeing the x64
++ * runtime, but on ARM64 Windows the x64 redistributable installs the ARM64 runtime, which they
++ * don't look for. The newer runtime serves the older one's programs: report success.
++ * FINEWINE_VCREDIST_STRICT=1 keeps 1638. */
++static DWORD vcredist_exit_status( DWORD status )
++{
++    const UNICODE_STRING *image = &NtCurrentTeb()->Peb->ProcessParameters->ImagePathName;
++    const WCHAR *name = image->Buffer, *end = image->Buffer + image->Length / sizeof(WCHAR), *p;
++
++    if (status != 1638 || !name) return status;
++    for (p = name; p < end; p++) if (*p == '\\' || *p == '/') name = p + 1;
++    if (wcsnicmp( name, L"vc_redist", 9 ) && wcsnicmp( name, L"vcredist", 8 )) return status;
++    if (finewine_env_is_one( L"FINEWINE_VCREDIST_STRICT" )) return status;
++    WARN( "%s: a newer Visual C++ runtime is installed, ending with 0 instead of 1638\n",
++          debugstr_wn( name, end - name ) );
++    return 0;
++}
++
+ void WINAPI RtlExitUserProcess( DWORD status )
+ {
++    status = vcredist_exit_status( status );
+     RtlEnterCriticalSection( &loader_section );
+     RtlAcquirePebLock();
+     NtTerminateProcess( 0, status );

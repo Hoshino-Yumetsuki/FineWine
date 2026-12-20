@@ -1,0 +1,96 @@
+ntdll, kernelbase: Read a native DLL's own resources when Wine has a builtin of its name.
+
+GetFileVersionInfo maps a DLL with LOAD_LIBRARY_AS_IMAGE_RESOURCE. NtMapViewOfSection replaced
+any image view of a Microsoft DLL with Wine's builtin, so the version of a native vcruntime140.dll
+read as the builtin's (none, error 1812) or another build's. LoadLibraryEx also returned an
+already loaded builtin of the same name for a data file load. Windows shows the file itself.
+
+Windows Installer then took newer native files for older ones: removing VC++ 2019 (14.28) after
+VC++ 2022 (14.52) deleted vcruntime140.dll, concrt140.dll and five more from system32.
+
+Keep the builtin for views that can run code (the loader maps with PAGE_EXECUTE_READ) and for
+Wine's own builtin and placeholder files. Test with tests/runtime/native-version.c.
+
+Generated-by: LLM
+
+diff --git a/dlls/kernelbase/loader.c b/dlls/kernelbase/loader.c
+--- a/dlls/kernelbase/loader.c
++++ b/dlls/kernelbase/loader.c
+@@ -145,6 +145,43 @@ failed:
+ }
+ 
+ 
++/* FineWine: on Windows the loaded module of a name is the file on disk. Here it can be Wine's
++ * builtin while the disk holds a native DLL of the same name (a VC++ runtime, say), and a data
++ * file load must then read the disk: GetFileVersionInfo would report the builtin's version, and
++ * Windows Installer would remove a newer native file it took for an older one. */
++static BOOL is_wine_dll_image( const void *base, SIZE_T size )
++{
++    static const char builtin[] = "Wine builtin DLL", placeholder[] = "Wine placeholder DLL";
++    const IMAGE_DOS_HEADER *dos = base;
++    const char *signature = (const char *)(dos + 1);
++
++    if (size < sizeof(*dos) + sizeof(placeholder) || dos->e_magic != IMAGE_DOS_SIGNATURE) return FALSE;
++    if (dos->e_lfanew < sizeof(*dos) + sizeof(builtin)) return FALSE;
++    return !memcmp( signature, builtin, sizeof(builtin) ) ||
++           (dos->e_lfanew >= sizeof(*dos) + sizeof(placeholder) && !memcmp( signature, placeholder, sizeof(placeholder) ));
++}
++
++static BOOL builtin_hides_native_file( HMODULE module, const WCHAR *name )
++{
++    WCHAR path[MAX_PATH];
++    BYTE header[sizeof(IMAGE_DOS_HEADER) + 32];
++    HANDLE file;
++    DWORD read = 0;
++    BOOL ret;
++
++    if (!is_wine_dll_image( module, sizeof(header) )) return FALSE;
++    if (!SearchPathW( NULL, name, L".dll", ARRAY_SIZE( path ), path, NULL )) return FALSE;
++    file = CreateFileW( path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                        NULL, OPEN_EXISTING, 0, 0 );
++    if (file == INVALID_HANDLE_VALUE) return FALSE;
++    ret = ReadFile( file, header, sizeof(header), &read, NULL ) && read == sizeof(header) &&
++          ((IMAGE_DOS_HEADER *)header)->e_magic == IMAGE_DOS_SIGNATURE && !is_wine_dll_image( header, read );
++    CloseHandle( file );
++    if (ret) TRACE( "%s: reading native %s, not the loaded builtin\n", debugstr_w(name), debugstr_w(path) );
++    return ret;
++}
++
++
+ /******************************************************************
+  *      load_library
+  */
+@@ -165,8 +202,10 @@ static HMODULE load_library( const UNICODE_STRING *libname, DWORD flags )
+                  LOAD_LIBRARY_AS_IMAGE_RESOURCE))
+     {
+         if (!set_ntstatus( LdrGetDllPath( libname->Buffer, flags, &load_path, &dummy ))) return 0;
+-        if (LdrGetDllHandleEx( 0, load_path, NULL, libname, &module ))
+-            load_library_as_datafile( load_path, flags, libname->Buffer, &module );
++        status = LdrGetDllHandleEx( LDR_GET_DLL_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, load_path, NULL, libname, &module );
++        if (!status && builtin_hides_native_file( module, libname->Buffer )) status = STATUS_DLL_NOT_FOUND;
++        if (status) load_library_as_datafile( load_path, flags, libname->Buffer, &module );
++        else LdrAddRefDll( 0, module );
+         RtlReleasePath( load_path );
+     }
+     else
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4122,9 +4122,14 @@ static unsigned int virtual_map_section( HANDLE handle, PVOID *addr_ptr, ULONG_P
+             prev = teb64->Tib.ArbitraryUserPointer;
+             teb64->Tib.ArbitraryUserPointer = PtrToUlong(data->teb->Tib.ArbitraryUserPointer);
+         }
+-        /* check if we can replace that mapping with the builtin */
+-        res = load_builtin( pe_mapping, machine, &info, addr_ptr, size_ptr,
+-                            limit_low, limit_high, offset.QuadPart );
++        /* check if we can replace that mapping with the builtin; FineWine: not for a view that
++         * can't run code (LOAD_LIBRARY_AS_IMAGE_RESOURCE, GetFileVersionInfo) of a native file:
++         * Windows shows the file itself, and installers compare its version with theirs */
++        if (!(access & SECTION_MAP_EXECUTE) && !pe_mapping->image.wine_builtin && !pe_mapping->image.wine_fakedll)
++            res = STATUS_IMAGE_ALREADY_LOADED;
++        else
++            res = load_builtin( pe_mapping, machine, &info, addr_ptr, size_ptr,
++                                limit_low, limit_high, offset.QuadPart );
+         if (res == STATUS_IMAGE_ALREADY_LOADED)
+             res = virtual_map_image( handle, addr_ptr, size_ptr, limit_low, limit_high,
+                                      alloc_type, pe_mapping, machine, FALSE, offset.QuadPart );

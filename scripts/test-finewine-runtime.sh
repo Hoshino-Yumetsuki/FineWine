@@ -1654,6 +1654,33 @@ else
   fail "could not build tests/runtime/cjk.c"; tail -n 3 "$WORK/cjk-build.log"
 fi
 
+# Installers read the version of a native DLL that Wine also has as a builtin (a Visual C++
+# runtime, say) and must get the file's own (runtime patch 0163): Windows Installer removed newer
+# VC++ DLLs it took for older ones. And Microsoft's VC++ redistributable ends with 0, not 1638,
+# when a newer runtime is installed (patch 0165), unless FINEWINE_VCREDIST_STRICT=1.
+NV="$WORK/native-version"
+mkdir -p "$NV"
+MINGWA_NV="$REPO/build/llvm-mingw/bin/aarch64-w64-mingw32-clang"
+if printf 'int __stdcall DllMainCRTStartup(void *a, unsigned r, void *b) { return 1; }\n' > "$NV/stub.c" \
+   && "$REPO/build/llvm-mingw/bin/aarch64-w64-mingw32-windres" "$REPO/tests/runtime/native-version-dll.rc" -O coff -o "$NV/version.res" \
+   && "$MINGWA_NV" -shared -nostdlib -O1 -Wl,--entry,DllMainCRTStartup -o "$NV/vcruntime140.dll" "$NV/stub.c" "$NV/version.res" \
+   && "$MINGWA_NV" -O1 -municode -o "$NV/native-version.exe" "$REPO/tests/runtime/native-version.c" -lversion \
+   && cp "$NV/native-version.exe" "$NV/vc_redist.test.exe"; then
+  out="$("$RT/bin/wine" "$NV/native-version.exe" "$("$RT/bin/winepath" -w "$NV" 2>/dev/null)" </dev/null 2>/dev/null | tr -d '\r')"
+  case "$out" in *"native-version: ok"*) pass "the version of a native DLL is its own, not its builtin's: by path, and by name with the builtin loaded" ;;
+    *) fail "native DLL version:"; echo "$out" | tail -n 1 ;; esac
+  "$RT/bin/wine" "$NV/vc_redist.test.exe" exit 1638 </dev/null >/dev/null 2>&1; vc=$?
+  FINEWINE_VCREDIST_STRICT=1 "$RT/bin/wine" "$NV/vc_redist.test.exe" exit 1638 </dev/null >/dev/null 2>&1; strict=$?
+  "$RT/bin/wine" "$NV/native-version.exe" exit 1638 </dev/null >/dev/null 2>&1; other=$?
+  if [ "$vc" = 0 ] && [ "$strict" != 0 ] && [ "$other" != 0 ]; then
+    pass "the VC++ redistributable's 'newer runtime installed' (1638) reads as success, only for it and not when strict"
+  else
+    fail "VC++ redistributable exit: $vc (want 0), strict $strict, another program $other (want 1638 & 255)"
+  fi
+else
+  fail "could not build tests/runtime/native-version.c"
+fi
+
 # "Lucida Console" is a Mac monospaced font (runtime patch 0129, from Proton 11.0-3): without
 # it Wine falls back to a proportional font and text laid out in columns overlaps.
 if "$REPO/build/llvm-mingw/bin/aarch64-w64-mingw32-clang" -O1 -o "$WORK/lucida-console.exe" "$REPO/tests/runtime/lucida-console.c" \
