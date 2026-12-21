@@ -35,7 +35,8 @@
 #
 # Env: BUILD_DIR (default ./build), DXMT_COMMIT, RUNTIME_DIR (default build/finewine-runtime),
 #      METAL_DEVELOPER_DIR (an Xcode's Contents/Developer that has the Metal toolchain; found
-#      automatically among /Applications/Xcode*.app if unset).
+#      automatically among /Applications/Xcode*.app if unset),
+#      DXMT_LLVM_ASSERTIONS (default Off; set On to keep LLVM assertions in airconv).
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 . "$REPO/scripts/lib/sources-lock.sh"; lock_load   # DXMT_COMMIT, DXMT_LLVM_TAG, DXMT_LLVM_COMMIT
@@ -78,7 +79,7 @@ cmd_llvm(){
   lock_check "LLVM $DXMT_LLVM_TAG" "$(git -C "$BUILD_DIR/dxmt-llvm-project" rev-parse HEAD)" "$DXMT_LLVM_COMMIT"
   cmake -B "$BUILD_DIR/dxmt-llvm-build" -S "$BUILD_DIR/dxmt-llvm-project/llvm" -G Ninja \
     -DCMAKE_INSTALL_PREFIX="$LLVM" -DCMAKE_OSX_ARCHITECTURES=arm64 -DLLVM_HOST_TRIPLE=arm64-apple-darwin \
-    -DLLVM_ENABLE_ASSERTIONS=On -DLLVM_ENABLE_ZSTD=Off -DCMAKE_BUILD_TYPE=Release \
+    -DLLVM_ENABLE_ASSERTIONS="${DXMT_LLVM_ASSERTIONS:-Off}" -DLLVM_ENABLE_ZSTD=Off -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_FLAGS="-D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23" -DLLVM_TARGETS_TO_BUILD="" \
     -DLLVM_BUILD_TOOLS=Off -DLLVM_INCLUDE_BENCHMARKS=Off -DLLVM_INCLUDE_TESTS=Off \
     -DBUG_REPORT_URL="https://github.com/3Shain/dxmt" -DPACKAGE_VENDOR="DXMT" \
