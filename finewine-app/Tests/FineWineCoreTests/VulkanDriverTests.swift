@@ -45,6 +45,8 @@ final class VulkanDriverTests: XCTestCase {
             "FINEWINE_DLSS": "1",
             "DXMT_ENABLE_NVEXT": "1",
             "DXMT_CONFIG": "dxgi.customVendorId=106b",
+            LaunchPlanner.dxmtPipelineArchiveVariable: ShaderCaches.dxmtArchiveDirectory(inPrefix: dir).path,
+            LaunchPlanner.dxmtPipelineArchiveSizeVariable: "32768",
         ])
         // What the settings alone give, in the order they are set.
         let variables = PrefixSettings().environmentVariables().map { "\($0.name)=\($0.value)" }
@@ -275,7 +277,8 @@ final class VulkanDriverTests: XCTestCase {
         }
         var expected = before
         expected.removeValue(forKey: "FINEWINE_DLSS")
-        for name in ["PATH", "WINEPREFIX", "WINESERVER", "DYLD_FALLBACK_LIBRARY_PATH", "WINEDLLPATH"] {
+        for name in ["PATH", "WINEPREFIX", "WINESERVER", "DYLD_FALLBACK_LIBRARY_PATH", "WINEDLLPATH",
+                     LaunchPlanner.dxmtPipelineArchiveVariable] {
             rest.removeValue(forKey: name); expected.removeValue(forKey: name)     // these name the fixture's own folders
         }
         XCTAssertEqual(rest, expected)
