@@ -167,6 +167,10 @@ MESA_PYTHON_PACKAGES=Mako==1.4.3 MarkupSafe==3.0.4 PyYAML==6.0.4 packaging==26.4
 VKD3D_PROTON_GIT=https://github.com/HansKristian-Work/vkd3d-proton.git
 VKD3D_PROTON_COMMIT=91320c71a02fcd8852d427c73c8e7cd2351cdb14
 
+# cabextract, for Winetricks, from https://www.cabextract.org.uk/ (includes libmspack).
+CABEXTRACT_VERSION=1.12
+CABEXTRACT_SHA256=8f39ad5f9c076b9c62c67dea4f8649e75dcc16899a2d8122ca32ba68262cb713
+
 # Wine Mono, Wine's .NET Framework (scripts/build-wine-mono.sh), the release archive from
 # dl.winehq.org/wine/wine-mono, the version Wine 12.0-rc1 asks for (WINE_MONO_VERSION in
 # dlls/mscoree/mscoree_private.h). The arm64 archive holds the ARM64, x86_64 and x86 builds of

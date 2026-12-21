@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "lockSHA256": "890e13bad802bbf986cef7c70c31462e2482f88985bebb97513502acbcca8c8a",
+  "lockSHA256": "1de83d0d8e601c21ee29c3c9dfe7095a27317d5621dc786a3066013f6911f1ef",
   "finewineCommit": "f02c9c6",
   "projects": [
     {
@@ -462,6 +462,21 @@
           "title": "COPYING",
           "path": "texts/wine-mono--COPYING.txt",
           "origin": "https://gitlab.winehq.org/mono/wine-mono/-/blob/wine-mono-11.3.0/COPYING"
+        }
+      ]
+    },
+    {
+      "id": "cabextract",
+      "name": "cabextract",
+      "group": "wine",
+      "license": "GPL-3.0-or-later",
+      "version": "1.12",
+      "homepage": "https://www.cabextract.org.uk/",
+      "files": [
+        {
+          "title": "COPYING",
+          "path": "texts/finewine--LICENSE.txt",
+          "origin": "https://www.cabextract.org.uk/cabextract-1.12.tar.gz: cabextract-1.12/COPYING"
         }
       ]
     },

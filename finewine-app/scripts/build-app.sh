@@ -286,6 +286,11 @@ else
   echo "  ! no runtime at $RUNTIME_DIR — building FineWine.app without one (scripts/build-finewine.sh runtime)"
 fi
 
+# App-only builds and older runtimes need the same tool for Winetricks.
+if [ ! -x "$APP/Contents/Resources/Runtime/bin/cabextract" ]; then
+  "$HERE/../scripts/build-finewine-cabextract.sh" "$APP/Contents/Resources/Winetricks"
+fi
+
 log "Signing ($CODESIGN_ID)"
 if [ "$CODESIGN_ID" = "-" ]; then
   codesign --force --sign - "$APP"

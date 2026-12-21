@@ -314,6 +314,13 @@ def build_projects(lock, deps_folder):
                      version=mono, homepage="https://gitlab.winehq.org/mono/wine-mono",
                      note=f"From the tag wine-mono-{mono}, the source of the release archive the runtime unpacks."))
 
+    # The helper build checks that cabextract's COPYING is identical to our GPL text.
+    cab = lock["CABEXTRACT_VERSION"]
+    P.append(project("cabextract", "cabextract", "wine", "GPL-3.0-or-later",
+                     [from_file(os.path.join(REPO, "LICENSE"),
+                                f"https://www.cabextract.org.uk/cabextract-{cab}.tar.gz: cabextract-{cab}/COPYING",
+                                "COPYING")], version=cab, homepage="https://www.cabextract.org.uk/"))
+
     # x64 emulation and the Windows compiler.
     fex = lock["FEX_COMMIT"]
     P.append(project("fex", "FEX", "emulation", "MIT",

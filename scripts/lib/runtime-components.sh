@@ -63,6 +63,7 @@ add("dxvk", "DXVK", has("lib/dxvk"), "1.10.3 (CrossOver " + env.get("CROSSOVER_S
 add("mtld3d", "mtld3d", has("lib/mtld3d"), env.get("MTLD3D_VERSION"), env.get("MTLD3D_COMMIT"))
 add("gldirect", "GLDirect", has("lib/gldirect"), "5", env.get("GLDIRECT_COMMIT"))
 add("wine-mono", "Wine Mono", has("share/wine/mono/wine-mono-*"), env.get("WINE_MONO_VERSION"))
+add("cabextract", "cabextract", has("bin/cabextract"), env.get("CABEXTRACT_VERSION"))
 add("steam-bridge", "Steam bridge (Proton lsteamclient)", has("lib/steam-bridge"),
     None, env.get("STEAM_BRIDGE_PROTON_COMMIT"))
 add("ffmpeg", "FFmpeg", has("lib/libavcodec.*.dylib"), env.get("FFMPEG_VERSION"))

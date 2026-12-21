@@ -61,6 +61,7 @@ FineWine's runtime and app need macOS 26 or later (`MACOS_MIN="26.0"` in `build-
 | `capture-hang.sh` | While a program is frozen: runs the hang snapshot in the prefix with a running Wine server (its runtime and sync mode) and saves a report on the Desktop naming the x64 code each thread is in. `--prefix`, `--process`, `--samples`, `--interval`, `--out`. See [58](../docs/project-information/58-hang-snapshot.md). | Working |
 | `build-paradox-dowser.sh` | `build-paradox-dowser.sh <runtime folder>`: builds FineWine's ARM64 stand-in for a Paradox launcher's `dowser.exe` (`runtime-extras/paradox-dowser`), which cannot load on macOS ARM64. Needs llvm-mingw; left out without it. Run by `build-finewine-runtime.sh package`. | Working |
 | `build-wine-mono.sh` | `build-wine-mono.sh <runtime folder>`: puts Wine Mono (Wine's .NET Framework; version and checksum in `finewine-sources.lock`) into `<runtime>/share/wine/mono`, so prefixes need no download. Run by `build-finewine-runtime.sh package`. | Working |
+| `build-finewine-cabextract.sh` | Builds cabextract for Winetricks from the pinned source archive. Included in the runtime, or in the app when built without a runtime that provides it. | Working |
 
 ## Tests and benchmarks
 

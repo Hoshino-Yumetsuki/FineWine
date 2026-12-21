@@ -146,8 +146,15 @@ does. Changes are kept in the editor until **Apply**.
 | Appearance | "Match macOS" (controls drawn by AppKit), Mac-style app icons, the Mac's open and save panels, Mac alerts, menus and menu bar, Dock progress and notifications, colour and font panels, progress panels, the system font, live Mac controls (experimental) |
 | Folders | Keeping Documents and other folders inside the prefix |
 | Keyboard and Controllers | Option-as-Alt (left and right), raw mouse movement, DualSense settings |
-| Advanced | DLL overrides, environment variables, Run |
+| Advanced | Winetricks, DLL overrides, environment variables, Run |
 | Diagnostics | Wine debug channels, debug logging, Streamline logging, hang snapshots |
+
+**Winetricks…** installs DLLs and fonts and changes Wine settings in this prefix only. Close its
+programs first. You can select items across all three tabs and install them together. Changes
+use the applied runtime and take effect without **Apply**. The first visit downloads a checked
+copy of [Winetricks](https://github.com/Winetricks/winetricks). FineWine includes `cabextract`.
+The log below the list follows the installation and stays open afterwards. **Show Log** opens
+that run's complete log.
 
 **Run…** uses the settings already applied to the selected prefix. In Wine prefixes it works
 like Windows Run (Win+R): open a program, folder, document or URL. For example, enter
@@ -384,6 +391,7 @@ A native ARM64 Wine with everything a game needs beside it, built by the scripts
 | **SDL2** | Game controllers, each shown to programs in one standard layout | `build-finewine-deps.sh` | none |
 | **GLib, GStreamer, FFmpeg** | Video and audio in games, decoded by macOS's own decoders, and by FFmpeg 6.1 for what macOS cannot decode (Windows Media, VP8/VP9, Opus, MPEG-4 Part 2) | `build-finewine-deps.sh` | none |
 | **Wine Mono** | Wine's .NET Framework, so prefixes need no download | `build-wine-mono.sh` | none |
+| **cabextract** | Extracts Microsoft cabinets for Winetricks | `build-finewine-cabextract.sh` | none |
 | **Small programs of our own** | Steam stand-in, presence and notification helpers, dialog answerer, Paradox dowser stand-in | [`runtime-extras`](../runtime-extras), via `build-finewine-runtime.sh package` | |
 | **Steam bridge** | Valve's `lsteamclient`, the `steam.exe` helper and the overlay helper, for games started from the Mac Steam client | `build-steam-bridge.sh` | [`runtime-extras/steam-bridge`](../runtime-extras/steam-bridge), runtime patch 0042 |
 
@@ -505,6 +513,7 @@ changes.
 | mtld3d | Zlib | [athei/mtld3d](https://github.com/athei/mtld3d) |
 | GLDirect 5 (with Mesa 6.0) | MIT | [MrRendroc/gldirect](https://github.com/MrRendroc/gldirect) |
 | FFmpeg (decoders only) | LGPL-2.1-or-later | [ffmpeg.org](https://ffmpeg.org/) |
+| cabextract | GPL-3.0-or-later | [cabextract.org.uk](https://www.cabextract.org.uk/) |
 | GnuTLS | LGPL-2.1-or-later | [gnutls.org](https://www.gnutls.org/) |
 | Nettle | LGPL-3.0-or-later or GPL-2.0-or-later | [lysator.liu.se/~nisse/nettle](https://www.lysator.liu.se/~nisse/nettle/) |
 | GMP | LGPL-3.0-or-later or GPL-2.0-or-later | [gmplib.org](https://gmplib.org/) |
