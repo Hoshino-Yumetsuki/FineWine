@@ -14,9 +14,10 @@ Logging is on with FINEWINE_KK_LOG=1, or when MESA_LOG_FILE or MESA_LOG_FILE_AUT
 (asking for a log file is asking for its content). Then:
 - the instance gets enable_debug_logging, so Vulkan error and device-lost reasons are printed
   (also the 64-bit atomic and query timeouts, which go through vk_device_set_lost);
-- every failed command buffer is logged with the Metal error and its GPU time (at most 100);
-- command buffers slower than FINEWINE_KK_SLOW_MS milliseconds (default 250, 0 = off) are
-  logged as slow (at most 200);
+- every failed command buffer is logged with the Metal error and its GPU time, if known
+  (at most 100);
+- command buffers with a valid GPU duration longer than FINEWINE_KK_SLOW_MS milliseconds
+  (default 250, 0 = off) are logged as slow (at most 200);
 - instance creation logs one line, "FineWine log files %n %p: KosmicKrisp <version>, <program>,
   pid <pid>, logging GPU failures".
 The Metal error text now carries the error's description, domain, code and userInfo. It is
@@ -209,15 +210,19 @@ diff --git a/src/kosmickrisp/vulkan/kk_debug.c b/src/kosmickrisp/vulkan/kk_debug
 index 11d94b3..b2c29d7 100644
 --- a/src/kosmickrisp/vulkan/kk_debug.c
 +++ b/src/kosmickrisp/vulkan/kk_debug.c
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,11 @@
   * SPDX-License-Identifier: MIT
   */
  #include "kk_debug.h"
 +#include "util/os_misc.h"
++#include "util/u_atomic.h"
  #include "util/u_debug.h"
  
++#include <math.h>
++#include <stdio.h>
++
  enum kk_debug kk_mesa_debug_flags = 0;
-@@ -28,9 +29,21 @@ const struct debug_named_value experimental_flags[] = {
+@@ -28,9 +33,57 @@ const struct debug_named_value experimental_flags[] = {
  DEBUG_GET_ONCE_FLAGS_OPTION(mesa_kk_experimental, "MESA_KK_EXPERIMENTAL",
                              experimental_flags, 0);
  
@@ -239,21 +244,58 @@ index 11d94b3..b2c29d7 100644
 +      kk_log_failures ? debug_get_num_option("FINEWINE_KK_SLOW_MS", 250) : 0;
 +   kk_slow_cb_ms = slow_ms > 0 ? (uint32_t)MIN2(slow_ms, UINT32_MAX) : 0;
  }
++
++double
++kk_gpu_time_ms(double start, double end)
++{
++   /* An empty Metal submission can have an end host timestamp without a
++    * start timestamp. Subtracting zero would report the host uptime as
++    * GPU time. This can also happen when work fails before it starts. */
++   if (!(start > 0.0 && end >= start))
++      return -1.0;
++
++   double ms = (end - start) * 1000.0;
++   return isfinite(ms) ? ms : -1.0;
++}
++
++const char *
++kk_gpu_time_string(char *buf, size_t size, double ms)
++{
++   if (ms < 0.0)
++      return "unavailable";
++
++   snprintf(buf, size, "%.1f ms", ms);
++   return buf;
++}
++
++uint32_t
++kk_log_reserve_report(uint32_t *count, uint32_t cap)
++{
++   uint32_t n = p_atomic_read_relaxed(count);
++   while (n < cap) {
++      uint32_t old = p_atomic_cmpxchg(count, n, n + 1);
++      if (old == n)
++         return n + 1;
++      n = old;
++   }
++   return 0;
++}
 diff --git a/src/kosmickrisp/vulkan/kk_debug.h b/src/kosmickrisp/vulkan/kk_debug.h
 index b5cb602..3dea705 100644
 --- a/src/kosmickrisp/vulkan/kk_debug.h
 +++ b/src/kosmickrisp/vulkan/kk_debug.h
-@@ -5,6 +5,9 @@
+@@ -5,6 +5,10 @@
  #ifndef KK_DEBUG_H
  #define KK_DEBUG_H 1
  
 +#include <stdbool.h>
++#include <stddef.h>
 +#include <stdint.h>
 +
  enum kk_debug {
     /* Print out the NIR from the compiler */
     KK_DEBUG_NIR = 1ull << 0,
-@@ -33,4 +36,16 @@ extern enum kk_experimental kk_mesa_experimental_flags;
+@@ -33,4 +37,23 @@ extern enum kk_experimental kk_mesa_experimental_flags;
  
  extern void kk_process_debug_variable(void);
  
@@ -264,6 +306,13 @@ index b5cb602..3dea705 100644
 + */
 +extern bool kk_log_failures;
 +extern uint32_t kk_slow_cb_ms;
++
++/* GPU duration in milliseconds, or -1 if Metal did not give a usable pair. */
++double kk_gpu_time_ms(double start, double end);
++const char *kk_gpu_time_string(char *buf, size_t size, double ms);
++
++/* Reserve one report, returning its 1-based number, or 0 at the cap. */
++uint32_t kk_log_reserve_report(uint32_t *count, uint32_t cap);
 +
 +/* The marker FineWine's app looks for in the driver's bytes to know that
 + * MESA_LOG_FILE accepts %n and %p. Keep the text exactly as it is. */
@@ -331,7 +380,7 @@ index 5ec32f3..2e2006c 100644
  struct kk_commit_data {
     struct kk_queue *queue;
     struct kk_cmd_buffer *cmd;
-@@ -48,9 +52,32 @@ kk_queue_release_cmd_buffer_locked(struct kk_queue *queue,
+@@ -48,9 +52,35 @@ kk_queue_release_cmd_buffer_locked(struct kk_queue *queue,
     util_dynarray_append(&queue->free_cmd_buffers, &cmd->vk);
  }
  
@@ -342,16 +391,19 @@ index 5ec32f3..2e2006c 100644
 +log_command_buffer(const struct mtl_feedback_data *data)
 +{
 +   static uint32_t failed_logged, slow_logged;
-+   double ms = (data->gpu_end - data->gpu_start) * 1000.0;
++   double ms = kk_gpu_time_ms(data->gpu_start, data->gpu_end);
 +
 +   if (data->error != MTL_COMMAND_QUEUE_ERROR_NONE) {
-+      if (p_atomic_inc_return(&failed_logged) <= 100)
-+         mesa_loge("command buffer failed: %s (%s), GPU time %.1f ms",
++      if (kk_log_reserve_report(&failed_logged, 100)) {
++         char time[32];
++         mesa_loge("command buffer failed: %s (%s), GPU time %s",
 +                   data->error_message ? data->error_message : "no message",
-+                   mtl_command_queue_error_to_string(data->error), ms);
-+   } else if (kk_slow_cb_ms && ms > (double)kk_slow_cb_ms) {
-+      if (p_atomic_inc_return(&slow_logged) <= 200)
-+         mesa_logw("slow command buffer: GPU time %.1f ms", ms);
++                   mtl_command_queue_error_to_string(data->error),
++                   kk_gpu_time_string(time, sizeof(time), ms));
++      }
++   } else if (kk_slow_cb_ms && ms > (double)kk_slow_cb_ms &&
++              kk_log_reserve_report(&slow_logged, 200)) {
++      mesa_logw("slow command buffer: GPU time %.1f ms", ms);
 +   }
 +}
 +

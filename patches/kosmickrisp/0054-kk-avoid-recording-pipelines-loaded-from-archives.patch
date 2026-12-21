@@ -1,0 +1,289 @@
+kk, metal: do not re-record pipelines loaded from archives
+
+Metal records pipeline binaries even when a serializer-backed compiler
+can reuse an archive. Tag newly published chunks with a bounded index
+of pipeline fingerprints. Try the matching chunk directly and skip the
+serializer only when Metal returns the requested pipeline.
+
+Keep older chunks on the existing compiler lookup path. The index moves
+with the archive file and is only a hint; a missing or incorrect hint
+falls back to compilation. Keep the byte budget and checkpoint gate.
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -24,6 +24,7 @@
+ #include <fcntl.h>
+ #include <sys/file.h>
+ #include <sys/stat.h>
++#include <sys/xattr.h>
+ #include <mach-o/dyld.h>
+ #include <mach-o/loader.h>
+ #include <objc/runtime.h>
+@@ -58,8 +59,9 @@
+  * still take a naturally idle gate. At startup and after publishing a chunk, the archive
+  * keeps the most recent chunks within FW_KK_PIPELINE_ARCHIVE_MAX_MB (default 32768 MiB,
+  * 0 unlimited). Chunks Metal will not load (another macOS or GPU) are deleted at startup.
+- * A pipeline that came from an archive is recorded again, so what a game still uses keeps moving into the
+- * newest chunks. FW_KK_PIPELINE_ARCHIVE_DIR unset, empty or "0" leaves Metal as it was.
++ * Indexed chunks can satisfy a pipeline request directly, without feeding the serializer.
++ * Unindexed chunks remain available to the compiler's normal lookup path.
++ * FW_KK_PIPELINE_ARCHIVE_DIR unset, empty or "0" leaves Metal as it was.
+  *
+  * Also FW_KK_MAX_CONCURRENT_COMPILATION=1: MTLDevice.shouldMaximizeConcurrentCompilation, more
+  * compiler threads for this process.
+@@ -68,6 +70,8 @@
+    bool on;
+    id<MTL4PipelineDataSetSerializer> serializer;
+    MTL4CompilerTaskOptions *options;
++   NSMutableDictionary<NSNumber *, id<MTL4Archive>> *lookup;
++   id<MTLDevice> device;
+    NSString *dir;
+    NSString *session;
+    NSString *staging;
+@@ -91,6 +95,10 @@
+ /* Metal does not expose the serializer's pending size. Bound the batch by build
+  * calls instead; a single call (notably MetalFX) may record more than one binary. */
+ #define FW_ARCHIVE_BATCH_LIMIT 64
++/* Give the index room for builds already in flight when the batch limit is hit.
++ * Missing index entries only cost a normal compiler lookup. */
++#define FW_ARCHIVE_INDEX_LIMIT (8 * FW_ARCHIVE_BATCH_LIMIT)
++#define FW_ARCHIVE_INDEX_ATTR "org.finewine.kk-pipelines.v1"
+ #define FW_ARCHIVE_DRAIN_COOLDOWN_NS (30 * NSEC_PER_SEC)
+ 
+ enum fw_archive_checkpoint {
+@@ -106,6 +114,8 @@
+ static pthread_cond_t fw_gate_cond = PTHREAD_COND_INITIALIZER;
+ static unsigned fw_building;
+ static unsigned fw_pending;
++static uint64_t fw_pending_keys[FW_ARCHIVE_INDEX_LIMIT];
++static unsigned fw_pending_key_count;
+ static bool fw_gate_closed;
+ static bool fw_batch_queued;
+ static bool fw_archive_stopping;
+@@ -204,6 +214,23 @@
+       fw_archive.dir_mtime = st.st_mtimespec;
+ }
+ 
++/* The index is only a candidate hint: Metal checks the actual descriptor. Store
++ * it on the archive inode so rename and eviction also publish/remove the index. */
++static void
++fw_archive_index_chunk(NSString *file, id<MTL4Archive> archive)
++{
++   uint64_t keys[FW_ARCHIVE_INDEX_LIMIT];
++   ssize_t bytes = getxattr(file.fileSystemRepresentation, FW_ARCHIVE_INDEX_ATTR,
++                            keys, sizeof(keys), 0, XATTR_NOFOLLOW);
++   if (bytes <= 0 || bytes % sizeof(*keys))
++      return;
++   for (size_t i = 0; i < (size_t)bytes / sizeof(*keys); i++) {
++      NSNumber *key = @(keys[i]);
++      if (!fw_archive.lookup[key])
++         fw_archive.lookup[key] = archive;
++   }
++}
++
+ /* Rescan at startup or when the shared directory changed. Read the newest
+  * archives first, without summing unbounded file sizes. Only startup attempts
+  * to open archives; checkpoint maintenance must not call Metal. */
+@@ -258,6 +285,7 @@
+ 
+       if (archive) {
+          [archives addObject:archive];
++         fw_archive_index_chunk(file, archive);
+          [archive release];
+       }
+       if (fw_archive.max_bytes)
+@@ -421,10 +449,18 @@
+       bool ready = [fm createDirectoryAtPath:working withIntermediateDirectories:NO attributes:nil error:&error];
+       bool flushed = ready && [fw_archive.serializer serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:tmp] error:&error];
+ 
++      /* The gate is closed and drained; no builders can change the index. */
++      if (flushed && fw_pending_key_count &&
++          setxattr(tmp.fileSystemRepresentation, FW_ARCHIVE_INDEX_ATTR, fw_pending_keys,
++                   fw_pending_key_count * sizeof(*fw_pending_keys), 0, XATTR_NOFOLLOW)) {
++         mesa_logw("FineWine pipeline archive: could not index %s: %s", name.UTF8String, strerror(errno));
++      }
++
+       pthread_mutex_lock(&fw_gate_lock);
+       now = fw_now_ns();
+       if (flushed) {
+          fw_pending = 0;
++         fw_pending_key_count = 0;
+          fw_archive.last_write_ns = now;
+          fw_archive.retry_ns = 0;
+          fw_archive.drain_retry_ns = 0;
+@@ -531,6 +567,8 @@
+       }
+       uint64_t dropped = 0;
+       NSMutableArray<id<MTL4Archive>> *archives = [NSMutableArray array];
++      fw_archive.device = [dev retain];
++      fw_archive.lookup = [NSMutableDictionary new];
+       fw_archive_scan(dev, archives, &dropped);
+       flock(fw_archive.dir_fd, LOCK_UN);
+ 
+@@ -572,7 +610,7 @@
+ 
+ /* Around every pipeline build: waits for a checkpoint and counts the build as running. */
+ static MTL4CompilerTaskOptions *fw_build_begin(void);
+-static void fw_build_end(void);
++static void fw_build_end(bool captured, uint64_t key);
+ 
+ /* The same for code elsewhere that builds through these compilers (MetalFX's scalers). */
+ void
+@@ -584,7 +622,7 @@
+ void
+ mtl_fw_build_end(void)
+ {
+-   fw_build_end();
++   fw_build_end(true, 0);
+ }
+ 
+ static MTL4CompilerTaskOptions *
+@@ -596,8 +634,6 @@
+    while (fw_gate_closed)
+       pthread_cond_wait(&fw_gate_cond, &fw_gate_lock);
+    fw_building++;
+-   if (!fw_pending++)
+-      fw_first_build_ns = fw_now_ns();
+    pthread_mutex_unlock(&fw_gate_lock);
+    return fw_archive.options;
+ }
+@@ -665,13 +701,19 @@
+ }
+ 
+ static void
+-fw_build_end(void)
++fw_build_end(bool captured, uint64_t key)
+ {
+    if (!fw_archive.serializer)
+       return;
+    pthread_mutex_lock(&fw_gate_lock);
+    fw_building--;
+    fw_last_build_ns = fw_now_ns();
++   if (captured) {
++      if (!fw_pending++)
++         fw_first_build_ns = fw_last_build_ns;
++      if (key && fw_pending_key_count < FW_ARCHIVE_INDEX_LIMIT)
++         fw_pending_keys[fw_pending_key_count++] = key;
++   }
+    if (!fw_building && fw_gate_closed)
+       pthread_cond_broadcast(&fw_gate_cond);
+    if (fw_pending >= FW_ARCHIVE_BATCH_LIMIT && !fw_gate_closed && !fw_batch_queued &&
+@@ -738,6 +780,74 @@
+    return h;
+ }
+ 
++/* Library and descriptor fingerprints locate a likely chunk, not a pipeline.
++ * A collision, stale hint or additional Metal state can never turn a miss into
++ * a hit: only the archive itself can return a pipeline for the descriptor. */
++static char fw_archive_lib_tag;
++
++static void
++fw_archive_tag_library(id<MTLLibrary> lib, const char *src, MTLCompileOptions *opts)
++{
++   if (!fw_archive.on || !lib)
++      return;
++   uint64_t options[] = { opts.languageVersion, opts.mathMode, opts.mathFloatingPointFunctions };
++   uint64_t hash = fw_fnv(options, sizeof(options), UINT64_C(0xcbf29ce484222325));
++   hash = fw_fnv(src, strlen(src), hash);
++   objc_setAssociatedObject(lib, &fw_archive_lib_tag, @(hash), OBJC_ASSOCIATION_RETAIN);
++}
++
++static bool
++fw_archive_hash_function(MTL4FunctionDescriptor *desc, uint64_t *hash)
++{
++   if (![desc isKindOfClass:[MTL4LibraryFunctionDescriptor class]])
++      return false;
++   MTL4LibraryFunctionDescriptor *fn = (MTL4LibraryFunctionDescriptor *)desc;
++   NSNumber *lib = objc_getAssociatedObject(fn.library, &fw_archive_lib_tag);
++   const char *name = fn.name.UTF8String;
++   if (!lib || !name)
++      return false;
++   uint64_t key = lib.unsignedLongLongValue;
++   *hash = fw_fnv(&key, sizeof(key), *hash);
++   *hash = fw_fnv(name, strlen(name) + 1, *hash);
++   return true;
++}
++
++static uint64_t
++fw_archive_compute_key(id<MTL4Compiler> comp, MTL4ComputePipelineDescriptor *desc)
++{
++   if (!fw_archive.on || comp.device != fw_archive.device)
++      return 0;
++   uint64_t fields[] = { 'c', desc.maxTotalThreadsPerThreadgroup, desc.supportIndirectCommandBuffers };
++   uint64_t hash = fw_fnv(fields, sizeof(fields), UINT64_C(0xcbf29ce484222325));
++   return fw_archive_hash_function(desc.computeFunctionDescriptor, &hash) ? hash : 0;
++}
++
++static uint64_t
++fw_archive_render_key(id<MTL4Compiler> comp, MTL4RenderPipelineDescriptor *desc)
++{
++   if (!fw_archive.on || comp.device != fw_archive.device)
++      return 0;
++   uint64_t fields[] = {
++      'r', desc.rasterSampleCount, desc.inputPrimitiveTopology, desc.supportIndirectCommandBuffers,
++      desc.alphaToCoverageState, desc.alphaToOneState, desc.rasterizationEnabled,
++      desc.maxVertexAmplificationCount, desc.fragmentFunctionDescriptor != nil,
++   };
++   uint64_t hash = fw_fnv(fields, sizeof(fields), UINT64_C(0xcbf29ce484222325));
++   if (!fw_archive_hash_function(desc.vertexFunctionDescriptor, &hash) ||
++       (desc.fragmentFunctionDescriptor && !fw_archive_hash_function(desc.fragmentFunctionDescriptor, &hash)))
++      return 0;
++   for (unsigned i = 0; i < 8; i++) {
++      MTL4RenderPipelineColorAttachmentDescriptor *a = desc.colorAttachments[i];
++      uint64_t color[] = {
++         a.pixelFormat, a.writeMask, a.blendingState, a.sourceRGBBlendFactor,
++         a.destinationRGBBlendFactor, a.rgbBlendOperation, a.sourceAlphaBlendFactor,
++         a.destinationAlphaBlendFactor, a.alphaBlendOperation,
++      };
++      hash = fw_fnv(color, sizeof(color), hash);
++   }
++   return hash;
++}
++
+ static NSString *
+ fw_hex(uint64_t h)
+ {
+@@ -1131,6 +1241,8 @@
+       id<MTLLibrary> lib = [comp newLibraryWithDescriptor:desc error:&error];
+       mtl_fw_stat_add(MTL_FW_STAT_LIBRARY, fw_t0, strlen(src));
+       fw_rec_library(lib, src, opts);
++      if (comp.device == fw_archive.device)
++         fw_archive_tag_library(lib, src, opts);
+ 
+       if (lib == nil) {
+          mesa_loge("Failed to create MTLLibrary: %s", [error.localizedDescription UTF8String]);
+@@ -1185,9 +1297,13 @@
+ 
+       NSError *error;
+       uint64_t fw_t0 = mtl_fw_stat_now();
+-      id<MTLComputePipelineState> pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:fw_build_begin()
+-                                                                                   error:&error];
+-      fw_build_end();
++      uint64_t key = fw_archive_compute_key(comp, desc);
++      id<MTL4Archive> archive = key && fw_archive.lookup.count ? fw_archive.lookup[@(key)] : nil;
++      id<MTLComputePipelineState> pipeline = [archive newComputePipelineStateWithDescriptor:desc error:NULL];
++      if (!pipeline) {
++         pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:fw_build_begin() error:&error];
++         fw_build_end(pipeline != nil, key);
++      }
+       mtl_fw_stat_add(MTL_FW_STAT_PIPELINE, fw_t0, 0);
+ 
+       if (pipeline == nil) {
+@@ -1345,9 +1461,13 @@
+ 
+       NSError *error = nil;
+       uint64_t fw_t0 = mtl_fw_stat_now();
+-      id<MTLRenderPipelineState> pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:fw_build_begin()
+-                                                                                 error:&error];
+-      fw_build_end();
++      uint64_t key = fw_archive_render_key(comp, desc);
++      id<MTL4Archive> archive = key && fw_archive.lookup.count ? fw_archive.lookup[@(key)] : nil;
++      id<MTLRenderPipelineState> pipeline = [archive newRenderPipelineStateWithDescriptor:desc error:NULL];
++      if (!pipeline) {
++         pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:fw_build_begin() error:&error];
++         fw_build_end(pipeline != nil, key);
++      }
+       mtl_fw_stat_add(MTL_FW_STAT_PIPELINE, fw_t0, 0);
+ 
+       if (pipeline == nil) {

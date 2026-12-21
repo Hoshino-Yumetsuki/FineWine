@@ -265,15 +265,14 @@ else
   # Reuse private and mapped code addresses, and enforce the permissions seen by the guest.
   if "$MINGW" -O1 -o "$WORK/code-remap.exe" "$REPO/tests/runtime/code-remap.c" >"$WORK/code-remap-build.log" 2>&1; then
     for smc in default full; do
-      for reads in 0 1; do
-        if [ "$smc" = full ]; then
-          out="$(FINEWINE_MIXED_READS=$reads FEX_SMCCHECKS=full "$RT/bin/wine" "$WORK/code-remap.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
-        else
-          out="$(FINEWINE_MIXED_READS=$reads "$RT/bin/wine" "$WORK/code-remap.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
-        fi
-        case "$out" in "code-remap: ok") pass "x64: same-address code remaps and protection faults ($smc SMC, mixed reads $reads)" ;;
-          *) fail "x64 code remaps ($smc SMC, mixed reads $reads): $out" ;; esac
-      done
+      log="$WORK/code-remap-$smc.log"
+      out="$(if [ "$smc" = full ]; then export FEX_SMCCHECKS=full; fi
+             FINEWINE_MIXED_STATS=1 "$RT/bin/wine" "$WORK/code-remap.exe" </dev/null 2>"$log" | tr -d '\r' | tail -n 1)"
+      if [ "$out" = "code-remap: ok" ] && grep -Eq 'mixed-stats: .* hit=[1-9][0-9]* hit128=[1-9]' "$log"; then
+        pass "x64: code remaps, hot scalar and vector reads and protection faults ($smc SMC)"
+      else
+        fail "x64 code remaps and hot reads ($smc SMC): $out"; tail -n 3 "$log"
+      fi
     done
   else
     fail "could not build tests/runtime/code-remap.c"; tail -n 3 "$WORK/code-remap-build.log"
