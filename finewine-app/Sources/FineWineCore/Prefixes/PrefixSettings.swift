@@ -887,6 +887,21 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
                                      pixelMultiplier: multiplier)
     }
 
+    /// Returns the display's Retina pixel comparison when automatic MetalFX upscaling is enabled
+    /// alongside high-resolution (Retina) mode on a scaled display, where full-screen games render
+    /// at the full physical resolution and leave automatic MetalFX idle.
+    public static func retinaMetalFXIdleComparison(retinaMode: Bool,
+                                                   metalFXUpscaling: Bool,
+                                                   supportsUpscaling: Bool,
+                                                   pointWidth: Double,
+                                                   pointHeight: Double,
+                                                   displayScale: Double) -> RetinaPixelComparison? {
+        guard retinaMode, metalFXUpscaling, supportsUpscaling else { return nil }
+        return retinaPixelComparison(pointWidth: pointWidth,
+                                     pointHeight: pointHeight,
+                                     displayScale: displayScale)
+    }
+
     /// The build number written for the prefix: its own, or its Windows version's default
     /// (`WindowsVersion.defaultBuild`), or nil to leave Wine's.
     public var effectiveWindowsBuild: String? {
