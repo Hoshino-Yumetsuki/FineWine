@@ -3,7 +3,7 @@
 What frame rates, temperatures and memory use to expect from Arknights: Endfield on the **patched CrossOver** (x86_64 Wine under Rosetta 2), by Mac tier, and what to change when it stutters. The numbers are from the project's test machines; your results will vary.
 
 > [!NOTE]
-> These measurements are for the patched CrossOver, not the standalone **FineWine** app. For FineWine's own performance work see [22-performance.md](project-information/22-performance.md) and [29-performance-analysis.md](project-information/29-performance-analysis.md).
+> The tables below are for the patched CrossOver. For the standalone **FineWine** app on 16 GB Macs (including High-resolution mode + MetalFX numbers), see [14 — Performance on 16 GB Macs](14-performance-on-16gb-macs.md#finewine-standalone-direct-arm--dxmt-measured), [22-performance.md](project-information/22-performance.md) and [29-performance-analysis.md](project-information/29-performance-analysis.md).
 
 **Tested machines:**
 
