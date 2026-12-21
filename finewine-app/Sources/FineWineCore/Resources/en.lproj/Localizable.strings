@@ -1557,3 +1557,15 @@
 "steam.choice_err_unreadable" = "Steam's settings file isn't laid out as FineWine expects, so it was left as it was. Set the tool in Steam (Properties → Compatibility).";
 "steam.choice_err_prefix_in_the_way" = "FineWine stopped: a folder it needs to rename to keep both tools' Windows files is already taken in Steam's compatdata folder for this game. Nothing was changed.";
 "steam.play_confirm_set_aside" = "This game already has Windows files made by another tool, which FineWine can't use. FineWine renames that folder to “pfx.before-finewine” (nothing is deleted) and gives it back when you pick that tool here again.";
+
+/* Diagnostics: Prefix health and issue summary */
+"config.health_card" = "Prefix Health & Issue Report";
+"config.health_ok" = "No prefix problems found.";
+"config.health_recent_errors" = "Recent launch log findings (%d):";
+"config.health_show_all" = "Show all (%d)";
+"config.health_show_less" = "Show fewer";
+"config.health_copy_summary" = "Copy Issue Summary";
+"config.health_copied" = "Copied";
+"config.health_collect_logs" = "Collect Logs…";
+"config.health_open_last_log" = "Show Last Log";
+"config.health_footnote" = "Copies a redacted Markdown summary (no user name) with hardware, displays, runtime, prefix health, and detected errors ready to paste into a GitHub issue.";
