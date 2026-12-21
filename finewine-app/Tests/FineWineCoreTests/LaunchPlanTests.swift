@@ -399,4 +399,29 @@ final class SystemProcessRunnerTests: XCTestCase {
         XCTAssertNil(envOff[LaunchPlanner.dxmtPipelineArchiveVariable])
         XCTAssertNil(envOff[LaunchPlanner.dxmtPipelineArchiveSizeVariable])
     }
+
+    func testDxmtMaximumCompilationFollowsPrefixSettings() {
+        let sandbox = Sandbox()
+        let dxmt = GraphicsBackendSpec(dllPath: "lib/dxmt", overrides: ["dxgi": "n,b", "d3d11": "n,b"])
+        let dxvk = GraphicsBackendSpec(dllPath: "lib/dxvk", overrides: ["dxgi": "n,b", "d3d11": "n,b"])
+        let runtime = WineRuntime(manifest: RuntimeManifest(id: "fw", name: "FW", version: "1", wineVersion: "12.0",
+                                                            graphics: ["dxmt": dxmt, "dxvk": dxvk]),
+                                  root: sandbox.root.appendingPathComponent("rt"), kind: .bundled)
+        var metadata = PrefixMetadata(name: "DX11", runtimeID: "fw")
+        metadata.settings.graphicsBackend = .dxmt
+        metadata.settings.tuneShaderCompilation = true
+        let dir = sandbox.paths.prefixes.appendingPathComponent("DX11")
+
+        let envOn = LaunchPlanner(runtime: runtime, prefix: Prefix(metadata: metadata, directory: dir)).environment()
+        XCTAssertEqual(envOn[LaunchPlanner.dxmtMaximumCompilationVariable], "1")
+
+        metadata.settings.tuneShaderCompilation = false
+        let envOff = LaunchPlanner(runtime: runtime, prefix: Prefix(metadata: metadata, directory: dir)).environment()
+        XCTAssertNil(envOff[LaunchPlanner.dxmtMaximumCompilationVariable])
+
+        metadata.settings.tuneShaderCompilation = true
+        metadata.settings.graphicsBackend = .dxvk
+        let envDxvk = LaunchPlanner(runtime: runtime, prefix: Prefix(metadata: metadata, directory: dir)).environment()
+        XCTAssertNil(envDxvk[LaunchPlanner.dxmtMaximumCompilationVariable])
+    }
 }

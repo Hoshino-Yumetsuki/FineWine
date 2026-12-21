@@ -47,6 +47,7 @@ final class VulkanDriverTests: XCTestCase {
             "DXMT_CONFIG": "dxgi.customVendorId=106b",
             LaunchPlanner.dxmtPipelineArchiveVariable: ShaderCaches.dxmtArchiveDirectory(inPrefix: dir).path,
             LaunchPlanner.dxmtPipelineArchiveSizeVariable: "32768",
+            LaunchPlanner.dxmtMaximumCompilationVariable: "1",
         ])
         // What the settings alone give, in the order they are set.
         let variables = PrefixSettings().environmentVariables().map { "\($0.name)=\($0.value)" }

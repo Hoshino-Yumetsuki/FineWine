@@ -1,0 +1,112 @@
+winemetal: maximize concurrent Metal compilation and report archive hits to overlay
+
+Two parity improvements with KosmicKrisp (patches 0036 and 0040) for Direct3D 10/11
+games running on DXMT:
+
+1. FW_DXMT_MAX_CONCURRENT_COMPILATION=1 sets MTLDevice.shouldMaximizeConcurrentCompilation
+   on devices returned by MTLCopyAllDevices (macOS 13.3+), allowing Metal to use all
+   available shader compiler threads during cold pipeline builds.
+2. When the per-prefix MTLBinaryArchive (patch 0022) is active on a game compile thread,
+   report Compute, Render, and Mesh pipeline creations through finewine_shader_pipeline_begin
+   and finewine_shader_pipeline_end(fw_p, hit ? 1 : 0) so the FineWine shader overlay shows
+   cache hits ("N from cache") on warm runs instead of appearing idle.
+
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -466,7 +466,21 @@
+ _MTLCopyAllDevices(void *obj) {
+   finewine_mark_as_game();
+   struct unixcall_generic_obj_ret *params = obj;
+-  params->ret = (obj_handle_t)MTLCopyAllDevices();
++  NSArray<id<MTLDevice>> *devices = MTLCopyAllDevices();
++  const char *max_comp = getenv("FW_DXMT_MAX_CONCURRENT_COMPILATION");
++  if (max_comp && max_comp[0] == '1' && max_comp[1] == '\0') {
++    if (@available(macOS 13.3, *)) {
++      bool log_comp = fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_LOG", 0) != 0;
++      for (id<MTLDevice> dev in devices) {
++        dev.shouldMaximizeConcurrentCompilation = YES;
++        if (log_comp) {
++          fprintf(stderr, "dxmt-compile: maximized concurrent compilation on %s (max tasks=%lu)\n",
++                  [[dev name] UTF8String], (unsigned long)dev.maximumConcurrentCompilationTaskCount);
++        }
++      }
++    }
++  }
++  params->ret = (obj_handle_t)devices;
+   return STATUS_SUCCESS;
+ }
+ 
+@@ -858,6 +872,8 @@
+   MTLPipelineOption options =
+       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+   if (use_fw_archive) {
++    struct finewine_shader_activity *fw_p =
++        fw_game_compile_thread ? finewine_shader_pipeline_begin() : NULL;
+     fw_dxmt_gate_build_begin();
+     id<MTLComputePipelineState> pso = nil;
+     bool hit = false;
+@@ -890,7 +906,7 @@
+       }
+     }
+     fw_dxmt_gate_build_end();
+-    (void)hit;
++    finewine_shader_pipeline_end(fw_p, hit ? 1 : 0);
+     params->ret_pso = (obj_handle_t)pso;
+     params->ret_error = (obj_handle_t)[err retain];
+   } else {
+@@ -1087,8 +1103,11 @@
+   MTLPipelineOption options =
+       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+   if (use_fw_archive) {
++    struct finewine_shader_activity *fw_p =
++        fw_game_compile_thread ? finewine_shader_pipeline_begin() : NULL;
+     fw_dxmt_gate_build_begin();
+     id<MTLRenderPipelineState> pso = nil;
++    bool hit = false;
+     if (fw_dxmt_archive.lookup_archives.count > 0) {
+       descriptor.binaryArchives = fw_dxmt_archive.lookup_archives;
+       NSError *missErr = nil;
+@@ -1097,6 +1116,7 @@
+                                               reflection:nil
+                                                    error:&missErr];
+       if (pso) {
++        hit = true;
+         atomic_fetch_add(&fw_dxmt_archive.hits, 1);
+       }
+       descriptor.binaryArchives = nil;
+@@ -1117,6 +1137,7 @@
+       }
+     }
+     fw_dxmt_gate_build_end();
++    finewine_shader_pipeline_end(fw_p, hit ? 1 : 0);
+     params->ret_pso = (obj_handle_t)pso;
+     params->ret_error = (obj_handle_t)[err retain];
+   } else {
+@@ -1202,8 +1223,11 @@
+   if (use_fw_archive) {
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+     if (@available(macOS 15, *)) {
++      struct finewine_shader_activity *fw_p =
++          fw_game_compile_thread ? finewine_shader_pipeline_begin() : NULL;
+       fw_dxmt_gate_build_begin();
+       id<MTLRenderPipelineState> pso = nil;
++      bool hit = false;
+       if (fw_dxmt_archive.lookup_archives.count > 0) {
+         descriptor.binaryArchives = fw_dxmt_archive.lookup_archives;
+         NSError *missErr = nil;
+@@ -1212,6 +1236,7 @@
+                                                     reflection:nil
+                                                          error:&missErr];
+         if (pso) {
++          hit = true;
+           atomic_fetch_add(&fw_dxmt_archive.hits, 1);
+         }
+         descriptor.binaryArchives = nil;
+@@ -1232,6 +1257,7 @@
+         }
+       }
+       fw_dxmt_gate_build_end();
++      finewine_shader_pipeline_end(fw_p, hit ? 1 : 0);
+       params->ret_pso = (obj_handle_t)pso;
+       params->ret_error = (obj_handle_t)[err retain];
+     }
