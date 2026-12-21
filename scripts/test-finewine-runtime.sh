@@ -1681,6 +1681,19 @@ else
   fail "could not build tests/runtime/native-version.c"
 fi
 
+# RevokeDragDrop on another process's window answers DRAGDROP_E_INVALIDHWND (runtime patch 0166):
+# Tauri/wry launchers with WebView2 revoke Chromium's cross-process child windows, and Wine
+# released the other process's drop target pointer and crashed (Hawakening Launcher). x64, as
+# those launchers are, so the ARM64EC ole32 is the one tested.
+if "$REPO/build/llvm-mingw/bin/x86_64-w64-mingw32-clang" -O1 -o "$WORK/revoke-foreign-drop.exe" "$REPO/tests/runtime/revoke-foreign-drop.c" \
+     -lole32 -luuid >"$WORK/revoke-foreign-drop-build.log" 2>&1; then
+  out="$(WINEDEBUG=-all "$RT/bin/wine" "$WORK/revoke-foreign-drop.exe" </dev/null 2>/dev/null | tr -d '\r')"
+  case "$out" in *"revoke-foreign-drop: ok"*) pass "RevokeDragDrop on another process's window is refused, not a crash, and leaves that process's registration alone" ;;
+    *) fail "RevokeDragDrop on another process's window:"; echo "$out" | grep -E "^FAIL" | head -n 2 ;; esac
+else
+  fail "could not build tests/runtime/revoke-foreign-drop.c"; tail -n 3 "$WORK/revoke-foreign-drop-build.log"
+fi
+
 # "Lucida Console" is a Mac monospaced font (runtime patch 0129, from Proton 11.0-3): without
 # it Wine falls back to a proportional font and text laid out in columns overlaps.
 if "$REPO/build/llvm-mingw/bin/aarch64-w64-mingw32-clang" -O1 -o "$WORK/lucida-console.exe" "$REPO/tests/runtime/lucida-console.c" \
