@@ -1,0 +1,586 @@
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index 8ac40b4..ebd45de 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -11,10 +11,346 @@
+ #include <mach/mach_port.h>
+ #include <dispatch/dispatch.h>
+ #include <notify.h>
++#include <pthread.h>
++#include <sys/stat.h>
+ #include <time.h>
++#include <unistd.h>
+ #define WINEMETAL_API
+ #include "../winemetal_thunks.h"
+ 
++/* FineWine: per-prefix MTLBinaryArchive cache for DXMT (Direct3D 10/11).
++ *
++ * Mirrors KosmicKrisp patch 0036: when FW_DXMT_PIPELINE_ARCHIVE_DIR is set (unset, empty,
++ * or "0" leaves DXMT unchanged), winemetal loads prior .mtlarchive chunks from the folder,
++ * checks them first with MTLPipelineOptionFailOnBinaryArchiveMiss, and records only newly
++ * compiled pipelines into a writable chunk archive. Serialization is idle-gated (never runs
++ * concurrently with pipeline builds) to avoid Metal's concurrent-archive SIGSEGV, writes
++ * atomically via .tmp + rename, deletes corrupt/incompatible chunks, and enforces file/MB caps. */
++static struct {
++  bool initialized;
++  bool on;
++  bool log_enabled;
++  id<MTLDevice> device;
++  NSMutableArray<id<MTLBinaryArchive>> *lookup_archives;
++  id<MTLBinaryArchive> writer;
++  NSString *dir;
++  NSString *session;
++  uint32_t chunk;
++  _Atomic uint32_t pending;
++  _Atomic uint32_t hits;
++  _Atomic uint32_t misses;
++  uint64_t idle_ns;
++  uint64_t flush_ns;
++  uint64_t last_write_ns;
++  uint32_t max_files;
++  uint64_t max_bytes;
++  dispatch_source_t timer;
++} fw_dxmt_archive;
++
++static pthread_mutex_t fw_dxmt_init_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_mutex_t fw_dxmt_writer_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_mutex_t fw_dxmt_gate_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t fw_dxmt_gate_cond = PTHREAD_COND_INITIALIZER;
++static unsigned fw_dxmt_building;
++static bool fw_dxmt_writing;
++static uint64_t fw_dxmt_last_build_ns;
++
++static uint64_t
++fw_dxmt_now_ns(void) {
++  return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++}
++
++static uint64_t
++fw_dxmt_env_u64(const char *name, uint64_t fallback) {
++  const char *v = getenv(name);
++  if (!v || !v[0])
++    return fallback;
++  char *end = NULL;
++  unsigned long long parsed = strtoull(v, &end, 10);
++  if (end == v || (end && *end != '\0'))
++    return fallback;
++  return (uint64_t)parsed;
++}
++
++static void
++fw_dxmt_gate_build_begin(void) {
++  pthread_mutex_lock(&fw_dxmt_gate_lock);
++  while (fw_dxmt_writing)
++    pthread_cond_wait(&fw_dxmt_gate_cond, &fw_dxmt_gate_lock);
++  fw_dxmt_building++;
++  fw_dxmt_last_build_ns = fw_dxmt_now_ns();
++  pthread_mutex_unlock(&fw_dxmt_gate_lock);
++}
++
++static void
++fw_dxmt_gate_build_end(void) {
++  pthread_mutex_lock(&fw_dxmt_gate_lock);
++  fw_dxmt_last_build_ns = fw_dxmt_now_ns();
++  if (fw_dxmt_building > 0)
++    fw_dxmt_building--;
++  if (fw_dxmt_building == 0)
++    pthread_cond_broadcast(&fw_dxmt_gate_cond);
++  pthread_mutex_unlock(&fw_dxmt_gate_lock);
++}
++
++static bool
++fw_dxmt_gate_begin_write(uint64_t idle_ns, uint64_t wait_ns) {
++  uint64_t deadline = fw_dxmt_now_ns() + wait_ns;
++  pthread_mutex_lock(&fw_dxmt_gate_lock);
++  for (;;) {
++    uint64_t now = fw_dxmt_now_ns();
++    if (!fw_dxmt_writing && fw_dxmt_building == 0 && (idle_ns == 0 || now - fw_dxmt_last_build_ns >= idle_ns))
++      break;
++    if (now >= deadline) {
++      pthread_mutex_unlock(&fw_dxmt_gate_lock);
++      return false;
++    }
++    uint64_t until = deadline - now;
++    if (until > 100000000ull)
++      until = 100000000ull;
++    struct timespec ts;
++    clock_gettime(CLOCK_REALTIME, &ts);
++    uint64_t t = (uint64_t)ts.tv_nsec + until;
++    ts.tv_sec += t / 1000000000ull;
++    ts.tv_nsec = t % 1000000000ull;
++    pthread_cond_timedwait(&fw_dxmt_gate_cond, &fw_dxmt_gate_lock, &ts);
++  }
++  fw_dxmt_writing = true;
++  pthread_mutex_unlock(&fw_dxmt_gate_lock);
++  return true;
++}
++
++static void
++fw_dxmt_gate_end_write(void) {
++  pthread_mutex_lock(&fw_dxmt_gate_lock);
++  fw_dxmt_writing = false;
++  pthread_cond_broadcast(&fw_dxmt_gate_cond);
++  pthread_mutex_unlock(&fw_dxmt_gate_lock);
++}
++
++static void
++fw_dxmt_archive_prune(void) {
++  @autoreleasepool {
++    NSFileManager *fm = [NSFileManager defaultManager];
++    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:fw_dxmt_archive.dir error:nil];
++    if (!names)
++      return;
++    NSMutableArray<NSDictionary *> *chunks = [NSMutableArray array];
++    uint64_t total_bytes = 0;
++    for (NSString *name in names) {
++      NSString *full = [fw_dxmt_archive.dir stringByAppendingPathComponent:name];
++      if ([name hasSuffix:@".tmp"]) {
++        [fm removeItemAtPath:full error:nil];
++        continue;
++      }
++      if (![name hasSuffix:@".mtlarchive"])
++        continue;
++      NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
++      NSDate *mtime = attrs[NSFileModificationDate] ?: [NSDate distantPast];
++      uint64_t fsize = [attrs[NSFileSize] unsignedLongLongValue];
++      total_bytes += fsize;
++      [chunks addObject:@{@"path": full, @"mtime": mtime, @"size": @(fsize)}];
++    }
++    /* Sort oldest first so we delete oldest chunks when over cap. */
++    [chunks sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
++      return [a[@"mtime"] compare:b[@"mtime"]];
++    }];
++    NSUInteger remaining = chunks.count;
++    for (NSDictionary *entry in chunks) {
++      bool over_files = fw_dxmt_archive.max_files > 0 && remaining > fw_dxmt_archive.max_files;
++      bool over_bytes = fw_dxmt_archive.max_bytes > 0 && total_bytes > fw_dxmt_archive.max_bytes;
++      if (!over_files && !over_bytes)
++        break;
++      [fm removeItemAtPath:entry[@"path"] error:nil];
++      uint64_t sz = [entry[@"size"] unsignedLongLongValue];
++      total_bytes = total_bytes > sz ? total_bytes - sz : 0;
++      remaining--;
++    }
++  }
++}
++
++static void
++fw_dxmt_archive_flush(uint64_t idle_ns, uint64_t wait_ns) {
++  if (!fw_dxmt_archive.on || atomic_load(&fw_dxmt_archive.pending) == 0)
++    return;
++  if (!fw_dxmt_gate_begin_write(idle_ns, wait_ns))
++    return;
++
++  @autoreleasepool {
++    uint32_t count = atomic_load(&fw_dxmt_archive.pending);
++    if (count > 0 && fw_dxmt_archive.writer) {
++      uint32_t idx = ++fw_dxmt_archive.chunk;
++      NSString *finalName = [NSString stringWithFormat:@"%@-%u.mtlarchive", fw_dxmt_archive.session, idx];
++      NSString *finalPath = [fw_dxmt_archive.dir stringByAppendingPathComponent:finalName];
++      NSString *tmpPath = [finalPath stringByAppendingString:@".tmp"];
++      NSURL *tmpURL = [NSURL fileURLWithPath:tmpPath];
++      NSError *err = nil;
++      if ([fw_dxmt_archive.writer serializeToURL:tmpURL error:&err] && !err) {
++        if (rename([tmpPath fileSystemRepresentation], [finalPath fileSystemRepresentation]) == 0) {
++          if (fw_dxmt_archive.log_enabled) {
++            fprintf(stderr, "dxmt-archive: wrote %s (%u pipelines, hits=%u, misses=%u)\n",
++                    [finalName UTF8String], count,
++                    atomic_load(&fw_dxmt_archive.hits), atomic_load(&fw_dxmt_archive.misses));
++          }
++          /* Load the newly written chunk so later in-process rebuilds can hit it too. */
++          MTLBinaryArchiveDescriptor *reloadDesc = [[MTLBinaryArchiveDescriptor alloc] init];
++          reloadDesc.url = [NSURL fileURLWithPath:finalPath];
++          NSError *reloadErr = nil;
++          id<MTLBinaryArchive> loaded = [fw_dxmt_archive.device newBinaryArchiveWithDescriptor:reloadDesc error:&reloadErr];
++          [reloadDesc release];
++          if (loaded) {
++            [fw_dxmt_archive.lookup_archives insertObject:loaded atIndex:0];
++            [loaded release];
++          }
++          /* Swap in a fresh empty writable archive for future misses. */
++          MTLBinaryArchiveDescriptor *freshDesc = [[MTLBinaryArchiveDescriptor alloc] init];
++          id<MTLBinaryArchive> fresh = [fw_dxmt_archive.device newBinaryArchiveWithDescriptor:freshDesc error:nil];
++          [freshDesc release];
++          if (fresh) {
++            [fw_dxmt_archive.writer release];
++            fw_dxmt_archive.writer = fresh;
++          }
++          atomic_store(&fw_dxmt_archive.pending, 0);
++          fw_dxmt_archive.last_write_ns = fw_dxmt_now_ns();
++          fw_dxmt_archive_prune();
++        } else {
++          unlink([tmpPath fileSystemRepresentation]);
++        }
++      } else {
++        unlink([tmpPath fileSystemRepresentation]);
++        if (fw_dxmt_archive.log_enabled) {
++          fprintf(stderr, "dxmt-archive: serialize failed: %s\n",
++                  err ? [[err localizedDescription] UTF8String] : "unknown");
++        }
++      }
++    }
++  }
++  fw_dxmt_gate_end_write();
++}
++
++static void
++fw_dxmt_archive_atexit(void) {
++  if (!fw_dxmt_archive.on)
++    return;
++  if (fw_dxmt_archive.timer) {
++    dispatch_source_cancel(fw_dxmt_archive.timer);
++    fw_dxmt_archive.timer = NULL;
++  }
++  fw_dxmt_archive_flush(0, 3000000000ull);
++}
++
++static void
++fw_dxmt_archive_ensure_init(id<MTLDevice> device) {
++  if (__builtin_expect(fw_dxmt_archive.initialized, 1))
++    return;
++  pthread_mutex_lock(&fw_dxmt_init_lock);
++  if (fw_dxmt_archive.initialized) {
++    pthread_mutex_unlock(&fw_dxmt_init_lock);
++    return;
++  }
++
++  const char *env_dir = getenv("FW_DXMT_PIPELINE_ARCHIVE_DIR");
++  if (!env_dir || !env_dir[0] || (env_dir[0] == '0' && env_dir[1] == '\0') || !device) {
++    fw_dxmt_archive.on = false;
++    fw_dxmt_archive.initialized = true;
++    pthread_mutex_unlock(&fw_dxmt_init_lock);
++    return;
++  }
++
++  @autoreleasepool {
++    NSString *dir = [NSString stringWithUTF8String:env_dir];
++    NSFileManager *fm = [NSFileManager defaultManager];
++    NSError *dirErr = nil;
++    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
++      fw_dxmt_archive.on = false;
++      fw_dxmt_archive.initialized = true;
++      pthread_mutex_unlock(&fw_dxmt_init_lock);
++      return;
++    }
++
++    fw_dxmt_archive.dir = [dir retain];
++    fw_dxmt_archive.device = [device retain];
++    fw_dxmt_archive.log_enabled = fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_LOG", 0) != 0;
++    fw_dxmt_archive.idle_ns = fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_IDLE_S", 5) * 1000000000ull;
++    fw_dxmt_archive.flush_ns = fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_FLUSH_S", 60) * 1000000000ull;
++    fw_dxmt_archive.max_files = (uint32_t)fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_MAX_FILES", 128);
++    fw_dxmt_archive.max_bytes = fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_MAX_MB", 2048) * 1024ull * 1024ull;
++    fw_dxmt_archive.session = [[NSString stringWithFormat:@"%ld-%d", (long)time(NULL), (int)getpid()] retain];
++    fw_dxmt_archive.lookup_archives = [[NSMutableArray alloc] init];
++    fw_dxmt_archive.last_write_ns = fw_dxmt_now_ns();
++
++    /* Clean stale .tmp files and enforce limits before loading existing chunks. */
++    fw_dxmt_archive_prune();
++
++    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:nil];
++    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
++    for (NSString *name in names) {
++      if (![name hasSuffix:@".mtlarchive"])
++        continue;
++      NSString *full = [dir stringByAppendingPathComponent:name];
++      NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
++      NSDate *mtime = attrs[NSFileModificationDate] ?: [NSDate distantPast];
++      [entries addObject:@{@"path": full, @"mtime": mtime}];
++    }
++    /* Load newest chunks first so lookup finds recent pipelines first. */
++    [entries sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
++      return [b[@"mtime"] compare:a[@"mtime"]];
++    }];
++    for (NSDictionary *entry in entries) {
++      NSString *path = entry[@"path"];
++      MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
++      desc.url = [NSURL fileURLWithPath:path];
++      NSError *loadErr = nil;
++      id<MTLBinaryArchive> arch = [device newBinaryArchiveWithDescriptor:desc error:&loadErr];
++      [desc release];
++      if (arch && !loadErr) {
++        [fw_dxmt_archive.lookup_archives addObject:arch];
++        [arch release];
++      } else {
++        /* Corrupt or incompatible chunk (different macOS/GPU): delete it. */
++        [fm removeItemAtPath:path error:nil];
++        if (fw_dxmt_archive.log_enabled) {
++          fprintf(stderr, "dxmt-archive: removed incompatible chunk %s\n", [path UTF8String]);
++        }
++      }
++    }
++
++    MTLBinaryArchiveDescriptor *writerDesc = [[MTLBinaryArchiveDescriptor alloc] init];
++    fw_dxmt_archive.writer = [device newBinaryArchiveWithDescriptor:writerDesc error:nil];
++    [writerDesc release];
++
++    if (fw_dxmt_archive.writer) {
++      fw_dxmt_archive.on = true;
++      dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0);
++      dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
++      if (timer) {
++        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
++                                  5 * NSEC_PER_SEC, 1 * NSEC_PER_SEC);
++        dispatch_source_set_event_handler(timer, ^{
++          if (atomic_load(&fw_dxmt_archive.pending) == 0)
++            return;
++          uint64_t now = fw_dxmt_now_ns();
++          if (now - fw_dxmt_archive.last_write_ns >= fw_dxmt_archive.flush_ns) {
++            fw_dxmt_archive_flush(fw_dxmt_archive.idle_ns, 200000000ull);
++          }
++        });
++        dispatch_resume(timer);
++        fw_dxmt_archive.timer = timer;
++      }
++      atexit(fw_dxmt_archive_atexit);
++      if (fw_dxmt_archive.log_enabled) {
++        fprintf(stderr, "dxmt-archive: enabled at %s (%lu existing chunks)\n",
++                env_dir, (unsigned long)fw_dxmt_archive.lookup_archives.count);
++      }
++    } else {
++      fw_dxmt_archive.on = false;
++    }
++  }
++
++  fw_dxmt_archive.initialized = true;
++  pthread_mutex_unlock(&fw_dxmt_init_lock);
++}
++
+ /* FineWine: whether a picture smaller than its window is to be upscaled by MetalFX. The
+  * switch can be thrown while the program runs: FINEWINE_METALFX_AUTO=0 starts with it off,
+  * and the state of the notification "finewine.metalfx.<process id>" overrides that (1 on,
+@@ -511,19 +847,62 @@ _MTLDevice_newComputePipelineState(void *obj) {
+     if (info->immutable_buffers & (1 << i))
+       descriptor.buffers[i].mutability = MTLMutabilityImmutable;
+   }
+-  if (info->num_binary_archives_for_lookup && WMT_HOSTPTR(info->binary_archives_for_lookup.ptr))
++  bool use_fw_archive = false;
++  if (info->num_binary_archives_for_lookup && WMT_HOSTPTR(info->binary_archives_for_lookup.ptr)) {
+     descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)WMT_HOSTPTR(info->binary_archives_for_lookup.ptr)
+                                                     count:info->num_binary_archives_for_lookup];
++  } else if (!info->fail_on_binary_archive_miss && !info->binary_archive_for_serialization) {
++    fw_dxmt_archive_ensure_init(device);
++    use_fw_archive = fw_dxmt_archive.on;
++  }
+   MTLPipelineOption options =
+       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+-  FW_GAME_COMPILE(params->ret_pso = (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor
+-                                                                                       options:options
+-                                                                                    reflection:nil
+-                                                                                         error:&err]);
+-  params->ret_error = (obj_handle_t)[err retain];
+-  if (!err && info->binary_archive_for_serialization) {
+-    [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
+-                                                                                                      error:&err];
++  if (use_fw_archive) {
++    fw_dxmt_gate_build_begin();
++    id<MTLComputePipelineState> pso = nil;
++    bool hit = false;
++    if (fw_dxmt_archive.lookup_archives.count > 0) {
++      descriptor.binaryArchives = fw_dxmt_archive.lookup_archives;
++      NSError *missErr = nil;
++      pso = [device newComputePipelineStateWithDescriptor:descriptor
++                                                  options:MTLPipelineOptionFailOnBinaryArchiveMiss
++                                               reflection:nil
++                                                    error:&missErr];
++      if (pso) {
++        hit = true;
++        atomic_fetch_add(&fw_dxmt_archive.hits, 1);
++      }
++      descriptor.binaryArchives = nil;
++    }
++    if (!pso) {
++      FW_GAME_COMPILE(pso = [device newComputePipelineStateWithDescriptor:descriptor
++                                                                  options:MTLPipelineOptionNone
++                                                               reflection:nil
++                                                                    error:&err]);
++      if (pso && !err && fw_dxmt_archive.writer) {
++        pthread_mutex_lock(&fw_dxmt_writer_lock);
++        NSError *addErr = nil;
++        if ([fw_dxmt_archive.writer addComputePipelineFunctionsWithDescriptor:descriptor error:&addErr] && !addErr) {
++          atomic_fetch_add(&fw_dxmt_archive.pending, 1);
++        }
++        pthread_mutex_unlock(&fw_dxmt_writer_lock);
++        atomic_fetch_add(&fw_dxmt_archive.misses, 1);
++      }
++    }
++    fw_dxmt_gate_build_end();
++    (void)hit;
++    params->ret_pso = (obj_handle_t)pso;
++    params->ret_error = (obj_handle_t)[err retain];
++  } else {
++    FW_GAME_COMPILE(params->ret_pso = (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor
++                                                                                         options:options
++                                                                                      reflection:nil
++                                                                                           error:&err]);
++    params->ret_error = (obj_handle_t)[err retain];
++    if (!err && info->binary_archive_for_serialization) {
++      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
++                                                                                                        error:&err];
++    }
+   }
+   [descriptor release];
+   return STATUS_SUCCESS;
+@@ -695,21 +1074,62 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+   descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
+   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+ 
+-  if (info->num_binary_archives_for_lookup && WMT_HOSTPTR(info->binary_archives_for_lookup.ptr))
++  id<MTLDevice> device = (id<MTLDevice>)params->device;
++  bool use_fw_archive = false;
++  if (info->num_binary_archives_for_lookup && WMT_HOSTPTR(info->binary_archives_for_lookup.ptr)) {
+     descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)WMT_HOSTPTR(info->binary_archives_for_lookup.ptr)
+                                                     count:info->num_binary_archives_for_lookup];
++  } else if (!info->fail_on_binary_archive_miss && !info->binary_archive_for_serialization) {
++    fw_dxmt_archive_ensure_init(device);
++    use_fw_archive = fw_dxmt_archive.on;
++  }
+   NSError *err = NULL;
+   MTLPipelineOption options =
+       info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+-  FW_GAME_COMPILE(params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device
+-                                                       newRenderPipelineStateWithDescriptor:descriptor
+-                                                                                    options:options
+-                                                                                 reflection:nil
+-                                                                                      error:&err]);
+-  params->ret_error = (obj_handle_t)[err retain];
+-  if (!err && info->binary_archive_for_serialization) {
+-    [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
+-                                                                                                     error:&err];
++  if (use_fw_archive) {
++    fw_dxmt_gate_build_begin();
++    id<MTLRenderPipelineState> pso = nil;
++    if (fw_dxmt_archive.lookup_archives.count > 0) {
++      descriptor.binaryArchives = fw_dxmt_archive.lookup_archives;
++      NSError *missErr = nil;
++      pso = [device newRenderPipelineStateWithDescriptor:descriptor
++                                                 options:MTLPipelineOptionFailOnBinaryArchiveMiss
++                                              reflection:nil
++                                                   error:&missErr];
++      if (pso) {
++        atomic_fetch_add(&fw_dxmt_archive.hits, 1);
++      }
++      descriptor.binaryArchives = nil;
++    }
++    if (!pso) {
++      FW_GAME_COMPILE(pso = [device newRenderPipelineStateWithDescriptor:descriptor
++                                                                 options:MTLPipelineOptionNone
++                                                              reflection:nil
++                                                                   error:&err]);
++      if (pso && !err && fw_dxmt_archive.writer) {
++        pthread_mutex_lock(&fw_dxmt_writer_lock);
++        NSError *addErr = nil;
++        if ([fw_dxmt_archive.writer addRenderPipelineFunctionsWithDescriptor:descriptor error:&addErr] && !addErr) {
++          atomic_fetch_add(&fw_dxmt_archive.pending, 1);
++        }
++        pthread_mutex_unlock(&fw_dxmt_writer_lock);
++        atomic_fetch_add(&fw_dxmt_archive.misses, 1);
++      }
++    }
++    fw_dxmt_gate_build_end();
++    params->ret_pso = (obj_handle_t)pso;
++    params->ret_error = (obj_handle_t)[err retain];
++  } else {
++    FW_GAME_COMPILE(params->ret_pso = (obj_handle_t)[device
++                                                         newRenderPipelineStateWithDescriptor:descriptor
++                                                                                      options:options
++                                                                                   reflection:nil
++                                                                                        error:&err]);
++    params->ret_error = (obj_handle_t)[err retain];
++    if (!err && info->binary_archive_for_serialization) {
++      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
++                                                                                                       error:&err];
++    }
+   }
+   [descriptor release];
+   return STATUS_SUCCESS;
+@@ -763,31 +1183,76 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+   descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->object_tgsize_is_multiple_of_sgwidth;
+   descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+ 
++  id<MTLDevice> device = (id<MTLDevice>)params->device;
+   MTLPipelineOption options = MTLPipelineOptionNone;
++  bool use_fw_archive = false;
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+   if (@available(macOS 15, *)) {
+-    if (info->num_binary_archives_for_lookup && WMT_HOSTPTR(info->binary_archives_for_lookup.ptr))
++    if (info->num_binary_archives_for_lookup && WMT_HOSTPTR(info->binary_archives_for_lookup.ptr)) {
+       descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)WMT_HOSTPTR(info->binary_archives_for_lookup.ptr)
+                                                       count:info->num_binary_archives_for_lookup];
++    } else if (!info->fail_on_binary_archive_miss && !info->binary_archive_for_serialization) {
++      fw_dxmt_archive_ensure_init(device);
++      use_fw_archive = fw_dxmt_archive.on;
++    }
+     options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+   }
+ #endif
+   NSError *err = NULL;
+-  FW_GAME_COMPILE(params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device
+-                                                       newRenderPipelineStateWithMeshDescriptor:descriptor
+-                                                                                        options:options
+-                                                                                     reflection:nil
+-                                                                                          error:&err]);
+-  params->ret_error = (obj_handle_t)[err retain];
++  if (use_fw_archive) {
+ #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+-  if (@available(macOS 15, *)) {
+-    if (!err && info->binary_archive_for_serialization) {
+-      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
+-          addMeshRenderPipelineFunctionsWithDescriptor:descriptor
+-                                                 error:&err];
++    if (@available(macOS 15, *)) {
++      fw_dxmt_gate_build_begin();
++      id<MTLRenderPipelineState> pso = nil;
++      if (fw_dxmt_archive.lookup_archives.count > 0) {
++        descriptor.binaryArchives = fw_dxmt_archive.lookup_archives;
++        NSError *missErr = nil;
++        pso = [device newRenderPipelineStateWithMeshDescriptor:descriptor
++                                                       options:MTLPipelineOptionFailOnBinaryArchiveMiss
++                                                    reflection:nil
++                                                         error:&missErr];
++        if (pso) {
++          atomic_fetch_add(&fw_dxmt_archive.hits, 1);
++        }
++        descriptor.binaryArchives = nil;
++      }
++      if (!pso) {
++        FW_GAME_COMPILE(pso = [device newRenderPipelineStateWithMeshDescriptor:descriptor
++                                                                       options:MTLPipelineOptionNone
++                                                                    reflection:nil
++                                                                         error:&err]);
++        if (pso && !err && fw_dxmt_archive.writer) {
++          pthread_mutex_lock(&fw_dxmt_writer_lock);
++          NSError *addErr = nil;
++          if ([fw_dxmt_archive.writer addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:&addErr] && !addErr) {
++            atomic_fetch_add(&fw_dxmt_archive.pending, 1);
++          }
++          pthread_mutex_unlock(&fw_dxmt_writer_lock);
++          atomic_fetch_add(&fw_dxmt_archive.misses, 1);
++        }
++      }
++      fw_dxmt_gate_build_end();
++      params->ret_pso = (obj_handle_t)pso;
++      params->ret_error = (obj_handle_t)[err retain];
+     }
+-  }
+ #endif
++  } else {
++    FW_GAME_COMPILE(params->ret_pso = (obj_handle_t)[device
++                                                         newRenderPipelineStateWithMeshDescriptor:descriptor
++                                                                                          options:options
++                                                                                       reflection:nil
++                                                                                            error:&err]);
++    params->ret_error = (obj_handle_t)[err retain];
++#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
++    if (@available(macOS 15, *)) {
++      if (!err && info->binary_archive_for_serialization) {
++        [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
++            addMeshRenderPipelineFunctionsWithDescriptor:descriptor
++                                                   error:&err];
++      }
++    }
++#endif
++  }
+   [descriptor release];
+   return STATUS_SUCCESS;
+ }
