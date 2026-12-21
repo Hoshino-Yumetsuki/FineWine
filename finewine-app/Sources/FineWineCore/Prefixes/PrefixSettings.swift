@@ -872,7 +872,8 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
     public static func retinaPixelComparison(pointWidth: Double,
                                              pointHeight: Double,
                                              displayScale: Double) -> RetinaPixelComparison? {
-        guard pointWidth > 0, pointHeight > 0, displayScale > 1.01 else { return nil }
+        guard pointWidth.isFinite, pointHeight.isFinite, displayScale.isFinite,
+              pointWidth > 0, pointHeight > 0, displayScale > 1.01 else { return nil }
         let scale = min(displayScale, 4)
         let logicalWidth = Int(pointWidth.rounded())
         let logicalHeight = Int(pointHeight.rounded())

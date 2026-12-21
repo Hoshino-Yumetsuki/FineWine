@@ -471,12 +471,26 @@ final class PrefixSettingsTests: XCTestCase {
     func testRetinaPixelComparisonReportsScaledDisplaysOnly() {
         XCTAssertNil(PrefixSettings.retinaPixelComparison(pointWidth: 1920, pointHeight: 1080, displayScale: 1.0))
         XCTAssertNil(PrefixSettings.retinaPixelComparison(pointWidth: 0, pointHeight: 1080, displayScale: 2.0))
+        XCTAssertNil(PrefixSettings.retinaPixelComparison(pointWidth: -100, pointHeight: 1080, displayScale: 2.0))
+        XCTAssertNil(PrefixSettings.retinaPixelComparison(pointWidth: .nan, pointHeight: 1080, displayScale: 2.0))
+        XCTAssertNil(PrefixSettings.retinaPixelComparison(pointWidth: 1728, pointHeight: 1117, displayScale: .infinity))
         let mbp16 = PrefixSettings.retinaPixelComparison(pointWidth: 1728, pointHeight: 1117, displayScale: 2.0)
         XCTAssertEqual(mbp16, PrefixSettings.RetinaPixelComparison(fullWidth: 3456,
                                                                    fullHeight: 2234,
                                                                    logicalWidth: 1728,
                                                                    logicalHeight: 1117,
                                                                    pixelMultiplier: 4))
+        // Fallback and formatting across English, Spanish, and languages without a dedicated string
+        for lang in ["en", "es", "ja", "zh-Hans", "zh-Hant", "ko", "ar"] {
+            let text = LanguageManager.shared.tr("config.retina_desc_scaled", language: lang,
+                                                 args: [3456, 2234, 4, 1728, 1117])
+            let normalized = text.replacingOccurrences(of: ",", with: "").replacingOccurrences(of: "\u{00A0}", with: "")
+            XCTAssertNotEqual(text, "config.retina_desc_scaled", "\(lang) returned bare key")
+            XCTAssertTrue(normalized.contains("3456") && normalized.contains("2234")
+                          && normalized.contains("1728") && normalized.contains("1117"),
+                          "\(lang) missing formatted dimensions: \(text)")
+            XCTAssertTrue(text.contains("MetalFX"), "\(lang) missing MetalFX hint: \(text)")
+        }
     }
 
     func testNonUnicodeLanguages() throws {
