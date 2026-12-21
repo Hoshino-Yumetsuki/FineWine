@@ -5,8 +5,9 @@ file, `runtime.json`, that tells the app what the build is and how to start it. 
 inside FineWine.app has one, and you can write one for another Wine build so that FineWine can
 create prefixes with it.
 
-This page is the format. It is at version 2; a file without the version 2 fields means what it
-always did. The app's reader is `RuntimeManifest` in
+This page is the format. It is at version 3 (format 3 adds [runner runtimes](#runner-runtimes-format-3);
+a Wine description is the same in formats 2 and 3), and a file without the version 2 fields means
+what it always did. The app's reader is `RuntimeManifest` in
 [`finewine-app/Sources/FineWineCore/Runtime/Runtime.swift`](../finewine-app/Sources/FineWineCore/Runtime/Runtime.swift).
 
 ## Contents
@@ -104,6 +105,7 @@ out and nothing is passed to the runtime for it.
 | `msync` | MSync | `WINEMSYNC` |
 | `emulator` | The FEX settings | `FEX_HIDEHYPERVISORBIT`, `FEX_COMPACTBLOCKRECORDS`, `FEX_X87REDUCEDPRECISION` |
 | `zeroPages` | Zero pages | `FINEWINE_ZERO_PAGES` |
+| `aceCallbacks` | Anti-cheat kernel callbacks (ACE) | `FINEWINE_ACE_CALLBACKS` (`0` when the setting is off) |
 | `macIcons` | Mac-style icons | `FINEWINE_MAC_ICONS` |
 | `macFileDialogs` | Mac open and save panels | `FINEWINE_NATIVE_FILE_DIALOGS` |
 | `macControls` | Match macOS: controls drawn by AppKit | `FINEWINE_MAC_CONTROLS` |

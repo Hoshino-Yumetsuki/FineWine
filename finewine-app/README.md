@@ -11,15 +11,6 @@ which patches a CrossOver install instead.
 This page describes what the app does, how to build it, how it and its runtime are put together,
 and the licences of what it ships.
 
-> [!NOTE]
-> **Status: beta.** The runtime runs ARM64, x64 and 32-bit Windows programs (x64 and 32-bit
-> through FEX) with MSync, Direct3D 9 to 11 on Metal (DXMT, mtld3d) and Vulkan and Direct3D 12
-> through MoltenVK, or KosmicKrisp with vkd3d-proton on macOS 26. Games have been run on it, with
-> rough edges still. 32-bit support is newer: installers, ordinary programs, Direct3D 9 to 11 and
-> OpenGL work; Direct3D 12 and Vulkan from a 32-bit program pass a first test (a clear and a
-> present) but are untried with games. One 32-bit game has been tried: Portal, from Steam,
-> reaches its main menu.
-
 ## Contents
 
 - [What it does](#what-it-does)
@@ -33,6 +24,7 @@ and the licences of what it ships.
 - [Build](#build)
 - [Technical architecture](#technical-architecture)
 - [Runtimes](#runtimes)
+  - [Defining a custom runtime](#defining-a-custom-runtime)
 - [Profiles](#profiles)
 - [Development](#development)
 - [Licences](#licences)
@@ -441,7 +433,35 @@ Runtimes (Add Runtime…, or a download from the releases page):
 A description can also name the loader and server, library folders, environment variables and
 the FineWine features (capabilities) the build has; settings for a feature a runtime lacks are
 greyed out. CrossOver's folder is refused as it is, because its `bin/wine` only works with
-CrossOver's bottles. The whole format:
+CrossOver's bottles.
+
+### Defining a custom runtime
+
+The smallest description for a Wine build kept somewhere else: put this in an empty folder as
+`runtime.json`, then add that folder with Settings > Wine Runtimes > Add Runtime….
+
+```json
+{
+  "formatVersion": 2,
+  "id": "my-wine",
+  "name": "My Wine",
+  "wineVersion": "11.0",
+  "root": "~/Wine/my-wine",
+  "capabilities": []
+}
+```
+
+- `id` is required and becomes a folder name: letters, digits, `.`, `-` and `_` only.
+- `root` is the Wine build's folder (absolute, or starting with `~/`). The loader and server are
+  looked for at `bin/wine` (then `bin/wine64`) and `bin/wineserver`; name others with `loader`
+  and `server`.
+- `capabilities: []` says the build has none of FineWine's own patches, so settings that need
+  them are greyed out. List the ones a build really has; leave the field out only for a build
+  made from this repository.
+- Add `environment`, `libraryPath` or `prefixSetup` when the build needs them.
+
+Every field, the capabilities, graphics backends, placeholders, more examples and what the app
+checks when a runtime is added:
 [docs/finewine-runtime-format.md](../docs/finewine-runtime-format.md).
 
 When the app brings a newer FineWine runtime than the one a prefix uses, the prefix is asked at a

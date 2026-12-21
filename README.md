@@ -2,29 +2,21 @@
 
 # FineWine — Gaming Compatibility on Apple Silicon (ARM)
 
+Our website: **[finewineproject.app](https://finewineproject.app)**
+
 ![fine_wine_ui](./docs/images/fine_wine_ui.png)
 
-Run **Arknights: Endfield** and other Windows games on an Apple Silicon Mac. This repository holds two projects that share that goal:
+Run Windows games on an Apple Silicon Mac. This repository holds two projects that share that goal:
 
-- **[FineWine](#finewine-standalone)** — a standalone menu bar app with its own Wine. It needs no CrossOver and no Rosetta 2, and it runs many games, not just Endfield.
-- **[FineWine Patcher](#finewine-patcher)** — an app that patches a copy of your licensed CrossOver so Endfield's protection and the **ACE anti-cheat** run on macOS as they do on Windows. It supports **Arknights: Endfield only**.
+- **[FineWine](#finewine-standalone)** — a standalone menu bar app with its own Wine. It needs no CrossOver and no Rosetta 2, and it runs many games, not just Endfield. This is the ongoing project and will be kept up to date.
+- **[FineWine Patcher](#finewine-patcher)** — an app that patches a copy of your licensed CrossOver so Endfield's protection and the **ACE anti-cheat** run on macOS as they do on Windows. It supports **Arknights: Endfield only**. **NOTICE: The patcher will be deprecated in the future. It is recommended to migrate to the standalone FineWine app.**
 
-Project website: **[endfield-finewine.web.app](https://endfield-finewine.web.app)**
+----
 
 > [!WARNING]
 > Both are provided as-is. Neither bypasses anti-cheat: they change the Wine environment so that the game's own anti-cheat services run uninterrupted. Using them is your choice and the risk is yours.
 >
 > **Scope & ethics:** own the game; this is compatibility work (the same category as Valve's Proton on Linux) — no in-game advantage, no modified game logic, no DRM circumvention. Running a game in an unsupported configuration may violate its Terms of Service. Not affiliated with Gryphline/Hypergryph, Tencent, CodeWeavers, or Apple. The repository does not contain or redistribute CrossOver, Apple's Game Porting Toolkit, or any game.
-
-| | FineWine (standalone) | FineWine Patcher |
-|---|---|---|
-| What it is | Its own app and Wine runtime | Patches for a CrossOver you own |
-| Games | Many; tested include Arknights: Endfield, Control Resonant, Zenless Zone Zero, Genshin Impact, Cities: Skylines II, Minecraft and Roblox | Arknights: Endfield only |
-| Needs CrossOver | No | Yes, 26.3 (or the ARM preview), licensed |
-| Needs Rosetta 2 | No (x64 code runs through FEX) | Yes, for the x64 variant |
-| macOS | 26 or newer | 15 or newer |
-| State | Beta | The established way to play Endfield |
-| Details | **[finewine-app/README.md](finewine-app/README.md)** | **[patcher-app/README.md](patcher-app/README.md)** |
 
 ---
 
@@ -67,6 +59,10 @@ Already have the game in a CrossOver bottle? **Add New → Import CrossOver Bott
 
 > [!NOTE]
 > 32-bit Windows programs run too: installers and ordinary programs have been tried, 32-bit games much less so. See the [detailed readme](finewine-app/README.md).
+
+### Running Games with Advanced Anticheat
+
+We have a sister project for this purpose. It can be used as a runner within FineWine. It runs a segregated Windows VM. It does NOT allow bypassing anticheat software, but aims to get the anticheat running properly within macOS as a Windows VM (keep in mind there are RAM constraints). The sister project can be checked out here: [Seemless](https://github.com/stoicswe/Seemless).
 
 ---
 
