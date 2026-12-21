@@ -74,6 +74,12 @@ public struct ShaderCaches {
         prefix.appendingPathComponent(".finewine-metal-pipelines", isDirectory: true)
     }
 
+    /// Where DXMT keeps its per-prefix `MTLBinaryArchive` chunks (`FW_DXMT_PIPELINE_ARCHIVE_DIR`,
+    /// patch 0022). DXMT makes the folder itself.
+    public static func dxmtArchiveDirectory(inPrefix prefix: URL) -> URL {
+        prefix.appendingPathComponent(".finewine-dxmt-pipelines", isDirectory: true)
+    }
+
     /// Where Mesa keeps KosmicKrisp's compiled shaders for a prefix (`MESA_SHADER_CACHE_DIR`,
     /// patch 0044). Mesa makes the folder itself, and its own `mesa_shader_cache` folder in it.
     /// Without the variable every prefix would share `~/.cache/mesa_shader_cache`, whose 1 GB
@@ -124,6 +130,7 @@ public struct ShaderCaches {
     public func labeledLocations(for prefix: Prefix) -> [(kind: Kind, url: URL)] {
         var out: [(kind: Kind, url: URL)] = [
             (.kosmicKrispArchive, Self.kosmicKrispArchiveDirectory(inPrefix: prefix.directory)),
+            (.dxmt, Self.dxmtArchiveDirectory(inPrefix: prefix.directory)),
             (.kosmicKrispShaders, Self.mesaDirectory(inPrefix: prefix.directory)),
             (.dxvk, Self.dxvkDirectory(inPrefix: prefix.directory)),
             // GLDirect's compiled effects (GLD_SHADER_CACHE), for programs that have it on.

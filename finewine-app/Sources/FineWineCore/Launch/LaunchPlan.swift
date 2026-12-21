@@ -266,6 +266,15 @@ public struct LaunchPlanner {
         if vulkan.driver == .kosmickrisp, let settings = runtime.kosmicKrispSettingsFolder {
             env[Self.mesaSettingsFolderVariable] = settings.path
         }
+        if activeGraphicsBackend == .dxmt {
+            let settings = prefix.metadata.settings
+            let supportsLimits = runtime.supportsShaderCacheLimits
+            let archive = settings.pipelineArchiveLimit
+            if settings.metalPipelineArchive, let gib = archive.gib {
+                env[Self.dxmtPipelineArchiveVariable] = ShaderCaches.dxmtArchiveDirectory(inPrefix: prefix.directory).path
+                env[Self.dxmtPipelineArchiveSizeVariable] = supportsLimits && archive.unlimited ? "0" : String(gib * 1024)
+            }
+        }
         // Older drivers interpret zero as their small built-in default, not unlimited.
         // The prefix and program environment overrides below still take precedence.
         if vulkan.driver == .kosmickrisp {
@@ -431,6 +440,8 @@ public struct LaunchPlanner {
     /// The folder KosmicKrisp keeps its pipeline archive in (a Mac path).
     public static let pipelineArchiveVariable = "FW_KK_PIPELINE_ARCHIVE_DIR"
     public static let pipelineArchiveSizeVariable = "FW_KK_PIPELINE_ARCHIVE_MAX_MB"
+    public static let dxmtPipelineArchiveVariable = "FW_DXMT_PIPELINE_ARCHIVE_DIR"
+    public static let dxmtPipelineArchiveSizeVariable = "FW_DXMT_PIPELINE_ARCHIVE_MAX_MB"
     /// The folder Mesa keeps KosmicKrisp's compiled shaders in (a Mac path), and its limit.
     public static let mesaCacheVariable = "MESA_SHADER_CACHE_DIR"
     public static let mesaCacheSizeVariable = "MESA_SHADER_CACHE_MAX_SIZE"
