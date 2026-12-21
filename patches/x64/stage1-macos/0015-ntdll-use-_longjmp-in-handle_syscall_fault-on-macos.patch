@@ -1,0 +1,46 @@
+From: Hernan Florez Burgos <118863251+partprogramming09@users.noreply.github.com>
+Subject: [PATCH] ntdll: use _longjmp in handle_syscall_fault on macOS
+
+On macOS, longjmp() restores the saved signal mask via sigprocmask(), which the
+kernel applies process-wide across all threads. When a thread faults inside a
+Unix-side __TRY block and handle_syscall_fault() redirects it to longjmp(),
+macOS resets other threads' signal masks as well, unblocking SIGUSR1 in threads
+that ntdll intentionally blocked via server_block_set (e.g. while waiting for a
+wineserver reply in server_select/read). A SIGUSR1 arriving there re-enters
+wait_suspend() on the same request pipe and can freeze the process.
+
+Use _longjmp() on __APPLE__ so the jump restores registers without calling
+sigprocmask() or disturbing other threads' signal masks.
+
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1047,7 +1047,12 @@ static BOOL handle_syscall_fault( ucontext_t *context, EXCEPTION_RECORD *rec )
+         TRACE( "returning to handler\n" );
+         REGn_sig(0, context) = (ULONG_PTR)ntdll_get_thread_data()->jmp_buf;
+         REGn_sig(1, context) = 1;
++#ifdef __APPLE__
++        /* macOS longjmp() calls sigprocmask() process-wide, unblocking SIGUSR1 in other threads */
++        PC_sig(context)      = (ULONG_PTR)_longjmp;
++#else
+         PC_sig(context)      = (ULONG_PTR)longjmp;
++#endif
+         ntdll_get_thread_data()->jmp_buf = NULL;
+     }
+     else
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2331,7 +2331,12 @@ static BOOL handle_syscall_fault( ucontext_t *sigcontext, EXCEPTION_RECORD *rec,
+         TRACE_(seh)( "returning to handler\n" );
+         RDI_sig(sigcontext) = (ULONG_PTR)ntdll_get_thread_data()->jmp_buf;
+         RSI_sig(sigcontext) = 1;
++#ifdef __APPLE__
++        /* macOS longjmp() calls sigprocmask() process-wide, unblocking SIGUSR1 in other threads */
++        RIP_sig(sigcontext) = (ULONG_PTR)_longjmp;
++#else
+         RIP_sig(sigcontext) = (ULONG_PTR)longjmp;
++#endif
+         ntdll_get_thread_data()->jmp_buf = NULL;
+     }
+     else
