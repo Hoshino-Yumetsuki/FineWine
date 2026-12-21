@@ -3,7 +3,7 @@
 Measured memory, GPU and CPU numbers for Arknights: Endfield on a 16 GB Mac running the **patched CrossOver** (x86_64 under Rosetta 2), settings that played well, and how to recognise the memory-pressure freeze. Read this if your Mac has 16 GB of unified memory.
 
 > [!NOTE]
-> These sessions used the patched CrossOver, not the standalone **FineWine** app.
+> The first sections below measured the patched CrossOver (x86_64 under Rosetta 2). For the standalone **FineWine** app (Direct ARM + DXMT) on 16 GB, see [FineWine standalone (Direct ARM + DXMT)](#finewine-standalone-direct-arm--dxmt-measured).
 
 **Measured on:** MacBook Pro 14", Apple **M4** (10-core CPU), **16 GB** unified memory, macOS 27.0, CrossOver 26.2.0 with this repo's modules, Endfield 1.5.3 in DirectX 11 mode, display at "More Space" (1800×1169).
 
@@ -119,6 +119,25 @@ Settings that played best (stock 1.4.2):
 | Contact Shadows | on |
 
 There's no DLSS under Vulkan, and FSR Frame Generation made it slower.
+
+## FineWine standalone (Direct ARM + DXMT, measured)
+
+**Measured on:** MacBook Pro 16", Apple **M1 Pro** (10-core CPU, 16-core GPU), **16 GB** unified memory, macOS 27.2.1, **FineWine 3.5.2** (ARM64 Wine + FEX + DXMT), Arknights: Endfield in DirectX 11 mode, display at 1728×1117 points (3456×2234 physical Retina pixels).
+
+Two things stand out on 16 GB Macs compared with the patched CrossOver + D3DMetal path:
+
+1. **Lower unified-memory footprint:** DXMT uses roughly 3.3–4.1 GB less RAM than D3DMetal on the same machine (~8.1 GB vs. 11.4–12.3 GB), keeping macOS memory-compressor activity around 31–48 MB/s instead of ~174 MB/s.
+2. **Watch High-resolution mode (Retina) on 3D games:** **High-resolution mode** is on by default so desktop apps and launchers stay Mac-sharp. On a Retina display that asks a full-screen 3D game to render at **4× the pixel count** (`3456×2168` on a 16" MacBook Pro). Because the game already fills 100% of the physical pixels, **MetalFX (automatic)** has nothing to upscale, pushing GPU load to 100%, raising temperatures (especially on M1/M2 chips and thin/fanless Macs), and increasing framebuffer memory use.
+
+| Setting (FineWine Direct ARM + DXMT) | Render → display | FPS | `Endfield.exe` footprint (`top`) | Metal HUD GPU mem | Compressor rate |
+|---|---|---|---|---|---|
+| **High-resolution mode ON** (default) | `3456×2168` (MetalFX idle) | **34.5 fps** (`29.0 ms`) | 8.7 GB | — (4.2 GB system GPU) | 31.4 MB/s |
+| **High-resolution mode OFF + MetalFX** | `1728×1084 → 3456×2168` (**MetalFX active**) | **60.0 fps** (`16.7 ms`, **+74%**) | **8.1 GB** (**−575 MB**) | **2.79 GB** | 47.7 MB/s |
+
+**How to enable MetalFX upscaling on 16 GB / M1–M3 Macs:**
+
+- **Easiest:** in FineWine → select the game's prefix → **Configuration → Graphics** → turn **High-resolution mode** **off** and click **Apply** (keep **Sharpen lower resolutions with MetalFX (automatic)** on).
+- **Alternative (keep crisp launcher text):** leave **High-resolution mode** on, and lower the resolution inside the game's own graphics menu (for example to ~1728×1080 or 1920×1200) so MetalFX upscales from that lower resolution to the Retina panel.
 
 ## Checking your own machine
 
