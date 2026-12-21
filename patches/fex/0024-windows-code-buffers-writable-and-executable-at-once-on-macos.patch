@@ -1,0 +1,292 @@
+Windows: code buffers writable and executable at once on macOS (FineWine)
+
+Local patch. FEX does not accept AI-written code: do not send upstream.
+
+macOS cannot map ordinary memory writable and executable at once, so Wine
+(runtime 0003) flips a PAGE_EXECUTE_READWRITE page between the two on every
+fault, a whole 16K host page each time. FEX writes into its code buffer while
+other threads run from it: each block link (ExitFunctionLink), unlink and new
+block. Each write flipped the page to writable, and every thread that next ran
+code on it faulted to flip it back. Cities: Skylines II's main thread spent
+39% of a loading sample in those faults and 4% in mprotect.
+
+Runtime 0170 can make an allocation MAP_JIT memory (MemoryFineWineJit), where
+each thread chooses for itself whether it writes or runs it, with no fault.
+The frontends ask for it once (Common/JITMemory.h; FEX_JITBUFFERS=0 turns it
+off). Code buffers are converted when they are allocated; their last-page
+guard is left out, since MAP_JIT memory keeps every permission on the host
+(on 16K pages the guard shared a host page with code and was not enforced
+before either). JITWriteScope brackets every write into a code buffer: the
+copy of a compiled block, cached code, linking, unlinking and the
+unaligned-atomic backpatch. Nothing in a code buffer may run inside a scope.
+Wine performs any store into a converted buffer made outside a scope, so a
+missed site stays correct and is only slower.
+
+Tests: tests/runtime/code-buffer-churn.c (8 threads, 32,000 blocks, linked
+and unlinked by silent rewrites) for x64 and 32-bit, with and without
+FEX_JITBUFFERS=0; code-rewrite-silent.c and code-rewrite.c.
+
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index a8bcbc0..59000bc 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -579,6 +579,9 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+   // Lock here is necessary to prevent simultaneous linking and delinking
+   auto lk = Thread->LookupCache->AcquireWriteLock();
+ 
++  // The link below rewrites the caller's code.
++  FEXCore::Allocator::JITWriteScope WriteScope;
++
+   // For non-calls, this would extend into the block's code, however that's fine as an out-of-range adr would never
+   // be generated avoiding any false positives.
+   uintptr_t KnownCallMarkerAddr = CallerAddress - 0x8;
+@@ -1146,6 +1149,7 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+     CodeData.HostCodeOffset = CodeData.BlockBegin - CurrentCodeBuffer->GetBufferBase();
+ 
+     // Copy over CodeBuffer contents
++    FEXCore::Allocator::JITWriteScope WriteScope;
+     memcpy(AllocatedInfo.BufferAllocationOffset, TempCodeBuffer, CodeData.Size);
+   }
+ 
+@@ -1191,7 +1195,10 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
+   auto AllocatedInfo = AllocateCodeBufferInSharedCache(HostBytes.size());
+ 
+   uint8_t* Dest = AllocatedInfo.BufferAllocationOffset;
+-  memcpy(Dest, HostBytes.data(), HostBytes.size());
++  {
++    FEXCore::Allocator::JITWriteScope WriteScope;
++    memcpy(Dest, HostBytes.data(), HostBytes.size());
++  }
+   ClearICache(Dest, HostBytes.size());
+ 
+   CPUBackend::CompiledCode Result;
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 65ae44c..cf0ffcc 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -1,6 +1,8 @@
+ // SPDX-License-Identifier: MIT
+ #pragma once
+ #include "Interface/Context/Context.h"
++#include <FEXCore/Utils/AllocatorHooks.h>
++#include <optional>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/SHMStats.h>
+ #include <FEXCore/Utils/WritePriorityMutex.h>
+@@ -118,6 +120,11 @@ struct GuestToHostMap {
+     // Sever any links to this block
+     auto lower = BlockLinks->lower_bound({Address, nullptr});
+     auto upper = BlockLinks->upper_bound({Address, reinterpret_cast<FEXCore::Context::ExitFunctionLinkData*>(UINTPTR_MAX)});
++    // The delinkers rewrite the callers' code.
++    std::optional<FEXCore::Allocator::JITWriteScope> WriteScope;
++    if (lower != upper) {
++      WriteScope.emplace();
++    }
+     for (auto it = lower; it != upper; it = BlockLinks->erase(it)) {
+       it->second(it->first.HostLink);
+     }
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index eee5023..b7b8dba 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -21,10 +21,19 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
+   LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
+ 
++#ifdef _WIN32
++  // FineWine: writable and executable at once where the host offers it (see VirtualJIT). Such
++  // memory keeps every permission on the host, so the guard page below would not be enforced
++  // (on 16K host pages it was not enforced before either: it shares a host page with code).
++  const bool IsJIT = FEXCore::Allocator::VirtualJIT && FEXCore::Allocator::VirtualJIT(Ptr, Size);
++#else
++  constexpr bool IsJIT = false;
++#endif
++
+   // Protect the last page of the allocated buffer to trigger SIGSEGV on write access
+   uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_PAGE_SIZE);
+-  if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
+-                                          FEXCore::Allocator::ProtectOptions::None)) {
++  if (!IsJIT && !FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
++                                                    FEXCore::Allocator::ProtectOptions::None)) {
+     LogMan::Msg::EFmt("Failed to mprotect last page of code buffer.");
+   }
+ 
+diff --git a/FEXCore/Source/Utils/Allocator.cpp b/FEXCore/Source/Utils/Allocator.cpp
+index 477bd75..7eaeed5 100644
+--- a/FEXCore/Source/Utils/Allocator.cpp
++++ b/FEXCore/Source/Utils/Allocator.cpp
+@@ -410,6 +410,8 @@ void VirtualTHPNOP(const void* Ptr, size_t Size, THPControl Control) {}
+ VirtualNamePtr VirtualName {VirtualNameNOP};
+ VirtualTHPPtr VirtualTHPControl {VirtualTHPNOP};
+ VirtualOvercommitPtr VirtualOvercommit {};
++VirtualJITPtr VirtualJIT {};
++JITWritePtr JITWrite {};
+ 
+ void SetupHooks(size_t PageSize, HookPtrs Ptrs) {
+   VirtualName = Ptrs.VirtualName;
+diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+index 01e5bb2..65ab75a 100644
+--- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
++++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "Interface/Core/CPUBackend.h"
+ #include "Interface/Context/Context.h"
++#include <FEXCore/Utils/AllocatorHooks.h>
+ #include <FEXCore/Utils/SpinWaitLock.h>
+ 
+ #include <FEXCore/Debug/InternalThreadState.h>
+@@ -2104,6 +2105,8 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+   // Due to code buffer sharing between threads, code must be carefully backpatched from last to first.
+   // Multiple threads can be attempting to handle the SIGBUS or even be executing the code being backpatched.
+   FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(&InlineTail->SpinLockFutex);
++  // The backpatches below rewrite this block's code.
++  FEXCore::Allocator::JITWriteScope WriteScope;
+ 
+   if ((Instr & LDAXR_MASK) == LDAR_INST ||  // LDAR*
+       (Instr & LDAXR_MASK) == LDAPR_INST) { // LDAPR*
+diff --git a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+index 5808eda..ff96238 100644
+--- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
++++ b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
+@@ -137,7 +137,47 @@ inline void VirtualFreeLazy(void* Ptr, size_t Size, size_t GuardSize = 0) {
+ inline bool VirtualIsLazy() {
+   return VirtualOvercommit != nullptr;
+ }
++
++// FineWine: on macOS a page cannot be writable and executable at once, so Wine flips a
++// PAGE_EXECUTE_READWRITE page between the two on every fault, a whole 16K host page each time.
++// Code buffers are written (block links, new blocks) while other threads run from the same pages.
++// The frontend can make a code buffer MAP_JIT memory, which is both, with the choice made per
++// thread: VirtualJIT converts a freshly allocated buffer (false if it was not converted), and
++// JITWrite(true) / JITWrite(false) open and close a write scope on the calling thread. Inside a
++// scope the thread may write converted buffers but not run them. Both are unset when the host
++// has no such memory. Use JITWriteScope rather than JITWrite.
++using VirtualJITPtr = bool (*)(void* Ptr, size_t Size);
++using JITWritePtr = void (*)(bool Begin);
++FEX_DEFAULT_VISIBILITY extern VirtualJITPtr VirtualJIT;
++FEX_DEFAULT_VISIBILITY extern JITWritePtr JITWrite;
++
++// Covers writes into code buffers. Nothing in the code buffers may run while one is open.
++class JITWriteScope final {
++public:
++  JITWriteScope()
++    : Hook {JITWrite} {
++    if (Hook) {
++      Hook(true);
++    }
++  }
++  ~JITWriteScope() {
++    if (Hook) {
++      Hook(false);
++    }
++  }
++  JITWriteScope(const JITWriteScope&) = delete;
++  JITWriteScope& operator=(const JITWriteScope&) = delete;
++private:
++  JITWritePtr Hook;
++};
+ #else
++class JITWriteScope final {
++public:
++  JITWriteScope() = default;
++  JITWriteScope(const JITWriteScope&) = delete;
++  JITWriteScope& operator=(const JITWriteScope&) = delete;
++};
++
+ using MMAP_Hook = void* (*)(void*, size_t, int, int, int, off_t);
+ using MUNMAP_Hook = int (*)(void*, size_t);
+ 
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index c44e405..b7c2c5e 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -38,6 +38,7 @@ $end_info$
+ #include "Common/ImageTracker.h"
+ #include "Common/InvalidationTracker.h"
+ #include "Common/Threads.h"
++#include "Common/JITMemory.h"
+ #include "Common/OvercommitTracker.h"
+ #include "Common/TSOHandlerConfig.h"
+ #include "Common/CPUFeatures.h"
+@@ -822,6 +823,8 @@ NTSTATUS ProcessInit() {
+     };
+   }
+ 
++  FEX::Windows::JITMemory::Init(IsWine);
++
+   FEX::Windows::SetupEnvironmentVariableValues(NtDll);
+ 
+   FEX::Windows::Allocator::SetupHooks(NtDll);
+diff --git a/Source/Windows/Common/JITMemory.h b/Source/Windows/Common/JITMemory.h
+new file mode 100644
+index 0000000..34051f8
+--- /dev/null
++++ b/Source/Windows/Common/JITMemory.h
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++
++#include <FEXCore/Utils/AllocatorHooks.h>
++
++#include <cstdlib>
++#include <windef.h>
++#include <winternl.h>
++
++namespace FEX::Windows::JITMemory {
++// FineWine: code buffers that are writable and executable at once. macOS cannot map ordinary
++// memory both ways, so Wine flips a PAGE_EXECUTE_READWRITE page between writable and executable
++// on each fault; linking and adding blocks then faults every thread running from those 16K pages.
++// FineWine's Wine (MemoryFineWineJit) can make a code buffer MAP_JIT memory instead, where each
++// thread chooses for itself whether it writes or runs it. FEX_JITBUFFERS=0 turns this off, to
++// rule it in or out when something misbehaves.
++inline void Init(bool IsWine) {
++  const char* Env = getenv("FEX_JITBUFFERS");
++  ULONG Op = 0;
++  if (!IsWine || (Env && Env[0] == '0') ||
++      NtQueryVirtualMemory(NtCurrentProcess(), nullptr, MemoryFineWineJit, &Op, sizeof(Op), nullptr)) {
++    return;
++  }
++
++  FEXCore::Allocator::VirtualJIT = [](void* Ptr, size_t Size) {
++    ULONG Op = 1;
++    return !NtQueryVirtualMemory(NtCurrentProcess(), Ptr, MemoryFineWineJit, &Op, sizeof(Op), nullptr);
++  };
++  FEXCore::Allocator::JITWrite = [](bool Begin) {
++    ULONG Op = Begin ? 2 : 3;
++    NtQueryVirtualMemory(NtCurrentProcess(), nullptr, MemoryFineWineJit, &Op, sizeof(Op), nullptr);
++  };
++}
++} // namespace FEX::Windows::JITMemory
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+index 71729ea..a2c0df4 100644
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -41,6 +41,7 @@ $end_info$
+ #include "Common/ImageTracker.h"
+ #include "Common/InvalidationTracker.h"
+ #include "Common/Threads.h"
++#include "Common/JITMemory.h"
+ #include "Common/OvercommitTracker.h"
+ #include "Common/CPUFeatures.h"
+ #include "Common/Logging.h"
+@@ -636,6 +637,7 @@ void BTCpuProcessInit() {
+   // FineWine: the first name stays when a prefix hides Wine's own exports from programs.
+   const bool IsWine = GetProcAddress(NtDll, "__finewine_get_version") || GetProcAddress(NtDll, "wine_get_version");
+   OvercommitTracker.emplace(IsWine);
++  FEX::Windows::JITMemory::Init(IsWine);
+ 
+   FEX::Windows::Allocator::SetupHooks(NtDll);
+   FEX::Windows::UnixLib::Init(NtDll);
+diff --git a/Source/Windows/include/winternl.h b/Source/Windows/include/winternl.h
+index c6cbf17..fa5b7cc 100644
+--- a/Source/Windows/include/winternl.h
++++ b/Source/Windows/include/winternl.h
+@@ -485,6 +485,7 @@ typedef enum _MEMORY_INFORMATION_CLASS {
+   MemoryFexStatsShm = 2000,
+   MemoryFineWineCodeCRC = 0x4657,
+   MemoryFineWineMixedRead = 0x4659,
++  MemoryFineWineJit = 0x465a,
+ } MEMORY_INFORMATION_CLASS;
+ 
+ #define SystemEmulationBasicInformation (SYSTEM_INFORMATION_CLASS)62

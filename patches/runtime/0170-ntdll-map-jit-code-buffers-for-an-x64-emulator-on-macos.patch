@@ -1,0 +1,426 @@
+From: FineWine
+Subject: [PATCH] ntdll: MAP_JIT code buffers for an x64 emulator on macOS.
+
+Runtime 0003 lets a PAGE_EXECUTE_READWRITE page work on Apple silicon by
+flipping its 16K host page between writable and executable on each fault. That
+costs a fault and an mprotect per flip. FEX writes into its translation cache
+whenever it links two blocks or adds one, so every thread running from that
+page faulted straight back. In Cities: Skylines II's main thread those faults
+were 39% of a loading sample and mprotect was 4%. 0003 already named MAP_JIT as
+the fast path; this adds it.
+
+NtQueryVirtualMemory class MemoryFineWineJit (0x465a), one ULONG operation:
+  0  probe: whether MAP_JIT works (FINEWINE_JIT=0 says no)
+  1  convert the allocation at addr: a private view committed whole as
+     PAGE_EXECUTE_READWRITE and still empty. MAP_JIT cannot be combined with
+     MAP_FIXED, so the range is unmapped and asked for again at the same
+     address. If it does not come back there, the call fails and the view keeps
+     ordinary memory.
+  2  open a write scope on this thread (they nest; depth in thread_data):
+     pthread_jit_write_protect_np(0)
+  3  close it; pthread_jit_write_protect_np(1) when none is left
+
+A converted range is in a small table (64 entries, read without a lock).
+mprotect_range leaves it alone, because macOS refuses mprotect on MAP_JIT memory.
+Decommitting it clears it instead of remapping it, and freeing it drops it from
+the table. Windows protections set later are recorded but not enforced on the
+host. Only the emulator's own buffers are converted.
+
+The kernel restores a thread's write or execute choice when a signal handler
+returns, so the fault handler cannot change it. A store into a converted range
+from a thread with no scope open (ordinary forms, pairs, SIMD, STLR) is
+performed by segv_handler instead and counted (one FIXME). An execute fault
+there means a scope was left open and is reported with ERR.
+
+FINEWINE_JIT_STATS=1 prints, at exit: converted views, 0003 flips each way,
+scopes, and stray stores.
+---
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index 9a238ec..b9f68be 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1525,6 +1525,52 @@ static BOOL memory_access_range( ucontext_t *sigcontext, ULONG_PTR *addr, SIZE_T
+ }
+ 
+ 
++/***********************************************************************
++ *           emulate_jit_write
++ *
++ * FineWine: a store into a MAP_JIT code buffer (virtual.c, MemoryFineWineJit) from a thread
++ * that has not opened a write scope. The thread cannot be switched to writing from here (the
++ * kernel restores its choice when the handler returns), so the store is performed for it.
++ * The emulator brackets its own writes; this only keeps a missed one correct.
++ */
++static BOOL emulate_jit_write( ucontext_t *ctx )
++{
++    ULONG_PTR addr;
++    SIZE_T len;
++    BOOL store, ret;
++    DWORD insn;
++
++    if ((PSTATE_sig(ctx) & 0x10) || (PC_sig(ctx) & 3)) return FALSE;
++    memcpy( &insn, (void *)PC_sig(ctx), sizeof(insn) );
++    if ((insn & 0x3ffffc00) == 0x089ffc00)  /* STLR */
++    {
++        unsigned int rn = (insn >> 5) & 31, rt = insn & 31;
++        ULONG64 value = rt == 31 ? 0 : read_reg( ctx, rt );
++
++        addr = rn == 31 ? SP_sig(ctx) : read_reg( ctx, rn );
++        len = 1u << (insn >> 30);
++        if (!virtual_is_jit_range( addr, len )) return FALSE;
++        pthread_jit_write_protect_np( 0 );
++        __atomic_thread_fence( __ATOMIC_RELEASE );
++        memcpy( (void *)addr, &value, len );
++        pthread_jit_write_protect_np( 1 );
++        PC_sig(ctx) += 4;
++    }
++    else
++    {
++        if (!memory_access_range( ctx, &addr, &len, &store ) || !store || !virtual_is_jit_range( addr, len ))
++            return FALSE;
++        pthread_jit_write_protect_np( 0 );
++        __atomic_thread_fence( __ATOMIC_RELEASE );
++        ret = emulate_memory_access( ctx, (BYTE *)addr, len, TRUE );
++        pthread_jit_write_protect_np( 1 );
++        if (!ret) return FALSE;
++    }
++    virtual_jit_stray_write();
++    return TRUE;
++}
++
++
+ enum locked_op { op_normal, op_stlr, op_ldxr, op_stxr, op_cas, op_add, op_clr, op_eor, op_set, op_swp };
+ 
+ static enum locked_op locked_atomic_op( DWORD insn )
+@@ -1828,6 +1874,12 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+     rec.NumberParameters = 2;
+ 
+ #ifdef __APPLE__
++    if (rec.ExceptionInformation[0] == EXCEPTION_WRITE_FAULT &&
++        virtual_is_jit_range( (ULONG_PTR)siginfo->si_addr, 1 ) && emulate_jit_write( sigcontext ))
++    {
++        leave_handler( data, sigcontext );
++        return;
++    }
+     if (rec.ExceptionInformation[0] == EXCEPTION_READ_FAULT &&
+         emulate_shared_data_read( sigcontext, siginfo->si_addr ))
+     {
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 5825c2e..b252c90 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -119,6 +119,7 @@ struct thread_data
+     int          alert_fd;          /* inproc sync fd for user apc alerts */
+     DWORD        tid;               /* thread id */
+     BOOL         allow_writes;      /* ThreadAllowWrites flags */
++    int          jit_write_depth;   /* FineWine: open MemoryFineWineJit write scopes */
+     BOOL         suspend;           /* suspend on startup */
+     BOOL         filesys_redir;     /* WOW64_TLS_FILESYSREDIR before the TEB is created */
+     pthread_t    pthread_id;        /* pthread thread id */
+@@ -369,6 +370,10 @@ static inline void count_mixed( enum mixed_stat event )
+     if (mixed_stats_enabled) __atomic_fetch_add( &mixed_stats[event], 1, __ATOMIC_RELAXED );
+ }
+ #endif
++#if defined(__APPLE__) && defined(__aarch64__)
++extern BOOL virtual_is_jit_range( ULONG_PTR addr, SIZE_T len );
++extern void virtual_jit_stray_write(void);
++#endif
+ extern unsigned int virtual_locked_server_call( void *req_ptr );
+ extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
+ extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 2e6cf27..4d53084 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1009,6 +1009,90 @@ static BOOL is_locked_host_page( const void *addr )
+     return image && (char *)view->base <= (char *)image && (char *)image < (char *)view->base + view->size;
+ }
+ 
++/* FineWine: code buffers that an emulator writes and runs at the same time (MemoryFineWineJit).
++ *
++ * macOS on Apple silicon maps ordinary memory writable or executable, never both, so a page that
++ * Windows has as PAGE_EXECUTE_READWRITE is flipped between the two by the fault handler (see
++ * is_exec_write_toggle_page). Each flip is a fault and an mprotect of a whole 16K host page, and
++ * an x64 emulator writes into the pages other threads are running from whenever it links two
++ * translated blocks, so those threads fault straight back. MAP_JIT memory is writable and
++ * executable at once: each thread chooses with pthread_jit_write_protect_np whether it may write
++ * it or run it, with no system call and without affecting other threads. The emulator converts
++ * its own code buffers and brackets its writes with the begin and end operations.
++ *
++ * A converted view keeps read, write and execute on the host whatever Windows protection it is
++ * later given (macOS refuses mprotect on MAP_JIT memory), so only memory the emulator owns is
++ * converted. The kernel restores a thread's choice when a signal handler returns, so the fault
++ * handler cannot change it for the thread; a write it was not told about is performed by the
++ * handler instead (signal_arm64.c). FINEWINE_JIT=0 turns all of this off; FINEWINE_JIT_STATS=1
++ * prints counts at exit. */
++#define JIT_MAX_RANGES 64
++static struct { char *base; SIZE_T size; } jit_ranges[JIT_MAX_RANGES];
++static unsigned int jit_range_end;  /* entries below this may be in use; changed under virtual_mutex */
++static int jit_available;           /* 0: not probed yet, 1: MAP_JIT works, -1: it does not */
++enum jit_stat { JIT_VIEWS, JIT_EXEC_FLIPS, JIT_WRITE_FLIPS, JIT_SCOPES, JIT_STRAY, JIT_STAT_COUNT };
++static BOOL jit_stats_enabled;
++static ULONG64 jit_stats[JIT_STAT_COUNT];
++
++static inline void count_jit( enum jit_stat event )
++{
++    if (jit_stats_enabled) __atomic_fetch_add( &jit_stats[event], 1, __ATOMIC_RELAXED );
++}
++
++static void report_jit_stats(void)
++{
++    fprintf( stderr, "jit-stats: pid=%d views=%llu exec-flips=%llu write-flips=%llu scopes=%llu stray=%llu\n",
++             getpid(), (unsigned long long)jit_stats[JIT_VIEWS], (unsigned long long)jit_stats[JIT_EXEC_FLIPS],
++             (unsigned long long)jit_stats[JIT_WRITE_FLIPS], (unsigned long long)jit_stats[JIT_SCOPES],
++             (unsigned long long)jit_stats[JIT_STRAY] );
++}
++
++/* Whether [addr, addr + len) lies in one converted view. Needs no lock: the signal handler asks. */
++BOOL virtual_is_jit_range( ULONG_PTR addr, SIZE_T len )
++{
++    unsigned int i, end = __atomic_load_n( &jit_range_end, __ATOMIC_ACQUIRE );
++
++    if (!len) len = 1;
++    for (i = 0; i < end; i++)
++    {
++        SIZE_T size = __atomic_load_n( &jit_ranges[i].size, __ATOMIC_ACQUIRE );
++        ULONG_PTR base = (ULONG_PTR)__atomic_load_n( &jit_ranges[i].base, __ATOMIC_RELAXED );
++        if (size && addr >= base && addr - base < size && len <= size - (addr - base)) return TRUE;
++    }
++    return FALSE;
++}
++
++/* Called by the signal handler after it performed a write the emulator did not announce. */
++void virtual_jit_stray_write(void)
++{
++    static int once;
++    count_jit( JIT_STRAY );
++    if (!once++) FIXME( "generated code written outside a write scope; performed by the fault handler\n" );
++}
++
++/* Gives the current thread back the choice its open write scopes ask for. */
++static void jit_restore_thread(void)
++{
++    struct thread_data *data = get_thread_data();
++    pthread_jit_write_protect_np( !data || !data->jit_write_depth );
++}
++
++/* Forgets the converted views in a range that is going away. virtual_mutex must be held. */
++static void jit_forget_range( char *base, SIZE_T size )
++{
++    unsigned int i;
++
++    for (i = 0; i < jit_range_end; i++)
++    {
++        char *start = jit_ranges[i].base;
++        if (!jit_ranges[i].size || start < base || start >= base + size) continue;
++        __atomic_store_n( &jit_ranges[i].size, 0, __ATOMIC_RELEASE );
++        __atomic_store_n( &jit_ranges[i].base, NULL, __ATOMIC_RELAXED );
++    }
++    while (jit_range_end && !jit_ranges[jit_range_end - 1].size)
++        __atomic_store_n( &jit_range_end, jit_range_end - 1, __ATOMIC_RELEASE );
++}
++
+ /* A cached alias is never executable. The signal handler and code validator use only
+  * pieces approved at publication. Readers pin the entry without taking virtual_mutex.
+  * Writers hold virtual_mutex, withdraw the key, then drain existing readers before unmapping.
+@@ -1869,6 +1953,9 @@ static void unregister_view( struct file_view *view )
+ static void delete_view( struct file_view *view ) /* [in] View */
+ {
+     reset_page_vprot( view->base, view->size );
++#if defined(__APPLE__) && defined(__aarch64__)
++    if (jit_range_end) jit_forget_range( view->base, view->size );
++#endif
+     if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
+     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
+     unregister_view( view );
+@@ -2038,6 +2125,10 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+ 
+     size = ROUND_SIZE( base, size, host_page_mask );
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++    /* FineWine: MAP_JIT memory keeps all three permissions; macOS refuses to change them. */
++    if (jit_range_end && virtual_is_jit_range( (ULONG_PTR)addr, size )) return 0;
++#endif
+     vprot = get_host_page_vprot( addr );
+     prot = get_unix_prot( (vprot & ~clear) | set );
+ #if defined(__APPLE__) && defined(__aarch64__)
+@@ -2827,6 +2918,17 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size
+     else host_end = ROUND_ADDR( base + size, host_page_mask );
+ 
+     invalidate_aliases( base, size );
++#if defined(__APPLE__) && defined(__aarch64__)
++    /* FineWine: a converted code buffer cannot be remapped without losing MAP_JIT; clear it. */
++    if (jit_range_end && virtual_is_jit_range( (ULONG_PTR)base, size ))
++    {
++        pthread_jit_write_protect_np( 0 );
++        memset( base, 0, size );
++        jit_restore_thread();
++        reset_page_vprot( base, size );
++        return STATUS_SUCCESS;
++    }
++#endif
+ #ifdef __APPLE__
+     if (host_start < host_end && zero_pages_fd != -1) zero_pages_map( host_start, host_end - host_start, PROT_NONE );
+     else
+@@ -4220,6 +4322,11 @@ void virtual_init(void)
+         mixed_stats_enabled = TRUE;
+         atexit( report_mixed_stats );
+     }
++    if ((stats = getenv( "FINEWINE_JIT_STATS" )) && !strcmp( stats, "1" ))
++    {
++        jit_stats_enabled = TRUE;
++        atexit( report_jit_stats );
++    }
+ #endif
+     pthread_key_create( &thread_data_key, NULL );
+     pthread_mutexattr_init( &attr );
+@@ -5387,10 +5494,13 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+ 
+         if (unix_prot && !mprotect( page, host_page_size, unix_prot ))
+         {
++            count_jit( unix_prot & PROT_EXEC ? JIT_EXEC_FLIPS : JIT_WRITE_FLIPS );
+             mutex_unlock( &virtual_mutex );
+             rec->ExceptionCode = STATUS_SUCCESS;
+             return STATUS_SUCCESS;
+         }
++        if (err == EXCEPTION_EXECUTE_FAULT && virtual_is_jit_range( (ULONG_PTR)addr, 1 ))
++            ERR( "generated code at %p run while this thread has a write scope open\n", addr );
+     }
+ #endif
+ 
+@@ -5661,6 +5771,113 @@ static NTSTATUS query_code_crc( ULONG_PTR addr, ULONG *buffer, SIZE_T len )
+     __ENDTRY
+     return STATUS_SUCCESS;
+ }
++
++/* MemoryFineWineJit; the buffer is one ULONG, the operation:
++ *   0  probe (addr ignored): whether MAP_JIT works in this process
++ *   1  convert the allocation that starts at addr, which must be committed whole as
++ *      PAGE_EXECUTE_READWRITE and hold nothing yet (its contents are not kept)
++ *   2  open a write scope on this thread (they nest): converted views are writable, not executable
++ *   3  close it; when none is open they are executable again */
++static NTSTATUS query_jit( ULONG_PTR addr, ULONG *buffer, SIZE_T len )
++{
++    struct thread_data *data;
++    struct file_view *view;
++    sigset_t sigset;
++    NTSTATUS status;
++    ULONG op;
++    SIZE_T i;
++    void *ptr;
++
++    if (!buffer || len != sizeof(*buffer)) return STATUS_INVALID_PARAMETER;
++    __TRY
++    {
++        op = *buffer;
++    }
++    __EXCEPT
++    {
++        return STATUS_ACCESS_VIOLATION;
++    }
++    __ENDTRY
++
++    switch (op)
++    {
++    case 2:
++        data = get_thread_data();
++        if (!data->jit_write_depth++) pthread_jit_write_protect_np( 0 );
++        count_jit( JIT_SCOPES );
++        return STATUS_SUCCESS;
++    case 3:
++        data = get_thread_data();
++        if (!data->jit_write_depth) return STATUS_INVALID_PARAMETER;
++        if (!--data->jit_write_depth) pthread_jit_write_protect_np( 1 );
++        return STATUS_SUCCESS;
++    case 0:
++    case 1:
++        break;
++    default:
++        return STATUS_INVALID_PARAMETER;
++    }
++
++    if (!jit_available)
++    {
++        const char *env = getenv( "FINEWINE_JIT" );
++        jit_available = -1;
++        if (!env || strcmp( env, "0" ))
++        {
++            ptr = mmap( NULL, host_page_size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0 );
++            if (ptr != MAP_FAILED)
++            {
++                munmap( ptr, host_page_size );
++                jit_available = 1;
++            }
++            else WARN( "MAP_JIT refused: %s\n", strerror( errno ) );
++        }
++    }
++    if (jit_available < 0) return STATUS_NOT_SUPPORTED;
++    if (op == 0) return STATUS_SUCCESS;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    status = STATUS_INVALID_PARAMETER;
++    view = find_view( (void *)addr, 0 );
++    if (!view || view->base != (void *)addr || !is_view_valloc( view ) ||
++        (view->protect & (VPROT_SYSTEM | VPROT_WRITEWATCH | VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER)) ||
++        (addr & host_page_mask) || (view->size & host_page_mask) || virtual_is_jit_range( addr, view->size ))
++        goto done;
++    status = STATUS_INVALID_PAGE_PROTECTION;
++    for (i = 0; i < view->size; i += page_size)
++        if ((get_page_vprot( (char *)addr + i ) & (VPROT_COMMITTED | VPROT_GUARD | VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY | VPROT_EXEC)) !=
++            (VPROT_COMMITTED | VPROT_READ | VPROT_WRITE | VPROT_EXEC)) goto done;
++    status = STATUS_NO_MEMORY;
++    for (i = 0; i < JIT_MAX_RANGES; i++) if (!jit_ranges[i].size) break;
++    if (i == JIT_MAX_RANGES) goto done;
++
++    /* MAP_JIT cannot be combined with MAP_FIXED: free the range and ask for it back. */
++    invalidate_aliases( (void *)addr, view->size );
++    status = STATUS_CONFLICTING_ADDRESSES;
++    if (munmap( (void *)addr, view->size )) goto done;
++    ptr = mmap( (void *)addr, view->size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0 );
++    if (ptr != (void *)addr)
++    {
++        if (ptr != MAP_FAILED) munmap( ptr, view->size );
++        /* without MAP_FIXED: something else may have taken the range in the meantime */
++        ptr = mmap( (void *)addr, view->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0 );
++        if (ptr != (void *)addr)
++        {
++            ERR( "lost %p-%p while making it MAP_JIT\n", (void *)addr, (char *)addr + view->size );
++            if (ptr != MAP_FAILED) munmap( ptr, view->size );
++        }
++        goto done;
++    }
++    __atomic_store_n( &jit_ranges[i].base, (char *)addr, __ATOMIC_RELAXED );
++    __atomic_store_n( &jit_ranges[i].size, view->size, __ATOMIC_RELEASE );
++    if (i >= jit_range_end) __atomic_store_n( &jit_range_end, i + 1, __ATOMIC_RELEASE );
++    count_jit( JIT_VIEWS );
++    TRACE( "%p-%p is MAP_JIT\n", (void *)addr, (char *)addr + view->size );
++    status = STATUS_SUCCESS;
++done:
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return status;
++}
+ #endif
+ 
+ 
+@@ -7218,6 +7435,9 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
+         case MemoryFineWineMixedRead:
+             if (process != GetCurrentProcess()) return STATUS_INVALID_HANDLE;
+             return query_mixed_read( (ULONG_PTR)addr, buffer, len );
++        case MemoryFineWineJit:
++            if (process != GetCurrentProcess()) return STATUS_INVALID_HANDLE;
++            return query_jit( (ULONG_PTR)addr, buffer, len );
+ #endif
+ 
+         case MemoryWineLoadUnixLib:
+diff --git a/include/winternl.h b/include/winternl.h
+index 0237b92..7d2a335 100644
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -2441,6 +2441,7 @@ typedef enum _MEMORY_INFORMATION_CLASS {
+     MemoryWineUnloadUnixLib,
+     MemoryFineWineCodeCRC = 0x4657,
+     MemoryFineWineMixedRead = 0x4659,
++    MemoryFineWineJit = 0x465a,
+ #endif
+ } MEMORY_INFORMATION_CLASS;
+ 

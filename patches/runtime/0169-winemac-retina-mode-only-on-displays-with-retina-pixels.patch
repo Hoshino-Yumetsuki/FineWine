@@ -1,0 +1,93 @@
+winemac: Retina mode only on displays with Retina pixels
+
+Retina mode gives Windows programs one pixel per Mac pixel: it doubles the size of every
+display mode Wine reports and halves every Windows coordinate on the way to Cocoa. On a display
+with one pixel per point (most external monitors, such as a 3440x1440 ultrawide) there are no
+extra pixels to give. The program was told the screen was twice as wide and twice as tall, drew
+four times the pixels, and the Mac scaled its picture back down to the real resolution. Its own
+cursor went through the same halving and was shown at half size: a 32x32 cursor 16 Mac pixels
+wide. FineWine turns Retina mode on by default, so this hit every game on such a display.
+
+Found with Cities: Skylines II on a 3440x1440 display: the game ran at 6880x2880 and its cursor
+was tiny.
+
+At start-up the Mac driver now looks at the active displays. If none of them has more pixels
+than points in its current mode, Retina mode stays off whatever the RetinaMode setting says,
+so programs see the display's real resolution and cursors their real size. With a Retina
+display connected (a MacBook's own, alongside an external one) nothing changes.
+FINEWINE_RETINA_ON_1X=1 keeps the old behaviour (supersampling on a 1x display). Displays
+connected later are not looked at until the program starts again.
+
+Generated-by: LLM
+
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -314,6 +314,7 @@
+ extern HKL macdrv_get_hkl_from_source(TISInputSourceRef input_source);
+ 
+ extern void macdrv_displays_changed(const macdrv_event *event);
++extern bool macdrv_any_display_has_retina_pixels(void);
+ 
+ extern void macdrv_UpdateClipboard(void);
+ extern void macdrv_update_clipboard_async(void);
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -48,6 +48,35 @@
+ static BOOL inited_original_display_mode;
+ 
+ 
++/***********************************************************************
++ *              macdrv_any_display_has_retina_pixels
++ *
++ * FineWine (runtime patch 0169): whether any active display draws more than one pixel per
++ * point in its current mode. Retina mode gives Windows programs one pixel per Mac pixel; on a
++ * display with one pixel per point it only doubles the resolution, which the Mac then scales
++ * back down (four times the pixels drawn for the same picture, and cursors at half size).
++ */
++bool macdrv_any_display_has_retina_pixels(void)
++{
++    CGDirectDisplayID displays[32];
++    uint32_t count = 0, i;
++    bool ret = false;
++
++    if (CGGetActiveDisplayList(ARRAY_SIZE(displays), displays, &count) != kCGErrorSuccess || !count)
++        return true; /* can't tell: keep the setting as it is */
++
++    for (i = 0; i < count && !ret; i++)
++    {
++        CGDisplayModeRef mode = CGDisplayCopyDisplayMode(displays[i]);
++        if (!mode) continue;
++        if (CGDisplayModeGetPixelWidth(mode) > CGDisplayModeGetWidth(mode)) ret = true;
++        CGDisplayModeRelease(mode);
++    }
++
++    return ret;
++}
++
++
+ static int display_mode_bits_per_pixel(CGDisplayModeRef display_mode)
+ {
+     CFStringRef pixel_encoding;
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -376,6 +376,20 @@
+        processes in the prefix. */
+     if (!get_config_key(hkey, NULL, "RetinaMode", buffer, sizeof(buffer)))
+         retina_enabled = IS_OPTION_TRUE(buffer[0]);
++
++    /* FineWine (runtime patch 0169): Retina mode only when a display has Retina pixels. On
++       displays with one pixel per point it doubled the resolution programs see, the Mac scaled
++       their picture back down and their cursors were half size. FINEWINE_RETINA_ON_1X=1 keeps
++       it on such displays (supersampling). Looked at when the process starts. */
++    if (retina_enabled && !macdrv_any_display_has_retina_pixels())
++    {
++        const char *value = getenv("FINEWINE_RETINA_ON_1X");
++        if (!value || strcmp(value, "1"))
++        {
++            TRACE("no display has Retina pixels; Retina mode off\n");
++            retina_enabled = false;
++        }
++    }
+ 
+     retina_on = retina_enabled;
+ 

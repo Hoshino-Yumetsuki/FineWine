@@ -397,6 +397,28 @@ else
   else
     fail "could not build tests/runtime/code-rewrite-silent.c"; tail -n 3 "$WORK/code-rewrite-silent-build.log"
   fi
+  # FEX's code buffers are MAP_JIT memory (fex 0024, runtime 0170): linking and adding blocks on
+  # eight threads must not flip their pages between writable and executable, and linking and
+  # unlinking must never run stale code. Also with FEX_JITBUFFERS=0 (the old flipping) and 32-bit.
+  if "$MINGW" -O1 -o "$WORK/code-buffer-churn.exe" "$REPO/tests/runtime/code-buffer-churn.c" >"$WORK/code-buffer-churn-build.log" 2>&1; then
+    out="$(FINEWINE_JIT_STATS=1 "$RT/bin/wine" "$WORK/code-buffer-churn.exe" </dev/null 2>&1 | tr -d '\r' | grep -E '^code-buffer-churn:|jit-stats: .*views=[1-9]' | tr '\n' ' ')"
+    out2="$(FEX_JITBUFFERS=0 "$RT/bin/wine" "$WORK/code-buffer-churn.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
+    out3="code-buffer-churn: ok (no 32-bit)"
+    if [ -x "$MINGW32_CRS" ] && [ -f "$RT/lib/wine/aarch64-windows/xtajit.dll" ] \
+       && "$MINGW32_CRS" -O1 -o "$WORK/code-buffer-churn-32.exe" "$REPO/tests/runtime/code-buffer-churn.c" >>"$WORK/code-buffer-churn-build.log" 2>&1; then
+      out3="$("$RT/bin/wine" "$WORK/code-buffer-churn-32.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
+    fi
+    flips="$(printf '%s' "$out" | sed -n 's/.*exec-flips=\([0-9]*\).*/\1/p')"
+    case "$out|$out2|$out3" in "code-buffer-churn: ok "*"jit-stats:"*"|code-buffer-churn: ok "*"|code-buffer-churn: ok "*)
+        if [ "${flips:-0}" -lt 1000 ]; then
+          pass "x64 and 32-bit: 32,000 blocks linked and unlinked on 8 threads in MAP_JIT code buffers ($flips page flips): ${out%% jit-stats*}"
+        else
+          fail "code buffers still flip between writable and executable: $out"
+        fi ;;
+      *) fail "code buffer churn: x64: '$out'; x64 with FEX_JITBUFFERS=0: '$out2'; 32-bit: '$out3'" ;; esac
+  else
+    fail "could not build tests/runtime/code-buffer-churn.c"; tail -n 3 "$WORK/code-buffer-churn-build.log"
+  fi
   # Honkai: Star Rail's two start-up workarounds (runtime patch 0057): the first connection is
   # refused and the first signature-catalogue lookup succeeds, for StarRail.exe or when asked
   # for by FINEWINE_STARRAIL_WORKAROUNDS=1, and not otherwise.

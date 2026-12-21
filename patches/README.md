@@ -527,6 +527,8 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0164` | msi: set UPGRADINGPRODUCTCODE when removing an older product | FineWine |
 | `0165` | end the Visual C++ redistributable with 0 when a newer runtime is installed (`FINEWINE_VCREDIST_STRICT=1` keeps 1638) | FineWine |
 | `0166` | ole32: `RevokeDragDrop` refuses another process's window instead of releasing its pointer (Tauri/WebView2 launchers crashed) | FineWine |
+| `0169` | winemac: Retina mode only when a display has Retina pixels (on 1x displays it quadrupled the pixels drawn and halved cursors; `FINEWINE_RETINA_ON_1X=1` keeps it) | FineWine |
+| `0170` | ntdll: MAP_JIT code buffers for an x64 emulator on macOS, with a per-thread write scope (paired with fex 0024; `FINEWINE_JIT=0` turns it off) | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (dropped, upstream in Wine 12).
 
@@ -1334,6 +1336,21 @@ input-method ones:
   as Windows does, instead of releasing that process's `IDropTarget` pointer. Tauri/wry apps
   with WebView2 revoke every child window, Chromium's cross-process ones included; Hawakening
   Launcher crashed in `IDropTarget_Release`. Test: `tests/runtime/revoke-foreign-drop.c`.
+- `0169-winemac-retina-mode-only-on-displays-with-retina-pixels.patch`: at start-up the Mac
+  driver keeps Retina mode off when no active display has more pixels than points. On a 1x
+  display (a 3440x1440 ultrawide) Retina mode told programs the screen was 6880x2880, so they
+  drew four times the pixels for the Mac to scale back down, and their cursors were shown at
+  half size (Cities: Skylines II). With a Retina display connected nothing changes.
+  `FINEWINE_RETINA_ON_1X=1` keeps the old behaviour.
+- `0170-ntdll-map-jit-code-buffers-for-an-x64-emulator-on-macos.patch`: `NtQueryVirtualMemory`
+  class `MemoryFineWineJit` lets the emulator turn its own code buffers into MAP_JIT memory and
+  open or close a write scope on the calling thread. Runtime 0003 flipped every
+  `PAGE_EXECUTE_READWRITE` host page between writable and executable on each fault. FEX writes
+  into running code buffers when it links and adds blocks, so every thread running from that
+  page faulted back (39-47% of Cities: Skylines II's main thread). A store into a converted
+  buffer made outside a scope is performed by the fault handler, so it is slower but still
+  correct. `FINEWINE_JIT_STATS=1` reports conversions and flips at exit. Test:
+  `tests/runtime/code-buffer-churn.c`.
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:
@@ -1378,6 +1395,7 @@ in both precision modes.
 | `0021` | check private executable mappings on an interval miss |
 | `0022` | avoid repeated faults checking writable x64 code on mixed host pages |
 | `0023` | specialize repeated x64 scalar and vector reads on mixed host pages |
+| `0024` | code buffers writable and executable at once on macOS (MAP_JIT through runtime 0170, write scopes around every code-buffer write; `FEX_JITBUFFERS=0` turns it off) |
 
 - `0001-arm64ec-read-the-teb-from-thread-specific-data-on-macos.patch` replaces FEX's ten reads
   of the TEB through x18 with the thread-specific data lookup the runtime uses.
@@ -1491,6 +1509,11 @@ in both precision modes.
   identifies an instruction, not a permission. Older components keep using signal emulation.
   `tests/runtime/code-remap.c` covers unaligned scalar and vector loads, live flags, loops,
   returning to ordinary memory, suspending a reader, changing permissions and reusing large allocations.
+- `0024`: paired with runtime 0170. Code buffers are converted to MAP_JIT memory when they are
+  allocated, and `JITWriteScope` brackets every write into one: the copy of a compiled block,
+  cached code, linking, unlinking and the unaligned-atomic backpatch. Other threads keep running
+  the buffer while one writes, without a fault. `tests/runtime/code-buffer-churn.c` (8 threads,
+  32,000 blocks) covers x64 and 32-bit, with and without `FEX_JITBUFFERS=0`.
 
 ## `dxmt/` — Direct3D 10 and 11 on Metal
 
