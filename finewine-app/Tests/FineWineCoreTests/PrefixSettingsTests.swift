@@ -840,4 +840,19 @@ final class PrefixSettingsTests: XCTestCase {
         XCTAssertTrue(settings.validationProblems().isEmpty)
         XCTAssertEqual(dualSense(settings)["FINEWINE_DS_MOTOR_POWER"], "full")
     }
+    // A value written by a newer FineWine must not make the whole prefix unreadable: the
+    // prefix would drop off the list with no error.
+    func testAValueFromANewerFineWineFallsBackToTheDefault() throws {
+        let defaults = PrefixSettings()
+        let cases: [(String, (PrefixSettings) -> Bool)] = [
+            ("windowsVersion", { $0.windowsVersion == defaults.windowsVersion }),
+            ("graphicsBackend", { $0.graphicsBackend == defaults.graphicsBackend }),
+            ("fullScreenMode", { $0.fullScreenMode == defaults.fullScreenMode }),
+        ]
+        for (key, isDefault) in cases {
+            let settings = try JSONDecoder().decode(PrefixSettings.self, from: Data(#"{"\#(key)": "later", "dpi": 144}"#.utf8))
+            XCTAssertTrue(isDefault(settings), key)
+            XCTAssertEqual(settings.dpi, 144, "\(key): the other settings are kept")
+        }
+    }
 }

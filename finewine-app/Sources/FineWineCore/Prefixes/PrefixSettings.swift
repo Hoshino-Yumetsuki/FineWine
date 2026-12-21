@@ -686,9 +686,9 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = PrefixSettings()
-        windowsVersion = try c.decodeIfPresent(WindowsVersion.self, forKey: .windowsVersion) ?? d.windowsVersion
+        windowsVersion = (try? c.decodeIfPresent(WindowsVersion.self, forKey: .windowsVersion)) ?? d.windowsVersion
         windowsBuild = try c.decodeIfPresent(String.self, forKey: .windowsBuild) ?? d.windowsBuild
-        graphicsBackend = try c.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend) ?? d.graphicsBackend
+        graphicsBackend = (try? c.decodeIfPresent(GraphicsBackend.self, forKey: .graphicsBackend)) ?? d.graphicsBackend
         syncMode = try c.decodeIfPresent(SyncMode.self, forKey: .syncMode) ?? d.syncMode
         dllOverrides = try c.decodeIfPresent([DLLOverride].self, forKey: .dllOverrides) ?? d.dllOverrides
         environment = try c.decodeIfPresent([EnvironmentVariable].self, forKey: .environment) ?? d.environment
@@ -733,7 +733,7 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
         metalFXUpscaling = try c.decodeIfPresent(Bool.self, forKey: .metalFXUpscaling) ?? d.metalFXUpscaling
         renderSizeEnabled = try c.decodeIfPresent(Bool.self, forKey: .renderSizeEnabled) ?? d.renderSizeEnabled
         renderScale = try c.decodeIfPresent(Int.self, forKey: .renderScale) ?? d.renderScale
-        fullScreenMode = try c.decodeIfPresent(FullScreenMode.self, forKey: .fullScreenMode) ?? d.fullScreenMode
+        fullScreenMode = (try? c.decodeIfPresent(FullScreenMode.self, forKey: .fullScreenMode)) ?? d.fullScreenMode
         macStyleIcons = try c.decodeIfPresent(Bool.self, forKey: .macStyleIcons) ?? d.macStyleIcons
         macFileDialogs = try c.decodeIfPresent(Bool.self, forKey: .macFileDialogs) ?? d.macFileDialogs
         macMessageBoxes = try c.decodeIfPresent(Bool.self, forKey: .macMessageBoxes) ?? d.macMessageBoxes
