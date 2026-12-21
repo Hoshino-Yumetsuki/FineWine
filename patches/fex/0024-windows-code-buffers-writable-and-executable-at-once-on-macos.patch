@@ -18,7 +18,9 @@ guard is left out, since MAP_JIT memory keeps every permission on the host
 (on 16K pages the guard shared a host page with code and was not enforced
 before either). JITWriteScope brackets every write into a code buffer: the
 copy of a compiled block, cached code, linking, unlinking and the
-unaligned-atomic backpatch. Nothing in a code buffer may run inside a scope.
+unaligned-atomic backpatch, whose scope also covers the spin lock in the
+block's tail (it is in the code buffer too). Nothing in a code buffer may run
+inside a scope.
 Wine performs any store into a converted buffer made outside a scope, so a
 missed site stays correct and is only slower.
 
@@ -125,7 +127,7 @@ index 477bd75..7eaeed5 100644
  void SetupHooks(size_t PageSize, HookPtrs Ptrs) {
    VirtualName = Ptrs.VirtualName;
 diff --git a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
-index 01e5bb2..65ab75a 100644
+index 01e5bb2..16ef3a3 100644
 --- a/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
 +++ b/FEXCore/Source/Utils/ArchHelpers/Arm64.cpp
 @@ -2,6 +2,7 @@
@@ -136,15 +138,17 @@ index 01e5bb2..65ab75a 100644
  #include <FEXCore/Utils/SpinWaitLock.h>
  
  #include <FEXCore/Debug/InternalThreadState.h>
-@@ -2104,6 +2105,8 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+@@ -2103,6 +2104,10 @@ std::optional<int32_t> HandleUnalignedAccess(FEXCore::Core::InternalThreadState*
+   // Lock code mutex during any SIGBUS handling that potentially changes code.
    // Due to code buffer sharing between threads, code must be carefully backpatched from last to first.
    // Multiple threads can be attempting to handle the SIGBUS or even be executing the code being backpatched.
-   FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(&InlineTail->SpinLockFutex);
-+  // The backpatches below rewrite this block's code.
++  // The lock word is in the block's tail, inside the code buffer, and the backpatches below
++  // rewrite the block's code: open the write scope first, so it also covers the lock's
++  // acquire and (being destroyed after it) its release.
 +  FEXCore::Allocator::JITWriteScope WriteScope;
+   FEXCore::Utils::SpinWaitLock::UniqueSpinMutex lk(&InlineTail->SpinLockFutex);
  
    if ((Instr & LDAXR_MASK) == LDAR_INST ||  // LDAR*
-       (Instr & LDAXR_MASK) == LDAPR_INST) { // LDAPR*
 diff --git a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h b/FEXCore/include/FEXCore/Utils/AllocatorHooks.h
 index 5808eda..ff96238 100644
 --- a/FEXCore/include/FEXCore/Utils/AllocatorHooks.h

@@ -28,51 +28,56 @@ host. Only the emulator's own buffers are converted.
 
 The kernel restores a thread's write or execute choice when a signal handler
 returns, so the fault handler cannot change it. A store into a converted range
-from a thread with no scope open (ordinary forms, pairs, SIMD, STLR) is
-performed by segv_handler instead and counted (one FIXME). An execute fault
-there means a scope was left open and is reported with ERR.
+from a thread with no scope open (ordinary forms, pairs, SIMD, STLR, CAS and
+the LDADD/SWP family) is performed by segv_handler instead and counted (one
+FIXME). An exclusive store is refused: its load was not seen, so it could only
+fail and its loop would retry for ever. 0003's flip is never applied to a
+MAP_JIT range: any other fault there is an access violation, reported once
+with ERR, never a loop of mprotect calls.
 
 FINEWINE_JIT_STATS=1 prints, at exit: converted views, 0003 flips each way,
 scopes, and stray stores.
 ---
 diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
-index 9a238ec..b9f68be 100644
+index 9a238ec..b27d05b 100644
 --- a/dlls/ntdll/unix/signal_arm64.c
 +++ b/dlls/ntdll/unix/signal_arm64.c
-@@ -1525,6 +1525,52 @@ static BOOL memory_access_range( ucontext_t *sigcontext, ULONG_PTR *addr, SIZE_T
+@@ -1601,6 +1601,54 @@ static BOOL emulate_locked_atomic( struct arm64_thread_data *data, ucontext_t *c
  }
- 
+ #undef ATOMIC_ACCESS
  
 +/***********************************************************************
 + *           emulate_jit_write
 + *
 + * FineWine: a store into a MAP_JIT code buffer (virtual.c, MemoryFineWineJit) from a thread
 + * that has not opened a write scope. The thread cannot be switched to writing from here (the
-+ * kernel restores its choice when the handler returns), so the store is performed for it.
-+ * The emulator brackets its own writes; this only keeps a missed one correct.
++ * kernel restores its choice when the handler returns), so the store is performed for it:
++ * ordinary stores and pairs, SIMD, STLR, and the single-instruction atomics (CAS, LDADD and the
++ * rest of that family, SWP). An exclusive store is refused: its load was not seen here, so it
++ * could only fail, and the loop around it would retry for ever. The emulator brackets its own
++ * writes; this only keeps a missed one correct.
 + */
-+static BOOL emulate_jit_write( ucontext_t *ctx )
++static BOOL emulate_jit_write( struct thread_data *data, ucontext_t *ctx )
 +{
++    enum locked_op op;
 +    ULONG_PTR addr;
 +    SIZE_T len;
 +    BOOL store, ret;
 +    DWORD insn;
 +
-+    if ((PSTATE_sig(ctx) & 0x10) || (PC_sig(ctx) & 3)) return FALSE;
++    if (!data || (PSTATE_sig(ctx) & 0x10) || (PC_sig(ctx) & 3)) return FALSE;
 +    memcpy( &insn, (void *)PC_sig(ctx), sizeof(insn) );
-+    if ((insn & 0x3ffffc00) == 0x089ffc00)  /* STLR */
++    op = locked_atomic_op( insn );
++    if (op == op_ldxr || op == op_stxr) return FALSE;
++    if (op != op_normal)
 +    {
-+        unsigned int rn = (insn >> 5) & 31, rt = insn & 31;
-+        ULONG64 value = rt == 31 ? 0 : read_reg( ctx, rt );
-+
++        unsigned int rn = (insn >> 5) & 31;
 +        addr = rn == 31 ? SP_sig(ctx) : read_reg( ctx, rn );
 +        len = 1u << (insn >> 30);
-+        if (!virtual_is_jit_range( addr, len )) return FALSE;
++        if ((addr & (len - 1)) || !virtual_is_jit_range( addr, len )) return FALSE;
 +        pthread_jit_write_protect_np( 0 );
-+        __atomic_thread_fence( __ATOMIC_RELEASE );
-+        memcpy( (void *)addr, &value, len );
++        ret = emulate_locked_atomic( arm64_thread_data(data), ctx, insn, op, addr, (BYTE *)addr, len );
 +        pthread_jit_write_protect_np( 1 );
-+        PC_sig(ctx) += 4;
 +    }
 +    else
 +    {
@@ -82,22 +87,22 @@ index 9a238ec..b9f68be 100644
 +        __atomic_thread_fence( __ATOMIC_RELEASE );
 +        ret = emulate_memory_access( ctx, (BYTE *)addr, len, TRUE );
 +        pthread_jit_write_protect_np( 1 );
-+        if (!ret) return FALSE;
 +    }
++    if (!ret) return FALSE;
 +    virtual_jit_stray_write();
 +    return TRUE;
 +}
 +
 +
- enum locked_op { op_normal, op_stlr, op_ldxr, op_stxr, op_cas, op_add, op_clr, op_eor, op_set, op_swp };
- 
- static enum locked_op locked_atomic_op( DWORD insn )
-@@ -1828,6 +1874,12 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ /* AArch64 PCs are aligned. Keep the first three hits in the low bits of
+  * a small per-thread table. Collisions delay promotion, never grant access. */
+ static BOOL hot_mixed_read( struct thread_data *data, ucontext_t *ctx )
+@@ -1828,6 +1876,12 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
      rec.NumberParameters = 2;
  
  #ifdef __APPLE__
 +    if (rec.ExceptionInformation[0] == EXCEPTION_WRITE_FAULT &&
-+        virtual_is_jit_range( (ULONG_PTR)siginfo->si_addr, 1 ) && emulate_jit_write( sigcontext ))
++        virtual_is_jit_range( (ULONG_PTR)siginfo->si_addr, 1 ) && emulate_jit_write( data, sigcontext ))
 +    {
 +        leave_handler( data, sigcontext );
 +        return;
@@ -129,7 +134,7 @@ index 5825c2e..b252c90 100644
  extern ssize_t virtual_locked_read( int fd, void *addr, size_t size );
  extern ssize_t virtual_locked_pread( int fd, void *addr, size_t size, off_t offset );
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
-index 2e6cf27..4d53084 100644
+index 2e6cf27..b145872 100644
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
 @@ -1009,6 +1009,90 @@ static BOOL is_locked_host_page( const void *addr )
@@ -274,7 +279,25 @@ index 2e6cf27..4d53084 100644
  #endif
      pthread_key_create( &thread_data_key, NULL );
      pthread_mutexattr_init( &attr );
-@@ -5387,10 +5494,13 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+@@ -5378,6 +5485,17 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
+             return rec->ExceptionCode = STATUS_ACCESS_VIOLATION;
+         }
+     }
++    else if (jit_range_end && virtual_is_jit_range( (ULONG_PTR)page, host_page_size ))
++    {
++        /* FineWine: MAP_JIT memory is never flipped. A store the signal handler could not
++         * perform, or code run while a write scope is open, is an access violation. */
++        static int once;
++        if (!once++) ERR( "%s fault at %p in MAP_JIT memory, pc %p\n",
++                          err == EXCEPTION_EXECUTE_FAULT ? "execute" : err == EXCEPTION_WRITE_FAULT ? "write" : "read",
++                          addr, rec->ExceptionAddress );
++        mutex_unlock( &virtual_mutex );
++        return rec->ExceptionCode = STATUS_ACCESS_VIOLATION;
++    }
+     else if (is_exec_write_toggle_page( vprot ))
+     {
+         int unix_prot = 0;
+@@ -5387,6 +5505,7 @@ NTSTATUS virtual_handle_fault( struct thread_data *data, EXCEPTION_RECORD *rec,
  
          if (unix_prot && !mprotect( page, host_page_size, unix_prot ))
          {
@@ -282,13 +305,7 @@ index 2e6cf27..4d53084 100644
              mutex_unlock( &virtual_mutex );
              rec->ExceptionCode = STATUS_SUCCESS;
              return STATUS_SUCCESS;
-         }
-+        if (err == EXCEPTION_EXECUTE_FAULT && virtual_is_jit_range( (ULONG_PTR)addr, 1 ))
-+            ERR( "generated code at %p run while this thread has a write scope open\n", addr );
-     }
- #endif
- 
-@@ -5661,6 +5771,113 @@ static NTSTATUS query_code_crc( ULONG_PTR addr, ULONG *buffer, SIZE_T len )
+@@ -5661,6 +5780,113 @@ static NTSTATUS query_code_crc( ULONG_PTR addr, ULONG *buffer, SIZE_T len )
      __ENDTRY
      return STATUS_SUCCESS;
  }
@@ -402,7 +419,7 @@ index 2e6cf27..4d53084 100644
  #endif
  
  
-@@ -7218,6 +7435,9 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
+@@ -7218,6 +7444,9 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
          case MemoryFineWineMixedRead:
              if (process != GetCurrentProcess()) return STATUS_INVALID_HANDLE;
              return query_mixed_read( (ULONG_PTR)addr, buffer, len );
