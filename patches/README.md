@@ -49,9 +49,9 @@ directory. Details and authorship: [Licence and provenance](#licence-and-provena
 | `x64/stage2-dwproton` | 41 (`misc` 4, `em-backports` 17, `ace-core` 20) | same | same | Patcher, x64 |
 | `x64/moltenvk` | 7 + 1 SPIRV-Cross | MoltenVK v1.4.2 | `scripts/build-moltenvk.sh` | Patcher (x64 and ARM payloads) and FineWine |
 | `ARM` | 17 (`stage1-macos` 7, `stage2-dwproton/ace-core` 6, `misc` 4) + `winemac-shim/fwalpha.m` | Wine 11.21 | `scripts/build-wine-arm.sh apply` | Patcher, ARM; also the base of FineWine's runtime |
-| `runtime` | 159 | Wine 12.0-rc1, after `ARM` | `scripts/build-finewine-runtime.sh apply` | FineWine |
+| `runtime` | 160 | Wine 12.0-rc1, after `ARM` | `scripts/build-finewine-runtime.sh apply` | FineWine |
 | `fex` | 23 | FEX-2612 | `scripts/build-fex.sh` | FineWine |
-| `dxmt` | 20 + meson cross file | DXMT (`DXMT_COMMIT`) | `scripts/build-dxmt.sh` | FineWine |
+| `dxmt` | 21 + meson cross file | DXMT (`DXMT_COMMIT`) | `scripts/build-dxmt.sh` | FineWine |
 | `dxvk` | 3 | DXVK 1.10.3 from CrossOver's source archive | `scripts/build-dxvk.sh` | FineWine |
 | `gldirect` | 1 | GLDirect (`GLDIRECT_COMMIT`) | `scripts/build-gldirect.sh` | FineWine |
 | `mtld3d` | 3 | mtld3d v0.18.0 | `scripts/build-mtld3d.sh build` | FineWine |
@@ -526,6 +526,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0163` | read a native DLL's own version and resources when Wine has a builtin of its name | FineWine |
 | `0164` | msi: set UPGRADINGPRODUCTCODE when removing an older product | FineWine |
 | `0165` | end the Visual C++ redistributable with 0 when a newer runtime is installed (`FINEWINE_VCREDIST_STRICT=1` keeps 1638) | FineWine |
+| `0166` | ole32: `RevokeDragDrop` refuses another process's window instead of releasing its pointer (Tauri/WebView2 launchers crashed) | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (dropped, upstream in Wine 12).
 
@@ -1297,8 +1298,11 @@ input-method ones:
   for the checksum of one instruction on a readable executable 4K page. The neighbour stays
   protected. No game or prefix setting is needed.
 - `0160-ntdll-cache-mixed-page-reads.patch`: pages 4 MiB apart no longer keep evicting one
-  another. FEX 0023 can also ask Wine to read a scalar from a cached page. Wine checks the
-  current permissions on every read. Split and denied reads still take the normal fault path.
+  another. Wine checks current permissions for each cached scalar or vector read; split and
+  denied reads take the original fault path. `FINEWINE_MIXED_STATS=1` prints a `mixed-stats:`
+  line on normal process exit. `read`, `write` and `atomic` count successful signal emulations;
+  `vector` and `split` are subsets. `hot` counts notifications, `hit` and `hit128` count checked
+  reads up to 8 bytes and of 16 bytes, and `miss` counts rejected queries, not page-tag misses.
 - `0161-ntdll-streamline-sync-waits.patch`: `FINEWINE_SYNC_STATS=1` writes cumulative per-thread
   `msync-stats:` lines to stderr every 1,048,576 counted events and on normal exit. Compare
   successive lines for the same PID and thread. `user_us` and `system_us` include all work on
@@ -1325,6 +1329,11 @@ input-method ones:
   redistributable installs the ARM64 runtime, which installers that check for the x64 one miss;
   those that chain VC_redist without accepting 1638 (the Paradox Launcher) failed. Test:
   `tests/runtime/native-version.c`.
+- `0166-ole32-revokedragdrop-refuses-another-process-s-window.patch`: `RevokeDragDrop` answers
+  `DRAGDROP_E_INVALIDHWND` for a window of another process, as `RegisterDragDrop` already did and
+  as Windows does, instead of releasing that process's `IDropTarget` pointer. Tauri/wry apps
+  with WebView2 revoke every child window, Chromium's cross-process ones included; Hawakening
+  Launcher crashed in `IDropTarget_Release`. Test: `tests/runtime/revoke-foreign-drop.c`.
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:
@@ -1368,7 +1377,7 @@ in both precision modes.
 | `0020` | track remaps and validate individual instructions from writable executable pages |
 | `0021` | check private executable mappings on an interval miss |
 | `0022` | avoid repeated faults checking writable x64 code on mixed host pages |
-| `0023` | opt in to checked scalar reads on mixed host pages |
+| `0023` | specialize repeated x64 scalar and vector reads on mixed host pages |
 
 - `0001-arm64ec-read-the-teb-from-thread-specific-data-on-macos.patch` replaces FEX's ten reads
   of the TEB through x18 with the thread-specific data lookup the runtime uses.
@@ -1476,11 +1485,12 @@ in both precision modes.
   bytes without a fault on every check. Older runtimes, split instructions and cache misses
   use the original loads. `code-remap.c` and `code-rewrite-silent.c` cover changes of protection,
   code replacement and concurrent execution.
-- `0023`: set `FINEWINE_MIXED_READS=1` with runtime patch 0160 for x64 games spending CPU
-  time on repeated reads next to inaccessible pages. Only sites where Wine has emulated a
-  read (or sites sharing the same hint bit) try a checked read. Off by default because even
-  ordinary loads have to test that bit. `tests/runtime/code-remap.c` covers both settings, including
-  unaligned reads, changing permissions and reusing large allocations.
+- `0023`: paired with runtime 0160, repeated x64 reads next to inaccessible pages automatically
+  use checked reads. Ordinary load sites have no runtime lookup. A site that returns to ordinary
+  memory drops its checks after a sustained run of misses and can become hot again. The hint
+  identifies an instruction, not a permission. Older components keep using signal emulation.
+  `tests/runtime/code-remap.c` covers unaligned scalar and vector loads, live flags, loops,
+  returning to ordinary memory, suspending a reader, changing permissions and reusing large allocations.
 
 ## `dxmt/` — Direct3D 10 and 11 on Metal
 
@@ -1510,6 +1520,7 @@ order (two patches share the number `0009`). The DLLs are built for ARM64EC with
 | `0018` | HDR keeps its brightness and is tone-mapped to the screen | FineWine |
 | `0019` | the shared overlay header has the pipeline counters | FineWine |
 | `0020` | count Metal views per window (white screen on swap chain recreation) | contributed (pull request 144, issue 82) |
+| `0021` | unified-memory VRAM budget without double-counting, reacting to macOS memory pressure | FineWine |
 
 - `0001-dxgi-hand-direct3d-12-swap-chains-to-wine-s-dxgi.patch` is the DXMT half of runtime
   patch 0007: DXMT's DXGI forwards swap chain creation for a Direct3D 12 command queue to
@@ -1605,6 +1616,17 @@ order (two patches share the number `0009`). The DLLs are built for ARM64EC with
   `winemetal_unix.c` and released with the last swap chain. Numbered 0009 until 2026-12-10 (it shared
   that number with the Star Rail patch); moved to the end, where it applies cleanly and gives
   the same source. Test: `tests/runtime/d3d11-window.c`.
+- `0021-dxgi-winemetal-unified-memory-vram-budget-and-pressure.patch`: DXMT reported
+  `recommendedMaxWorkingSetSize` as both `DXGI_MEMORY_SEGMENT_GROUP_LOCAL` and
+  `NON_LOCAL` (24 GiB combined on a 16 GiB Mac), returned cookie 0 from
+  `RegisterVideoMemoryBudgetChangeNotificationEvent`, and ignored macOS memory pressure — the
+  Direct3D 11 counterpart to KosmicKrisp patch 0049. Now `LOCAL` matches `DedicatedVideoMemory`
+  (half of the Metal working set, or `DXMT_VRAM_BUDGET_MB`), `NON_LOCAL` takes the remainder so
+  the two segments do not double-count unified memory, `winemetal_unix.c` subscribes to
+  `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` (75% on `WARN`, 55% on `CRITICAL`; testable with
+  `DXMT_TEST_MEMORY_PRESSURE=0|1|2`), and budget-change events get a non-zero cookie and fire on
+  pressure transitions. `DXMT_UMA_BUDGET_MODE=stock` restores the old reporting. Tested by
+  `tests/runtime/d3d11-vram-budget.c`.
 - `build-arm64ec-finewine.txt` is the meson cross file `scripts/build-dxmt.sh` builds DXMT with.
   It is DXMT's own ARM64EC cross file plus one linker flag (see the comment in the file).
 
@@ -1818,6 +1840,7 @@ user's decision). See [37-kosmickrisp-and-vkd3d-proton.md](../docs/project-infor
 | `0051` | present completed drawable blits in submission order | FineWine |
 | `0052` | retain Metal archives by size, not file count, and back off after a busy checkpoint | FineWine |
 | `0053` | support unlimited Mesa shader caches | FineWine |
+| `0054` | avoid recording Metal pipelines served by an indexed archive | FineWine |
 
 - `0001-kk-transform-feedback.patch`: VK_EXT_transform_feedback, which vkd3d-proton will not
   create a device without ("Lacking support for transform feedback") and Direct3D stream
@@ -1982,6 +2005,8 @@ Each patch says how it was checked; all four are FineWine's own.
   `MESA_LOG_FILE` / `MESA_LOG_FILE_AUTO` set, the instance prints Vulkan error and device-lost
   reasons (`enable_debug_logging`), failed command buffers with the whole Metal error (its
   userInfo says which fault) and command buffers slower than `FINEWINE_KK_SLOW_MS` (250 ms).
+  Missing or invalid GPU timestamps do not trigger slow or hang reports. A failed submission
+  still reports the Metal error, with GPU time marked unavailable if necessary.
   `MESA_LOG_FILE` takes `%n` (program) and `%p` (pid) and is then opened for appending, so the
   Steam stand-in's process no longer truncates the game's file. The driver carries the text
   `FineWine log files %n %p`, which the app looks for before it uses `%n-%p`; keep it. Off,
@@ -2261,6 +2286,9 @@ Each patch says how it was checked; all four are FineWine's own.
 - `0053`: `MESA_SHADER_CACHE_MAX_SIZE=unlimited` disables size eviction. Numeric zero
   retains Mesa's 1 GiB fallback. The app offers unlimited only with both 0052 and 0053
   (`shaderCacheLimits` in the `vulkan-kosmickrisp` entry of `runtime.json`).
+- `0054`: new archive chunks carry a pipeline index. A matching Metal pipeline can be reused
+  without writing it again on every launch. Older chunks and missing or stale indexes still use
+  the compiler lookup path. See the replay and stale-index cases in `tests/kosmickrisp/pipeline-archive.m`.
 
 ## `vkd3d-proton/` — Direct3D 12 on KosmicKrisp
 

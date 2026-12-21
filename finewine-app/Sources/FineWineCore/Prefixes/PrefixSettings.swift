@@ -857,6 +857,36 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
         return Int((96 * scale).rounded())
     }
 
+    /// The pixel sizes a full-screen program sees with high-resolution mode on vs. off on a
+    /// scaled (Retina) display, so the Graphics settings can show the real pixel cost.
+    public struct RetinaPixelComparison: Equatable, Sendable {
+        public let fullWidth: Int
+        public let fullHeight: Int
+        public let logicalWidth: Int
+        public let logicalHeight: Int
+        public let pixelMultiplier: Int
+    }
+
+    /// Returns the Retina vs. 1× pixel sizes for a display, or `nil` when the display is not
+    /// scaled (1×) or has invalid dimensions.
+    public static func retinaPixelComparison(pointWidth: Double,
+                                             pointHeight: Double,
+                                             displayScale: Double) -> RetinaPixelComparison? {
+        guard pointWidth.isFinite, pointHeight.isFinite, displayScale.isFinite,
+              pointWidth > 0, pointHeight > 0, displayScale > 1.01 else { return nil }
+        let scale = min(displayScale, 4)
+        let logicalWidth = Int(pointWidth.rounded())
+        let logicalHeight = Int(pointHeight.rounded())
+        let fullWidth = Int((pointWidth * scale).rounded())
+        let fullHeight = Int((pointHeight * scale).rounded())
+        let multiplier = max(2, Int((scale * scale).rounded()))
+        return RetinaPixelComparison(fullWidth: fullWidth,
+                                     fullHeight: fullHeight,
+                                     logicalWidth: logicalWidth,
+                                     logicalHeight: logicalHeight,
+                                     pixelMultiplier: multiplier)
+    }
+
     /// The build number written for the prefix: its own, or its Windows version's default
     /// (`WindowsVersion.defaultBuild`), or nil to leave Wine's.
     public var effectiveWindowsBuild: String? {

@@ -96,6 +96,114 @@ static __attribute__((noinline)) ULONG64 indexed_read(const BYTE *p, ULONG64 ind
     return result;
 }
 
+static __attribute__((noinline)) void vector_read(const BYTE *src, BYTE *dst)
+{
+    __asm__ volatile("movdqu (%0), %%xmm1\n\t"
+                     "movdqu %%xmm1, (%1)"
+                     : : "r"(src), "r"(dst) : "memory", "xmm1");
+}
+
+/* The first few reads run in the signal handler. A handoff inside this
+ * loop must not replay a load, an increment, or a conditional branch. */
+static __attribute__((noinline)) ULONG64 sum_reads(const BYTE *src)
+{
+    ULONG64 sum = 0;
+    unsigned count = 256;
+    __asm__ volatile("1: movzbq (%2), %%rax\n\t"
+                     "addq %%rax, %0\n\t"
+                     "decl %1\n\t"
+                     "jnz 1b"
+                     : "+&r"(sum), "+&r"(count) : "r"(src) : "rax", "cc", "memory");
+    return sum;
+}
+
+static volatile LONG progress, stop_reading;
+
+static DWORD WINAPI read_loop(void *arg)
+{
+    volatile BYTE *src = arg;
+    while (!stop_reading)
+    {
+        if (*src != 37) return 1;
+        InterlockedIncrement(&progress);
+    }
+    return 0;
+}
+
+/* Suspend a reader with a hot load, then force the next read to renew its
+ * alias. Neither a stale permission nor a lost suspend may stall the loop. */
+static int suspend_reader(void)
+{
+    BYTE *mem = VirtualAlloc(NULL, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    DWORD old, status;
+    HANDLE thread;
+    CHECK(mem);
+    *mem = 37;
+    CHECK(VirtualProtect(mem + 0x1000, 0x1000, PAGE_NOACCESS, &old));
+    thread = CreateThread(NULL, 0, read_loop, mem, 0, NULL);
+    CHECK(thread);
+    LONG before = 0;
+    for (int i = 0; i < 16; i++)
+    {
+        CONTEXT ctx = {0};
+        ctx.ContextFlags = CONTEXT_FULL;
+        for (int wait = 0; progress - before < 32; wait++)
+        {
+            CHECK(wait < 1000 && WaitForSingleObject(thread, 1) == WAIT_TIMEOUT);
+        }
+        CHECK(SuspendThread(thread) == 0);
+        CHECK(GetThreadContext(thread, &ctx));
+        before = progress;
+        CHECK(VirtualProtect(mem + 0x2000, 0x1000, i & 1 ? PAGE_READWRITE : PAGE_READONLY, &old));
+        CHECK(before == progress);
+        CHECK(ResumeThread(thread) == 1);
+    }
+    stop_reading = 1;
+    CHECK(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeThread(thread, &status) && !status);
+    CloseHandle(thread);
+    CHECK(VirtualFree(mem, 0, MEM_RELEASE));
+    return 0;
+}
+
+static int mixed_vectors(void)
+{
+    BYTE *mem = VirtualAlloc(NULL, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    BYTE pattern[16], result[16];
+    DWORD old;
+    CHECK(mem);
+    for (unsigned i = 0; i < sizeof(pattern); i++) pattern[i] = 7 + 13 * i;
+    memcpy(mem + 3, pattern, sizeof(pattern));
+    memcpy(mem + 0xff9, pattern, sizeof(pattern));
+    CHECK(VirtualProtect(mem + 0x1000, 0x1000, PAGE_NOACCESS, &old));
+    CHECK(sum_reads(mem + 3) == 256 * pattern[0]);
+    mem[0x4003] = 19;
+    for (unsigned i = 0; i < 80; i++) CHECK(sum_reads(mem + 0x4003) == 256 * 19);
+    CHECK(sum_reads(mem + 3) == 256 * pattern[0]);
+    mem[0x4003] = 0;
+    for (unsigned i = 0; i < 64; i++)
+    {
+        BYTE *src = mem + (i & 1 ? 0x4003 : 3);
+        vector_read(src, result);
+        CHECK(!memcmp(result, i & 1 ? (BYTE[16]){0} : pattern, sizeof(result)));
+    }
+    expected = EXCEPTION_READ_FAULT;
+    address = (ULONG_PTR)(mem + 0x1000);
+    faults = 0;
+    vector_read(mem + 0xff9, result);
+    CHECK(faults == 1 && !memcmp(result, pattern, sizeof(result)));
+    CHECK(VirtualProtect(mem + 0x1000, 0x1000, PAGE_NOACCESS, &old));
+    CHECK(VirtualProtect(mem, 0x1000, PAGE_NOACCESS, &old));
+    vector_read(mem + 0x2003, result);
+    CHECK(!memcmp(result, (BYTE[16]){0}, sizeof(result)));
+    address = (ULONG_PTR)(mem + 3);
+    faults = 0;
+    vector_read(mem + 3, result);
+    CHECK(faults == 1 && !memcmp(result, pattern, sizeof(result)));
+    CHECK(VirtualFree(mem, 0, MEM_RELEASE));
+    return 0;
+}
+
 static int mixed_reads(void)
 {
     const ULONG64 pattern = 0x8877665544332211ull;
@@ -105,7 +213,7 @@ static int mixed_reads(void)
     memcpy(mem + 5, &pattern, sizeof(pattern));
     memcpy(mem + 0xffc, &pattern, sizeof(pattern));
     CHECK(VirtualProtect(mem + 0x1000, 0x1000, PAGE_NOACCESS, &old));
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < 32; i++)
     {
         ULONG64 a, b, c;
         CHECK(indexed_read(mem + (i & 1 ? 0x4001 : 1), 1) == (i & 1 ? 2 : pattern + 2));
@@ -141,6 +249,8 @@ int main(void)
     CHECK(AddVectoredExceptionHandler(1, handler));
     CHECK(!mixed_code());
     CHECK(!mixed_reads());
+    CHECK(!mixed_vectors());
+    CHECK(!suspend_reader());
     /* Touch only a few pages of the large replacement. A truncated range or stale
      * translation at either end must fail even if the entry point still works. */
     base = alloc2(process, NULL, REPLACEMENT_SIZE, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0);
