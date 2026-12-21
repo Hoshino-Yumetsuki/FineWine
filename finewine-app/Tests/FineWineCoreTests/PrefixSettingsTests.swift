@@ -468,6 +468,17 @@ final class PrefixSettingsTests: XCTestCase {
         XCTAssertTrue(old.metalFXUpscaling)
     }
 
+    func testRetinaPixelComparisonReportsScaledDisplaysOnly() {
+        XCTAssertNil(PrefixSettings.retinaPixelComparison(pointWidth: 1920, pointHeight: 1080, displayScale: 1.0))
+        XCTAssertNil(PrefixSettings.retinaPixelComparison(pointWidth: 0, pointHeight: 1080, displayScale: 2.0))
+        let mbp16 = PrefixSettings.retinaPixelComparison(pointWidth: 1728, pointHeight: 1117, displayScale: 2.0)
+        XCTAssertEqual(mbp16, PrefixSettings.RetinaPixelComparison(fullWidth: 3456,
+                                                                   fullHeight: 2234,
+                                                                   logicalWidth: 1728,
+                                                                   logicalHeight: 1117,
+                                                                   pixelMultiplier: 4))
+    }
+
     func testNonUnicodeLanguages() throws {
         let expected: [NonUnicodeLanguage: (String?, Int?)] = [
             .automatic: (nil, nil), .english: ("en_US.UTF-8", 1252), .japanese: ("ja_JP.UTF-8", 932),
