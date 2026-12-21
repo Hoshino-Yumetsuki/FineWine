@@ -213,4 +213,39 @@ final class LanguageManagerTests: XCTestCase {
             XCTAssertEqual(wrong, [], "\(code): placeholders differ from English")
         }
     }
+
+    /// Every shipped translation covers every English key with non-empty text, so new features
+    /// cannot silently fall back to English in other languages.
+    func testAllShippedLanguagesHaveEveryEnglishKey() throws {
+        let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/FineWineCore/Resources").standardizedFileURL
+        func table(_ code: String) throws -> [String: String] {
+            try XCTUnwrap(NSDictionary(contentsOf: resources.appendingPathComponent("\(code).lproj/Localizable.strings")) as? [String: String])
+        }
+        let english = try table("en")
+        let englishKeys = Set(english.keys)
+        for code in ["zh-Hans", "zh-Hant", "ja", "ko", "ar", "es"] {
+            let localized = try table(code)
+            let missing = englishKeys.subtracting(localized.keys).sorted()
+            let empty = localized.filter { $0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.keys.sorted()
+            XCTAssertEqual(missing, [], "\(code): missing keys compared to en.lproj")
+            XCTAssertEqual(empty, [], "\(code): empty translation values")
+        }
+    }
+
+    /// Multi-integer strings that reorder arguments in CJK languages must use positional
+    /// specifiers (%1$d..%5$d) so dimensions and multipliers are never swapped at run time.
+    func testRetinaNumericStringsFormatDimensionsAndMultiplierInOrder() {
+        let manager = LanguageManager.shared
+        for lang in AppLanguage.allCases where lang != .system {
+            manager.selectedLanguage = lang
+            for key in ["config.retina_desc_scaled", "config.retina_metalfx_hint"] {
+                let text = manager.tr(key, 3456, 2234, 4, 1728, 1117)
+                XCTAssertTrue(text.contains("3,456") || text.contains("3456") || text.contains("٣٬٤٥٦"), "\(lang.rawValue) \(key): \(text)")
+                XCTAssertTrue(text.contains("1,728") || text.contains("1728") || text.contains("١٬٧٢٨"), "\(lang.rawValue) \(key): \(text)")
+                XCTAssertTrue(text.contains("4×") || text.contains("٤×"), "\(lang.rawValue) \(key) swapped multiplier: \(text)")
+                XCTAssertFalse(text.contains("1,117×") || text.contains("1117×"), "\(lang.rawValue) \(key) swapped height into multiplier: \(text)")
+            }
+        }
+    }
 }
