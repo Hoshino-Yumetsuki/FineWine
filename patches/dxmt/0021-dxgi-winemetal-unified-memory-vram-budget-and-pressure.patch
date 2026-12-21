@@ -46,16 +46,18 @@ and tests/runtime/d3d11-clear.c:
  
  namespace dxmt {
  
-@@ -180,7 +186,7 @@
+@@ -180,7 +186,9 @@
      pDesc->SubSysId = 0;
      pDesc->Revision = 0;
      if (device_.hasUnifiedMemory())
 -      pDesc->DedicatedVideoMemory = device_.recommendedMaxWorkingSetSize() / 2; // FIXME: use a more appropriate value
-+      pDesc->DedicatedVideoMemory = ComputeUnifiedLocalBudget(device_.recommendedMaxWorkingSetSize());
++      pDesc->DedicatedVideoMemory = UseStockUmaBudget()
++          ? device_.recommendedMaxWorkingSetSize() / 2
++          : ComputeUnifiedLocalBudget(device_.recommendedMaxWorkingSetSize());
      else
        pDesc->DedicatedVideoMemory = device_.recommendedMaxWorkingSetSize();
      pDesc->DedicatedSystemMemory = 0;
-@@ -249,8 +255,18 @@
+@@ -249,8 +257,18 @@
          MemorySegmentGroup != DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)
        return E_INVALIDARG;
  
@@ -76,7 +78,7 @@ and tests/runtime/d3d11-clear.c:
      pVideoMemoryInfo->CurrentUsage = device_.currentAllocatedSize();
      pVideoMemoryInfo->AvailableForReservation = 0;
      pVideoMemoryInfo->CurrentReservation =
-@@ -274,25 +290,75 @@
+@@ -274,25 +292,75 @@
  
    HRESULT STDMETHODCALLTYPE RegisterVideoMemoryBudgetChangeNotificationEvent(
        HANDLE event, DWORD *cookie) override {
@@ -184,7 +186,7 @@ and tests/runtime/d3d11-clear.c:
 +    if (mode && strcmp(mode, "stock") == 0)
 +      stock_mode = 1;
 +    const char *test = getenv("DXMT_TEST_MEMORY_PRESSURE");
-+    if (test && (test[0] == '0' || test[0] == '1' || test[0] == '2'))
++    if (test && (test[0] == '0' || test[0] == '1' || test[0] == '2') && !test[1])
 +      test_override = test[0] - '0';
 +    if (!stock_mode && test_override < 0) {
 +      dispatch_source_t src = dispatch_source_create(
