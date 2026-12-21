@@ -51,7 +51,7 @@ directory. Details and authorship: [Licence and provenance](#licence-and-provena
 | `ARM` | 17 (`stage1-macos` 7, `stage2-dwproton/ace-core` 6, `misc` 4) + `winemac-shim/fwalpha.m` | Wine 11.21 | `scripts/build-wine-arm.sh apply` | Patcher, ARM; also the base of FineWine's runtime |
 | `runtime` | 159 | Wine 12.0-rc1, after `ARM` | `scripts/build-finewine-runtime.sh apply` | FineWine |
 | `fex` | 23 | FEX-2612 | `scripts/build-fex.sh` | FineWine |
-| `dxmt` | 20 + meson cross file | DXMT (`DXMT_COMMIT`) | `scripts/build-dxmt.sh` | FineWine |
+| `dxmt` | 21 + meson cross file | DXMT (`DXMT_COMMIT`) | `scripts/build-dxmt.sh` | FineWine |
 | `dxvk` | 3 | DXVK 1.10.3 from CrossOver's source archive | `scripts/build-dxvk.sh` | FineWine |
 | `gldirect` | 1 | GLDirect (`GLDIRECT_COMMIT`) | `scripts/build-gldirect.sh` | FineWine |
 | `mtld3d` | 3 | mtld3d v0.18.0 | `scripts/build-mtld3d.sh build` | FineWine |
@@ -1510,6 +1510,7 @@ order (two patches share the number `0009`). The DLLs are built for ARM64EC with
 | `0018` | HDR keeps its brightness and is tone-mapped to the screen | FineWine |
 | `0019` | the shared overlay header has the pipeline counters | FineWine |
 | `0020` | count Metal views per window (white screen on swap chain recreation) | contributed (pull request 144, issue 82) |
+| `0021` | unified-memory VRAM budget without double-counting, reacting to macOS memory pressure | FineWine |
 
 - `0001-dxgi-hand-direct3d-12-swap-chains-to-wine-s-dxgi.patch` is the DXMT half of runtime
   patch 0007: DXMT's DXGI forwards swap chain creation for a Direct3D 12 command queue to
@@ -1605,6 +1606,17 @@ order (two patches share the number `0009`). The DLLs are built for ARM64EC with
   `winemetal_unix.c` and released with the last swap chain. Numbered 0009 until 2026-12-10 (it shared
   that number with the Star Rail patch); moved to the end, where it applies cleanly and gives
   the same source. Test: `tests/runtime/d3d11-window.c`.
+- `0021-dxgi-winemetal-unified-memory-vram-budget-and-pressure.patch`: DXMT reported
+  `recommendedMaxWorkingSetSize` as both `DXGI_MEMORY_SEGMENT_GROUP_LOCAL` and
+  `NON_LOCAL` (24 GiB combined on a 16 GiB Mac), returned cookie 0 from
+  `RegisterVideoMemoryBudgetChangeNotificationEvent`, and ignored macOS memory pressure — the
+  Direct3D 11 counterpart to KosmicKrisp patch 0049. Now `LOCAL` matches `DedicatedVideoMemory`
+  (half of the Metal working set, or `DXMT_VRAM_BUDGET_MB`), `NON_LOCAL` takes the remainder so
+  the two segments do not double-count unified memory, `winemetal_unix.c` subscribes to
+  `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` (75% on `WARN`, 55% on `CRITICAL`; testable with
+  `DXMT_TEST_MEMORY_PRESSURE=0|1|2`), and budget-change events get a non-zero cookie and fire on
+  pressure transitions. `DXMT_UMA_BUDGET_MODE=stock` restores the old reporting. Tested by
+  `tests/runtime/d3d11-vram-budget.c`.
 - `build-arm64ec-finewine.txt` is the meson cross file `scripts/build-dxmt.sh` builds DXMT with.
   It is DXMT's own ARM64EC cross file plus one linker flag (see the comment in the file).
 
