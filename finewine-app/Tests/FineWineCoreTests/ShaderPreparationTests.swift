@@ -1,3 +1,4 @@
+import Metal
 import XCTest
 @testable import FineWineCore
 
@@ -117,5 +118,29 @@ final class ShaderPreparationTests: XCTestCase {
         XCTAssertFalse(ShaderPreparer.paths(for: short, prefix: prefix, userCache: cache).lengthMatches)
         let old = ShaderRecipeStore.Setting(cacheFolder: "org.finewine.program/com.apple.metal")
         XCTAssertEqual(ShaderPreparer.paths(for: old, prefix: prefix, userCache: cache).resource, nil, "lists from before: own paths")
+    }
+    // Lists come from other Macs through iCloud and from other runtime builds: a colour
+    // attachment index Metal does not have must skip that pipeline, not stop the app.
+    func testARecipeWithAnAttachmentMetalLacksIsSkipped() throws {
+        let store = ShaderRecipeStore(root: root)
+        try FileManager.default.createDirectory(at: store.listsDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: store.libsDirectory, withIntermediateDirectories: true)
+        let source = "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 v(uint i [[vertex_id]]) { return float4(0); }\n"
+        let deflated = try (Data(source.utf8) as NSData).compressed(using: .zlib) as Data
+        var lib = Data("{\"f\":0,\"m\":0,\"v\":196610}\n".utf8)
+        lib.append(contentsOf: [0x78, 0x9c]); lib.append(deflated); lib.append(contentsOf: [0, 0, 0, 0])
+        try lib.write(to: store.libsDirectory.appendingPathComponent("libv.msl.z"))
+        let attachment = { (index: Int) in "[\(index),80,15,0,1,0,0,1,0,0]" }
+        let lines = [
+            "{\"header\":1,\"kk\":\"d1\",\"machine\":\"aaaa0000\",\"time\":1}",
+            "{\"cache\":\"c\",\"k\":\"bad\",\"t\":\"r\",\"vlib\":\"libv\",\"vfn\":\"v\",\"topo\":3,\"samples\":1,\"raster\":1,\"amp\":1,\"ca\":[\(attachment(8)),\(attachment(-1))]}",
+            "{\"cache\":\"c\",\"k\":\"good\",\"t\":\"r\",\"vlib\":\"libv\",\"vfn\":\"v\",\"topo\":3,\"samples\":1,\"raster\":1,\"amp\":1,\"ca\":[\(attachment(0))]}",
+        ]
+        try (lines.joined(separator: "\n") + "\n").write(to: store.listsDirectory.appendingPathComponent("aaaa0000-1-1.jsonl"), atomically: true, encoding: .utf8)
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "needs a Metal device")
+
+        let result = ShaderPreparer(store: store, setting: .init(cacheFolder: "c"), stop: { false }).run(threads: 1) { _ in }
+        XCTAssertEqual(result.built, 1, "the good pipeline is still built")
+        XCTAssertEqual(result.failed, 1)
     }
 }

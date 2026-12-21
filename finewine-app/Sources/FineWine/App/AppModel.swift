@@ -631,6 +631,34 @@ final class AppModel: ObservableObject {
         if done != nil { NSWorkspace.shared.activateFileViewerSelecting([target]) }
     }
 
+    /// Runs `PrefixHealth` and recent launch-log diagnostics off the main actor.
+    func prefixDiagnostics(for prefix: Prefix) async -> ([PrefixHealth.Finding], [LogDiagnostics.Finding]) {
+        let paths = service.paths
+        let runtime = runtime(for: prefix)
+        return await Task.detached(priority: .utility) {
+            let health = PrefixHealth().check(prefix, runtime: runtime)
+            let logs = LogCollector(paths: paths).recentDiagnosticFindings(for: prefix)
+            return (health, logs)
+        }.value
+    }
+
+    /// Copies a redacted GitHub-ready Markdown diagnostic summary of `prefix` to the clipboard.
+    func copyIssueSummary(for prefix: Prefix) async {
+        let paths = service.paths
+        let runtime = runtime(for: prefix)
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        let markdown = await Task.detached(priority: .userInitiated) {
+            LogCollector(paths: paths).issueSummaryMarkdown(for: prefix, runtime: runtime, appVersion: version)
+        }.value
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(markdown, forType: .string)
+    }
+
+    /// Returns the most recent launch or game log URL for `prefix`, for quick inspection in Finder.
+    func latestLogLocation(for prefix: Prefix) -> URL? {
+        LogCollector(paths: service.paths).latestLogLocation(for: prefix)
+    }
+
     /// Whether a hang snapshot can be taken of the prefix now: something runs in it and its
     /// runtime has the tool. Nil when it can; otherwise why not, for the button's help.
     func hangSnapshotBlocker(for prefix: Prefix) -> String? {
