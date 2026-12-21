@@ -327,6 +327,7 @@ cmd_package(){
   for d in bin lib share; do [ -d "$STAGE/$d" ] && mv "$STAGE/$d" "$OUT/$d"; done
   rm -rf "$STAGE" "$OUT/share/man" "$OUT/include"
 
+  BUILD_DIR="$BUILD_DIR" "$REPO/scripts/build-finewine-cabextract.sh" "$OUT"
   local hb; hb="$("$BREW" --prefix)"
   # The libraries Wine opens by name at run time. FineWine puts <runtime>/lib on
   # DYLD_FALLBACK_LIBRARY_PATH, so they only need to be here.

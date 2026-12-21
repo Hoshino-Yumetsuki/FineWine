@@ -52,13 +52,13 @@ final class AboutAndLicensesTests: XCTestCase {
             XCTAssertTrue(commits.contains(commit), "\(key) \(commit) has no entry in licenses.json")
         }
         let ids = Set(catalog.projects.map(\.id))
-        for id in ["finewine", "wine", "wine-mono", "fex", "llvm-mingw", "dxmt", "moltenvk", "kosmickrisp",
+        for id in ["finewine", "wine", "wine-mono", "cabextract", "fex", "llvm-mingw", "dxmt", "moltenvk", "kosmickrisp",
                    "vkd3d-proton", "dxvk", "mtld3d", "gldirect", "ffmpeg", "gstreamer", "gnutls", "freetype",
                    "sdl2", "nettle", "gmp", "lsteamclient", "steam-helper"] {
             XCTAssertTrue(ids.contains(id), "no licence entry for \(id)")
         }
         let versions = Set(catalog.projects.compactMap(\.version))
-        for key in ["FFMPEG_VERSION", "SDL2_VERSION", "NETTLE_VERSION", "WINE_MONO_VERSION", "MINGW_VERSION", "MVK_TAG"] {
+        for key in ["FFMPEG_VERSION", "SDL2_VERSION", "NETTLE_VERSION", "WINE_MONO_VERSION", "CABEXTRACT_VERSION", "MINGW_VERSION", "MVK_TAG"] {
             XCTAssertTrue(versions.contains(try XCTUnwrap(lock[key])), "\(key) is not recorded in licenses.json")
         }
     }

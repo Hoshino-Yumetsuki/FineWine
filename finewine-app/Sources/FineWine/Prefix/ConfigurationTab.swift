@@ -56,7 +56,7 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
         case .appearance: return ["config.appearance_card", "config.appearance_footnote", "config.live_controls_desc", "config.live_controls_title", "config.mac_appearance_desc", "config.mac_appearance_title", "config.mac_file_dialogs_desc", "config.mac_file_dialogs_title", "config.mac_font_desc", "config.mac_font_title", "config.mac_icons_desc", "config.mac_icons_title", "config.mac_menu_bar_desc", "config.mac_menu_bar_title", "config.mac_menus_desc", "config.mac_menus_title", "config.mac_message_boxes_desc", "config.mac_message_boxes_title", "config.mac_pickers_desc", "config.mac_pickers_title", "config.mac_progress_desc", "config.mac_progress_title", "config.mac_shell_desc", "config.mac_shell_title", "config.native_troubleshooting_desc", "config.native_troubleshooting_title"]
         case .folders: return ["config.folder_keep_desc", "config.folder_keep_title", "config.folders_card", "config.folders_footnote"]
         case .input: return ["config.ds_bluetooth_desc", "config.ds_bluetooth_title", "config.ds_ds4_desc", "config.ds_ds4_title", "config.ds_edge_desc", "config.ds_edge_title", "config.ds_rumble_improved_desc", "config.ds_rumble_improved_title", "config.ds_trigger_l2_label", "config.ds_trigger_r2_label", "config.ds_trigger_replace_desc", "config.ds_trigger_replace_title", "config.ds_xinput_detail", "config.ds_xinput_label", "config.ds_xinput_pad_note", "config.dualsense_card", "config.dualsense_footnote", "config.keyboard_card", "config.left_opt_alt", "config.raw_mouse_desc", "config.raw_mouse_title", "config.right_opt_alt"]
-        case .advanced: return ["config.add_override", "config.dll_overrides_card", "config.dll_overrides_footnote", "config.env_card", "config.env_footnote", "config.order_label", "config.remove_override", "command.title", "command.detail"]
+        case .advanced: return ["config.add_override", "config.dll_overrides_card", "config.dll_overrides_footnote", "config.env_card", "config.env_footnote", "config.order_label", "config.remove_override", "winetricks.detail", "command.title", "command.detail"]
         case .diagnostics: return ["config.health_card", "config.health_ok", "config.health_copy_summary", "config.health_copied", "config.health_collect_logs", "config.health_open_last_log", "config.health_show_all", "config.health_show_less", "config.health_footnote", "config.health_recent_errors", "config.debug_card", "config.debug_footnote", "config.debug_logging_desc", "config.debug_logging_title", "config.hang_capture", "config.hang_card", "config.hang_desc", "config.hang_footnote", "config.hang_show", "config.streamline_log_desc", "config.streamline_log_title"]
         }
     }
@@ -79,6 +79,7 @@ struct ConfigurationTab: View {
     let search: String
     @State private var category: ConfigCategory = .general
     @State private var showingRunCommand = false
+    @State private var showingWinetricks = false
     @State private var draft: PrefixSettings
     @State private var runtimeID: String?
     /// The profile the prefix uses once applied (`PrefixMetadata.profileID`).
@@ -697,6 +698,21 @@ struct ConfigurationTab: View {
             }
 
             if category == .advanced {
+            if !model.isOnRunner(prefix) {
+                HStack(spacing: 12) {
+                    Image(systemName: "shippingbox").foregroundStyle(Look.accent)
+                    Text(l10n.tr("winetricks.detail"))
+                        .font(.callout).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Winetricks…") { showingWinetricks = true }.fwButton().fixedSize()
+                }
+                .glassCard()
+                .sheet(isPresented: $showingWinetricks) {
+                    WinetricksSheet(prefix: prefix)
+                }
+            }
+
             Card(title: l10n.tr("config.dll_overrides_card"), symbol: "puzzlepiece.extension",
                  footnote: l10n.tr("config.dll_overrides_footnote")) {
                 ForEach($draft.dllOverrides) { $override in
