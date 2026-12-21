@@ -30,16 +30,16 @@ struct HomeView: View {
         }
     }
 
-    /// Installed Steam games with no listed FineWine prefix (so no program tile) yet, narrowed
-    /// by the search. None until Steam is installed and some compatibility tool can be picked.
+    /// Games without a prefix get a Steam tile only when Steam prefixes are shown.
     private func steamGames(search: String) -> [SteamClient.InstalledGame] {
+        guard !model.hidesSteamPrefixes else { return [] }
         _ = model.steamRevision
         let client = model.steamClient
         guard client.isInstalled, !client.compatibilityTools.isEmpty else { return [] }
-        let listed = Set(model.listedPrefixes.compactMap(\.metadata.steamAppID))
+        let prefixedSteamAppIDs = Set(model.prefixes.compactMap(\.metadata.steamAppID))
         let needle = search.trimmingCharacters(in: .whitespaces)
         return client.installedGames().filter {
-            !listed.contains($0.appID) && (needle.isEmpty || $0.name.localizedCaseInsensitiveContains(needle))
+            !prefixedSteamAppIDs.contains($0.appID) && (needle.isEmpty || $0.name.localizedCaseInsensitiveContains(needle))
         }
     }
 

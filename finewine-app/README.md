@@ -49,8 +49,10 @@ and the licences of what it ships.
   **List** or a **Grid**. Each prefix row shows its name, its number of programs and size, and
   whether it is running. **Filters** at the bottom narrows the list (Steam, Other, tags, runtime,
   location, Running Only); **Settings** opens FineWine's settings.
-- **Home** shows every program in every listed prefix as one grid of icons. A prefix shows its
-  tags as pills under its name (location, runtime, Steam, profile, size, and your own tags) and
+- **Home** shows every program in every listed prefix as one grid of icons. Turning on “Hide the
+  prefixes of Steam games” in Settings > Steam also hides Steam games on Home, including those
+  without a prefix yet. A prefix shows its tags as pills under its name (location, runtime,
+  Steam, profile, size, and your own tags) and
   four sections: **Programs**, **Configuration**, **Game Files** and **Details**.
 - **Toolbar.** **Tools** and **Add New** open a Spotlight-style panel: Wine's tools,
   maintenance and files; or a new prefix, bottle import, duplicate, snapshot, installer,
