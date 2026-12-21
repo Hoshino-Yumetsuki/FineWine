@@ -3,7 +3,7 @@
 Measured memory, GPU and CPU numbers for Arknights: Endfield on a 16 GB Mac running the **patched CrossOver** (x86_64 under Rosetta 2), settings that played well, and how to recognise the memory-pressure freeze. Read this if your Mac has 16 GB of unified memory.
 
 > [!NOTE]
-> These sessions used the patched CrossOver, not the standalone **FineWine** app.
+> The first sections below measured the patched CrossOver (x86_64 under Rosetta 2). For the standalone **FineWine** app (Direct ARM + DXMT) on 16 GB, see [FineWine standalone (Direct ARM + DXMT)](#finewine-standalone-direct-arm--dxmt-measured).
 
 **Measured on:** MacBook Pro 14", Apple **M4** (10-core CPU), **16 GB** unified memory, macOS 27.0, CrossOver 26.2.0 with this repo's modules, Endfield 1.5.3 in DirectX 11 mode, display at "More Space" (1800×1169).
 
@@ -119,6 +119,39 @@ Settings that played best (stock 1.4.2):
 | Contact Shadows | on |
 
 There's no DLSS under Vulkan, and FSR Frame Generation made it slower.
+
+## FineWine standalone (Direct ARM + DXMT, measured)
+
+The behaviour below applies to **any demanding 3D game** running through the standalone **FineWine** app (ARM64 Wine + FEX + DXMT), and **varies significantly by your Mac's display, chip, memory, and cooling**:
+
+- **Unified memory (8 GB vs. 16 GB vs. 24+ GB):** CPU and GPU share the same pool. On 8–16 GB Macs, Direct3D 11 over DXMT keeps GPU allocations noticeably lower than D3DMetal, leaving more headroom for macOS and reducing VM compressor activity.
+- **GPU family & core count:** Base M1 (Apple7, 7–8 GPU cores) and M2 (Apple8, 8–10 GPU cores) chips lack Apple9's Dynamic Caching and saturate much earlier at high resolutions than Pro/Max or M3/M4/M5 (Apple9/Apple10) GPUs.
+- **Cooling:** Fanless MacBook Airs hit thermal throttling faster under sustained 100% GPU load than actively cooled MacBook Pro, Mac mini, iMac, or Mac Studio systems.
+- **Display resolution & scaling (High-resolution / Retina mode):** **High-resolution mode** is on by default so desktop apps and launchers stay Mac-sharp. On any **2× Retina / HiDPI** display, full-screen 3D games render at **4× the pixel count**, which also leaves **MetalFX (automatic)** idle (it only activates when the game renders fewer pixels than the display's physical pixels). On a **1× non-Retina external monitor**, High-resolution mode has no extra pixel cost.
+
+| Mac / display | High-resolution ON (physical pixels) | High-resolution OFF (1× points → MetalFX upscales) | Practical impact on 3D games |
+|---|---|---|---|
+| **External 1080p / 1440p monitor (1×)** | 1920×1080 / 2560×1440 (1×) | Same (1×) | **No pixel penalty** — leave as is. |
+| **MacBook Air 13" (M1–M4)** | ~2560×1600 to 2940×1912 (**4×**) | ~1280×800 to 1470×956 | **High impact:** base GPU + fanless cooling throttle quickly at 4×. |
+| **MacBook Pro 14" / Air 15"** | ~3024×1964 to 3420×2214 (**4×**) | ~1512×982 to 1710×1107 | **High impact** on base/16 GB models; moderate on Pro/Max. |
+| **MacBook Pro 16"** | 3456×2234 (**4×**, near-4K) | 1728×1117 | **High impact** on M1/M2 Pro and 16 GB; less severe on M3/M4 Max. |
+| **iMac 24" (4.5K) / 4K–5K HiDPI monitor** | 4480×2520 to 5120×2880 (**4×**) | 2240×1260 to 2560×1440 | **Very high impact:** 4.5K–5K pushes 11M–14.7M pixels; turn off or lower in-game resolution. |
+
+*(Numbers vary with macOS "Display → More Space / Larger Text" scaling; FineWine's Graphics settings show the exact pixel sizes for your current display.)*
+
+**Concrete measured example** — results depend on hardware, so always check your own specs above. Measured on: **MacBook Pro 16", Apple M1 Pro (Apple7, 10-core CPU / 16-core GPU), 16 GB unified memory, active cooling, macOS 27.2.1, FineWine 3.5.2** (Direct3D 11, *Arknights: Endfield*, display at default 1728×1117 points / 3456×2234 physical pixels):
+
+| Setting (FineWine Direct ARM + DXMT) | Render → display | FPS | Game footprint (`top`) | Metal HUD GPU mem | Compressor rate |
+|---|---|---|---|---|---|
+| **High-resolution mode ON** (default) | `3456×2168` (MetalFX idle) | **34.5 fps** (`29.0 ms`) | 8.7 GB | — (4.2 GB system GPU) | 31.4 MB/s |
+| **High-resolution mode OFF + MetalFX** | `1728×1084 → 3456×2168` (**MetalFX active**) | **60.0 fps** (`16.7 ms`, **+74%**) | **8.1 GB** (**−575 MB**) | **2.79 GB** | 47.7 MB/s |
+
+*(On the same 16 GB M1 Pro, CrossOver + D3DMetal used 11.4–12.3 GB of RAM and ~174 MB/s of VM compression. Higher-tier chips such as M3/M4 Pro/Max with 24+ GB have more GPU and memory headroom; 8 GB or base-chip fanless Macs have less.)*
+
+**How to enable MetalFX upscaling for any 3D game on a Retina / HiDPI Mac:**
+
+- **Easiest:** in FineWine → select the prefix → **Configuration → Graphics** → turn **High-resolution mode** **off** and click **Apply** (keep **Sharpen lower resolutions with MetalFX (automatic)** on).
+- **Alternative (keep crisp launcher text):** leave **High-resolution mode** on, and pick a lower resolution inside the game's own graphics menu (for example ~1440×900 to 1920×1200 depending on your Mac) so MetalFX upscales from that resolution to your display.
 
 ## Checking your own machine
 

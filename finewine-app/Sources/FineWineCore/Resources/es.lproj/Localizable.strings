@@ -250,6 +250,7 @@
 "config.direct3d_label" = "Direct3D";
 "config.retina_title" = "Modo de alta resolución";
 "config.retina_desc" = "Los programas dibujan a la resolución real en píxeles de la pantalla, así que se ven tan nítidos como las apps de Mac. Desactívalo si un programa va demasiado lento a resolución completa.";
+"config.retina_desc_scaled" = "Los programas dibujan a los %d × %d píxeles completos de esta pantalla (%d× más píxeles que %d × %d), así que se ven tan nítidos como las apps de Mac. En juegos 3D esto aumenta la carga de GPU, el uso de memoria y la temperatura — desactívalo (o baja la resolución dentro del juego) si notas tirones o pocos FPS, y MetalFX lo escalará automáticamente.";
 "config.metalfx_upscale_title" = "Mejorar resoluciones bajas con MetalFX (automático)";
 "config.metalfx_upscale_desc" = "Cuando un juego dibuja menos píxeles de los que tiene su ventana (una resolución más baja elegida en el juego, o el modo de alta resolución desactivado), la imagen se escala a los píxeles de la pantalla con MetalFX en lugar de estirarse: Direct3D 10 y 11, Direct3D 12 y Vulkan. Los juegos que usan su propio escalador no se tocan. Así es como arrancan los programas; se puede cambiar mientras un juego está en ejecución, desde el menú Visualización del juego (Control-Comando-U) o desde el icono de FineWine en la barra de menús.";
 "config.render_size_title" = "Fijar un tamaño de renderizado";

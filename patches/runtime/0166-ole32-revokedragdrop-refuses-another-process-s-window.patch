@@ -1,0 +1,41 @@
+ole32: RevokeDragDrop refuses another process's window.
+
+RegisterDragDrop already refused windows of other processes, but RevokeDragDrop took the
+"OleDropTargetInterface" prop of any window and released it. For a window of another process
+that prop is a pointer in that process. Tauri/wry apps with WebView2 (Hawakening Launcher)
+revoke the drop target of every child window, including the cross-process Chromium windows,
+and rely on Windows answering DRAGDROP_E_INVALIDHWND for those; under Wine the launcher crashed
+in IDropTarget_Release on a Chromium address. Answer DRAGDROP_E_INVALIDHWND as Windows does.
+
+Generated-by: LLM
+
+diff --git a/dlls/ole32/ole2.c b/dlls/ole32/ole2.c
+index c18a46a..f514475 100644
+--- a/dlls/ole32/ole2.c
++++ b/dlls/ole32/ole2.c
+@@ -630,6 +630,7 @@ HRESULT WINAPI RevokeDragDrop(HWND hwnd)
+   HANDLE map;
+   IStream *stream;
+   IDropTarget *drop_target;
++  DWORD pid = 0;
+   HRESULT hr;
+ 
+   TRACE("(%p)\n", hwnd);
+@@ -640,6 +641,17 @@ HRESULT WINAPI RevokeDragDrop(HWND hwnd)
+     return DRAGDROP_E_INVALIDHWND;
+   }
+ 
++  /* Like RegisterDragDrop, and like Windows, refuse another process's window. Its
++   * "OleDropTargetInterface" prop is a pointer in that process (a WebView2/Chromium child
++   * window's, say), and releasing it here crashed. Frameworks such as wry revoke every child
++   * window and rely on DRAGDROP_E_INVALIDHWND for the foreign ones. */
++  GetWindowThreadProcessId(hwnd, &pid);
++  if (pid != GetCurrentProcessId())
++  {
++    TRACE("window %p belongs to process %04lx\n", hwnd, pid);
++    return DRAGDROP_E_INVALIDHWND;
++  }
++
+   /* no registration data */
+   if (!(map = get_droptarget_handle(hwnd)))
+     return DRAGDROP_E_NOTREGISTERED;

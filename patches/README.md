@@ -49,9 +49,9 @@ directory. Details and authorship: [Licence and provenance](#licence-and-provena
 | `x64/stage2-dwproton` | 41 (`misc` 4, `em-backports` 17, `ace-core` 20) | same | same | Patcher, x64 |
 | `x64/moltenvk` | 7 + 1 SPIRV-Cross | MoltenVK v1.4.2 | `scripts/build-moltenvk.sh` | Patcher (x64 and ARM payloads) and FineWine |
 | `ARM` | 17 (`stage1-macos` 7, `stage2-dwproton/ace-core` 6, `misc` 4) + `winemac-shim/fwalpha.m` | Wine 11.21 | `scripts/build-wine-arm.sh apply` | Patcher, ARM; also the base of FineWine's runtime |
-| `runtime` | 159 | Wine 12.0-rc1, after `ARM` | `scripts/build-finewine-runtime.sh apply` | FineWine |
+| `runtime` | 160 | Wine 12.0-rc1, after `ARM` | `scripts/build-finewine-runtime.sh apply` | FineWine |
 | `fex` | 23 | FEX-2612 | `scripts/build-fex.sh` | FineWine |
-| `dxmt` | 20 + meson cross file | DXMT (`DXMT_COMMIT`) | `scripts/build-dxmt.sh` | FineWine |
+| `dxmt` | 21 + meson cross file | DXMT (`DXMT_COMMIT`) | `scripts/build-dxmt.sh` | FineWine |
 | `dxvk` | 3 | DXVK 1.10.3 from CrossOver's source archive | `scripts/build-dxvk.sh` | FineWine |
 | `gldirect` | 1 | GLDirect (`GLDIRECT_COMMIT`) | `scripts/build-gldirect.sh` | FineWine |
 | `mtld3d` | 3 | mtld3d v0.18.0 | `scripts/build-mtld3d.sh build` | FineWine |
@@ -526,6 +526,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0163` | read a native DLL's own version and resources when Wine has a builtin of its name | FineWine |
 | `0164` | msi: set UPGRADINGPRODUCTCODE when removing an older product | FineWine |
 | `0165` | end the Visual C++ redistributable with 0 when a newer runtime is installed (`FINEWINE_VCREDIST_STRICT=1` keeps 1638) | FineWine |
+| `0166` | ole32: `RevokeDragDrop` refuses another process's window instead of releasing its pointer (Tauri/WebView2 launchers crashed) | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (dropped, upstream in Wine 12).
 
@@ -1328,6 +1329,11 @@ input-method ones:
   redistributable installs the ARM64 runtime, which installers that check for the x64 one miss;
   those that chain VC_redist without accepting 1638 (the Paradox Launcher) failed. Test:
   `tests/runtime/native-version.c`.
+- `0166-ole32-revokedragdrop-refuses-another-process-s-window.patch`: `RevokeDragDrop` answers
+  `DRAGDROP_E_INVALIDHWND` for a window of another process, as `RegisterDragDrop` already did and
+  as Windows does, instead of releasing that process's `IDropTarget` pointer. Tauri/wry apps
+  with WebView2 revoke every child window, Chromium's cross-process ones included; Hawakening
+  Launcher crashed in `IDropTarget_Release`. Test: `tests/runtime/revoke-foreign-drop.c`.
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:
@@ -1514,6 +1520,7 @@ order (two patches share the number `0009`). The DLLs are built for ARM64EC with
 | `0018` | HDR keeps its brightness and is tone-mapped to the screen | FineWine |
 | `0019` | the shared overlay header has the pipeline counters | FineWine |
 | `0020` | count Metal views per window (white screen on swap chain recreation) | contributed (pull request 144, issue 82) |
+| `0021` | unified-memory VRAM budget without double-counting, reacting to macOS memory pressure | FineWine |
 
 - `0001-dxgi-hand-direct3d-12-swap-chains-to-wine-s-dxgi.patch` is the DXMT half of runtime
   patch 0007: DXMT's DXGI forwards swap chain creation for a Direct3D 12 command queue to
@@ -1609,6 +1616,17 @@ order (two patches share the number `0009`). The DLLs are built for ARM64EC with
   `winemetal_unix.c` and released with the last swap chain. Numbered 0009 until 2026-12-10 (it shared
   that number with the Star Rail patch); moved to the end, where it applies cleanly and gives
   the same source. Test: `tests/runtime/d3d11-window.c`.
+- `0021-dxgi-winemetal-unified-memory-vram-budget-and-pressure.patch`: DXMT reported
+  `recommendedMaxWorkingSetSize` as both `DXGI_MEMORY_SEGMENT_GROUP_LOCAL` and
+  `NON_LOCAL` (24 GiB combined on a 16 GiB Mac), returned cookie 0 from
+  `RegisterVideoMemoryBudgetChangeNotificationEvent`, and ignored macOS memory pressure — the
+  Direct3D 11 counterpart to KosmicKrisp patch 0049. Now `LOCAL` matches `DedicatedVideoMemory`
+  (half of the Metal working set, or `DXMT_VRAM_BUDGET_MB`), `NON_LOCAL` takes the remainder so
+  the two segments do not double-count unified memory, `winemetal_unix.c` subscribes to
+  `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` (75% on `WARN`, 55% on `CRITICAL`; testable with
+  `DXMT_TEST_MEMORY_PRESSURE=0|1|2`), and budget-change events get a non-zero cookie and fire on
+  pressure transitions. `DXMT_UMA_BUDGET_MODE=stock` restores the old reporting. Tested by
+  `tests/runtime/d3d11-vram-budget.c`.
 - `build-arm64ec-finewine.txt` is the meson cross file `scripts/build-dxmt.sh` builds DXMT with.
   It is DXMT's own ARM64EC cross file plus one linker flag (see the comment in the file).
 
