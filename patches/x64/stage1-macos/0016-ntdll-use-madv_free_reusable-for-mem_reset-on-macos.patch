@@ -1,0 +1,61 @@
+From: Hernan Florez Burgos <118863251+partprogramming09@users.noreply.github.com>
+Subject: [PATCH] ntdll: reclaim anonymous MEM_RESET pages on macOS
+
+On Linux, madvise(..., MADV_DONTNEED) immediately discards anonymous pages and
+reclaims their physical memory. On macOS (XNU), MADV_DONTNEED does not drop
+anonymous pages from phys_footprint; they stay charged to the process and are
+pushed into the macOS memory compressor and swap under pressure.
+
+For anonymous views on macOS, align the range inward to 16 KB (Apple Silicon
+physical page size, even when Rosetta reports 4 KB) so neighboring 4 KB
+sub-pages are never touched:
+- On arm64, call madvise(..., MADV_FREE_REUSABLE) (value 7 in Darwin sys/mman.h),
+  which drops phys_footprint immediately without replacing the VMA.
+- On x86_64 (Rosetta ignores MADV_FREE_REUSABLE on anonymous mappings), replace
+  the aligned range with MAP_FIXED|MAP_PRIVATE|MAP_ANON only when every 4 KB
+  sub-page in the range is plain committed RW (no EXEC, GUARD, WRITECOPY, or
+  read-only pages). Otherwise fall back to MADV_DONTNEED.
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -5213,7 +5213,39 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+     else if (type & MEM_RESET)
+     {
+         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
++#ifdef __APPLE__
++        else if (!(view->protect & (SEC_FILE | SEC_IMAGE | VPROT_SYSTEM)))
++        {
++            /* Align inward to at least 16 KB (Apple Silicon host page size, even under Rosetta). */
++            size_t gran = host_page_size > 16384 ? host_page_size : 16384;
++            uintptr_t start = ((uintptr_t)base + gran - 1) & ~(uintptr_t)(gran - 1);
++            uintptr_t end = ((uintptr_t)base + size) & ~(uintptr_t)(gran - 1);
++            if (end > start)
++            {
++#ifdef __x86_64__
++                /* Rosetta ignores MADV_FREE_REUSABLE; replace only pure committed RW anonymous pages. */
++                const BYTE rw_committed = VPROT_COMMITTED | VPROT_READ | VPROT_WRITE;
++                BOOL all_rw = TRUE;
++                uintptr_t p;
++                for (p = start; p < end; p += page_size)
++                {
++                    if (get_page_vprot( (const void *)p ) != rw_committed) { all_rw = FALSE; break; }
++                }
++                if (all_rw)
++                    mmap( (void *)start, end - start, PROT_READ | PROT_WRITE,
++                          MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0 );
++                else
++                    madvise( base, size, MADV_DONTNEED );
++#else
++                /* Darwin MADV_FREE_REUSABLE (7) drops phys_footprint without replacing the VMA. */
++                madvise( (void *)start, end - start, 7 );
++#endif
++            }
++        }
++        else madvise( base, size, MADV_DONTNEED );
++#else
+         else madvise( base, size, MADV_DONTNEED );
++#endif
+     }
+     else  /* commit the pages */
+     {
