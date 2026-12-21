@@ -64,6 +64,8 @@ public struct LogCollector {
     public var maximumFileSize = 32 * 1024 * 1024
     /// The checks whose findings `summary.txt` lists.
     public var health = PrefixHealth()
+    /// Describes active displays for `summary.txt` (replaced in tests).
+    public var displays: () -> [String] = LogDiagnostics.activeDisplaySummaries
 
     public init(paths: FineWinePaths, userName: String = NSUserName(),
                 diagnosticReports: URL? = FileManager.default.homeDirectoryForCurrentUser
@@ -530,7 +532,8 @@ public struct LogCollector {
         return String(cString: buffer)
     }
 
-    func summary(for prefix: Prefix, runtime: WineRuntime?, appVersion: String, files: [(String, Int)]) -> String {
+    func summary(for prefix: Prefix, runtime: WineRuntime?, appVersion: String,
+                 files: [(String, Int)], diagnostics: [LogDiagnostics.Finding] = []) -> String {
         let stamp = ISO8601DateFormatter().string(from: now)
         var lines = [
             "FineWine log collection, \(stamp)",
@@ -540,6 +543,11 @@ public struct LogCollector {
             "Mac:       \(Self.sysctlString("hw.model")), \(Self.sysctlString("machdep.cpu.brand_string")), "
                 + "\(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024)) GB",
         ]
+        let activeDisplays = displays()
+        if !activeDisplays.isEmpty {
+            lines += ["Displays:"]
+            lines += activeDisplays.map { "  " + $0 }
+        }
         if let runtime {
             lines.append("Runtime:   \(runtime.name) \(runtime.manifest.version) (\(runtime.id)), Wine \(runtime.manifest.wineVersion)")
             // the id stays the same from one build to the next: where it is and what it was
@@ -563,6 +571,10 @@ public struct LogCollector {
                     + ", Direct3D 9: \(prefix.metadata.settings.direct3D9Backend.rawValue)"
                     + ", Vulkan driver: \(prefix.metadata.settings.vulkanDriver.rawValue)"
                     + ", Direct3D 12: \(prefix.metadata.settings.direct3D12Backend.rawValue)",
+                  "Settings:  Windows \(prefix.metadata.settings.windowsVersion.rawValue)"
+                    + ", Sync: \(prefix.metadata.settings.syncMode.rawValue)"
+                    + ", Retina: \(prefix.metadata.settings.retinaMode ? "on" : "off")"
+                    + ", MetalFX: \(prefix.metadata.settings.metalFXUpscaling ? "on" : "off")",
                   "Debug logging: \(prefix.metadata.settings.debugLogging ? "on" : "off")"]
         if let runtime {
             let choice = LaunchPlanner(runtime: runtime, prefix: prefix).vulkanChoice()
@@ -570,12 +582,29 @@ public struct LogCollector {
             lines += choice.notes.map { "  " + $0 }
         }
         lines += ["", "Programs:"]
-        lines += prefix.metadata.programs.map { "  \($0.name): \($0.windowsPath)" + ($0.arguments.isEmpty ? "" : " " + $0.arguments.joined(separator: " ")) }
+        lines += prefix.metadata.programs.map { program in
+            var entry = "  \(program.name): \(program.windowsPath)"
+                + (program.arguments.isEmpty ? "" : " " + program.arguments.joined(separator: " "))
+            if let exeURL = WindowsPath.macURL(for: program.windowsPath, inPrefix: prefix.directory),
+               let profile = LogDiagnostics.executableProfile(at: exeURL) {
+                entry += " [\(profile.formatted)]"
+            }
+            return entry
+        }
         if prefix.metadata.programs.isEmpty { lines.append("  none") }
         lines += ["", "Prefix health:"]
         let findings = health.check(prefix, runtime: runtime)
         lines += findings.map { "  \($0.severity.rawValue): \($0.detail)" }
         if findings.isEmpty { lines.append("  nothing found") }
+        lines += ["", "Detected errors & warnings:"]
+        if diagnostics.isEmpty {
+            lines.append("  none detected")
+        } else {
+            lines += diagnostics.map {
+                let ctx = $0.contextLabel.map { " (\($0))" } ?? ""
+                return "  [\($0.severity.rawValue)/\($0.category.rawValue)]\(ctx) \($0.summary) [\($0.source)]: \($0.sampleLine)"
+            }
+        }
         lines += ["", "Files:"]
         lines += files.map { "  \($0.0) (\($0.1) bytes)" }
         if files.isEmpty { lines.append("  none: no logs were found for this prefix") }
@@ -589,6 +618,7 @@ public struct LogCollector {
         let fm = FileManager.default
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         var written: [(String, Int)] = []
+        var analyzedLogs: [(path: String, text: String)] = []
         var taken = Set<String>()
         for item in items(for: prefix) {
             let isShader = item.source.pathExtension.lowercased() == "metal"
@@ -603,6 +633,9 @@ public struct LogCollector {
             let data = Data(text.utf8)
             try data.write(to: target)
             written.append((item.path, data.count))
+            if !isShader {
+                analyzedLogs.append((path: item.path, text: text))
+            }
         }
         let settings = prefix.directory.appendingPathComponent(PrefixStore.metadataName)
         if let text = text(of: settings) {
@@ -612,10 +645,119 @@ public struct LogCollector {
             let data = Data(text.utf8)
             try data.write(to: folder.appendingPathComponent(Self.unifiedLogName))
             written.append((Self.unifiedLogName, data.count))
+            analyzedLogs.append((path: Self.unifiedLogName, text: text))
         }
-        try Data(summary(for: prefix, runtime: runtime, appVersion: appVersion, files: written).utf8)
+        let diagnostics = LogDiagnostics.analyze(logs: analyzedLogs)
+        try Data(summary(for: prefix, runtime: runtime, appVersion: appVersion, files: written, diagnostics: diagnostics).utf8)
             .write(to: folder.appendingPathComponent("summary.txt"))
         return ["summary.txt", "prefix-settings.json"] + written.map(\.0)
+    }
+
+    /// Returns the most relevant log file or folder for the prefix's last run (newest launch log,
+    /// falling back to the newest program log, or the prefix's log folder if it exists).
+    public func latestLogLocation(for prefix: Prefix) -> URL? {
+        if let latest = launchLogs(for: prefix).first { return latest }
+        if let latestProgram = programLogs(for: prefix).first?.source { return latestProgram }
+        let folder = logFolder(for: prefix)
+        return FileManager.default.fileExists(atPath: folder.path) ? folder : nil
+    }
+
+    private static func formatTimestamp(_ date: Date) -> String? {
+        guard date > .distantPast else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.string(from: date)
+    }
+
+    /// Scans the newest launch logs and the game's own recent program logs (AppData / beside exe)
+    /// for error and warning signatures, tagging each finding with its program name and timestamp.
+    public func recentDiagnosticFindings(for prefix: Prefix, launchLimit: Int = 6,
+                                         programLimit: Int = 6) -> [LogDiagnostics.Finding] {
+        var inputs: [LogDiagnostics.LogInput] = []
+        for url in launchLogs(for: prefix).prefix(launchLimit) {
+            if let content = text(of: url, keepStart: true) {
+                let path = "finewine/" + url.lastPathComponent
+                let meta = LogDiagnostics.parseLaunchMetadata(from: path)
+                inputs.append(LogDiagnostics.LogInput(
+                    path: path, text: content,
+                    programName: meta.program ?? prefix.name,
+                    timestamp: meta.timestamp ?? Self.formatTimestamp(modified(url))
+                ))
+            }
+        }
+        for item in programLogs(for: prefix).prefix(programLimit) {
+            if let content = text(of: item.source, keepStart: false) {
+                inputs.append(LogDiagnostics.LogInput(
+                    path: item.path, text: content,
+                    programName: prefix.name,
+                    timestamp: Self.formatTimestamp(modified(item.source))
+                ))
+            }
+        }
+        return LogDiagnostics.analyze(inputs: inputs, limit: 25)
+    }
+
+    /// Formats a redacted, GitHub-ready Markdown summary for `prefix` (hardware, displays,
+    /// runtime, graphics settings, PrefixHealth, last-run log locations, and recent error/warning signatures).
+    public func issueSummaryMarkdown(for prefix: Prefix, runtime: WineRuntime?, appVersion: String) -> String {
+        let mac = "\(Self.sysctlString("hw.model")), \(Self.sysctlString("machdep.cpu.brand_string")), "
+            + "\(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024)) GB"
+        let runtimeLine: String
+        if let runtime {
+            let src = runtime.manifest.source.map { " (\($0))" } ?? ""
+            runtimeLine = "\(runtime.name) \(runtime.manifest.version), Wine \(runtime.manifest.wineVersion)\(src)"
+        } else {
+            runtimeLine = "none"
+        }
+        let s = prefix.metadata.settings
+        let graphicsLine = "\(s.graphicsBackend.rawValue) / D3D9: \(s.direct3D9Backend.rawValue) / Vulkan: \(s.vulkanDriver.rawValue) / D3D12: \(s.direct3D12Backend.rawValue)"
+        let settingsLine = "Windows \(s.windowsVersion.rawValue), Sync: \(s.syncMode.rawValue), Retina: \(s.retinaMode ? "on" : "off"), MetalFX: \(s.metalFXUpscaling ? "on" : "off")"
+
+        var lines = [
+            "### FineWine Diagnostic Summary",
+            "",
+            "| Field | Value |",
+            "|---|---|",
+            "| FineWine | `\(appVersion)` |",
+            "| macOS | `\(ProcessInfo.processInfo.operatingSystemVersionString)` |",
+            "| Mac | `\(mac)` |",
+            "| Runtime | `\(runtimeLine)` |",
+            "| Graphics | `\(graphicsLine)` |",
+            "| Settings | `\(settingsLine)` |",
+        ]
+        let activeDisplays = displays()
+        if !activeDisplays.isEmpty {
+            lines.append("| Displays | \(activeDisplays.joined(separator: "; ")) |")
+        }
+
+        let healthFindings = health.check(prefix, runtime: runtime)
+        lines += ["", "#### Prefix health"]
+        if healthFindings.isEmpty {
+            lines.append("- No prefix problems found.")
+        } else {
+            lines += healthFindings.map { "- **[\($0.severity.rawValue)]** \($0.detail)" }
+        }
+
+        let recentLaunch = launchLogs(for: prefix).first.map { "finewine/\($0.lastPathComponent)" }
+        let recentPrograms = programLogs(for: prefix).prefix(3).map(\.path)
+        if recentLaunch != nil || !recentPrograms.isEmpty {
+            lines += ["", "#### Last run logs"]
+            if let recentLaunch { lines.append("- Launch log: `\(recentLaunch)`") }
+            for p in recentPrograms { lines.append("- Game log: `\(p)`") }
+        }
+
+        let diagnostics = recentDiagnosticFindings(for: prefix)
+        lines += ["", "#### Detected errors & warnings"]
+        if diagnostics.isEmpty {
+            lines.append("- None detected in recent launch or game logs.")
+        } else {
+            lines += diagnostics.map {
+                let ctx = $0.contextLabel.map { " **\($0)** —" } ?? ""
+                return "- **[\($0.severity.rawValue)/\($0.category.rawValue)]**\(ctx) \($0.summary) (`\($0.source)`)\n  `\($0.sampleLine)`"
+            }
+        }
+        return redacted(lines.joined(separator: "\n")) + "\n"
     }
 
     // MARK: macOS' unified log

@@ -57,7 +57,7 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
         case .folders: return ["config.folder_keep_desc", "config.folder_keep_title", "config.folders_card", "config.folders_footnote"]
         case .input: return ["config.ds_bluetooth_desc", "config.ds_bluetooth_title", "config.ds_ds4_desc", "config.ds_ds4_title", "config.ds_edge_desc", "config.ds_edge_title", "config.ds_rumble_improved_desc", "config.ds_rumble_improved_title", "config.ds_trigger_l2_label", "config.ds_trigger_r2_label", "config.ds_trigger_replace_desc", "config.ds_trigger_replace_title", "config.ds_xinput_detail", "config.ds_xinput_label", "config.ds_xinput_pad_note", "config.dualsense_card", "config.dualsense_footnote", "config.keyboard_card", "config.left_opt_alt", "config.raw_mouse_desc", "config.raw_mouse_title", "config.right_opt_alt"]
         case .advanced: return ["config.add_override", "config.dll_overrides_card", "config.dll_overrides_footnote", "config.env_card", "config.env_footnote", "config.order_label", "config.remove_override", "command.title", "command.detail"]
-        case .diagnostics: return ["config.debug_card", "config.debug_footnote", "config.debug_logging_desc", "config.debug_logging_title", "config.hang_capture", "config.hang_card", "config.hang_desc", "config.hang_footnote", "config.hang_show", "config.streamline_log_desc", "config.streamline_log_title"]
+        case .diagnostics: return ["config.health_card", "config.health_ok", "config.health_copy_summary", "config.health_copied", "config.health_collect_logs", "config.health_open_last_log", "config.health_show_all", "config.health_show_less", "config.health_footnote", "config.health_recent_errors", "config.debug_card", "config.debug_footnote", "config.debug_logging_desc", "config.debug_logging_title", "config.hang_capture", "config.hang_card", "config.hang_desc", "config.hang_footnote", "config.hang_show", "config.streamline_log_desc", "config.streamline_log_title"]
         }
     }
 
@@ -747,6 +747,7 @@ struct ConfigurationTab: View {
             }
 
             if category == .diagnostics {
+            PrefixDiagnosticsCard(prefix: prefix)
             HangSnapshotCard(prefix: prefix)
 
             Card(title: l10n.tr("config.debug_card"), symbol: "ladybug",
@@ -1171,5 +1172,131 @@ struct HangSnapshotCard: View {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+/// Diagnostics: proactive `PrefixHealth` checks, recent log error/warning signatures, and
+/// one-click Copy Issue Summary / Collect Logs actions.
+struct PrefixDiagnosticsCard: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject private var l10n = LanguageManager.shared
+    let prefix: Prefix
+
+    @State private var healthFindings: [PrefixHealth.Finding]?
+    @State private var logFindings: [LogDiagnostics.Finding] = []
+    @State private var showAllFindings = false
+    @State private var copied = false
+
+    private func reload() async {
+        let (health, logs) = await model.prefixDiagnostics(for: prefix)
+        healthFindings = health
+        logFindings = logs
+    }
+
+    var body: some View {
+        let busy = model.busy[prefix.id] != nil
+        Card(title: l10n.tr("config.health_card"), symbol: "stethoscope",
+             footnote: l10n.tr("config.health_footnote")) {
+            if let healthFindings {
+                if healthFindings.isEmpty {
+                    Label(l10n.tr("config.health_ok"), systemImage: "checkmark.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.green)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(healthFindings.enumerated()), id: \.offset) { _, finding in
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: finding.severity == .problem
+                                      ? "exclamationmark.octagon.fill"
+                                      : "exclamationmark.triangle.fill")
+                                    .foregroundStyle(finding.severity == .problem ? .red : .orange)
+                                Text(finding.detail)
+                                    .font(.callout)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+
+                if !logFindings.isEmpty {
+                    Divider()
+                    HStack {
+                        Text(l10n.tr("config.health_recent_errors", logFindings.count))
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if logFindings.count > 5 {
+                            Button(showAllFindings
+                                   ? l10n.tr("config.health_show_less")
+                                   : l10n.tr("config.health_show_all", logFindings.count)) {
+                                showAllFindings.toggle()
+                            }
+                            .buttonStyle(.link)
+                            .font(.caption)
+                        }
+                    }
+                    let visible = showAllFindings ? Array(logFindings.prefix(15)) : Array(logFindings.prefix(5))
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(visible.enumerated()), id: \.offset) { _, item in
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: item.severity == .error
+                                      ? "xmark.circle.fill"
+                                      : "exclamationmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(item.severity == .error ? .red : .orange)
+                                    .padding(.top, 2)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    if let ctx = item.contextLabel {
+                                        Text(ctx)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                    }
+                                    Text("\(item.summary) — \(item.sampleLine)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                ProgressView().controlSize(.small)
+            }
+
+            FlowLayout(spacing: 8) {
+                Button {
+                    Task {
+                        await model.copyIssueSummary(for: prefix)
+                        copied = true
+                        try? await Task.sleep(for: .seconds(2))
+                        copied = false
+                    }
+                } label: {
+                    Label(copied ? l10n.tr("config.health_copied") : l10n.tr("config.health_copy_summary"),
+                          systemImage: copied ? "checkmark" : "doc.on.clipboard")
+                }
+                .fwProminentButton()
+                .disabled(busy)
+
+                Button {
+                    Task { await model.collectLogs(for: prefix) }
+                } label: {
+                    Label(l10n.tr("config.health_collect_logs"), systemImage: "doc.zipper")
+                }
+                .fwButton()
+                .disabled(busy)
+
+                if let lastLog = model.latestLogLocation(for: prefix) {
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([lastLog])
+                    } label: {
+                        Label(l10n.tr("config.health_open_last_log"), systemImage: "folder")
+                    }
+                    .fwButton()
+                }
+            }
+        }
+        .task(id: prefix.id) { await reload() }
     }
 }

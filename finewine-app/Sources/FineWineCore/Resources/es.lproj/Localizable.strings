@@ -1557,3 +1557,15 @@
 "steam.choice_err_unreadable" = "El archivo de ajustes de Steam no tiene la forma que FineWine espera, así que se dejó como estaba. Elige la herramienta en Steam (Propiedades → Compatibilidad).";
 "steam.choice_err_prefix_in_the_way" = "FineWine se detuvo: ya existe una carpeta con el nombre que necesita para guardar aparte los archivos de Windows de cada herramienta, en la carpeta compatdata de Steam de este juego. No se cambió nada.";
 "steam.play_confirm_set_aside" = "Este juego ya tiene archivos de Windows hechos por otra herramienta, que FineWine no puede usar. FineWine renombra esa carpeta a «pfx.before-finewine» (no borra nada) y la devuelve cuando vuelvas a elegir esa herramienta aquí.";
+
+/* Diagnóstico: estado del prefijo y resumen para issues */
+"config.health_card" = "Estado del prefijo y reporte";
+"config.health_ok" = "No se encontraron problemas en el prefijo.";
+"config.health_recent_errors" = "Hallazgos recientes en los registros (%d):";
+"config.health_show_all" = "Ver todos (%d)";
+"config.health_show_less" = "Ver menos";
+"config.health_copy_summary" = "Copiar resumen para issue";
+"config.health_copied" = "Copiado";
+"config.health_collect_logs" = "Recopilar registros…";
+"config.health_open_last_log" = "Ver último registro";
+"config.health_footnote" = "Copia un resumen en Markdown sin tu nombre de usuario con hardware, pantallas, runtime, estado del prefijo y errores detectados, listo para pegar en un issue de GitHub.";
