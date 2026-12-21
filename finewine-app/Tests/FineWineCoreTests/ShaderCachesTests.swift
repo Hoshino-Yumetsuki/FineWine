@@ -75,4 +75,18 @@ final class ShaderCachesTests: XCTestCase {
         XCTAssertEqual(locations.filter { $0.lastPathComponent == ShaderCaches.mtld3dCacheName }.count, 1)
         XCTAssertTrue(locations.contains(dir.appendingPathComponent("drive_c/Game/mtld3d_shaders.bin")))
     }
+
+    func testDxmtPipelineArchiveIsListedAndClearedPerPrefix() {
+        let sandbox = Sandbox()
+        let dir = sandbox.paths.prefixes.appendingPathComponent("Dxmt-1234")
+        let prefix = Prefix(metadata: PrefixMetadata(name: "DX11 Game", runtimeID: "r"), directory: dir)
+        let archive = ShaderCaches.dxmtArchiveDirectory(inPrefix: dir)
+        sandbox.write("chunk", to: archive.appendingPathComponent("1-1-1.mtlarchive"))
+
+        let caches = ShaderCaches(systemCacheDirectory: nil)
+        XCTAssertTrue(caches.locations(for: prefix).contains(archive))
+        XCTAssertTrue(caches.entries(for: prefix).contains { $0.kind == .dxmt && $0.url == archive && !$0.shared })
+        caches.clear(for: prefix, includingShared: false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive.path))
+    }
 }

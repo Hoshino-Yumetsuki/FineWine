@@ -1627,6 +1627,15 @@ order (two patches share the number `0009`). The DLLs are built for ARM64EC with
   `DXMT_TEST_MEMORY_PRESSURE=0|1|2`), and budget-change events get a non-zero cookie and fire on
   pressure transitions. `DXMT_UMA_BUDGET_MODE=stock` restores the old reporting. Tested by
   `tests/runtime/d3d11-vram-budget.c`.
+- `0022-winemetal-per-prefix-mtl-binary-archive.patch`: per-prefix `MTLBinaryArchive` cache for
+  DXMT (Direct3D 10/11), mirroring KosmicKrisp patch 0036. When `FW_DXMT_PIPELINE_ARCHIVE_DIR` is
+  set (unset, empty, or `0` leaves DXMT unchanged), `winemetal_unix.c` loads prior `.mtlarchive`
+  chunks, tries `MTLPipelineOptionFailOnBinaryArchiveMiss` first so hits avoid redundant writes,
+  records newly compiled compute/render/mesh pipelines under a writer lock, and flushes new chunks
+  atomically (`.tmp` + `rename`) only while no build is running (idle-gated timer + `atexit`).
+  Corrupt/incompatible chunks and stale `.tmp` files are removed on startup, and oldest chunks are
+  pruned beyond `FW_DXMT_PIPELINE_ARCHIVE_MAX_FILES` (default 128) or
+  `FW_DXMT_PIPELINE_ARCHIVE_MAX_MB` (default 2048).
 - `build-arm64ec-finewine.txt` is the meson cross file `scripts/build-dxmt.sh` builds DXMT with.
   It is DXMT's own ARM64EC cross file plus one linker flag (see the comment in the file).
 

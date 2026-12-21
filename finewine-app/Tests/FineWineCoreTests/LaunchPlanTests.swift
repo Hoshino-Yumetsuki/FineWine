@@ -375,4 +375,28 @@ final class SystemProcessRunnerTests: XCTestCase {
         XCTAssertThrowsError(try SystemProcessRunner().run(plan))
         XCTAssertThrowsError(try SystemProcessRunner().start(plan, logFile: nil) { _ in })
     }
+
+    func testDxmtPipelineArchiveEnvironmentFollowsPrefixSettings() {
+        let sandbox = Sandbox()
+        let dxmt = GraphicsBackendSpec(dllPath: "lib/dxmt", overrides: ["dxgi": "n,b", "d3d11": "n,b"])
+        let runtime = WineRuntime(manifest: RuntimeManifest(id: "fw", name: "FW", version: "1", wineVersion: "12.0",
+                                                            graphics: ["dxmt": dxmt]),
+                                  root: sandbox.root.appendingPathComponent("rt"), kind: .bundled)
+        var metadata = PrefixMetadata(name: "DX11", runtimeID: "fw")
+        metadata.settings.graphicsBackend = .dxmt
+        metadata.settings.metalPipelineArchive = true
+        metadata.settings.pipelineArchiveLimit = ShaderCacheLimit(gib: 3)
+        let prefix = Prefix(metadata: metadata, directory: sandbox.paths.prefixes.appendingPathComponent("DX11"))
+
+        let envOn = LaunchPlanner(runtime: runtime, prefix: prefix).environment()
+        XCTAssertEqual(envOn[LaunchPlanner.dxmtPipelineArchiveVariable],
+                       ShaderCaches.dxmtArchiveDirectory(inPrefix: prefix.directory).path)
+        XCTAssertEqual(envOn[LaunchPlanner.dxmtPipelineArchiveSizeVariable], "3072")
+
+        metadata.settings.metalPipelineArchive = false
+        let prefixOff = Prefix(metadata: metadata, directory: prefix.directory)
+        let envOff = LaunchPlanner(runtime: runtime, prefix: prefixOff).environment()
+        XCTAssertNil(envOff[LaunchPlanner.dxmtPipelineArchiveVariable])
+        XCTAssertNil(envOff[LaunchPlanner.dxmtPipelineArchiveSizeVariable])
+    }
 }
