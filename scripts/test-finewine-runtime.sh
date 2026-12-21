@@ -1140,6 +1140,34 @@ elif "$MINGWA" -O1 -o "$WORK/d3dwin-arm64.exe" "$REPO/tests/runtime/d3d11-window
 else
   fail "could not build tests/runtime/d3d11-window.c"; tail -n 3 "$WORK/d3dwin-build.log"
 fi
+# Unified-memory DXGI VRAM budget reporting and macOS memory-pressure scaling (dxmt 0021).
+if [ -f "$RT/lib/dxmt/aarch64-windows/dxgi.dll" ] && [ -x "$MINGWX" ]; then
+  if "$MINGWX" -O1 -o "$WORK/d3d11-vram-budget.exe" "$REPO/tests/runtime/d3d11-vram-budget.c" -ld3d11 -ldxgi -ldxguid >"$WORK/d3dvram-build.log" 2>&1; then
+    vb_def="$(WINEDLLPATH="$RT/lib/dxmt" "$RT/bin/wine" "$WORK/d3d11-vram-budget.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
+    vb_cap="$(DXMT_VRAM_BUDGET_MB=4096 WINEDLLPATH="$RT/lib/dxmt" "$RT/bin/wine" "$WORK/d3d11-vram-budget.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
+    vb_warn="$(DXMT_TEST_MEMORY_PRESSURE=1 WINEDLLPATH="$RT/lib/dxmt" "$RT/bin/wine" "$WORK/d3d11-vram-budget.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
+    vb_crit="$(DXMT_TEST_MEMORY_PRESSURE=2 WINEDLLPATH="$RT/lib/dxmt" "$RT/bin/wine" "$WORK/d3d11-vram-budget.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
+    vb_stk="$(DXMT_UMA_BUDGET_MODE=stock WINEDLLPATH="$RT/lib/dxmt" "$RT/bin/wine" "$WORK/d3d11-vram-budget.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
+    vb_ok=0
+    python3 -c '
+import re, sys
+def p(s): return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", s)}
+d, c, w, cr, st = [p(x) for x in sys.argv[1:6]]
+assert d.get("cookie", 0) > 0 and d.get("signaled") == 1, d
+assert d["local_mib"] == d["dedicated_mib"] and d["sum_mib"] < st["sum_mib"], (d, st)
+assert c["local_mib"] == 4096 and c["dedicated_mib"] == 4096, c
+assert cr["local_mib"] < w["local_mib"] < d["local_mib"], (d, w, cr)
+assert st["local_mib"] == st["nonlocal_mib"], st
+' "$vb_def" "$vb_cap" "$vb_warn" "$vb_crit" "$vb_stk" 2>"$WORK/d3dvram-check.log" && vb_ok=1
+    if [ "$vb_ok" = 1 ]; then
+      pass "DXMT DXGI UMA VRAM budget avoids double-counting, honours DXMT_VRAM_BUDGET_MB and reacts to memory pressure"
+    else
+      fail "DXMT DXGI UMA VRAM budget check failed: def='$vb_def' cap='$vb_cap' warn='$vb_warn' crit='$vb_crit' stock='$vb_stk'"
+    fi
+  else
+    fail "could not build tests/runtime/d3d11-vram-budget.c"; tail -n 3 "$WORK/d3dvram-build.log"
+  fi
+fi
 # The menu bar. Opening a menu once left the program stuck in the menu's event loop for good,
 # so: open the application menu, close it, and see that the program still answers; then use
 # its window commands. Done through the accessibility interface, so it needs that permission.
