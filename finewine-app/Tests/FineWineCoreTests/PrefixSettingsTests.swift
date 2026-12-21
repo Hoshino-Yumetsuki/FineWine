@@ -493,6 +493,41 @@ final class PrefixSettingsTests: XCTestCase {
         }
     }
 
+    func testRetinaMetalFXIdleComparisonAndLocalization() {
+        // Negative cases: only triggers when Retina + MetalFX + upscaling + scaled (>1x) display are all true
+        XCTAssertNil(PrefixSettings.retinaMetalFXIdleComparison(retinaMode: false, metalFXUpscaling: true,
+                                                                supportsUpscaling: true,
+                                                                pointWidth: 1728, pointHeight: 1117, displayScale: 2.0))
+        XCTAssertNil(PrefixSettings.retinaMetalFXIdleComparison(retinaMode: true, metalFXUpscaling: false,
+                                                                supportsUpscaling: true,
+                                                                pointWidth: 1728, pointHeight: 1117, displayScale: 2.0))
+        XCTAssertNil(PrefixSettings.retinaMetalFXIdleComparison(retinaMode: true, metalFXUpscaling: true,
+                                                                supportsUpscaling: false,
+                                                                pointWidth: 1728, pointHeight: 1117, displayScale: 2.0))
+        XCTAssertNil(PrefixSettings.retinaMetalFXIdleComparison(retinaMode: true, metalFXUpscaling: true,
+                                                                supportsUpscaling: true,
+                                                                pointWidth: 1920, pointHeight: 1080, displayScale: 1.0))
+
+        // Positive case on a 2x Retina display
+        let active = PrefixSettings.retinaMetalFXIdleComparison(retinaMode: true, metalFXUpscaling: true,
+                                                                supportsUpscaling: true,
+                                                                pointWidth: 1728, pointHeight: 1117, displayScale: 2.0)
+        XCTAssertEqual(active?.fullWidth, 3456)
+        XCTAssertEqual(active?.logicalWidth, 1728)
+        XCTAssertEqual(active?.pixelMultiplier, 4)
+
+        for lang in ["en", "es", "ja", "zh-Hans", "zh-Hant", "ko", "ar"] {
+            let hint = LanguageManager.shared.tr("config.retina_metalfx_hint", language: lang,
+                                                 args: [3456, 2234, 4, 1728, 1117])
+            let action = LanguageManager.shared.tr("config.retina_metalfx_action", language: lang)
+            let normalized = hint.replacingOccurrences(of: ",", with: "").replacingOccurrences(of: "\u{00A0}", with: "")
+            XCTAssertNotEqual(hint, "config.retina_metalfx_hint", "\(lang) returned bare hint key")
+            XCTAssertNotEqual(action, "config.retina_metalfx_action", "\(lang) returned bare action key")
+            XCTAssertTrue(normalized.contains("3456") && normalized.contains("1728"),
+                          "\(lang) missing pixel sizes: \(hint)")
+        }
+    }
+
     func testNonUnicodeLanguages() throws {
         let expected: [NonUnicodeLanguage: (String?, Int?)] = [
             .automatic: (nil, nil), .english: ("en_US.UTF-8", 1252), .japanese: ("ja_JP.UTF-8", 932),

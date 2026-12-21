@@ -253,6 +253,8 @@
 "config.retina_desc_scaled" = "Programs draw at this display's full %d × %d pixels (%d× more pixels than %d × %d), so they are as sharp as Mac apps. In 3D games this increases GPU load, memory use and heat — turn it off (or pick a lower in-game resolution) if a game stutters or runs slowly, and MetalFX will upscale automatically.";
 "config.metalfx_upscale_title" = "Sharpen lower resolutions with MetalFX (automatic)";
 "config.metalfx_upscale_desc" = "When a game draws fewer pixels than its window has (a lower resolution chosen in the game, or high-resolution mode off), the picture is upscaled to the display's pixels with MetalFX instead of being stretched: Direct3D 10 and 11, Direct3D 12 and Vulkan. Games using their own upscaler are left alone. This is how programs start; it can be switched while a game runs, from the game's View menu (Control-Command-U) or FineWine's menu bar icon.";
+"config.retina_metalfx_hint" = "High-resolution mode is on, so full-screen games render at %d × %d (%d× pixels) and automatic MetalFX stays idle. Turn it off to render at %d × %d and let MetalFX upscale.";
+"config.retina_metalfx_action" = "Turn off High-resolution";
 "config.render_size_title" = "Set a render size";
 "config.render_size_desc" = "Makes programs see a smaller screen, so that games draw fewer pixels without changing anything in the game, and upscales the picture with MetalFX. Everything in the prefix is drawn at this size, launchers included, so text is a little softer. Available while the automatic option above is off. Takes effect the next time the prefix starts.";
 "config.render_size_value" = "%d%% · about %d × %d";
