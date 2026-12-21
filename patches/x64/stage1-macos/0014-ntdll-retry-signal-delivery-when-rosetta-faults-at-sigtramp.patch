@@ -1,33 +1,43 @@
 ntdll: retry signal delivery when Rosetta faults at _sigtramp
 
 Under Rosetta, a signal delivered to a thread that is already on its signal stack sometimes
-faults on the first instruction of libsystem_platform's _sigtramp with an invalid-opcode trap.
-Wine logged it as "macOS illegal instruction rip=<_sigtramp> len=0", turned it into
-EXCEPTION_ILLEGAL_INSTRUCTION, found itself on the signal stack and killed the thread ("nested
-exception on signal stack"). In Arknights: Endfield (Steam) this froze the game on its splash or
-logo screens when it hit the main thread, and crashed it when it hit a worker: 6 of 8 launches
-never reached the menu. atos on the faulting rip, against the real base of libsystem_platform
-from vmmap, gives _sigtramp + 0 every time.
+faults on the first instruction of libsystem_platform's _sigtramp — either with an invalid-opcode
+trap (SIGILL, trap 6) or a page fault (SIGBUS, trap 14) when a synchronous fault collides with
+delivery of another signal (e.g. SIGUSR1). Wine turned the fault into a Windows exception, found
+itself on the signal stack and killed the thread ("nested exception on signal stack"). In
+Arknights: Endfield (Steam) this froze the game on its splash or logo screens when it hit the main
+thread, and crashed it when it hit a worker: 6 of 8 launches never reached the menu. atos on the
+faulting rip, against the real base of libsystem_platform from vmmap, gives _sigtramp + 0 every
+time.
 
 The kernel has already loaded _sigtramp's registers (rdi handler, edx signal, rcx siginfo, r8
-ucontext) when the fault happens, so returning from the SIGILL handler resumes _sigtramp and
-delivers the signal again. This does that when rip is exactly _sigtramp (resolved once at start
-with dlsym) and the stack is the signal stack, logging each attempt with the signal number and
-handler. Retries of one delivery are capped (8 by default); after that Wine falls back to the
-old behaviour and logs "giving up signal delivery at _sigtramp". The count starts again when a
-fault comes more than 100 ms after the last one: every signal a thread gets uses the same spot
-on its signal stack, so keying the count on the frame address (as a first version did) let one
-thread add up faults from different signals over a whole session.
+ucontext) when the fault happens, so returning from segv_handler resumes _sigtramp and delivers
+the signal again. This checks at the top of segv_handler (covering any fault trap routed there,
+while leaving trap_handler untouched) when rip is exactly _sigtramp (resolved once at start with
+dlsym) and the stack is the signal stack, logging each attempt with the faulting signal/trap and
+the delivered signal and handler. Retries of one delivery are capped (8 by default); after that
+Wine falls back to the old behaviour and logs "giving up signal delivery at _sigtramp". The count
+starts again when a fault comes more than 1 ms after the last one: every signal a thread gets uses
+the same spot on its signal stack, so keying the count on the frame address (as a first version
+did) let one thread add up faults from different signals over a whole session, and a 100 ms window
+still let distinct rapid collisions under heavy suspend/fault stress hit the cap.
 
 Turn it off with WINE_SIGTRAMP_RETRY=0; any other number sets the cap. It only runs under Rosetta.
 
-Tested by launching Arknights: Endfield from Steam through NotProton (M1 Pro, macOS, Rosetta,
-D3DMetal), swapping only ntdll.so and judging each launch 180 s after Play:
-- without this patch: 11 launches, 5 stuck before the menu; 4 of those 5 logged the _sigtramp
-  "illegal instruction" followed by "nested exception on signal stack";
-- with it: 18 launches, 1 stuck before the menu with no _sigtramp fault in its log (another
-  cause); 13 retries in 8 launches, no "giving up", no "nested exception", and the other 17
-  reached the title screen.
+Tested:
+1) Arknights: Endfield from Steam through NotProton (M1 Pro, macOS, Rosetta, D3DMetal), swapping
+   only ntdll.so and judging each launch 180 s after Play:
+   - without this patch: 11 launches, 5 stuck before the menu; 4 of those 5 logged the _sigtramp
+     "illegal instruction" followed by "nested exception on signal stack";
+   - with it: 18 launches, 1 stuck before the menu with no _sigtramp fault in its log (another
+     cause); 13 retries in 8 launches, no "giving up", no "nested exception", and the other 17
+     reached the title screen.
+2) Synthetic execute-fault + suspend stress test (16 workers calling a no-execute page handled by
+   a VEH while 4 threads suspend/resume them, M1 Pro, macOS 27.2.1, Rosetta, MSync):
+   - previous 0014 (TRAP_x86_PRIVINFLT only): 0/16 alive after 1 s (16 nested exceptions, 0 retries);
+   - updated 0014 (top of segv_handler, 1 ms window): 16/16 alive after 15 s (617,091 faults,
+     662,792 suspends, 3,016 retries, all fault_sig 10 trap 14 sig 30, 0 nested, 0 give-up);
+   - negative test with WINE_SIGTRAMP_RETRY=0: 0/16 alive after 1 s (16 nested exceptions, 0 retries).
 
 diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
 --- a/dlls/ntdll/unix/signal_x86_64.c
@@ -51,20 +61,21 @@ diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
  };
  
  C_ASSERT( sizeof(struct amd64_thread_data) <= sizeof(((struct ntdll_thread_data *)0)->cpu_data) );
-@@ -2062,6 +2067,55 @@
+@@ -2062,6 +2067,57 @@
   * will only take effect under Rosetta.
   * CW HACK 23427
   */
 +/* Under Rosetta, a signal being delivered to a thread on its signal stack sometimes faults on
-+ * the first instruction of libsystem_platform's _sigtramp with an invalid-opcode trap. The
-+ * kernel has already set up _sigtramp's registers (rdi handler, edx signal, rcx siginfo, r8
-+ * ucontext), so returning from this handler resumes _sigtramp and delivers the signal again.
-+ * Without this, Wine turns the fault into EXCEPTION_ILLEGAL_INSTRUCTION, finds it is already on
-+ * the signal stack and kills the thread ("nested exception on signal stack"). Retries of one
-+ * signal are capped; WINE_SIGTRAMP_RETRY sets the cap and 0 turns the retry off. */
++ * the first instruction of libsystem_platform's _sigtramp (either SIGILL/invalid-opcode or
++ * SIGBUS/page-fault when an execute fault collides with signal delivery). The kernel has already
++ * set up _sigtramp's registers (rdi handler, edx signal, rcx siginfo, r8 ucontext), so returning
++ * from segv_handler resumes _sigtramp and delivers the signal again. Without this, Wine turns
++ * the fault into a Windows exception, finds it is already on the signal stack and kills the
++ * thread ("nested exception on signal stack"). Retries of one signal are capped;
++ * WINE_SIGTRAMP_RETRY sets the cap and 0 turns the retry off. */
 +static void *sigtramp_addr;
 +static unsigned int sigtramp_retry_max = 8;
-+#define SIGTRAMP_RETRY_WINDOW_NS 100000000ull  /* 100 ms */
++#define SIGTRAMP_RETRY_WINDOW_NS 1000000ull  /* 1 ms */
 +
 +static void init_sigtramp_retry(void)
 +{
@@ -74,7 +85,7 @@ diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
 +    if (sigtramp_retry_max) sigtramp_addr = dlsym( RTLD_DEFAULT, "_sigtramp" );
 +}
 +
-+static inline BOOL retry_sigtramp_fault( ucontext_t *sigcontext, siginfo_t *siginfo )
++static inline BOOL retry_sigtramp_fault( int signal, ucontext_t *sigcontext, siginfo_t *siginfo )
 +{
 +    struct amd64_thread_data *data;
 +    void *rsp = (void *)RSP_sig(sigcontext);
@@ -93,29 +104,35 @@ diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
 +    data->sigtramp_time = now;
 +    if (data->sigtramp_retries >= sigtramp_retry_max)
 +    {
-+        ERR( "giving up signal delivery at _sigtramp after %u retries: sig %d handler %p rsp %p\n",
-+             data->sigtramp_retries, (int)RDX_sig(sigcontext), (void *)RDI_sig(sigcontext), rsp );
++        ERR( "giving up signal delivery at _sigtramp after %u retries: fault_sig %d trap %ld sig %d handler %p rsp %p\n",
++             data->sigtramp_retries, signal, (long)TRAP_sig(sigcontext),
++             (int)RDX_sig(sigcontext), (void *)RDI_sig(sigcontext), rsp );
 +        return FALSE;
 +    }
 +    data->sigtramp_retries++;
-+    ERR( "retrying signal delivery at _sigtramp: attempt %u/%u sig %d handler %p rsp %p si_code %d si_addr %p\n",
-+         data->sigtramp_retries, sigtramp_retry_max, (int)RDX_sig(sigcontext),
-+         (void *)RDI_sig(sigcontext), rsp, siginfo->si_code, siginfo->si_addr );
++    ERR( "retrying signal delivery at _sigtramp: attempt %u/%u fault_sig %d trap %ld sig %d handler %p rsp %p si_code %d si_addr %p\n",
++         data->sigtramp_retries, sigtramp_retry_max, signal, (long)TRAP_sig(sigcontext),
++         (int)RDX_sig(sigcontext), (void *)RDI_sig(sigcontext), rsp, siginfo->si_code, siginfo->si_addr );
 +    return TRUE;
 +}
 +
  static inline BOOL emulate_xgetbv( ucontext_t *sigcontext, CONTEXT *context )
  {
      BYTE instr[3];
-@@ -2570,6 +2624,7 @@
-         break;
-     case TRAP_x86_PRIVINFLT:   /* Invalid opcode exception */
- #ifdef __APPLE__
-+        if (retry_sigtramp_fault( ucontext, siginfo )) return;
-         /* CW HACK 20186 */
-         if (handle_cet_nop( ucontext, &context.c )) return;
-         if (handle_multibyte_nop( ucontext, &context.c )) return;
-@@ -3094,6 +3149,8 @@
+@@ -2557,6 +2613,12 @@
+     EXCEPTION_RECORD rec = { 0 };
+     struct xcontext context;
+ 
++#ifdef __APPLE__
++    /* Rosetta reports more than invalid opcodes at _sigtramp: a page fault (SIGBUS, trap 14)
++     * that collides with the delivery of another signal shows up there too. */
++    if (retry_sigtramp_fault( signal, ucontext, siginfo )) return;
++#endif
++
+     rec.ExceptionAddress = (void *)RIP_sig(ucontext);
+     save_context( &context, ucontext );
+ 
+@@ -3094,6 +3156,8 @@
      /* CW Hack 23427: __builtin_available presumably isn't signal-safe. */
      if (__builtin_available( macOS 15.0, * ))
          sequoia_or_later = TRUE;
