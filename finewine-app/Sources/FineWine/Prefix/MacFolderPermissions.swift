@@ -151,21 +151,30 @@ final class MacFolderPermissions {
         // FineWine asks for the folder for what it starts itself; a game started by Steam (or
         // by anything else) has that app's permission.
         let startedHere = !(AppModel.shared.running[prefix.id] ?? []).isEmpty
-        let content = UNMutableNotificationContent()
+        let prefixID = prefix.id.uuidString
+        let title: String
+        let body: String
+        let userInfo: [String: Any]
         if folders.isEmpty, let drive {
-            content.title = tr("macfolder.notify_drive_title", prefix.name)
-            content.body = tr(startedHere ? "macfolder.notify_drive_body_here" : "macfolder.notify_drive_body_other",
-                              (drive as NSString).pathComponents.dropFirst(2).first ?? drive)
+            title = tr("macfolder.notify_drive_title", prefix.name)
+            body = tr(startedHere ? "macfolder.notify_drive_body_here" : "macfolder.notify_drive_body_other",
+                      (drive as NSString).pathComponents.dropFirst(2).first ?? drive)
+            userInfo = [:]
         } else {
-            content.title = tr("macfolder.notify_title", prefix.name, Self.list(folders))
-            content.body = tr(startedHere ? "macfolder.notify_body_here" : "macfolder.notify_body_other", Self.list(folders))
-            content.userInfo = ["prefix": prefix.id.uuidString, "folders": folders.map(\.rawValue)]
+            title = tr("macfolder.notify_title", prefix.name, Self.list(folders))
+            body = tr(startedHere ? "macfolder.notify_body_here" : "macfolder.notify_body_other", Self.list(folders))
+            userInfo = ["prefix": prefixID, "folders": folders.map(\.rawValue)]
         }
-        content.categoryIdentifier = Self.category
-        let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-            guard granted else { return }
-            center.add(UNNotificationRequest(identifier: "mac-folder-\(prefix.id.uuidString)", content: content, trigger: nil))
+        let category = Self.category
+        Task { @MainActor in
+            let center = UNUserNotificationCenter.current()
+            guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            if !userInfo.isEmpty { content.userInfo = userInfo }
+            content.categoryIdentifier = category
+            try? await center.add(UNNotificationRequest(identifier: "mac-folder-\(prefixID)", content: content, trigger: nil))
         }
     }
 

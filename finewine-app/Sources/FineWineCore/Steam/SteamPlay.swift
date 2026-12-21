@@ -412,7 +412,7 @@ public struct ValveClientFiles: Sendable {
         try fetch(progress: progress)
     }
 
-    public static func systemDownload(_ url: URL, to file: URL) throws {
+    @Sendable public static func systemDownload(_ url: URL, to file: URL) throws {
         let done = DispatchSemaphore(value: 0)
         let result = LockedBox<Result<Void, Error>>(.failure(FineWineError(tr("error.download_unfinished"))))
         let task = URLSession.shared.downloadTask(with: url) { location, response, error in

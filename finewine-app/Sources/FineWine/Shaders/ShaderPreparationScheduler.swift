@@ -184,15 +184,18 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
     }
 
     private func notify(_ offer: ShaderListSync.Offer, prefix: Prefix) {
-        let center = UNUserNotificationCenter.current()
-        center.requestAuthorization(options: [.alert]) { granted, _ in
-            guard granted else { return }
+        let prefixName = prefix.metadata.name
+        let prefixID = prefix.id.uuidString
+        let category = Self.category
+        Task { @MainActor in
+            let center = UNUserNotificationCenter.current()
+            guard (try? await center.requestAuthorization(options: [.alert])) == true else { return }
             let content = UNMutableNotificationContent()
-            content.title = tr("shaderprep.notify_title", prefix.metadata.name)
+            content.title = tr("shaderprep.notify_title", prefixName)
             content.body = tr("shaderprep.notify_body", offer.fromName, "\(offer.pipelines)")
-            content.categoryIdentifier = Self.category
-            content.userInfo = ["prefix": prefix.id.uuidString]
-            center.add(UNNotificationRequest(identifier: "shader-lists-\(prefix.id.uuidString)", content: content, trigger: nil))
+            content.categoryIdentifier = category
+            content.userInfo = ["prefix": prefixID]
+            try? await center.add(UNNotificationRequest(identifier: "shader-lists-\(prefixID)", content: content, trigger: nil))
         }
     }
 
