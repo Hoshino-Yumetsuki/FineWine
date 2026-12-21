@@ -268,6 +268,17 @@ elif [ -f "$RUNTIME_DIR/runtime.json" ] && [ -x "$RUNTIME_DIR/bin/wine" ]; then
   log "Adding the Wine runtime"
   # ditto keeps symbolic links, permissions and the signatures' extended attributes.
   ditto "$RUNTIME_DIR" "$APP/Contents/Resources/Runtime"
+  # Steam games on a runner (Seemless VM) need the bridge across a VM beside the Steam bridge
+  # (WineRuntime.steamVMBridge), which scripts/build-steam-bridge.sh builds and installs
+  # (runtime-extras/steam-bridge/README.md).
+  vmb="$APP/Contents/Resources/Runtime/lib/steam-bridge"
+  if [ -d "$vmb/wine" ] && ! { [ -x "$vmb/vm/fwsteam-proxy" ] && [ -x "$vmb/vm/fwsteam-send" ] && [ -f "$vmb/vm/ntdll.so" ] \
+       && [ -f "$vmb/vm/fwsteam.exe" ] && [ -f "$vmb/vm/guest/steamclient64.dll" ] && [ -f "$vmb/vm/guest/steamclient.dll" ]; }; then
+    if [ "${REQUIRE_STEAM_VM_BRIDGE:-0}" = "1" ]; then
+      echo "ERROR: the runtime has no Steam bridge across a VM ($RUNTIME_DIR/lib/steam-bridge/vm)"; exit 1
+    fi
+    echo "  ! the runtime has no Steam bridge across a VM: Steam games on a Seemless VM will fail (run scripts/build-steam-bridge.sh build install)"
+  fi
   ok "runtime $(sed -n 's/.*"id": *"\([^"]*\)".*/\1/p' "$RUNTIME_DIR/runtime.json") ($(du -sh "$APP/Contents/Resources/Runtime" | cut -f1))"
 elif [ "${BUNDLE_RUNTIME:-1}" = "required" ]; then
   echo "ERROR: no runtime at $RUNTIME_DIR (scripts/build-finewine.sh runtime)"; exit 1
