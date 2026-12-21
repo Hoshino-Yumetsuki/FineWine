@@ -454,7 +454,7 @@ public struct ShaderListSync {
 
     /// Lists another Mac shared that this prefix does not have, made with the same driver build
     /// (only that one writes the same Metal source), newest first.
-    public struct Offer: Equatable {
+    public struct Offer: Equatable, Sendable {
         public var files: [URL]
         public var fromName: String
         public var newest: Int
