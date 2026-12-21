@@ -122,22 +122,26 @@ There's no DLSS under Vulkan, and FSR Frame Generation made it slower.
 
 ## FineWine standalone (Direct ARM + DXMT, measured)
 
-**Measured on:** MacBook Pro 16", Apple **M1 Pro** (10-core CPU, 16-core GPU), **16 GB** unified memory, macOS 27.2.1, **FineWine 3.5.2** (ARM64 Wine + FEX + DXMT), Arknights: Endfield in DirectX 11 mode, display at 1728×1117 points (3456×2234 physical Retina pixels).
+The behaviour below applies to **any demanding 3D game** running through the standalone **FineWine** app (ARM64 Wine + FEX + DXMT) on 8–16 GB Apple Silicon Macs — especially M1 (Apple7) and M2 (Apple8) chips, which lack Apple9's Dynamic Caching, and thin/fanless MacBook Airs where excess GPU load triggers thermal throttling.
 
-Two things stand out on 16 GB Macs compared with the patched CrossOver + D3DMetal path:
+Two general rules make the largest difference across Unity, Unreal Engine, and other Direct3D 11 titles:
 
-1. **Lower unified-memory footprint:** DXMT uses roughly 3.3–4.1 GB less RAM than D3DMetal on the same machine (~8.1 GB vs. 11.4–12.3 GB), keeping macOS memory-compressor activity around 31–48 MB/s instead of ~174 MB/s.
-2. **Watch High-resolution mode (Retina) on 3D games:** **High-resolution mode** is on by default so desktop apps and launchers stay Mac-sharp. On a Retina display that asks a full-screen 3D game to render at **4× the pixel count** (`3456×2168` on a 16" MacBook Pro). Because the game already fills 100% of the physical pixels, **MetalFX (automatic)** has nothing to upscale, pushing GPU load to 100%, raising temperatures (especially on M1/M2 chips and thin/fanless Macs), and increasing framebuffer memory use.
+1. **Lower unified-memory pressure with DXMT:** Direct3D 11 over DXMT keeps GPU memory allocations significantly lower than D3DMetal, leaving more unified memory for the OS and CPU-side game heaps and keeping macOS VM compressor activity far lower.
+2. **High-resolution mode (Retina) vs. MetalFX:** **High-resolution mode** is on by default so desktop apps and launchers stay Mac-sharp. On a Retina display, however, full-screen 3D games default to the full physical pixel count (**4× as many pixels** — e.g. `3456×2168` on a 16" MacBook Pro). Because the game already renders at 100% of display pixels, **MetalFX (automatic)** stays idle, pinning the GPU at 100%, raising temperatures, and increasing framebuffer memory use.
 
-| Setting (FineWine Direct ARM + DXMT) | Render → display | FPS | `Endfield.exe` footprint (`top`) | Metal HUD GPU mem | Compressor rate |
+**Example measurement** (MacBook Pro 16", Apple **M1 Pro** 10-core CPU / 16-core GPU, **16 GB** unified memory, macOS 27.2.1, **FineWine 3.5.2**, Direct3D 11 in *Arknights: Endfield*, display at 1728×1117 points / 3456×2234 physical pixels):
+
+| Setting (FineWine Direct ARM + DXMT) | Render → display | FPS | Game footprint (`top`) | Metal HUD GPU mem | Compressor rate |
 |---|---|---|---|---|---|
 | **High-resolution mode ON** (default) | `3456×2168` (MetalFX idle) | **34.5 fps** (`29.0 ms`) | 8.7 GB | — (4.2 GB system GPU) | 31.4 MB/s |
 | **High-resolution mode OFF + MetalFX** | `1728×1084 → 3456×2168` (**MetalFX active**) | **60.0 fps** (`16.7 ms`, **+74%**) | **8.1 GB** (**−575 MB**) | **2.79 GB** | 47.7 MB/s |
 
-**How to enable MetalFX upscaling on 16 GB / M1–M3 Macs:**
+*(On the same 16 GB machine, CrossOver + D3DMetal used 11.4–12.3 GB of RAM and ~174 MB/s of VM compression.)*
 
-- **Easiest:** in FineWine → select the game's prefix → **Configuration → Graphics** → turn **High-resolution mode** **off** and click **Apply** (keep **Sharpen lower resolutions with MetalFX (automatic)** on).
-- **Alternative (keep crisp launcher text):** leave **High-resolution mode** on, and lower the resolution inside the game's own graphics menu (for example to ~1728×1080 or 1920×1200) so MetalFX upscales from that lower resolution to the Retina panel.
+**How to enable MetalFX upscaling for any 3D game on Retina / ≤16 GB Macs:**
+
+- **Easiest:** in FineWine → select the prefix → **Configuration → Graphics** → turn **High-resolution mode** **off** and click **Apply** (keep **Sharpen lower resolutions with MetalFX (automatic)** on).
+- **Alternative (keep crisp launcher text):** leave **High-resolution mode** on, and pick a lower resolution inside the game's own graphics menu (for example ~1728×1080 or 1920×1200) so MetalFX upscales from that resolution to the Retina panel.
 
 ## Checking your own machine
 
