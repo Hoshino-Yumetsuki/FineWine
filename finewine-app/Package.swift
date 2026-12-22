@@ -31,6 +31,12 @@ let package = Package(
             dependencies: ["FineWineCore"],
             path: "Tests/FineWineCoreTests",
             swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        .testTarget(
+            name: "FineWineTests",
+            dependencies: ["FineWine"],
+            path: "Tests/FineWineTests",
+            swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]
 )

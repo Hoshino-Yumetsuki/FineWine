@@ -563,6 +563,8 @@ struct ConfigurationTab: View {
             }
 
             if category == .performance {
+            PerformanceReportingCard(prefix: prefix, settings: edited)
+
             Card(title: l10n.tr("config.perf_card"), symbol: "speedometer", footnote: syncNote) {
                 Row(label: l10n.tr("config.sync_label"), detail: l10n.tr("config.sync_detail")) {
                     Picker(l10n.tr("config.sync_label"), selection: $draft.syncMode) {
