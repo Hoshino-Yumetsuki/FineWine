@@ -107,10 +107,11 @@ Written before the fix existed. Several claims were later corrected; [13](13-wor
 | [55](55-native-mac-ui-by-default.md) | Wine's own UI uses native Mac components by default; toggles become escape hatches. | ✅ Committed. |
 | [56](56-runtime-releases-and-upgrades.md) | Runtimes as release assets, downloads in Settings, per-prefix upgrades. | ✅ Committed. |
 | [57](57-main-window-redesign.md) | The main window redesign: Home, plain sidebar, floating toolbar, Spotlight-style panels. | 🔄 Committed; hand checks open. |
-| [58](58-hang-snapshot.md) | Hang snapshot: names the x64 code a frozen program's threads are in (Genshin world-entry freeze). | 🔄 Uncommitted; not yet run on the game. |
+| [58](58-hang-snapshot.md) | Hang snapshot: names the x64 code a frozen program's threads are in (Genshin world-entry freeze). | 🔄 Version 5 named the stuck object in the frozen game; version 6 (finds all objects of a class) not yet run on it. Uncommitted. |
 | [59](59-signing-and-notarization.md) | Developer ID signing of the whole bundle with the hardened runtime, notarization, CI secrets. | 🔄 Uncommitted; signing checked with an Apple Development certificate, notarization untested. |
 | [60](60-about-and-licences.md) | Settings › About: build details, runtime components, and the licences of FineWine and every upstream, bundled offline. | 🔄 Uncommitted; unit-tested, not yet looked at on screen. |
 | [61](61-steam-bridge-exit-thunks.md) | Issue 167: missing ARM64EC exit thunks in the Steam bridge and nine Wine modules when loading Microsoft's Visual C++ libraries. | ✅ Merged in #173. Import lists checked and x64 mixed-runtime probe passed in a fresh prefix. |
+| [62](62-genshin-trail-freeze.md) | Genshin Impact freezes in the open world: a trail effect with an update rate of 0 loops for ever. | ❌ Not fixed. The loop is known; what leaves the rate at 0 is not. |
 
 ## Reference
 

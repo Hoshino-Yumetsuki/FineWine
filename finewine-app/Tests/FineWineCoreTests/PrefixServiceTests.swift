@@ -413,6 +413,24 @@ final class PrefixServiceTests: XCTestCase {
         XCTAssertEqual(try f.service.importDiscoveredPrograms(into: prefix).added, 0)
     }
 
+    /// Older versions saved the null some shortcuts end their strings with. Such a program loads
+    /// without it, and is still recognised as the one its shortcut points at.
+    func testAProgramSavedWithNullsLoadsCleanAndIsNotAddedAgain() throws {
+        let f = Fixture()
+        var prefix = try f.prefixWithGame()
+        let menu = prefix.driveC.appendingPathComponent("ProgramData/Microsoft/Windows/Start Menu/Programs")
+        f.sandbox.write(LinkBuilder.make(target: #"C:\L\launcher.exe"#, workingDirectory: "C:\\L\0", arguments: "--game=hk4e_cn\0"),
+                        to: menu.appendingPathComponent("Genshin.lnk"))
+        let old = Program(name: "Genshin", windowsPath: #"C:\L\launcher.exe"#, arguments: ["--game=hk4e_cn\0"],
+                          workingDirectory: "C:\\L\0", iconPath: "C:\\L\\a.ico\0")
+        let loaded = try JSONDecoder().decode(Program.self, from: JSONEncoder().encode(old))
+        XCTAssertEqual(loaded.arguments, ["--game=hk4e_cn"])
+        XCTAssertEqual(loaded.workingDirectory, #"C:\L"#)
+        XCTAssertEqual(loaded.iconPath, #"C:\L\a.ico"#)
+        prefix.metadata.programs.append(loaded)
+        XCTAssertEqual(try f.service.importDiscoveredPrograms(into: prefix).added, 0)
+    }
+
     func testShortcutLifecycle() throws {
         let f = Fixture()
         var prefix = try f.prefixWithGame()

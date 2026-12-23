@@ -20,6 +20,19 @@ final class ShellLinkTests: XCTestCase {
         XCTAssertEqual(link.workingDirectory, "")
     }
 
+    /// As miHoYo Launcher's installer writes them: the count includes the terminating null.
+    func testStringsEndAtANullCountedInTheirLength() throws {
+        for unicode in [true, false] {
+            let data = LinkBuilder.make(target: #"C:\a.exe"#, name: "n\0", workingDirectory: "C:\\Dir\0",
+                                        arguments: "--game=hk4e_cn\0", icon: "C:\\a.ico\0", unicode: unicode)
+            let link = try XCTUnwrap(ShellLink(data: data))
+            XCTAssertEqual(link.description, "n")
+            XCTAssertEqual(link.workingDirectory, #"C:\Dir"#)
+            XCTAssertEqual(link.arguments, "--game=hk4e_cn")
+            XCTAssertEqual(link.iconLocation, #"C:\a.ico"#)
+        }
+    }
+
     func testPrefersTheUnicodePathWhenPresent() throws {
         let data = LinkBuilder.make(target: #"C:\ゲーム\起動.exe"#, unicodeLinkInfo: true)
         XCTAssertEqual(try XCTUnwrap(ShellLink(data: data)).target, #"C:\ゲーム\起動.exe"#)

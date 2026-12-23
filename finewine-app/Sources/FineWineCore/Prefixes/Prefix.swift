@@ -43,20 +43,29 @@ public struct Program: Codable, Equatable, Identifiable, Sendable {
         self.shortcutPath = shortcutPath
     }
 
-    // Decoded field by field so a program saved by an older FineWine still loads.
+    // Decoded field by field so a program saved by an older FineWine still loads. Older versions
+    // kept the null character some shortcuts end their strings with: it is dropped here, or the
+    // next scan would not recognise the program and would add it again.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(UUID.self, forKey: .id)
         name = try c.decode(String.self, forKey: .name)
         windowsPath = try c.decode(String.self, forKey: .windowsPath)
-        arguments = try c.decodeIfPresent([String].self, forKey: .arguments) ?? []
-        workingDirectory = try c.decodeIfPresent(String.self, forKey: .workingDirectory) ?? ""
+        arguments = Self.upToNull(try c.decodeIfPresent([String].self, forKey: .arguments) ?? [])
+        workingDirectory = (try c.decodeIfPresent(String.self, forKey: .workingDirectory) ?? "").upToNull
         environment = try c.decodeIfPresent([EnvironmentVariable].self, forKey: .environment) ?? []
         shortcutPath = try c.decodeIfPresent(String.self, forKey: .shortcutPath)
-        iconPath = try c.decodeIfPresent(String.self, forKey: .iconPath)
+        iconPath = try c.decodeIfPresent(String.self, forKey: .iconPath)?.upToNull
         openGLThroughDirect3D9 = try c.decodeIfPresent(Bool.self, forKey: .openGLThroughDirect3D9) ?? false
         runnerKey = try? c.decodeIfPresent(String.self, forKey: .runnerKey)
         isCommand = try c.decodeIfPresent(Bool.self, forKey: .isCommand) ?? false
+    }
+
+    /// Arguments split from a command line that had a null in it: those before the null.
+    private static func upToNull(_ arguments: [String]) -> [String] {
+        guard let last = arguments.firstIndex(where: { $0.unicodeScalars.contains("\0") }) else { return arguments }
+        let rest = arguments[last].upToNull
+        return Array(arguments[..<last]) + (rest.isEmpty ? [] : [rest])
     }
 }
 

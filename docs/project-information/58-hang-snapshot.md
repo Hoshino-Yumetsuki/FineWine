@@ -1,8 +1,12 @@
 # 58 — Hang snapshot: naming the code a frozen x64 program spins in
 
+> **Status (2026-12-23).** Version 5 also names the object a loop is stuck on (`--names`), and has done so on
+> the frozen game: `MonoAdvancedTrail`. What is known about that freeze is now in
+> [62](62-genshin-trail-freeze.md); the section below is the working log up to that capture.
+>
 > **Status (2026-12-13).** Tool, build hook, capture script and runtime check written; checked
-> against a test program (`tests/runtime/hang-target.c`), MSync on and off. Not yet run on the
-> frozen Genshin Impact it was made for. Uncommitted.
+> against a test program (`tests/runtime/hang-target.c`), MSync on and off. It had not
+> yet run on the frozen Genshin Impact it was made for (it has since).
 
 ## Why
 
@@ -103,6 +107,40 @@ To disassemble a function: put its hex into `.byte` lines of an assembler file, 
 `x86_64-w64-mingw32-clang -c`, and run `llvm-objdump -d --adjust-vma=<offset>` on the object
 (`build/llvm-mingw/bin`).
 
+**Version 6** (2026-12-23), after a snapshot of the normal game had no trail to start from, finds things no busy
+thread has in hand:
+
+- `--objects NAME@OFF[:LEN]` searches the program's own memory for the class called NAME, then for every
+  object that starts with a pointer to it, and shows LEN bytes of each (256 by default). OFF is where the class
+  keeps its name; `--names` shows it (`rbx+0,f0` means `@0xf0`). `@*OFF` is for a class with a pointer to its
+  name, which is IL2CPP as Unity ships it (`@*0x10`; not tried on such a game). A search ends after a
+  minute, and the report says so if it did not get through.
+- `--code SPEC:LEN` writes out every function in LEN bytes of code: a class's methods usually lie together.
+- Up to 384 functions are written out instead of 256, which the snapshot of the normal game had used up.
+- Text that starts with `=` or holds a path under `Users` is left out too: a leftover piece of an
+  environment variable got past the check for `NAME=value`.
+
+Checked 2026-12-23 with the runtime script's own condition, MSync on and off; it fails when the text filter is
+taken out. A test program with 6 GB in use was searched in about 3 s per pass (on a Mac with 64 GB). The full runtime test suite has
+not been run with it, nor has the version been used on Genshin.
+
+**Version 5** (2026-12-22) adds `--names SPEC`: it finds the function at SPEC in a busy thread's stack
+and follows the pointers in the registers kept for it, up to 5 levels, printing the text it finds with
+the path to it. Engines keep an object's name and its class's that way. Environment variables are
+left out, since a report is sent to other people. The check looks for a name in ASCII and one in
+UTF-16 behind the loop's object.
+
+**Version 4** (2026-12-22), after the version 3 Genshin snapshot left out the function with the
+loop. Callers used to come only from the stack scan, whose two nearest addresses were left over
+from earlier calls (`+0x4d37b3`, `+0xbf14fb2`), so the real caller's code was not written out.
+
+- Every sample of a busy thread is **unwound** through the `.pdata` tables, using the stack copied
+  while the thread was stopped. It lists up to 24 real callers. The nearest four also have the
+  registers kept for them (rbx, rbp, rsi, rdi, r12-15, xmm6-15): a loop's own variables are there.
+- The code of the six nearest callers is written out. The scan's two nearest are used only when a
+  sample cannot be unwound (stopped in an epilogue, or in ARM64EC code). Scanned stacks are still shown.
+- A function that ends by jumping to another (`jmp rel32`) has that one written out too.
+
 ## Running it
 
 `scripts/capture-hang.sh` (a tester can run it while the program is frozen):
@@ -173,6 +211,66 @@ automatic); Collect Logs picks them up as before. The runtime's `source` stamp n
 target (report "FineWine hang snapshot 3", xmm lines, `hang_report` as a callee). Until a release
 has it, testers can use `build/hang-snapshot-tester/FineWine-hang-snapshot.zip` (tool, script,
 README with the command).
+
+Version 4: `hang_spin`'s frame now holds old return addresses (`hang_leftovers`), and `hang_middle`
+keeps 4321.5 in an SSE register. The check wants `hang_middle` with that value and `hang_outer` as
+the unwound callers. Passed with MSync on and off (2026-12-22); version 3 lists `hang_leftovers`
+as the nearest caller there. Version 5 has since run on Genshin, normal and frozen (2026-12-23).
+
+## The Genshin freeze: what is known (2026-12-22)
+
+> Newer and complete: [62](62-genshin-trail-freeze.md). It corrects the count of patch switches below, and
+> names the component.
+
+From a version 3 snapshot (nightly-1469f5b, runtime patches to 0166, MSync, DXMT, 2026-12-21):
+
+- The scene finished loading at 22:45:00.05, the game's log stops at 22:45:04.25, and the snapshot
+  is from 22:45:45. The main thread is at 100% in the game's code.
+- It is inside `YuanShen.exe+0xda039f0(this, dt)`, which ages and moves a trail of 26 points at
+  world position (1737, 206.6, 9794). **`dt` is 0** in every sample taken in that function.
+- Its caller (return address `YuanShen.exe+0xda05596`, at rsp+0x258) holds 0.0271058 in xmm6. The
+  object's `+0xa8` has the same value and never changes over 20 samples. That fits the loop version 2 showed:
+  `while (acc >= GetStep()) { acc -= GetStep(); Simulate(GetStep()); }` with a step of 0.
+- The input method is not what it waits for: the Mac main thread is idle in its event loop, the
+  "did not answer within 250 ms" line of patch 0140 is not in the log, and the game thread is not
+  in a system call. The snapshot does not record input.
+- **Why the step is 0 (2026-12-23 07:13 capture, version 4).** Same loop: its frame is
+  a caller in 18 of the 20 samples (the other 2 were in FEX's own code). The caller is `YuanShen.exe+0xda054d0`, the component's per-frame update:
+  `acc += deltaTime; if (acc > 1) reset; else while (acc >= Step()) { acc -= Step(); Simulate(Step()); }`.
+  `Step()` is `+0xda013b0`: `rate = *(uint32 *)(this + 0x40); return rate ? 1.0f / rate : 0;`. The rate
+  in the object is **0** (in the 22:45 capture too), so the step is rightly 0, and with a rate of 0 this
+  loop cannot end on any machine. FEX's arithmetic here is right. What is wrong is the rate, or
+  that this component runs at all.
+- The rate is not written by any code in the report. `+0xda010b0` (reset) sets `+0xe0` to
+  1 / the target frame rate, which is right (1/60). It is not a display refresh rate of 0 from us:
+  winemac turns 0 into 60. All 20 of the game's own patch switches in the report (`cmp byte [flag], 1`, then a jump
+  to replacement code) are off, `+0xda054d0`'s included. Whether they are on in a healthy game is
+  not known; if the game normally replaces this function, that would explain why it does not freeze on
+  Windows. That is a guess.
+- The next capture asks for the component's name with `--names` (version 5).
+- What sets it off, from the tester (2026-12-22, second round): W, A, S or D freezes it; so does Esc,
+  so does a controller, and so does switching to the desktop or another full-screen window. Turning the
+  camera, left-click attacks and right-click sprinting all work. So it is **not** character movement
+  (sprinting moves the character), as first thought, and not the Mac keyboard path alone (a controller
+  does not use it). What these have in common is not known, nor whether they all end in the same loop:
+  only one frozen Genshin has been captured. The next captures are one per trigger.
+- Third round (2026-12-22): every key freezes it except Command. Wine passes Command on as Alt, so one
+  real key press does not freeze it; the mouse is fine, and this time the controller was fine too.
+- Three captures of 2026-12-23 (06:50, 06:52, 07:00) are empty (header only). `capture-hang.sh` read the sync mode with
+  `plutil`, which refuses a whole file over one `\u0000`; this prefix's `finewine.json` has them at the
+  end of program folders and arguments. The script then assumed `standard`, and a tool without MSync
+  cannot join an MSync server. It now takes them out first, stops if the mode cannot be read, and puts
+  Wine's own errors in the report. It also finds prefixes on external drives and in custom folders.
+- The object also holds 1/60 at `+0xe0`, 30 at `+0xe4` and 60 at `+0xe8`, which look like the effect's
+  own rate settings. They are not 0. If the step is worked out from them, it becomes 0 on the way. None of
+  the trail functions in the report reads them, so this is a guess until the getter's code is seen.
+
+Still open: **why the step is 0**. The function around `+0xda05596` and the getter it calls are not in
+the report. Version 4 writes them out by itself; version 3 does with `--code YuanShen.exe+0xda05596`
+(that offset is for this build of the game).
+
+The second capture of that day (`PetitPlanet.exe`) is not a freeze: its main thread was stopped in
+different places and its render threads were working.
 
 ## What the Genshin snapshot should answer
 

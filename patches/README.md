@@ -51,7 +51,7 @@ directory. Details and authorship: [Licence and provenance](#licence-and-provena
 | `ARM` | 17 (`stage1-macos` 7, `stage2-dwproton/ace-core` 6, `misc` 4) + `winemac-shim/fwalpha.m` | Wine 11.21 | `scripts/build-wine-arm.sh apply` | Patcher, ARM; also the base of FineWine's runtime |
 | `runtime` | 160 | Wine 12.0-rc1, after `ARM` | `scripts/build-finewine-runtime.sh apply` | FineWine |
 | `fex` | 23 | FEX-2612 | `scripts/build-fex.sh` | FineWine |
-| `dxmt` | 21 + meson cross file | DXMT (`DXMT_COMMIT`) | `scripts/build-dxmt.sh` | FineWine |
+| `dxmt` | 24 + meson cross file | DXMT (`DXMT_COMMIT`) | `scripts/build-dxmt.sh` | FineWine |
 | `dxvk` | 3 | DXVK 1.10.3 from CrossOver's source archive | `scripts/build-dxvk.sh` | FineWine |
 | `gldirect` | 1 | GLDirect (`GLDIRECT_COMMIT`) | `scripts/build-gldirect.sh` | FineWine |
 | `mtld3d` | 3 | mtld3d v0.18.0 | `scripts/build-mtld3d.sh build` | FineWine |
@@ -1544,6 +1544,7 @@ order (two patches share the number `0009`). The DLLs are built for ARM64EC with
 | `0019` | the shared overlay header has the pipeline counters | FineWine |
 | `0020` | count Metal views per window (white screen on swap chain recreation) | contributed (pull request 144, issue 82) |
 | `0021` | unified-memory VRAM budget without double-counting, reacting to macOS memory pressure | FineWine |
+| `0024` | a display's colour gamut is kept until the display or its profile changes | FineWine |
 
 - `0001-dxgi-hand-direct3d-12-swap-chains-to-wine-s-dxgi.patch` is the DXMT half of runtime
   patch 0007: DXMT's DXGI forwards swap chain creation for a Direct3D 12 command queue to
@@ -1659,6 +1660,14 @@ order (two patches share the number `0009`). The DLLs are built for ARM64EC with
   Corrupt/incompatible chunks and stale `.tmp` files are removed on startup, and oldest chunks are
   pruned beyond `FW_DXMT_PIPELINE_ARCHIVE_MAX_FILES` (default 128) or
   `FW_DXMT_PIPELINE_ARCHIVE_MAX_MB` (default 2048).
+- `0024-winemetal-the-display-s-colour-gamut-is-kept-until-it-changes.patch`: DXMT had macOS
+  rebuild the display's ColorSync profile, a round trip to a system service, for every DXGI
+  output it made, and each `EnumOutputs` and `GetContainingOutput` makes one: 12% of the game
+  thread in a sample of Petit Planet (Unity). `winemetal_unix.c` now keeps the colours per
+  display until macOS reports a display or colour space change; the EDR values are still read
+  every time. One output request went from about 340 us to 12 us. Tests:
+  `tests/runtime/dxgi-output-gamut.c`, and `tests/runtime/display-profile-change.m` beside it for
+  the changes (run by hand: it adds a virtual display for a few seconds).
 - `build-arm64ec-finewine.txt` is the meson cross file `scripts/build-dxmt.sh` builds DXMT with.
   It is DXMT's own ARM64EC cross file plus one linker flag (see the comment in the file).
 

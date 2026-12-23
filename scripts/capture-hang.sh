@@ -11,11 +11,15 @@
 #
 #   scripts/capture-hang.sh [--prefix <folder or name>] [--process <name.exe or Windows pid>]
 #                           [--samples N] [--interval MS] [--out <file>]
-#                           [--code SPEC]... [--mem SPEC[:LEN]]...
+#                           [--code SPEC[:LEN]]... [--mem SPEC[:LEN]]... [--names SPEC]...
+#                           [--objects NAME@[*]OFF[:LEN]]...
 #
 # --code and --mem go to the tool as they are (version 3): --code writes out the function at
 # SPEC and what it calls, --mem reads memory at SPEC after each sample. SPEC is module+0xOFF,
 # module!export or 0xADDRESS, then ",OFF" steps that follow pointers (see hang-snapshot.c).
+# --names (version 5) prints the text reachable from the registers of the function at SPEC.
+# --objects (version 6) shows every object of a class by its name, and --code SPEC:LEN every
+# function in LEN bytes of code; searching a big game's memory can take a few minutes.
 #
 # Without --prefix it uses the FineWine prefix whose Wine server is running (it asks if there
 # are several). Without --process it picks the program with the most threads that is not one of
@@ -35,8 +39,8 @@ while [ $# -gt 0 ]; do
     --samples) SAMPLES="${2:?}"; shift 2 ;;
     --interval) INTERVAL="${2:?}"; shift 2 ;;
     --out) OUT="${2:?}"; shift 2 ;;
-    --code|--mem) EXTRA+=("$1" "${2:?}"); shift 2 ;;
-    -h|--help) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --code|--mem|--names|--objects) EXTRA+=("$1" "${2:?}"); shift 2 ;;
+    -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "capture-hang: unknown argument $1 (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -51,35 +55,48 @@ server_dir_for() {
   printf '%s/server-%x-%x' "$SERVER_ROOT" ${s% *} ${s#* }
 }
 
-# Every FineWine prefix: the app's folder, and <drive>/FineWine/Prefixes on drives it knows.
+# Every folder that holds prefixes: the app's own, FineWine/Prefixes on each mounted drive, and
+# the drives and custom folders in the app's list (PrefixDrives.swift). plutil reads the list:
+# not every Mac has Python.
+list_prefix_folders() {
+  local list="$SUPPORT/prefix-drives.json" v i value
+  echo "$SUPPORT/Prefixes"
+  for v in /Volumes/*/; do echo "${v%/}/FineWine/Prefixes"; done
+  [ -f "$list" ] || return 0
+  i=0
+  while value="$(plutil -extract "drives.$i.lastMountPath" raw -o - "$list" 2>/dev/null)"; do
+    echo "$value/FineWine/Prefixes"; i=$((i + 1))
+  done
+  i=0
+  while value="$(plutil -extract "customFolders.$i" raw -o - "$list" 2>/dev/null)"; do
+    # saved as a URL: file:///Users/me/My%20Games/
+    value="${value#file://}"; value="${value%/}"
+    printf '%b\n' "${value//%/\\x}"; i=$((i + 1))
+  done
+}
+
 list_prefixes() {
-  local d
-  for d in "$SUPPORT/Prefixes"/*/; do [ -f "$d/finewine.json" ] && echo "${d%/}"; done
-  if [ -f "$SUPPORT/prefix-drives.json" ]; then
-    /usr/bin/python3 -I -c 'import json,sys
-for d in json.load(open(sys.argv[1])).get("drives", []):
-    p = d.get("path") if isinstance(d, dict) else d
-    if p: print(p)' "$SUPPORT/prefix-drives.json" 2>/dev/null | while read -r drive; do
-      for d in "$drive/FineWine/Prefixes"/*/; do [ -f "$d/finewine.json" ] && echo "${d%/}"; done
-    done
-  fi
+  local folder d
+  list_prefix_folders | sort -u | while IFS= read -r folder; do
+    for d in "$folder"/*/; do [ -f "$d/finewine.json" ] && echo "${d%/}"; done
+  done
 }
 
 PREFIX=""
 if [ -n "$PREFIX_ARG" ]; then
   if [ -d "$PREFIX_ARG" ]; then PREFIX="$(cd "$PREFIX_ARG" && pwd)"
   else
-    while read -r p; do
+    while IFS= read -r p; do
       case "$(basename "$p")" in "$PREFIX_ARG"*) PREFIX="$p"; break ;; esac
     done < <(list_prefixes)
     [ -n "$PREFIX" ] || die "no FineWine prefix called $PREFIX_ARG"
   fi
 else
   live=()
-  while read -r p; do
+  while IFS= read -r p; do
     sd="$(server_dir_for "$p")" && [ -S "$sd/socket" ] && live+=("$p")
   done < <(list_prefixes)
-  [ ${#live[@]} -gt 0 ] || die "no FineWine prefix has a running Wine server: is the program still running? (or pass --prefix)"
+  [ ${#live[@]} -gt 0 ] || die "no FineWine prefix has a running Wine server: is the program still running? (or pass --prefix and the prefix folder)"
   if [ ${#live[@]} -eq 1 ]; then PREFIX="${live[0]}"
   else
     echo "Several prefixes are running:"
@@ -111,7 +128,10 @@ TOOL="${HANG_SNAPSHOT_EXE:-}"
 [ -f "$TOOL" ] || die "this runtime has no hang snapshot (scripts/build-hang-snapshot.sh), and there is no finewine-hang-snapshot.exe beside this script"
 
 # The sync mode is a server setting: use the one the prefix's programs were started with.
-SYNC="$(plutil -extract settings.syncMode raw "$PREFIX/finewine.json" 2>/dev/null || echo standard)"
+# The tool must use the same sync mode as the running server, or it cannot join it. plutil refuses a
+# whole file over one \u0000 in a program's name or version, so those are taken out first.
+SYNC="$(sed 's/\\u0000//g' "$PREFIX/finewine.json" | plutil -extract settings.syncMode raw -o - - 2>/dev/null)" \
+  || die "cannot read the sync mode from $PREFIX/finewine.json"
 export WINEPREFIX="$PREFIX" WINEDEBUG=-all
 if [ "$SYNC" = msync ]; then export WINEMSYNC=1; else unset WINEMSYNC; fi
 
@@ -119,13 +139,14 @@ if [ "$SYNC" = msync ]; then export WINEMSYNC=1; else unset WINEMSYNC; fi
 echo "Prefix:  $PREFIX"
 echo "Runtime: $RT"
 echo "Taking $SAMPLES samples of ${PROCESS#--} ..."
+case " ${EXTRA[*]-} " in *" --objects "*) echo "Then searching its memory: this can take a few minutes." ;; esac
 {
   echo "capture-hang: prefix $(basename "$PREFIX"), runtime $RT, sync $SYNC"
   [ -f "$RT/runtime.json" ] && echo "runtime.json: $(tr -d '\n' < "$RT/runtime.json" | cut -c1-400)"
   echo
 } > "$OUT"
 # ${EXTRA[@]+...}: bash 3.2 calls an empty array unbound under set -u
-"$RT/bin/wine" "$TOOL" --samples "$SAMPLES" --interval "$INTERVAL" ${EXTRA[@]+"${EXTRA[@]}"} "$PROCESS" </dev/null 2>/dev/null \
+"$RT/bin/wine" "$TOOL" --samples "$SAMPLES" --interval "$INTERVAL" ${EXTRA[@]+"${EXTRA[@]}"} "$PROCESS" </dev/null 2>>"$OUT" \
   | tr -d '\r' >> "$OUT"
 status=${PIPESTATUS[0]}
 if [ "$status" -ne 0 ]; then

@@ -73,7 +73,8 @@ public struct ShellLink: Equatable, Sendable {
             offset += size
         }
 
-        // StringData: counted strings, present in this order when their flag is set.
+        // StringData: counted strings, present in this order when their flag is set. Some
+        // installers (miHoYo Launcher's) count the terminating null too; Windows stops at it.
         func readString() -> String? {
             guard let count = u16(offset) else { return nil }
             offset += 2
@@ -82,11 +83,11 @@ public struct ShellLink: Equatable, Sendable {
                 var units: [UInt16] = []
                 for i in 0..<count { units.append(UInt16(u16(offset + i * 2) ?? 0)) }
                 offset += count * 2
-                return String(decoding: units, as: UTF16.self)
+                return String(decoding: units, as: UTF16.self).upToNull
             }
             guard offset + count <= bytes.count else { return nil }
             defer { offset += count }
-            return String(bytes: bytes[offset..<offset + count], encoding: .windowsCP1252)
+            return String(bytes: bytes[offset..<offset + count], encoding: .windowsCP1252)?.upToNull
         }
         var strings: [Int: String] = [:]
         for bit in [0x04, 0x08, 0x10, 0x20, 0x40] where flags & bit != 0 {
@@ -100,6 +101,14 @@ public struct ShellLink: Equatable, Sendable {
         self.workingDirectory = strings[0x10] ?? ""
         self.arguments = strings[0x20] ?? ""
         self.iconLocation = strings[0x40] ?? ""
+    }
+}
+
+extension String {
+    /// The text before the first null character, which is where Windows ends a string.
+    var upToNull: String {
+        guard let end = unicodeScalars.firstIndex(of: "\0") else { return self }
+        return String(unicodeScalars[..<end])
     }
 }
 

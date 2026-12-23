@@ -1,0 +1,150 @@
+winemetal: keep a display's colour gamut until the display or its profile changes
+
+WMTGetDisplayDescription had macOS build the display's ColorSync profile on every call
+(ColorSyncProfileCreateWithDisplayID), which asks a system service over XPC and unpacks
+property lists each time. DXMT calls it whenever a DXGI output is made, and every
+EnumOutputs and GetContainingOutput makes a new one. In a sample of Petit Planet (Unity,
+M5, macOS 27.3) it took 64 of the game thread's 538 samples, 12%. The sample does not name
+the caller; DXGI is what fits, since the other one, NVAPI's HDR calls, does not appear in any
+of five Unity engines looked at, and all five use IDXGIOutput6.
+
+The colours are now kept per display. A cached value counts only for the generation it was
+read in, and a new generation starts when macOS reports a display reconfiguration
+(CGDisplayRegisterReconfigurationCallback) or AppKit a new colour space or screen
+parameters. ColorSync's own kColorSyncDisplayDeviceProfilesNotification was tried first and
+is not delivered on macOS 27.3. The EDR values are still read from NSScreen every time,
+because they follow the brightness. ColorSync is asked without the lock held, and a failure
+to get any profile is not kept.
+
+Tested on macOS 27.3 with tests/runtime/dxgi-output-gamut.c, x64:
+- EnumOutputs + GetDesc1 repeated 500 times: 338 and 342 us each before, 12 us after, with
+  the same colours; no ColorSyncProfileCreateWithDisplayID in a sample of the repeats
+- eight threads at once: always the same colours
+- tests/runtime/display-profile-change.m: a display that is added, given another profile,
+  given its own back, and removed is noticed at each step, as before the change
+
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -3119,18 +3119,104 @@ GetNSScreenForDisplayID(CGDirectDisplayID display_id) {
+   return nil;
+ }
+ 
++/* FineWine: the colour gamut of each display, kept until a display or a profile changes.
++ *
++ * ColorSyncProfileCreateWithDisplayID asks a system service about the display each time, and a
++ * DXGI output is made anew by every EnumOutputs and GetContainingOutput, which some games call
++ * every frame. An entry counts only while its generation is the current one; the callbacks
++ * below, which macOS runs on the main thread, just start a new generation. The generation is
++ * read before ColorSync is asked, so a change during the question leaves the answer stale. */
++struct fw_display_gamut {
++  CGDirectDisplayID display_id;
++  uint64_t generation; /* 0: unused */
++  struct WMTDisplayDescription desc; /* only the colours; the EDR values are asked for each time */
++};
++
++static struct fw_display_gamut fw_gamuts[8];
++static unsigned fw_gamut_next;
++static pthread_mutex_t fw_gamut_lock = PTHREAD_MUTEX_INITIALIZER;
++static _Atomic uint64_t fw_gamut_generation = 1;
++
++static void
++fw_gamut_display_changed(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *user) {
++  atomic_fetch_add(&fw_gamut_generation, 1);
++}
++
++/* A new profile is heard of from AppKit: ColorSync's own notification for it
++ * (kColorSyncDisplayDeviceProfilesNotification) is not delivered on macOS 27. Wine's Mac driver
++ * runs the NSApplication these come from. */
++static void
++fw_gamut_watch_changes(void) {
++  static dispatch_once_t once;
++  dispatch_once(&once, ^{
++    @autoreleasepool {
++    CGDisplayRegisterReconfigurationCallback(fw_gamut_display_changed, NULL);
++    for (NSNotificationName name in
++         @[ NSScreenColorSpaceDidChangeNotification, NSApplicationDidChangeScreenParametersNotification ])
++      [[NSNotificationCenter defaultCenter] addObserverForName:name
++                                                        object:nil
++                                                         queue:nil
++                                                    usingBlock:^(NSNotification *note) {
++                                                      atomic_fetch_add(&fw_gamut_generation, 1);
++                                                    }];
++    }
++  });
++}
++
++static void
++fw_get_display_gamut(CGDirectDisplayID display_id, struct WMTDisplayDescription *desc_out) {
++  const unsigned count = sizeof(fw_gamuts) / sizeof(fw_gamuts[0]);
++  fw_gamut_watch_changes();
++  uint64_t generation = atomic_load(&fw_gamut_generation);
++
++  pthread_mutex_lock(&fw_gamut_lock);
++  for (unsigned i = 0; i < count; i++) {
++    if (fw_gamuts[i].generation == generation && fw_gamuts[i].display_id == display_id) {
++      *desc_out = fw_gamuts[i].desc;
++      pthread_mutex_unlock(&fw_gamut_lock);
++      return;
++    }
++  }
++  pthread_mutex_unlock(&fw_gamut_lock);
++
++  /* ColorSync is asked without the lock: it waits for another process. */
++  struct fw_display_gamut gamut = {.display_id = display_id, .generation = generation};
++  ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
++  if (!profile || !GetDisplayColorGamut(profile, &gamut.desc)) {
++    ColorSyncProfileRef fallback = ColorSyncProfileCreateWithName(kColorSyncGenericRGBProfile);
++    if (fallback) {
++      GetDisplayColorGamut(fallback, &gamut.desc);
++      CFRelease(fallback);
++    }
++  }
++
++  *desc_out = gamut.desc;
++
++  /* No profile at all may be a passing failure, so that answer is not kept. */
++  if (!profile)
++    return;
++  CFRelease(profile);
++
++  pthread_mutex_lock(&fw_gamut_lock);
++  unsigned slot = count;
++  for (unsigned i = 0; i < count && slot == count; i++) {
++    if (fw_gamuts[i].generation && fw_gamuts[i].display_id == display_id)
++      slot = i;
++  }
++  if (slot == count)
++    slot = fw_gamut_next++ % count;
++  if (fw_gamuts[slot].display_id != display_id || fw_gamuts[slot].generation <= generation)
++    fw_gamuts[slot] = gamut;
++  pthread_mutex_unlock(&fw_gamut_lock);
++}
++
+ static NTSTATUS
+ _WMTGetDisplayDescription(void *obj) {
+   struct unixcall_generic_obj_ptr_noret *params = obj;
+   CGDirectDisplayID display_id = params->handle;
+   struct WMTDisplayDescription *desc_out = WMT_HOSTPTR(params->arg.ptr);
+-  ColorSyncProfileRef profile = ColorSyncProfileCreateWithDisplayID(display_id);
+-  ColorSyncProfileRef fallback = NULL;
+-  if (!profile || !GetDisplayColorGamut(profile, desc_out)) {
+-    fallback = ColorSyncProfileCreateWithName(kColorSyncGenericRGBProfile);
+-    if (fallback)
+-      GetDisplayColorGamut(fallback, desc_out);
+-  }
++  fw_get_display_gamut(display_id, desc_out);
++  /* The EDR values follow the screen's brightness, so they are always asked for. */
+   @autoreleasepool {
+   NSScreen *screen = GetNSScreenForDisplayID(display_id);
+   if (screen) {
+@@ -3145,10 +3231,6 @@ _WMTGetDisplayDescription(void *obj) {
+     desc_out->maximum_potential_edr_color_component_value = 1.0;
+   }
+   }
+-  if (profile)
+-    CFRelease(profile);
+-  if (fallback)
+-    CFRelease(fallback);
+   return STATUS_SUCCESS;
+ }
+ 

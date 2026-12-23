@@ -297,13 +297,21 @@ else
   # Version 3: each sample's SSE registers (the loop keeps 1234.5 in one across a call), the
   # functions the loop calls even when no sample lands in them (hang_report, on a branch never
   # taken), and memory asked for with --mem through an exported pointer.
+  # Version 4: the callers come from unwinding. hang_spin's frame holds old return addresses
+  # (hang_leftovers) that a scan finds first; the caller after hang_spin must still be hang_middle,
+  # with the 4321.5 it keeps in an SSE register, then hang_outer (one further out in a sample
+  # taken in hang_step).
+  # Version 5: --names finds the names of the loop's object through its pointers.
+  # Version 6: --objects finds every object of two classes nothing in the loop refers to, with their
+  # rates, and --code with a length writes out functions that lie next to each other. Pieces of
+  # environment variables and paths in the user's folder (HangLeftover) stay out of the report.
   SNAPSHOT="$RT/lib/finewine/hang-snapshot/x86_64-windows/finewine-hang-snapshot.exe"
   if [ ! -f "$SNAPSHOT" ]; then
     echo "  - hang snapshot check skipped: not in this runtime (scripts/build-hang-snapshot.sh)"
   elif "$MINGW" -O1 -o "$WORK/hang-target.exe" "$REPO/tests/runtime/hang-target.c" >"$WORK/hang-target-build.log" 2>&1; then
     ( "$RT/bin/wine" "$WORK/hang-target.exe" </dev/null >"$WORK/hang-target.out" 2>/dev/null & )
     for _ in $(seq 1 100); do grep -q spinning "$WORK/hang-target.out" 2>/dev/null && break; sleep 0.2; done
-    "$RT/bin/wine" "$SNAPSHOT" --samples 10 --interval 50 --mem 'hang-target.exe!hang_state_ptr,0:32' hang-target.exe </dev/null 2>/dev/null | tr -d '\r' >"$WORK/hang-snapshot.txt"
+    "$RT/bin/wine" "$SNAPSHOT" --samples 10 --interval 50 --mem 'hang-target.exe!hang_state_ptr,0:32' --names 'hang-target.exe!hang_spin' --code 'hang-target.exe!hang_make:0x80' --objects HangTrail@0x30:24 --objects 'HangRibbon@*0:24' hang-target.exe </dev/null 2>/dev/null | tr -d '\r' >"$WORK/hang-snapshot.txt"
     "$RT/bin/wine" taskkill /f /im hang-target.exe >/dev/null 2>&1
     busy="$(sed -n '/^==== threads that look busy/,/^==== threads that could not/p' "$WORK/hang-snapshot.txt")"
     nbusy="$(printf '%s\n' "$busy" | grep -c '^-- thread ' || true)"
@@ -314,11 +322,22 @@ else
        && printf '%s\n' "$busy" | grep -q '48414e4753544154' \
        && printf '%s\n' "$busy" | grep -q '^     mxcsr [0-9a-f]\{8\} (round ' \
        && printf '%s\n' "$busy" | grep -q '^     xmm[0-9]* .* floats 1234.5 ' \
+       && printf '%s\n' "$busy" | grep -q '^      ret hang-target.exe+0x[0-9a-f]* (hang_leftovers+' \
+       && printf '%s\n' "$busy" | grep -A8 '^      #[12] hang-target.exe+0x[0-9a-f]* (hang_middle+' | grep -q '^         xmm[0-9]* *floats 4321.5 ' \
+       && printf '%s\n' "$busy" | grep -q '^      #[23] hang-target.exe+0x[0-9a-f]* (hang_outer+' \
        && grep -q '^-- hang-target.exe+0x[0-9a-f]* (hang_report+0x0), .*called by hang-target.exe+0x[0-9a-f]* (hang_spin+0x0)' "$WORK/hang-snapshot.txt" \
        && sed -n '/^==== memory asked for/,/^==== threads waiting/p' "$WORK/hang-snapshot.txt" | grep -q '^      +010 as floats: 0.5 0 1234.5' \
+       && ! sed -n '/^==== text reachable/,/^==== threads waiting/p' "$WORK/hang-snapshot.txt" | grep -q 'USER=\|HOME=\|PATH=\|HangLeftover\|  =' \
+       && grep -q '^      r[a-z0-9]*+[0-9a-f,]*  HangEffectName$' "$WORK/hang-snapshot.txt" \
+       && grep -q '^      r[a-z0-9]*+[0-9a-f,]*  HangEffectTitle$' "$WORK/hang-snapshot.txt" \
+       && [ "$(sed -n '/^-- HangTrail,/,/^-- HangRibbon,/p' "$WORK/hang-snapshot.txt" | sed -n 's/^      +000 .* \([0-9a-f]\{8\}\)484d524b$/\1/p' | sort | tr '\n' ' ')" = "00000000 1e000000 3c000000 " ] \
+       && [ "$(sed -n '/^-- HangRibbon,/,/^==== threads waiting/p' "$WORK/hang-snapshot.txt" | grep -c '^      +000 .* 67452301484d524b$')" = 1 ] \
+       && ! grep -q 'THERE CAN BE MORE' "$WORK/hang-snapshot.txt" \
+       && grep -q '^-- hang-target.exe+0x[0-9a-f]* (hang_make+0x0), .*asked for with --code' "$WORK/hang-snapshot.txt" \
+       && grep -q '^   hang-target.exe+0x[0-9a-f]* [0-9a-f]*c7411067452301c3' "$WORK/hang-snapshot.txt" \
        && grep -q '^-- hang-target.exe+0x[0-9a-f]*,.* bytes (no unwind entry (a leaf function)' "$WORK/hang-snapshot.txt" \
        && grep -q '^-- hang-target.exe+0x[0-9a-f]* (hang_middle+0x0), 0x[0-9a-f]* bytes (from the unwind table)' "$WORK/hang-snapshot.txt"; then
-      pass "hang snapshot: names the x64 loop a frozen program spins in (hang_spin <- hang_middle <- hang_outer), leaves waiting threads out, and writes out each sample's memory and SSE registers, the loop's whole function, what it calls, and memory asked for with --mem"
+      pass "hang snapshot: names the x64 loop a frozen program spins in (hang_spin <- hang_middle <- hang_outer), leaves waiting threads out, and writes out each sample's memory and SSE registers, the loop's whole function, what it calls, memory asked for with --mem, every object of a class by its name, every function in a stretch of code, and the real callers past old return addresses"
     else
       fail "hang snapshot did not find the spinning thread ($nbusy busy threads):"; head -n 30 "$WORK/hang-snapshot.txt"
     fi

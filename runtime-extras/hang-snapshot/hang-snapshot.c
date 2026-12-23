@@ -37,11 +37,43 @@
  * "Game.exe+0x5410850,0xb8,0x10:32" reads the pointer at Game.exe+0x5410850, then the pointer
  * at that+0xb8, and shows 32 bytes at that+0x10. Both options can be given several times.
  *
+ * Version 4 unwinds each sample of a busy thread through the unwind tables, from the stack copied
+ * while the thread was stopped. It lists the real callers with the registers kept for them, and
+ * writes out the code of the nearest ones. The scan alone could put old return addresses first
+ * and leave out the function with the loop. The scanned stacks are still shown.
+ *
+ * Version 5 can say what the thing a loop is stuck on is called:
+ *
+ *   --names SPEC       text reachable from the registers of the function at SPEC
+ *
+ * It finds that function among a busy thread's callers (or where the thread was stopped), and
+ * from the registers kept for it follows pointers up to 5 levels, nearest first, printing each
+ * piece of text with the path to it. Game engines keep an object's name, and its class's, that
+ * way. When SPEC is not in any busy thread's stack, it starts from the memory at SPEC instead.
+ * A path reads like a SPEC: "rsi+10,30,0" is the pointer at rsi+0x10, then the one at that+0x30,
+ * then offset 0. A report is sent to other people, so environment variables (NAME=value) are left
+ * out, and pointers are not followed on from a module's own data, where the C runtime keeps them.
+ *
+ * Version 6 finds things that no busy thread has in hand:
+ *
+ *   --objects NAME@OFF[:LEN]   every object of the class called NAME (LEN bytes of each, default 256)
+ *   --code SPEC:LEN            every function in LEN bytes of code from SPEC on
+ *
+ * --objects searches the memory the program allocated for NAME, takes the class to start OFF bytes
+ * before it, and shows whatever points to the class: an IL2CPP object starts with such a pointer.
+ * With "@*OFF" the class has a pointer to its name at OFF instead of the text (IL2CPP as Unity ships
+ * it: "@*0x10"). So the same field can be compared in every object of a class, also while the
+ * program runs normally. The program is not stopped for it. Each search ends after a minute, and
+ * the report says so if it did not get through. --names shows OFF: "rbx+0,f0" is the text at
+ * +0xf0 of what the object's first pointer points to.
+ *
  * Run it in the same prefix, with the same runtime and sync mode as the frozen program
  * (scripts/capture-hang.sh does that):
  *
  *   finewine-hang-snapshot.exe [--samples N] [--interval MS] [--stack BYTES] [--out FILE]
- *                              [--code SPEC]... [--mem SPEC[:LEN]]... <pid | name.exe | --busiest>
+ *                              [--code SPEC[:LEN]]... [--mem SPEC[:LEN]]... [--names SPEC]...
+ *                              [--objects NAME@[*]OFF[:LEN]]...
+ *                              <pid | name.exe | --busiest>
  *
  * A name picks the running process with that file name and the most threads; --busiest picks
  * the process with the most threads that is not one of Wine's own.
@@ -53,7 +85,7 @@
 #include <string.h>
 #include <wchar.h>
 
-#define VERSION "3"
+#define VERSION "6"
 #define MAX_SAMPLES 200
 #define MAX_FRAMES 48
 #define CODE_BEFORE 96
@@ -65,12 +97,25 @@
 #define CALLEE_LIMIT 0x1000  /* most code written out for a function found as a callee */
 #define LEAF_LIMIT 0x400     /* a callee without unwind entry: at most this much from its start */
 #define SMALL_FUNCTION 0x300 /* callees this small have their own callees written out too */
-#define MAX_FUNCTIONS 256    /* worst case about 2.5 MB of report; Collect Logs keeps 32 MB per file */
+#define MAX_FUNCTIONS 384    /* worst case about 4 MB of report; Collect Logs keeps 32 MB per file */
 #define MAX_DATA_REFS 48     /* data references listed per function */
 #define DATA_POINTED 128     /* bytes shown where a pointer loaded by the code points */
 #define MAX_REQUESTS 16
+#define MAX_CALLERS 24       /* callers listed per sample */
+#define CALLER_REGISTERS 4   /* callers shown with their registers */
+#define CODE_CALLERS 6       /* callers whose code is written out */
 #define MEM_DEFAULT 64
 #define MEM_LIMIT 4096
+#define NAME_DEPTH 5         /* pointers followed from a register by --names */
+#define NAME_BLOCKS 4000     /* pieces of memory read per register by --names */
+#define NAME_LINES 150       /* pieces of text printed per register by --names */
+#define RANGE_LIMIT 0x10000  /* most bytes of code taken by --code SPEC:LEN */
+#define OBJECT_BYTES 256     /* shown of each object by --objects */
+#define CLASS_BYTES 0x400    /* shown of the class by --objects */
+#define MAX_CLASSES 32       /* places with the class's name that --objects looks at */
+#define MAX_OBJECTS 200      /* objects shown per class */
+#define SCAN_PIECE (1 << 20) /* memory read at once by --objects */
+#define SCAN_MS 60000        /* longest search through the program's memory, each */
 
 struct module
 {
@@ -99,6 +144,8 @@ struct sample
     SIZE_T code_valid_from, code_valid_to; /* byte range of code[] that could be read */
     BYTE locals[LOCALS_BYTES];             /* the stack from rsp */
     SIZE_T locals_len;
+    BYTE *stack;                           /* all of the stack that was read, for unwinding */
+    SIZE_T stack_len;
     BYTE pointed[REGISTER_COUNT][POINTED_BYTES]; /* memory at each register, if readable */
     SIZE_T pointed_len[REGISTER_COUNT];
 };
@@ -356,6 +403,145 @@ static const RUNTIME_FUNCTION *find_function( struct module *mod, ULONG_PTR addr
     return found;
 }
 
+/* ------------------------------------------------------------------ callers, by unwinding */
+
+/* unwind codes of x64 functions (mingw's headers do not name them) */
+enum { UWOP_PUSH_NONVOL, UWOP_ALLOC_LARGE, UWOP_ALLOC_SMALL, UWOP_SET_FPREG, UWOP_SAVE_NONVOL, UWOP_SAVE_NONVOL_FAR,
+       UWOP_EPILOG, UWOP_SPARE, UWOP_SAVE_XMM128, UWOP_SAVE_XMM128_FAR };
+
+/* A caller of the code a thread was stopped in: where it goes on after the call, and the
+ * registers a function has to keep for its caller, as they were in it. */
+struct caller
+{
+    ULONG_PTR ip, sp;
+    ULONG_PTR regs[16];        /* in the order of x64 register numbers: rax rcx rdx rbx rsp rbp rsi rdi r8-15 */
+    M128A xmm[16];
+};
+
+/* The unwind entry covering off itself: a piece of a function stays that piece. */
+static const RUNTIME_FUNCTION *find_piece( struct module *mod, DWORD off )
+{
+    DWORD lo = 0, hi;
+    if (!mod->pdata_read) read_pdata( mod );
+    hi = mod->function_count;
+    while (lo < hi)
+    {
+        DWORD mid = (lo + hi) / 2;
+        const RUNTIME_FUNCTION *f = &mod->functions[mid];
+        if (off < f->BeginAddress) hi = mid;
+        else if (off >= f->EndAddress) lo = mid + 1;
+        else return f;
+    }
+    return NULL;
+}
+
+/* Reads from the part of the stack that was copied while the thread was stopped. */
+static BOOL stack_read( const struct sample *s, ULONG_PTR addr, void *out, SIZE_T len )
+{
+    if (addr < s->ctx.Rsp || addr - s->ctx.Rsp > s->stack_len || s->stack_len - (addr - s->ctx.Rsp) < len) return FALSE;
+    memcpy( out, s->stack + (addr - s->ctx.Rsp), len );
+    return TRUE;
+}
+
+/* One step out: turns c from a function into its caller. first: c is where the thread was
+ * stopped (perhaps inside a prologue), not a return address. FALSE when the unwind information
+ * or the copied stack does not lead to an address after a call. A thread stopped inside an
+ * epilogue is not handled: the address check ends the walk there. */
+static BOOL unwind_step( const struct sample *s, struct caller *c, BOOL first )
+{
+    struct module *mod = find_module( c->ip );
+    const RUNTIME_FUNCTION *f;
+    RUNTIME_FUNCTION piece;
+    ULONG_PTR ret;
+    DWORD off;
+
+    if (!mod) return FALSE;
+    /* a call can be a function's last instruction, so a return address is looked up by the call */
+    off = (DWORD)(c->ip - mod->base) - (first ? 0 : 1);
+    f = find_piece( mod, off );
+    if (!mod->function_count || (!f && !first)) return FALSE;
+    if (f)
+    {
+        piece = *f;
+        for (int depth = 0; depth < 32; depth++)
+        {
+            BYTE head[4];
+            USHORT codes[256];
+            ULONG_PTR info = mod->base + piece.UnwindData, frame;
+            DWORD at = off - piece.BeginAddress;
+            int count, fpreg;
+
+            if ((piece.UnwindData & 3) || read_memory( info, head, 4 ) != 4) return FALSE;
+            if ((head[0] & 7) != 1 && (head[0] & 7) != 2) return FALSE;
+            count = head[2];
+            fpreg = head[3] & 15;
+            if (count && read_memory( info + 4, codes, count * 2 ) != (SIZE_T)count * 2) return FALSE;
+            /* saves are relative to the frame register once it is set, else to rsp */
+            frame = c->regs[4];
+            if (fpreg)
+            {
+                BOOL set = depth || !first || at >= head[1];
+                for (int i = 0; i < count && !set; i++)
+                    if (((codes[i] >> 8) & 15) == UWOP_SET_FPREG && at >= (codes[i] & 0xff)) set = TRUE;
+                if (set) frame = c->regs[fpreg] - (head[3] >> 4) * 16;
+            }
+            for (int i = 0; i < count; )
+            {
+                int op = (codes[i] >> 8) & 15, reg = codes[i] >> 12, slots = 1;
+                BOOL done = depth || !first || at >= (codes[i] & 0xff); /* has the prologue got this far? */
+                ULONG_PTR value = 0;
+
+                if (op == UWOP_ALLOC_LARGE) slots = reg ? 3 : 2;
+                else if (op == UWOP_SAVE_NONVOL || op == UWOP_SAVE_XMM128 || op == UWOP_EPILOG) slots = 2;
+                else if (op == UWOP_SAVE_NONVOL_FAR || op == UWOP_SAVE_XMM128_FAR) slots = 3;
+                if (i + slots > count) return FALSE;
+                if (slots == 2) value = codes[i + 1];
+                else if (slots == 3) value = codes[i + 1] | (ULONG_PTR)codes[i + 2] << 16;
+                if (done) switch (op)
+                {
+                case UWOP_PUSH_NONVOL:
+                    if (!stack_read( s, c->regs[4], &c->regs[reg], 8 )) return FALSE;
+                    if (reg != 4) c->regs[4] += 8;
+                    break;
+                case UWOP_ALLOC_LARGE: c->regs[4] += reg ? value : value * 8; break;
+                case UWOP_ALLOC_SMALL: c->regs[4] += reg * 8 + 8; break;
+                case UWOP_SET_FPREG: c->regs[4] = frame; break;
+                case UWOP_SAVE_NONVOL:
+                case UWOP_SAVE_NONVOL_FAR:
+                    if (!stack_read( s, frame + (op == UWOP_SAVE_NONVOL ? value * 8 : value), &c->regs[reg], 8 )) return FALSE;
+                    break;
+                case UWOP_SAVE_XMM128:
+                case UWOP_SAVE_XMM128_FAR:
+                    if (!stack_read( s, frame + (op == UWOP_SAVE_XMM128 ? value * 16 : value), &c->xmm[reg], 16 )) return FALSE;
+                    break;
+                case UWOP_EPILOG: break;
+                default: return FALSE; /* a trap frame: not a call */
+                }
+                i += slots;
+            }
+            if (!((head[0] >> 3) & UNW_FLAG_CHAININFO)) break;
+            if (read_memory( info + 4 + ((count + 1) & ~1) * 2, &piece, sizeof(piece) ) != sizeof(piece)) return FALSE;
+        }
+    }
+    if (!stack_read( s, c->regs[4], &ret, 8 ) || !is_code_address( ret ) || !follows_call( ret )) return FALSE;
+    c->regs[4] += 8;
+    c->ip = ret;
+    c->sp = c->regs[4];
+    return TRUE;
+}
+
+/* The callers of the place a sample was stopped, nearest first. */
+static int find_callers( const struct sample *s, struct caller *out, int max )
+{
+    const CONTEXT *x = &s->ctx;
+    struct caller c = { x->Rip, x->Rsp, { x->Rax, x->Rcx, x->Rdx, x->Rbx, x->Rsp, x->Rbp, x->Rsi, x->Rdi,
+                                          x->R8, x->R9, x->R10, x->R11, x->R12, x->R13, x->R14, x->R15 } };
+    int n = 0;
+    memcpy( c.xmm, x->FltSave.XmmRegisters, sizeof(c.xmm) );
+    while (n < max && unwind_step( s, &c, !n )) out[n++] = c;
+    return n;
+}
+
 /* ------------------------------------------------------------------ taking a snapshot */
 
 struct job
@@ -425,7 +611,8 @@ static DWORD WINAPI snapshot_thread( void *arg )
         ULONG_PTR value = *(ULONG_PTR *)(stack + off);
         if (is_code_address( value ) && follows_call( value )) s->frames[s->frame_count++] = value;
     }
-    free( stack );
+    s->stack = stack;
+    s->stack_len = got;
     s->ok = TRUE;
     SetEvent( job->done );
     return 0;
@@ -784,6 +971,35 @@ static BOOL same_float_state( const CONTEXT *a, const CONTEXT *b )
     return a->MxCsr == b->MxCsr && !memcmp( a->FltSave.XmmRegisters, b->FltSave.XmmRegisters, sizeof(a->FltSave.XmmRegisters) );
 }
 
+/* The callers of one sample with the registers they get back when the calls return: a loop's own
+ * variables are often there, not in the function that was running. */
+static void print_callers( const struct sample *s )
+{
+    static const int kept[] = { 3, 5, 6, 7, 12, 13, 14, 15 };
+    static const char *kept_names[] = { "rbx", "rbp", "rsi", "rdi", "r12", "r13", "r14", "r15" };
+    struct caller callers[MAX_CALLERS];
+    char buf[512];
+    int n = find_callers( s, callers, MAX_CALLERS );
+
+    if (!n) { printf( "     callers: could not be unwound from here\n" ); return; }
+    printf( "     callers, unwound (with the registers kept for each):\n" );
+    for (int i = 0; i < n; i++)
+    {
+        const struct caller *c = &callers[i];
+        printf( "      #%d %s  rsp %016llx\n", i + 1, describe( c->ip, buf, sizeof(buf) ), (unsigned long long)c->sp );
+        if (i >= CALLER_REGISTERS) continue;
+        for (int k = 0; k < 8; k++)
+            printf( "%s%s %016llx%s", k % 4 ? " " : "         ", kept_names[k], (unsigned long long)c->regs[kept[k]], k % 4 == 3 ? "\n" : "" );
+        for (int r = 6; r < 16; r++)
+        {
+            const M128A *v = &c->xmm[r];
+            if (!v->Low && !v->High) continue;
+            printf( "         xmm%-2d floats %.9g %.9g %.9g %.9g  double %.17g\n", r, lane_float( v, 0 ), lane_float( v, 1 ),
+                    lane_float( v, 2 ), lane_float( v, 3 ), *(const double *)&v->Low );
+        }
+    }
+}
+
 /* Every sample of a busy thread: registers, the top of the stack and the memory the registers
  * point to, so what a loop changes can be told from what it leaves alone. Memory that is the
  * same as in an earlier sample (same address, same bytes) is not repeated. */
@@ -814,6 +1030,7 @@ static void print_samples( struct thread *t, int samples )
         printf( "     rip %016llx eflags %08lx\n", c->Rip, c->EFlags );
         print_mxcsr( c );
         print_xmm( c );
+        print_callers( s );
         {
             int same = -1;
             for (int j = 0; j < i && same < 0; j++)
@@ -934,14 +1151,53 @@ static void note_function( ULONG_PTR addr, enum seen_as as )
                                                                     0, -1, 0, as == SEEN_ASKED };
 }
 
-/* The functions a busy thread ran in, and the two closest callers of each stack. */
+/* Every function in len bytes from addr, leaf functions between the entries too: a class's methods
+ * usually lie next to each other. */
+static void note_range( ULONG_PTR addr, SIZE_T len )
+{
+    struct module *mod = find_module( addr );
+    ULONG_PTR end = addr + len;
+
+    while (mod && addr < end && find_module( addr ) == mod)
+    {
+        ULONG_PTR next = 0;
+        BYTE first;
+        /* past the padding, which would count as a function of its own */
+        while (addr < end && read_memory( addr, &first, 1 ) == 1 && first == 0xcc) addr++;
+        if (addr >= end) break;
+        note_function( addr, SEEN_ASKED );
+        for (int i = 0; i < functions_seen_count && !next; i++)
+        {
+            const struct function_ref *r = &functions_seen[i];
+            if (r->mod == mod && addr - mod->base >= r->begin && addr - mod->base < r->end) next = mod->base + r->end;
+        }
+        if (!next)
+        {
+            printf( "--code: no room for the functions from %s+0x%llx on\n\n", mod->name, (unsigned long long)(addr - mod->base) );
+            break;
+        }
+        addr = next;
+    }
+}
+
+/* The functions a busy thread ran in and their closest callers. The callers come from unwinding:
+ * the scanned stack can start with return addresses left over from earlier calls, and then the
+ * function with the loop is missed (Genshin Impact, 2026-12-21). The scan's two nearest are the
+ * fallback when a sample could not be unwound. */
 static void collect_functions( struct thread *t, int samples )
 {
     for (int i = 0; i < samples; i++)
     {
         const struct sample *s = &t->samples[i];
+        struct caller callers[CODE_CALLERS];
+        int n;
         if (!s->ok) continue;
         note_function( s->ctx.Rip, SEEN_RIP );
+        if ((n = find_callers( s, callers, CODE_CALLERS )))
+        {
+            for (int f = 0; f < n; f++) note_function( callers[f].ip - 1, SEEN_RET );
+            continue;
+        }
         for (int f = 0; f < s->frame_count && f < 2; f++) note_function( s->frames[f], SEEN_RET );
     }
 }
@@ -981,7 +1237,8 @@ static BOOL plausible_start( struct module *mod, DWORD off, const RUNTIME_FUNCTI
     return TRUE;
 }
 
-/* The functions the code of functions_seen[index] calls with call rel32, in the same module. */
+/* The functions the code of functions_seen[index] calls with call rel32 (or ends by jumping to
+ * with jmp rel32), in the same module. */
 static void add_callees( int index, int depth )
 {
     struct function_ref *caller = &functions_seen[index];
@@ -1001,7 +1258,7 @@ static void add_callees( int index, int depth )
         LONGLONG target;
         int known = -1;
 
-        if (code[i] != 0xe8) continue;
+        if (code[i] != 0xe8 && code[i] != 0xe9) continue; /* e9: a function ending in a jump to another */
         memcpy( &rel, code + i + 1, 4 );
         target = (LONGLONG)caller->begin + (LONGLONG)i + 5 + rel;
         if (target <= 0 || (ULONGLONG)target >= mod->size) continue;
@@ -1354,10 +1611,386 @@ static void print_mem_requests( int samples )
     }
 }
 
+/* ------------------------------------------------------------------ --names */
+
+static char name_requests[MAX_REQUESTS][512];
+static int name_request_count;
+
+struct name_block
+{
+    ULONG_PTR addr;
+    int depth;
+    char path[NAME_DEPTH * 6 + 16];
+};
+
+static BOOL has_text( const char *text, const char *part )
+{
+    size_t n = strlen( part );
+    for (; *text; text++) if (!_strnicmp( text, part, n )) return TRUE;
+    return FALSE;
+}
+
+/* NAME=value: the user's name and folders are in there. A leftover piece of one can start at the
+ * "=" or after it, so a path in someone's own folder is left out wherever it comes from. */
+static BOOL is_environment( const char *text )
+{
+    const char *p = text;
+    if (*p == '=' || has_text( text, "\\Users\\" ) || has_text( text, "/Users/" )) return TRUE;
+    while ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_' || *p == '(' || *p == ')') p++;
+    return p > text && *p == '=';
+}
+
+/* Text at p: ASCII, or UTF-16 with ASCII characters, ended by a null. Returns its length in
+ * bytes, or 0. */
+static SIZE_T text_at( const BYTE *p, SIZE_T avail, char *out, SIZE_T out_size )
+{
+    SIZE_T n = 0, step = avail > 1 && !p[1] ? 2 : 1;
+    while (n * step + step <= avail && p[n * step] >= 0x20 && p[n * step] < 0x7f && (step == 1 || !p[n * step + 1]))
+    {
+        if (n + 1 < out_size) out[n] = p[n * step];
+        n++;
+    }
+    out[n < out_size ? n : out_size - 1] = 0;
+    if (n < 4 || (n * step + step <= avail && (p[n * step] || (step == 2 && p[n * step + 1])))) return 0;
+    return n * step;
+}
+
+static void print_names_from( ULONG_PTR start, const char *label )
+{
+    struct name_block *queue = malloc( NAME_BLOCKS * sizeof(*queue) );
+    char (*seen)[POINTED_BYTES] = malloc( NAME_LINES * sizeof(*seen) );
+    int head = 0, tail = 0, lines = 0;
+
+    printf( "   from %s = 0x%llx\n", label, (unsigned long long)start );
+    queue[tail].addr = start;
+    queue[tail].depth = 0;
+    queue[tail++].path[0] = 0;
+    while (head < tail && lines < NAME_LINES)
+    {
+        struct name_block b = queue[head++];
+        BYTE data[POINTED_BYTES];
+        SIZE_T got = read_memory( b.addr, data, sizeof(data) );
+        for (SIZE_T o = 0; o < got && lines < NAME_LINES; )
+        {
+            char text[POINTED_BYTES];
+            SIZE_T len = !o || !data[o - 1] ? text_at( data + o, got - o, text, sizeof(text) ) : 0;
+            int k;
+            if (!len) { o++; continue; }
+            if (o + len >= got)
+            {
+                /* cut off by the end of this piece: read it whole, to tell what it is */
+                BYTE whole[POINTED_BYTES * 2];
+                SIZE_T more = read_memory( b.addr + o, whole, sizeof(whole) );
+                text_at( whole, more, text, sizeof(text) );
+            }
+            for (k = 0; k < lines && strcmp( seen[k], text ); k++) ;
+            if (k == lines && !is_environment( text ))
+            {
+                strcpy( seen[lines++], text );
+                printf( "      %s%s%c%llx  %s\n", label, b.path, b.depth ? ',' : '+', (unsigned long long)o, text );
+            }
+            o += len;
+        }
+        /* pointers are followed from aligned places only: text can be anywhere, structures not */
+        if (b.depth == NAME_DEPTH || (b.addr & 7) || (b.depth && find_module( b.addr ))) continue;
+        for (SIZE_T o = 0; o + 8 <= got && tail < NAME_BLOCKS; o += 8)
+        {
+            ULONG_PTR v = *(ULONG_PTR *)(data + o);
+            int k;
+            if (v < 0x10000 || v >= 0x800000000000ull) continue;
+            for (k = 0; k < tail && queue[k].addr != v; k++) ;
+            if (k < tail) continue;
+            queue[tail].addr = v;
+            queue[tail].depth = b.depth + 1;
+            snprintf( queue[tail].path, sizeof(queue[tail].path), "%s%c%llx", b.path, b.depth ? ',' : '+', (unsigned long long)o );
+            tail++;
+        }
+    }
+    if (!lines) printf( "      (no text found)\n" );
+    free( seen );
+    free( queue );
+}
+
+/* The registers a frame of the function at addr has, in a busy thread's last good sample with one. */
+static BOOL find_frame( ULONG_PTR addr, int samples, struct caller *out, DWORD *tid )
+{
+    struct module *mod = find_module( addr );
+    const RUNTIME_FUNCTION *f = mod ? find_function( mod, addr, NULL ) : NULL;
+    if (!f) return FALSE;
+    for (int i = 0; i < thread_count; i++)
+    {
+        if (!running_reason( &threads[i], samples )) continue;
+        for (int j = samples - 1; j >= 0; j--)
+        {
+            const struct sample *s = &threads[i].samples[j];
+            struct caller callers[MAX_CALLERS];
+            const CONTEXT *x = &s->ctx;
+            int n;
+            if (!s->ok) continue;
+            *tid = threads[i].tid;
+            if (find_module( x->Rip ) == mod && find_function( mod, x->Rip, NULL ) == f)
+            {
+                struct caller c = { x->Rip, x->Rsp, { x->Rax, x->Rcx, x->Rdx, x->Rbx, x->Rsp, x->Rbp, x->Rsi, x->Rdi,
+                                                      x->R8, x->R9, x->R10, x->R11, x->R12, x->R13, x->R14, x->R15 } };
+                *out = c;
+                return TRUE;
+            }
+            n = find_callers( s, callers, MAX_CALLERS );
+            for (int k = 0; k < n; k++)
+            {
+                /* ip - 1: the call itself, which can be the function's last instruction */
+                if (find_module( callers[k].ip ) != mod || find_function( mod, callers[k].ip - 1, NULL ) != f) continue;
+                *out = callers[k];
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+
+static void print_names( int samples )
+{
+    /* the registers a function keeps across calls, by x64 register number */
+    static const struct { int number; const char *name; } kept[] =
+        { {3,"rbx"}, {6,"rsi"}, {7,"rdi"}, {5,"rbp"}, {12,"r12"}, {13,"r13"}, {14,"r14"}, {15,"r15"} };
+
+    if (!name_request_count) return;
+    printf( "==== text reachable from what was asked for with --names (read after sampling)\n\n" );
+    for (int i = 0; i < name_request_count; i++)
+    {
+        ULONG_PTR addr, done[ARRAYSIZE(kept)];
+        struct caller c;
+        DWORD tid;
+        char why[128], buf[512];
+        int count = 0;
+
+        if (!resolve_spec( name_requests[i], &addr, why, sizeof(why) ))
+        {
+            printf( "-- %s: %s\n\n", name_requests[i], why );
+            continue;
+        }
+        if (!find_frame( addr, samples, &c, &tid ))
+        {
+            printf( "-- %s: not in a busy thread's stack, so from the memory there\n", name_requests[i] );
+            print_names_from( addr, "address" );
+            printf( "\n" );
+            continue;
+        }
+        printf( "-- %s: thread %04lx at %s\n", name_requests[i], tid, describe( c.ip, buf, sizeof(buf) ) );
+        for (int r = 0; r < (int)ARRAYSIZE(kept); r++)
+        {
+            ULONG_PTR v = c.regs[kept[r].number];
+            int k;
+            if (v < 0x10000 || v >= 0x800000000000ull) continue;
+            if (v >= c.sp - stack_bytes && v < c.sp + stack_bytes) continue; /* the stack itself */
+            for (k = 0; k < count && done[k] != v; k++) ;
+            if (k < count) continue;
+            done[count++] = v;
+            print_names_from( v, kept[r].name );
+        }
+        if (!count) printf( "   no register of it points to data\n" );
+        printf( "\n" );
+    }
+}
+
+/* ------------------------------------------------------------------ --objects */
+
+struct object_request
+{
+    char name[128];
+    ULONG_PTR off;         /* where a class keeps its name */
+    BOOL by_pointer;       /* it keeps a pointer to the name, not the text */
+    SIZE_T len;
+};
+
+static struct object_request object_requests[MAX_REQUESTS];
+static int object_request_count;
+
+/* NAME@OFF[:LEN] or NAME@*OFF[:LEN] */
+static BOOL parse_object_request( const char *arg, struct object_request *r )
+{
+    const char *at = strrchr( arg, '@' );
+    char *end;
+    if (!at || at - arg < 4 || at - arg >= (int)sizeof(r->name)) return FALSE;
+    memcpy( r->name, arg, at - arg );
+    r->name[at - arg] = 0;
+    r->by_pointer = at[1] == '*';
+    at += r->by_pointer ? 2 : 1;
+    r->off = strtoull( at, &end, 0 );
+    if (end == at || (*end && *end != ':')) return FALSE;
+    r->len = *end ? strtoul( end + 1, NULL, 0 ) : OBJECT_BYTES;
+    if (r->len < 8) r->len = OBJECT_BYTES;
+    if (r->len > MEM_LIMIT) r->len = MEM_LIMIT;
+    return TRUE;
+}
+
+struct found { ULONG_PTR *addr; int count, max, more; };
+
+static void add_found( struct found *f, ULONG_PTR addr )
+{
+    if (f->count < f->max) f->addr[f->count++] = addr;
+    else f->more++;
+}
+
+struct scan
+{
+    const char *text;             /* looking for this text with its null, */
+    SIZE_T text_len;
+    BOOL anywhere;                /* at any address, not only at multiples of 8, */
+    const ULONG_PTR *words;       /* or for a pointer to one of these */
+    int word_count;
+    struct found *out;            /* one for the text, or one per word */
+    ULONGLONG bytes;
+    DWORD ms;
+    BOOL cut;                     /* the time ran out */
+};
+
+static void scan_piece( struct scan *s, ULONG_PTR addr, const BYTE *data, SIZE_T len, SIZE_T with_overlap )
+{
+    if (s->text)
+    {
+        for (SIZE_T o = 0; o < len; o++)
+        {
+            if (s->anywhere)
+            {
+                const BYTE *p = memchr( data + o, s->text[0], len - o );
+                if (!p) return;
+                o = p - data;
+            }
+            else if ((o = (o + 7) & ~(SIZE_T)7) >= len) return;
+            if (data[o] == (BYTE)s->text[0] && o + s->text_len <= with_overlap && !memcmp( data + o, s->text, s->text_len ))
+                add_found( s->out, addr + o );
+        }
+        return;
+    }
+    {
+        ULONG_PTR low = ~(ULONG_PTR)0, high = 0;
+        for (int i = 0; i < s->word_count; i++)
+        {
+            if (s->words[i] < low) low = s->words[i];
+            if (s->words[i] > high) high = s->words[i];
+        }
+        for (SIZE_T o = 0; o + 8 <= len; o += 8)
+        {
+            ULONG_PTR v = *(const ULONG_PTR *)(data + o);
+            if (v < low || v > high) continue;
+            for (int i = 0; i < s->word_count; i++) if (v == s->words[i]) add_found( &s->out[i], addr + o );
+        }
+    }
+}
+
+/* Go through the program's own data (what it allocated, not its modules); for text at any address,
+ * files it mapped too, where a runtime can keep its names. */
+static void scan_memory( struct scan *s )
+{
+    MEMORY_BASIC_INFORMATION info;
+    ULONGLONG start = GetTickCount64();
+    BYTE *data = malloc( SCAN_PIECE + sizeof(object_requests[0].name) );
+
+    for (ULONG_PTR addr = 0x10000; !s->cut && VirtualQueryEx( process, (void *)addr, &info, sizeof(info) ); )
+    {
+        ULONG_PTR base = (ULONG_PTR)info.BaseAddress, end = base + info.RegionSize;
+        if (end <= addr) break;
+        addr = end;
+        if (info.State != MEM_COMMIT || (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || (info.Protect & 0xff) == PAGE_EXECUTE) continue;
+        if (info.Type != MEM_PRIVATE && !(s->anywhere && info.Type == MEM_MAPPED)) continue;
+        for (ULONG_PTR p = base; p < end; p += SCAN_PIECE)
+        {
+            SIZE_T len = end - p < SCAN_PIECE ? end - p : SCAN_PIECE;
+            /* a little of the next piece too, for text across the boundary */
+            SIZE_T want = end - p < SCAN_PIECE + sizeof(object_requests[0].name) ? end - p : SCAN_PIECE + sizeof(object_requests[0].name);
+            SIZE_T got = 0;
+            if (GetTickCount64() - start > SCAN_MS) { s->cut = TRUE; break; }
+            /* the program goes on running: a piece it freed since is read as far as it goes */
+            if (!ReadProcessMemory( process, (void *)p, data, want, &got ) || got != want) got = read_memory( p, data, want );
+            scan_piece( s, p, data, got < len ? got : len, got );
+            s->bytes += got < len ? got : len;
+        }
+    }
+    s->ms = (DWORD)(GetTickCount64() - start);
+    free( data );
+}
+
+static void print_scan( const struct scan *s, const char *what )
+{
+    printf( "   searched %llu MB for %s in %lu.%lu s%s\n", (unsigned long long)(s->bytes >> 20), what, s->ms / 1000, s->ms / 100 % 10,
+            s->cut ? ": the time ran out, so THERE CAN BE MORE" : "" );
+}
+
+/* Every object of a class: find the class's name, step back to the class, and find what points to
+ * the class. An object of a runtime such as IL2CPP starts with that pointer. */
+static void print_objects( void )
+{
+    if (!object_request_count) return;
+    printf( "==== objects of the classes asked for with --objects (searched after sampling)\n\n" );
+    for (int i = 0; i < object_request_count; i++)
+    {
+        const struct object_request *r = &object_requests[i];
+        ULONG_PTR texts[MAX_CLASSES], classes[MAX_CLASSES], *places = malloc( MAX_CLASSES * MAX_OBJECTS * sizeof(*places) );
+        struct found text_found = { texts, 0, MAX_CLASSES, 0 }, found[MAX_CLASSES];
+        struct scan s = { r->name, strlen( r->name ) + 1, r->by_pointer, NULL, 0, &text_found };
+        char buf[512];
+        int class_count = 0, shown = 0;
+
+        printf( "-- %s, its name %s +0x%llx of the class, %d bytes of each object\n", r->name,
+                r->by_pointer ? "behind the pointer at" : "at", (unsigned long long)r->off, (int)r->len );
+        fflush( stdout );
+        scan_memory( &s );
+        print_scan( &s, "the name" );
+        printf( "   the name is at %d place%s%s\n", text_found.count, text_found.count == 1 ? "" : "s", text_found.more ? " (and more, left out)" : "" );
+        for (int k = 0; k < MAX_CLASSES; k++) found[k] = (struct found){ places + k * MAX_OBJECTS, 0, MAX_OBJECTS, 0 };
+        if (r->by_pointer && text_found.count)
+        {
+            struct scan q = { NULL, 0, FALSE, texts, text_found.count, found };
+            scan_memory( &q );
+            print_scan( &q, "pointers to the name" );
+            for (int k = 0; k < text_found.count; k++)
+                for (int j = 0; j < found[k].count && class_count < MAX_CLASSES; j++) classes[class_count++] = found[k].addr[j] - r->off;
+        }
+        else for (int k = 0; k < text_found.count; k++) classes[class_count++] = texts[k] - r->off;
+        if (class_count)
+        {
+            struct scan q = { NULL, 0, FALSE, classes, class_count, found };
+            for (int k = 0; k < MAX_CLASSES; k++) found[k].count = found[k].more = 0;
+            scan_memory( &q );
+            print_scan( &q, "objects" );
+        }
+        for (int k = 0; k < class_count; k++)
+        {
+            BYTE *data;
+            int objects = 0;
+            SIZE_T got;
+            /* a class points to itself too */
+            for (int j = 0; j < found[k].count; j++)
+                if (found[k].addr[j] - classes[k] >= CLASS_BYTES) found[k].addr[objects++] = found[k].addr[j];
+            if (!objects) continue; /* the same text somewhere else */
+            shown++;
+            printf( "\n   class at %s: %d place%s point%s to it%s\n", describe( classes[k], buf, sizeof(buf) ), objects, objects == 1 ? "" : "s",
+                    objects == 1 ? "s" : "", found[k].more ? " (and more, left out)" : "" );
+            data = malloc( r->len > CLASS_BYTES ? r->len : CLASS_BYTES );
+            got = read_memory( classes[k], data, CLASS_BYTES );
+            print_hex_lines( data, got, 0, "      class " );
+            print_names_from( classes[k], "class" );
+            for (int j = 0; j < objects; j++)
+            {
+                got = read_memory( found[k].addr[j], data, r->len );
+                printf( "\n   object %d at 0x%llx\n", j + 1, (unsigned long long)found[k].addr[j] );
+                print_hex_lines( data, got, 0, "      " );
+            }
+            free( data );
+        }
+        if (!shown) printf( "   no object found\n" );
+        printf( "\n" );
+        free( places );
+    }
+}
+
 static void usage( void )
 {
     printf( "usage: finewine-hang-snapshot.exe [--samples N] [--interval MS] [--stack BYTES] [--out FILE]\n"
-            "                                  [--code SPEC]... [--mem SPEC[:LEN]]... <pid | name.exe | --busiest>\n"
+            "                                  [--code SPEC[:LEN]]... [--mem SPEC[:LEN]]... [--names SPEC]...\n"
+            "                                  [--objects NAME@[*]OFF[:LEN]]...\n"
+            "                                  <pid | name.exe | --busiest>\n"
             "SPEC: module+0xOFF, module!export or 0xADDRESS, then any number of ,OFF (read the pointer there, add OFF)\n" );
 }
 
@@ -1389,6 +2022,22 @@ int wmain( int argc, WCHAR **argv )
         {
             if (code_request_count == MAX_REQUESTS) { fprintf( stderr, "hang-snapshot: at most %d --code\n", MAX_REQUESTS ); return 2; }
             to_utf8( argv[++i], code_requests[code_request_count++], sizeof(code_requests[0]) );
+        }
+        else if (!wcscmp( argv[i], L"--names" ) && i + 1 < argc)
+        {
+            if (name_request_count == MAX_REQUESTS) { fprintf( stderr, "hang-snapshot: at most %d --names\n", MAX_REQUESTS ); return 2; }
+            to_utf8( argv[++i], name_requests[name_request_count++], sizeof(name_requests[0]) );
+        }
+        else if (!wcscmp( argv[i], L"--objects" ) && i + 1 < argc)
+        {
+            char arg[512];
+            if (object_request_count == MAX_REQUESTS) { fprintf( stderr, "hang-snapshot: at most %d --objects\n", MAX_REQUESTS ); return 2; }
+            to_utf8( argv[++i], arg, sizeof(arg) );
+            if (!parse_object_request( arg, &object_requests[object_request_count++] ))
+            {
+                fprintf( stderr, "hang-snapshot: --objects takes NAME@OFF[:LEN] (a name of 4 to 127 characters), not %s\n", arg );
+                return 2;
+            }
         }
         else if (!wcscmp( argv[i], L"--mem" ) && i + 1 < argc)
         {
@@ -1471,8 +2120,15 @@ int wmain( int argc, WCHAR **argv )
     for (int i = 0; i < code_request_count; i++)
     {
         ULONG_PTR addr;
-        char why[128];
-        if (resolve_spec( code_requests[i], &addr, why, sizeof(why) )) note_function( addr, SEEN_ASKED );
+        char why[128], *colon = strrchr( code_requests[i], ':' );
+        SIZE_T len = 0;
+        if (colon) { *colon = 0; len = strtoul( colon + 1, NULL, 0 ); }
+        if (len > RANGE_LIMIT) len = RANGE_LIMIT;
+        if (resolve_spec( code_requests[i], &addr, why, sizeof(why) ))
+        {
+            if (len) note_range( addr, len );
+            else note_function( addr, SEEN_ASKED );
+        }
         else printf( "--code %s: %s\n\n", code_requests[i], why );
     }
     {
@@ -1483,6 +2139,8 @@ int wmain( int argc, WCHAR **argv )
     }
     print_functions();
     print_mem_requests( samples );
+    print_names( samples );
+    print_objects();
 
     printf( "==== threads waiting with a timeout (always in system call code, registers changed)\n\n" );
     {
