@@ -1,0 +1,120 @@
+kosmickrisp: distinguish signal-heavy stalls from paging alone
+
+Collect process signal deliveries and aggregate user/system time at the
+same presented callbacks as the existing task VM counters. Compare the
+worst pair against ordinary intervals in that window, not independent
+maxima or raw counts over unequal durations. Stats only; no logging in a
+signal handler, no addresses or stacks, no change to pacing or waits.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index a14198c..e56c4d3 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -28,6 +28,7 @@
+ #include <sys/stat.h>
+ #include <sys/xattr.h>
+ #include <mach/mach.h>
++#include <sys/resource.h>
+ #include <mach-o/dyld.h>
+ #include <mach-o/loader.h>
+ #include <objc/runtime.h>
+@@ -820,6 +821,16 @@ mtl_fw_note_slow_gpu(void)
+ void
+ mtl_fw_read_activity(struct wsi_metal_activity *out)
+ {
++   /* Process-wide signal deliveries include Wine fault handling, but
++    * also unrelated signals. Never use them as a swap-in count. */
++   struct rusage usage;
++   out->cpu.valid = mtl_fw_stats_on() && getrusage(RUSAGE_SELF, &usage) == 0 &&
++                    usage.ru_nsignals >= 0;
++   if (out->cpu.valid) {
++      out->cpu.signals = usage.ru_nsignals;
++      out->cpu.user_us = (uint64_t)usage.ru_utime.tv_sec * 1000000 + usage.ru_utime.tv_usec;
++      out->cpu.system_us = (uint64_t)usage.ru_stime.tv_sec * 1000000 + usage.ru_stime.tv_usec;
++   }
+    out->active = atomic_load(&fw_active);
+    out->pipelines = atomic_load(&fw_pipelines);
+    out->libraries = atomic_load(&fw_libraries);
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 33149ff..7aed735 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -1319,6 +1319,14 @@ wsi_metal_present_info_complete(struct wsi_metal_present_info *present_info,
+                    w->decompressions, (unsigned)w->compiler, (unsigned)w->gpu,
+                    w->footprint_mib, report.over250, report.over1000,
+                    w->before_ms, w->inside_ms, w->after_ms);
++         mesa_logi("FineWine task activity: worst_ms=%.2f valid=%u "
++                   "signals=%llu user_ms=%.2f system_ms=%.2f; "
++                   "regular_ms=%.2f signals=%llu user_ms=%.2f system_ms=%.2f",
++                   report.max_ms, (unsigned)w->cpu.valid,
++                   (unsigned long long)w->cpu.signals, w->cpu.user_us / 1000.0,
++                   w->cpu.system_us / 1000.0, report.regular_seconds * 1000.0,
++                   (unsigned long long)report.regular.signals,
++                   report.regular.user_us / 1000.0, report.regular.system_us / 1000.0);
+       }
+    }
+ }
+diff --git a/src/vulkan/wsi/wsi_metal_frame_stats.h b/src/vulkan/wsi/wsi_metal_frame_stats.h
+index f036aab..d9bd1e6 100644
+--- a/src/vulkan/wsi/wsi_metal_frame_stats.h
++++ b/src/vulkan/wsi/wsi_metal_frame_stats.h
+@@ -13,7 +13,13 @@ struct wsi_metal_acquire {
+ 
+ /* Shown times are per swapchain. Counters are process-wide observations at
+  * callback time, NOT a claim that a particular frame waited for a compiler. */
++struct wsi_metal_cpu {
++   uint64_t signals, user_us, system_us;
++   bool valid;
++};
++
+ struct wsi_metal_activity {
++   struct wsi_metal_cpu cpu;
+    uint64_t pipelines, libraries, hits, waits, active;
+    uint64_t slow_gpu, swapins;
+    uint32_t decompressions, footprint_mib;
+@@ -111,6 +117,7 @@ wsi_metal_pressure_tick(struct wsi_metal_pressure *s, double shown,
+  * Negative durations mean unavailable; VM deltas are task-wide and sampled
+  * in callbacks, not attribution of time spent waiting for faults. */
+ struct wsi_metal_worst {
++   struct wsi_metal_cpu cpu;
+    double gap_ms, to_show_ms, acquire_ms;
+    double before_ms, inside_ms, after_ms;
+    uint64_t swapins;
+@@ -120,6 +127,8 @@ struct wsi_metal_worst {
+ 
+ struct wsi_metal_report {
+    struct wsi_metal_worst worst;
++   struct wsi_metal_cpu regular; /* intervals of at most 50 ms */
++   double regular_seconds;
+    uint32_t intervals, p99_ms, slow, severe, builds, only_hits, waits;
+    double seconds, max_ms;
+    uint32_t severe_builds, measured, late, growing, acquired, gpu;
+@@ -171,6 +180,26 @@ wsi_metal_frame_tick(struct wsi_metal_frame_stats *s, double shown, bool hidden,
+    }
+    s->bins[ms >= 1000.0 ? 1000 : (unsigned)(ms + 0.5)]++;
+    bool slow = ms > 50.0005;
++   /* Snapshots can race across callbacks. Reject a reversed pair, not
++    * the displayed interval. Telemetry does not control presentation. */
++   if ((worst || !slow) && now.cpu.valid && prev.cpu.valid &&
++       now.cpu.signals >= prev.cpu.signals && now.cpu.user_us >= prev.cpu.user_us &&
++       now.cpu.system_us >= prev.cpu.system_us) {
++      struct wsi_metal_cpu delta = {
++         .signals = now.cpu.signals - prev.cpu.signals,
++         .user_us = now.cpu.user_us - prev.cpu.user_us,
++         .system_us = now.cpu.system_us - prev.cpu.system_us,
++         .valid = true,
++      };
++      if (worst)
++         r->worst.cpu = delta;
++      if (!slow) {
++         r->regular.signals += delta.signals;
++         r->regular.user_us += delta.user_us;
++         r->regular.system_us += delta.system_us;
++         r->regular_seconds += dt;
++      }
++   }
+    if (prev.vm_valid && now.vm_valid && now.swapins >= prev.swapins) {
+       /* The task's decompression counter is a wrapping integer_t. */
+       uint32_t pages = now.decompressions - prev.decompressions;

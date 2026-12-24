@@ -1,0 +1,208 @@
+kk: share concurrent and recent large Metal library builds
+
+The small per-device cache bypasses sources over 256 KiB including NUL.
+For these keep up to four requests per compiler, each at most 1 MiB.
+Compare every source byte plus language and math settings. Never evict
+an active build or wait for an unrelated build to finish. Publish after
+tagging and remove failures so another request can retry. Keep archive
+keys and Mesa records unchanged. Add advisory library history and size
+to slow-call diagnostics to distinguish first builds from repeats.
+
+With a synthetic 512 KiB source, four simultaneous requests entered Metal
+four times before and once after. Run tests/kosmickrisp/large-library.sh
+for on/off comparisons (FW_KK_HOT_CACHE=0 bypasses this cache). This
+avoids duplicate work, not the latency of a first, unique shader.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index cde03d3..a56b892 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -1116,17 +1116,24 @@ fw_observe(_Atomic uint64_t *table, uint64_t key, bool success)
+ static void
+ fw_log_call(const char *kind, uint64_t start, uint64_t end, bool ok,
+             const char *history, bool candidate, uint64_t lookup_ns, uint64_t admission_ns,
+-            unsigned long archives)
++            unsigned long archives, size_t source_bytes)
+ {
+    if (!start || end < start || end - start < FW_SLOW_METAL_NS)
+       return;
+    struct mtl_fw_request *r = fw_request;
++   /* Wine QPC includes system sleep; frame and wait timestamps do not.
++    * Bracket a continuous sample so a reader can bound alignment error. */
++   uint64_t before = fw_now_ns();
++   uint64_t continuous = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++   uint64_t after = fw_now_ns();
+    mesa_logi("FineWine slow Metal: pid=%d uptime_us=%" PRIu64 "/%" PRIu64
+              " stage=%s ok=%d request=%s request_us=%" PRIu64 " sets=%u history=%s"
+-             " candidate=%d lookup_us=%" PRIu64 " admission_us=%" PRIu64 " archives=%lu",
++             " candidate=%d lookup_us=%" PRIu64 " admission_us=%" PRIu64 " archives=%lu source_bytes=%zu"
++             " clock_us=%" PRIu64 "/%" PRIu64 "/%" PRIu64,
+              getpid(), start / 1000, end / 1000, kind, ok, r ? r->kind : "outside",
+              r ? r->start / 1000 : 0, r ? *r->compiles - r->before : 0, history,
+-             candidate, lookup_ns / 1000, admission_ns / 1000, archives);
++             candidate, lookup_ns / 1000, admission_ns / 1000, archives, source_bytes,
++             before / 1000, continuous / 1000, after / 1000);
+ }
+ 
+ static void
+@@ -1144,16 +1151,16 @@ fw_note_pipeline(uint64_t key, MTL4FunctionDescriptor *first, MTL4FunctionDescri
+    const char *history = desc == FW_REPEAT ? "descriptor" :
+       desc == FW_UNKNOWN || funcs == FW_UNKNOWN ? "unknown" :
+       funcs == FW_REPEAT ? "functions" : "unseen";
+-   fw_log_call("archive", lookup, checked, !call, history, candidate, 0, 0, 0);
++   fw_log_call("archive", lookup, checked, !call, history, candidate, 0, 0, 0, 0);
+    if (call && end - call >= FW_SLOW_METAL_NS)
+       fw_log_call(compute ? "compute" : "render", call, end, ok, history, candidate,
+-                  checked - lookup, call - checked, options.lookupArchives.count);
++                  checked - lookup, call - checked, options.lookupArchives.count, 0);
+ }
+ 
+ /* Static depth/stencil state, for example, changes the Vulkan shader key
+  * but has a separate Metal object. Keep at most 64 successful render PSOs
+  * per compiler, with their libraries retained to prevent pointer reuse. */
+-static char fw_render_cache_tag;
++static char fw_render_cache_tag, fw_large_libraries_tag;
+ 
+ static NSString *
+ fw_hex(uint64_t h)
+@@ -1519,15 +1526,83 @@ mtl_new_compiler(mtl_device *device)
+          mesa_loge("Failed to create MTL4Compiler: %s", [error.localizedDescription UTF8String]);
+       } else {
+          const char *hot = getenv("FW_KK_HOT_CACHE");
+-         if (!hot || strcmp(hot, "0"))
++         if (!hot || strcmp(hot, "0")) {
+             objc_setAssociatedObject(compiler, &fw_render_cache_tag,
+                                      [NSMutableDictionary dictionary], OBJC_ASSOCIATION_RETAIN);
++            objc_setAssociatedObject(compiler, &fw_large_libraries_tag,
++                                     @[[[[NSCondition alloc] init] autorelease], [NSMutableArray array]],
++                                     OBJC_ASSOCIATION_RETAIN);
++         }
+       }
+ 
+       return compiler;
+    }
+ }
+ 
++/* kk_shader_library caches up to 256 KiB including NUL. Coalesce larger
++ * requests on this compiler only. The four slots include builds in flight,
++ * and hold at most 4 MiB of source in total. Match the actual bytes, not an
++ * archive hint. No compile, I/O or last library release under the lock. */
++static id<MTLLibrary>
++fw_large_begin(NSArray *cache, const char *src, size_t len, MTLCompileOptions *opts,
++               NSMutableArray **pending)
++{
++   NSCondition *lock = cache[0];
++   NSMutableArray *entries = cache[1];
++   uint64_t fields[] = {opts.languageVersion, opts.mathMode, opts.mathFloatingPointFunctions};
++   NSData *options = [NSData dataWithBytes:fields length:sizeof(fields)];
++   NSData *text = [NSData dataWithBytesNoCopy:(void *)src length:len freeWhenDone:NO];
++   [lock lock];
++   for (;;) {
++      NSMutableArray *found = nil, *old = nil;
++      for (NSMutableArray *e in entries) {
++         if ([options isEqualToData:e[0]] && [text isEqualToData:e[1]]) {
++            found = e;
++            break;
++         }
++         if (!old && e.count == 3)
++            old = e;
++      }
++      if (found) {
++         if (found.count == 2) {
++            [lock wait];
++            continue;
++         }
++         id<MTLLibrary> lib = [found[2] retain];
++         [lock unlock];
++         return lib;
++      }
++      if (entries.count == 4) {
++         if (!old) {
++            [lock unlock];
++            return nil;
++         }
++         [old retain];
++         [entries removeObjectIdenticalTo:old];
++      } else {
++         old = nil;
++      }
++      *pending = [NSMutableArray arrayWithObjects:options, [NSData dataWithBytes:src length:len], nil];
++      [entries addObject:*pending];
++      [lock unlock];
++      [old release];
++      return nil;
++   }
++}
++
++static void
++fw_large_end(NSArray *cache, NSMutableArray *pending, id<MTLLibrary> lib)
++{
++   NSCondition *lock = cache[0];
++   [lock lock];
++   if (lib)
++      [pending addObject:lib];
++   else
++      [cache[1] removeObjectIdenticalTo:pending];
++   [lock broadcast];
++   [lock unlock];
++}
++
+ /* Library */
+ mtl_library *
+ mtl_new_library(mtl_compiler *compiler, const char *src,
+@@ -1537,15 +1612,28 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
+ {
+    @autoreleasepool {
+       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+-      NSString *ns_src = [NSString stringWithCString:src encoding:NSASCIIStringEncoding];
++      size_t len = strlen(src);
+ 
+       MTLCompileOptions *opts = [[MTLCompileOptions new] autorelease];
+       opts.languageVersion = (MTLLanguageVersion)msl_version;
+       opts.mathMode = (MTLMathMode)math_mode;
+       opts.mathFloatingPointFunctions = (MTLMathFloatingPointFunctions)math_fp_fns;
+ 
++      NSArray *cache = nil;
++      NSMutableArray *pending = nil;
++      if (len >= 256 * 1024 && len <= 1024 * 1024)
++         cache = objc_getAssociatedObject(comp, &fw_large_libraries_tag);
++      if (cache) {
++         uint64_t start = mtl_fw_stat_now();
++         id<MTLLibrary> hit = fw_large_begin(cache, src, len, opts, &pending);
++         if (hit) {
++            mtl_fw_stat_add(MTL_FW_STAT_LIBRARY_REUSE, start, 0);
++            return hit;
++         }
++      }
++
+       MTL4LibraryDescriptor *desc = [[MTL4LibraryDescriptor new] autorelease];
+-      desc.source = ns_src;
++      desc.source = [[[NSString alloc] initWithBytes:src length:len encoding:NSASCIIStringEncoding] autorelease];
+       desc.options = opts;
+ 
+       NSError *error;
+@@ -1559,11 +1647,20 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
+          atomic_fetch_add(&fw_libraries, 1);
+          atomic_fetch_sub(&fw_active, 1);
+       }
+-      mtl_fw_stat_add(MTL_FW_STAT_LIBRARY, fw_t0, strlen(src));
+-      fw_log_call("library", call, end, lib != nil, "unknown", false, 0, 0, 0);
++      mtl_fw_stat_add(MTL_FW_STAT_LIBRARY, fw_t0, len);
+       fw_rec_library(lib, src, opts);
+       if (comp.device == fw_archive.device)
+          fw_archive_tag_library(lib, src, opts);
++      if (pending)
++         fw_large_end(cache, pending, lib);
++      if (call) {
++         static _Atomic uint64_t libraries[65536];
++         NSNumber *tag = lib ? objc_getAssociatedObject(lib, &fw_archive_lib_tag) : nil;
++         enum fw_seen seen = fw_observe(libraries, tag.unsignedLongLongValue, lib != nil);
++         fw_log_call("library", call, end, lib != nil,
++                     seen == FW_NEW ? "unseen" : seen == FW_REPEAT ? "library" : "unknown",
++                     false, 0, 0, 0, len);
++      }
+ 
+       if (lib == nil) {
+          mesa_loge("Failed to create MTLLibrary: %s", [error.localizedDescription UTF8String]);

@@ -1,0 +1,37 @@
+kernelbase: keep Proton WebView2 startup compatibility on ARM64
+
+CW 27281: sandboxed WebView2 renderers do not start on ARM64, including x64 under FEX.
+Match the executable after resolving the command line, not a path in an argument.
+Graphics policy belongs to the loaded Chromium engine (0015), not to CreateProcess.
+Test both CreateProcess paths with tests/runtime/command-line-additions.c.
+
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -560,6 +560,27 @@
+         app_name = name;
+     }
+ 
++#if defined(__aarch64__) || defined(__arm64ec__)
++    /* Proton CW 27281: WebView2's sandboxed renderers do not start on ARM64. */
++    p = wcsrchr( app_name, '\\' );
++    if (cmd_line && *cmd_line && !wcscmp( p ? p + 1 : app_name, L"msedgewebview2.exe" ))
++    {
++        static const WCHAR suffix[] = L" --no-sandbox";
++        size_t len = wcslen( tidy_cmdline );
++        WCHAR *line = HeapAlloc( GetProcessHeap(), 0, len * sizeof(WCHAR) + sizeof(suffix) );
++
++        if (!line)
++        {
++            status = STATUS_NO_MEMORY;
++            goto done;
++        }
++        memcpy( line, tidy_cmdline, len * sizeof(WCHAR) );
++        memcpy( line + len, suffix, sizeof(suffix) );
++        if (tidy_cmdline != cmd_line) HeapFree( GetProcessHeap(), 0, tidy_cmdline );
++        tidy_cmdline = line;
++    }
++#endif
++
+     /* Warn if unsupported features are used */
+ 
+     if (flags & (IDLE_PRIORITY_CLASS | HIGH_PRIORITY_CLASS | REALTIME_PRIORITY_CLASS |

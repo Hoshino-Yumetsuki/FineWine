@@ -1,0 +1,222 @@
+winemac: keep the compact shader overlay off cache hits and brief bursts.
+
+While investigating stutter during play, tracing the counter paths showed that
+creating a pipeline could attach an AppKit child window even when the cache
+served it without a Metal compile. Such hits also kept the window up after the
+last compile. A single compile that ended before the first tick got the same
+window, progress animation and fade as a sustained burst.
+
+Keep the counters and wake protocol. In Compact, wait one timer sample for a
+further compile start or work still in flight or queued. Skip window selection
+and creation until then. Only Metal work keeps Compact up; Detailed still
+reports whole pipelines immediately, including hits. The existing overlay
+switch and FINEWINE_SHADER_OVERLAY select the mode as before.
+
+Checked the arm64 build, the wake protocol and the tick logic with a dummy
+window selector. tests/runtime/shader-overlay-driver.m covers cache traffic
+before and during a burst's fade, a long compile and a completed one-off.
+
+Generated-by: LLM
+
+diff --git a/dlls/winemac.drv/cocoa_shaderoverlay.m b/dlls/winemac.drv/cocoa_shaderoverlay.m
+index 737dd61..2d7e3df 100644
+--- a/dlls/winemac.drv/cocoa_shaderoverlay.m
++++ b/dlls/winemac.drv/cocoa_shaderoverlay.m
+@@ -5,7 +5,7 @@
+  * why. The graphics layers that compile them on the Mac side (DXMT, mtld3d, MoltenVK,
+  * KosmicKrisp) count each Metal library and pipeline they make into one block of counters
+  * that win32u.so exports (include/wine/finewine_shader_activity.h, dlls/win32u/finewine_shader.c).
+- * While that count moves, a capsule saying "Compiling shaders… N" (and "(M waiting)" when
++ * For sustained work, a capsule saying "Compiling shaders… N" (and "(M waiting)" when
+  * work is known to be pending), with a thin progress bar under the text, sits in the
+  * top-right corner of the program's window; it fades out 1.5 s after the last compile.
+  *
+@@ -18,7 +18,7 @@
+  * 3 detailed, 0 not said) changes it while the program runs, read on every tick.
+  *
+  * Cost. A compile costs its layer two atomic adds and one atomic load. Only the first compile
+- * after the overlay went to sleep does more: it signals a run loop source of this file's own
++ * or pipeline after sleep does more: it signals a run loop source of this file's own
+  * (CFRunLoopSourceSignal and CFRunLoopWakeUp, which are thread-safe, allocate nothing and
+  * never block). That is not OnMainThreadAsync, which allocates, takes a lock and runs
+  * Objective-C on the compiling thread. Between bursts there is no timer, no observer, no
+@@ -35,7 +35,7 @@
+  * Everything here runs on the main thread, in the common run loop modes only: never in the
+  * private mode the main thread waits in for a query to a Wine thread, where ordering windows
+  * could set off window code in the middle of that query. A compile that begins meanwhile
+- * leaves the source signalled and is shown as soon as the wait is over.
++ * leaves the source signalled and is sampled as soon as the wait is over.
+  *
+  * WINEDEBUG=+fwoverlay traces what the overlay does. FINEWINE_TEST_OVERLAY_FALLBACK_MATERIAL=1
+  * is for the tests only: it makes the overlay use the material of macOS 15 on a newer Mac.
+@@ -80,7 +80,7 @@
+ static const NSTimeInterval stuck_delay = 60.0;     /* in-flight compiles that never end */
+ static const NSTimeInterval full_hold = 0.35;       /* the bar shown full, before fading out */
+ static const NSTimeInterval bar_step_time = 0.15;   /* each move of the bar, a little over a tick */
+-static const CGFloat capsule_height = 36, capsule_radius = 18, edge_inset = 16;
++static const CGFloat initial_width = 180, capsule_height = 36, capsule_radius = 18, edge_inset = 16;
+ /* inside the capsule: insets 12 (sides) and 6 (top, bottom); a 16-point row with the spinner
+  * and the text; 5 points; the bar, 3 points high, as wide as the row */
+ static const CGFloat side_inset = 12, top_inset = 6, row_height = 16, bar_gap = 5, bar_height = 3;
+@@ -304,6 +304,7 @@ + (void) burstBegan;
+ static uint64_t p_stuck_allowance, p_stuck_mark;  /* the stuck guard, for pipelines */
+ enum { mode_off = 1, mode_compact = 2, mode_detailed = 3 };
+ static int shown_mode;                  /* the detail level on the last tick */
++static BOOL compact_pending, compact_ready;  /* sample once before doing any window work */
+ #define RATE_SAMPLES 50                 /* 5 s of ticks */
+ static NSTimeInterval rate_t[RATE_SAMPLES];
+ static uint64_t rate_n[RATE_SAMPLES];
+@@ -502,7 +503,7 @@ + (BOOL) wantsFallbackMaterial
+     + (void) makePanel
+     {
+         NSView* material;
+-        NSRect rect = NSMakeRect(0, 0, 180, capsule_height);
++        NSRect rect = NSMakeRect(0, 0, initial_width, capsule_height);
+
+         panel = [[FWShaderOverlayPanel alloc] initWithContentRect:rect
+                                                         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+@@ -592,7 +593,8 @@ + (WineWindow*) chooseTarget
+         WineApplicationController* controller = [WineApplicationController sharedController];
+         NSMutableArray* candidates = [NSMutableArray array];
+         WineWindow* front = [controller frontWineWindow];
+-        NSSize need = NSMakeSize(NSWidth([panel frame]) + 2 * edge_inset, capsule_height + 2 * edge_inset);
++        CGFloat width = panel ? NSWidth([panel frame]) : initial_width;
++        NSSize need = NSMakeSize(width + 2 * edge_inset, capsule_height + 2 * edge_inset);
+         WineWindow* fallback = nil;
+
+         if (front) [candidates addObject:front];
+@@ -633,9 +635,11 @@ + (void) detach
+
+     + (void) takeDown
+     {
++        if (!attached) return;
+         [self detach];
+         if ([panel isVisible]) [panel orderOut:nil];
+         [spinner stopAnimation:nil];
++        [bar stop];
+     }
+
+     + (void) fullScreenWillChange:(NSNotification*)note
+@@ -705,7 +709,7 @@ + (void) resetProgress:(uint64_t)base
+         prog_seg_done = 0;
+         prog_unknown_ticks = 0;
+         prog_full = FALSE;
+-        [bar setProgress:0 indeterminate:NO animated:NO];
++        if (attached) [bar setProgress:0 indeterminate:NO animated:NO];
+     }
+
+     /* Progress within the run: done / (done + compiling + waiting), where done counts the
+@@ -806,11 +810,9 @@ + (void) hideAndSleep
+         fading_out = FALSE;
+         fade_generation++;
+         [self takeDown];
+-        [panel setAlphaValue:1];
+         [tick_timer invalidate];
+         tick_timer = nil;
+         prog_full = FALSE;
+-        [bar stop];
+         width_floor = 0;
+         shown_frame = NSZeroRect;
+         rate_count = rate_next = 0;
+@@ -823,9 +825,9 @@ + (void) hideAndSleep
+
+     + (void) burstBegan
+     {
+-        if (!panel) [self makePanel];
+         if (!tick_timer)
+         {
++            compact_pending = compact_ready = FALSE;
+             tick_timer = [NSTimer timerWithTimeInterval:tick_interval target:self selector:@selector(tick:)
+                                                userInfo:nil repeats:YES];
+             /* the common modes only (see the top of this file) */
+@@ -846,27 +848,31 @@ + (void) tick:(NSTimer*)timer
+         int64_t queued, queued_pos;
+         NSTimeInterval t = now();
+         WineWindow* target;
+-        BOOL busy;
++        BOOL busy, new_compiles, pipelines_changed;
+         int mode = overlay_mode();
+
+         read_counters(&started, &finished, &queued);
+         read_pipelines(&p_started, &p_finished, &p_cached);
++        new_compiles = started != seen_started;
++        pipelines_changed = p_started != seen_p_started || p_finished != seen_p_finished || p_cached != seen_p_cached;
+         if (mode != shown_mode)
+         {
+             TRACE("detail level %d\n", mode);
+             shown_mode = mode;
++            if (mode == mode_detailed) last_change = t;
++            compact_pending = compact_ready = FALSE;
+             width_floor = 0;    /* the capsule fits the new text, smaller or not */
+         }
+-        if (p_started != seen_p_started || p_finished != seen_p_finished || p_cached != seen_p_cached)
++        if (pipelines_changed)
+         {
+             seen_p_started = p_started;
+             seen_p_finished = p_finished;
+             seen_p_cached = p_cached;
+-            last_change = t;
++            if (mode != mode_compact) last_change = t;
+         }
+         shown_rate = rate_add(t, p_started ? p_finished : finished);
+         /* new work after the bar was shown full: a new run of the bar, from what was done then */
+-        if (prog_full && started != prog_full_started)
++        if (prog_full && (started != prog_full_started || (mode == mode_detailed && pipelines_changed)))
+             [self resetProgress:prog_full_finished];
+         if (started != seen_started || finished != seen_finished || queued != seen_queued)
+         {
+@@ -904,7 +910,8 @@ + (void) tick:(NSTimer*)timer
+             p_stuck_mark = p_finished;
+         }
+         if (p_stuck_allowance > p_in_flight) p_stuck_allowance = p_in_flight;
+-        busy = in_flight > stuck_allowance || queued_pos > stuck_queue_allowance || p_in_flight > p_stuck_allowance;
++        busy = in_flight > stuck_allowance || queued_pos > stuck_queue_allowance ||
++               (mode != mode_compact && p_in_flight > p_stuck_allowance);
+
+         /* Stuck guard: compiles that began and never ended, or a queue that never empties,
+          * and nothing else moving for a minute. They no longer keep the overlay up. */
+@@ -923,9 +930,30 @@ + (void) tick:(NSTimer*)timer
+
+         if (busy || t - last_change < idle_delay)
+             [self cancelFadeOut];
+-        [self updateProgressFinished:finished
+-                                live:(in_flight > stuck_allowance ? in_flight - stuck_allowance : 0)
+-                             waiting:(uint64_t)(queued_pos > stuck_queue_allowance ? queued_pos - stuck_queue_allowance : 0)];
++
++        /* FineWine (0173): creating a pipeline can be just a cache lookup. Compact
++         * reports Metal work, not pipeline traffic. Wait one sample for another
++         * start or work still in flight; a completion alone cannot open a window.
++         * Keep sampling a stream of hits quietly instead of rearming on each one. */
++        if (mode == mode_compact && !compact_ready)
++        {
++            BOOL work = busy || new_compiles;
++            compact_ready = compact_pending && work && timer != nil;
++            compact_pending = work;
++            if (!compact_ready)
++            {
++                [self takeDown];
++                if (!work)
++                {
++                    if (prog_base != finished || prog_full) [self resetProgress:finished];
++                    /* Keep a live switch to Detailed working during a long pipeline too. */
++                    if (timer && !pipelines_changed &&
++                        (p_in_flight <= p_stuck_allowance || t - last_change >= stuck_delay))
++                        [self hideAndSleep];
++                }
++                return;
++            }
++        }
+
+         if (TRACE_ON(fwoverlay))
+         {
+@@ -958,6 +986,10 @@ + (void) tick:(NSTimer*)timer
+         {
+             NSRect frame;
+
++            if (!panel) [self makePanel];
++            [self updateProgressFinished:finished
++                                    live:(in_flight > stuck_allowance ? in_flight - stuck_allowance : 0)
++                                 waiting:(uint64_t)(queued_pos > stuck_queue_allowance ? queued_pos - stuck_queue_allowance : 0)];
+             [self updateTextAndWidth];
+             if (target != attached || [panel parentWindow] != target)
+             {

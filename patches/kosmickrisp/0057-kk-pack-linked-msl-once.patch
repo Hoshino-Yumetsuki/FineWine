@@ -1,0 +1,230 @@
+kk: pack the MSL of each linked stage once
+
+During graphics compilation the VS took a full text copy of each additional
+stage and geometry kernel before Metal ran. Afterward both the VS and the
+original stage deflated that same text. Move ownership to the VS instead.
+Once Metal is done and temporary stages are gone, pack once and copy the
+result back to each retained stage. They can still be freed in either order.
+A failed copy goes through the shader set's existing error cleanup. As before,
+FW_KK_PACK_MSL=0, unprofitable compression or a packing failure keeps text.
+Use atomic accesses for the packing and unroll settings on parallel first use.
+
+For a size-only cache query that reaches the driver, count the original bytes
+(including the NUL) without unpacking. Real writes still emit the same text,
+entry points and alignment. No changes to keys, cache limits or disk format.
+
+CPU microbenchmark on arm64, median of five runs of 200 synthetic 16 KiB VS
+and 128 KiB FS pairs: gathering and packing took 83.2 ms before, 42.1 ms
+after (600 deflates to 400). The driver's size pass went from 23.3 ms to
+under 0.02 ms. Compared serialized bytes with the old driver helpers and with
+packing off. These are not frame times or whole-pipeline measurements.
+
+Tested tests/kosmickrisp/msl-packing.c with ASan and UBSan, packing on and
+off, and the native shader-activity.c test including kk stress.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 535d572..9797ab0 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1300,10 +1300,12 @@ kk_msl_free(struct msl_compile_data *data)
+ static bool
+ kk_msl_packing(void)
+ {
+-   static int on = -1;
++   static int enabled = -1;
++   int on = p_atomic_read(&enabled);
+    if (on < 0) {
+       const char *v = getenv("FW_KK_PACK_MSL");
+       on = !(v && !strcmp(v, "0"));
++      p_atomic_set(&enabled, on);
+    }
+    return on;
+ }
+@@ -1336,7 +1338,7 @@ kk_msl_pack(struct msl_compile_data *data)
+       free(buf);
+    }
+    /* Not packed: at least not the grown buffer, only the text. */
+-   char *fit = ralloc_strdup(NULL, data->code);
++   char *fit = ralloc_memdup(NULL, data->code, size);
+    if (fit) {
+       ralloc_free(data->code);
+       data->code = fit;
+@@ -1864,12 +1866,14 @@ kk_compile_nir_shader(struct kk_device *dev, nir_shader *nir,
+ static unsigned
+ fw_unroll_limit(void)
+ {
+-   static int limit = -1;
++   static int cached = -1;
++   int limit = p_atomic_read(&cached);
+    if (limit < 0) {
+       const char *s = getenv("FW_KK_UNROLL_LIMIT");
+       limit = s && *s ? atoi(s) : 4096;
+       if (limit < 0)
+          limit = 0;
++      p_atomic_set(&cached, limit);
+    }
+    return limit;
+ }
+@@ -2167,22 +2171,72 @@ kk_compile_depth_stencil_state(struct kk_device *device,
+    return kk_compile_ds_state(device, &info);
+ }
+
++/* The VS owns the entire pipeline, including on failure. Only stages that
++ * survive linking need their own copies, after the VS has packed its MSL. */
+ static void
++kk_msl_move(struct msl_compile_data *dst, struct msl_compile_data *src)
++{
++   *dst = *src;
++   *src = (struct msl_compile_data){0};
++}
++
++static bool
+ kk_msl_copy(struct msl_compile_data *dst, const struct msl_compile_data *src)
+ {
+-   dst->code = src->code ? ralloc_strdup(NULL, src->code) : NULL;
+-   dst->entrypoint_name = ralloc_strdup(NULL, src->entrypoint_name);
++   if (!src->entrypoint_name || (!src->code && !src->packed))
++      return false;
++
++   dst->entrypoint_name = ralloc_memdup(NULL, src->entrypoint_name,
++                                        strlen(src->entrypoint_name) + 1);
++   if (!dst->entrypoint_name)
++      return false;
++
+    if (src->packed) {
+       dst->packed = malloc(src->packed_size);
+-      if (dst->packed)
+-         memcpy(dst->packed, src->packed, src->packed_size);
+-      dst->packed_size = dst->packed ? src->packed_size : 0;
++      if (!dst->packed)
++         return false;
++      memcpy(dst->packed, src->packed, src->packed_size);
++      dst->packed_size = src->packed_size;
+       dst->code_size = src->code_size;
++   } else {
++      dst->code = ralloc_memdup(NULL, src->code, strlen(src->code) + 1);
++      if (!dst->code)
++         return false;
+    }
++   return true;
+ }
+
+-/* Copies all msl shader data to the vertex and gathers information for pipeline
+- * compilation. */
++/* The VS owns the linked MSL. Give the retained stages independent copies
++ * for the cache, without packing any of their code a second time. */
++static bool
++kk_pack_pipeline_msl(struct kk_shader **shaders, uint32_t shader_count)
++{
++   struct kk_shader *first = shaders[0];
++   for (uint32_t i = 0; i < shader_count; i++) {
++      struct kk_shader *s = shaders[i];
++      if (i == 0 || first->vk.stage == MESA_SHADER_COMPUTE) {
++         kk_shader_pack_msl(s);
++         continue;
++      }
++
++      mesa_shader_stage stage = s->info.stage;
++      if (!kk_msl_copy(&s->msl_data[stage], &first->msl_data[stage]))
++         return false;
++
++      if (stage == MESA_SHADER_GEOMETRY) {
++         if (!kk_msl_copy(&s->gs_main, &first->gs_main))
++            return false;
++         if (s->info.gs.prefix_sum &&
++             !kk_msl_copy(&s->gs_count, &first->gs_count))
++            return false;
++         if (s->info.gs.xfb && !kk_msl_copy(&s->gs_pre, &first->gs_pre))
++            return false;
++      }
++   }
++   return true;
++}
++
++/* Move each stage's MSL to the vertex shader for pipeline compilation. */
+ static void
+ gather_graphics_pipeline_create_info(
+    const struct vk_graphics_pipeline_state *state, struct kk_shader **shaders,
+@@ -2245,7 +2299,7 @@ gather_graphics_pipeline_create_info(
+    for (uint32_t i = 1; i < shader_count; ++i) {
+       struct kk_shader *s = shaders[i];
+       mesa_shader_stage stage = s->info.stage;
+-      kk_msl_copy(&vs->msl_data[stage], &s->msl_data[stage]);
++      kk_msl_move(&vs->msl_data[stage], &s->msl_data[stage]);
+
+       info->vs.additional_stages_bits |= BITFIELD_BIT(stage);
+
+@@ -2256,11 +2310,11 @@ gather_graphics_pipeline_create_info(
+          info->vs.tess_local_thread_size = s->info.tess.tcs_output_patch_size;
+
+       if (s->info.stage == MESA_SHADER_GEOMETRY) {
+-         kk_msl_copy(&vs->gs_main, &s->gs_main);
++         kk_msl_move(&vs->gs_main, &s->gs_main);
+          if (s->info.gs.prefix_sum)
+-            kk_msl_copy(&vs->gs_count, &s->gs_count);
++            kk_msl_move(&vs->gs_count, &s->gs_count);
+          if (s->info.gs.xfb)
+-            kk_msl_copy(&vs->gs_pre, &s->gs_pre);
++            kk_msl_move(&vs->gs_pre, &s->gs_pre);
+          info->vs.gs = s->info.gs;
+          gs = s;
+       }
+@@ -2930,6 +2984,9 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
+       }
+    }
+
++   if (result == VK_SUCCESS && !kk_pack_pipeline_msl(shaders, shader_count))
++      result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
++
+    if (result != VK_SUCCESS) {
+       for (uint32_t i = 0; i < shader_count; i++) {
+          kk_shader_destroy(&dev->vk, shaders[i], pAllocator);
+@@ -2938,9 +2995,6 @@ kk_compile_shaders_impl(struct vk_device *device, uint32_t shader_count,
+       /* Memset the output array */
+       memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+    } else {
+-      /* FineWine: the pipelines are made; keep the MSL packed from here on. */
+-      for (uint32_t i = 0; i < shader_count; i++)
+-         kk_shader_pack_msl(shaders[i]);
+       memcpy(shaders_out, shaders, shader_count * sizeof(*shaders_out));
+    }
+
+@@ -2962,17 +3016,31 @@ kk_msl_serialize(const struct msl_compile_data *data, struct blob *blob)
+ {
+    /* The text as before, unpacked for the time it takes: a cache written by
+     * this driver stays readable by one that keeps the text. */
+-   char *unpacked;
+-   const char *code = kk_msl_text(data, &unpacked);
+-   if (code == NULL) {
++   if (!data->entrypoint_name || (!data->code && !data->packed)) {
+       blob->out_of_memory = true;
+       return;
+    }
+-   uint32_t entrypoint_length = strlen(data->entrypoint_name) + 1;
+-   uint32_t code_length = strlen(code) + 1;
++   const uint32_t entrypoint_length = strlen(data->entrypoint_name) + 1;
++   const uint32_t code_length = data->code ? strlen(data->code) + 1
++                                           : data->code_size;
+    blob_write_uint32(blob, entrypoint_length);
+    blob_write_uint32(blob, code_length);
+    blob_write_bytes(blob, data->entrypoint_name, entrypoint_length);
++   if (blob->out_of_memory)
++      return;
++
++   /* A size query needs the length including the terminator, not the text. */
++   if (blob->fixed_allocation && !blob->data) {
++      blob_reserve_bytes(blob, code_length);
++      return;
++   }
++
++   char *unpacked;
++   const char *code = kk_msl_text(data, &unpacked);
++   if (!code) {
++      blob->out_of_memory = true;
++      return;
++   }
+    blob_write_bytes(blob, code, code_length);
+    free(unpacked);
+ }

@@ -3,7 +3,10 @@
  * runtime patch 0098). The block is defined here, in the program, where dlsym(RTLD_DEFAULT)
  * finds it as it finds win32u.so's in Wine. A native Mac program: no Wine is involved.
  *
- *   shader-activity <libMoltenVK.dylib | libvulkan_kosmickrisp.dylib> [mvk|kk]
+ *   shader-activity <libMoltenVK.dylib | libvulkan_kosmickrisp.dylib> [mvk|kk] [stress|cold|warm]
+ *   kk cold/warm checks first-use disk misses/hits in a fresh process (tests/kosmickrisp/disk-cache.sh).
+ *   The optional kk stress run exercises eviction, concurrent reuse and device teardown
+ *   instead of the draw tests. Run with an empty FW_KK_PIPELINE_ARCHIVE_DIR.
  *
  * Build with -DFW_NO_BLOCK to leave the block out: the driver must then work unchanged.
  * Prints one line per step with the started/finished deltas, and "fwcount: ok" at the end.
@@ -22,6 +25,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
+#include <pthread.h>
 #include "wine/finewine_shader_activity.h"
 #include "fw_comp.h"
 #include "fw_vert.h"
@@ -115,10 +120,62 @@ static void barrier_general(VkCommandBuffer cmd, VkImage image, VkImageLayout fr
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
+static void create_and_release(const VkComputePipelineCreateInfo *info)
+{
+    VkPipeline p;
+    CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, info, NULL, &p), "stress compute");
+    vkDestroyPipeline(device, p, NULL);
+}
+
+static void *repeat_compute(void *arg)
+{
+    for (int i = 0; i < 1000; i++) create_and_release(arg);
+    return NULL;
+}
+
+static void concurrent_compute(VkComputePipelineCreateInfo *info)
+{
+    pthread_t workers[8];
+    for (int i = 0; i < 8; i++)
+        if (pthread_create(&workers[i], NULL, repeat_compute, info)) exit(1);
+    for (int i = 0; i < 8; i++)
+        if (pthread_join(workers[i], NULL)) exit(1);
+}
+
+static void stress_device_cache(VkComputePipelineCreateInfo *info, uint32_t *scale)
+{
+    *scale = 1000;
+    concurrent_compute(info); /* Race the first insertion and last release. */
+    mark();
+    concurrent_compute(info);
+    expect("8000 concurrent requests for a prepared shader", 0, 0);
+
+    /* The idle list fits at most 512 objects. Preserve an active reference
+     * as other entries cycle through and evict the first specialization. */
+    *scale = 1001;
+    VkPipeline held;
+    CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, info, NULL, &held), "held compute");
+    mark();
+    for (*scale = 1002; *scale < 1542; (*scale)++) create_and_release(info);
+    expect("540 distinct specializations", 1080, 1080);
+    mark();
+    *scale = 1001;
+    create_and_release(info);
+    vkDestroyPipeline(device, held, NULL);
+    *scale = 1541;
+    create_and_release(info);
+    expect("still referenced and most recently released", 0, 0);
+    mark();
+    *scale = 1000;
+    create_and_release(info);
+    expect("evicted specialization needs a pipeline again", 1, 2);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { printf("usage: fwcount <driver dylib> [mvk|kk]\n"); return 2; }
     int kk = argc > 2 && !strcmp(argv[2], "kk");
+    int disk = kk && argc > 3 && (!strcmp(argv[3], "cold") || !strcmp(argv[3], "warm"));
     __atomic_store_n(&A->wake, wake_stub, __ATOMIC_RELEASE);
     __atomic_store_n(&A->sleeping, 1, __ATOMIC_SEQ_CST);
 
@@ -183,7 +240,10 @@ int main(int argc, char **argv)
     cpi.stage.module = cs; cpi.stage.pName = "main"; cpi.layout = cpl;
     VkPipeline p;
     mark();
-    CHECK(vkCreateComputePipelines(device, cache, 1, &cpi, NULL, &p), "compute pipeline");
+    uint64_t first_cached = A->pipelines_cached;
+    CHECK(vkCreateComputePipelines(device, disk ? VK_NULL_HANDLE : cache, 1, &cpi, NULL, &p), "compute pipeline");
+    if (disk && A->pipelines_cached - first_cached != (uint64_t)!strcmp(argv[3], "warm"))
+        FAIL("first compute pipeline: expected %s disk cache", argv[3]);
     /* MoltenVK: library + PSO; KosmicKrisp: library + PSO */
     expect("compute pipeline, first time", 2, 2);
 #ifndef FW_NO_BLOCK
@@ -193,7 +253,7 @@ int main(int argc, char **argv)
     vkDestroyPipeline(device, p, NULL);
 
     mark();
-    CHECK(vkCreateComputePipelines(device, cache, 1, &cpi, NULL, &p), "compute pipeline again");
+    CHECK(vkCreateComputePipelines(device, disk ? VK_NULL_HANDLE : cache, 1, &cpi, NULL, &p), "compute pipeline again");
     /* MoltenVK: the library comes from its shader cache, the PSO is made again (1);
      * KosmicKrisp: the whole shader comes from the pipeline cache (0). */
     expect("same compute pipeline, same cache", kk ? 0 : 1, kk ? 0 : 1);
@@ -229,6 +289,24 @@ int main(int argc, char **argv)
     if (__atomic_load_n(&A->sleeping, __ATOMIC_SEQ_CST)) FAIL("sleeping still set after a compile");
 #endif
 
+    if (disk || (kk && argc > 3 && !strcmp(argv[3], "stress"))) {
+        if (!disk) stress_device_cache(&cpi, &scale);
+        vkDestroyPipeline(device, p, NULL);
+        vkDestroyPipelineCache(device, cache, NULL);
+        PFN_vkDestroyShaderModule destroy_module = (PFN_vkDestroyShaderModule)vkGetDeviceProcAddr(device, "vkDestroyShaderModule");
+        PFN_vkDestroyPipelineLayout destroy_layout = (PFN_vkDestroyPipelineLayout)vkGetDeviceProcAddr(device, "vkDestroyPipelineLayout");
+        destroy_module(device, cs, NULL);
+        destroy_module(device, cpi.stage.module, NULL);
+        destroy_layout(device, cpl, NULL);
+        destroy_layout(device, gpl, NULL);
+        ((PFN_vkDestroyDescriptorSetLayout)vkGetDeviceProcAddr(device, "vkDestroyDescriptorSetLayout"))(device, dsl, NULL);
+        ((PFN_vkDestroyDevice)vkGetDeviceProcAddr(device, "vkDestroyDevice"))(device, NULL);
+        ((PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance"))(instance, NULL);
+        if (A->started != A->finished) FAIL("unbalanced compile counters after teardown");
+        if (!failures) printf("fwcount: ok\n");
+        return failures != 0;
+    }
+
     /* Graphics: two colour attachments */
     VkShaderModule vs = make_module(spv_fw_vert, sizeof(spv_fw_vert));
     VkShaderModule fs = make_module(spv_fw_frag, sizeof(spv_fw_frag));
@@ -253,6 +331,43 @@ int main(int argc, char **argv)
     CHECK(vkCreateGraphicsPipelines(device, cache, 1, &gpi, NULL, &gp), "graphics pipeline");
     /* VS library + FS library + PSO in both drivers */
     expect("graphics pipeline, first time", 3, 3);
+
+    /* Like a game that prepares a scene, releases its PSOs and requests them again
+     * while moving. No application VkPipelineCache: exercise the driver's own cache. */
+    if (kk) {
+        VkPipeline hot;
+        CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpi, NULL, &hot), "prepare graphics");
+        vkDestroyPipeline(device, hot, NULL);
+        CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpi, NULL, &hot), "prepare compute");
+        vkDestroyPipeline(device, hot, NULL);
+        /* Use the same compute stage with a fresh application cache. There is
+         * no intervening stage that could evict the library from its slot. */
+        VkPipelineCache fresh;
+        CHECK(vkCreatePipelineCache(device, &pci, NULL, &fresh), "fresh cache");
+        mark();
+        CHECK(vkCreateComputePipelines(device, fresh, 1, &cpi, NULL, &hot), "reuse library");
+        expect("same library across caches, new compute PSO", 1, 1);
+        vkDestroyPipeline(device, hot, NULL);
+        vkDestroyPipelineCache(device, fresh, NULL);
+        uint64_t cached = A->pipelines_cached;
+        mark();
+        struct timespec start, end;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        for (int i = 0; i < 100; i++) {
+            CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpi, NULL, &hot), "repeat graphics");
+            vkDestroyPipeline(device, hot, NULL);
+            CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpi, NULL, &hot), "repeat compute");
+            vkDestroyPipeline(device, hot, NULL);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        printf("  100 graphics + compute pairs: %.3f ms; %llu served without NIR/MSL compilation\n",
+               (end.tv_sec - start.tv_sec) * 1000.0 + (end.tv_nsec - start.tv_nsec) / 1e6,
+               (unsigned long long)(A->pipelines_cached - cached));
+        expect("repeated pipelines after release, no application cache", 0, 0);
+#ifndef FW_NO_BLOCK
+        if (A->pipelines_cached - cached != 200) FAIL("repeated pipeline cache misses");
+#endif
+    }
 
     /* Internal work: clears, a scaled blit, a copy, a resolve. None of it is the application's. */
     VkImageUsageFlags u = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;

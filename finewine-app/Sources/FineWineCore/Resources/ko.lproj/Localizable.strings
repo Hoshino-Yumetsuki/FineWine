@@ -885,18 +885,21 @@
 "tag_color.gray" = "회색";
 
 "config.pipeline_archive_title" = "컴파일된 셰이더를 프리픽스에 보관";
-"config.pipeline_archive_desc" = "KosmicKrisp가 만든 셰이더의 GPU 코드를 이 프리픽스에 저장해, 다음 실행 때 다시 컴파일하지 않고 그대로 씁니다. KosmicKrisp에서 실행되는 프로그램만 사용합니다.";
+"config.pipeline_archive_desc" = "DXMT와 KosmicKrisp는 컴파일된 파이프라인을 이 프리픽스에 각각 저장해 다음 실행 때 재사용합니다. Metal 용량 한도는 각 아카이브에 별도로 적용됩니다.";
 "config.tune_compile_title" = "셰이더 컴파일을 이 Mac에 맞추기";
 "config.tune_compile_desc" = "Metal은 이 Mac이 허용하는 만큼 컴파일러 스레드를 쓰고, Unreal Engine 게임은 미리 하는 셰이더 컴파일에 %@개 스레드(성능 코어마다 하나)를 씁니다.";
 "config.skip_unreal_setup_title" = "Unreal Engine 셰이더 준비 건너뛰기";
 "config.skip_unreal_setup_desc" = "Unreal Engine 게임이 모든 셰이더를 먼저 컴파일하지 않고 시작합니다(\"Setup in progress\"). 더 빨리 시작하지만, 각 셰이더를 처음 쓸 때 만들기 때문에 플레이 중 끊김이 생깁니다.";
 "shadercache.card" = "컴파일된 셰이더";
+"shadercache.defaults" = "기본 셰이더 캐시 한도";
+"shadercache.defaults_desc" = "한도는 프리픽스마다 별도로 적용됩니다. 백그라운드 준비가 꺼져 있어도 기본값을 선택한 항목은 이 설정을 따릅니다.";
+"shadercache.inherit" = "기본값을 선택하면 설정 › 셰이더 준비의 한도를 사용합니다.";
 "shadercache.archive_limit" = "Metal 파이프라인 아카이브 한도";
 "shadercache.mesa_limit" = "Mesa 셰이더 캐시 한도";
 "shadercache.presets" = "프리셋 선택";
 "shadercache.unlimited" = "무제한";
 "shadercache.limits" = "정수를 입력하거나 프리셋을 선택하세요. 프로그램을 다시 시작하면 한도가 각각 적용됩니다. 무제한으로 설정하면 디스크가 가득 찰 수 있습니다.";
-"shadercache.legacy" = "이 런타임에서는 용량을 직접 입력하세요. Metal 아카이브 파일 수에도 제한이 있을 수 있습니다.";
+"shadercache.legacy" = "무제한을 선택해도 이전 버전의 백엔드는 마지막으로 지정한 용량을 사용합니다.";
 "shadercache.shared_running" = "공유 캐시를 지우려면 모든 프리픽스의 프로그램을 종료하세요.";
 "validation.shader_cache_limit" = "각 셰이더 캐시에 1~%@ GiB 사이의 정수를 입력하세요.";
 "shadercache.footnote" = "캐시를 지워도 잃는 것은 시간뿐입니다. 게임이 다음에 필요할 때 다시 컴파일합니다.";
@@ -913,7 +916,7 @@
 "shadercache.kind.kosmicKrispShaders" = "KosmicKrisp 셰이더 캐시";
 "shadercache.kind.vkd3dProton" = "vkd3d-proton (Direct3D 12)";
 "shadercache.kind.dxvk" = "DXVK (Direct3D 9)";
-"shadercache.kind.dxmt" = "DXMT 및 Metal (프로그램별)";
+"shadercache.kind.dxmt" = "DXMT 및 Metal";
 "shadercache.kind.mtld3d" = "mtld3d (Direct3D 9)";
 "shadercache.kind.glDirect" = "GLDirect (OpenGL)";
 "shadercache.kind.metal" = "Metal";
@@ -1423,7 +1426,7 @@
 "env_known.WINE_HEAP_TOP_DOWN" = "1이면 높은 주소부터 메모리를 할당합니다.";
 "env_known.WINE_DISABLE_SFN" = "1이면 8.3 짧은 파일 이름(PROGRA~1 등)을 끕니다.";
 "env_known.FINEWINE_NO_REDIST_STANDIN" = "0이면 32비트 Visual C++ 및 DirectX 설치 프로그램을 실행하지 않고 아무것도 하지 않는 프로그램으로 바꿉니다.";
-"env_known.FINEWINE_CHROMIUM_FLAGS" = "웹 기반 런처(Chromium, CEF)용 스위치. \"none\"이면 아무것도 추가하지 않습니다. 기본값은 메인 프로세스에서 소프트웨어로 그립니다.";
+"env_known.FINEWINE_CHROMIUM_FLAGS" = "Chromium 기반 런처용 스위치입니다. 기본적으로 메인 프로세스에서 GPU 합성을 사용합니다. \"none\"으로 설정하면 스위치를 추가하지 않습니다.";
 "env_known.FINEWINE_BREAK_JOIN_DEADLOCK" = "0이면 스레드가 자신을 기다리는 쪽이 가진 잠금을 기다리는 문제의 수정(디비전 종료 멈춤)을 끕니다.";
 "env_known.FINEWINE_DUALSTACK_IPV4_OPTIONS" = "0이면 IPv6 소켓의 IPv4 옵션을 끕니다.";
 "env_known.WINE_IGNORE_STARTUP_SHOW_WINDOW" = "1이면 프로그램이 시작될 때 지정된 윈도우 상태를 무시합니다. 런처에서 열면 최소화되거나 숨겨지는 게임용입니다.";

@@ -27,6 +27,31 @@ final class ShaderCachesTests: XCTestCase {
         XCTAssertTrue(rendererChanged(from: old, to: new), "another backend for Direct3D 10 and 11")
     }
 
+    func testBackendChangeClearsPrivateCachesButKeepsSharedMetalUntilExplicitlyCleared() throws {
+        let sandbox = Sandbox(), fm = FileManager.default
+        let system = sandbox.root.appendingPathComponent("cache")
+        var service = PrefixService(paths: sandbox.paths, runner: RecordingRunner())
+        service.shaderCaches = ShaderCaches(systemCacheDirectory: system)
+        let manifest = RuntimeManifest(id: "r", name: "R", version: "1", wineVersion: "11.21")
+        let runtime = try service.runtimes.installManaged(from: sandbox.makeRuntime(manifest: manifest))
+        var prefix = try service.createPrefix(name: "Ember Vale", runtime: runtime)
+        prefix.metadata.programs = [Program(name: "Ember Vale", windowsPath: #"C:\Games\EmberVale.exe"#)]
+
+        let archive = ShaderCaches.dxmtArchiveDirectory(inPrefix: prefix.directory).appendingPathComponent("chunk.mtlarchive")
+        let dxmt = system.appendingPathComponent("dxmt/EmberVale.exe/shaders_320.db")
+        let shared = system.appendingPathComponent("org.finewine.game/com.apple.metal/1/functions.data")
+        for file in [archive, dxmt, shared] { sandbox.write("x", to: file) }
+
+        prefix.metadata.settings.graphicsBackend = .wined3d
+        prefix = try service.applySettings(to: prefix)
+        XCTAssertFalse(fm.fileExists(atPath: archive.path))
+        XCTAssertFalse(fm.fileExists(atPath: dxmt.path))
+        XCTAssertTrue(fm.fileExists(atPath: shared.path))
+
+        service.shaderCaches.clear(for: prefix, includingShared: true)
+        XCTAssertFalse(fm.fileExists(atPath: shared.path))
+    }
+
     func testClearingRemovesTheCachesOfThePrefixsProgramsAndMetals() throws {
         let sandbox = Sandbox(), fm = FileManager.default
         let system = sandbox.root.appendingPathComponent("cache")

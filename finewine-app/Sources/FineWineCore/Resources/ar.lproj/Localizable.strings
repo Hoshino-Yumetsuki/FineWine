@@ -878,18 +878,21 @@
 "tag_color.gray" = "رمادي";
 
 "config.pipeline_archive_title" = "الاحتفاظ بالمظللات المجمّعة (Shaders) في الحاوية";
-"config.pipeline_archive_desc" = "يحفظ KosmicKrisp شيفرة GPU للمظللات التي يبنيها في هذه الحاوية، فيجدها التشغيل التالي جاهزة بدل تجميعها من جديد. تستخدمه البرامج التي تعمل على KosmicKrisp فقط.";
+"config.pipeline_archive_desc" = "يحفظ كل من DXMT وKosmicKrisp مسارات المعالجة المجمّعة في هذه الحاوية لإعادة استخدامها عند التشغيل التالي. ينطبق حد Metal على كل أرشيف على حدة.";
 "config.tune_compile_title" = "مواءمة تجميع المظللات مع هذا الـ Mac";
 "config.tune_compile_desc" = "يستخدم Metal أكبر عدد ممكن من خيوط التجميع يسمح به هذا الـ Mac، وتُجمَّع مظللات ألعاب Unreal Engine مسبقًا بعدد %@ من الخيوط، خيط لكل نواة أداء.";
 "config.skip_unreal_setup_title" = "تخطي تجهيز مظللات ألعاب Unreal Engine";
 "config.skip_unreal_setup_desc" = "تبدأ ألعاب Unreal Engine دون تجميع كل مظللاتها أولًا (\"Setup in progress\"). تبدأ أسرع، لكنها تتقطع أثناء اللعب لأن كل مظلل يُبْنى عند أول استخدام له.";
 "shadercache.card" = "المظللات المجمّعة (Shaders)";
+"shadercache.defaults" = "الحدود الافتراضية لذاكرة تخزين المظللات المؤقتة";
+"shadercache.defaults_desc" = "تُطبَّق الحدود على كل حاوية على حدة. تتبع الخيارات المضبوطة على «افتراضي» هذه الإعدادات حتى عند إيقاف التحضير في الخلفية.";
+"shadercache.inherit" = "اختر «افتراضي» لاستخدام الحد المحدد في الإعدادات › تجهيز المظللات (Shaders).";
 "shadercache.archive_limit" = "حد أرشيف خطوط معالجة Metal";
 "shadercache.mesa_limit" = "حد ذاكرة تخزين مظللات Mesa";
 "shadercache.presets" = "اختيار حجم جاهز";
 "shadercache.unlimited" = "بلا حد";
 "shadercache.limits" = "أدخل عددًا صحيحًا أو اختر حجمًا جاهزًا. يُطبّق كل حد على حدة بعد إعادة تشغيل البرنامج. قد يمتلئ القرص عند اختيار «بلا حد».";
-"shadercache.legacy" = "تستخدم بيئة التشغيل هذه الأحجام المُدخلة وقد تحد أيضًا من عدد ملفات أرشيف Metal.";
+"shadercache.legacy" = "عند اختيار «بلا حدود»، تستخدم المحركات القديمة آخر حجم رقمي تم تحديده.";
 "shadercache.shared_running" = "أغلق البرامج في جميع الحاويات قبل مسح الذاكرة المؤقتة المشتركة.";
 "validation.shader_cache_limit" = "أدخل عددًا صحيحًا من 1 إلى %@ GiB لكل ذاكرة تخزين مؤقت للمظللات.";
 "shadercache.footnote" = "حذف ذاكرة تخزين مؤقت لا يكلف إلا الوقت: تُجمَّع المظللات من جديد عندما تحتاجها اللعبة.";
@@ -906,7 +909,7 @@
 "shadercache.kind.kosmicKrispShaders" = "ذاكرة تخزين التظليل المؤقتة لـ KosmicKrisp";
 "shadercache.kind.vkd3dProton" = "vkd3d-proton (Direct3D 12)";
 "shadercache.kind.dxvk" = "DXVK (Direct3D 9)";
-"shadercache.kind.dxmt" = "DXMT و Metal، لكل برنامج";
+"shadercache.kind.dxmt" = "DXMT وMetal";
 "shadercache.kind.mtld3d" = "mtld3d (Direct3D 9)";
 "shadercache.kind.glDirect" = "GLDirect (OpenGL)";
 "shadercache.kind.metal" = "Metal";
@@ -1424,7 +1427,7 @@
 "env_known.WINE_HEAP_TOP_DOWN" = "‏1 يخصص الذاكرة من العناوين العليا أولاً.";
 "env_known.WINE_DISABLE_SFN" = "‏1 يعطّل أسماء الملفات القصيرة 8.3 (مثل PROGRA~1).";
 "env_known.FINEWINE_NO_REDIST_STANDIN" = "‏0 يستبدل برامج إعداد Visual C++ وDirectX ذات 32 بت ببرنامج لا يفعل شيئاً بدلاً من تشغيلها.";
-"env_known.FINEWINE_CHROMIUM_FLAGS" = "مفاتيح للمشغّلات المبنية على الويب (Chromium وCEF). \"none\" لا يضيف شيئاً؛ والافتراضي يرسم برمجياً في العملية الرئيسية.";
+"env_known.FINEWINE_CHROMIUM_FLAGS" = "خيارات للمشغّلات المبنية على Chromium. يجري تركيب الصورة افتراضياً باستخدام معالج الرسومات في العملية الرئيسية. استخدم \"none\" لعدم إضافة أي خيارات.";
 "env_known.FINEWINE_BREAK_JOIN_DEADLOCK" = "‏0 يعطّل إصلاح خيط ينتظر قفلاً يملكه من ينتظره (تجمّد الخروج في The Division).";
 "env_known.FINEWINE_DUALSTACK_IPV4_OPTIONS" = "‏0 يعطّل خيارات IPv4 على مقابس IPv6.";
 "env_known.WINE_IGNORE_STARTUP_SHOW_WINDOW" = "‏1 يتجاهل حالة النافذة التي بدأ بها البرنامج، للألعاب التي تفتح مصغّرة أو مخفية من المشغّل.";

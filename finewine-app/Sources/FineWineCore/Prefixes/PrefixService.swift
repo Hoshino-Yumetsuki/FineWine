@@ -15,9 +15,8 @@ public struct PrefixService {
     public var processSizes: @Sendable ([Int32]) -> String = { HangSnapshotSystem.processSizes($0) }
     public var sampleProcess: @Sendable (Int32, Int, URL) -> Void = { HangSnapshotSystem.sample($0, seconds: $1, into: $2) }
 
-    /// The shader caches cleared when a prefix changes what draws Direct3D. Metal's and DXMT's
-    /// are in macOS' cache folder, outside anything a prefix owns, so a service only touches
-    /// them when it is told where that folder is: the app does (`withSystemShaderCaches()`).
+    /// The app supplies macOS' cache folder for per-program DXMT caches and for manual
+    /// clearing of the Metal caches shared by all prefixes.
     public var shaderCaches = ShaderCaches(systemCacheDirectory: nil)
 
     /// The Mac's macOS (26 for macOS 26), for what a new prefix starts with
@@ -243,12 +242,11 @@ public struct PrefixService {
         defer { try? FileManager.default.removeItem(at: file) }
         try runChecked(try planner(for: prefix).plan(importingRegistryFile: file), what: tr("error.step_apply_settings"))
 
-        // Direct3D drawn another way: the shaders compiled for the old way go, so that nothing
-        // of it is left for the new one. They are built again as games run.
+        // A backend change in one prefix shouldn't force other prefixes to recompile Metal shaders.
         if let currentPlanner,
            ShaderCaches.rendererChanged(from: prefix.metadata.appliedSettings, to: prefix.metadata.settings,
                                         planner: currentPlanner) {
-            shaderCaches.clear(for: prefix)
+            shaderCaches.clear(for: prefix, includingShared: false)
         }
 
         var updated = prefix

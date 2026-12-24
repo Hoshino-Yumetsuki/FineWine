@@ -1,0 +1,40 @@
+kk: initialize the upload pool count and honor release-resources resets
+
+vk_alloc2 can return nonzero memory. vk_command_pool_init clears only the
+embedded Vulkan pool, so num_free_bos could start above the cap and cause
+every upload BO to be destroyed on return until the first trim. Initialize
+the count alongside the empty list. On a successful pool reset with
+RELEASE_RESOURCES, drop cached upload BOs too, including ones just returned
+by the reset. Ordinary resets still reuse up to 32 BOs; no new switch, sweep
+or change to the Metal command allocator policy.
+
+Tested with tests/kosmickrisp/pool-upload.c against native drivers before
+and after this change. With a pool allocator that fills memory with 0xa5,
+20 recordings of 32 updates each made 640 pool allocations before and 32
+after. With zero-filled storage both made 32, but a release reset left 32
+BOs (4 MiB of upload capacity) cached before and none after. These are pool
+callback counts, not RSS or frame timings. trim-upload.c passed GPU readback.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index 7e7a2bf..f85b91b 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -274,7 +274,9 @@ kk_CreateCommandPool(VkDevice _device,
+       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+
++   /* vk_command_pool_init only clears the embedded vk_command_pool. */
+    list_inithead(&pool->free_bos);
++   pool->num_free_bos = 0;
+
+    *pCmdPool = kk_cmd_pool_to_handle(pool);
+
+@@ -327,6 +329,8 @@ kk_ResetCommandPool(VkDevice _device, VkCommandPool commandPool,
+       return result;
+
+    if (flags & VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT) {
++      /* The common reset has returned the command buffers' upload BOs. */
++      kk_cmd_pool_destroy_bos(pool);
+       kk_cmd_pool_release_mtl_objects(pool);
+    }
+

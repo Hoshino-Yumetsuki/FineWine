@@ -1,0 +1,136 @@
+kosmickrisp: don't lose active paging samples at every visible stall
+
+A series of gaps can reset the controller before it sees a full window.
+Carry only recent, sustained evidence over one bounded gap with swap-ins.
+Do not treat a loading pause's accumulated VM counts as an active rate.
+Keep counting every shown interval independently of this decision, with
+separate 250 ms and one second tails and a matched footprint sample.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index 2ccf704..a14198c 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -832,6 +832,7 @@ mtl_fw_read_activity(struct wsi_metal_activity *out)
+                    count >= TASK_VM_INFO_REV6_COUNT && vm.ledger_swapins >= 0;
+    if (out->vm_valid) {
+       out->swapins = vm.ledger_swapins;
++      out->footprint_mib = (uint32_t)(vm.phys_footprint >> 20);
+       out->decompressions = (uint32_t)vm.decompressions;
+    }
+ }
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index d9310b3..3dd915d 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -1303,10 +1303,12 @@ wsi_metal_present_info_complete(struct wsi_metal_present_info *present_info,
+          const struct wsi_metal_worst *w = &report.worst;
+          mesa_logi("FineWine worst shown: ms=%.2f prepare_gap=%.2f to_show=%.2f "
+                    "acquire=%.2f vm_valid=%u swapin_delta=%llu decompressions=%u "
+-                   "compiler=%u gpu_commit=%u",
++                   "compiler=%u gpu_commit=%u footprint_mib=%u; "
++                   "window >250ms=%u >1000ms=%u",
+                    report.max_ms, w->gap_ms, w->to_show_ms, w->acquire_ms,
+                    (unsigned)w->vm_valid, (unsigned long long)w->swapins,
+-                   w->decompressions, (unsigned)w->compiler, (unsigned)w->gpu);
++                   w->decompressions, (unsigned)w->compiler, (unsigned)w->gpu,
++                   w->footprint_mib, report.over250, report.over1000);
+       }
+    }
+ }
+diff --git a/src/vulkan/wsi/wsi_metal_frame_stats.h b/src/vulkan/wsi/wsi_metal_frame_stats.h
+index dc74ec3..86e45df 100644
+--- a/src/vulkan/wsi/wsi_metal_frame_stats.h
++++ b/src/vulkan/wsi/wsi_metal_frame_stats.h
+@@ -10,7 +10,7 @@
+ struct wsi_metal_activity {
+    uint64_t pipelines, libraries, hits, waits, active;
+    uint64_t slow_gpu, swapins;
+-   uint32_t decompressions;
++   uint32_t decompressions, footprint_mib;
+    bool vm_valid;
+    /* Copied from this drawable, not sampled at callback time. */
+    double prepared, acquire_ms;
+@@ -22,6 +22,7 @@ struct wsi_metal_activity {
+  * Per swapchain, protected by the present-info mutex. */
+ struct wsi_metal_pressure {
+    double last, elapsed;
++   bool carried;
+    uint64_t swapins, pages;
+    uint32_t decompressions, samples, swapped, slow, hot, cool, level;
+ };
+@@ -37,12 +38,29 @@ wsi_metal_pressure_tick(struct wsi_metal_pressure *s, double shown,
+       return;
+    }
+    const double dt = shown - s->last;
+-   if (!s->last || dt > 0.5 || a.swapins < s->swapins) {
+-      /* No evidence across a loading pause, counter reset or hide. */
++   if (!s->last || dt > 2.5 || a.swapins < s->swapins) {
++      /* No evidence across a long pause, counter reset or hide. */
+       *s = (struct wsi_metal_pressure){ .last = shown, .swapins = a.swapins,
+                                        .decompressions = a.decompressions };
+       return;
+    }
++   if (dt > 0.5) {
++      /* Don't repeatedly forget pressure during a series of short freezes.
++       * Require paging in the preceding active frames AND the gap, never
++       * count the gap's task deltas as active-frame work. At most one
++       * bridge per window; a second gap starts a fresh baseline. */
++      if (s->carried || a.swapins == s->swapins || s->samples < 6 ||
++          s->swapped * 2 < s->samples || s->pages < 8192.0 * s->elapsed) {
++         *s = (struct wsi_metal_pressure){0};
++      } else {
++         s->carried = true;
++         s->slow++;
++      }
++      s->last = shown;
++      s->swapins = a.swapins;
++      s->decompressions = a.decompressions;
++      return;
++   }
+    s->last = shown;
+    s->elapsed += dt;
+    s->samples++;
+@@ -78,6 +96,7 @@ wsi_metal_pressure_tick(struct wsi_metal_pressure *s, double shown,
+       s->cool = 0;
+    }
+    s->elapsed = 0;
++   s->carried = false;
+    s->pages = s->samples = s->swapped = s->slow = 0;
+ }
+ 
+@@ -87,7 +106,7 @@ wsi_metal_pressure_tick(struct wsi_metal_pressure *s, double shown,
+ struct wsi_metal_worst {
+    double gap_ms, to_show_ms, acquire_ms;
+    uint64_t swapins;
+-   uint32_t decompressions;
++   uint32_t decompressions, footprint_mib;
+    bool vm_valid, compiler, gpu;
+ };
+ 
+@@ -96,6 +115,7 @@ struct wsi_metal_report {
+    uint32_t intervals, p99_ms, slow, severe, builds, only_hits, waits;
+    double seconds, max_ms;
+    uint32_t severe_builds, measured, late, growing, acquired, gpu;
++   uint32_t over250, over1000;
+    uint32_t vm_pairs, slow_vm_pairs, swapped, slow_swapped;
+    uint64_t decompressions, slow_decompressions;
+    double max_prepare_gap_ms, max_to_show_ms, max_acquire_ms;
+@@ -130,6 +150,8 @@ wsi_metal_frame_tick(struct wsi_metal_frame_stats *s, double shown, bool hidden,
+    struct wsi_metal_report *r = &s->report;
+    double ms = dt * 1000.0;
+    r->intervals++;
++   r->over250 += ms > 250.0005;
++   r->over1000 += ms > 1000.0005;
+    r->seconds += dt;
+    const bool worst = ms > r->max_ms;
+    if (worst) {
+@@ -145,6 +167,7 @@ wsi_metal_frame_tick(struct wsi_metal_frame_stats *s, double shown, bool hidden,
+       bool swapped = now.swapins != prev.swapins;
+       if (worst) {
+          r->worst.vm_valid = true;
++         r->worst.footprint_mib = now.footprint_mib;
+          r->worst.swapins = now.swapins - prev.swapins;
+          r->worst.decompressions = pages;
+       }

@@ -1,0 +1,169 @@
+kk: reuse dynamic depth/stencil states while recording draws
+
+Repeated dynamic state changes rebuilt the same Metal descriptors and
+states. Keep 64 states per device, comparing the effective depth settings
+and both stencil faces, not just their hash. Stencil references are set
+separately. A recording takes its own reference; racing misses may build
+twice rather than holding the lock across creation or destruction. Static
+pipelines and serialized shaders are unchanged. FW_KK_HOT_CACHE=0 opts out.
+
+Run tests/kosmickrisp/depth-reuse.c against the old and new drivers. On
+an M5, six runs each gave a median of 1.752 vs 0.608 ms to record 4096
+draws alternating four states (1.766 ms with caching off). The initial
+256-state sweep and every timed round checked the pixels on the GPU via
+readback. These are CPU recording times, not displayed frame times.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_draw.c b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+index 790a784..8b35b65 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_draw.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_draw.c
+@@ -27,6 +27,7 @@
+ 
+ #include "poly/geometry.h"
+ #include "poly/tessellator.h"
++#include "util/hash_table.h"
+ #include "util/log.h"
+ #include "util/u_atomic.h"
+ 
+@@ -1145,6 +1146,66 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
+    }
+ }
+ 
++static struct kk_ds_face_key
++kk_ds_face_key(const struct vk_stencil_test_face_state *face)
++{
++   return (struct kk_ds_face_key){
++      .fail = face->op.fail,
++      .pass = face->op.pass,
++      .depth_fail = face->op.depth_fail,
++      .compare = face->op.compare,
++      .compare_mask = face->compare_mask,
++      .write_mask = face->write_mask,
++   };
++}
++
++/* Return a command-buffer reference, independent of slot replacement. */
++static mtl_depth_stencil_state *
++kk_dynamic_ds_state(struct kk_device *dev,
++                    const struct vk_depth_stencil_state *ds,
++                    bool has_depth, bool has_stencil)
++{
++   if (!dev->dynamic_ds.enabled)
++      return kk_compile_depth_stencil_state(dev, ds, has_depth, has_stencil);
++
++   /* Match kk_gather_ds_info. Stencil references are bound separately. */
++   struct kk_ds_key key = {.depth_compare = VK_COMPARE_OP_ALWAYS};
++   if (has_depth && ds->depth.test_enable) {
++      key.depth_compare = ds->depth.compare_op;
++      key.depth_write = ds->depth.write_enable;
++   }
++   if (has_stencil && ds->stencil.test_enable) {
++      key.stencil_test = true;
++      key.front = kk_ds_face_key(&ds->stencil.front);
++      key.back = kk_ds_face_key(&ds->stencil.back);
++   }
++
++   const unsigned i = _mesa_hash_data(&key, sizeof(key)) %
++                      ARRAY_SIZE(dev->dynamic_ds.slots);
++   struct kk_ds_slot *slot = &dev->dynamic_ds.slots[i];
++   simple_mtx_lock(&dev->dynamic_ds.lock);
++   if (slot->state && !memcmp(&slot->key, &key, sizeof(key))) {
++      mtl_depth_stencil_state *state = mtl_retain(slot->state);
++      simple_mtx_unlock(&dev->dynamic_ds.lock);
++      return state;
++   }
++   simple_mtx_unlock(&dev->dynamic_ds.lock);
++
++   /* Racing misses may build twice. Never create or destroy under the lock. */
++   mtl_depth_stencil_state *state =
++      kk_compile_depth_stencil_state(dev, ds, has_depth, has_stencil);
++   if (state) {
++      simple_mtx_lock(&dev->dynamic_ds.lock);
++      mtl_depth_stencil_state *old = slot->state;
++      slot->key = key;
++      slot->state = mtl_retain(state);
++      simple_mtx_unlock(&dev->dynamic_ds.lock);
++      if (old)
++         mtl_release(old);
++   }
++   return state;
++}
++
+ static void
+ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
+ {
+@@ -1164,7 +1225,7 @@ kk_flush_pipeline(struct kk_cmd_buffer *cmd)
+       bool has_depth = dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_DEPTH_BIT;
+       bool has_stencil =
+          dyn->rp.attachments & MESA_VK_RP_ATTACHMENT_STENCIL_BIT;
+-      gfx->depth_stencil_state = kk_compile_depth_stencil_state(
++      gfx->depth_stencil_state = kk_dynamic_ds_state(
+          device, &dyn->ds, has_depth, has_stencil);
+       mtl_set_depth_stencil_state(enc, gfx->depth_stencil_state);
+    }
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 729c028..f1ae4ea 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -470,6 +470,10 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+       else
+          mtx_destroy(&dev->libraries.lock);
+    }
++   if (cache_info.idle_budget) {
++      simple_mtx_init(&dev->dynamic_ds.lock, mtx_plain);
++      dev->dynamic_ds.enabled = true;
++   }
+    kk_fw_hang_device_init(dev);
+    *pDevice = kk_device_to_handle(dev);
+ 
+@@ -581,6 +585,13 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+       cnd_destroy(&dev->libraries.ready);
+       mtx_destroy(&dev->libraries.lock);
+    }
++   if (dev->dynamic_ds.enabled) {
++      for (unsigned i = 0; i < ARRAY_SIZE(dev->dynamic_ds.slots); i++) {
++         if (dev->dynamic_ds.slots[i].state)
++            mtl_release(dev->dynamic_ds.slots[i].state);
++      }
++      simple_mtx_destroy(&dev->dynamic_ds.lock);
++   }
+    kk_device_finish_lib(dev);
+    kk_query_table_finish(dev, &dev->occlusion_queries);
+    kk_fw_finish_null_textures(dev);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index f049395..34902c9 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -135,9 +135,30 @@ struct kk_library_slot {
+    mtl_library *library; /* NULL with code set: another thread is building it */
+ };
+ 
++/* Effective fields used to build a dynamic Metal depth/stencil descriptor. */
++struct kk_ds_face_key {
++   uint8_t fail, pass, depth_fail, compare, compare_mask, write_mask;
++};
++
++struct kk_ds_key {
++   uint8_t depth_compare, depth_write, stencil_test;
++   struct kk_ds_face_key front, back;
++};
++
++struct kk_ds_slot {
++   struct kk_ds_key key;
++   mtl_depth_stencil_state *state;
++};
++
+ struct kk_device {
+    struct vk_device vk;
+ 
++   struct {
++      bool enabled;
++      simple_mtx_t lock;
++      struct kk_ds_slot slots[64];
++   } dynamic_ds;
++
+    mtl_device *mtl_handle;
+    mtl_compiler *mtl_compiler_handle;
+    struct {

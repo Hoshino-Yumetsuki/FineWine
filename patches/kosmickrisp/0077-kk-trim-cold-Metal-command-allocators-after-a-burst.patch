@@ -1,0 +1,298 @@
+kosmickrisp: trim cold medium-sized Metal allocators without draining hot ones
+
+With FW_KK_TRIM_IDLE_ALLOCATORS=1, age the untouched bottom of the
+allocator stack, not all allocators of a given age. The old large-object
+expiry and explicit trim still take precedence. Retain the newest cold
+spare. Stagger discretionary releases across pools without a timer thread,
+queue waits or scanning any other pool.
+
+Use a device dispatch group to drain the detached Metal reference on
+teardown. Also try to move an existing age-expired release up to 256 MiB
+off the recording thread, retaining synchronous expiry if busy. Explicit
+trim and pool destruction still release the pooled entries directly.
+
+Set FW_KK_TRIM_IDLE_ALLOCATORS=pressure for the paging test runtime.
+In this mode only a recent visible submission under pressure permits a
+handoff. The unconditional setting is useful for headless tests.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index b070663..173b601 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -9,6 +9,9 @@
+ 
+ #include "kk_debug.h"
+ #include "kk_device.h"
++#ifdef __APPLE__
++#include <dispatch/dispatch.h>
++#endif
+ #include "kk_entrypoints.h"
+ #include "kk_physical_device.h"
+ 
+@@ -142,10 +145,13 @@ kk_cmd_pool_log_release(struct kk_cmd_pool *pool, uint64_t size_B,
+ mtl_command_allocator *
+ kk_cmd_pool_get_allocator(struct kk_cmd_pool *pool)
+ {
+-   if (util_dynarray_num_elements(&pool->metal.free_allocators,
+-                                  mtl_command_allocator *) > 0u)
++   const unsigned count = util_dynarray_num_elements(
++      &pool->metal.free_allocators, mtl_command_allocator *);
++   if (count) {
++      pool->metal.idle_allocators = MIN2(pool->metal.idle_allocators, count - 1);
+       return util_dynarray_pop(&pool->metal.free_allocators,
+                                mtl_command_allocator *);
++   }
+ 
+    struct kk_device *dev = kk_cmd_pool_device(pool);
+    mtl_command_allocator *allocator =
+@@ -174,6 +180,42 @@ kk_cmd_pool_sweep_uploads(struct kk_cmd_pool *pool)
+    pool->idle_bos = pool->num_free_bos;
+ }
+ 
++/* Transfer only the pool's owned Metal reference. No worker access to
++ * the pool, its hash table or even the device. One release at a time,
++ * separated by at least 100 ms across pools. A missed slot never waits. */
++static bool
++kk_cmd_pool_defer_release(struct kk_cmd_pool *pool,
++                          mtl_command_allocator *allocator, int64_t now_ns)
++{
++#ifdef __APPLE__
++   struct kk_device *dev = kk_cmd_pool_device(pool);
++   dispatch_group_t group = dev->trim_group;
++   if (!group)
++      return false;
++   if (dev->trim_pressure_only) {
++      int64_t last = p_atomic_read(&dev->trim_pressure_ns);
++      if (!last || now_ns < last || now_ns - last > 2000000000ll)
++         return false;
++   }
++
++   /* Reserve admission through enqueue even if this thread is descheduled. */
++   static int64_t last_ns;
++   int64_t prev = p_atomic_read(&last_ns);
++   if (now_ns - prev < 100000000ll ||
++       p_atomic_cmpxchg(&last_ns, prev, INT64_MAX) != prev)
++      return false;
++   bool idle = !dispatch_group_wait(group, DISPATCH_TIME_NOW);
++   if (idle) {
++      _mesa_hash_table_remove_key(pool->metal.allocator_birth, allocator);
++      dispatch_group_async_f(group, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
++                             allocator, mtl_release);
++   }
++   p_atomic_set(&last_ns, os_time_get_nano());
++   return idle;
++#endif
++   return false;
++}
++
+ /* Releases pooled allocators that are big and old. Pooled ones are idle, so
+  * this is what frees memory a pool no longer records with. At most once a
+  * second. */
+@@ -189,18 +231,42 @@ kk_cmd_pool_sweep_allocators(struct kk_cmd_pool *pool, int64_t now_ns)
+                                                mtl_command_allocator *);
+    mtl_command_allocator **list = util_dynarray_begin(
+       &pool->metal.free_allocators);
++   /* A burst can strand many medium command heaps below the per-object
++    * expiry threshold. Keep one cold spare next to the hot stack. Only
++    * consider the older prefix; never evict a just-returned allocator. */
++   const unsigned cold = pool->metal.idle_allocators;
+    unsigned kept = 0u;
++   unsigned victim = count;
++   uint64_t largest = 0;
++   bool expired = false;
+    for (unsigned i = 0u; i < count; i++) {
+       const uint64_t size_B = mtl_command_allocator_allocated_size(list[i]);
+       const int64_t age_ns =
+          kk_cmd_pool_allocator_age_ns(pool, list[i], now_ns);
+       if (kk_cmd_pool_allocator_expired(pool, size_B, age_ns)) {
+          kk_cmd_pool_log_release(pool, size_B, age_ns);
+-         kk_cmd_pool_release_allocator(pool, list[i]);
++         if (size_B > (256ull << 20) ||
++             !kk_cmd_pool_defer_release(pool, list[i], now_ns))
++            kk_cmd_pool_release_allocator(pool, list[i]);
++         expired = true;
+       } else {
++         if (i + 1 < cold && size_B >= (8ull << 20) &&
++             size_B <= (64ull << 20) && size_B > largest) {
++            victim = kept;
++            largest = size_B;
++         }
+          list[kept++] = list[i];
+       }
+    }
++   if (!expired && victim < kept &&
++       kk_cmd_pool_defer_release(pool, list[victim], now_ns)) {
++      if (unlikely(pool->metal.log_allocators))
++         mesa_logi("FineWine: trimming idle command allocator, %.1f MB",
++                   largest / 1048576.0);
++      --kept;
++      memmove(list + victim, list + victim + 1, (kept - victim) * sizeof(*list));
++   }
++   pool->metal.idle_allocators = kept;
+    pool->metal.free_allocators.size = kept * sizeof(mtl_command_allocator *);
+ }
+ 
+@@ -230,7 +296,8 @@ kk_cmd_pool_return_allocator(struct kk_cmd_pool *pool,
+        * be reused from the start. */
+       mtl_command_allocator_reset(allocator);
+       util_dynarray_append(&pool->metal.free_allocators, allocator);
+-   } else {
++   } else if (!expired || size_B > (256ull << 20) ||
++              !kk_cmd_pool_defer_release(pool, allocator, now_ns)) {
+       kk_cmd_pool_release_allocator(pool, allocator);
+    }
+ 
+@@ -289,6 +356,7 @@ kk_CreateCommandPool(VkDevice _device,
+       big_s > 0 ? (uint64_t)MIN2(big_s, 1 << 20) * 1000000000ull : 0u;
+    pool->metal.allocator_birth = _mesa_pointer_hash_table_create(NULL);
+    pool->metal.last_sweep_ns = 0;
++   pool->metal.idle_allocators = 0;
+    pool->metal.log_allocators =
+       debug_get_bool_option("FW_KK_ALLOCATOR_LOG", false);
+    if (pool->metal.allocator_birth == NULL) {
+@@ -315,6 +383,7 @@ kk_cmd_pool_release_mtl_objects(struct kk_cmd_pool *pool)
+       kk_cmd_pool_release_allocator(pool, *allocator);
+    }
+    util_dynarray_clear(&pool->metal.free_allocators);
++   pool->metal.idle_allocators = 0;
+ 
+    util_dynarray_foreach(&pool->metal.free_cmd_bufs, mtl_command_buffer *,
+                          cmd_buf) {
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.h b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+index bde0424..8e8ea06 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+@@ -63,6 +63,9 @@ struct kk_cmd_pool {
+        * and has not released, by allocator. */
+       struct hash_table *allocator_birth;
+       int64_t last_sweep_ns;
++      /* LIFO: the bottom idle_allocators entries have not been checked
++       * out since the preceding sweep. */
++      unsigned idle_allocators;
+       /* FW_KK_ALLOCATOR_LOG=1: log every allocator that comes back. */
+       bool log_allocators;
+    } metal;
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 3a90dae..7eed532 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -6,6 +6,9 @@
+  */
+ 
+ #include "kk_device.h"
++#ifdef __APPLE__
++#include <dispatch/dispatch.h>
++#endif
+ #include "kk_fw_hang.h"
+ #include "kk_cmd_metalfx.h"
+ 
+@@ -475,6 +478,12 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+       dev->dynamic_ds.enabled = true;
+    }
+    simple_mtx_init(&dev->ts.lock, mtx_plain);
++#ifdef __APPLE__
++   const char *trim = getenv("FW_KK_TRIM_IDLE_ALLOCATORS");
++   dev->trim_pressure_only = trim && !strcmp(trim, "pressure");
++   if (dev->trim_pressure_only || (trim && !strcmp(trim, "1")))
++      dev->trim_group = dispatch_group_create();
++#endif
+    kk_fw_hang_device_init(dev);
+    *pDevice = kk_device_to_handle(dev);
+ 
+@@ -618,6 +627,14 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+       dev->has_queue = false;
+    }
+ 
++#ifdef __APPLE__
++   if (dev->trim_group) {
++      dispatch_group_t group = dev->trim_group;
++      dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
++      dispatch_release(group);
++   }
++#endif
++
+    /* FineWine: MetalFX, after the queue has finished its work */
+    kk_device_finish_metalfx(dev);
+    simple_mtx_destroy(&dev->metalfx_init_lock);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index e1e73fd..65cbefd 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -157,6 +157,11 @@ struct kk_ds_slot {
+ struct kk_device {
+    struct vk_device vk;
+ 
++   /* Optional Metal release group, drained after the queue pool. */
++   void *trim_group;
++   bool trim_pressure_only;
++   int64_t trim_pressure_ns; /* monotonic time of last submission under pressure */
++
+    struct {
+       bool enabled;
+       simple_mtx_t lock;
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index 788e3fa..641bf4a 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -20,6 +20,8 @@
+ #include "util/log.h"
+ #include <stdlib.h>
+ #include <string.h>
++#include "util/u_atomic.h"
++#include "util/os_time.h"
+ 
+ static PFN_vkVoidFunction
+ kk_instance_get_proc_addr_unchecked(const struct vk_instance *instance,
+@@ -176,10 +178,18 @@ kk_encode_drawable_present(VkCommandBuffer vk_cmd, void *drawable)
+ }
+ 
+ static void
+-kk_set_drawable_present_duration(VkCommandBuffer vk_cmd, double duration)
++kk_set_drawable_present_duration(VkCommandBuffer vk_cmd, double duration,
++                                 bool paging)
+ {
+    VK_FROM_HANDLE(kk_cmd_buffer, cmd, vk_cmd);
+    cmd->drawable_present_duration = duration;
++   /* The submitting command buffer owns a live device. Never retain a
++    * device pointer in a drawable callback that can outlive it. */
++   if (paging) {
++      struct kk_device *dev = kk_cmd_buffer_device(cmd);
++      if (dev->trim_pressure_only)
++         p_atomic_set(&dev->trim_pressure_ns, os_time_get_nano());
++   }
+ }
+ 
+ static struct vk_queue *
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index 9819c52..d092d94 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -162,7 +162,8 @@ struct wsi_device {
+        * rather than its queue, which takes at most 32 residency sets. */
+       void (*encode_drawable_present)(VkCommandBuffer cmd, void *drawable);
+       /* Set the requested duration on that blit before it is submitted. */
+-      void (*set_drawable_present_duration)(VkCommandBuffer cmd, double duration);
++      void (*set_drawable_present_duration)(VkCommandBuffer cmd, double duration,
++                                            bool paging);
+       void (*read_activity)(struct wsi_metal_activity *out);
+       bool report_activity;
+       bool monitor_pressure;
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index f3128c1..d9310b3 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -1399,7 +1399,11 @@ wsi_metal_swapchain_prepare_present(struct wsi_swapchain *wsi_chain,
+       double min_duration =
+          wsi_metal_prepare_drawable_present(chain, drawable, present_id, mode,
+                                             chain->images[image_index].acquire_ms);
+-      wsi_chain->wsi->metal.set_drawable_present_duration(blit, min_duration);
++      struct wsi_metal_present_info *info = chain->present_info;
++      bool paging = info->monitor_pressure && p_atomic_read(&info->pressure_active) &&
++                    !p_atomic_read(&info->window_hidden) &&
++                    !p_atomic_read(&info->undisplayed_run);
++      wsi_chain->wsi->metal.set_drawable_present_duration(blit, min_duration, paging);
+    }
+ }
+ 

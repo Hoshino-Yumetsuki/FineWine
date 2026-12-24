@@ -1,0 +1,36 @@
+winemac: use the full-screen Space's height, not the desktop menu bar
+
+On a 14-inch MacBook Pro the desktop menu bar took 34 points but the
+full-screen Space started 33 points from the top. Silver Palace had four
+white columns at the right and two white rows at the bottom. A D3D12
+window reproduced it: Wine advertised 3024x1896, AppKit expanded the
+window to 3024x1898 and Wine fitted its surface back into 3020x1896.
+
+Use the same camera inset as with the menu bar hidden. Keep visibleFrame
+for the desktop work area only. This affects only displays with a camera
+housing in Space mode; FINEWINE_KEEP_CAMERA_ROWS=1 still opts out.
+
+Test: tests/runtime/fullscreen.c compares the settled window with the
+screen the program sized it to before entering the Space.
+
+Generated-by: LLM
+
+diff --git a/dlls/winemac.drv/cocoa_display.m b/dlls/winemac.drv/cocoa_display.m
+--- a/dlls/winemac.drv/cocoa_display.m
++++ b/dlls/winemac.drv/cocoa_display.m
+@@ -893,12 +893,9 @@ static int finewine_screen_top_inset(NSScreen* screen)
+         CGFloat housing = screen.safeAreaInsets.top;
+         if (housing > 0)
+         {
+-            /* A full-screen Space starts where the menu bar ends, which on these displays
+-             * is a point below the housing (33 against 32 on a 14-inch MacBook Pro). The
+-             * menu bar's height is read off the screen when the bar is shown; when it is
+-             * hidden, the housing plus that point is used. */
+-            CGFloat bar = NSMaxY(screen.frame) - NSMaxY(screen.visibleFrame);
+-            inset = (int)ceil(bar > housing ? bar : housing + 1);
++            /* The Space starts one point below the housing. The desktop menu bar
++             * can extend farther down and changes when entering full screen. */
++            inset = (int)ceil(housing + 1);
+             if (inset >= NSHeight(screen.frame) / 2) inset = 0;
+         }
+     }

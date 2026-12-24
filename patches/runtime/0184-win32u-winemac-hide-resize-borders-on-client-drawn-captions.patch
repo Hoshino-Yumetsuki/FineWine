@@ -1,0 +1,73 @@
+win32u, winemac: hide resize borders on client-drawn captions
+
+A resizable window that uses the entire caption as client area can still leave the
+standard non-client resize frame on the left, right and bottom. Wine exposed all
+three strips when the client extended into the caption. A frameless Electron window
+at 192 DPI showed five white pixels on each side. Match the computed insets, show
+the client only, and let AppKit resize it without adding a second title bar.
+
+Check the Mac window size against the client size and exercise resize and maximize;
+ordinary decorated windows, shaped windows and custom insets retain their own frames.
+
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2208,6 +2208,20 @@
+     visible_rect.bottom -= rect.bottom;
+     if (visible_rect.top >= visible_rect.bottom) visible_rect.bottom = visible_rect.top + 1;
+     if (visible_rect.left >= visible_rect.right) visible_rect.right = visible_rect.left + 1;
++
++    /* A client-drawn caption replaces the top non-client area, not the other resize
++     * borders. Maximized windows can retain the top resize margin and a bottom edge. */
++    if ((style & (WS_CAPTION | WS_THICKFRAME)) == (WS_CAPTION | WS_THICKFRAME) &&
++        !IsRectEmpty( &rects->client ) && rects->client.top < visible_rect.top &&
++        rects->client.left == visible_rect.left && rects->client.right == visible_rect.right)
++    {
++        if (rects->client.top == rects->window.top && rects->client.bottom == visible_rect.bottom)
++            visible_rect = rects->client;
++        else if ((style & WS_MAXIMIZE) && rects->client.top == rects->window.top + rect.bottom &&
++                 rects->client.bottom <= visible_rect.bottom &&
++                 visible_rect.bottom - rects->client.bottom <= get_system_metrics( SM_CYEDGE ))
++            visible_rect = rects->client;
++    }
+ 
+     /* if client rect extends into non-visible area, use the full window rect */
+     if (rects->client.top < visible_rect.top || rects->client.left < visible_rect.left ||
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -447,6 +447,7 @@
+ /* window */
+ struct macdrv_window_features {
+     unsigned int    title_bar:1;
++    unsigned int    custom_frame:1;
+     unsigned int    close_button:1;
+     unsigned int    minimize_button:1;
+     unsigned int    resizable:1;
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -88,6 +88,15 @@
+     if (ex_style & WS_EX_NOACTIVATE) wf.prevents_app_activation = TRUE;
+     if (EqualRect(&data->rects.window, &data->rects.visible)) return wf;
+ 
++    /* win32u hid the resize frame but the program draws its own caption. */
++    if ((style & (WS_CAPTION | WS_THICKFRAME)) == (WS_CAPTION | WS_THICKFRAME) &&
++        data->rects.visible.top - data->rects.window.top <= data->rects.visible.left - data->rects.window.left &&
++        EqualRect(&data->rects.visible, &data->rects.client))
++    {
++        wf = get_window_features_for_style(style & ~WS_CAPTION, ex_style, data->shaped);
++        wf.custom_frame = TRUE;
++        return wf;
++    }
+     return get_window_features_for_style(style, ex_style, data->shaped);
+ }
+ 
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -80,7 +80,7 @@
+         if (wf->resizable || wf->maximize_button) style_mask |= NSWindowStyleMaskResizable;
+         if (wf->utility) style_mask |= NSWindowStyleMaskUtilityWindow;
+     }
+-    else style_mask = NSWindowStyleMaskBorderless;
++    else style_mask = wf->custom_frame && wf->resizable ? NSWindowStyleMaskResizable : NSWindowStyleMaskBorderless;
+ 
+     if (wf->prevents_app_activation) style_mask |= NSWindowStyleMaskNonactivatingPanel;
+ 

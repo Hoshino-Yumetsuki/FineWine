@@ -5,7 +5,8 @@
  * reference), a Windows ARM64 program (Wine alone) and a Windows x64 program (Wine and FEX).
  * The CPU tests are the same code everywhere; the Windows-only ones time system calls and
  * synchronisation. Prints one line per test, in milliseconds; lower is better.
- * Windows also has an opt-in sync-detail group with per-operation and process CPU times.
+ * Windows also has opt-in sync-detail, wait-any, wait-any-timed and wait-all groups
+ * with per-operation and CPU times.
  * Run by scripts/bench-finewine-runtime.sh. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -266,6 +267,48 @@ static void sync_address_mismatches(wait_on_address_fn wait_on_address, unsigned
         sync_check(wait_on_address(&value, &compare, sizeof(compare), 0), "WaitOnAddress mismatch");
 }
 
+/* Measure the two halves of the address-wait machinery separately: SRW locks
+ * on idle memory, then the alert delivered before a thread can go to sleep. */
+static void sync_fast_paths(void)
+{
+    typedef LONG (WINAPI *alert_fn)(HANDLE);
+    typedef LONG (WINAPI *wait_alert_fn)(const void *, const LARGE_INTEGER *);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    alert_fn alert = (alert_fn)GetProcAddress(ntdll, "NtAlertThreadByThreadId");
+    wait_alert_fn wait_alert = (wait_alert_fn)GetProcAddress(ntdll, "NtWaitForAlertByThreadId");
+    HANDLE self = (HANDLE)(ULONG_PTR)GetCurrentThreadId();
+    LARGE_INTEGER zero = {0};
+    SRWLOCK lock = SRWLOCK_INIT;
+    struct sync_stamp start;
+
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        unsigned count = pass ? SYNC_OPS : SYNC_WARMUP;
+        start = sync_start();
+        for (unsigned i = 0; i < count; ++i) {
+            AcquireSRWLockExclusive(&lock);
+            ReleaseSRWLockExclusive(&lock);
+        }
+        if (pass) sync_report("SRW exclusive pair", start, count);
+        start = sync_start();
+        for (unsigned i = 0; i < count; ++i) {
+            AcquireSRWLockShared(&lock);
+            ReleaseSRWLockShared(&lock);
+        }
+        if (pass) sync_report("SRW shared pair", start, count);
+        if (!alert || !wait_alert) continue;
+        start = sync_start();
+        for (unsigned i = 0; i < count; ++i) {
+            sync_check_wait(alert(self), 0, "NtAlertThreadByThreadId");
+            sync_check_wait(wait_alert(NULL, &zero), 0x101 /* STATUS_ALERTED */, "pending alert");
+        }
+        if (pass) sync_report("thread alert + consume (0 ms)", start, count);
+        start = sync_start();
+        for (unsigned i = 0; i < count; ++i)
+            sync_check_wait(wait_alert(NULL, &zero), WAIT_TIMEOUT, "empty alert poll");
+        if (pass) sync_report("thread alert poll (0 ms)", start, count);
+    }
+}
+
 struct sync_mutex_worker { HANDLE mutex, ready, go, done; };
 
 THREAD_FN(sync_mutex_worker)
@@ -329,6 +372,61 @@ static void sync_baton_rounds(const struct sync_baton *baton, unsigned count)
     }
 }
 
+/* One op is one wait, plus a release for the mixed WaitAll case. */
+static void bench_multi_case(const HANDLE *handles, unsigned count, BOOL all, DWORD timeout,
+                             DWORD expected, HANDLE mutex, const char *label)
+{
+    char name[64];
+    snprintf(name, sizeof(name), "%s %u (%s, %lu ms)", all ? "WaitAll" : "WaitAny", count, label, timeout);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        unsigned ops = pass ? SYNC_OPS : SYNC_WARMUP;
+        struct sync_stamp start = sync_start();
+        for (unsigned i = 0; i < ops; ++i) {
+            sync_check_wait(WaitForMultipleObjects(count, handles, all, timeout), expected, name);
+            if (mutex) sync_check(ReleaseMutex(mutex), "ReleaseMutex WaitAll");
+        }
+        if (pass) sync_report(name, start, ops);
+    }
+}
+
+static void bench_multi(BOOL all, DWORD timeout)
+{
+    static const unsigned sizes[] = {2, 8, MAXIMUM_WAIT_OBJECTS};
+    HANDLE handles[MAXIMUM_WAIT_OBJECTS];
+    HANDLE mutex = all ? CreateMutexW(NULL, FALSE, NULL) : NULL;
+    if (all) sync_check(mutex != NULL, "CreateMutexW WaitAll");
+    for (unsigned i = 0; i < MAXIMUM_WAIT_OBJECTS; ++i) {
+        handles[i] = CreateEventW(NULL, TRUE, all, NULL);
+        sync_check(handles[i] != NULL, "CreateEventW multi-wait");
+    }
+    for (unsigned s = 0; s < ARRAYSIZE(sizes); ++s) {
+        unsigned count = sizes[s];
+        if (all) bench_multi_case(handles, count, TRUE, 0, WAIT_OBJECT_0, NULL, "ready");
+        if (timeout && count > 2) {
+            sync_check(SetEvent(handles[1]), "set second event");
+            bench_multi_case(handles, count, FALSE, timeout, WAIT_OBJECT_0 + 1, NULL, "second");
+            sync_check(ResetEvent(handles[1]), "reset second event");
+        }
+        for (unsigned end = 0; end < 2; ++end) {
+            unsigned index = end ? count - 1 : 0;
+            HANDLE event = handles[index];
+            sync_check(all ? ResetEvent(event) : SetEvent(event), "change wait event");
+            bench_multi_case(handles, count, all, timeout, all ? WAIT_TIMEOUT : WAIT_OBJECT_0 + index, NULL,
+                             all ? (end ? "last clear" : "first clear") : (end ? "last" : "first"));
+            sync_check(all ? SetEvent(event) : ResetEvent(event), "restore wait event");
+        }
+        if (all) {
+            HANDLE last = handles[count - 1];
+            handles[count - 1] = mutex;
+            bench_multi_case(handles, count, TRUE, 0, WAIT_OBJECT_0, mutex, "mutex + release");
+            handles[count - 1] = last;
+        } else if (!timeout) bench_multi_case(handles, count, FALSE, 0, WAIT_TIMEOUT, NULL, "miss");
+    }
+    if (mutex) sync_check(CloseHandle(mutex), "CloseHandle WaitAll mutex");
+    for (unsigned i = 0; i < MAXIMUM_WAIT_OBJECTS; ++i)
+        sync_check(CloseHandle(handles[i]), "CloseHandle multi-wait event");
+}
+
 static void bench_sync_detail(void)
 {
     enum { HANDLE_STRIDE = 32, MUTEXES = 3 * HANDLE_STRIDE + 1 };
@@ -375,11 +473,22 @@ static void bench_sync_detail(void)
     for (unsigned i = 0; i < SYNC_OPS; ++i) sync_check(SetEvent(event), "SetEvent");
     sync_report("SetEvent (already signaled)", start, SYNC_OPS);
     sync_wait(event, 0);
+
+    /* A relative timeout should not require a clock read on a ready object. */
+    HANDLE ready = CreateEventW(NULL, TRUE, TRUE, NULL);
+    sync_check(ready != NULL, "CreateEventW ready");
+    for (unsigned i = 0; i < SYNC_WARMUP; ++i) sync_wait(ready, SYNC_TIMEOUT_MS);
+    start = sync_start();
+    for (unsigned i = 0; i < SYNC_OPS; ++i) sync_wait(ready, SYNC_TIMEOUT_MS);
+    sync_report("ready event wait (finite)", start, SYNC_OPS);
+    sync_check(CloseHandle(ready), "CloseHandle ready");
+
     sync_address_mismatches(wait_on_address, SYNC_WARMUP);
     start = sync_start();
     sync_address_mismatches(wait_on_address, SYNC_OPS);
     sync_report("WaitOnAddress mismatch", start, SYNC_OPS);
 
+    sync_fast_paths();
     sync_parallel_mutexes(mutexes, 1, "4 mutex pairs (nearby handles)");
     sync_parallel_mutexes(mutexes, HANDLE_STRIDE, "4 mutex pairs (spaced handles)");
 
@@ -461,6 +570,9 @@ int main(int argc, char **argv)
 #ifdef _WIN32
     GROUP("system", bench_system); GROUP("sync", bench_sync); GROUP("jit", bench_jit);
     if (only && !strcmp(only, "sync-detail")) bench_sync_detail();
+    if (only && !strcmp(only, "wait-any")) bench_multi(FALSE, 0);
+    if (only && !strcmp(only, "wait-any-timed")) bench_multi(FALSE, SYNC_TIMEOUT_MS);
+    if (only && !strcmp(only, "wait-all")) bench_multi(TRUE, 0);
 #endif
     return 0;
 }

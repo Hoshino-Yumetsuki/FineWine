@@ -1,0 +1,552 @@
+kk: reuse Metal libraries and keep variant hits off the compiler lock
+
+Even a Mesa disk hit normally rebuilds the Metal libraries. Reuse identical
+MSL within the device, where version and math options are fixed. Compare the
+full source, not just the bucket hash. A concurrent request for that same
+library waits for its builder; a collision with another build bypasses the
+slot. Keep at most 128 libraries with at most 256 KiB of source each. Larger
+sources, allocation failures and FW_KK_HOT_CACHE=0 take the ordinary path.
+
+A first draw using different color attachments used to hold the variant table
+lock across Metal compilation and serializer checkpoints. Serialize builders on
+that shader separately; already published variants remain available throughout.
+Never skip a draw or substitute an unfinished pipeline.
+
+Count a pipeline compile only after a direct archive lookup has missed and the
+checkpoint gate opened. The overlay still counts library builds and calls to the
+Metal compiler, which may use its own internal cache. FW_KK_COMPILE_STATS=1
+separates direct archive hits, library reuse and checkpoint waits in the log.
+
+Checked with the native Vulkan shader-activity test (including kk stress) and
+tests/kosmickrisp/pipeline-archive.m: cold, replay, mixed, stale index, gate,
+limited and unlimited archives. No game frame-time measurement.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.h b/src/kosmickrisp/bridge/mtl_compiler.h
+index 8411a43..4cc3df2 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -28,7 +28,10 @@ enum mtl_fw_stat {
+    MTL_FW_STAT_MSL,      /* kk_compile_msl: NIR optimisation and MSL generation */
+    MTL_FW_STAT_PACK,     /* kk_msl_pack: compressing a shader's MSL */
+    MTL_FW_STAT_LIBRARY,  /* Metal: a library from MSL */
+-   MTL_FW_STAT_PIPELINE, /* Metal: a render or compute pipeline state */
++   MTL_FW_STAT_LIBRARY_REUSE, /* same MSL, including any wait for a parallel build */
++   MTL_FW_STAT_ARCHIVE,  /* PSO returned by an indexed archive */
++   MTL_FW_STAT_GATE,     /* wait for the pipeline serializer */
++   MTL_FW_STAT_PIPELINE, /* render or compute compiler call, not a direct hit */
+    MTL_FW_STAT_COUNT,
+ };
+ bool mtl_fw_stats_on(void);
+@@ -50,7 +53,7 @@ mtl_compute_pipeline_state *
+ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+                                mtl_function_descriptor *function,
+                                uint64_t max_total_threads_per_threadgroup,
+-                               bool support_icb);
++                               bool support_icb, bool report_compile);
+
+ /* Render pipeline descriptor */
+ mtl_render_pipeline_descriptor *mtl_new_render_pipeline_descriptor(void);
+@@ -96,6 +99,6 @@ void mtl_render_pipeline_descriptor_set_support_icb(
+ /* Render pipeline */
+ mtl_render_pipeline_state *
+ mtl_new_render_pipeline(mtl_compiler *compiler,
+-                        mtl_render_pass_descriptor *descriptor);
++                        mtl_render_pass_descriptor *descriptor, bool report_compile);
+
+ #endif /* MTL_COMPILER_H */
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index 432b927..19ef30e 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -6,6 +6,7 @@
+
+ #include "mtl_compiler.h"
+ #include "mtl_format.h"
++#include "kosmickrisp/vulkan/finewine_shader_activity.h"
+
+ #include "util/log.h"
+
+@@ -631,10 +632,13 @@ fw_build_begin(void)
+    if (!fw_archive.serializer)
+       return fw_archive.options;
+    pthread_mutex_lock(&fw_gate_lock);
++   uint64_t wait_start = fw_gate_closed ? mtl_fw_stat_now() : 0;
+    while (fw_gate_closed)
+       pthread_cond_wait(&fw_gate_cond, &fw_gate_lock);
+    fw_building++;
+    pthread_mutex_unlock(&fw_gate_lock);
++   if (wait_start)
++      mtl_fw_stat_add(MTL_FW_STAT_GATE, wait_start, 0);
+    return fw_archive.options;
+ }
+
+@@ -650,10 +654,12 @@ static _Atomic uint64_t fw_stats_last_ns;
+ bool
+ mtl_fw_stats_on(void)
+ {
+-   static int on = -1;
++   static _Atomic int enabled = -1;
++   int on = atomic_load_explicit(&enabled, memory_order_relaxed);
+    if (on < 0) {
+       const char *v = getenv("FW_KK_COMPILE_STATS");
+       on = v && !strcmp(v, "1");
++      atomic_store_explicit(&enabled, on, memory_order_relaxed);
+    }
+    return on;
+ }
+@@ -682,9 +688,12 @@ mtl_fw_stat_add(enum mtl_fw_stat stat, uint64_t start_ns, uint64_t bytes)
+       atomic_compare_exchange_strong(&fw_stats_last_ns, &last, now);
+       return;
+    }
+-   if (now - last < 10000000000ull || !atomic_compare_exchange_strong(&fw_stats_last_ns, &last, now))
++   if (now <= last || now - last < 10000000000ull || !atomic_compare_exchange_strong(&fw_stats_last_ns, &last, now))
+       return;
+-   static const char *names[MTL_FW_STAT_COUNT] = { "shader sets", "nir+msl", "pack", "metal library", "metal pipeline" };
++   static const char *names[MTL_FW_STAT_COUNT] = {
++      "shader sets", "nir+msl", "pack", "metal library", "library reuse",
++      "archive hit", "checkpoint wait", "metal pipeline",
++   };
+    char line[1024];
+    int len = snprintf(line, sizeof(line), "FineWine compile stats, %.1f s:", (now - last) / 1e9);
+    for (unsigned i = 0; i < MTL_FW_STAT_COUNT && len < (int)sizeof(line); i++) {
+@@ -1284,7 +1293,7 @@ mtl_compute_pipeline_state *
+ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+                                mtl_function_descriptor *function,
+                                uint64_t max_total_threads_per_threadgroup,
+-                               bool support_icb)
++                               bool support_icb, bool report_compile)
+ {
+    @autoreleasepool {
+       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+@@ -1300,11 +1309,17 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+       uint64_t key = fw_archive_compute_key(comp, desc);
+       id<MTL4Archive> archive = key && fw_archive.lookup.count ? fw_archive.lookup[@(key)] : nil;
+       id<MTLComputePipelineState> pipeline = [archive newComputePipelineStateWithDescriptor:desc error:NULL];
+-      if (!pipeline) {
+-         pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:fw_build_begin() error:&error];
++      if (pipeline) {
++         mtl_fw_stat_add(MTL_FW_STAT_ARCHIVE, fw_t0, 0);
++      } else {
++         MTL4CompilerTaskOptions *options = fw_build_begin();
++         struct finewine_shader_activity *fw = report_compile ? finewine_shader_compile_begin() : NULL;
++         fw_t0 = mtl_fw_stat_now();
++         pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:options error:&error];
++         finewine_shader_compile_end(fw);
+          fw_build_end(pipeline != nil, key);
++         mtl_fw_stat_add(MTL_FW_STAT_PIPELINE, fw_t0, 0);
+       }
+-      mtl_fw_stat_add(MTL_FW_STAT_PIPELINE, fw_t0, 0);
+
+       if (pipeline == nil) {
+          mesa_loge("Failed to create MTLComputePipelineState: %s", [error.localizedDescription UTF8String]);
+@@ -1453,7 +1468,8 @@ mtl_render_pipeline_descriptor_set_support_icb(mtl_render_pipeline_descriptor *d
+
+ /* Render pipeline */
+ mtl_render_pipeline_state *
+-mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *descriptor)
++mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *descriptor,
++                        bool report_compile)
+ {
+    @autoreleasepool {
+       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+@@ -1464,11 +1480,17 @@ mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *desc
+       uint64_t key = fw_archive_render_key(comp, desc);
+       id<MTL4Archive> archive = key && fw_archive.lookup.count ? fw_archive.lookup[@(key)] : nil;
+       id<MTLRenderPipelineState> pipeline = [archive newRenderPipelineStateWithDescriptor:desc error:NULL];
+-      if (!pipeline) {
+-         pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:fw_build_begin() error:&error];
++      if (pipeline) {
++         mtl_fw_stat_add(MTL_FW_STAT_ARCHIVE, fw_t0, 0);
++      } else {
++         MTL4CompilerTaskOptions *options = fw_build_begin();
++         struct finewine_shader_activity *fw = report_compile ? finewine_shader_compile_begin() : NULL;
++         fw_t0 = mtl_fw_stat_now();
++         pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:options error:&error];
++         finewine_shader_compile_end(fw);
+          fw_build_end(pipeline != nil, key);
++         mtl_fw_stat_add(MTL_FW_STAT_PIPELINE, fw_t0, 0);
+       }
+-      mtl_fw_stat_add(MTL_FW_STAT_PIPELINE, fw_t0, 0);
+
+       if (pipeline == nil) {
+          mesa_loge("Failed to create MTLRenderPipelineState: %s", [error.localizedDescription UTF8String]);
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_compiler.c b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+index 5d7a71f..73d26d6 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_compiler.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+@@ -69,7 +69,7 @@ mtl_compute_pipeline_state *
+ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+                                mtl_function_descriptor *function,
+                                uint64_t max_total_threads_per_threadgroup,
+-                               bool support_icb)
++                               bool support_icb, bool report_compile)
+ {
+    return NULL;
+ }
+@@ -153,7 +153,7 @@ mtl_render_pipeline_descriptor_set_support_icb(
+ /* Render pipeline */
+ mtl_render_pipeline_state *
+ mtl_new_render_pipeline(mtl_compiler *compiler,
+-                        mtl_render_pass_descriptor *descriptor)
++                        mtl_render_pass_descriptor *descriptor, bool report_compile)
+ {
+    return NULL;
+ }
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 9564d95..60a5a00 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -455,6 +455,13 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+       dev->gpu_capture_active = true;
+    }
+
++   /* No per-device cached libraries before device creation succeeds. */
++   if (cache_info.idle_budget && mtx_init(&dev->libraries.lock, mtx_plain) == thrd_success) {
++      if (cnd_init(&dev->libraries.ready) == thrd_success)
++         dev->libraries.enabled = true;
++      else
++         mtx_destroy(&dev->libraries.lock);
++   }
+    kk_fw_hang_device_init(dev);
+    *pDevice = kk_device_to_handle(dev);
+
+@@ -556,6 +563,16 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    /* Meta first since it may destroy Vulkan objects */
+    kk_device_finish_meta(dev);
+    vk_pipeline_cache_destroy(dev->vk.mem_cache, NULL);
++   if (dev->libraries.enabled) {
++      for (unsigned i = 0; i < ARRAY_SIZE(dev->libraries.slots); i++) {
++         struct kk_library_slot *slot = &dev->libraries.slots[i];
++         if (slot->library)
++            mtl_release(slot->library);
++         free(slot->code);
++      }
++      cnd_destroy(&dev->libraries.ready);
++      mtx_destroy(&dev->libraries.lock);
++   }
+    kk_device_finish_lib(dev);
+    kk_query_table_finish(dev, &dev->occlusion_queries);
+    kk_fw_finish_null_textures(dev);
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 197e4f5..56e37ab 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -128,11 +128,23 @@ struct kk_dgc_icb_device {
+    uint32_t next_layout_id;
+ };
+
++/* FineWine: exact MSL matches across otherwise different pipelines. */
++struct kk_library_slot {
++   char *code;
++   mtl_library *library; /* NULL with code set: another thread is building it */
++};
++
+ struct kk_device {
+    struct vk_device vk;
+
+    mtl_device *mtl_handle;
+    mtl_compiler *mtl_compiler_handle;
++   struct {
++      bool enabled;
++      mtx_t lock;
++      cnd_t ready;
++      struct kk_library_slot slots[128];
++   } libraries;
+
+    /* Dispatch table exposed to the user. Required since we need to record all
+     * commands due to Metal limitations */
+diff --git a/src/kosmickrisp/vulkan/kk_device_lib.c b/src/kosmickrisp/vulkan/kk_device_lib.c
+index 6db8732..8ad6ccb 100644
+--- a/src/kosmickrisp/vulkan/kk_device_lib.c
++++ b/src/kosmickrisp/vulkan/kk_device_lib.c
+@@ -43,7 +43,7 @@ build_precompiled_shaders(struct kk_device *dev)
+                                     info->workgroup_size[1] *
+                                     info->workgroup_size[2];
+       shader->pipeline = mtl_new_compute_pipeline_state(
+-         dev->mtl_compiler_handle, function, local_size_threads, false);
++         dev->mtl_compiler_handle, function, local_size_threads, false, false);
+       mtl_release(function);
+       mtl_release(library);
+
+diff --git a/src/kosmickrisp/vulkan/kk_dgc_icb.c b/src/kosmickrisp/vulkan/kk_dgc_icb.c
+index 9f9c287..68a197c 100644
+--- a/src/kosmickrisp/vulkan/kk_dgc_icb.c
++++ b/src/kosmickrisp/vulkan/kk_dgc_icb.c
+@@ -465,7 +465,7 @@ kk_dgc_icb_pipeline(struct kk_device *dev, enum kk_dgc_icb_kind kind)
+             mtl_function_descriptor *fn =
+                mtl_new_library_function_descriptor(lib, kk_dgc_icb_entry[k]);
+             d->fill[k] = mtl_new_compute_pipeline_state(
+-               dev->mtl_compiler_handle, fn, LIBKK_DGC_FILL_WIDTH, false);
++               dev->mtl_compiler_handle, fn, LIBKK_DGC_FILL_WIDTH, false, false);
+             mtl_release(fn);
+
+             /* FineWine (patch 0033) */
+@@ -473,7 +473,7 @@ kk_dgc_icb_pipeline(struct kk_device *dev, enum kk_dgc_icb_kind kind)
+                fn = mtl_new_library_function_descriptor(
+                   lib, kk_dgc_icb_fused_entry[k]);
+                d->fused[k] = mtl_new_compute_pipeline_state(
+-                  dev->mtl_compiler_handle, fn, LIBKK_DGC_FILL_WIDTH, false);
++                  dev->mtl_compiler_handle, fn, LIBKK_DGC_FILL_WIDTH, false, false);
+                mtl_release(fn);
+             }
+          }
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 99362f9..535d572 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -6,6 +6,7 @@
+  */
+
+ #include "kk_shader.h"
++#include "util/hash_table.h"
+ #include "util/u_atomic.h"
+
+ #include "kk_cmd_buffer.h"
+@@ -49,7 +50,8 @@ struct kk_render_variant {
+ };
+
+ struct kk_render_variants {
+-   simple_mtx_t lock;
++   simple_mtx_t lock;       /* entries only, never held during a Metal build */
++   simple_mtx_t build_lock; /* serialize misses on this shader */
+    bool warned;
+    struct util_dynarray entries; /* struct kk_render_variant */
+ };
+@@ -1398,6 +1400,7 @@ kk_shader_destroy(struct vk_device *vk_dev, struct kk_shader *shader,
+                mtl_release(e->render);
+          }
+          util_dynarray_fini(&v->entries);
++         simple_mtx_destroy(&v->build_lock);
+          simple_mtx_destroy(&v->lock);
+          free(v);
+          pipe->gfx.variants = NULL;
+@@ -1976,36 +1979,85 @@ get_empty_nir(struct kk_device *dev, mesa_shader_stage stage,
+    return nir;
+ }
+
++/* FineWine: distinct pipelines often use exactly the same stage. These three
++ * callers always use the device's MSL version and the same fast-math options.
++ * Keep a small, per-device library cache (at most 32 MiB of source). Only
++ * identical requests wait for a build: a hash collision with an in-flight
++ * build simply bypasses the cache. Never call the compiler under the lock. */
++static mtl_library *
++kk_shader_library(struct kk_device *dev, const char *code)
++{
++   struct kk_library_slot *slot = NULL;
++   const size_t size = strlen(code) + 1;
++   if (dev->libraries.enabled && size <= 256 * 1024) {
++      uint64_t start = mtl_fw_stat_now();
++      unsigned i = _mesa_hash_data(code, size) % ARRAY_SIZE(dev->libraries.slots);
++      slot = &dev->libraries.slots[i];
++      mtx_lock(&dev->libraries.lock);
++      while (slot->code && !strcmp(slot->code, code)) {
++         if (slot->library) {
++            mtl_library *lib = mtl_retain(slot->library);
++            mtx_unlock(&dev->libraries.lock);
++            mtl_fw_stat_add(MTL_FW_STAT_LIBRARY_REUSE, start, 0);
++            return lib;
++         }
++         cnd_wait(&dev->libraries.ready, &dev->libraries.lock);
++      }
++      char *copy = (!slot->code || slot->library) ? strdup(code) : NULL;
++      if (copy) {
++         struct kk_library_slot old = *slot;
++         *slot = (struct kk_library_slot){ .code = copy };
++         mtx_unlock(&dev->libraries.lock);
++         if (old.library)
++            mtl_release(old.library);
++         free(old.code);
++      } else {
++         slot = NULL;
++         mtx_unlock(&dev->libraries.lock);
++      }
++   }
++
++   struct finewine_shader_activity *fw = kk_shader_compile_begin();
++   mtl_library *lib = mtl_new_library(
++      dev->mtl_compiler_handle, code, kk_device_physical(dev)->info.msl_version,
++      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
++   kk_shader_compile_end(fw);
++   if (slot) {
++      mtx_lock(&dev->libraries.lock);
++      if (lib) {
++         slot->library = mtl_retain(lib);
++      } else {
++         free(slot->code);
++         slot->code = NULL;
++      }
++      cnd_broadcast(&dev->libraries.ready);
++      mtx_unlock(&dev->libraries.lock);
++   }
++   return lib;
++}
++
+ static VkResult
+ kk_compile_compute_pipeline(struct kk_device *device,
+                             const struct msl_compile_data *data,
+                             uint32_t local_size_threads,
+                             mtl_compute_pipeline_state **pipe)
+ {
+-   struct kk_physical_device *pdev = kk_device_physical(device);
+-
+    char *unpacked;
+    const char *code = kk_msl_text(data, &unpacked);
+    if (code == NULL)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   struct finewine_shader_activity *fw = kk_shader_compile_begin();
+-   mtl_library *library = mtl_new_library(
+-      device->mtl_compiler_handle, code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+-   kk_shader_compile_end(fw);
++   mtl_library *library = kk_shader_library(device, code);
+    free(unpacked);
+    if (library == NULL)
+       return VK_ERROR_INVALID_SHADER_NV;
+
+    mtl_function_descriptor *function =
+       mtl_new_library_function_descriptor(library, data->entrypoint_name);
+-   fw = kk_shader_compile_begin();
+    /* FineWine: generated dispatches run through an indirect command buffer
+     * (kk_dgc_icb.c), which only pipelines made for it may run. */
+    mtl_compute_pipeline_state *pipeline = mtl_new_compute_pipeline_state(
+       device->mtl_compiler_handle, function, local_size_threads,
+-      kk_dgc_icb_pipelines(device));
+-   kk_shader_compile_end(fw);
++      kk_dgc_icb_pipelines(device), !vk_meta_pipeline_depth);
+    mtl_release(function);
+    mtl_release(library);
+
+@@ -2256,8 +2308,6 @@ kk_new_render_pipeline(struct kk_device *device, struct kk_shader *vs,
+ static VkResult
+ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+ {
+-   struct kk_physical_device *pdev = kk_device_physical(device);
+-
+    VkResult result = VK_SUCCESS;
+    struct kk_pipeline_handles *pipe = &vs->pipeline;
+    mesa_shader_stage vs_stage = MESA_SHADER_VERTEX;
+@@ -2314,11 +2364,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+    const char *code = kk_msl_text(vs_data, &unpacked);
+    if (code == NULL)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   struct finewine_shader_activity *fw = kk_shader_compile_begin();
+-   pipe->gfx.vertex_library = mtl_new_library(
+-      device->mtl_compiler_handle, code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+-   kk_shader_compile_end(fw);
++   pipe->gfx.vertex_library = kk_shader_library(device, code);
+    free(unpacked);
+    if (pipe->gfx.vertex_library == NULL)
+       return VK_ERROR_INVALID_SHADER_NV;
+@@ -2330,11 +2376,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+    code = kk_msl_text(fs_data, &unpacked);
+    if (code == NULL)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   fw = kk_shader_compile_begin();
+-   pipe->gfx.fragment_library = mtl_new_library(
+-      device->mtl_compiler_handle, code, pdev->info.msl_version,
+-      MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+-   kk_shader_compile_end(fw);
++   pipe->gfx.fragment_library = kk_shader_library(device, code);
+    free(unpacked);
+    if (pipe->gfx.fragment_library == NULL)
+       return VK_ERROR_INVALID_SHADER_NV;
+@@ -2353,6 +2395,7 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+    pipe->gfx.variants = calloc(1, sizeof(*pipe->gfx.variants));
+    if (pipe->gfx.variants) {
+       simple_mtx_init(&pipe->gfx.variants->lock, mtx_plain);
++      simple_mtx_init(&pipe->gfx.variants->build_lock, mtx_plain);
+       util_dynarray_init(&pipe->gfx.variants->entries, NULL);
+    }
+
+@@ -2429,10 +2472,9 @@ kk_new_render_pipeline(struct kk_device *device, struct kk_shader *vs,
+
+    /* Also reached from kk_shader_render_pipeline, outside vk_meta's scope:
+     * a vk_meta shader's variants are left out by its own mark. */
+-   struct finewine_shader_activity *fw =
+-      vs->fw_meta ? NULL : kk_shader_compile_begin();
+-   mtl_render_pipeline_state *render =
+-      mtl_new_render_pipeline(device->mtl_compiler_handle, pipeline_descriptor);
++   bool report_compile = !vs->fw_meta && !vk_meta_pipeline_depth;
++   mtl_render_pipeline_state *render = mtl_new_render_pipeline(
++      device->mtl_compiler_handle, pipeline_descriptor, report_compile);
+
+    /* FineWine: Metal's compiler fails some fragment functions only when the
+     * pipeline supports indirect command buffers ("AGX: second-level
+@@ -2444,7 +2486,7 @@ kk_new_render_pipeline(struct kk_device *device, struct kk_shader *vs,
+       mtl_render_pipeline_descriptor_set_support_icb(pipeline_descriptor,
+                                                      false);
+       render = mtl_new_render_pipeline(device->mtl_compiler_handle,
+-                                       pipeline_descriptor);
++                                       pipeline_descriptor, report_compile);
+       if (render != NULL) {
+          if (!p_atomic_read(&pipe->gfx.no_icb))
+             mesa_logw("kk: render pipeline built without indirect command "
+@@ -2453,11 +2495,26 @@ kk_new_render_pipeline(struct kk_device *device, struct kk_shader *vs,
+          p_atomic_set(&pipe->gfx.no_icb, true);
+       }
+    }
+-   kk_shader_compile_end(fw);
+    mtl_release(pipeline_descriptor);
+    return render;
+ }
+
++static mtl_render_pipeline_state *
++kk_find_render_variant(struct kk_render_variants *v,
++                       const enum mtl_pixel_format *pass_formats)
++{
++   mtl_render_pipeline_state *render = NULL;
++   simple_mtx_lock(&v->lock);
++   util_dynarray_foreach(&v->entries, struct kk_render_variant, e) {
++      if (!memcmp(e->formats, pass_formats, sizeof(e->formats))) {
++         render = e->render;
++         break;
++      }
++   }
++   simple_mtx_unlock(&v->lock);
++   return render;
++}
++
+ /* Metal wants the color attachment pixel formats of a render pipeline to be
+  * the ones of the render pass: on Apple GPUs the fragment function stores
+  * into tile memory at offsets laid out from the pipeline's formats, so an
+@@ -2486,16 +2543,14 @@ kk_shader_render_pipeline(struct kk_device *dev, struct kk_shader *vs,
+       return pipe->gfx.render;
+
+    struct kk_render_variants *v = pipe->gfx.variants;
+-   mtl_render_pipeline_state *render = NULL;
+-
+-   simple_mtx_lock(&v->lock);
+-   util_dynarray_foreach(&v->entries, struct kk_render_variant, e) {
+-      if (!memcmp(e->formats, pass_formats, sizeof(e->formats))) {
+-         render = e->render;
+-         break;
+-      }
+-   }
+-
++   mtl_render_pipeline_state *render = kk_find_render_variant(v, pass_formats);
++   if (render)
++      return render;
++
++   /* A draw using an existing variant must not wait for another thread's
++    * compiler or archive checkpoint. Recheck for a competing builder. */
++   simple_mtx_lock(&v->build_lock);
++   render = kk_find_render_variant(v, pass_formats);
+    if (render == NULL) {
+       uint32_t discard_mask = 0u;
+       for (uint32_t i = 0u; i < MAX_DRAW_BUFFERS; ++i) {
+@@ -2517,9 +2572,11 @@ kk_shader_render_pipeline(struct kk_device *dev, struct kk_shader *vs,
+
+       struct kk_render_variant e = {.render = render};
+       memcpy(e.formats, pass_formats, sizeof(e.formats));
++      simple_mtx_lock(&v->lock);
+       util_dynarray_append(&v->entries, e);
++      simple_mtx_unlock(&v->lock);
+    }
+-   simple_mtx_unlock(&v->lock);
++   simple_mtx_unlock(&v->build_lock);
+
+    return render;
+ }

@@ -1,0 +1,297 @@
+kosmickrisp: split the worst displayed gap around the matching image acquire
+
+The old acquire metric only measured waiting for the drawable, excluding
+upscale setup, texture binding and blit recording. Keep it and measure the
+whole Metal WSI acquire as well as the time before and after it. Preserve
+overlap as unknown, not zero. Carry stamps by value through token release
+without referencing an image or device from the callback. Stats only.
+
+Generated-by: LLM
+
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 3dd915d..33149ff 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -352,7 +352,7 @@ struct wsi_metal_image {
+    /* FineWine: the size of the drawable, larger than the image while it is
+     * upscaled */
+    VkExtent2D drawable_extent;
+-   double acquire_ms;
++   struct wsi_metal_acquire acquire;
+ };
+ 
+ /* The presents of a layer whose presented handler has not run yet. While a
+@@ -1022,6 +1022,7 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+    struct wsi_metal_swapchain *chain =
+       (struct wsi_metal_swapchain *)wsi_chain;
+    struct wsi_metal_present_info *present_info = chain->present_info;
++   const double acquire_start = present_info->frames ? wsi_metal_layer_time() : 0.0;
+    const uint64_t abs_timeout = os_time_get_absolute_timeout(info->timeout);
+    const uint64_t start = os_time_get_nano();
+    const uint64_t period = wsi_metal_swapchain_frame_period_ns(chain);
+@@ -1109,7 +1110,10 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+    struct wsi_metal_image *image = &chain->images[i];
+    *image_index = i;
+    image->drawable = drawable;
+-   image->acquire_ms = fetch_start ? (os_time_get_nano() - fetch_start) / 1e6 : -1.0;
++   image->acquire = (struct wsi_metal_acquire){
++      .start = acquire_start,
++      .fetch_ms = fetch_start ? (os_time_get_nano() - fetch_start) / 1e6 : -1.0,
++   };
+    /* FineWine: a drawable fetched before the switch or the window changed
+     * can have the other size; its own size decides blit or upscale. */
+    image->drawable_extent = chain->extent;
+@@ -1124,6 +1128,8 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+        * we need to re-record the command buffer so it uses the new drawable. */
+       wsi_cmd_blit_image_to_image(wsi_chain, &wsi_chain->image_info, &image->base);
+    }
++   if (present_info->frames)
++      image->acquire.end = wsi_metal_layer_time();
+    return VK_SUCCESS;
+ }
+ 
+@@ -1231,7 +1237,7 @@ static void
+ wsi_metal_present_info_complete(struct wsi_metal_present_info *present_info,
+                                 uint64_t present_id, bool paced,
+                                 double presented_time, bool held,
+-                                double prepared, double acquire_ms)
++                                double prepared, struct wsi_metal_acquire acquire)
+ {
+    if (presented_time > 0.0 && !p_atomic_read(&present_info->shown_once))
+       p_atomic_set(&present_info->shown_once, 1);
+@@ -1261,7 +1267,9 @@ wsi_metal_present_info_complete(struct wsi_metal_present_info *present_info,
+    if (present_info->read_activity && presented_time > 0.0) {
+       present_info->read_activity(&activity);
+       activity.prepared = prepared;
+-      activity.acquire_ms = acquire_ms;
++      activity.acquire_ms = acquire.fetch_ms;
++      activity.acquire_start = acquire.start;
++      activity.acquire_end = acquire.end;
+    }
+    uint32_t pressure_active = 0;
+    bool changed = false;
+@@ -1304,11 +1312,13 @@ wsi_metal_present_info_complete(struct wsi_metal_present_info *present_info,
+          mesa_logi("FineWine worst shown: ms=%.2f prepare_gap=%.2f to_show=%.2f "
+                    "acquire=%.2f vm_valid=%u swapin_delta=%llu decompressions=%u "
+                    "compiler=%u gpu_commit=%u footprint_mib=%u; "
+-                   "window >250ms=%u >1000ms=%u",
++                   "window >250ms=%u >1000ms=%u; "
++                   "worst_ms(before_acquire/in_acquire/after_acquire)=%.2f/%.2f/%.2f",
+                    report.max_ms, w->gap_ms, w->to_show_ms, w->acquire_ms,
+                    (unsigned)w->vm_valid, (unsigned long long)w->swapins,
+                    w->decompressions, (unsigned)w->compiler, (unsigned)w->gpu,
+-                   w->footprint_mib, report.over250, report.over1000);
++                   w->footprint_mib, report.over250, report.over1000,
++                   w->before_ms, w->inside_ms, w->after_ms);
+       }
+    }
+ }
+@@ -1318,12 +1328,12 @@ wsi_metal_present_info_complete(struct wsi_metal_present_info *present_info,
+ static void
+ wsi_metal_present_complete(void *present_info_ptr, uint64_t present_id,
+                            bool paced, double presented_time,
+-                           double prepared, double acquire_ms)
++                           double prepared, struct wsi_metal_acquire acquire)
+ {
+    struct wsi_metal_present_info *present_info = present_info_ptr;
+ 
+    wsi_metal_present_info_complete(present_info, present_id, paced,
+-                                   presented_time, true, prepared, acquire_ms);
++                                   presented_time, true, prepared, acquire);
+    wsi_metal_release_present_info(present_info);
+ }
+ 
+@@ -1358,7 +1368,7 @@ static double
+ wsi_metal_prepare_drawable_present(struct wsi_metal_swapchain *chain,
+                                    CAMetalDrawable *drawable,
+                                    uint64_t present_id, VkPresentModeKHR mode,
+-                                   double acquire_ms)
++                                   struct wsi_metal_acquire acquire)
+ {
+    if (++chain->presents_since_refresh_rate >= WSI_METAL_REFRESH_RATE_PRESENTS)
+       wsi_metal_swapchain_query_refresh_rate(chain);
+@@ -1377,10 +1387,11 @@ wsi_metal_prepare_drawable_present(struct wsi_metal_swapchain *chain,
+       mtx_unlock(&present_info->hold->mutex);
+       wsi_metal_retain_present_info(present_info);
+       wsi_metal_layer_add_presented_handler(drawable, wsi_metal_present_complete,
+-                                             present_info, present_id, paced, acquire_ms);
++                                             present_info, present_id, paced, acquire);
+    } else {
+       /* Acquired without a drawable: the frame is not shown. */
+-      wsi_metal_present_info_complete(present_info, present_id, paced, 0.0, false, 0.0, -1.0);
++      wsi_metal_present_info_complete(present_info, present_id, paced, 0.0, false,
++                                      0.0, (struct wsi_metal_acquire){.fetch_ms = -1});
+    }
+ 
+    if (paced && p_atomic_read(&present_info->undisplayed_run) >=
+@@ -1400,7 +1411,7 @@ wsi_metal_swapchain_prepare_present(struct wsi_swapchain *wsi_chain,
+    if (drawable) {
+       double min_duration =
+          wsi_metal_prepare_drawable_present(chain, drawable, present_id, mode,
+-                                            chain->images[image_index].acquire_ms);
++                                            chain->images[image_index].acquire);
+       struct wsi_metal_present_info *info = chain->present_info;
+       bool paging = info->monitor_pressure && p_atomic_read(&info->pressure_active) &&
+                     !p_atomic_read(&info->window_hidden) &&
+@@ -1425,7 +1436,7 @@ wsi_metal_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
+ 
+    if (!image->drawable || wsi_chain->wsi->sw) {
+       const double min_duration = wsi_metal_prepare_drawable_present(
+-         chain, image->drawable, present_id, wsi_chain->present_mode, image->acquire_ms);
++         chain, image->drawable, present_id, wsi_chain->present_mode, image->acquire);
+       if (image->drawable)
+          wsi_metal_layer_blit_and_present(chain->blit_context,
+             &image->drawable, image->base.cpu_map,
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.h b/src/vulkan/wsi/wsi_common_metal_layer.h
+index c004e12..e3d96d6 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.h
++++ b/src/vulkan/wsi/wsi_common_metal_layer.h
+@@ -12,6 +12,7 @@
+ 
+ #include <stdint.h>
+ #include <stdbool.h>
++#include "wsi_metal_frame_stats.h"
+ 
+ typedef void CAMetalDrawable;
+ 
+@@ -90,17 +91,20 @@ wsi_metal_layer_fetch_drawable(void *queue, const CAMetalLayer *metal_layer,
+                                void (*done)(void *, CAMetalDrawable *),
+                                void *data);
+ 
+-/* Calls presented_handler(data, present_id, paced, presented_time, prepared, acquire_ms) once
++double wsi_metal_layer_time(void);
++
++/* Calls presented_handler(data, present_id, paced, presented_time, prepared, acquire) once
+  * Metal has shown the drawable, with the time it was shown, or has let it go
+  * without showing it, with 0, or, with -1, when Metal releases the handler
+  * without calling it. It is called exactly once, on any thread.
+- * A negative acquire_ms disables sampling the preparation timestamp. */
++ * A negative acquire.fetch_ms disables sampling the preparation timestamp. */
+ void
+ wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
+                                       void (*presented_handler)(void *, uint64_t,
+-                                                                bool, double, double, double),
++                                                                bool, double, double,
++                                                                struct wsi_metal_acquire),
+                                       void *data, uint64_t present_id,
+-                                      bool paced, double acquire_ms);
++                                      bool paced, struct wsi_metal_acquire acquire);
+ 
+ struct wsi_metal_layer_blit_context;
+ 
+diff --git a/src/vulkan/wsi/wsi_common_metal_layer.m b/src/vulkan/wsi/wsi_common_metal_layer.m
+index c512fd2..db9f578 100644
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -505,8 +505,9 @@ wsi_metal_layer_fetch_drawable(void *queue, const CAMetalLayer *metal_layer,
+  * object is freed. */
+ @interface MesaWsiMetalPresentedToken : NSObject {
+ @public
+-   void (*handler)(void *, uint64_t, bool, double, double, double);
+-   double prepared, acquire_ms;
++   void (*handler)(void *, uint64_t, bool, double, double, struct wsi_metal_acquire);
++   double prepared;
++   struct wsi_metal_acquire acquire;
+    void *data;
+    uint64_t present_id;
+    bool paced;
+@@ -521,7 +522,7 @@ wsi_metal_layer_fetch_drawable(void *queue, const CAMetalLayer *metal_layer,
+    if (called)
+       return;
+    called = true;
+-   handler(data, present_id, paced, presented_time, prepared, acquire_ms);
++   handler(data, present_id, paced, presented_time, prepared, acquire);
+ }
+ 
+ - (void)dealloc
+@@ -531,12 +532,19 @@ wsi_metal_layer_fetch_drawable(void *queue, const CAMetalLayer *metal_layer,
+ }
+ @end
+ 
++double
++wsi_metal_layer_time(void)
++{
++   return CACurrentMediaTime();
++}
++
+ void
+ wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
+                                       void (*presented_handler)(void *, uint64_t,
+-                                                                bool, double, double, double),
++                                                                bool, double, double,
++                                                                struct wsi_metal_acquire),
+                                       void *data, uint64_t present_id,
+-                                      bool paced, double acquire_ms)
++                                      bool paced, struct wsi_metal_acquire acquire)
+ {
+    @autoreleasepool {
+       id<CAMetalDrawable> drawable = (id<CAMetalDrawable>)drawable_ptr;
+@@ -546,8 +554,8 @@ wsi_metal_layer_add_presented_handler(CAMetalDrawable *drawable_ptr,
+       token->data = data;
+       token->present_id = present_id;
+       token->paced = paced;
+-      token->acquire_ms = acquire_ms;
+-      if (acquire_ms >= 0.0)
++      token->acquire = acquire;
++      if (acquire.fetch_ms >= 0.0)
+          token->prepared = CACurrentMediaTime();
+       [drawable addPresentedHandler: ^(id<MTLDrawable> mtlDrwbl) {
+          [token callWithPresentedTime:mtlDrwbl.presentedTime];
+diff --git a/src/vulkan/wsi/wsi_metal_frame_stats.h b/src/vulkan/wsi/wsi_metal_frame_stats.h
+index 86e45df..f036aab 100644
+--- a/src/vulkan/wsi/wsi_metal_frame_stats.h
++++ b/src/vulkan/wsi/wsi_metal_frame_stats.h
+@@ -5,6 +5,12 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
++/* Copied into the presented token, never a pointer to a recycled image.
++ * The endpoints and the preparation stamp use CACurrentMediaTime. */
++struct wsi_metal_acquire {
++   double start, end, fetch_ms;
++};
++
+ /* Shown times are per swapchain. Counters are process-wide observations at
+  * callback time, NOT a claim that a particular frame waited for a compiler. */
+ struct wsi_metal_activity {
+@@ -14,6 +20,7 @@ struct wsi_metal_activity {
+    bool vm_valid;
+    /* Copied from this drawable, not sampled at callback time. */
+    double prepared, acquire_ms;
++   double acquire_start, acquire_end;
+ };
+ 
+ /* A long interval alone is not evidence of memory pressure. Count
+@@ -105,6 +112,7 @@ wsi_metal_pressure_tick(struct wsi_metal_pressure *s, double shown,
+  * in callbacks, not attribution of time spent waiting for faults. */
+ struct wsi_metal_worst {
+    double gap_ms, to_show_ms, acquire_ms;
++   double before_ms, inside_ms, after_ms;
+    uint64_t swapins;
+    uint32_t decompressions, footprint_mib;
+    bool vm_valid, compiler, gpu;
+@@ -157,6 +165,8 @@ wsi_metal_frame_tick(struct wsi_metal_frame_stats *s, double shown, bool hidden,
+    if (worst) {
+       r->max_ms = ms;
+       r->worst = (struct wsi_metal_worst){ .gap_ms = -1, .to_show_ms = -1,
++                                          .before_ms = -1, .inside_ms = -1,
++                                          .after_ms = -1,
+                                           .acquire_ms = now.acquire_ms };
+    }
+    s->bins[ms >= 1000.0 ? 1000 : (unsigned)(ms + 0.5)]++;
+@@ -209,6 +219,15 @@ wsi_metal_frame_tick(struct wsi_metal_frame_stats *s, double shown, bool hidden,
+          if (worst) {
+             r->worst.gap_ms = gap;
+             r->worst.to_show_ms = to_show;
++            /* Acquiring more than one image ahead is legal. Never
++             * attribute overlapping work to the preceding visible gap. */
++            if (now.acquire_start > 0 && now.acquire_start <= now.acquire_end &&
++                now.acquire_end <= now.prepared) {
++               if (prev.prepared <= now.acquire_start)
++                  r->worst.before_ms = (now.acquire_start - prev.prepared) * 1000.0;
++               r->worst.inside_ms = (now.acquire_end - now.acquire_start) * 1000.0;
++               r->worst.after_ms = (now.prepared - now.acquire_end) * 1000.0;
++            }
+          }
+          r->measured++;
+          r->late += gap > 50.0005;

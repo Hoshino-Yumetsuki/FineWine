@@ -1,0 +1,119 @@
+kk: reuse upload buffers after trim and skip clean residency commits
+
+Reset the free count along with its list in TrimCommandPool. Otherwise
+repeated trims can strand the count above the cap, forcing every subsequent
+upload to allocate and destroy a new BO. Enforce the actual 32 BO limit.
+
+The device set stays on the Metal queue. Mark each membership change under
+its mutex, including null textures, and keep the first and every dirty
+commit/request pair. Don't drop the replay check or elide synchronization.
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index 08b814f..7e7a2bf 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -58,6 +58,7 @@ kk_cmd_pool_destroy_bos(struct kk_cmd_pool *pool)
+       kk_cmd_bo_destroy(pool, bo);
+ 
+    list_inithead(&pool->free_bos);
++   pool->num_free_bos = 0;
+ }
+ 
+ VkResult
+@@ -83,7 +84,7 @@ kk_cmd_pool_free_bo_list(struct kk_cmd_pool *pool, struct list_head *bos)
+ {
+    list_for_each_entry_safe(struct kk_cmd_bo, bo, bos, link) {
+       list_del(&bo->link);
+-      if (pool->num_free_bos > KK_CMD_POOL_BO_MAX) {
++      if (pool->num_free_bos >= KK_CMD_POOL_BO_MAX) {
+          kk_cmd_bo_destroy(pool, bo);
+       } else {
+          list_addtail(&bo->link, &pool->free_bos);
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index dac10b1..729c028 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -240,6 +240,7 @@ kk_fw_init_null_textures(struct kk_device *dev)
+          ids[slot] = mtl_texture_get_gpu_resource_id(tex);
+          simple_mtx_lock(&dev->residency_set.mutex);
+          mtl_residency_set_add_allocation(dev->residency_set.handle, tex);
++         dev->residency_set.dirty = true;
+          simple_mtx_unlock(&dev->residency_set.mutex);
+       }
+    }
+@@ -262,6 +263,7 @@ kk_fw_finish_null_textures(struct kk_device *dev)
+       simple_mtx_lock(&dev->residency_set.mutex);
+       mtl_residency_set_remove_allocation(dev->residency_set.handle,
+                                           dev->fw_null_textures[i]);
++      dev->residency_set.dirty = true;
+       simple_mtx_unlock(&dev->residency_set.mutex);
+       mtl_release(dev->fw_null_textures[i]);
+       dev->fw_null_textures[i] = NULL;
+@@ -395,6 +397,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+ 
+    /* We need to initialize the device residency set before any bo is created. */
+    simple_mtx_init(&dev->residency_set.mutex, mtx_plain);
++   dev->residency_set.dirty = true;
+    simple_mtx_init(&dev->metalfx_init_lock, mtx_plain);
+    simple_mtx_init(&dev->heap_lock, mtx_plain);
+    dev->residency_set.handle = mtl_new_residency_set(dev->mtl_handle);
+@@ -648,6 +651,7 @@ kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_add_allocation(dev->residency_set.handle, heap);
++   dev->residency_set.dirty = true;
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -656,6 +660,7 @@ kk_device_remove_heap_from_residency_set(struct kk_device *dev, mtl_heap *heap)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_remove_allocation(dev->residency_set.handle, heap);
++   dev->residency_set.dirty = true;
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -664,6 +669,7 @@ kk_device_add_buffer_to_residency_set(struct kk_device *dev, mtl_buffer *buffer)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_add_allocation(dev->residency_set.handle, buffer);
++   dev->residency_set.dirty = true;
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -673,6 +679,7 @@ kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+    mtl_residency_set_remove_allocation(dev->residency_set.handle, buffer);
++   dev->residency_set.dirty = true;
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+@@ -680,8 +687,13 @@ void
+ kk_device_make_resources_resident(struct kk_device *dev)
+ {
+    simple_mtx_lock(&dev->residency_set.mutex);
+-   mtl_residency_set_commit(dev->residency_set.handle);
+-   mtl_residency_set_request_residency(dev->residency_set.handle);
++   /* The set stays on the command queue. Only publish membership changes;
++    * a replay that created more BOs still commits them before its submit. */
++   if (dev->residency_set.dirty) {
++      mtl_residency_set_commit(dev->residency_set.handle);
++      mtl_residency_set_request_residency(dev->residency_set.handle);
++      dev->residency_set.dirty = false;
++   }
+    simple_mtx_unlock(&dev->residency_set.mutex);
+ }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 56e37ab..f049395 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -33,6 +33,7 @@ struct vk_pipeline_cache;
+ struct kk_residency_set {
+    simple_mtx_t mutex;
+    mtl_residency_set *handle;
++   bool dirty; /* Under mutex, including the commit and residency request. */
+ };
+ 
+ struct mtl_sampler_packed {

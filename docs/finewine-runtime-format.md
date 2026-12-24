@@ -143,6 +143,7 @@ by name. Every entry has the same shape:
 |---|---|---|
 | `dllPath` | text | A folder relative to the build. For a Direct3D backend it is a folder of Wine DLLs and is put on `WINEDLLPATH`. |
 | `overrides` | object | DLL name → load order (`n,b`), added to `WINEDLLOVERRIDES`. |
+| `shaderCacheLimits` | true/false | Set separately for `dxmt` and `vulkan-kosmickrisp` when the backend supports byte-only cache limits and explicit unlimited mode. Without it the app sends the last numeric size. |
 | `metalfx` | true/false | Only for `vulkan-kosmickrisp`: whether the driver carries out FineWine's MetalFX request (DLSS). Missing means it does not. |
 
 ```json

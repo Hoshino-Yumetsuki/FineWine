@@ -15,18 +15,18 @@ packaged runtime or the app.**
 
 ## What it does
 
-While a program compiles Metal shaders or pipelines, a small capsule appears in the top-right
-corner of its window:
+During sustained Metal shader or pipeline compilation, a small capsule appears in the top-right
+corner of the program's window:
 
 ```text
 ⟳ Compiling shaders… 128 (40 waiting)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━──────────
 ```
 
-N is the number of Metal compiles finished so far in that process. "(M waiting)" appears only
-when compiles are under way or a layer knows of more work queued. The capsule fades out 1.5 s
-after the last compile and comes back with the next one. A thin progress bar under the text
-shows how much of the current burst is done (see "The progress bar" below).
+N is the number of Metal compiles finished so far in that process, including short bursts that
+never showed a capsule. It is not the number of cache misses or of shaders left to compile.
+"(M waiting)" appears only when compiles are under way or a layer knows of more work queued.
+After 1.5 s idle the progress bar fills, then the capsule fades out (see "The progress bar").
 
 Decisions (user):
 
@@ -43,11 +43,15 @@ The menu bar app's **Metal HUD…** window has a "Shader compile overlay" card: 
 Compact / Detailed choice. The choice is app-wide (`ShaderOverlay` in FineWineCore, user
 default `ShaderOverlayDetail`, compact when unset).
 
-- **Compact** is the capsule described here: "Compiling shaders… N (M waiting)".
-- **Detailed** counts whole pipelines when the layer reports them (KosmicKrisp, patch 0040):
+- **Compact** is the capsule described here: "Compiling shaders… N (M waiting)". With runtime
+  0173 it waits one timer tick (about 100 ms) after it first sees work. Another compile must
+  have started, or work must still be in flight or queued. A completion alone does not open a
+  window. A pipeline lookup with no Metal work neither opens the capsule nor delays its fade.
+- **Detailed** still shows activity immediately and counts whole pipelines when the layer
+  reports them (KosmicKrisp, patch 0040):
   "Building pipelines… 3,412 · 6/s · 1,204 from cache · 7 in progress". The rate is over the
-  last 5 s; "from cache" are pipelines Mesa's pipeline cache served whole (no NIR or MSL work),
-  which a game's second start is mostly made of. With DXMT or MoltenVK, which report Metal
+  last 5 s. On KosmicKrisp, "from cache" means the request skipped NIR/MSL compilation.
+  A disk hit may still need Metal objects. With DXMT or MoltenVK, which report Metal
   compiles only: "Compiling shaders… N · r/s · M waiting".
 - **Off** shows nothing; counting, the stuck guard and sleeping go on.
 
@@ -62,6 +66,23 @@ Why: in Death Stranding 2 the capsule only counted Metal compiles, so thousands 
 coming back from the cache on a second start looked like nothing, and there was no way to
 see the pipeline rate.
 
+## Checking repeated work in one scene
+
+`tests/moltenvk/shader-activity.c` in `kk` mode prepares a graphics and a compute pipeline,
+releases them, then creates and releases the same pair 100 times without an application
+pipeline cache. On an M5, five runs with warm Mesa disk caches and no explicit Metal archive
+had these medians for the 200 requests: 16.178 ms through patch 0054 and 0.222 ms through
+0056. Both reported 200 Mesa hits. The first still made 500 Metal library and pipeline calls;
+the second made none. These are totals for this synthetic loop, not game frame times.
+`kk stress` also exercises concurrent creates, distinct specializations and idle eviction.
+
+For a game, keep the driver build and settings fixed, let the scene warm up, and repeat the
+same route. Compare frame times with and without `FW_KK_HOT_CACHE=0` (restart the game
+between runs, do not clear the caches). `FW_KK_COMPILE_STATS=1` distinguishes new translation
+work from Metal calls and checkpoint waits. The counters measure work across threads, not
+how long the render thread was blocked. A new render pass format can require a new pipeline
+state even if both shader libraries were reused.
+
 ## How it works
 
 Four graphics layers compile Metal shaders on the Mac side of the game's process: DXMT
@@ -72,6 +93,7 @@ Wine's `win32u.so` exports; the Mac driver (`winemac.drv`) draws the overlay fro
 | Piece | Patch | What it does |
 |---|---|---|
 | Counter block and overlay | `runtime/0098` | `win32u.so` exports `finewine_shader_activity` (`include/wine/finewine_shader_activity.h`, ABI 1); `cocoa_shaderoverlay.m` shows the panel |
+| Activity and visibility | `runtime/0117`, `runtime/0173` | Whole-pipeline counters, detail settings and the Compact visibility check |
 | Direct3D 10/11 | `dxmt/0016` | DXBC→AIR translations, and pipeline states made on DXMT's pipeline workers |
 | Direct3D 9 | `mtld3d/0002` | MSL libraries and render pipelines, live and prewarm; the prewarm list as "waiting" |
 | Vulkan (default) | `moltenvk/0008` | libraries, function specializations, pipeline states, the pipeline cache's background replay |
@@ -86,6 +108,7 @@ struct finewine_shader_activity {
     int64_t  queued;              /* known work not started yet (optional) */
     uint32_t sleeping, reserved;  /* 1 = overlay idle: the next begin calls wake() */
     void   (*wake)(void);         /* set by winemac once Cocoa runs */
+    uint64_t pipelines_started, pipelines_finished, pipelines_cached;  /* 0117 */
 };
 ```
 
@@ -93,14 +116,17 @@ Every layer copies the header byte for byte (mtld3d has a Rust mirror). A layer 
 once with `dlsym(RTLD_DEFAULT)`; while it is missing (another Wine, an older runtime) it tries
 again only every 256th call. Per compile: one atomic add before the Metal call, one load of
 `sleeping`, one atomic add after. No lock, no allocation, no system call. Only the first compile
-after the overlay went idle calls `wake()`, which signals a run-loop source of the overlay's own
-(`CFRunLoopSourceSignal` + `CFRunLoopWakeUp`: thread-safe, allocates nothing, never blocks).
+or pipeline after the overlay went idle calls `wake()`, which signals a run-loop source
+(`CFRunLoopSourceSignal` + `CFRunLoopWakeUp`). This first signal still happens even on a hit.
+Compact samples a stream of hits at 10 Hz without enumerating windows, creating a panel or
+running animations. It goes idle on a quiet tick once there is no more work. This saves window
+work on the main thread; it does not change how the graphics layer schedules compilation.
 
-Sleep protocol (main thread, when the overlay goes idle): remember the `started` value the idle
-decision was made on, set `sleeping = 1`, then read `started` again; if it moved and taking
-`sleeping` back succeeds, stay awake. The basis must be the value read before the idle
-decision, not a fresh read: `tests/runtime/shader-activity-protocol.c` lost 2 wakes in 10,000
-rounds with a fresh read, none in 20,000 with the fixed order.
+Sleep protocol (main thread, when the overlay goes idle): remember the sum of `started` and
+`pipelines_started` used for the idle decision, set `sleeping = 1`, then read the sum again;
+if it moved and taking `sleeping` back succeeds, stay awake. The basis must be the value read
+before the idle decision, not a fresh read: `tests/runtime/shader-activity-protocol.c` lost 2
+wakes in 10,000 rounds with a fresh read, none in 20,000 with the fixed order.
 
 The lookup only skips calls after a lookup has failed. An earlier draft skipped calls while the
 first lookup was in progress, so a compile on a second thread at that moment went uncounted
@@ -116,9 +142,15 @@ N counts **Metal objects**, not Direct3D or Vulkan pipelines:
 - MoltenVK: a graphics pipeline is 3, plus 1-2 for each stage with specialization constants. A
   pipeline already in MoltenVK's caches still counts its pipeline state and specializations,
   because MoltenVK calls Metal for them again (Metal's own cache makes them quick).
-- KosmicKrisp: a graphics pipeline is 3; one found in Mesa's pipeline cache counts nothing.
+- KosmicKrisp: a cold graphics pipeline typically counts 3 (two libraries and a pipeline
+  state). The device's in-memory shader cache can serve it without any Metal calls. Mesa's
+  **disk** cache skips translation but may still have to recreate Metal objects. Since
+  0055/0056, recently released pipelines, reused libraries and pipeline states returned by
+  an indexed Metal archive do not count again. Calls to the Metal compiler still count
+  even if Metal itself has an internal cache hit. `FW_KK_COMPILE_STATS=1` logs separate
+  timings for library reuse, direct archive hits, checkpoint waits and compiler calls.
 
-Not counted: cache hits and precompiled metallib loads; each layer's own helper pipelines
+Not counted: precompiled metallib loads; each layer's own helper pipelines
 (DXMT's clear, copy and presenter pipelines; mtld3d's present, blit, clear and upload
 pipelines; MoltenVK's support shaders and watermark; KosmicKrisp's `vk_meta`, its own kernels
 and device generated commands).
@@ -130,7 +162,7 @@ and device generated commands).
 - A child window of the target window, at the target's level, re-added on top when Wine
   re-orders its own child windows. Collection behaviour: full-screen auxiliary, transient,
   ignores cycle.
-- Target window, chosen again on every tick: this process's frontmost visible, on-screen,
+- Target window, chosen on each tick that needs a panel: this process's frontmost visible, on-screen,
   top-level Wine window that has a Metal view (and room for the capsule); otherwise its
   frontmost one of at least 320x200 (mtld3d's prewarm, early compiles). Topmost windows are
   allowed (exclusive full-screen games make them).
@@ -234,8 +266,10 @@ In `scripts/test-finewine-runtime.sh` (section 6e):
   by step (compute, specialization constants, graphics, render-pipeline variants, cache hits,
   their own clears/blits/resolves at 0), and that both run unchanged without the block.
 - `tests/runtime/shader-overlay.c` with `shader-overlay-driver.m` (injected with
-  `DYLD_INSERT_LIBRARIES`): ARM64, x64 and 32-bit windows; checks nothing shows before the
-  first compile, the material, text, position, child-window level, focus, the progress bar
+  `DYLD_INSERT_LIBRARIES`): ARM64, x64 and 32-bit windows; checks Compact counts 31 pipeline
+  hits without creating a panel, fades on time even with more hits, shows a 250 ms compile after
+  sleep and counts a completed one-off without reopening. Also checks the material, text,
+  position, child-window level, focus, the progress bar
   (under the text and inside the capsule, sampled every 50 ms through a burst: determinate,
   advancing, never back, within 0.15 of the share done; indeterminate 0.4 s after the burst;
   full before the capsule goes; empty at the start of the next burst), fade-out between 1.5 and

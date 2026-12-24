@@ -1,0 +1,106 @@
+winemac: publish the initial display mode only when all displays are recorded.
+
+On a cold start two explorers can initialize the desktop together. One created
+Initial Display Mode before it enumerated the displays. The other saw the key,
+read no descriptor and turned Retina off in check_retina_status(). By the time
+it read the current mode the descriptor was complete. GetMonitorInfo then gave
+launchers a 1512x948 work area on a 3024x1896 monitor at 192 DPI.
+
+Build each snapshot under a private volatile key. NtRenameKey publishes the
+first complete tree without replacing an existing one. A losing writer removes
+only its own tree. No process waits for another while calling AppKit.
+
+tests/runtime/retina-start.c checks the first visible snapshot and the work
+area. Also checked with multiple processes querying the monitor simultaneously.
+
+diff --git a/dlls/winemac.drv/display.c b/dlls/winemac.drv/display.c
+index f16d279..76ec134 100644
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -42,10 +42,10 @@ struct display_mode_descriptor
+ };
+
+ static const WCHAR initial_mode_keyW[] = {'I','n','i','t','i','a','l',' ','D','i','s','p','l','a','y',
+-    ' ','M','o','d','e'};
++    ' ','M','o','d','e',0};
+ static const WCHAR pixelencodingW[] = {'P','i','x','e','l','E','n','c','o','d','i','n','g',0};
+
+-static BOOL inited_original_display_mode;
++static _Atomic BOOL inited_original_display_mode;
+
+
+ /***********************************************************************
+@@ -248,8 +248,11 @@ fail:
+
+ static void init_original_display_mode(void)
+ {
+-    BOOL success = FALSE;
++    UNICODE_STRING name = RTL_CONSTANT_STRING(initial_mode_keyW);
+     HKEY mac_driver_hkey, parent_hkey;
++    char tmp[64];
++    WCHAR tmpW[ARRAY_SIZE(tmp)];
++    ULONG len;
+     DWORD disposition;
+     struct macdrv_monitor *monitors = NULL;
+     int num_monitors = 0, i;
+@@ -264,19 +267,21 @@ static void init_original_display_mode(void)
+         return;
+
+     /* @@ Wine registry key: HKLM\Software\Wine\Mac Driver\Initial Display Mode */
+-    if (!(parent_hkey = reg_create_key(mac_driver_hkey, initial_mode_keyW, sizeof(initial_mode_keyW),
+-                                       REG_OPTION_VOLATILE, &disposition)))
++    if ((parent_hkey = reg_open_key(mac_driver_hkey, name.Buffer, name.Length))) goto done;
++
++    /* Concurrent desktops can check Retina before the first one finishes enumerating
++       displays. Publish the whole tree at once, without holding a lock across AppKit. */
++    for (i = 0; ; i++)
+     {
+-        parent_hkey = NULL;
+-        goto fail;
++        snprintf(tmp, sizeof(tmp), "Initial Display Mode.tmp-%d", i);
++        len = asciiz_to_unicode(tmpW, tmp) - sizeof(WCHAR);
++        if (!(parent_hkey = reg_create_key(mac_driver_hkey, tmpW, len, REG_OPTION_VOLATILE, &disposition)))
++            goto done;
++        if (disposition == REG_CREATED_NEW_KEY) break;
++        NtClose(parent_hkey);
+     }
+
+-    /* If we didn't create a new key, then it already existed.  Something already stored
+-       the initial display mode since Wine was started.  We don't want to overwrite it. */
+-    if (disposition != REG_CREATED_NEW_KEY)
+-        goto done;
+-
+-    if (macdrv_get_monitors(kCGNullDirectDisplay, &monitors, &num_monitors))
++    if (macdrv_get_monitors(kCGNullDirectDisplay, &monitors, &num_monitors) || !num_monitors)
+         goto fail;
+
+     for (i = 0; i < num_monitors; i++)
+@@ -287,17 +292,22 @@ static void init_original_display_mode(void)
+             goto fail;
+     }
+
+-done:
+-    success = TRUE;
++    if (!NtRenameKey(parent_hkey, &name)) goto done;
+
+ fail:
+-    free(monitors);
++    /* Another process may have published its snapshot first. Never replace it. */
+     NtClose(parent_hkey);
+-    if (!success && parent_hkey)
+-        reg_delete_tree(mac_driver_hkey, initial_mode_keyW, sizeof(initial_mode_keyW));
++    reg_delete_tree(mac_driver_hkey, tmpW, len);
++    parent_hkey = reg_open_key(mac_driver_hkey, name.Buffer, name.Length);
++
++done:
++    free(monitors);
+     NtClose(mac_driver_hkey);
+-    if (success)
++    if (parent_hkey)
++    {
++        NtClose(parent_hkey);
+         inited_original_display_mode = TRUE;
++    }
+ }
+
+

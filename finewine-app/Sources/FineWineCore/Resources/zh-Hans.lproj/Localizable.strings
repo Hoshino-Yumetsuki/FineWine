@@ -885,18 +885,21 @@
 "tag_color.gray" = "灰色";
 
 "config.pipeline_archive_title" = "在前缀中保留已编译的着色器";
-"config.pipeline_archive_desc" = "KosmicKrisp 会把它构建的着色器的 GPU 代码保存在此前缀中，下次启动时直接使用，无需重新编译。仅在 KosmicKrisp 上运行的程序会用到。";
+"config.pipeline_archive_desc" = "DXMT 和 KosmicKrisp 会分别在此容器中保存已编译的管线，供下次启动时复用。Metal 容量上限对两份归档分别生效。";
 "config.tune_compile_title" = "让着色器编译适配这台 Mac";
 "config.tune_compile_desc" = "Metal 可使用这台 Mac 允许的最多编译线程；Unreal Engine 游戏预先编译着色器时使用 %@ 个线程（每个性能核心一个）。";
 "config.skip_unreal_setup_title" = "跳过 Unreal Engine 着色器准备";
 "config.skip_unreal_setup_desc" = "Unreal Engine 游戏启动时不再先编译全部着色器（“Setup in progress”）。启动更快，但每个着色器在首次需要时才构建，游戏过程中会出现卡顿。";
 "shadercache.card" = "已编译的着色器";
+"shadercache.defaults" = "全局着色器缓存上限";
+"shadercache.defaults_desc" = "每个容器分别使用以下上限。容器中设为“默认”的项目会随这里的设置变化，无需开启后台准备。";
+"shadercache.inherit" = "选择“默认”可沿用“设置 › 着色器准备”中的全局上限。";
 "shadercache.archive_limit" = "Metal 管线归档上限";
 "shadercache.mesa_limit" = "Mesa 着色器缓存上限";
 "shadercache.presets" = "选择预设容量";
 "shadercache.unlimited" = "无限制";
 "shadercache.limits" = "输入整数或选择预设。两项上限独立计算，重启程序后生效。选择“无限制”可能占满磁盘。";
-"shadercache.legacy" = "此运行时只支持输入容量，Metal 归档可能仍有文件数限制。";
+"shadercache.legacy" = "选择“无限制”时，旧版图形后端仍使用上次设置的数值。";
 "shadercache.shared_running" = "请先退出所有容器中的程序，再清除共享缓存。";
 "validation.shader_cache_limit" = "请为每个着色器缓存输入 1 到 %@ 之间的整数（GiB）。";
 "shadercache.footnote" = "删除缓存只会花费时间：游戏下次需要时会重新编译着色器。";
@@ -913,7 +916,7 @@
 "shadercache.kind.kosmicKrispShaders" = "KosmicKrisp 着色器缓存";
 "shadercache.kind.vkd3dProton" = "vkd3d-proton（Direct3D 12）";
 "shadercache.kind.dxvk" = "DXVK（Direct3D 9）";
-"shadercache.kind.dxmt" = "DXMT 与 Metal（按程序）";
+"shadercache.kind.dxmt" = "DXMT 与 Metal";
 "shadercache.kind.mtld3d" = "mtld3d（Direct3D 9）";
 "shadercache.kind.glDirect" = "GLDirect（OpenGL）";
 "shadercache.kind.metal" = "Metal";
@@ -1439,7 +1442,7 @@
 "env_known.WINE_HEAP_TOP_DOWN" = "1 优先从高地址分配内存。";
 "env_known.WINE_DISABLE_SFN" = "1 关闭 8.3 短文件名（如 PROGRA~1）。";
 "env_known.FINEWINE_NO_REDIST_STANDIN" = "0 用一个什么都不做的程序代替 32 位 Visual C++ 和 DirectX 安装程序，而不是运行它们。";
-"env_known.FINEWINE_CHROMIUM_FLAGS" = "网页型启动器（Chromium、CEF）的开关。\"none\" 不添加；默认在主进程中以软件绘制。";
+"env_known.FINEWINE_CHROMIUM_FLAGS" = "基于 Chromium 的启动器参数。默认在主进程中使用 GPU 合成。设为 \"none\" 则不添加参数。";
 "env_known.FINEWINE_BREAK_JOIN_DEADLOCK" = "0 关闭针对线程等待自己等待者所持锁的修复（《全境封锁》退出卡住）。";
 "env_known.FINEWINE_DUALSTACK_IPV4_OPTIONS" = "0 关闭 IPv6 套接字上的 IPv4 选项。";
 "env_known.WINE_IGNORE_STARTUP_SHOW_WINDOW" = "1 忽略程序启动时指定的窗口状态，适用于从启动器打开时最小化或隐藏的游戏。";

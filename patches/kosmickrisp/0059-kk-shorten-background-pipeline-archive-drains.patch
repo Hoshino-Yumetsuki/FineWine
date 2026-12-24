@@ -1,0 +1,276 @@
+kk: shorten background pipeline archive drains
+
+A background checkpoint could block new compiles for three seconds
+waiting for one slow capture. Start with a 2 ms drain; after a deferral
+allow 8 ms at two batches and 32 ms at three or more. Retry on idle,
+after 64 more captures or after the existing cooldown. Keep the three
+second window for compiler release and exit. A fixed short timeout alone
+can miss every drain during a burst.
+
+Prepare the private staging directory before closing admission and recheck
+the trigger under the gate lock. Only flush with no captures in flight.
+Snapshot the index before reopening admission, then attach it to the
+private file before publication. Neither the drain budget nor the batch
+trigger limits the duration of Metal serialization or the number of bytes.
+
+Test: tests/kosmickrisp/pipeline-archive.m (gate, batch, burst twice).
+
+Generated-by: LLM
+---
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index 19ef30e..5eafc94 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -55,9 +55,9 @@
+  * of FW_KK_PIPELINE_ARCHIVE_IDLE_S seconds (default 5) once the last write is
+  * FW_KK_PIPELINE_ARCHIVE_FLUSH_S seconds old (default 60), but does not wait for idle once
+  * pending data reaches that age. A batch limit also schedules a checkpoint during bursts.
+- * The last compiler release and exit checkpoint any remaining data. If builds do not drain
+- * within 3 seconds, the gate reopens. Until the forced-drain cooldown ends, a checkpoint can
+- * still take a naturally idle gate. At startup and after publishing a chunk, the archive
++ * The last compiler release and exit allow up to three seconds to drain. Background
++ * checkpoints wait only briefly and retry when idle, after another batch of captures,
++ * or after a cooldown. At startup and after publishing a chunk, the archive
+  * keeps the most recent chunks within FW_KK_PIPELINE_ARCHIVE_MAX_MB (default 32768 MiB,
+  * 0 unlimited). Chunks Metal will not load (another macOS or GPU) are deleted at startup.
+  * Indexed chunks can satisfy a pipeline request directly, without feeding the serializer.
+@@ -90,6 +90,7 @@ static struct {
+    uint64_t last_write_ns;
+    uint64_t retry_ns;
+    uint64_t drain_retry_ns;
++   unsigned deferred_at;
+    dispatch_source_t timer;
+ } fw_archive;
+ 
+@@ -109,8 +110,7 @@ enum fw_archive_checkpoint {
+    FW_ARCHIVE_EXIT,
+ };
+ 
+-/* The gate is closed from checkpoint request through serialization, so new
+- * builds cannot replace those draining. All state below is under fw_gate_lock. */
++/* Only the drain and Metal serialization exclude new builds. */
+ static pthread_mutex_t fw_gate_lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t fw_gate_cond = PTHREAD_COND_INITIALIZER;
+ static unsigned fw_building;
+@@ -373,73 +373,91 @@ fw_archive_publish(NSString *tmp, NSString *name, unsigned built, const char *wh
+              name.UTF8String, built, size / 1024, why);
+ }
+ 
+-/* Runs only on fw_archive_queue. Builds may drain while the checkpoint waits,
+- * but cannot enter Metal until serialization ends. */
+-static void
+-fw_archive_checkpoint(enum fw_archive_checkpoint reason)
++/* Called with fw_gate_lock held. A timeout must not force a long cooldown
++ * when new captures are still filling Metal's serializer. */
++static bool
++fw_archive_can_drain(uint64_t now)
+ {
+-   pthread_mutex_lock(&fw_gate_lock);
+-   if (reason == FW_ARCHIVE_BATCH)
+-      fw_batch_queued = false;
+-   if (fw_archive_stopping) {
+-      pthread_mutex_unlock(&fw_gate_lock);
+-      return;
+-   }
++   return !fw_building || now >= fw_archive.drain_retry_ns ||
++          fw_pending - fw_archive.deferred_at >= FW_ARCHIVE_BATCH_LIMIT;
++}
++
++/* Called with fw_gate_lock held, before and after staging. */
++static const char *
++fw_archive_due(enum fw_archive_checkpoint reason)
++{
++   if (!fw_pending)
++      return NULL;
+    if (reason == FW_ARCHIVE_EXIT)
+-      fw_archive_stopping = true;
++      return "exit";
++   if (reason == FW_ARCHIVE_RELEASE)
++      return "compiler released";
+ 
+    uint64_t now = fw_now_ns();
+-   const char *why = NULL;
+-   if (fw_pending) {
+-      switch (reason) {
+-      case FW_ARCHIVE_TICK:
+-         if (now < fw_archive.retry_ns)
+-            break;
+-         if (fw_pending >= FW_ARCHIVE_BATCH_LIMIT)
+-            why = "batch";
+-         else if (now - fw_archive.last_write_ns >= fw_archive.flush_ns &&
+-                  !fw_building && now - fw_last_build_ns >= fw_archive.idle_ns)
+-            why = "idle";
+-         else if (now - fw_first_build_ns >= fw_archive.flush_ns)
+-            why = "periodic";
+-         break;
+-      case FW_ARCHIVE_BATCH:
+-         /* A timer or release may already have flushed this batch. */
+-         if (now >= fw_archive.retry_ns && fw_pending >= FW_ARCHIVE_BATCH_LIMIT)
+-            why = "batch";
+-         break;
+-      case FW_ARCHIVE_RELEASE:
+-         why = "compiler released";
+-         break;
+-      case FW_ARCHIVE_EXIT:
+-         why = "exit";
+-         break;
+-      }
+-   }
+-   if (!why || ((reason == FW_ARCHIVE_TICK || reason == FW_ARCHIVE_BATCH) &&
+-                fw_building && now < fw_archive.drain_retry_ns)) {
+-      pthread_mutex_unlock(&fw_gate_lock);
+-      return;
++   if (now < fw_archive.retry_ns || !fw_archive_can_drain(now))
++      return NULL;
++   if (fw_pending >= FW_ARCHIVE_BATCH_LIMIT)
++      return "batch";
++   if (reason == FW_ARCHIVE_TICK) {
++      if (now - fw_archive.last_write_ns >= fw_archive.flush_ns &&
++          !fw_building && now - fw_last_build_ns >= fw_archive.idle_ns)
++         return "idle";
++      if (now - fw_first_build_ns >= fw_archive.flush_ns)
++         return "periodic";
+    }
++   return NULL;
++}
++
++/* Under continuous load a fixed 2 ms window can miss every drain. Allow
++ * more time only after a deferral and substantial additional captures. */
++static uint64_t
++fw_archive_drain_budget(enum fw_archive_checkpoint reason)
++{
++   if (reason == FW_ARCHIVE_RELEASE || reason == FW_ARCHIVE_EXIT)
++      return 3 * NSEC_PER_SEC;
++   if (fw_archive.deferred_at && fw_pending >= 3 * FW_ARCHIVE_BATCH_LIMIT)
++      return 32 * NSEC_PER_MSEC;
++   if (fw_archive.deferred_at && fw_pending >= 2 * FW_ARCHIVE_BATCH_LIMIT)
++      return 8 * NSEC_PER_MSEC;
++   return 2 * NSEC_PER_MSEC;
++}
+ 
++/* Called with fw_gate_lock held. Only a successful drain leaves the gate closed. */
++static bool
++fw_archive_drain(enum fw_archive_checkpoint reason)
++{
+    fw_gate_closed = true;
+-   uint64_t deadline = now + 3 * NSEC_PER_SEC;
++   uint64_t deadline = fw_now_ns() + fw_archive_drain_budget(reason);
+    while (fw_building) {
+-      now = fw_now_ns();
++      uint64_t now = fw_now_ns();
+       if (now >= deadline) {
+          fw_archive.drain_retry_ns = now + FW_ARCHIVE_DRAIN_COOLDOWN_NS;
++         fw_archive.deferred_at = fw_pending;
+          fw_gate_open();
+-         pthread_mutex_unlock(&fw_gate_lock);
+-         mesa_logw("FineWine pipeline archive: builds still running at %s, not written", why);
+-         return;
++         return false;
+       }
+       uint64_t remaining = deadline - now;
+       struct timespec wait = { .tv_sec = remaining / NSEC_PER_SEC,
+                                .tv_nsec = remaining % NSEC_PER_SEC };
+       pthread_cond_timedwait_relative_np(&fw_gate_cond, &fw_gate_lock, &wait);
+    }
+-   unsigned built = fw_pending;
++   return true;
++}
++
++/* Only this serial queue can flush pending work. Builders may add to it
++ * during staging, so recheck the trigger before closing admission. */
++static void
++fw_archive_checkpoint(enum fw_archive_checkpoint reason)
++{
++   pthread_mutex_lock(&fw_gate_lock);
++   bool due = !fw_archive_stopping && fw_archive_due(reason);
++   if (reason == FW_ARCHIVE_EXIT)
++      fw_archive_stopping = true;
++   if (!due && reason == FW_ARCHIVE_BATCH)
++      fw_batch_queued = false;
+    pthread_mutex_unlock(&fw_gate_lock);
++   if (!due)
++      return;
+ 
+    @autoreleasepool {
+       NSString *name = [NSString stringWithFormat:@"%@-%04u.mtl4archive", fw_archive.session, fw_archive.chunk++];
+@@ -448,36 +466,60 @@ fw_archive_checkpoint(enum fw_archive_checkpoint reason)
+       NSString *tmp = [working stringByAppendingPathComponent:name];
+       NSError *error = nil;
+       bool ready = [fm createDirectoryAtPath:working withIntermediateDirectories:NO attributes:nil error:&error];
+-      bool flushed = ready && [fw_archive.serializer serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:tmp] error:&error];
++      NSURL *url = ready ? [NSURL fileURLWithPath:tmp] : nil;
+ 
+-      /* The gate is closed and drained; no builders can change the index. */
+-      if (flushed && fw_pending_key_count &&
+-          setxattr(tmp.fileSystemRepresentation, FW_ARCHIVE_INDEX_ATTR, fw_pending_keys,
+-                   fw_pending_key_count * sizeof(*fw_pending_keys), 0, XATTR_NOFOLLOW)) {
+-         mesa_logw("FineWine pipeline archive: could not index %s: %s", name.UTF8String, strerror(errno));
++      pthread_mutex_lock(&fw_gate_lock);
++      if (reason == FW_ARCHIVE_BATCH)
++         fw_batch_queued = false;
++      if (!ready) {
++         fw_archive.retry_ns = fw_now_ns() + NSEC_PER_SEC;
++         pthread_mutex_unlock(&fw_gate_lock);
++         mesa_logw("FineWine pipeline archive: could not stage %s: %s", name.UTF8String,
++                   error.localizedDescription.UTF8String);
++         return;
++      }
++      const char *why = fw_archive_due(reason);
++      if (!why || !fw_archive_drain(reason)) {
++         pthread_mutex_unlock(&fw_gate_lock);
++         [fm removeItemAtPath:working error:nil];
++         if (why)
++            mesa_logw("FineWine pipeline archive: builds still running at %s, not written", why);
++         return;
+       }
++      pthread_mutex_unlock(&fw_gate_lock);
++
++      bool flushed = [fw_archive.serializer serializeAsArchiveAndFlushToURL:url error:&error];
++      /* Snapshot this chunk's index before admitting next-chunk builders. */
++      unsigned built = fw_pending, key_count = fw_pending_key_count;
++      uint64_t keys[FW_ARCHIVE_INDEX_LIMIT];
++      if (flushed && key_count)
++         memcpy(keys, fw_pending_keys, key_count * sizeof(*keys));
+ 
+       pthread_mutex_lock(&fw_gate_lock);
+-      now = fw_now_ns();
++      uint64_t now = fw_now_ns();
+       if (flushed) {
+          fw_pending = 0;
+          fw_pending_key_count = 0;
+          fw_archive.last_write_ns = now;
+          fw_archive.retry_ns = 0;
+          fw_archive.drain_retry_ns = 0;
++         fw_archive.deferred_at = 0;
+       } else {
+          fw_archive.retry_ns = now + NSEC_PER_SEC;
+       }
+       fw_gate_open();
+       pthread_mutex_unlock(&fw_gate_lock);
+ 
+-      if (flushed)
++      if (flushed) {
++         if (key_count && setxattr(tmp.fileSystemRepresentation, FW_ARCHIVE_INDEX_ATTR, keys,
++                                  key_count * sizeof(*keys), 0, XATTR_NOFOLLOW))
++            mesa_logw("FineWine pipeline archive: could not index %s: %s", name.UTF8String, strerror(errno));
+          fw_archive_publish(tmp, name, built, why);
+-      else
++      } else {
+          mesa_logw("FineWine pipeline archive: could not write %s: %s", name.UTF8String,
+                    error ? error.localizedDescription.UTF8String : "Metal serialization failed");
+-      if (ready)
+-         [fm removeItemAtPath:working error:nil];
++      }
++      [fm removeItemAtPath:working error:nil];
+    }
+ }
+ 
+@@ -727,7 +769,7 @@ fw_build_end(bool captured, uint64_t key)
+       pthread_cond_broadcast(&fw_gate_cond);
+    if (fw_pending >= FW_ARCHIVE_BATCH_LIMIT && !fw_gate_closed && !fw_batch_queued &&
+        !fw_archive_stopping && fw_last_build_ns >= fw_archive.retry_ns &&
+-       (!fw_building || fw_last_build_ns >= fw_archive.drain_retry_ns)) {
++       fw_archive_can_drain(fw_last_build_ns)) {
+       fw_batch_queued = true;
+       dispatch_async(fw_archive_queue, ^{ fw_archive_checkpoint(FW_ARCHIVE_BATCH); });
+    }

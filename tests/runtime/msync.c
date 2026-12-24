@@ -380,6 +380,118 @@ static HANDLE duplicate(HANDLE source, DWORD access)
     return copy;
 }
 
+static void test_wait_any_poll(void)
+{
+    HANDLE first = event(NULL, FALSE, TRUE), second = event(NULL, FALSE, TRUE);
+    HANDLE alias = duplicate(second, SYNCHRONIZE), modify = duplicate(second, EVENT_MODIFY_STATE);
+    HANDLE semaphore = CreateSemaphoreW(NULL, 1, 1, NULL);
+    HANDLE handles[] = {first, alias, second, semaphore};
+    HANDLE bad[] = {first, modify};
+    struct alertable_wait w = {0};
+    DWORD first_result, other_result;
+    ULONGLONG before;
+
+    /* A ready first object must not hide a bad later handle or lose its signal. */
+    require(semaphore != NULL, "CreateSemaphoreW for WaitAny");
+    expect_error("WaitAny checks later access", WaitForMultipleObjects(2, bad, FALSE, 0) == WAIT_FAILED,
+                 ERROR_ACCESS_DENIED);
+    expect_error("timed WaitAny checks later access", WaitForMultipleObjects(2, bad, FALSE, DEADLINE) == WAIT_FAILED,
+                 ERROR_ACCESS_DENIED);
+    require(CloseHandle(modify), "close modify-only WaitAny handle");
+    expect_error("WaitAny checks later closed handle", WaitForMultipleObjects(2, bad, FALSE, 0) == WAIT_FAILED,
+                 ERROR_INVALID_HANDLE);
+    expect_error("timed WaitAny checks later closed handle",
+                 WaitForMultipleObjects(2, bad, FALSE, DEADLINE) == WAIT_FAILED, ERROR_INVALID_HANDLE);
+
+    expect("WaitAny consumes only first event", WaitForMultipleObjects(4, handles, FALSE, 0), WAIT_OBJECT_0);
+    expect("WaitAny selects first alias", WaitForMultipleObjects(4, handles, FALSE, 0), WAIT_OBJECT_0 + 1);
+    expect("WaitAny preserves later permit", WaitForMultipleObjects(4, handles, FALSE, 0), WAIT_OBJECT_0 + 3);
+    expect("WaitAny consumed each signal once", WaitForMultipleObjects(4, handles, FALSE, 0), WAIT_TIMEOUT);
+
+    signal_event(second);
+    signal_event(first);
+    expect("timed WaitAny takes first auto event", WaitForMultipleObjects(2, handles, FALSE, DEADLINE), WAIT_OBJECT_0);
+    expect("timed WaitAny leaves second event ready", WaitForMultipleObjects(2, handles, FALSE, DEADLINE),
+           WAIT_OBJECT_0 + 1);
+    before = GetTickCount64();
+    expect("timed WaitAny with both events clear", WaitForMultipleObjects(2, handles, FALSE, 64), WAIT_TIMEOUT);
+    require(GetTickCount64() - before >= 32, "timed WaitAny returned too early");
+
+    /* MSync checks user APCs before ready objects; the server checks them
+     * afterwards. Match the single-object path and drain both notifications. */
+    signal_event(first);
+    require(QueueUserAPC(apc, GetCurrentThread(), (ULONG_PTR)&w) != 0, "queue control APC");
+    first_result = WaitForSingleObjectEx(first, 0, TRUE);
+    if (first_result != WAIT_IO_COMPLETION) expect("control event first", first_result, WAIT_OBJECT_0);
+    other_result = first_result == WAIT_IO_COMPLETION ? WAIT_OBJECT_0 : WAIT_IO_COMPLETION;
+    expect("control remaining notification", WaitForSingleObjectEx(first, 0, TRUE), other_result);
+    expect("control delivered APC once", w.calls, 1);
+
+    signal_event(first);
+    expect("WaitAll still needs both events", WaitForMultipleObjects(2, handles, TRUE, 0), WAIT_TIMEOUT);
+    require(QueueUserAPC(apc, GetCurrentThread(), (ULONG_PTR)&w) != 0, "queue WaitAny APC");
+    expect("alertable WaitAny matches control", WaitForMultipleObjectsEx(2, handles, FALSE, 0, TRUE), first_result);
+    expect("WaitAny remaining notification", WaitForMultipleObjectsEx(2, handles, FALSE, 0, TRUE), other_result);
+    expect("WaitAny delivered one more APC", w.calls, 2);
+    expect("WaitAny drained both notifications", WaitForMultipleObjectsEx(2, handles, FALSE, 0, TRUE), WAIT_TIMEOUT);
+    CloseHandle(semaphore);
+    CloseHandle(alias);
+    CloseHandle(second);
+    CloseHandle(first);
+}
+
+static void test_wait_any_abandonment(void)
+{
+    struct owner owner = {CreateMutexW(NULL, FALSE, NULL), event(NULL, FALSE, FALSE), event(NULL, FALSE, FALSE)};
+    HANDLE handles[] = {event(NULL, FALSE, FALSE), owner.mutex};
+    HANDLE thread;
+
+    require(owner.mutex != NULL, "CreateMutexW for WaitAny");
+    thread = start(mutex_owner, &owner);
+    wait_for("WaitAny mutex owner readiness", owner.ready);
+    expect("WaitAny mutex still owned", WaitForMultipleObjects(2, handles, FALSE, 0), WAIT_TIMEOUT);
+    signal_event(owner.leave);
+    join("WaitAny abandoning owner exit", thread);
+    expect("WaitAny reports abandoned index", WaitForMultipleObjects(2, handles, FALSE, 0), WAIT_ABANDONED_0 + 1);
+    require(ReleaseMutex(owner.mutex), "release WaitAny abandoned mutex");
+    expect("WaitAny recovered mutex", WaitForMultipleObjects(2, handles, FALSE, 0), WAIT_OBJECT_0 + 1);
+    require(ReleaseMutex(owner.mutex), "release WaitAny recovered mutex");
+    CloseHandle(handles[0]);
+    CloseHandle(owner.leave);
+    CloseHandle(owner.ready);
+    CloseHandle(owner.mutex);
+}
+
+static void test_wait_all_poll(void)
+{
+    HANDLE mutex = CreateMutexW(NULL, TRUE, NULL), semaphore = CreateSemaphoreW(NULL, 1, 1, NULL);
+    HANDLE automatic = event(NULL, FALSE, TRUE), gate = event(NULL, TRUE, FALSE);
+    HANDLE mixed[] = {mutex, automatic, semaphore, gate};
+    HANDLE manual[] = {gate, event(NULL, TRUE, TRUE)};
+
+    require(mutex != NULL && semaphore != NULL, "create mixed WaitAll objects");
+    expect("WaitAll first event clear", WaitForMultipleObjects(2, manual, TRUE, 0), WAIT_TIMEOUT);
+    expect("incomplete WaitAll leaves resources intact",
+           WaitForMultipleObjects(ARRAYSIZE(mixed), mixed, TRUE, 0), WAIT_TIMEOUT);
+    signal_event(gate);
+    expect("WaitAll acquires mixed objects", WaitForMultipleObjects(ARRAYSIZE(mixed), mixed, TRUE, 0),
+           WAIT_OBJECT_0);
+    expect("WaitAll consumed auto event", WaitForSingleObject(automatic, 0), WAIT_TIMEOUT);
+    expect("WaitAll consumed permit", WaitForSingleObject(semaphore, 0), WAIT_TIMEOUT);
+    require(ReleaseMutex(mutex), "release recursive WaitAll acquisition");
+    require(ReleaseMutex(mutex), "release original mutex acquisition");
+    expect_error("failed WaitAll did not add a mutex acquisition", !ReleaseMutex(mutex), ERROR_NOT_OWNER);
+    expect("manual WaitAll ready", WaitForMultipleObjects(2, manual, TRUE, 0), WAIT_OBJECT_0);
+    expect("manual WaitAll stays ready", WaitForMultipleObjects(2, manual, TRUE, 0), WAIT_OBJECT_0);
+    require(ResetEvent(manual[1]), "clear last WaitAll event");
+    expect("WaitAll last event clear", WaitForMultipleObjects(2, manual, TRUE, 0), WAIT_TIMEOUT);
+    CloseHandle(manual[1]);
+    CloseHandle(gate);
+    CloseHandle(automatic);
+    CloseHandle(semaphore);
+    CloseHandle(mutex);
+}
+
 static void test_handle_lifetime_and_access(void)
 {
     HANDLE original = event(NULL, TRUE, TRUE);
@@ -680,6 +792,183 @@ static void test_address_waits(void)
     require(VirtualFree(pages, 0, MEM_RELEASE), "free address wait pages");
 }
 
+struct srw_race
+{
+    SRWLOCK lock;
+    HANDLE ready, leave;
+    LONG owners; /* Independent check: -1 for a writer, otherwise the reader count. */
+    BOOL check_owners;
+    DWORD value, inverse;
+};
+
+static DWORD WINAPI srw_writer(void *arg)
+{
+    struct srw_race *race = arg;
+    unsigned i;
+
+    expect("SRW owner excludes a writer", TryAcquireSRWLockExclusive(&race->lock), FALSE);
+    signal_event(race->ready);
+    for (i = 0; i < ROUNDS; ++i)
+    {
+        AcquireSRWLockExclusive(&race->lock);
+        if (race->check_owners)
+            expect("SRW writer is the only owner", InterlockedExchange(&race->owners, -1), 0);
+        ++race->value;
+        race->inverse = ~race->value;
+        if (race->check_owners) InterlockedExchange(&race->owners, 0);
+        ReleaseSRWLockExclusive(&race->lock);
+    }
+    return 0;
+}
+
+static DWORD WINAPI srw_reader(void *arg)
+{
+    struct srw_race *race = arg;
+    unsigned i;
+
+    expect("SRW writer excludes readers", TryAcquireSRWLockShared(&race->lock), FALSE);
+    signal_event(race->ready);
+    for (i = 0; i < ROUNDS; ++i)
+    {
+        AcquireSRWLockShared(&race->lock);
+        if (race->check_owners)
+            require(InterlockedIncrement(&race->owners) > 0, "SRW reader excludes writers");
+        expect("SRW reader sees a consistent pair", race->inverse, ~race->value);
+        if (race->check_owners) InterlockedDecrement(&race->owners);
+        ReleaseSRWLockShared(&race->lock);
+    }
+    return 0;
+}
+
+static DWORD WINAPI srw_second_reader(void *arg)
+{
+    struct srw_race *race = arg;
+
+    AcquireSRWLockShared(&race->lock);
+    expect("two simultaneous SRW readers", InterlockedIncrement(&race->owners), 2);
+    signal_event(race->ready);
+    wait_for("release second SRW reader", race->leave);
+    expect("second reader leaves first", InterlockedDecrement(&race->owners), 1);
+    ReleaseSRWLockShared(&race->lock);
+    return 0;
+}
+
+static void test_srw_locks(void)
+{
+    enum { WRITERS = 2, READERS = 2 };
+    struct srw_race race = {.lock = SRWLOCK_INIT, .ready = event(NULL, FALSE, FALSE),
+                            .leave = event(NULL, FALSE, FALSE)};
+    HANDLE threads[WRITERS + READERS];
+    unsigned pass, i;
+
+    /* Run once with the ownership checker and once without its extra barriers. */
+    for (pass = 0; pass < 2; ++pass)
+    {
+        race.check_owners = !pass;
+        AcquireSRWLockExclusive(&race.lock);
+        race.owners = -1;
+        for (i = 0; i < ARRAYSIZE(threads); ++i)
+        {
+            threads[i] = start(i < READERS ? srw_reader : srw_writer, &race);
+            wait_for("SRW waiter readiness", race.ready);
+        }
+        give_waiter_a_turn();
+        race.inverse = ~race.value;
+        race.owners = 0;
+        ReleaseSRWLockExclusive(&race.lock);
+        for (i = 0; i < ARRAYSIZE(threads); ++i) join("SRW waiter after writer release", threads[i]);
+        expect("SRW writers completed", race.value, (pass + 1) * WRITERS * ROUNDS);
+    }
+
+    /* Admit both readers before starting a writer. Only the last reader
+     * may let the waiting writer enter. */
+    race.check_owners = TRUE;
+    AcquireSRWLockShared(&race.lock);
+    InterlockedIncrement(&race.owners);
+    threads[1] = start(srw_second_reader, &race);
+    wait_for("second SRW reader entered", race.ready);
+    threads[0] = start(srw_writer, &race);
+    wait_for("SRW writer behind readers", race.ready);
+    signal_event(race.leave);
+    join("second SRW reader left", threads[1]);
+    expect("remaining SRW reader excludes writer", WaitForSingleObject(threads[0], 1), WAIT_TIMEOUT);
+    expect("SRW shared owner sees every increment", race.value, 2 * WRITERS * ROUNDS);
+    InterlockedDecrement(&race.owners);
+    ReleaseSRWLockShared(&race.lock);
+    join("SRW writer after last reader release", threads[0]);
+    expect("SRW final writer completed", race.value, (2 * WRITERS + 1) * ROUNDS);
+    CloseHandle(race.leave);
+    CloseHandle(race.ready);
+}
+
+struct thread_alert
+{
+    LONG (WINAPI *send)(HANDLE);
+    HANDLE target, request, sent;
+};
+
+static DWORD WINAPI alert_sender(void *arg)
+{
+    struct thread_alert *a = arg;
+    unsigned i;
+
+    for (i = 0; i < ROUNDS; ++i)
+    {
+        wait_for("thread alert request", a->request);
+        if (i & 1) give_waiter_a_turn();
+        expect("send thread alert", a->send(a->target), 0);
+        signal_event(a->sent);
+    }
+    return 0;
+}
+
+static void test_thread_alerts(void)
+{
+    enum { alerted = 0x101 }; /* STATUS_ALERTED */
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    LONG (WINAPI *wait_alert)(const void *, const LARGE_INTEGER *);
+    struct thread_alert a;
+    LARGE_INTEGER zero = {0}, limit;
+    HANDLE sender;
+    unsigned i;
+
+    a.send = (LONG (WINAPI *)(HANDLE))GetProcAddress(ntdll, "NtAlertThreadByThreadId");
+    wait_alert = (LONG (WINAPI *)(const void *, const LARGE_INTEGER *))GetProcAddress(ntdll, "NtWaitForAlertByThreadId");
+    require(a.send && wait_alert, "resolve thread alerts");
+    a.target = (HANDLE)(ULONG_PTR)GetCurrentThreadId();
+    a.request = event(NULL, FALSE, FALSE);
+    a.sent = event(NULL, FALSE, FALSE);
+    sender = start(alert_sender, &a);
+
+    /* Clear any earlier spurious address wake. Two early alerts are one notification. */
+    wait_alert(NULL, &zero);
+    expect("early alert", a.send(a.target), 0);
+    expect("duplicate early alert", a.send(a.target), 0);
+    expect("consume pending alert", wait_alert(NULL, NULL), alerted);
+    expect("alerts coalesce", wait_alert(NULL, &zero), WAIT_TIMEOUT);
+    limit.QuadPart = -10000;
+    expect("arm then time out", wait_alert(NULL, &limit), WAIT_TIMEOUT);
+    for (i = 0; i < ROUNDS; ++i)
+    {
+        LONG status;
+
+        /* A short deadline may win the race; then the notification must
+         * still be waiting once the sender has finished. */
+        limit.QuadPart = -10000LL * (i % 4 == 1 ? 1 : DEADLINE);
+        signal_event(a.request);
+        status = wait_alert(NULL, &limit);
+        wait_for("thread alert delivered", a.sent);
+        if (status == WAIT_TIMEOUT && i % 4 == 1)
+            expect("late alert survives timeout", wait_alert(NULL, &zero), alerted);
+        else
+            expect("receive thread alert", status, alerted);
+        expect("alert consumed once", wait_alert(NULL, &zero), WAIT_TIMEOUT);
+    }
+    join("thread alert sender", sender);
+    CloseHandle(a.request);
+    CloseHandle(a.sent);
+}
+
 static DWORD WINAPI watchdog(void *arg)
 {
     (void)arg;
@@ -707,11 +996,16 @@ int main(int argc, char **argv)
     test_cross_process();
     test_alertable();
     test_event_modes();
+    test_wait_any_poll();
+    test_wait_any_abandonment();
+    test_wait_all_poll();
     test_handle_lifetime_and_access();
     test_recursive_mutex();
     test_semaphore_limit();
     test_mixed_semaphore_waiters();
     test_address_waits();
+    test_srw_locks();
+    test_thread_alerts();
     puts("msync: ok");
     return 0;
 }

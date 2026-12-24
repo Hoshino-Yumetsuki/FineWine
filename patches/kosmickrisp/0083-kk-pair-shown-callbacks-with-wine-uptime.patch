@@ -1,0 +1,80 @@
+kosmickrisp: pair displayed frames with Wine wait intervals
+
+Report callback endpoints on Wine's uptime clock to correlate slow
+waits by PID. These are not replacement presentation timestamps.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index e56c4d3..12443c5 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -824,6 +824,7 @@ mtl_fw_read_activity(struct wsi_metal_activity *out)
+    /* Process-wide signal deliveries include Wine fault handling, but
+     * also unrelated signals. Never use them as a swap-in count. */
+    struct rusage usage;
++   out->callback_ns = fw_now_ns();
+    out->cpu.valid = mtl_fw_stats_on() && getrusage(RUSAGE_SELF, &usage) == 0 &&
+                     usage.ru_nsignals >= 0;
+    if (out->cpu.valid) {
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 7aed735..5306e6c 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -1321,12 +1321,15 @@ wsi_metal_present_info_complete(struct wsi_metal_present_info *present_info,
+                    w->before_ms, w->inside_ms, w->after_ms);
+          mesa_logi("FineWine task activity: worst_ms=%.2f valid=%u "
+                    "signals=%llu user_ms=%.2f system_ms=%.2f; "
+-                   "regular_ms=%.2f signals=%llu user_ms=%.2f system_ms=%.2f",
++                   "regular_ms=%.2f signals=%llu user_ms=%.2f system_ms=%.2f; "
++                   "pid=%d callback_us=%llu/%llu",
+                    report.max_ms, (unsigned)w->cpu.valid,
+                    (unsigned long long)w->cpu.signals, w->cpu.user_us / 1000.0,
+                    w->cpu.system_us / 1000.0, report.regular_seconds * 1000.0,
+                    (unsigned long long)report.regular.signals,
+-                   report.regular.user_us / 1000.0, report.regular.system_us / 1000.0);
++                   report.regular.user_us / 1000.0, report.regular.system_us / 1000.0,
++                   (int)getpid(), (unsigned long long)(w->from_ns / 1000),
++                   (unsigned long long)(w->until_ns / 1000));
+       }
+    }
+ }
+@@ -1818,6 +1821,7 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+    if (wsi_device->metal.read_activity) {
+       chain->present_info->read_activity = wsi_device->metal.read_activity;
+       chain->present_info->monitor_pressure = wsi_device->metal.monitor_pressure;
++      chain->present_info->monitor_pressure = wsi_device->metal.monitor_pressure;
+       if (wsi_device->metal.report_activity)
+          chain->present_info->frames = calloc(1, sizeof(*chain->present_info->frames));
+    }
+diff --git a/src/vulkan/wsi/wsi_metal_frame_stats.h b/src/vulkan/wsi/wsi_metal_frame_stats.h
+index d9bd1e6..92dbd5b 100644
+--- a/src/vulkan/wsi/wsi_metal_frame_stats.h
++++ b/src/vulkan/wsi/wsi_metal_frame_stats.h
+@@ -19,6 +19,7 @@ struct wsi_metal_cpu {
+ };
+ 
+ struct wsi_metal_activity {
++   uint64_t callback_ns; /* CLOCK_UPTIME_RAW, same as Wine's wait trace */
+    struct wsi_metal_cpu cpu;
+    uint64_t pipelines, libraries, hits, waits, active;
+    uint64_t slow_gpu, swapins;
+@@ -117,6 +118,7 @@ wsi_metal_pressure_tick(struct wsi_metal_pressure *s, double shown,
+  * Negative durations mean unavailable; VM deltas are task-wide and sampled
+  * in callbacks, not attribution of time spent waiting for faults. */
+ struct wsi_metal_worst {
++   uint64_t from_ns, until_ns;
+    struct wsi_metal_cpu cpu;
+    double gap_ms, to_show_ms, acquire_ms;
+    double before_ms, inside_ms, after_ms;
+@@ -173,7 +175,9 @@ wsi_metal_frame_tick(struct wsi_metal_frame_stats *s, double shown, bool hidden,
+    const bool worst = ms > r->max_ms;
+    if (worst) {
+       r->max_ms = ms;
+-      r->worst = (struct wsi_metal_worst){ .gap_ms = -1, .to_show_ms = -1,
++      r->worst = (struct wsi_metal_worst){ .from_ns = prev.callback_ns,
++                                          .until_ns = now.callback_ns,
++                                          .gap_ms = -1, .to_show_ms = -1,
+                                           .before_ms = -1, .inside_ms = -1,
+                                           .after_ms = -1,
+                                           .acquire_ms = now.acquire_ms };

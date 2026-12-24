@@ -1,0 +1,85 @@
+kk: avoid queue mutex contention for ordinary work in flight
+
+Each ordinary submit and completion took the same mutex as drawable
+presentation and command buffer replay just to update work_in_flight.
+Use Mesa atomics for the count. Submissions are already serialized with
+atomic64 transitions. Ordinary callbacks can retire non-final work without
+waiting for the mutex, but the transition to zero and wakeup still happen
+under it so idle teardown cannot destroy a pending notification. Present
+and replay still lock around their own queue state. No change to Metal
+commit boundaries, per-buffer feedback, diagnostics or configuration.
+
+Run bash tests/kosmickrisp/queue-idle.sh <mesa> (--baseline on 0066).
+With 64 ordinary buffers outstanding the extracted code went from 64
+submit and 64 callback locks to zero and one. Two idle waiters also
+woke after four concurrent completion workers and a final ordinary or
+locked completion. These are CPU lock counts, not frame times.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_queue.c b/src/kosmickrisp/vulkan/kk_queue.c
+index b38b036..b813dea 100644
+--- a/src/kosmickrisp/vulkan/kk_queue.c
++++ b/src/kosmickrisp/vulkan/kk_queue.c
+@@ -42,7 +42,7 @@ void
+ kk_queue_wait_for_idle(struct kk_queue *queue)
+ {
+    mtx_lock(&queue->mutex);
+-   while (queue->work_in_flight > 0u)
++   while (p_atomic_read(&queue->work_in_flight) > 0u)
+       cnd_wait(&queue->cond, &queue->mutex);
+    mtx_unlock(&queue->mutex);
+ }
+@@ -50,8 +50,8 @@ kk_queue_wait_for_idle(struct kk_queue *queue)
+ static void
+ kk_queue_work_done_locked(struct kk_queue *queue)
+ {
+-   assert(queue->work_in_flight > 0u);
+-   if (--queue->work_in_flight == 0u)
++   assert(p_atomic_read(&queue->work_in_flight) > 0u);
++   if (p_atomic_dec_zero(&queue->work_in_flight))
+       cnd_broadcast(&queue->cond);
+ }
+
+@@ -115,6 +115,12 @@ commit_callback(struct mtl_feedback_data *data)
+    /* FineWine (patch 0034) */
+    kk_dgc_icb_check_overflow(dev);
+
++   /* Only the last completion needs to wake idle waiters. Never drop the
++    * last reference outside the mutex: teardown could otherwise observe
++    * zero and destroy the condition variable before we broadcast. */
++   if (p_atomic_dec_not_one(&dev->queue.work_in_flight))
++      return;
++
+    mtx_lock(&dev->queue.mutex);
+    kk_queue_work_done_locked(&dev->queue);
+    mtx_unlock(&dev->queue.mutex);
+@@ -263,7 +269,7 @@ rerecord_and_commit_cmd_buffer(struct kk_queue *queue,
+    kk_device_make_resources_resident(dev);
+
+    queue->commits_in_flight++;
+-   queue->work_in_flight++;
++   p_atomic_inc(&queue->work_in_flight);
+    kk_queue_commit(queue, rerecord, rerecord_commit_callback, commit);
+
+    mtx_unlock(&queue->mutex);
+@@ -332,7 +338,7 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
+
+          mtx_lock(&queue->mutex);
+          list_addtail(&present->link, &queue->presents);
+-         queue->work_in_flight++;
++         p_atomic_inc(&queue->work_in_flight);
+          mtl_command_queue_wait_for_drawable(queue->mtl_handle, present->drawable);
+          kk_queue_commit(queue, cmd_buffer, present_commit_callback, present);
+          /* Feedback may already be running on another thread. Keep it from
+@@ -349,9 +355,7 @@ kk_queue_submit_locked(struct kk_queue *queue, struct vk_queue_submit *submit)
+          if (result != VK_SUCCESS)
+             return result;
+       } else if (kk_cmd_buffer_has_work(cmd_buffer)) {
+-         mtx_lock(&queue->mutex);
+-         queue->work_in_flight++;
+-         mtx_unlock(&queue->mutex);
++         p_atomic_inc(&queue->work_in_flight);
+          kk_queue_commit(queue, cmd_buffer, commit_callback, dev);
+       }
+

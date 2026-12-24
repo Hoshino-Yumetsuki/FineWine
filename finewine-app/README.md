@@ -194,15 +194,26 @@ patches 0095-0097). See
 
 ### Shader cache sizes
 
-In a prefix's Configuration > Graphics > Compiled shaders, KosmicKrisp has two separate
-limits: Metal pipeline archives (32 GiB) and Mesa shaders (16 GiB). These are disk budgets,
-not reservations. Type a positive whole number in GiB, choose a preset from 1 to 256 GiB,
-or select Unlimited for either cache. Apply and restart the program. Unlimited stops
-size-based eviction and can fill the disk. It does not change macOS' own Metal caches or
-vkd3d-proton's separate Direct3D 12 cache. Changing a limit does not clear the caches.
+Settings > Shader preparation sets defaults for **each** prefix: 32 GiB per Metal pipeline
+archive and 16 GiB for KosmicKrisp's Mesa shader cache. DXMT and KosmicKrisp use the same
+Metal setting in separate folders. Each archive keeps the newest chunks that fit its own
+budget, regardless of file count. These limits apply even with background preparation off.
 
-On older runtimes only the numeric fields are available. They use the last finite sizes and
-may still enforce a file-count limit. Explicit environment variables override the controls.
+In Configuration > Graphics > Compiled shaders, each limit set to **Default** follows
+changes in Settings. Uncheck Default to override just that limit. Existing custom sizes and
+Unlimited choices stay independent; old stock sizes become Default. Type a positive whole
+number in GiB, choose a preset from 1 to 256 GiB, or select Unlimited. Apply and restart
+the program. Unlimited stops size-based eviction and can fill the disk. It does not change
+macOS' own Metal caches or vkd3d-proton's separate Direct3D 12 cache. Changing a limit does
+not clear the caches.
+
+KosmicKrisp can reuse translated shaders across compatible driver builds. The first launch
+with this cache format, a changed shader compiler or different GPU settings can still need
+new translations. Keep the existing caches: Metal can reuse its own pipeline archives even
+then. A game's shader preparation screen may still appear while it creates pipelines.
+
+Older backends use the last finite size in place of Unlimited and may still enforce their
+own limits. Explicit environment variables override the controls.
 The list refreshes every 15 seconds while the prefix runs, on exit and on request. Quit the
 prefix's programs before using Clear. To also clear the shared Metal caches, quit programs
 in every prefix and confirm the shared clear. Games rebuild missing shaders when needed.

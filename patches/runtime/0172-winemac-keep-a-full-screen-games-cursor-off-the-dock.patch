@@ -1,0 +1,382 @@
+win32u, winemac: keep a full-screen game's cursor off the Dock
+
+Moving a game's camera to the right could open a right-side Dock. A hidden Mac cursor
+can still move, and a clip to the screen itself includes the edge which reveals the Dock.
+On one display win32u also treated an explicit ClipCursor covering that display as a
+release, then replaced it with Wine's automatic clip. The Mac driver deliberately ignores
+that one so a free cursor can reach the menu bar (0153).
+
+Keep the two requests distinct. For the active, full-screen GPU window, use Wine's native
+window confinement two points inside the display if the program hides its cursor or clips
+to the display. Measure on that window's own display after Retina scaling and the camera
+housing adjustment. A game's tighter clip takes precedence. Leave the visible cursor free
+when only Wine requested clipping. The edge guard does not warp the pointer, lock window
+geometry, start mouse look, install an event tap or change the Windows clip rectangle.
+It follows focus, cursor visibility, GPU drawing, display and full-screen transitions. It
+requires the default UseConfinementCursorClipping mechanism, not the event-tap fallback.
+
+Tests: tests/winemac/run-fullscreen-cursor.sh runs the win32u and AppKit decisions with
+fake displays, windows and driver callbacks, without moving the real pointer. Also run
+tests/winemac/run-game-input-source.sh for the shared game-window notification path.
+
+Generated-by: LLM
+
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index ad65b4b..3ac3873 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -2866,6 +2866,7 @@ BOOL process_wine_clipcursor( HWND hwnd, UINT flags, BOOL reset )
+     struct user_thread_info *thread_info = get_user_thread_info();
+     RECT rect, virtual_rect = get_virtual_screen_rect( 0, MDT_RAW_DPI );
+     BOOL empty = !!(flags & SET_CURSOR_NOCLIP);
++    const RECT *clip = &rect;
+
+     TRACE( "hwnd %p, flags %#x, reset %u\n", hwnd, flags, reset );
+
+@@ -2883,7 +2884,16 @@ BOOL process_wine_clipcursor( HWND hwnd, UINT flags, BOOL reset )
+     /* we are clipping if the clip rectangle is smaller than the screen */
+     get_clip_cursor( &rect, 0, MDT_RAW_DPI );
+     intersect_rect( &rect, &rect, &virtual_rect );
+-    if (EqualRect( &rect, &virtual_rect )) empty = TRUE;
++    if (EqualRect( &rect, &virtual_rect ))
++    {
++#ifdef __APPLE__
++        /* FineWine: preserve an explicit ClipCursor covering the only monitor. Wine's
++         * automatic full-desktop clip, on the other hand, leaves a visible cursor free. */
++        if (flags & SET_CURSOR_FSCLIP) clip = NULL;
++#else
++        empty = TRUE;
++#endif
++    }
+     if (empty && !(flags & SET_CURSOR_FSCLIP))
+     {
+         /* check if we should switch to fullscreen clipping */
+@@ -2891,7 +2901,7 @@ BOOL process_wine_clipcursor( HWND hwnd, UINT flags, BOOL reset )
+         return user_driver->pClipCursor( NULL, FALSE );
+     }
+
+-    if (!user_driver->pClipCursor( &rect, FALSE )) return FALSE;
++    if (!user_driver->pClipCursor( clip, FALSE )) return FALSE;
+     InterlockedIncrement( &clipping_cursor );
+     thread_info->clipping_cursor = TRUE;
+     return TRUE;
+diff --git a/dlls/winemac.drv/cocoa_app.h b/dlls/winemac.drv/cocoa_app.h
+index f7fcba8..a948dad 100644
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -94,6 +94,8 @@ @interface WineApplicationController : NSObject <NSApplicationDelegate>
+     NSTimeInterval lastCursorWarpTime; /* FineWine: the last time the cursor was really warped */
+
+     id<WineClipCursorHandler> clipCursorHandler;
++    CGRect wineCursorClip;           /* requested, in Windows coordinates; not the inset Mac clip */
++    NSInteger cursorGuardWindow;     /* key game window guarded against the Dock, or zero */
+
+     NSImage* applicationIcon;
+
+@@ -109,6 +111,7 @@ @interface WineApplicationController : NSObject <NSApplicationDelegate>
+ @property (readonly, nonatomic) BOOL areDisplaysCaptured;
+
+ @property (readonly) BOOL clippingCursor;
++@property (readonly) BOOL cursorClipLocksWindows;
+ @property (nonatomic) NSTimeInterval lastSetCursorPositionTime;
+
+     + (WineApplicationController*) sharedController;
+@@ -148,6 +151,7 @@ - (void) toggleMetalHUD:(id)sender;
+     - (BOOL) isUpscalingWanted;
+     - (void) toggleUpscaling:(id)sender;
+     - (void) updateFullscreenWindows;
++    - (BOOL) finewineUpdateCursorClip:(const CGRect*)newClip;
+     /* FineWine: see applicationDidBecomeActive: in cocoa_app.m. */
+     - (void) finewineWindowMinimizedWhileInactive;
+     /* FineWine: FINEWINE_NATIVE_DISPLAY_MODE. See cocoa_app.m. */
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index e554f06..478b165 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -305,13 +305,13 @@ void macdrv_finewine_game_window_state_changed(void)
+ {
+     static BOOL pending;
+
+-    if (!finewine_game_input_enabled()) return;
+     dispatch_async(dispatch_get_main_queue(), ^{
+         if (pending) return;
+         pending = YES;
+         dispatch_async(dispatch_get_main_queue(), ^{
+             pending = NO;
+-            macdrv_finewine_update_game_input_source();
++            if (finewine_game_input_enabled()) macdrv_finewine_update_game_input_source();
++            [[WineApplicationController sharedController] finewineUpdateCursorClip:NULL];
+         });
+     });
+ }
+@@ -1068,6 +1068,7 @@ - (id) init
+             latentDisplayModes = [[NSMutableDictionary alloc] init];
+
+             windowsBeingDragged = [[NSMutableSet alloc] init];
++            wineCursorClip = CGRectInfinite;
+
+             if (!requests || !requestsManipQueue || !eventQueues || !eventQueuesLock ||
+                 !keyWindows || !originalDisplayModes || !latentDisplayModes)
+@@ -1901,6 +1902,7 @@ - (void) updateFullscreenWindows
+         }
+
+         [self finewineUpdateNativeDisplayModes];
++        [self finewineUpdateCursorClip:NULL];
+     }
+
+     /* FineWine: FINEWINE_NATIVE_DISPLAY_MODE (finewine_native_display_mode). Holds the displays
+@@ -2263,6 +2265,7 @@ - (void) hideCursor
+         if (!clientWantsCursorHidden)
+         {
+             clientWantsCursorHidden = TRUE;
++            [self finewineUpdateCursorClip:NULL];
+             [self updateCursor:TRUE];
+         }
+     }
+@@ -2273,6 +2276,7 @@ - (void) unhideCursor
+         {
+             [self endMouseLook:TRUE];
+             clientWantsCursorHidden = FALSE;
++            [self finewineUpdateCursorClip:NULL];
+             [self updateCursor:FALSE];
+         }
+     }
+@@ -2632,6 +2636,72 @@ - (BOOL) stopClippingCursor
+         return TRUE;
+     }
+
++    static NSRect wine_screen_frame(NSScreen* screen)
++    {
++        NSRect frame = [screen frame];
++        frame.size.height -= macdrv_finewine_display_top_inset([[screen deviceDescription][@"NSScreenNumber"] unsignedIntValue]);
++        return frame;
++    }
++
++    /* FineWine (runtime patch 0172): keep an active game's cursor off the Dock, hot
++     * corners and neighbouring displays. NULL rechecks the last request on a state
++     * change; CGRectInfinite releases a program's clip. All geometry here is in points. */
++    - (BOOL) finewineUpdateCursorClip:(const CGRect*)newClip
++    {
++        WineWindow* key = (WineWindow*)[NSApp keyWindow];
++        if (newClip) wineCursorClip = *newClip;
++        BOOL requested = !CGRectIsInfinite(wineCursorClip);
++        CGRect rect = requested ? cgrect_mac_from_win(wineCursorClip) : CGRectInfinite;
++        NSRect clip = NSRectFromCGRect(rect);
++
++        if (requested) [self flipRect:&clip];
++        if ([NSApp isActive] && (requested || clientWantsCursorHidden) &&
++            [key isKindOfClass:[WineWindow class]] && [key finewineIsFullScreenOnDisplay] &&
++            [key finewineDrawsWithGPU] && use_confinement_cursor_clipping &&
++            [WineConfinementClipCursorHandler isAvailable])
++        {
++            NSRect frame = wine_screen_frame([key screen]);
++            if (!requested || NSContainsRect(clip, frame))
++            {
++                /* Confinement to the very edge can still reveal the Dock. Use the key
++                 * window, not the first panel in the list of windows across all Spaces.
++                 * Don't warp here: a warp would also start raw mouse look (patch 0070). */
++                NSRect inner = NSInsetRect(frame, 2, 2);
++                [self flipRect:&inner];
++                if (cursorGuardWindow == key.windowNumber && self.clippingCursor &&
++                    CGRectEqualToRect(clipCursorHandler.cursorClipRect, NSRectToCGRect(inner)))
++                    return TRUE;
++                if (!cursorGuardWindow && ![self stopClippingCursor]) return FALSE;
++                if (!clipCursorHandler) clipCursorHandler = [[WineConfinementClipCursorHandler alloc] init];
++                cursorGuardWindow = 0;
++                if (![(WineConfinementClipCursorHandler*)clipCursorHandler startClippingCursor:NSRectToCGRect(inner)
++                                                                                    inWindow:key]) return FALSE;
++                cursorGuardWindow = key.windowNumber;
++                return TRUE;
++            }
++        }
++
++        if (cursorGuardWindow)
++        {
++            [clipCursorHandler stopClippingCursor];
++            cursorGuardWindow = 0;
++            forceNextMouseMoveAbsolute = TRUE;
++        }
++
++        /* Never replay an ordinary clip (and warp the mouse) on a focus change.
++         * A clip covering the entire Windows desktop normally means no clip (0153). */
++        if (!newClip) return TRUE;
++        if (requested)
++            for (NSScreen* screen in [NSScreen screens])
++                if (!NSContainsRect(clip, wine_screen_frame(screen))) return [self startClippingCursor:rect];
++        return [self stopClippingCursor];
++    }
++
++    - (BOOL) cursorClipLocksWindows
++    {
++        return !cursorGuardWindow && cursor_clipping_locks_windows && self.clippingCursor;
++    }
++
+     - (BOOL) clippingCursor
+     {
+         return clipCursorHandler.clippingCursor;
+@@ -3621,7 +3691,8 @@ - (void) setRetinaMode:(BOOL)mode
+     {
+         retina_on = mode;
+
+-        [clipCursorHandler setRetinaMode:mode];
++        /* The edge guard was measured in AppKit points, not Windows pixels. */
++        if (!cursorGuardWindow) [clipCursorHandler setRetinaMode:mode];
+
+         for (WineWindow* window in [NSApp windows])
+         {
+@@ -3657,6 +3728,7 @@ - (void)cgDisplay:(CGDirectDisplayID)display wasReconfiguredWithFlags:(CGDisplay
+         [NSNotificationCenter.defaultCenter postNotificationName:WineDisplayConfigurationChangedNotification
+                                                           object:NSApp
+                                                         userInfo:userInfo];
++        [self finewineUpdateCursorClip:NULL];
+     }
+
+     static void DisplayReconfigCallback(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *userInfo)
+@@ -3753,6 +3825,7 @@ - (void)applicationDidResignActive:(NSNotification *)notification
+         TRACE("\n");
+         macdrv_finewine_game_window_state_changed();  /* FineWine: runtime patch 0142 */
+
++        [self finewineUpdateCursorClip:&CGRectInfinite];
+         NtUserClipCursor(NULL);
+
+         for (window in [NSApp windows])
+@@ -4061,8 +4134,7 @@ int macdrv_set_cursor_position(CGPoint pos)
+ /***********************************************************************
+  *              macdrv_clip_cursor
+  *
+- * Sets the cursor cursor clipping rectangle.  If the rectangle is equal
+- * to or larger than the whole desktop region, the cursor is unclipped.
++ * Preserve the request across game window, display and cursor visibility changes.
+  * Returns zero on failure, non-zero on success.
+  */
+ int macdrv_clip_cursor(CGRect r)
+@@ -4070,42 +4142,7 @@ int macdrv_clip_cursor(CGRect r)
+     __block int ret;
+
+     OnMainThread(^{
+-        WineApplicationController* controller = [WineApplicationController sharedController];
+-        BOOL clipping = FALSE;
+-        CGRect rect = r;
+-
+-        if (!CGRectIsInfinite(rect))
+-            rect = cgrect_mac_from_win(rect);
+-
+-        if (!CGRectIsInfinite(rect))
+-        {
+-            NSRect nsrect = NSRectFromCGRect(rect);
+-            NSScreen* screen;
+-
+-            /* Convert the rectangle from top-down coords to bottom-up. */
+-            [controller flipRect:&nsrect];
+-
+-            clipping = FALSE;
+-            for (screen in [NSScreen screens])
+-            {
+-                /* FineWine (runtime patch 0153): in Space mode a display with a camera
+-                   housing is, for Windows programs, the part below it. Wine clips the cursor
+-                   of every full-screen window to its display; that is no clip of the
+-                   program's own and must not keep a free cursor from the menu bar. */
+-                NSRect frame = [screen frame];
+-                frame.size.height -= macdrv_finewine_display_top_inset([[screen deviceDescription][@"NSScreenNumber"] unsignedIntValue]);
+-                if (!NSContainsRect(nsrect, frame))
+-                {
+-                    clipping = TRUE;
+-                    break;
+-                }
+-            }
+-        }
+-
+-        if (clipping)
+-            ret = [controller startClippingCursor:rect];
+-        else
+-            ret = [controller stopClippingCursor];
++        ret = [[WineApplicationController sharedController] finewineUpdateCursorClip:&r];
+     });
+
+     return ret;
+diff --git a/dlls/winemac.drv/cocoa_cursorclipping.h b/dlls/winemac.drv/cocoa_cursorclipping.h
+index 8912714..9d6fb1a 100644
+--- a/dlls/winemac.drv/cocoa_cursorclipping.h
++++ b/dlls/winemac.drv/cocoa_cursorclipping.h
+@@ -69,5 +69,6 @@ @interface WineConfinementClipCursorHandler : NSObject <WineClipCursorHandler>
+
+     /* Returns true if the API in use by this handler is available. */
+     + (BOOL) isAvailable;
++    - (BOOL) startClippingCursor:(CGRect)rect inWindow:(NSWindow*)ownerWindow;
+
+ @end
+diff --git a/dlls/winemac.drv/cocoa_cursorclipping.m b/dlls/winemac.drv/cocoa_cursorclipping.m
+index 1d7ac45..aca6b6f 100644
+--- a/dlls/winemac.drv/cocoa_cursorclipping.m
++++ b/dlls/winemac.drv/cocoa_cursorclipping.m
+@@ -454,11 +454,15 @@ + (NSRect) rectForScreenRect:(CGRect)rect inWindow:(NSWindow*)window
+     }
+
+     - (BOOL) startClippingCursor:(CGRect)rect
++    {
++        return [self startClippingCursor:rect inWindow:[[WineApplicationController sharedController] frontWineWindow]];
++    }
++
++    - (BOOL) startClippingCursor:(CGRect)rect inWindow:(NSWindow*)ownerWindow
+     {
+         if (clippingCursor && ![self stopClippingCursor])
+             return FALSE;
+
+-        WineWindow *ownerWindow = [[WineApplicationController sharedController] frontWineWindow];
+         if (!ownerWindow)
+         {
+             /* There's nothing we can do here in this case, since confinement
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index f73109f..3f9e004 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -1146,7 +1146,7 @@ - (void) dealloc
+
+     - (BOOL) preventResizing
+     {
+-        BOOL preventForClipping = cursor_clipping_locks_windows && [[WineApplicationController sharedController] clippingCursor];
++        BOOL preventForClipping = [[WineApplicationController sharedController] cursorClipLocksWindows];
+         return ([self styleMask] & NSWindowStyleMaskResizable) && (disabled || !resizable || preventForClipping);
+     }
+
+@@ -1154,7 +1154,7 @@ - (BOOL) allowsMovingWithMaximized:(BOOL)inMaximized
+     {
+         if (allow_immovable_windows && (disabled || inMaximized))
+             return NO;
+-        else if (cursor_clipping_locks_windows && [[WineApplicationController sharedController] clippingCursor])
++        else if ([[WineApplicationController sharedController] cursorClipLocksWindows])
+             return NO;
+         else
+             return YES;
+@@ -3172,6 +3172,7 @@ - (void) windowDidEnterFullScreen:(NSNotification*)notification
+         }
+         /* FineWine: FINEWINE_NATIVE_DISPLAY_MODE (cocoa_app.m) */
+         [[WineApplicationController sharedController] finewineUpdateNativeDisplayModes];
++        [[WineApplicationController sharedController] finewineUpdateCursorClip:NULL];
+     }
+
+     - (void) windowDidExitFullScreen:(NSNotification*)notification
+@@ -3185,6 +3186,7 @@ - (void) windowDidExitFullScreen:(NSNotification*)notification
+             [self doOrderOut];
+         /* FineWine: FINEWINE_NATIVE_DISPLAY_MODE (cocoa_app.m) */
+         [[WineApplicationController sharedController] finewineUpdateNativeDisplayModes];
++        [[WineApplicationController sharedController] finewineUpdateCursorClip:NULL];
+     }
+
+     - (void) windowDidFailToEnterFullScreen:(NSWindow*)window
+@@ -3205,6 +3207,7 @@ - (void) windowDidFailToExitFullScreen:(NSWindow*)window
+
+         exitingFullScreen = FALSE;
+         [self windowDidResize:nil];
++        [[WineApplicationController sharedController] finewineUpdateCursorClip:NULL];
+         if (pendingOrderOut)
+             [self doOrderOut];
+     }
+@@ -3368,6 +3371,7 @@ - (void) windowWillExitFullScreen:(NSNotification*)notification
+         TRACE("win %p/%p\n", self.hwnd, self);
+
+         exitingFullScreen = TRUE;
++        [[WineApplicationController sharedController] finewineUpdateCursorClip:NULL];
+         if (autoFullScreen)
+         {
+             /* FineWine: not us, so the user: the green button, or the menu. Leave the window

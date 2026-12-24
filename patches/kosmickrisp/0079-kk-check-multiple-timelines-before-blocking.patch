@@ -1,0 +1,98 @@
+kosmickrisp: check multiple timelines before blocking, account for late wakeups
+
+Avoid a blocking zero-time wait on every pending Metal event ahead of an
+already-signalled event. Keep Metal confirmation for successful waits and
+use bounded backoff for a busy wait-any. Do not register callbacks on the
+losing events. Wait-all continues to share the same absolute deadline.
+After each full slice, cap the remaining budget by elapsed monotonic time.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_sync.c b/src/kosmickrisp/vulkan/kk_sync.c
+index 723f71a..ce763a3 100644
+--- a/src/kosmickrisp/vulkan/kk_sync.c
++++ b/src/kosmickrisp/vulkan/kk_sync.c
+@@ -93,7 +93,64 @@ kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
+       if (timeout_ms != OS_TIMEOUT_INFINITE) {
+          if (timeout_ms <= slice_ms)
+             return VK_TIMEOUT;
+-         timeout_ms -= wait_ms;
++         /* Time descheduled or paging also consumes the absolute deadline.
++          * Keep the original bound even if a wait returns early. */
++         const uint64_t now = os_time_get_nano();
++         if (now >= abs_timeout_ns)
++            return VK_TIMEOUT;
++         const uint64_t ns = abs_timeout_ns - now;
++         const uint64_t left = ns / 1000000 + (ns % 1000000 != 0);
++         timeout_ms = MIN2(timeout_ms - wait_ms, left);
++      }
++   }
++}
++
++static VkResult
++kk_timeline_wait_many(struct vk_device *device, uint32_t count,
++                      const struct vk_sync_wait *waits,
++                      enum vk_sync_wait_flags flags, uint64_t deadline)
++{
++   if (!(flags & VK_SYNC_WAIT_ANY)) {
++      for (uint32_t i = 0; i < count; i++) {
++         VkResult result = kk_timeline_wait(device, waits[i].sync,
++                                            waits[i].wait_value, flags, deadline);
++         if (result != VK_SUCCESS)
++            return result;
++      }
++      return VK_SUCCESS;
++   }
++
++   /* A pending zero-ms Metal wait can take several microseconds. Scan
++    * values first, but always confirm success through the actual wait.
++    * No listener blocks retained on events that might never signal. */
++   for (unsigned pass = 0;; pass++) {
++      for (uint32_t i = 0; i < count; i++) {
++         struct kk_sync_timeline *timeline =
++            container_of(waits[i].sync, struct kk_sync_timeline, base);
++         if (mtl_shared_event_get_signaled_value(timeline->mtl_handle) <
++             waits[i].wait_value)
++            continue;
++         VkResult result = kk_timeline_wait(device, waits[i].sync,
++                                            waits[i].wait_value,
++                                            flags & ~VK_SYNC_WAIT_ANY, 0);
++         if (result != VK_TIMEOUT)
++            return result;
++      }
++      if (vk_device_is_lost(device))
++         return VK_ERROR_DEVICE_LOST;
++      if (!deadline)
++         return VK_TIMEOUT;
++      const uint64_t now = os_time_get_nano();
++      if (now >= deadline)
++         return VK_TIMEOUT;
++
++      /* Give a just-completing submission one more scan before backing
++       * off. Stop burning a CPU for long waits, without sleeping a full
++       * millisecond on a possibly unrelated first event. */
++      if (pass) {
++         const uint64_t us = MIN2((deadline - now) / 1000, 50ull);
++         if (us)
++            os_time_sleep(us);
+       }
+    }
+ }
+@@ -102,7 +159,7 @@ const struct vk_sync_type kk_sync_type = {
+    .size = sizeof(struct kk_sync_timeline),
+    .features = VK_SYNC_FEATURE_TIMELINE | VK_SYNC_FEATURE_GPU_WAIT |
+                VK_SYNC_FEATURE_CPU_WAIT | VK_SYNC_FEATURE_CPU_SIGNAL |
+-               VK_SYNC_FEATURE_WAIT_PENDING |
++               VK_SYNC_FEATURE_WAIT_PENDING | VK_SYNC_FEATURE_WAIT_ANY |
+                VK_SYNC_FEATURE_WAIT_BEFORE_SIGNAL,
+    .init = kk_timeline_init,
+    .finish = kk_timeline_finish,
+@@ -111,7 +168,7 @@ const struct vk_sync_type kk_sync_type = {
+    .reset = NULL,
+    .move = NULL,
+    .wait = kk_timeline_wait,
+-   .wait_many = NULL,
++   .wait_many = kk_timeline_wait_many,
+    .import_opaque_fd = NULL,
+    .export_opaque_fd = NULL,
+    .import_sync_file = NULL,

@@ -1,0 +1,292 @@
+kk: correlate presented frame intervals with compiler activity
+
+With FW_KK_COMPILE_STATS=1, sample the existing presented callbacks
+per swapchain. Count compiler activity between callbacks, including
+calls in flight, separately from archive hits and checkpoint waits.
+Report only after releasing the present lock. This measures temporal
+overlap, not the source of a stall. Test with tests/kosmickrisp/frame-stats.c.
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.h b/src/kosmickrisp/bridge/mtl_compiler.h
+index 4cc3df2..55ea4ee 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -35,6 +35,8 @@ enum mtl_fw_stat {
+    MTL_FW_STAT_COUNT,
+ };
+ bool mtl_fw_stats_on(void);
++struct wsi_metal_activity;
++void mtl_fw_read_activity(struct wsi_metal_activity *out);
+ uint64_t mtl_fw_stat_now(void);
+ void mtl_fw_stat_add(enum mtl_fw_stat stat, uint64_t start_ns, uint64_t bytes);
+ 
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index b33e172..44b5f14 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include "mtl_compiler.h"
++#include "vulkan/wsi/wsi_metal_frame_stats.h"
+ #include "mtl_format.h"
+ #include "kosmickrisp/vulkan/finewine_shader_activity.h"
+ 
+@@ -799,6 +800,20 @@ static struct {
+ } fw_stats[MTL_FW_STAT_COUNT];
+ static _Atomic uint64_t fw_stats_last_ns;
+ 
++/* Separate cumulative counters: the periodic compile report resets its
++ * counters, and several swapchains may sample the same process. */
++static _Atomic uint64_t fw_pipelines, fw_libraries, fw_hits, fw_waits, fw_active;
++
++void
++mtl_fw_read_activity(struct wsi_metal_activity *out)
++{
++   out->active = atomic_load(&fw_active);
++   out->pipelines = atomic_load(&fw_pipelines);
++   out->libraries = atomic_load(&fw_libraries);
++   out->hits = atomic_load(&fw_hits);
++   out->waits = atomic_load(&fw_waits);
++}
++
+ bool
+ mtl_fw_stats_on(void)
+ {
+@@ -823,6 +838,10 @@ mtl_fw_stat_add(enum mtl_fw_stat stat, uint64_t start_ns, uint64_t bytes)
+ {
+    if (!start_ns || stat >= MTL_FW_STAT_COUNT)
+       return;
++   if (stat == MTL_FW_STAT_ARCHIVE)
++      atomic_fetch_add(&fw_hits, 1);
++   if (stat == MTL_FW_STAT_GATE)
++      atomic_fetch_add(&fw_waits, 1);
+    uint64_t now = fw_now_ns(), ns = now - start_ns;
+    atomic_fetch_add(&fw_stats[stat].n, 1);
+    atomic_fetch_add(&fw_stats[stat].ns, ns);
+@@ -1421,7 +1440,13 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
+ 
+       NSError *error;
+       uint64_t fw_t0 = mtl_fw_stat_now();
++      if (fw_t0)
++         atomic_fetch_add(&fw_active, 1);
+       id<MTLLibrary> lib = [comp newLibraryWithDescriptor:desc error:&error];
++      if (fw_t0) {
++         atomic_fetch_add(&fw_libraries, 1);
++         atomic_fetch_sub(&fw_active, 1);
++      }
+       mtl_fw_stat_add(MTL_FW_STAT_LIBRARY, fw_t0, strlen(src));
+       fw_rec_library(lib, src, opts);
+       if (comp.device == fw_archive.device)
+@@ -1489,7 +1514,13 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+          MTL4CompilerTaskOptions *options = fw_build_begin();
+          struct finewine_shader_activity *fw = report_compile ? finewine_shader_compile_begin() : NULL;
+          fw_t0 = mtl_fw_stat_now();
++         if (fw_t0)
++            atomic_fetch_add(&fw_active, 1);
+          pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:options error:&error];
++         if (fw_t0) {
++            atomic_fetch_add(&fw_pipelines, 1);
++            atomic_fetch_sub(&fw_active, 1);
++         }
+          finewine_shader_compile_end(fw);
+          fw_build_end(pipeline != nil, key);
+          mtl_fw_stat_add(MTL_FW_STAT_PIPELINE, fw_t0, 0);
+@@ -1682,7 +1713,13 @@ mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *desc
+          MTL4CompilerTaskOptions *options = fw_build_begin();
+          struct finewine_shader_activity *fw = report_compile ? finewine_shader_compile_begin() : NULL;
+          fw_t0 = mtl_fw_stat_now();
++         if (fw_t0)
++            atomic_fetch_add(&fw_active, 1);
+          pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:options error:&error];
++         if (fw_t0) {
++            atomic_fetch_add(&fw_pipelines, 1);
++            atomic_fetch_sub(&fw_active, 1);
++         }
+          finewine_shader_compile_end(fw);
+          fw_build_end(pipeline != nil, key);
+          mtl_fw_stat_add(MTL_FW_STAT_PIPELINE, fw_t0, 0);
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index 4253495..212acda 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -208,6 +208,10 @@ kk_init_wsi(struct kk_physical_device *pdev)
+    wsi->metal.bind_drawable_to_vkimage = kk_bind_drawable_to_vkimage;
+    wsi->metal.encode_drawable_present = kk_encode_drawable_present;
+    wsi->metal.set_drawable_present_duration = kk_set_drawable_present_duration;
++#ifdef __APPLE__
++   if (mtl_fw_stats_on())
++      wsi->metal.read_activity = mtl_fw_read_activity;
++#endif
+    wsi->metal.cmd_blit_image = kk_wsi_cmd_blit_image;
+    wsi->metal.cmd_upscale_image = kk_wsi_cmd_upscale_image;
+    wsi->metal.destroy_upscale_state = kk_wsi_destroy_upscale_state;
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index e0bd0b0..dba25f0 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -47,6 +47,7 @@ extern const struct vk_device_entrypoint_table wsi_device_entrypoints;
+ #include <util/list.h>
+ 
+ struct wsi_interface;
++struct wsi_metal_activity;
+ struct vk_instance;
+ struct vk_queue;
+ 
+@@ -162,6 +163,7 @@ struct wsi_device {
+       void (*encode_drawable_present)(VkCommandBuffer cmd, void *drawable);
+       /* Set the requested duration on that blit before it is submitted. */
+       void (*set_drawable_present_duration)(VkCommandBuffer cmd, double duration);
++      void (*read_activity)(struct wsi_metal_activity *out);
+       /* Required to work around Metal4 presentation bug. */
+       void (*cmd_blit_image)(VkCommandBuffer cmd,
+                              const VkBlitImageInfo2 *blit_info,
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 6772d6b..64f8d2c 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -18,6 +18,7 @@
+ #include "wsi_common_entrypoints.h"
+ #include "wsi_common_private.h"
+ #include "wsi_common_metal_layer.h"
++#include "wsi_metal_frame_stats.h"
+ 
+ #include "vulkan/vulkan_core.h"
+ 
+@@ -370,6 +371,10 @@ struct wsi_metal_layer_hold {
+ };
+ 
+ struct wsi_metal_present_info {
++   /* Only for optional compile statistics. The device and swapchain can
++    * already be gone when this present completes; keep no pointer to either. */
++   void (*read_activity)(struct wsi_metal_activity *out);
++   struct wsi_metal_frame_stats *frames;
+    /* Present info is ref-counted so that, if a lingering present handler is
+     * waiting to execute after the swapchain is freed, we can defer freeing it
+     * until after we are done. */
+@@ -614,6 +619,7 @@ wsi_metal_release_present_info(struct wsi_metal_present_info *info)
+ 
+    if (info->fetched)
+       wsi_metal_release_drawable(info->fetched);
++   free(info->frames);
+    wsi_metal_release_fetch_queue(info->fetch_queue);
+    wsi_metal_release_layer_hold(info->hold);
+    mtx_destroy(&info->mutex);
+@@ -1240,11 +1246,24 @@ wsi_metal_present_info_complete(struct wsi_metal_present_info *present_info,
+       mtx_unlock(&hold->mutex);
+    }
+ 
++   struct wsi_metal_report report;
++   bool emit = false;
+    mtx_lock(&present_info->mutex);
++   if (present_info->frames) {
++      struct wsi_metal_activity activity;
++      present_info->read_activity(&activity);
++      emit = wsi_metal_frame_tick(present_info->frames, presented_time,
++                                  p_atomic_read(&present_info->window_hidden), activity, &report);
++   }
+    if (present_id > present_info->present_id)
+       present_info->present_id = present_id;
+    u_cnd_monotonic_broadcast(&present_info->present_id_cond);
+    mtx_unlock(&present_info->mutex);
++   if (emit)
++      mesa_logi("FineWine shown frames: %u in %.2fs, p99=%u%s ms max=%.2f ms "
++                ">50ms=%u >100ms=%u; of >50ms: compiler=%u archive_without_compiler=%u gate_wait=%u",
++                report.intervals, report.seconds, report.p99_ms, report.p99_ms == 1000 ? "+" : "",
++                report.max_ms, report.slow, report.severe, report.builds, report.only_hits, report.waits);
+ }
+ 
+ /* The presented handler of a present, which holds a reference to the
+@@ -1723,6 +1742,11 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+       goto fail_present_info;
+    }
+ 
++   if (wsi_device->metal.read_activity) {
++      chain->present_info->read_activity = wsi_device->metal.read_activity;
++      chain->present_info->frames = calloc(1, sizeof(*chain->present_info->frames));
++   }
++
+    /* A swapchain recreated for a resize keeps presenting at the rate of the
+     * one it replaces while the main thread looks at the screen again, and
+     * knows what that one knew of its window. */
+diff --git a/src/vulkan/wsi/wsi_metal_frame_stats.h b/src/vulkan/wsi/wsi_metal_frame_stats.h
+new file mode 100644
+index 0000000..738c0a0
+--- /dev/null
++++ b/src/vulkan/wsi/wsi_metal_frame_stats.h
+@@ -0,0 +1,76 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef WSI_METAL_FRAME_STATS_H
++#define WSI_METAL_FRAME_STATS_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/* Shown times are per swapchain. Counters are process-wide observations at
++ * callback time, NOT a claim that a particular frame waited for a compiler. */
++struct wsi_metal_activity {
++   uint64_t pipelines, libraries, hits, waits, active;
++};
++
++struct wsi_metal_report {
++   uint32_t intervals, p99_ms, slow, severe, builds, only_hits, waits;
++   double seconds, max_ms;
++};
++
++struct wsi_metal_frame_stats {
++   double last;
++   struct wsi_metal_activity prev;
++   struct wsi_metal_report report;
++   uint32_t bins[1001]; /* nearest ms; 1000 is the overflow bin */
++};
++
++/* Called under the existing present-info mutex. Never log under the mutex. */
++static inline bool
++wsi_metal_frame_tick(struct wsi_metal_frame_stats *s, double shown, bool hidden,
++                     struct wsi_metal_activity now, struct wsi_metal_report *out)
++{
++   if (hidden) {
++      s->last = 0;
++      return false;
++   }
++   if (!(shown > s->last))
++      return false; /* includes unshown, repeated and out-of-order timestamps */
++   double dt = shown - s->last;
++   bool first = s->last == 0;
++   struct wsi_metal_activity prev = s->prev;
++   s->prev = now;
++   s->last = shown;
++   if (first)
++      return false;
++
++   struct wsi_metal_report *r = &s->report;
++   double ms = dt * 1000.0;
++   r->intervals++;
++   r->seconds += dt;
++   if (ms > r->max_ms)
++      r->max_ms = ms;
++   s->bins[ms >= 1000.0 ? 1000 : (unsigned)(ms + 0.5)]++;
++   if (ms > 50.0005) {
++      r->slow++;
++      r->severe += ms > 100.0005;
++      if (prev.active || now.active || now.pipelines != prev.pipelines || now.libraries != prev.libraries)
++         r->builds++;
++      else if (now.hits != prev.hits)
++         r->only_hits++;
++      r->waits += now.waits != prev.waits;
++   }
++   if (r->seconds < 10.0)
++      return false;
++
++   uint32_t rank = r->intervals - r->intervals / 100;
++   for (unsigned i = 0; i <= 1000; i++) {
++      if (s->bins[i] >= rank) {
++         r->p99_ms = i;
++         break;
++      }
++      rank -= s->bins[i];
++   }
++   *out = *r;
++   *s = (struct wsi_metal_frame_stats){ .last = shown, .prev = now };
++   return true;
++}
++#endif

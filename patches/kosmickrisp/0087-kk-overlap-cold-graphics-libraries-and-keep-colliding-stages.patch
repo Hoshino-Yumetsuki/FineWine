@@ -1,0 +1,371 @@
+kk: keep colliding stages and overlap only independent library misses
+
+A synthetic Vulkan graphics pipeline with colliding vertex and fragment
+sources rebuilt both libraries and the render PSO on every fresh cache.
+Use four ways per set within the existing 128 slots, retain exact source
+comparison and never evict an active build. Finish a reservation before
+waiting on another builder. Only dispatch two independently reserved misses;
+share one compiler and allow at most one extra worker across devices.
+Skip meta work and devices that need workaround 11. The 0086 bridge cache
+still handles larger sources. FW_KK_PARALLEL_LIBRARIES=0 disables overlap;
+FW_KK_HOT_CACHE=0 bypasses the cache and therefore the parallel path.
+
+MSL, options and serialized fields are unchanged. Map only this exact
+kk_shader.c revision to the previous per-file cache fingerprint. A different
+revision still changes the key. Compared 96 graphics cache payloads across
+builds, with and without packing and overlap, excluding the Vulkan header.
+Run tests/kosmickrisp/library-pair.py for collisions, retry and concurrent
+requests; disk-cache.sh checks cross-build Mesa cache hits.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.h b/src/kosmickrisp/bridge/mtl_compiler.h
+index 30b01d1..7085568 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -43,6 +43,8 @@ struct mtl_fw_request {
+ };
+ struct mtl_fw_request *
+ mtl_fw_set_request(struct mtl_fw_request *request);
++/* True if both jobs completed here; false if neither was started. */
++bool mtl_fw_try_parallel_libraries(void (*build)(void *), void *vertex, void *fragment);
+ bool mtl_fw_stats_on(void);
+ struct wsi_metal_activity;
+ void mtl_fw_read_activity(struct wsi_metal_activity *out);
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index a56b892..5ca7de8 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -1088,6 +1088,31 @@ mtl_fw_set_request(struct mtl_fw_request *request)
+    return outer;
+ }
+ 
++/* Called for two independent, reserved misses only. One extra worker at
++ * most across devices. dispatch_apply may also run both on the caller. */
++bool
++mtl_fw_try_parallel_libraries(void (*build)(void *), void *vertex, void *fragment)
++{
++   static _Atomic bool busy;
++   if (atomic_exchange_explicit(&busy, true, memory_order_relaxed))
++      return false;
++
++   /* Keep the enclosing Vulkan request on either thread, but never read
++    * another thread's TLS counters from a worker. Both jobs finish here. */
++   struct mtl_fw_request request = fw_request ? *fw_request : (struct mtl_fw_request){0};
++   unsigned count = request.compiles ? *request.compiles : 0;
++   request.compiles = NULL;
++   dispatch_apply(2, DISPATCH_APPLY_AUTO, ^(size_t i) {
++      struct mtl_fw_request local = request;
++      local.compiles = &count;
++      struct mtl_fw_request *outer = mtl_fw_set_request(local.start ? &local : NULL);
++      build(i ? fragment : vertex);
++      mtl_fw_set_request(outer);
++   });
++   atomic_store_explicit(&busy, false, memory_order_relaxed);
++   return true;
++}
++
+ #ifndef FW_SLOW_METAL_NS
+ #define FW_SLOW_METAL_NS (100 * NSEC_PER_MSEC)
+ #endif
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_compiler.c b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+index c8535d2..9f5bbe4 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_compiler.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+@@ -36,6 +36,12 @@ mtl_fw_set_request(struct mtl_fw_request *request)
+    return NULL;
+ }
+ 
++bool
++mtl_fw_try_parallel_libraries(void (*build)(void *), void *vertex, void *fragment)
++{
++   return false;
++}
++
+ bool
+ mtl_fw_stats_on(void)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 9683273..83a4645 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -473,6 +473,11 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+       else
+          mtx_destroy(&dev->libraries.lock);
+    }
++   /* Only overlap independent misses on systems without workaround 11.
++    * Reuse the device's compiler; do not create a second one. */
++   const char *parallel = getenv("FW_KK_PARALLEL_LIBRARIES");
++   dev->libraries.parallel = (pdev->settings.disabled_workarounds & BITFIELD64_BIT(11)) &&
++                             (!parallel || strcmp(parallel, "0"));
+    if (cache_info.idle_budget) {
+       simple_mtx_init(&dev->dynamic_ds.lock, mtx_plain);
+       dev->dynamic_ds.enabled = true;
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 76b1a6d..26115fc 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -132,6 +132,8 @@ struct kk_dgc_icb_device {
+ 
+ /* FineWine: exact MSL matches across otherwise different pipelines. */
+ struct kk_library_slot {
++   uint32_t hash;
++   uint64_t age;
+    char *code;
+    mtl_library *library; /* NULL with code set: another thread is building it */
+ };
+@@ -176,6 +178,8 @@ struct kk_device {
+       bool enabled;
+       mtx_t lock;
+       cnd_t ready;
++      uint64_t clock;
++      bool parallel;
+       struct kk_library_slot slots[128];
+    } libraries;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_disk_cache_abi.py b/src/kosmickrisp/vulkan/kk_disk_cache_abi.py
+index 04659cf..339866d 100644
+--- a/src/kosmickrisp/vulkan/kk_disk_cache_abi.py
++++ b/src/kosmickrisp/vulkan/kk_disk_cache_abi.py
+@@ -29,7 +29,14 @@ for pattern in inputs:
+         if path.suffix not in ('.c', '.cpp', '.h', '.py', '.xml', '.json'):
+             continue
+         digest.update(path.relative_to(source).as_posix().encode() + b'\0')
+-        digest.update(hashlib.sha256(path.read_bytes()).digest())
++        file_digest = hashlib.sha256(path.read_bytes()).digest()
++        # 0087 changes only library scheduling after translation. Its exact
++        # kk_shader.c revision produces the same records as 0086. Any other
++        # edit (including to this file's serializer) gets its own digest.
++        if (path == source / 'kosmickrisp/vulkan/kk_shader.c' and
++                file_digest.hex() == '4c2e589fb924bd2515c3fcf8291082839eb0e937c855782d214c3cbb908d8164'):
++            file_digest = bytes.fromhex('49c8181e680c6cc566d65c0c21f412b0be120909848392544268e5b40d8624b2')
++        digest.update(file_digest)
+ 
+ header = f'#define KK_DISK_CACHE_ABI "{digest.hexdigest()}"\n'
+ if not output.exists() or output.read_text() != header:
+diff --git a/src/kosmickrisp/vulkan/kk_shader.c b/src/kosmickrisp/vulkan/kk_shader.c
+index 9797ab0..fa1312f 100644
+--- a/src/kosmickrisp/vulkan/kk_shader.c
++++ b/src/kosmickrisp/vulkan/kk_shader.c
+@@ -1983,61 +1983,142 @@ get_empty_nir(struct kk_device *dev, mesa_shader_stage stage,
+    return nir;
+ }
+ 
+-/* FineWine: distinct pipelines often use exactly the same stage. These three
+- * callers always use the device's MSL version and the same fast-math options.
+- * Keep a small, per-device library cache (at most 32 MiB of source). Only
+- * identical requests wait for a build: a hash collision with an in-flight
+- * build simply bypasses the cache. Never call the compiler under the lock. */
+-static mtl_library *
+-kk_shader_library(struct kk_device *dev, const char *code)
++/* Compute and graphics use the same device MSL version and fast-math
++ * settings. Four ways let linked stages coexist even if their hashes map
++ * to the same set. An occupied slot with no library belongs to its builder. */
++struct kk_library_job {
++   struct kk_device *dev;
++   const char *code;
++   struct kk_library_slot *slot;
++   mtl_library *lib;
++};
++
++/* Never sleep on another builder while we own an unstarted reservation.
++ * In that case finish our first stage and retry the second lookup. */
++static bool
++kk_reserve_library(struct kk_library_job *job, bool wait)
+ {
+-   struct kk_library_slot *slot = NULL;
+-   const size_t size = strlen(code) + 1;
+-   if (dev->libraries.enabled && size <= 256 * 1024) {
+-      uint64_t start = mtl_fw_stat_now();
+-      unsigned i = _mesa_hash_data(code, size) % ARRAY_SIZE(dev->libraries.slots);
+-      slot = &dev->libraries.slots[i];
+-      mtx_lock(&dev->libraries.lock);
+-      while (slot->code && !strcmp(slot->code, code)) {
+-         if (slot->library) {
+-            mtl_library *lib = mtl_retain(slot->library);
+-            mtx_unlock(&dev->libraries.lock);
+-            mtl_fw_stat_add(MTL_FW_STAT_LIBRARY_REUSE, start, 0);
+-            return lib;
++   struct kk_device *dev = job->dev;
++   if (!dev->libraries.enabled)
++      return true;
++   const size_t size = strlen(job->code) + 1;
++   if (size > 256 * 1024)
++      return true; /* Larger sources have their own cache in the bridge. */
++
++   uint64_t start = mtl_fw_stat_now();
++   uint32_t hash = _mesa_hash_data(job->code, size);
++   const unsigned ways = 4;
++   unsigned base = hash % (ARRAY_SIZE(dev->libraries.slots) / ways) * ways;
++   mtx_lock(&dev->libraries.lock);
++   for (;;) {
++      struct kk_library_slot *victim = NULL, *hit = NULL;
++      for (unsigned i = 0; i < ways; i++) {
++         struct kk_library_slot *s = &dev->libraries.slots[base + i];
++         if (s->code && s->hash == hash && !strcmp(s->code, job->code)) {
++            hit = s;
++            break;
+          }
+-         cnd_wait(&dev->libraries.ready, &dev->libraries.lock);
++         if (!s->code || (s->library && (!victim || s->age < victim->age)))
++            victim = s;
+       }
+-      char *copy = (!slot->code || slot->library) ? strdup(code) : NULL;
+-      if (copy) {
+-         struct kk_library_slot old = *slot;
+-         *slot = (struct kk_library_slot){ .code = copy };
++      if (hit) {
++         if (!hit->library) {
++            if (!wait) {
++               mtx_unlock(&dev->libraries.lock);
++               return false;
++            }
++            cnd_wait(&dev->libraries.ready, &dev->libraries.lock);
++            continue;
++         }
++         hit->age = ++dev->libraries.clock;
++         job->lib = mtl_retain(hit->library);
+          mtx_unlock(&dev->libraries.lock);
+-         if (old.library)
+-            mtl_release(old.library);
+-         free(old.code);
+-      } else {
+-         slot = NULL;
++         mtl_fw_stat_add(MTL_FW_STAT_LIBRARY_REUSE, start, 0);
++         return true;
++      }
++      char *copy = victim ? strdup(job->code) : NULL;
++      if (!copy) {
+          mtx_unlock(&dev->libraries.lock);
++         return true; /* All ways busy or out of memory: uncached build. */
+       }
++      struct kk_library_slot old = *victim;
++      *victim = (struct kk_library_slot){ .code = copy, .hash = hash };
++      job->slot = victim;
++      mtx_unlock(&dev->libraries.lock);
++      if (old.library)
++         mtl_release(old.library);
++      free(old.code);
++      return true;
++   }
++}
++
++static void
++kk_publish_library(struct kk_library_job *job)
++{
++   if (!job->slot)
++      return;
++   struct kk_device *dev = job->dev;
++   mtx_lock(&dev->libraries.lock);
++   if (job->lib) {
++      job->slot->library = mtl_retain(job->lib);
++      job->slot->age = ++dev->libraries.clock;
++   } else {
++      free(job->slot->code);
++      *job->slot = (struct kk_library_slot){0};
+    }
++   cnd_broadcast(&dev->libraries.ready);
++   mtx_unlock(&dev->libraries.lock);
++}
+ 
++static void
++kk_build_library(void *arg)
++{
++   struct kk_library_job *job = arg;
++   struct kk_device *dev = job->dev;
+    struct finewine_shader_activity *fw = kk_shader_compile_begin();
+-   mtl_library *lib = mtl_new_library(
+-      dev->mtl_compiler_handle, code, kk_device_physical(dev)->info.msl_version,
++   job->lib = mtl_new_library(
++      dev->mtl_compiler_handle, job->code, kk_device_physical(dev)->info.msl_version,
+       MTL_MATH_MODE_FAST, MTL_MATH_FLOATING_POINT_FUNCTIONS_FAST);
+    kk_shader_compile_end(fw);
+-   if (slot) {
+-      mtx_lock(&dev->libraries.lock);
+-      if (lib) {
+-         slot->library = mtl_retain(lib);
+-      } else {
+-         free(slot->code);
+-         slot->code = NULL;
++   kk_publish_library(job);
++}
++
++static mtl_library *
++kk_shader_library(struct kk_device *dev, const char *code)
++{
++   struct kk_library_job job = { .dev = dev, .code = code };
++   kk_reserve_library(&job, true);
++   if (!job.lib)
++      kk_build_library(&job);
++   return job.lib;
++}
++
++static VkResult
++kk_graphics_libraries(struct kk_device *dev, const char *vertex, const char *fragment,
++                      struct kk_pipeline_handles *pipe)
++{
++   struct kk_library_job vs = { .dev = dev, .code = vertex };
++   struct kk_library_job fs = { .dev = dev, .code = fragment };
++   kk_reserve_library(&vs, true);
++   /* A hit, bypass, or meta request stays entirely on the caller. Only
++    * reserve the second stage early if we can overlap two real misses. */
++   bool prepared = vs.slot && dev->libraries.parallel && !vk_meta_pipeline_depth &&
++                   kk_reserve_library(&fs, false);
++   if (!fs.slot || !mtl_fw_try_parallel_libraries(kk_build_library, &vs, &fs)) {
++      if (!vs.lib)
++         kk_build_library(&vs);
++      if (!vs.lib) {
++         kk_publish_library(&fs); /* Cancel an unstarted reservation. */
++      } else if (!prepared) {
++         fs.lib = kk_shader_library(dev, fragment);
++      } else if (!fs.lib) {
++         kk_build_library(&fs);
+       }
+-      cnd_broadcast(&dev->libraries.ready);
+-      mtx_unlock(&dev->libraries.lock);
+    }
+-   return lib;
++   /* kk_shader_destroy owns either successful stage even on partial failure. */
++   pipe->gfx.vertex_library = vs.lib;
++   pipe->gfx.fragment_library = fs.lib;
++   return vs.lib && fs.lib ? VK_SUCCESS : VK_ERROR_INVALID_SHADER_NV;
+ }
+ 
+ static VkResult
+@@ -2414,26 +2495,19 @@ kk_compile_graphics_pipeline(struct kk_device *device, struct kk_shader *vs)
+    }
+ 
+    const struct msl_compile_data *vs_data = &vs->msl_data[vs_stage];
+-   char *unpacked;
+-   const char *code = kk_msl_text(vs_data, &unpacked);
+-   if (code == NULL)
+-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   pipe->gfx.vertex_library = kk_shader_library(device, code);
+-   free(unpacked);
+-   if (pipe->gfx.vertex_library == NULL)
+-      return VK_ERROR_INVALID_SHADER_NV;
++   const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
++   char *vs_text, *fs_text;
++   const char *vertex = kk_msl_text(vs_data, &vs_text);
++   const char *fragment = kk_msl_text(fs_data, &fs_text);
++   result = vertex && fragment ? kk_graphics_libraries(device, vertex, fragment, pipe)
++                               : VK_ERROR_OUT_OF_HOST_MEMORY;
++   free(vs_text);
++   free(fs_text);
++   if (result != VK_SUCCESS)
++      return result;
+ 
+    pipe->gfx.vertex_function = mtl_new_library_function_descriptor(
+       pipe->gfx.vertex_library, vs_data->entrypoint_name);
+-
+-   const struct msl_compile_data *fs_data = &vs->msl_data[MESA_SHADER_FRAGMENT];
+-   code = kk_msl_text(fs_data, &unpacked);
+-   if (code == NULL)
+-      return VK_ERROR_OUT_OF_HOST_MEMORY;
+-   pipe->gfx.fragment_library = kk_shader_library(device, code);
+-   free(unpacked);
+-   if (pipe->gfx.fragment_library == NULL)
+-      return VK_ERROR_INVALID_SHADER_NV;
+    pipe->gfx.fragment_function = mtl_new_library_function_descriptor(
+       pipe->gfx.fragment_library, fs_data->entrypoint_name);
+ 

@@ -119,6 +119,54 @@ final class ShaderPreparationTests: XCTestCase {
         let old = ShaderRecipeStore.Setting(cacheFolder: "org.finewine.program/com.apple.metal")
         XCTAssertEqual(ShaderPreparer.paths(for: old, prefix: prefix, userCache: cache).resource, nil, "lists from before: own paths")
     }
+
+    func testParallelRecipesShareTheSameLibraryBuildWithoutSerializingOtherLibraries() {
+        let libraries = ShaderReplayLibraries<String>()
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let waiting = DispatchSemaphore(value: 0)
+        let otherFinished = DispatchSemaphore(value: 0)
+        let workers = DispatchGroup()
+        let queue = DispatchQueue(label: "shader replay test", attributes: .concurrent)
+
+        queue.async(group: workers) {
+            let result = libraries.library(for: "sky") {
+                started.signal()
+                XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+                return "sky library"
+            }
+            XCTAssertEqual(result, "sky library")
+        }
+        XCTAssertEqual(started.wait(timeout: .now() + 5), .success)
+        queue.async(group: workers) {
+            waiting.signal()
+            let result = libraries.library(for: "sky") {
+                XCTFail("a pipeline asked to build the same library again")
+                return nil
+            }
+            XCTAssertEqual(result, "sky library")
+        }
+        XCTAssertEqual(waiting.wait(timeout: .now() + 5), .success)
+        queue.async(group: workers) {
+            XCTAssertEqual(libraries.library(for: "terrain") { "terrain library" }, "terrain library")
+            otherFinished.signal()
+        }
+        XCTAssertEqual(otherFinished.wait(timeout: .now() + 5), .success, "another key builds before sky finishes")
+        release.signal()
+        XCTAssertEqual(workers.wait(timeout: .now() + 5), .success)
+    }
+
+    func testAFailedLibraryBuildIsRetriedOnlyInAnotherReplay() {
+        let libraries = ShaderReplayLibraries<String>()
+        XCTAssertNil(libraries.library(for: "sky") { nil })
+        XCTAssertNil(libraries.library(for: "sky") {
+            XCTFail("a pipeline retried a failed library in the same replay")
+            return "sky library"
+        })
+        let nextReplay = ShaderReplayLibraries<String>()
+        XCTAssertEqual(nextReplay.library(for: "sky") { "sky library" }, "sky library")
+    }
+
     // Lists come from other Macs through iCloud and from other runtime builds: a colour
     // attachment index Metal does not have must skip that pipeline, not stop the app.
     func testARecipeWithAnAttachmentMetalLacksIsSkipped() throws {

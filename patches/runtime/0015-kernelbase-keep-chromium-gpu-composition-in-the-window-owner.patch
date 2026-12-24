@@ -1,13 +1,12 @@
-kernelbase: keep Chromium-based programs' drawing in their main process, in software
+kernelbase: keep Chromium GPU composition in the window owner
 
-Launchers built on CEF or Electron draw from a GPU process into the main process's window.
-DXMT cannot present into another process's window, and the Mac driver cannot paint one with
-GDI from another process either, so the window stays blank. A process that has Chromium in it
-(libcef.dll loaded; or ffmpeg.dll imported with Chromium's resources beside the program) gets
---in-process-gpu --disable-gpu --disable-gpu-compositing added to its own command line, unless
-it is one of Chromium's child processes. It is done inside the process: adding the switches
-when a program is started hits every program in the folder (a launcher's 7z.exe failed on
-them). FINEWINE_CHROMIUM_FLAGS names other switches, or "none".
+DXMT cannot present to a window owned by a different process. Use the in-process GPU
+and HWND presentation instead of Windows DirectComposition. Do not turn off GPU
+compositing or force SwiftShader. Detect CEF, Electron and NW.js inside the process,
+not by game name. FINEWINE_CHROMIUM_FLAGS replaces the defaults; none adds nothing.
+
+Tests: tests/runtime/chromium.c, command-line-additions.c and cmdline.c. Also try a
+frameless Electron window and check the ANGLE renderer and the actual presentation.
 
 diff --git a/dlls/kernelbase/kernelbase.h b/dlls/kernelbase/kernelbase.h
 index e46ca0f6..c501ba5e 100644
@@ -45,33 +44,15 @@ index 8c37e5da..ec3187bd 100644
          init_console();
      }
      return TRUE;
-diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
-index 22ca5bac..1ac6d50e 100644
 --- a/dlls/kernelbase/process.c
 +++ b/dlls/kernelbase/process.c
-@@ -1339,6 +1339,67 @@ void init_startup_info( RTL_USER_PROCESS_PARAMETERS *params )
+@@ -1339,6 +1360,64 @@
  }
  
  
-+/* FineWine: launchers built on Chromium (CEF, Electron) draw their window from a separate
-+ * "GPU process", into a window that belongs to the main process. That cannot work here in
-+ * either of Chromium's modes:
-+ *   - with Direct3D, DXMT cannot present into another process's window ("cross-process
-+ *     swapchain not supported"), nor attach to the child window Chromium makes for it;
-+ *   - in software, the GPU process paints the main process's window with GDI, and the Mac
-+ *     driver cannot paint a window from a process that does not own it.
-+ * The window stays blank. So Chromium is asked for both things that avoid it: to do that work
-+ * inside the main process (--in-process-gpu) and to draw in software (--disable-gpu,
-+ * --disable-gpu-compositing). A launcher's pages do not need more. The main process passes
-+ * what is needed on to the processes it starts.
-+ *
-+ * The switches are added to this process's own command line, once Chromium is in it: when
-+ * libcef.dll has been loaded, or for Electron when the program imports ffmpeg.dll and has
-+ * Chromium's resources beside it. Chromium reads the command line when it is initialised,
-+ * which is later. Chromium's own child processes (started with --type=) are left alone.
-+ * It must be done here and not by whoever starts the program: other programs live in the same
-+ * folder (the launcher's 7z.exe, updaters, crash reporters) and choke on the switches.
-+ * FINEWINE_CHROMIUM_FLAGS names other switches to add, or "none". */
++/* DXMT cannot present into another process's window. Keep Chromium's GPU work in the
++ * window owner and use its HWND swap chain instead of a DirectComposition visual tree.
++ * Detect the engine in the process: updaters beside it may reject Chromium switches. */
 +void finewine_check_chromium(void)
 +{
 +    static LONG done;
@@ -87,18 +68,31 @@ index 22ca5bac..1ac6d50e 100644
 +     * disappear, so chrome_elf.dll, which would catch them, is deliberately not looked for. */
 +    if (!GetModuleHandleW( L"libcef.dll" ))
 +    {
-+        if (!GetModuleHandleW( L"ffmpeg.dll" )) return;
++        BOOL nw = !!GetModuleHandleW( L"nw.dll" );
++
++        /* New Electron builds export Node's registration function but no longer import ffmpeg. */
++        if (!nw && !GetModuleHandleW( L"ffmpeg.dll" ) &&
++            !GetProcAddress( GetModuleHandleW( NULL ), "napi_module_register" )) return;
 +        len = GetModuleFileNameW( NULL, path, ARRAY_SIZE(path) );
-+        if (!len || len + 32 >= ARRAY_SIZE(path) || !(end = wcsrchr( path, '\\' ))) return;
-+        wcscpy( end + 1, L"chrome_100_percent.pak" );
++        if (!len || len >= ARRAY_SIZE(path) || !(end = wcsrchr( path, '\\' ))) return;
++        if (end + 1 - path + ARRAY_SIZE(L"chrome_100_percent.pak") > ARRAY_SIZE(path)) return;
++        wcscpy( end + 1, nw ? L"nw_100_percent.pak" : L"chrome_100_percent.pak" );
 +        if (GetFileAttributesW( path ) == INVALID_FILE_ATTRIBUTES) return;
 +    }
 +    if (InterlockedExchange( &done, 1 )) return;
 +
-+    if (wcsstr( command_lineW, L"--type=" ) || wcsstr( command_lineW, L"--disable-gpu-compositing" )) return;
++    if (wcsstr( command_lineW, L"--type=" )) return;
 +    len = GetEnvironmentVariableW( L"FINEWINE_CHROMIUM_FLAGS", flags, ARRAY_SIZE(flags) );
-+    if (!len || len >= ARRAY_SIZE(flags)) wcscpy( flags, L"--in-process-gpu --disable-gpu --disable-gpu-compositing" );
-+    if (!wcsicmp( flags, L"none" )) return;
++    if (!len || len >= ARRAY_SIZE(flags))
++    {
++        BOOL in_process = !!wcsstr( command_lineW, L"--in-process-gpu" );
++        BOOL direct_off = !!wcsstr( command_lineW, L"--disable-direct-composition" );
++
++        if (in_process && direct_off) return;
++        wcscpy( flags, in_process ? L"--disable-direct-composition" : direct_off ? L"--in-process-gpu" :
++                 L"--in-process-gpu --disable-direct-composition" );
++    }
++    else if (!wcsicmp( flags, L"none" )) return;
 +
 +    len = wcslen( command_lineW ) + wcslen( flags ) + 2;
 +    if (!(line = RtlAllocateHeap( GetProcessHeap(), 0, len * sizeof(WCHAR) ))) return;

@@ -1,0 +1,190 @@
+kosmickrisp: keep simultaneous command allocator expiry off the recording path
+
+0077 only admits a single release every 100 ms, even for objects that are
+already expired. A sweep of eight 18.6 MiB heaps can then spend tens of ms
+releasing the rest synchronously. Keep the rate limit for discretionary
+trims and serialize mandatory releases on a bounded per-device queue. Fall
+back to the existing synchronous policy if the budget or allocation fails.
+The opt-in and recent paging gate remain unchanged.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index 173b601..41340ca 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -11,6 +11,7 @@
+ #include "kk_device.h"
+ #ifdef __APPLE__
+ #include <dispatch/dispatch.h>
++#include <stdlib.h>
+ #endif
+ #include "kk_entrypoints.h"
+ #include "kk_physical_device.h"
+@@ -180,12 +181,30 @@ kk_cmd_pool_sweep_uploads(struct kk_cmd_pool *pool)
+    pool->idle_bos = pool->num_free_bos;
+ }
+ 
+-/* Transfer only the pool's owned Metal reference. No worker access to
+- * the pool, its hash table or even the device. One release at a time,
+- * separated by at least 100 ms across pools. A missed slot never waits. */
++/* Detached jobs do not touch the pool. The device drains its group
++ * before freeing the pending counter. Charge at least 8 MiB per job,
++ * bounding both the retained heaps and the number of dispatches. */
++#ifdef __APPLE__
++struct kk_trim_job {
++   mtl_command_allocator *allocator;
++   uint64_t *pending;
++   uint64_t charge;
++};
++
++static void
++kk_cmd_pool_finish_trim(void *data)
++{
++   struct kk_trim_job *job = data;
++   mtl_release(job->allocator);
++   p_atomic_add(job->pending, -job->charge);
++   free(job);
++}
++#endif
++
+ static bool
+ kk_cmd_pool_defer_release(struct kk_cmd_pool *pool,
+-                          mtl_command_allocator *allocator, int64_t now_ns)
++                          mtl_command_allocator *allocator, int64_t now_ns,
++                          uint64_t size_B, bool expired)
+ {
+ #ifdef __APPLE__
+    struct kk_device *dev = kk_cmd_pool_device(pool);
+@@ -198,22 +217,43 @@ kk_cmd_pool_defer_release(struct kk_cmd_pool *pool,
+          return false;
+    }
+ 
+-   /* Reserve admission through enqueue even if this thread is descheduled. */
+-   static int64_t last_ns;
+-   int64_t prev = p_atomic_read(&last_ns);
+-   if (now_ns - prev < 100000000ll ||
+-       p_atomic_cmpxchg(&last_ns, prev, INT64_MAX) != prev)
++   /* Only optional evictions are rate limited. Already-expired heaps
++    * must go anyway: serialize disposal instead of making the recording
++    * thread release every heap that missed the first handoff. */
++   const uint64_t charge = MAX2(size_B, 8ull << 20);
++   const uint64_t limit = 256ull << 20;
++   uint64_t pending = p_atomic_read(&dev->trim_pending_B);
++   if (charge > limit || pending > limit - charge)
+       return false;
+-   bool idle = !dispatch_group_wait(group, DISPATCH_TIME_NOW);
+-   if (idle) {
+-      _mesa_hash_table_remove_key(pool->metal.allocator_birth, allocator);
+-      dispatch_group_async_f(group, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+-                             allocator, mtl_release);
++   if (!expired) {
++      static int64_t last_ns;
++      int64_t prev = p_atomic_read(&last_ns);
++      if (pending || now_ns - prev < 100000000ll ||
++          p_atomic_cmpxchg(&last_ns, prev, now_ns) != prev)
++         return false;
+    }
+-   p_atomic_set(&last_ns, os_time_get_nano());
+-   return idle;
+-#endif
++   struct kk_trim_job *job = malloc(sizeof(*job));
++   if (!job)
++      return false;
++   for (;;) {
++      uint64_t old = p_atomic_cmpxchg(&dev->trim_pending_B, pending,
++                                     pending + charge);
++      if (old == pending)
++         break;
++      if (!expired || old > limit - charge) {
++         free(job);
++         return false;
++      }
++      pending = old;
++   }
++   *job = (struct kk_trim_job){allocator, &dev->trim_pending_B, charge};
++   _mesa_hash_table_remove_key(pool->metal.allocator_birth, allocator);
++   dispatch_group_async_f(group, (dispatch_queue_t)dev->trim_queue, job,
++                          kk_cmd_pool_finish_trim);
++   return true;
++#else
+    return false;
++#endif
+ }
+ 
+ /* Releases pooled allocators that are big and old. Pooled ones are idle, so
+@@ -245,8 +285,7 @@ kk_cmd_pool_sweep_allocators(struct kk_cmd_pool *pool, int64_t now_ns)
+          kk_cmd_pool_allocator_age_ns(pool, list[i], now_ns);
+       if (kk_cmd_pool_allocator_expired(pool, size_B, age_ns)) {
+          kk_cmd_pool_log_release(pool, size_B, age_ns);
+-         if (size_B > (256ull << 20) ||
+-             !kk_cmd_pool_defer_release(pool, list[i], now_ns))
++         if (!kk_cmd_pool_defer_release(pool, list[i], now_ns, size_B, true))
+             kk_cmd_pool_release_allocator(pool, list[i]);
+          expired = true;
+       } else {
+@@ -259,7 +298,7 @@ kk_cmd_pool_sweep_allocators(struct kk_cmd_pool *pool, int64_t now_ns)
+       }
+    }
+    if (!expired && victim < kept &&
+-       kk_cmd_pool_defer_release(pool, list[victim], now_ns)) {
++       kk_cmd_pool_defer_release(pool, list[victim], now_ns, largest, false)) {
+       if (unlikely(pool->metal.log_allocators))
+          mesa_logi("FineWine: trimming idle command allocator, %.1f MB",
+                    largest / 1048576.0);
+@@ -296,8 +335,8 @@ kk_cmd_pool_return_allocator(struct kk_cmd_pool *pool,
+        * be reused from the start. */
+       mtl_command_allocator_reset(allocator);
+       util_dynarray_append(&pool->metal.free_allocators, allocator);
+-   } else if (!expired || size_B > (256ull << 20) ||
+-              !kk_cmd_pool_defer_release(pool, allocator, now_ns)) {
++   } else if (!expired ||
++              !kk_cmd_pool_defer_release(pool, allocator, now_ns, size_B, true)) {
+       kk_cmd_pool_release_allocator(pool, allocator);
+    }
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 7eed532..9683273 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -481,8 +481,13 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+ #ifdef __APPLE__
+    const char *trim = getenv("FW_KK_TRIM_IDLE_ALLOCATORS");
+    dev->trim_pressure_only = trim && !strcmp(trim, "pressure");
+-   if (dev->trim_pressure_only || (trim && !strcmp(trim, "1")))
+-      dev->trim_group = dispatch_group_create();
++   if (dev->trim_pressure_only || (trim && !strcmp(trim, "1"))) {
++      dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
++         DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
++      dev->trim_queue = dispatch_queue_create("FineWine idle allocators", attr);
++      if (dev->trim_queue)
++         dev->trim_group = dispatch_group_create();
++   }
+ #endif
+    kk_fw_hang_device_init(dev);
+    *pDevice = kk_device_to_handle(dev);
+@@ -631,8 +636,11 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    if (dev->trim_group) {
+       dispatch_group_t group = dev->trim_group;
+       dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
++      assert(p_atomic_read(&dev->trim_pending_B) == 0);
+       dispatch_release(group);
+    }
++   if (dev->trim_queue)
++      dispatch_release((dispatch_queue_t)dev->trim_queue);
+ #endif
+ 
+    /* FineWine: MetalFX, after the queue has finished its work */
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+index 65cbefd..76b1a6d 100644
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -159,6 +159,8 @@ struct kk_device {
+ 
+    /* Optional Metal release group, drained after the queue pool. */
+    void *trim_group;
++   void *trim_queue;
++   uint64_t trim_pending_B; /* atomic, charged through completion */
+    bool trim_pressure_only;
+    int64_t trim_pressure_ns; /* monotonic time of last submission under pressure */
+ 

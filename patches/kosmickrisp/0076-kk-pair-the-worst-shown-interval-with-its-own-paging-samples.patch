@@ -1,0 +1,107 @@
+kk: match the longest displayed interval to its own measurements
+
+Independent maxima for preparation and display need not be the same
+frame. With FW_KK_COMPILE_STATS=1 and a shown interval above 100 ms,
+report the worst interval's own preparation gap, latency, acquire,
+callback-time task counters, and compiler/GPU observations. Do not log per frame or under the lock.
+Unavailable durations use -1 and invalid VM counts are flagged.
+
+Run frame-stats.c with invalid, late and valid samples. Compare shown
+intervals over the same route; events are correlations, not causes.
+
+Generated-by: LLM
+
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index a9aab67..f3128c1 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -1299,6 +1299,15 @@ wsi_metal_present_info_complete(struct wsi_metal_present_info *present_info,
+                 report.slow_vm_pairs, report.swapped, report.vm_pairs,
+                 (unsigned long long)report.slow_decompressions,
+                 (unsigned long long)report.decompressions);
++      if (report.severe) {
++         const struct wsi_metal_worst *w = &report.worst;
++         mesa_logi("FineWine worst shown: ms=%.2f prepare_gap=%.2f to_show=%.2f "
++                   "acquire=%.2f vm_valid=%u swapin_delta=%llu decompressions=%u "
++                   "compiler=%u gpu_commit=%u",
++                   report.max_ms, w->gap_ms, w->to_show_ms, w->acquire_ms,
++                   (unsigned)w->vm_valid, (unsigned long long)w->swapins,
++                   w->decompressions, (unsigned)w->compiler, (unsigned)w->gpu);
++      }
+    }
+ }
+ 
+diff --git a/src/vulkan/wsi/wsi_metal_frame_stats.h b/src/vulkan/wsi/wsi_metal_frame_stats.h
+index 87079e7..dc74ec3 100644
+--- a/src/vulkan/wsi/wsi_metal_frame_stats.h
++++ b/src/vulkan/wsi/wsi_metal_frame_stats.h
+@@ -81,7 +81,18 @@ wsi_metal_pressure_tick(struct wsi_metal_pressure *s, double shown,
+    s->pages = s->samples = s->swapped = s->slow = 0;
+ }
+ 
++/* One matched interval, not independent maxima from the reporting window.
++ * Negative durations mean unavailable; VM deltas are task-wide and sampled
++ * in callbacks, not attribution of time spent waiting for faults. */
++struct wsi_metal_worst {
++   double gap_ms, to_show_ms, acquire_ms;
++   uint64_t swapins;
++   uint32_t decompressions;
++   bool vm_valid, compiler, gpu;
++};
++
+ struct wsi_metal_report {
++   struct wsi_metal_worst worst;
+    uint32_t intervals, p99_ms, slow, severe, builds, only_hits, waits;
+    double seconds, max_ms;
+    uint32_t severe_builds, measured, late, growing, acquired, gpu;
+@@ -120,14 +131,23 @@ wsi_metal_frame_tick(struct wsi_metal_frame_stats *s, double shown, bool hidden,
+    double ms = dt * 1000.0;
+    r->intervals++;
+    r->seconds += dt;
+-   if (ms > r->max_ms)
++   const bool worst = ms > r->max_ms;
++   if (worst) {
+       r->max_ms = ms;
++      r->worst = (struct wsi_metal_worst){ .gap_ms = -1, .to_show_ms = -1,
++                                          .acquire_ms = now.acquire_ms };
++   }
+    s->bins[ms >= 1000.0 ? 1000 : (unsigned)(ms + 0.5)]++;
+    bool slow = ms > 50.0005;
+    if (prev.vm_valid && now.vm_valid && now.swapins >= prev.swapins) {
+       /* The task's decompression counter is a wrapping integer_t. */
+       uint32_t pages = now.decompressions - prev.decompressions;
+       bool swapped = now.swapins != prev.swapins;
++      if (worst) {
++         r->worst.vm_valid = true;
++         r->worst.swapins = now.swapins - prev.swapins;
++         r->worst.decompressions = pages;
++      }
+       r->vm_pairs++;
+       r->swapped += swapped;
+       r->decompressions += pages;
+@@ -140,7 +160,13 @@ wsi_metal_frame_tick(struct wsi_metal_frame_stats *s, double shown, bool hidden,
+    if (slow) {
+       r->slow++;
+       r->severe += ms > 100.0005;
+-      if (prev.active || now.active || now.pipelines != prev.pipelines || now.libraries != prev.libraries) {
++      bool compiler = prev.active || now.active || now.pipelines != prev.pipelines ||
++                      now.libraries != prev.libraries;
++      if (worst) {
++         r->worst.compiler = compiler;
++         r->worst.gpu = now.slow_gpu != prev.slow_gpu;
++      }
++      if (compiler) {
+          r->builds++;
+          r->severe_builds += ms > 100.0005;
+       } else if (now.hits != prev.hits)
+@@ -157,6 +183,10 @@ wsi_metal_frame_tick(struct wsi_metal_frame_stats *s, double shown, bool hidden,
+           now.prepared > prev.prepared && now.prepared <= shown) {
+          double gap = (now.prepared - prev.prepared) * 1000.0;
+          double to_show = (shown - now.prepared) * 1000.0;
++         if (worst) {
++            r->worst.gap_ms = gap;
++            r->worst.to_show_ms = to_show;
++         }
+          r->measured++;
+          r->late += gap > 50.0005;
+          r->growing += ms - gap >= 16.0;

@@ -1,0 +1,90 @@
+kk: shed only cold upload buffers at the existing allocator sweep
+
+After a streaming burst, even the untouched tail of a pool remains in
+the device residency set. Use the minimum free count between sweeps to
+identify the continuously unused suffix. Keep four spare heaps. Retire
+at most two 128 KiB heaps per pool per second via normal BO destruction.
+No timer, global pool traversal, pending BO release or work on a callback
+outside the existing externally synchronized pool operations.
+
+Run run-submit-reuse.sh for low-water, overflow, burst and trim cases.
+Check pool-upload.c and trim-upload.c on a real device.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index 4d7226e..b070663 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -59,6 +59,7 @@ kk_cmd_pool_destroy_bos(struct kk_cmd_pool *pool)
+ 
+    list_inithead(&pool->free_bos);
+    pool->num_free_bos = 0;
++   pool->idle_bos = 0;
+ }
+ 
+ VkResult
+@@ -67,7 +68,8 @@ kk_cmd_pool_alloc_bo(struct kk_cmd_pool *pool, struct kk_cmd_bo **bo_out)
+    struct kk_cmd_bo *bo = NULL;
+    if (!list_is_empty(&pool->free_bos)) {
+       bo = list_first_entry(&pool->free_bos, struct kk_cmd_bo, link);
+-      pool->num_free_bos--;
++      if (--pool->num_free_bos < pool->idle_bos)
++         pool->idle_bos = pool->num_free_bos;
+    }
+ 
+    if (bo) {
+@@ -154,6 +156,24 @@ kk_cmd_pool_get_allocator(struct kk_cmd_pool *pool)
+    return allocator;
+ }
+ 
++/* 0073 takes and returns BOs at the front. The low-water count is
++ * therefore a suffix that stayed idle for the entire sweep interval.
++ * Keep four spare, and release at most two per sweep rather than
++ * making the first small frame pay for destroying the whole burst. */
++static void
++kk_cmd_pool_sweep_uploads(struct kk_cmd_pool *pool)
++{
++   for (unsigned i = 0; i < 2 && pool->idle_bos > 4; ++i) {
++      struct kk_cmd_bo *bo =
++         list_last_entry(&pool->free_bos, struct kk_cmd_bo, link);
++      list_del(&bo->link);
++      pool->num_free_bos--;
++      pool->idle_bos--;
++      kk_cmd_bo_destroy(pool, bo);
++   }
++   pool->idle_bos = pool->num_free_bos;
++}
++
+ /* Releases pooled allocators that are big and old. Pooled ones are idle, so
+  * this is what frees memory a pool no longer records with. At most once a
+  * second. */
+@@ -163,6 +183,7 @@ kk_cmd_pool_sweep_allocators(struct kk_cmd_pool *pool, int64_t now_ns)
+    if (now_ns - pool->metal.last_sweep_ns < 1000000000ll)
+       return;
+    pool->metal.last_sweep_ns = now_ns;
++   kk_cmd_pool_sweep_uploads(pool);
+ 
+    unsigned count = util_dynarray_num_elements(&pool->metal.free_allocators,
+                                                mtl_command_allocator *);
+@@ -279,6 +300,7 @@ kk_CreateCommandPool(VkDevice _device,
+    /* vk_command_pool_init only clears the embedded vk_command_pool. */
+    list_inithead(&pool->free_bos);
+    pool->num_free_bos = 0;
++   pool->idle_bos = 0;
+ 
+    *pCmdPool = kk_cmd_pool_to_handle(pool);
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.h b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+index ffa9d99..bde0424 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+@@ -49,6 +49,8 @@ struct kk_cmd_pool {
+    /** List of kk_cmd_bo */
+    struct list_head free_bos;
+    uint32_t num_free_bos;
++   /* Lowest number of free uploads since the last allocator sweep. */
++   uint32_t idle_bos;
+ 
+    struct {
+       struct util_dynarray free_allocators;

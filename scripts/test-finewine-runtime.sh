@@ -38,6 +38,8 @@
 #      (tests/runtime/cjk.c); "Lucida Console" is a fixed-pitch Mac font (lucida-console.c)
 #      and a Chinese console fits Latin and full-width text into columns (console-cells.c)
 #   6b. gives the Dock a program's largest icon, drawn as a Mac app icon (tests/runtime/app-icon.c)
+#   6b2. publishes a complete initial display mode and a Retina work area on cold start
+#      (tests/runtime/retina-start.c)
 #   6c. with FINEWINE_TEST_ACTIVATE=1 (it switches apps three times): switching to a program does
 #      not make Wine read the displays again when they have not changed (tests/runtime/idle-window.c)
 #   6d. with KosmicKrisp in the runtime and on macOS 26 or later: a Vulkan device and a window
@@ -51,7 +53,8 @@
 #      d3d12-dxil-draw.c, d3d12-minmax.c, d3d12-execute-indirect.c, streamline-gates.c,
 #      swapchain-churn.c and the tests of 5)
 #   6e. shows an overlay while shaders compile: the counter's protocol; what MoltenVK and
-#      KosmicKrisp count (tests/moltenvk/shader-activity.c); the overlay over ARM64, x64 and 32-bit
+#      KosmicKrisp count, and KosmicKrisp shader reuse under contention and eviction
+#      (tests/moltenvk/shader-activity.c); the overlay over ARM64, x64 and 32-bit
 #      windows with injected compiles, its macOS 15 material, none for a console program, on screen
 #      over a window partly past the screen's edge
 #      (tests/runtime/shader-overlay.c, shader-overlay-driver.m, shader-activity-protocol.c); and with
@@ -66,7 +69,8 @@
 #      mac-dialogs.c)
 #   6i. with FINEWINE_LIVE_CONTROLS=1, shows push buttons, check boxes, radio buttons and progress
 #      bars as live AppKit controls, and only then (tests/runtime/mac-look.c)
-#   7. boots a second prefix with MSync on and exercises shared waits, timeouts and abandonment
+#   7. boots a second prefix with MSync on and exercises shared waits, timeouts, abandonment
+#      and threadpool timer rearming, expiry and cancellation
 # Wine writes .update-timestamp as soon as a prefix is set up; the registry files only appear
 # when its server exits, so they are not a usable marker. Some checks show a small window for a few
 # seconds (it never takes the focus); no dialogs are shown. Exit status is 0 only if every check passes.
@@ -264,6 +268,12 @@ else
   fi
   # Reuse private and mapped code addresses, and enforce the permissions seen by the guest.
   if "$MINGW" -O1 -o "$WORK/code-remap.exe" "$REPO/tests/runtime/code-remap.c" >"$WORK/code-remap-build.log" 2>&1; then
+    out="$("$RT/bin/wine" "$WORK/code-remap.exe" --checked-reads </dev/null 2>"$WORK/checked-reads.log" | tr -d '\r' | tail -n 1)"
+    if [ "$out" = "checked-reads: ok" ]; then
+      pass "x64: checked mixed reads enforce widths, page rights and copy-out fault recovery"
+    else
+      fail "x64 checked mixed reads: $out"; tail -n 3 "$WORK/checked-reads.log"
+    fi
     for smc in default full; do
       log="$WORK/code-remap-$smc.log"
       out="$(if [ "$smc" = full ]; then export FEX_SMCCHECKS=full; fi
@@ -481,6 +491,18 @@ else
   else
     fail "could not build tests/runtime/compat-switches.c"; tail -n 3 "$WORK/compat-build.log"
   fi
+  for arch in aarch64 x86_64 i686; do
+    cc="$REPO/build/llvm-mingw/bin/$arch-w64-mingw32-clang"
+    if [ "$arch" = i686 ] && [ ! -x "$cc" ]; then continue; fi
+    exe="$WORK/heap-lfh-$arch.exe"
+    if "$cc" -O1 -o "$exe" "$REPO/tests/runtime/heap-lfh.c" >"$WORK/heap-lfh.log" 2>&1 \
+       && (unset WINE_HEAP_DELAY_FREE; "$RT/bin/wine" "$exe") </dev/null >>"$WORK/heap-lfh.log" 2>&1 \
+       && WINE_HEAP_DELAY_FREE=1 "$RT/bin/wine" "$exe" </dev/null >>"$WORK/heap-lfh.log" 2>&1; then
+      pass "$arch: LFH groups stay separate from ordinary blocks; fixed and delayed heaps validate"
+    else
+      fail "$arch: heap isolation and teardown"; tail -n 6 "$WORK/heap-lfh.log"
+    fi
+  done
   # The single-game cases from Proton's Wine (runtime patch 0059) apply to their game and to
   # nothing else: one of them, GDI+'s measure of a lone line break, with its Steam id and without.
   if "$MINGW" -O1 -o "$WORK/game-cases.exe" "$REPO/tests/runtime/game-cases.c" -lgdiplus -lgdi32 >"$WORK/game-cases-build.log" 2>&1; then
@@ -507,9 +529,8 @@ else
   else
     fail "could not build tests/runtime/connectivity-throttle.c"; tail -n 3 "$WORK/connectivity-build.log"
   fi
-  # Proton's command-line switches for named Chromium programs (runtime patch 0120): a copy of the
-  # test as "8Bit Fiesta Steam\nw.exe" gets --disable_direct_composition=1 on both CreateProcess
-  # paths, a plain nw.exe does not.
+  # WebView2 on ARM64 still needs its startup switch on both CreateProcess paths. Graphics
+  # switches depend on the engine loaded in the child, never on the game's path.
   if "$MINGW" -O1 -municode -o "$WORK/cmdline-additions-x64.exe" "$REPO/tests/runtime/command-line-additions.c" >"$WORK/cmdline-additions-build.log" 2>&1 \
      && "$MINGWA_CS" -O1 -municode -o "$WORK/cmdline-additions-arm64.exe" "$REPO/tests/runtime/command-line-additions.c" >>"$WORK/cmdline-additions-build.log" 2>&1; then
     bad=""
@@ -517,7 +538,7 @@ else
       got="$("$RT/bin/wine" "$WORK/cmdline-additions-$arch.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
       [ "$got" = "cmdline-additions: named=1 cmdline=1 other=0" ] || bad="$bad $arch: '$got';"
     done
-    if [ -z "$bad" ]; then pass "Proton's command-line switches reach a named program on both CreateProcess paths and no other (ARM64, x64)"
+    if [ -z "$bad" ]; then pass "WebView2 startup on both CreateProcess paths, no graphics switches by game name (ARM64, x64)"
     else fail "command-line additions:$bad"; fi
   else
     fail "could not build tests/runtime/command-line-additions.c"; tail -n 3 "$WORK/cmdline-additions-build.log"
@@ -1005,11 +1026,22 @@ else
      && "$MINGW" -O1 -municode -o "$WORK/cef/start.exe" "$REPO/tests/runtime/start-and-wait.c" >>"$WORK/cef-build.log" 2>&1; then
     "$RT/bin/wine" "$WORK/cef/start.exe" vc_redist.x64.exe </dev/null >/dev/null 2>&1 || true
     got="$(cat "$WORK/cef/cmdline.txt" 2>/dev/null || true)"
-    case "$got" in *"--disable-gpu"*|*"--in-process-gpu"*|"") fail "a plain program in a Chromium folder was started with: ${got:-nothing (it did not run)}" ;;
+    case "$got" in *"--disable-gpu"*|*"--in-process-gpu"*|*"--disable-direct-composition"*|"") fail "a plain program in a Chromium folder was started with: ${got:-nothing (it did not run)}" ;;
       *"/install /quiet /norestart"*) pass "a program that only shares a folder with Chromium keeps the command line it was given" ;;
       *) fail "unexpected command line: $got" ;; esac
   else
     fail "could not build tests/runtime/cmdline.c"; tail -n 3 "$WORK/cef-build.log"
+  fi
+  if "$MINGW" -O1 -o "$WORK/cef/engine.exe" "$REPO/tests/runtime/chromium.c" >"$WORK/engine-build.log" 2>&1; then
+    if (cd "$WORK/cef" && FINEWINE_CHROMIUM_FLAGS= "$RT/bin/wine" engine.exe &&
+        FINEWINE_CHROMIUM_FLAGS= "$RT/bin/wine" engine.exe --in-process-gpu &&
+        FINEWINE_CHROMIUM_FLAGS= "$RT/bin/wine" engine.exe --type=renderer &&
+        FINEWINE_CHROMIUM_FLAGS=none "$RT/bin/wine" engine.exe none &&
+        FINEWINE_CHROMIUM_FLAGS=--use-angle=gl "$RT/bin/wine" engine.exe override) </dev/null; then
+      pass "Electron keeps GPU composition and respects subprocesses and overrides"
+    else fail "Chromium graphics switches"; fi
+  else
+    fail "could not build tests/runtime/chromium.c"; tail -n 3 "$WORK/engine-build.log"
   fi
   # The stand-in for the Steam client: a program started through it finds Steam "running".
   STEAM="$RT/share/finewine/steam/steam.exe"
@@ -1760,6 +1792,24 @@ if "$REPO/build/llvm-mingw/bin/x86_64-w64-mingw32-clang" -O1 -o "$WORK/revoke-fo
     *) fail "RevokeDragDrop on another process's window:"; echo "$out" | grep -E "^FAIL" | head -n 2 ;; esac
 else
   fail "could not build tests/runtime/revoke-foreign-drop.c"; tail -n 3 "$WORK/revoke-foreign-drop-build.log"
+fi
+
+# A new server has no Initial Display Mode yet. Keep Retina and 192 DPI out of pfx1.
+if "$MINGWA" -O1 -o "$WORK/retina-start.exe" "$REPO/tests/runtime/retina-start.c" -ladvapi32 -luser32 \
+     >"$WORK/retina-build.log" 2>&1; then
+  if ( export WINEPREFIX="$WORK/pfx-retina" FINEWINE_FULLSCREEN=space FINEWINE_WINEBOOT_WAIT=0
+       "$RT/bin/wine" wineboot --init &&
+       "$RT/bin/wine" reg add 'HKCU\Software\Wine\Mac Driver' /v RetinaMode /d y /f &&
+       "$RT/bin/wine" reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d 192 /f &&
+       "$RT/bin/wineserver" -w &&
+       "$RT/bin/wine" "$WORK/retina-start.exe" ) </dev/null >"$WORK/retina-start.log" 2>&1 &&
+     grep -q 'retina-start: ok' "$WORK/retina-start.log"; then
+    pass "the first display mode is complete and the Retina work area is in pixels"
+  else
+    fail "Retina desktop on cold start"; tail -n 5 "$WORK/retina-start.log"
+  fi
+else
+  fail "could not build tests/runtime/retina-start.c"; tail -n 3 "$WORK/retina-build.log"
 fi
 
 # "Lucida Console" is a Mac monospaced font (runtime patch 0129, from Proton 11.0-3): without
@@ -2809,10 +2859,18 @@ elif clang -O1 -Wno-missing-braces -I"$VKH" -I"$SRC/include" -I"$WORK" -o "$WORK
   [ -f "$KK_LIB" ] && [ "${KK_MACOS%%.*}" -ge 26 ] 2>/dev/null && ov_drivers="$ov_drivers kk:$KK_LIB"
   for d in $ov_drivers; do
     name="${d%%:*}"; lib="${d#*:}"; bad=""
-    out="$(MVK_CONFIG_LOG_LEVEL=1 "$WORK/shader-activity" "$lib" "$name" 2>&1)"
+    # A pre-existing archive would correctly skip the compiler calls counted here.
+    out="$(MVK_CONFIG_LOG_LEVEL=1 MESA_SHADER_CACHE_DIR="$WORK" FW_KK_PIPELINE_ARCHIVE_DIR=0 "$WORK/shader-activity" "$lib" "$name" 2>&1)"
     case "$out" in *"fwcount: ok"*) ;; *) bad="$bad counts"; echo "$out" | grep -a 'FAIL' | tail -n 4 ;; esac
-    out="$(MVK_CONFIG_LOG_LEVEL=1 "$WORK/shader-activity-noblock" "$lib" "$name" 2>&1)"
+    out="$(MVK_CONFIG_LOG_LEVEL=1 MESA_SHADER_CACHE_DIR="$WORK" FW_KK_PIPELINE_ARCHIVE_DIR=0 "$WORK/shader-activity-noblock" "$lib" "$name" 2>&1)"
     case "$out" in *"fwcount: ok"*) ;; *) bad="$bad without-the-block"; echo "$out" | tail -n 2 ;; esac
+    if [ "$name" = kk ]; then
+      out="$(MESA_SHADER_CACHE_DIR="$WORK" FW_KK_PIPELINE_ARCHIVE_DIR=0 "$WORK/shader-activity" "$lib" kk stress 2>&1)"
+      case "$out" in *"fwcount: ok"*) ;; *) bad="$bad hot-cache"; echo "$out" | tail -n 6 ;; esac
+      if ! out="$("$REPO/tests/kosmickrisp/disk-cache.sh" "$WORK/shader-activity" "$lib" 2>&1)"; then
+        bad="$bad disk-cache"; echo "$out" | tail -n 10
+      fi
+    fi
     label="MoltenVK"; [ "$name" = kk ] && label="KosmicKrisp"
     if [ -z "$bad" ]; then pass "$label counts each Metal library, specialization and pipeline state it compiles, and not its own or cached ones; it works unchanged without the counter"
     else fail "$label's shader-compile counting:$bad"; fi
@@ -2865,7 +2923,7 @@ if [ "$ov_glsl" = 1 ]; then
   ov_real(){
     local arch="$1" mode="$2" count="$3" pause="$4" min="$5" log shown hidden; shift 5
     log="$WORK/ovr-$arch-$mode.log"
-    env "$@" WINEDEBUG=-all,+fwoverlay DXMT_SHADER_CACHE=0 perl -e 'alarm 120; exec @ARGV' \
+    env "$@" WINEDEBUG=-all,+fwoverlay DXMT_SHADER_CACHE=0 FW_KK_PIPELINE_ARCHIVE_DIR=0 MESA_SHADER_CACHE_DIR="$WORK" perl -e 'alarm 120; exec @ARGV' \
       "$RT/bin/wine" "$WORK/shader-overlay-compile-$arch.exe" "$mode" "$count" "$pause" 4 </dev/null >"$log" 2>&1
     grep -aq "shader-overlay-compile: ok $mode $count" "$log" || { echo " $arch/$mode(program: $(grep -a '^shader-overlay-compile: ' "$log" | tail -n 1 | tr -d '\r'))"; return; }
     shown="$(grep -a 'shown over window' "$log" | head -n 1 | tr -d '\r' | sed -n 's/.* finished \([0-9]*\)$/\1/p')"
@@ -2883,7 +2941,8 @@ if [ "$ov_glsl" = 1 ]; then
     for arch in $ov_exes; do
       [ "$arch" = i686 ] && [ ! -f "$RT/lib/dxmt/i386-windows/d3d11.dll" ] && continue
       # Each round: a vertex and a pixel shader translated, and a pipeline state.
-      bad="$bad$(ov_real "$arch" d3d11 20 0 60 WINEDLLPATH="$RT/lib/dxmt")"; archs="$archs $arch"
+      # Space out the rounds so even a fast Mac crosses Compact's first sample.
+      bad="$bad$(ov_real "$arch" d3d11 20 20 60 WINEDLLPATH="$RT/lib/dxmt")"; archs="$archs $arch"
     done
     if [ -n "$archs" ] && [ -z "$bad" ]; then pass "the overlay shows while Direct3D 11 shaders compile through DXMT, counts them and goes:$archs"
     elif [ -n "$archs" ]; then fail "the overlay with Direct3D 11 compiles through DXMT:$bad"; fi
@@ -2944,6 +3003,14 @@ if "$RT/bin/wine" wineboot --init </dev/null >"$WORK/msync.log" 2>&1 && [ -f "$W
       pass "MSync $arch: single, multiple and cross-process waits, timeout, abandoned mutex and APC"
     else
       fail "MSync $arch"; tail -n 8 "$WORK/msync-$arch.log"
+    fi
+    log="$WORK/threadpool-timers-$arch.log"
+    if "$cc" -O2 -o "$WORK/threadpool-timers-$arch.exe" "$REPO/tests/runtime/threadpool-timers.c" >"$log" 2>&1 &&
+       perl -e 'alarm 45; exec @ARGV' "$RT/bin/wine" "$WORK/threadpool-timers-$arch.exe" </dev/null >>"$log" 2>&1 &&
+       grep -q '^threadpool-timers: ok' "$log"; then
+      pass "Threadpool timers $arch: relative rearm, absolute transitions, periodic expiry and cancellation"
+    else
+      fail "Threadpool timers $arch"; tail -n 8 "$log"
     fi
   done
 else fail "MSync boot failed (see below)"; tail -n 5 "$WORK/msync.log"; fi

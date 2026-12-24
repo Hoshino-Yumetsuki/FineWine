@@ -1,0 +1,165 @@
+winemac: hand off fullscreen focus before the first click
+
+After launching a game without switching away, the active app may still
+have no key window, or Wine may still route raw input to the launcher.
+Waiting for a key notification is not sufficient when the mouse event is
+consumed before AppKit handles it. A foreground request after delivery is
+also too late for the button-down that caused it.
+
+Reconcile an existing fullscreen GPU key window on the deferred activation
+and GPU notifications and after a fullscreen transition. On a real press,
+request focus before sending the saved coordinates. Only that press can
+fill an empty key slot, with the existing bounded retry for late activation.
+Do not order windows, synthesize clicks or activate a background app. Keep
+clip restoration and camera centering after button delivery. Set
+FINEWINE_ACTIVATION_FIXES=0 to disable the new early focus path.
+
+Run tests/winemac/run-fullscreen-cursor.sh and run-game-input-source.sh
+on a patched tree. The simulated handoff checks focus request order, an
+empty key slot, late activation and dialog/capture guards without moving
+the real pointer. A live launcher-to-game retest is separate.
+
+Generated-by: LLM
+
+diff --git a/dlls/winemac.drv/cocoa_app.h b/dlls/winemac.drv/cocoa_app.h
+index e62352b..005d1da 100644
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -157,6 +157,7 @@ enum {
+     - (void) toggleUpscaling:(id)sender;
+     - (void) updateFullscreenWindows;
+     - (BOOL) finewineUpdateCursorClip:(const CGRect*)newClip;
++    - (BOOL) finewineSyncGameFocus:(WineWindow*)clicked;
+     /* FineWine: see applicationDidBecomeActive: in cocoa_app.m. */
+     - (void) finewineWindowMinimizedWhileInactive;
+     /* FineWine: FINEWINE_NATIVE_DISPLAY_MODE. See cocoa_app.m. */
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index cd381df..eff5d6c 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -311,6 +311,7 @@ void macdrv_finewine_game_window_state_changed(void)
+         dispatch_async(dispatch_get_main_queue(), ^{
+             pending = NO;
+             if (finewine_game_input_enabled()) macdrv_finewine_update_game_input_source();
++            [[WineApplicationController sharedController] finewineSyncGameFocus:nil];
+             [[WineApplicationController sharedController] finewineUpdateCursorClip:NULL];
+         });
+     });
+@@ -2792,13 +2793,53 @@ static void finewine_note_activation(void)
+         return [self stopClippingCursor];
+     }
+ 
++    /* A launcher can leave Wine's foreground on another input queue even
++     * though the game is already key. A deferred window update (nil) may
++     * only reconcile the current key window, never pick a new one. */
++    - (BOOL) finewineSyncGameFocus:(WineWindow*)clicked
++    {
++        WineWindow* key = (WineWindow*)[NSApp keyWindow];
++        WineWindow* window = clicked ?: key;
++
++        if (!macdrv_finewine_activation_fixes() || ![NSApp isActive] || [windowsBeingDragged count] ||
++            (mouseCaptureWindow && mouseCaptureWindow != clicked) ||
++            ![window isKindOfClass:[WineWindow class]] || window.disabled || window.noForeground ||
++            window.preventsAppActivation || [window finewineInFullScreenTransition] ||
++            ![window finewineIsFullScreenOnDisplay] || ![window finewineDrawsWithGPU] ||
++            !macdrv_get_window_hwnd(window) || [NSApp modalWindow] || [window attachedSheet]) return FALSE;
++
++        if (window != key)
++        {
++            /* Only a real press may fill an empty key slot. Do not order
++             * windows, activate another app or displace an existing key. */
++            if (key || ![window canBecomeKeyWindow]) return FALSE;
++            [window makeKeyWindow]; /* windowDidBecomeKey requests Wine focus */
++            return window == [NSApp keyWindow];
++        }
++        if (NtUserGetForegroundWindow() == macdrv_get_window_hwnd(window)) return FALSE;
++        [self windowGotFocus:window];
++        return TRUE;
++    }
++
+     /* An activation click can precede both AppKit key status and Wine's
+      * foreground change. Retry that click only, never a cached rectangle. */
+     - (void) finewineCursorClick:(WineWindow*)window serial:(NSUInteger)serial retries:(unsigned)retries
+                     requestFocus:(BOOL)requestFocus
+     {
+         if (serial != cursorClickSerial || ![window isVisible] || [window isMiniaturized] ||
+-            ![window screen] || [windowsBeingDragged count] || window.disabled || window.noForeground) return;
++            ![window screen] || [windowsBeingDragged count] || window.disabled || window.noForeground ||
++            window.preventsAppActivation || [window attachedSheet] || [NSApp modalWindow] ||
++            (mouseCaptureWindow && mouseCaptureWindow != window)) return;
++
++        /* The press may have preceded activation. If AppKit never made a
++         * window key, only finish the handoff for the still-front game. */
++        if (requestFocus && [NSApp isActive] && ![NSApp keyWindow] &&
++            [window finewineIsFullScreenOnDisplay] && [self frontWineWindow] == window &&
++            [self finewineSyncGameFocus:window])
++        {
++            requestFocus = FALSE;
++            if (serial != cursorClickSerial) return;
++        }
+ 
+         if ([NSApp isActive] && window == [NSApp keyWindow] && [window isOnActiveSpace] &&
+             ![window finewineInFullScreenTransition])
+@@ -2851,11 +2892,6 @@ static void finewine_note_activation(void)
+             });
+     }
+ 
+-    - (void) finewineCursorClick:(WineWindow*)window
+-    {
+-        [self finewineCursorClick:window serial:++cursorClickSerial retries:20 requestFocus:TRUE];
+-    }
+-
+     - (BOOL) cursorClipLocksWindows
+     {
+         return !cursorGuard && cursor_clipping_locks_windows && self.clippingCursor;
+@@ -3215,6 +3251,12 @@ static void finewine_note_activation(void)
+             {
+                 unsigned int button = [theEvent buttonNumber], flags = MOUSEEVENTF_ABSOLUTE, data = 0;
+                 unsigned long time_ms = [self ticksForEventTime:[theEvent timestamp]];
++                BOOL followClick = pressed && window == [theEvent window] && ![theEvent wine_commandKeyDown] &&
++                                   (clientWantsCursorHidden || suspendedCursorWindow == window.windowNumber ||
++                                    !CGRectIsInfinite(wineCursorClip) ||
++                                    ([window finewineIsFullScreenOnDisplay] && [window finewineDrawsWithGPU]));
++                BOOL requestedFocus = FALSE;
++                NSUInteger serial = 0;
+                 pt = cgpoint_win_from_mac(pt);
+ 
+                 if (pressed)
+@@ -3254,17 +3296,15 @@ static void finewine_note_activation(void)
+                     pt = CGPointZero;
+                 }
+ 
++                /* Raw input uses the foreground queue at send time. Snapshot
++                 * the coordinates first, request focus before sending, and
++                 * restore the clip or center the camera only after the press. */
++                if (pressed) serial = ++cursorClickSerial;
++                if (followClick) requestedFocus = [self finewineSyncGameFocus:window];
+                 macdrv_send_mouse_input(macdrv_get_window_hwnd(window), flags, floor(pt.x), floor(pt.y),
+                                         data, time_ms, NULL);
+-
+-                /* Deliver the actual press before a warp can strip its position.
+-                 * No preceding move, hidden cursor or saved clip is required to
+-                 * refocus a fullscreen game. Don't hijack a captured or Cmd-click. */
+-                if (pressed && window == [theEvent window] && ![theEvent wine_commandKeyDown] &&
+-                    (clientWantsCursorHidden || suspendedCursorWindow == window.windowNumber ||
+-                     !CGRectIsInfinite(wineCursorClip) ||
+-                     ([window finewineIsFullScreenOnDisplay] && [window finewineDrawsWithGPU])))
+-                    [self finewineCursorClick:window];
++                if (followClick)
++                    [self finewineCursorClick:window serial:serial retries:20 requestFocus:!requestedFocus];
+             }
+         }
+ 
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 8fe5bfc..8169141 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -3170,6 +3170,8 @@ static NSString* finewine_inserted_text;
+             autoFullScreen = autoFullScreenExitPending = FALSE;
+             [super toggleFullScreen:nil];
+         }
++        /* The key and Metal notifications may both have arrived mid-transition. */
++        macdrv_finewine_game_window_state_changed();
+         /* FineWine: FINEWINE_NATIVE_DISPLAY_MODE (cocoa_app.m) */
+         [[WineApplicationController sharedController] finewineUpdateNativeDisplayModes];
+         [[WineApplicationController sharedController] finewineUpdateCursorClip:NULL];

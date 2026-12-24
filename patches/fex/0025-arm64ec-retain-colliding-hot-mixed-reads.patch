@@ -1,0 +1,68 @@
+ARM64EC: keep colliding hot mixed-page reads eligible for checked loads
+
+Local patch. FEX does not accept AI-written code: do not send upstream.
+Generated-by: LLM
+
+A direct-mapped entry, even a cold one, permanently excluded other guest
+loads with the same index. Probe a bounded number of stable slots instead.
+The translator and the writer use the same probe sequence. Do not recycle
+IDs baked into old code or relax the per-load Wine permission checks.
+
+Test: tests/runtime/bench-mixed-read.c, tests/runtime/code-remap.c
+
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+index b7c2c5e..6e43740 100644
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -748,16 +748,33 @@ static const uint64_t* MixedPageHints;
+ 
+ // Shared code can be compiled on a different thread. Keep full guest addresses,
+ // not host PCs, and never evict another site and repeatedly invalidate its page.
+-static std::atomic<uint64_t> MixedSites[16384] {};
++static constexpr uint32_t MixedCapacity = 32768;
++// The JIT packs the ID (index + 2) above a 16-bit consecutive miss count.
++static_assert(MixedCapacity + 1 <= UINT16_MAX && !(MixedCapacity & (MixedCapacity - 1)));
++static std::atomic<uint64_t> MixedSites[MixedCapacity] {};
+ static constexpr uint64_t ColdSite = 1ULL << 63;
+ 
+-static uint32_t MixedIndex(uint64_t RIP) {
+-  return (RIP ^ (RIP >> 14) ^ (RIP >> 28)) & 16383;
++// Reserve a stable ID even when other hot instructions hash to the same
++// slot. The odd stride gives each RIP a second, independent probe sequence.
++// No slot is ever cleared, so a lookup can stop at the first empty one.
++// Writers hold ThreadCreationMutex; readers only need an exact tag match.
++static uint32_t FindMixedSite(uint64_t RIP) {
++  const uint64_t Hash = (RIP ^ (RIP >> 23)) * 0x9e3779b97f4a7c15ULL;
++  const uint32_t Stride = static_cast<uint32_t>(Hash) | 1;
++  uint32_t Index = (Hash >> 32) & (MixedCapacity - 1);
++  for (unsigned Probe = 0; Probe < 16; ++Probe) {
++    const auto Tag = MixedSites[Index].load(std::memory_order_relaxed);
++    if (!Tag || (Tag & ~ColdSite) == RIP) {
++      return Index;
++    }
++    Index = (Index + Stride) & (MixedCapacity - 1);
++  }
++  return MixedCapacity;
+ }
+ 
+ static uint32_t MixedReadSite(uint64_t RIP) {
+-  const auto Index = MixedIndex(RIP);
+-  return MixedSites[Index].load(std::memory_order_relaxed) == RIP ? Index + 2 : 0;
++  const auto Index = FindMixedSite(RIP);
++  return RIP && Index != MixedCapacity && MixedSites[Index].load(std::memory_order_relaxed) == RIP ? Index + 2 : 0;
+ }
+ 
+ static NTSTATUS ReadMixedPage(uint64_t Address, uint32_t Length, uint64_t* Value) {
+@@ -964,7 +981,11 @@ bool ResetToConsistentStateImpl(const ThreadCPUArea CPUArea, EXCEPTION_RECORD* E
+         // Only one thread invalidates, but every thread already in the old
+         // loop must re-enter after that invalidation has finished.
+         std::scoped_lock Lock(ThreadCreationMutex);
+-        auto& Site = MixedSites[MixedIndex(RIP)];
++        const auto Index = FindMixedSite(RIP);
++        if (Index == MixedCapacity) {
++          return true;
++        }
++        auto& Site = MixedSites[Index];
+         const auto Previous = Site.load(std::memory_order_relaxed);
+         if (!Previous || Previous == (RIP | ColdSite)) {
+           Site.store(RIP, std::memory_order_relaxed);

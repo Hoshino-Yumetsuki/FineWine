@@ -1,0 +1,150 @@
+Subject: [PATCH] kk: reuse identical Metal render pipelines across Vulkan state changes
+
+Distinct static depth/stencil settings produce distinct Vulkan shader keys,
+but Metal binds their state separately. Even on a library hit the driver
+would synchronously build the same render pipeline again. Keep a bounded
+per-compiler table of successful application render pipelines. Compare
+retained library identity, entry points and every descriptor field set by
+the bridge, never just the archive fingerprint. Leave misses, meta work,
+ICB fallback, archive key bytes and shader cache records unchanged.
+
+Disable with FW_KK_HOT_CACHE=0. See tests/kosmickrisp/render-reuse.c.
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -873,20 +873,22 @@
+    return fw_archive_hash_function(desc.computeFunctionDescriptor, &hash) ? hash : 0;
+ }
+ 
+-static uint64_t
+-fw_archive_render_key(id<MTL4Compiler> comp, MTL4RenderPipelineDescriptor *desc)
++/* The archive index is only a hint. In-memory reuse needs an exact snapshot
++ * of every field set by this bridge, plus library identity and entry names.
++ * Keep the archive's byte order and function hashes unchanged. */
++struct fw_render_fields {
++   uint64_t state[8];
++   uint64_t color[8][9];
++};
++
++static void
++fw_render_fields(MTL4RenderPipelineDescriptor *desc, struct fw_render_fields *out)
+ {
+-   if (!fw_archive.on || comp.device != fw_archive.device)
+-      return 0;
+-   uint64_t fields[] = {
++   *out = (struct fw_render_fields){ .state = {
+       'r', desc.rasterSampleCount, desc.inputPrimitiveTopology, desc.supportIndirectCommandBuffers,
+       desc.alphaToCoverageState, desc.alphaToOneState, desc.rasterizationEnabled,
+-      desc.maxVertexAmplificationCount, desc.fragmentFunctionDescriptor != nil,
+-   };
+-   uint64_t hash = fw_fnv(fields, sizeof(fields), UINT64_C(0xcbf29ce484222325));
+-   if (!fw_archive_hash_function(desc.vertexFunctionDescriptor, &hash) ||
+-       (desc.fragmentFunctionDescriptor && !fw_archive_hash_function(desc.fragmentFunctionDescriptor, &hash)))
+-      return 0;
++      desc.maxVertexAmplificationCount,
++   }};
+    for (unsigned i = 0; i < 8; i++) {
+       MTL4RenderPipelineColorAttachmentDescriptor *a = desc.colorAttachments[i];
+       uint64_t color[] = {
+@@ -894,10 +896,29 @@
+          a.destinationRGBBlendFactor, a.rgbBlendOperation, a.sourceAlphaBlendFactor,
+          a.destinationAlphaBlendFactor, a.alphaBlendOperation,
+       };
+-      hash = fw_fnv(color, sizeof(color), hash);
++      memcpy(out->color[i], color, sizeof(color));
+    }
+-   return hash;
+ }
++
++static uint64_t
++fw_archive_render_key(id<MTL4Compiler> comp, MTL4RenderPipelineDescriptor *desc,
++                      const struct fw_render_fields *fields)
++{
++   if (!fw_archive.on || comp.device != fw_archive.device)
++      return 0;
++   uint64_t has_fragment = desc.fragmentFunctionDescriptor != nil;
++   uint64_t hash = fw_fnv(fields->state, sizeof(fields->state), UINT64_C(0xcbf29ce484222325));
++   hash = fw_fnv(&has_fragment, sizeof(has_fragment), hash);
++   if (!fw_archive_hash_function(desc.vertexFunctionDescriptor, &hash) ||
++       (has_fragment && !fw_archive_hash_function(desc.fragmentFunctionDescriptor, &hash)))
++      return 0;
++   return fw_fnv(fields->color, sizeof(fields->color), hash);
++}
++
++/* Static depth/stencil state, for example, changes the Vulkan shader key
++ * but has a separate Metal object. Keep at most 64 successful render PSOs
++ * per compiler, with their libraries retained to prevent pointer reuse. */
++static char fw_render_cache_tag;
+ 
+ static NSString *
+ fw_hex(uint64_t h)
+@@ -1261,6 +1282,11 @@
+ 
+       if (compiler == nil) {
+          mesa_loge("Failed to create MTL4Compiler: %s", [error.localizedDescription UTF8String]);
++      } else {
++         const char *hot = getenv("FW_KK_HOT_CACHE");
++         if (!hot || strcmp(hot, "0"))
++            objc_setAssociatedObject(compiler, &fw_render_cache_tag,
++                                     [NSMutableDictionary dictionary], OBJC_ASSOCIATION_RETAIN);
+       }
+ 
+       return compiler;
+@@ -1517,9 +1543,31 @@
+       id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
+       MTL4RenderPipelineDescriptor *desc = (MTL4RenderPipelineDescriptor *)descriptor;
+ 
++      struct fw_render_fields fields;
++      NSMutableDictionary *cache = report_compile ? objc_getAssociatedObject(comp, &fw_render_cache_tag) : nil;
++      if (cache || fw_archive.on)
++         fw_render_fields(desc, &fields);
++      MTL4LibraryFunctionDescriptor *vs = (id)desc.vertexFunctionDescriptor;
++      MTL4LibraryFunctionDescriptor *fs = (id)desc.fragmentFunctionDescriptor;
++      NSNumber *slot = nil;
++      if (cache && [vs isKindOfClass:[MTL4LibraryFunctionDescriptor class]] &&
++          [fs isKindOfClass:[MTL4LibraryFunctionDescriptor class]] &&
++          vs.library && fs.library && vs.name && fs.name) {
++         uintptr_t libs[] = { (uintptr_t)vs.library, (uintptr_t)fs.library };
++         uint64_t h = fw_fnv(libs, sizeof(libs), UINT64_C(0xcbf29ce484222325));
++         slot = @(fw_fnv(&fields, sizeof(fields), h) % 64);
++         @synchronized (cache) {
++            NSArray *entry = cache[slot];
++            if (entry && entry[0] == vs.library && entry[1] == fs.library &&
++                [vs.name isEqualToString:entry[2]] && [fs.name isEqualToString:entry[3]] &&
++                !memcmp([entry[4] bytes], &fields, sizeof(fields)))
++               return [entry[5] retain];
++         }
++      }
++
+       NSError *error = nil;
+       uint64_t fw_t0 = mtl_fw_stat_now();
+-      uint64_t key = fw_archive_render_key(comp, desc);
++      uint64_t key = fw_archive_render_key(comp, desc, &fields);
+       id<MTL4Archive> archive = key && fw_archive.lookup.count ? fw_archive.lookup[@(key)] : nil;
+       id<MTLRenderPipelineState> pipeline = [archive newRenderPipelineStateWithDescriptor:desc error:NULL];
+       if (pipeline) {
+@@ -1536,9 +1584,21 @@
+ 
+       if (pipeline == nil) {
+          mesa_loge("Failed to create MTLRenderPipelineState: %s", [error.localizedDescription UTF8String]);
+-      }
+-      else
++      } else {
+          fw_rec_render(desc);
++         if (slot) {
++            NSArray *entry = @[vs.library, fs.library, vs.name, fs.name,
++                               [NSData dataWithBytes:&fields length:sizeof(fields)], pipeline];
++            /* Never build or destroy a pipeline under the cache lock. Racing
++             * misses may both build, but each caller owns its own reference. */
++            NSArray *old;
++            @synchronized (cache) {
++               old = [cache[slot] retain];
++               cache[slot] = entry;
++            }
++            [old release];
++         }
++      }
+ 
+       return pipeline;
+    }

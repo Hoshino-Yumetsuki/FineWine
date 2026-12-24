@@ -1,0 +1,219 @@
+kk, vulkan: hold recently released shaders in the device cache
+
+A game can release PSOs after scene preparation and request them again during play.
+Without an application VkPipelineCache (notably vkd3d-proton), the driver cache is
+weak: releasing the last pipeline drops the actual shader. Even when the disk cache
+supplies its NIR and MSL, kk_deserialize_shader goes through Metal again and the
+first draw can have to rebuild render variants too.
+
+Keep the last reference on a bounded idle list in the existing weak table, using
+the same full keys and lock for both lookup and competing insertion. A hit takes
+that reference; eviction removes the object under the lock and destroys it outside.
+Active shaders never compete for idle space. Only the internal KosmicKrisp cache
+opts in. Charge serialized size or 128 KiB, whichever is larger (512 KiB if
+unknown), against 64 MiB per device. This bounds object count, not actual Metal
+memory. No disk format change. FW_KK_HOT_CACHE=0 keeps the old lifetime.
+
+Checked with tests/moltenvk/shader-activity.c on Apple Silicon. On the unmodified
+0054 driver, 100 graphics and 100 compute requests after release were all reported
+as cached but still made 500 Metal library and PSO calls. With retention: zero.
+The kk stress mode also checks competing threads, specialization keys, eviction,
+still-live references and device destruction with and without the disk cache.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 12bee69..9564d95 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -407,8 +407,12 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
+    /* FineWine: the cache Mesa's pipeline code uses when the application passes
+     * none (vkd3d-proton does not: it leaves compiled pipelines to the driver).
+     * Without it nothing reached the disk cache. */
++   /* A disk hit still creates Metal libraries, PSOs and render variants.
++    * Keep recently released objects hot, not every PSO the game ever made. */
++   const char *hot = getenv("FW_KK_HOT_CACHE");
+    struct vk_pipeline_cache_create_info cache_info = {
+       .weak_ref = true,
++      .idle_budget = hot && !strcmp(hot, "0") ? 0 : 64 * 1024 * 1024,
+    };
+    dev->vk.mem_cache = vk_pipeline_cache_create(&dev->vk, &cache_info, NULL);
+    if (dev->vk.mem_cache == NULL) {
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.c b/src/vulkan/runtime/vk_pipeline_cache.c
+index 225ba3a..8d84deb 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.c
++++ b/src/vulkan/runtime/vk_pipeline_cache.c
+@@ -184,6 +184,32 @@ vk_pipeline_cache_object_weak_ref(struct vk_pipeline_cache *cache,
+    return object;
+ }
+
++/* FineWine: a scene can release and recreate its pipelines over and over.
++ * Keep the most recently released objects in the existing device cache, not
++ * another table keyed by a subset of the pipeline state. Charge at least
++ * 128 KiB for each (Metal resources aren't in the serialized size), and
++ * more for unknown sizes, e.g. when the disk cache is disabled. */
++static uint32_t
++idle_cost(struct vk_pipeline_cache_object *obj)
++{
++   uint32_t size = p_atomic_read(&obj->data_size);
++   return size ? MAX2(size, 128 * 1024u) : 512 * 1024u;
++}
++
++/* Under cache->lock, take the idle reference or get a new one. This also
++ * covers the losing thread of two concurrent insertions of the same key. */
++static struct vk_pipeline_cache_object *
++cache_acquire(struct vk_pipeline_cache *cache, struct vk_pipeline_cache_object *obj)
++{
++   if (cache->idle_budget && list_is_linked(&obj->idle_link)) {
++      assert(obj->ref_cnt == 1);
++      list_del(&obj->idle_link);
++      cache->idle_bytes -= idle_cost(obj);
++      return obj;
++   }
++   return vk_pipeline_cache_object_ref(obj);
++}
++
+ void
+ vk_pipeline_cache_object_unref(struct vk_device *device, struct vk_pipeline_cache_object *object)
+ {
+@@ -195,6 +221,31 @@ vk_pipeline_cache_object_unref(struct vk_device *device, struct vk_pipeline_cach
+          object->ops->destroy(device, object);
+    } else {
+       vk_pipeline_cache_lock(weak_owner);
++      if (weak_owner->idle_budget && p_atomic_read(&object->ref_cnt) == 1 &&
++          idle_cost(object) <= weak_owner->idle_budget) {
++         struct list_head evicted;
++         list_inithead(&evicted);
++         list_addtail(&object->idle_link, &weak_owner->idle);
++         weak_owner->idle_bytes += idle_cost(object);
++         while (weak_owner->idle_bytes > weak_owner->idle_budget) {
++            struct vk_pipeline_cache_object *old = list_first_entry(
++               &weak_owner->idle, struct vk_pipeline_cache_object, idle_link);
++            list_del(&old->idle_link);
++            weak_owner->idle_bytes -= idle_cost(old);
++            vk_pipeline_cache_remove_object(weak_owner, object_key_hash(old), old);
++            list_addtail(&old->idle_link, &evicted);
++         }
++         vk_pipeline_cache_unlock(weak_owner);
++
++         /* Metal destruction and allocation callbacks must run unlocked. */
++         list_for_each_entry_safe(struct vk_pipeline_cache_object, old, &evicted, idle_link) {
++            assert(old->ref_cnt == 1);
++            list_del(&old->idle_link);
++            p_atomic_set(&old->weak_owner, NULL);
++            vk_pipeline_cache_object_unref(device, old);
++         }
++         return;
++      }
+       bool destroy = p_atomic_dec_zero(&object->ref_cnt);
+       if (destroy) {
+          uint32_t hash = object_key_hash(object);
+@@ -283,6 +334,8 @@ vk_pipeline_cache_object_deserialize(struct vk_pipeline_cache *cache,
+    assert(object->ref_cnt == 1);
+    assert(object->key_size == key_size);
+    assert(memcmp(object->key_data, key_data, key_size) == 0);
++   if (cache->idle_budget)
++      object->data_size = MIN2(data_size, UINT32_MAX);
+
+    return object;
+ }
+@@ -316,7 +369,7 @@ vk_pipeline_cache_insert_object(struct vk_pipeline_cache *cache,
+           object = found_object;
+        }
+
+-      result = vk_pipeline_cache_object_ref((void *)entry->key);
++      result = cache_acquire(cache, (void *)entry->key);
+    } else {
+       result = object;
+       if (!cache->weak_ref)
+@@ -357,7 +410,7 @@ vk_pipeline_cache_lookup_object(struct vk_pipeline_cache *cache,
+       struct set_entry *entry =
+          _mesa_set_search_pre_hashed(cache->object_cache, hash, &key);
+       if (entry) {
+-         object = vk_pipeline_cache_object_ref((void *)entry->key);
++         object = cache_acquire(cache, (void *)entry->key);
+          if (cache_hit != NULL)
+             *cache_hit = true;
+       }
+@@ -445,6 +498,8 @@ vk_pipeline_cache_add_object(struct vk_pipeline_cache *cache,
+          blob_init(&blob);
+
+          if (object->ops->serialize(object, &blob) && !blob.out_of_memory) {
++            if (cache->idle_budget)
++               p_atomic_set(&object->data_size, MIN2(blob.size, UINT32_MAX));
+             cache_key cache_key;
+             disk_cache_compute_key(disk_cache, object->key_data,
+                                    object->key_size, cache_key);
+@@ -637,6 +692,8 @@ vk_pipeline_cache_create(struct vk_device *device,
+
+    cache->flags = pCreateInfo->flags;
+    cache->weak_ref = info->weak_ref;
++   cache->idle_budget = info->weak_ref ? info->idle_budget : 0;
++   list_inithead(&cache->idle);
+ #ifndef ENABLE_SHADER_CACHE
+    cache->skip_disk_cache = true;
+ #else
+@@ -682,6 +739,11 @@ vk_pipeline_cache_destroy(struct vk_pipeline_cache *cache,
+             vk_pipeline_cache_object_unref(cache->base.device, (void *)entry->key);
+          }
+       } else {
++         cache->idle_budget = 0;
++         list_for_each_entry_safe(struct vk_pipeline_cache_object, obj, &cache->idle, idle_link) {
++            list_del(&obj->idle_link);
++            vk_pipeline_cache_object_unref(cache->base.device, obj);
++         }
+          assert(cache->object_cache->entries == 0);
+       }
+       _mesa_set_destroy(cache->object_cache, NULL);
+diff --git a/src/vulkan/runtime/vk_pipeline_cache.h b/src/vulkan/runtime/vk_pipeline_cache.h
+index 05f778b..20c3563 100644
+--- a/src/vulkan/runtime/vk_pipeline_cache.h
++++ b/src/vulkan/runtime/vk_pipeline_cache.h
+@@ -26,6 +26,7 @@
+ #include "vk_object.h"
+ #include "vk_util.h"
+
++#include "util/list.h"
+ #include "util/simple_mtx.h"
+
+ #ifdef __cplusplus
+@@ -108,6 +109,7 @@ struct vk_pipeline_cache_object_ops {
+ struct vk_pipeline_cache_object {
+    const struct vk_pipeline_cache_object_ops *ops;
+    struct vk_pipeline_cache *weak_owner;
++   struct list_head idle_link; /* protected by weak_owner->lock */
+    uint32_t ref_cnt;
+
+    uint32_t data_size;
+@@ -163,6 +165,10 @@ struct vk_pipeline_cache {
+    simple_mtx_t lock;
+
+    struct set *object_cache;
++
++   /* Optional for weak caches: hold one reference only while idle. */
++   struct list_head idle;
++   uint64_t idle_bytes, idle_budget;
+ };
+
+ VK_DEFINE_NONDISP_HANDLE_CASTS(vk_pipeline_cache, base, VkPipelineCache,
+@@ -183,8 +189,8 @@ struct vk_pipeline_cache_create_info {
+     * The weak reference mode is designed for device-global caches for the
+     * purpose of de-duplicating identical shaders and pipelines.  In the weak
+     * reference mode, an object's reference count is not incremented when it is
+-    * added to the cache.  Therefore the object will be destroyed as soon as
+-    * there's no external references to it, and the runtime will perform the
++    * added to the cache.  Without an idle budget, the object is destroyed as
++    * soon as there are no external references to it. The runtime performs the
+     * necessary bookkeeping to remove the dead reference from this cache's table.
+     *
+     * As the weak reference mode is designed for driver-internal use, it has
+@@ -197,5 +203,9 @@ struct vk_pipeline_cache_create_info {
+     */
+    bool weak_ref;
+
++   /** Weak caches only: estimated bytes to keep after the last external
++    * reference goes away. Zero retains the original weak cache behavior. */
++   uint64_t idle_budget;
++
+    /** If true, do not attempt to use the disk cache */
+    bool skip_disk_cache;

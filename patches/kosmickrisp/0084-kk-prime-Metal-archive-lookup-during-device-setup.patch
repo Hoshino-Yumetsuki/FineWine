@@ -1,0 +1,123 @@
+kk: prime the compiler's archive search at device initialization
+
+Indexed hits can serve an entire loading screen without ever exercising
+MTL4CompilerTaskOptions.lookupArchives. The first unindexed request then
+pays Metal's lazy setup cost for the entire archive set. Prime that path
+once with an existing device kernel and a separate, non-capturing compiler.
+Keep the original fallback list and validation intact, including for legacy
+and stale indexes. Skip small collections by default. FW_KK_PRIME_ARCHIVES=0
+opts out; 1 also exercises small test directories.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.h b/src/kosmickrisp/bridge/mtl_compiler.h
+index 5083097..cf30a67 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -51,6 +51,9 @@ mtl_function_descriptor *
+ mtl_new_library_function_descriptor(mtl_library *library,
+                                     const char *entry_point);
+ 
++void mtl_fw_prime_archive_lookup(mtl_compiler *compiler, mtl_function_descriptor *function,
++                            uint64_t max_threads);
++
+ /* Compute pipeline */
+ mtl_compute_pipeline_state *
+ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index 12443c5..1ece019 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -85,6 +85,7 @@ static struct {
+    int staging_fd;
+    uint64_t max_bytes;
+    uint64_t kept_bytes;
++   uint64_t startup_bytes;
+    NSMutableArray<NSDictionary *> *chunks; /* oldest first, consumed at head */
+    NSUInteger head;
+    struct timespec dir_mtime;
+@@ -726,6 +727,7 @@ fw_archive_init(id<MTLDevice> dev)
+       fw_archive.lookup = [NSMutableDictionary new];
+       fw_archive.recent = [NSMutableDictionary new];
+       fw_archive_scan(dev, archives, &dropped);
++      fw_archive.startup_bytes = fw_archive.kept_bytes;
+       flock(fw_archive.dir_fd, LOCK_UN);
+ 
+       MTL4PipelineDataSetSerializerDescriptor *sd = [[MTL4PipelineDataSetSerializerDescriptor new] autorelease];
+@@ -1522,6 +1524,45 @@ mtl_new_library_function_descriptor(mtl_library *library, const char *entry_poin
+    }
+ }
+ 
++/* A direct MTL4Archive hit does not initialize Metal's fallback search.
++ * Pay its one-time cost during device setup, using the first built-in
++ * kernel that just succeeded. Use the SAME archives but no serializer:
++ * even a successful compiler lookup can otherwise recapture the binary.
++ * The real PSO is already owned by the device. Never replace it, and
++ * never make a failed warmup fatal. */
++void
++mtl_fw_prime_archive_lookup(mtl_compiler *compiler, mtl_function_descriptor *function,
++                            uint64_t max_threads)
++{
++   id<MTL4Compiler> comp = (id<MTL4Compiler>)compiler;
++   if (!fw_archive.options || comp.device != fw_archive.device)
++      return;
++
++   static dispatch_once_t once;
++   dispatch_once(&once, ^{
++      const char *v = getenv("FW_KK_PRIME_ARCHIVES");
++      if ((v && !strcmp(v, "0")) ||
++          (fw_archive.startup_bytes < (UINT64_C(64) << 20) && !(v && !strcmp(v, "1"))))
++         return;
++      @autoreleasepool {
++         MTL4CompilerDescriptor *plain = [[MTL4CompilerDescriptor new] autorelease];
++         MTL4ComputePipelineDescriptor *desc = [[MTL4ComputePipelineDescriptor new] autorelease];
++         desc.computeFunctionDescriptor = (MTL4FunctionDescriptor *)function;
++         desc.maxTotalThreadsPerThreadgroup = max_threads;
++         uint64_t start = mtl_fw_stat_now();
++         id<MTL4Compiler> probe = [comp.device newCompilerWithDescriptor:plain error:NULL];
++         id<MTLComputePipelineState> pso = [probe newComputePipelineStateWithDescriptor:desc
++                                                        compilerTaskOptions:fw_archive.options error:NULL];
++         if (start)
++            mesa_logi("FineWine archive prime: pid=%d uptime_us=%" PRIu64 "/%" PRIu64
++                      " archives=%lu ok=%d", getpid(), start / 1000, fw_now_ns() / 1000,
++                      (unsigned long)fw_archive.options.lookupArchives.count, pso != nil);
++         [pso release];
++         [probe release];
++      }
++   });
++}
++
+ /* Compute pipeline */
+ mtl_compute_pipeline_state *
+ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_compiler.c b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+index 73d26d6..6bb2e4a 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_compiler.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+@@ -64,6 +64,12 @@ mtl_new_library_function_descriptor(mtl_library *library,
+    return NULL;
+ }
+ 
++void
++mtl_fw_prime_archive_lookup(mtl_compiler *compiler, mtl_function_descriptor *function,
++                            uint64_t max_threads)
++{
++}
++
+ /* Compute pipeline */
+ mtl_compute_pipeline_state *
+ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+diff --git a/src/kosmickrisp/vulkan/kk_device_lib.c b/src/kosmickrisp/vulkan/kk_device_lib.c
+index 8ad6ccb..18432a0 100644
+--- a/src/kosmickrisp/vulkan/kk_device_lib.c
++++ b/src/kosmickrisp/vulkan/kk_device_lib.c
+@@ -44,6 +44,9 @@ build_precompiled_shaders(struct kk_device *dev)
+                                     info->workgroup_size[2];
+       shader->pipeline = mtl_new_compute_pipeline_state(
+          dev->mtl_compiler_handle, function, local_size_threads, false, false);
++      /* KK_WORKAROUND_11: older Metal must share a single compiler. */
++      if (!i && shader->pipeline && (pdev->settings.disabled_workarounds & BITFIELD64_BIT(11)))
++         mtl_fw_prime_archive_lookup(dev->mtl_compiler_handle, function, local_size_threads);
+       mtl_release(function);
+       mtl_release(library);
+ 

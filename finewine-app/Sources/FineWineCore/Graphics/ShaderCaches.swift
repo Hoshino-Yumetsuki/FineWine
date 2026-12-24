@@ -16,12 +16,23 @@ public struct ShaderCacheLimit: Codable, Equatable, Sendable {
     }
 }
 
+/// Independent budgets per prefix, not a shared pool of disk space.
+public struct ShaderCacheLimits: Codable, Equatable, Sendable {
+    public var archive = ShaderCacheLimit(gib: 32)
+    public var mesa = ShaderCacheLimit(gib: 16)
+
+    public init() {}
+
+    public var isValid: Bool { archive.gib != nil && mesa.gib != nil }
+}
+
 /// The compiled shaders kept on disk for the programs of a prefix, and their removal.
 ///
 /// Several things keep them. Metal keeps what it compiled per program that draws, by the
 /// identity of the program, which for everything a FineWine runtime starts is one of its
 /// loaders: these caches are shared by every prefix. DXMT (Direct3D 10 and 11) keeps one per
-/// executable name. DXVK (Direct3D 9 on Vulkan) keeps one per executable, in the prefix when
+/// executable name and a separate pipeline archive per prefix (DXMT patch 0022).
+/// DXVK (Direct3D 9 on Vulkan) keeps one per executable, in the prefix when
 /// FineWine starts it and, as DXVK does by itself, next to the executable otherwise. mtld3d
 /// (Direct3D 9 on Metal) keeps `mtld3d_shaders.bin` next to the executable, with no setting to
 /// move it. vkd3d-proton (Direct3D 12 on KosmicKrisp) keeps one file per program name, in the
@@ -33,9 +44,8 @@ public struct ShaderCacheLimit: Codable, Equatable, Sendable {
 /// the prefix, and they are also cleared when the runtime changes (`GLDirect.prepareCache`).
 ///
 /// A cache is only ever a shortcut: removing one costs a recompilation the next time a game
-/// runs (stutter while shaders are built again) and nothing else. They are cleared when a
-/// prefix changes what Direct3D is drawn with, so that nothing built for the one path is
-/// left for the other.
+/// runs (stutter while shaders are built again) and nothing else. Changing what draws Direct3D
+/// clears the prefix's private caches. Only a manual clear can also remove shared Metal caches.
 public struct ShaderCaches {
     /// macOS' per-user cache folder (`DARWIN_USER_CACHE_DIR`), where Metal and DXMT keep theirs.
     public var systemCacheDirectory: URL?

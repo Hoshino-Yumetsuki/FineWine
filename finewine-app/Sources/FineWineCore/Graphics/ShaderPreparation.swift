@@ -16,8 +16,24 @@ public enum ShaderPreparation {
     public static let prepareKey = "PrepareShadersInBackground"
     /// Share the shader lists with the user's other Macs through iCloud Drive.
     public static let iCloudKey = "SyncShaderListsWithICloud"
-    /// Where the switches are read from. Tests use a suite of their own.
+    public static let cacheLimitsKey = "ShaderCacheLimitsPerPrefix"
+    /// Where the settings are read from. Tests use a suite of their own.
     nonisolated(unsafe) public static var defaults: UserDefaults = .standard
+
+    /// Read the pair together so a launch sees either the old or the new budgets.
+    public static func cacheLimits(from data: Data?) -> ShaderCacheLimits {
+        guard let data, let limits = try? JSONDecoder().decode(ShaderCacheLimits.self, from: data),
+              limits.isValid else { return ShaderCacheLimits() }
+        return limits
+    }
+
+    public static var cacheLimits: ShaderCacheLimits {
+        get { cacheLimits(from: defaults.data(forKey: cacheLimitsKey)) }
+        set {
+            guard newValue.isValid, let data = try? JSONEncoder().encode(newValue) else { return }
+            defaults.set(data, forKey: cacheLimitsKey)
+        }
+    }
 
     public static var prepares: Bool { defaults.bool(forKey: prepareKey) }
     public static var syncs: Bool { defaults.bool(forKey: iCloudKey) }
@@ -207,6 +223,39 @@ public struct ShaderRecipeStore {
     }
 }
 
+/// Shares a library build among pipelines in one replay, without blocking builds of other keys.
+final class ShaderReplayLibraries<Library> {
+    private enum Entry {
+        case building
+        case ready(Library?)
+    }
+
+    private let condition = NSCondition()
+    private var entries: [String: Entry] = [:]
+
+    func library(for key: String, build: () -> Library?) -> Library? {
+        condition.lock()
+        while let entry = entries[key] {
+            switch entry {
+            case .building: condition.wait()
+            case .ready(let library):
+                condition.unlock()
+                return library
+            }
+        }
+        entries[key] = .building
+        condition.unlock()
+
+        let library = build()
+        condition.lock()
+        // A missing or unbuildable library is retried on the next replay, not by every pipeline.
+        entries[key] = .ready(library)
+        condition.broadcast()
+        condition.unlock()
+        return library
+    }
+}
+
 /// Builds pipelines from the lists in this process, which must be set up for one setting first
 /// (`setUp`), before Metal is used. Run by `FineWine --prepare-shaders`.
 public final class ShaderPreparer {
@@ -290,11 +339,9 @@ public final class ShaderPreparer {
 
         let lock = NSLock()
         var result = Result()
-        var libraries: [String: MTLLibrary] = [:]
+        let libraries = ShaderReplayLibraries<MTLLibrary>()
         var warm: [String] = []
-        func library(_ key: String) -> MTLLibrary? {
-            lock.lock(); let have = libraries[key]; lock.unlock()
-            if let have { return have }
+        func buildLibrary(_ key: String) -> MTLLibrary? {
             guard let lib = store.library(key) else { return nil }
             let options = MTLCompileOptions()
             if let v = MTLLanguageVersion(rawValue: lib.version) { options.languageVersion = v }
@@ -303,12 +350,10 @@ public final class ShaderPreparer {
             let desc = MTL4LibraryDescriptor()
             desc.source = lib.source
             desc.options = options
-            guard let made = try? compiler.makeLibrary(descriptor: desc) else { return nil }
-            lock.lock(); libraries[key] = made; lock.unlock()
-            return made
+            return try? compiler.makeLibrary(descriptor: desc)
         }
         func function(_ lib: String?, _ name: String?) -> MTL4LibraryFunctionDescriptor? {
-            guard let lib, let name, let library = library(lib) else { return nil }
+            guard let lib, let name, let library = libraries.library(for: lib, build: { buildLibrary(lib) }) else { return nil }
             let fd = MTL4LibraryFunctionDescriptor()
             fd.name = name
             fd.library = library

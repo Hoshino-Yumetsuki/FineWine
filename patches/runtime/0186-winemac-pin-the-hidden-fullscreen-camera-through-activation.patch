@@ -1,0 +1,250 @@
+winemac: pin the hidden fullscreen camera through activation
+
+A stationary click can enter camera mode before Wine makes the game
+foreground. Keep retrying that press through a late hide or a replacement
+clip, but not through an explicit release. Accept a game clip ending at
+the last pixel if it still covers the entire inset guard.
+
+Detach before the camera warp, independently of raw mouse. Pin only the
+native pointer to one point at the center. Leave Wine's logical bounds
+and virtual SetCursorPos alone. Remove the pin before a menu warp or on
+loss of focus. Clicks consumed by mouse look skip AppKit's normal cursor
+refresh, so restore the invisible cursor there too. If a grab undoes both
+protections, deliver the relative move before repairing the physical lock.
+
+Tests: tests/winemac/run-fullscreen-cursor.sh and run-game-input-source.sh
+on a patched tree (mock pointer and input sources).
+
+Generated-by: LLM
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2486,17 +2486,25 @@
+ 
+     - (void) beginMouseLookFrom:(CGPoint)preWarpPos to:(CGPoint)pos
+     {
+-        if (CGAssociateMouseAndMouseCursorPosition(false) != kCGErrorSuccess) return;
+-        mouseLook = TRUE;
+-        mouseMoveDeltaX = 0;
+-        mouseMoveDeltaY = 0;
+-        /* macOS can put the warp's offset into the delta of the first detached move. */
++        if (CGAssociateMouseAndMouseCursorPosition(false) != kCGErrorSuccess)
++        {
++            [self endMouseLook:FALSE];
++            return;
++        }
++        if (!mouseLook)
++        {
++            mouseLook = TRUE;
++            mouseMoveDeltaX = 0;
++            mouseMoveDeltaY = 0;
++            mouseLookLastPos = pos;
++            mouseLookCoalescingWas = [NSEvent isMouseCoalescingEnabled];
++            [NSEvent setMouseCoalescingEnabled:NO];
++        }
++        /* A repair warp must not overwrite the game's virtual position or
++         * lose the fractional motion accumulated since the previous event. */
+         mouseLookWarpDeltaX = pos.x - preWarpPos.x;
+         mouseLookWarpDeltaY = pos.y - preWarpPos.y;
+         mouseLookPendingWarp = (hypot(mouseLookWarpDeltaX, mouseLookWarpDeltaY) >= 4.0);
+-        mouseLookLastPos = pos;
+-        mouseLookCoalescingWas = [NSEvent isMouseCoalescingEnabled];
+-        [NSEvent setMouseCoalescingEnabled:NO];
+     }
+ 
+     /* warpBack: the warps skipped in mouse look left the Mac cursor where the first one
+@@ -2508,7 +2516,14 @@
+         if (mouseLook)
+         {
+             mouseLook = FALSE;
+-            centeredCursorWindow = 0;
++            if (centeredCursorWindow)
++            {
++                /* Remove the native pin before restoring a menu position, or
++                 * when a drag or a focus change ends the camera directly. */
++                [clipCursorHandler stopClippingCursor];
++                cursorGuard = FALSE;
++                centeredCursorWindow = 0;
++            }
+             mouseLookPendingWarp = FALSE;
+             [NSEvent setMouseCoalescingEnabled:mouseLookCoalescingWas];
+             if (warpBack && [NSApp isActive] && ![windowsBeingDragged count])
+@@ -2602,19 +2617,28 @@
+     {
+         CGPoint center = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+         CGPoint current = NSPointToCGPoint([self flippedMouseLocation:[NSEvent mouseLocation]]);
++        /* AppKit's cursor refresh (didSendEvent:) is skipped for clicks and
++         * moves consumed by mouse look. A system grab may have set the arrow. */
++        lastTargetWindow = window;
++        [self updateCursor:TRUE];
+         if (centeredCursorWindow == window.windowNumber &&
+             fabs(current.x - center.x) < 1 && fabs(current.y - center.y) < 1) return;
+ 
+-        /* A click may find the real pointer loose even though mouseLook is
+-         * still set. Do not let setCursorPosition: swallow this warp. */
+-        [self endMouseLook:FALSE];
+-        if (![self setCursorPosition:center]) return;
+-        if (!raw_mouse) [self beginMouseLookFrom:current to:center];
+-        if (mouseLook)
+-        {
+-            centeredCursorWindow = window.windowNumber;
+-            lastTargetWindow = window;
+-        }
++        /* Detach BEFORE moving the real pointer. The ordinary SetCursorPos
++         * path explicitly reattaches it after a warp, even with raw mouse off. */
++        [self beginMouseLookFrom:current to:center];
++        if (!mouseLook) return;
++        CGSetLocalEventsSuppressionInterval(0);
++        CGError err = CGWarpMouseCursorPosition(center);
++        CGSetLocalEventsSuppressionInterval(0.25);
++        if (err != kCGErrorSuccess)
++        {
++            [self endMouseLook:FALSE];
++            return;
++        }
++        lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
++        lastCursorWarpTime = lastSetCursorPositionTime;
++        centeredCursorWindow = window.windowNumber;
+     }
+ 
+     - (BOOL) applyCursorClip:(CGRect)rect guard:(BOOL)guard warp:(BOOL)warp center:(WineWindow*)window
+@@ -2622,7 +2646,8 @@
+         BOOL locked = self.cursorClipLocksWindows;
+         BOOL changed = !self.clippingCursor || !CGRectEqualToRect(rect, clipCursorHandler.cursorClipRect);
+ 
+-        if (centeredCursorWindow && !window) [self endMouseLook:FALSE];
++        if (centeredCursorWindow && (centeredCursorWindow != window.windowNumber || changed))
++            [self endMouseLook:FALSE];
+ 
+         if (!clipCursorHandler) {
+             if (use_confinement_cursor_clipping && [WineConfinementClipCursorHandler isAvailable])
+@@ -2637,14 +2662,24 @@
+             [self endMouseLook:TRUE];
+             if (!changed) return TRUE;
+         }
+-        if (![clipCursorHandler startClippingCursor:rect])
+-        {
+-            if (centeredCursorWindow) [self endMouseLook:FALSE];
++        /* On entry, replace any previous tight clip before the first warp.
++         * On a recheck, don't momentarily expand an existing center pin. */
++        if (!centeredCursorWindow && ![clipCursorHandler startClippingCursor:rect])
++        {
+             if (locked != self.cursorClipLocksWindows) [self updateWindowsForCursorClipping];
+             return FALSE;
+         }
+         cursorGuard = guard;
+-        if (window) [self centerCursorInWindow:window rect:rect];
++        if (window)
++        {
++            [self centerCursorInWindow:window rect:rect];
++            if (![(WineConfinementClipCursorHandler*)clipCursorHandler startClippingCursor:rect
++                                                                              pinCenter:!!centeredCursorWindow])
++            {
++                [self endMouseLook:FALSE];
++                return FALSE;
++            }
++        }
+         else if (changed && warp)
+             [self setCursorPosition:NSPointToCGPoint([self flippedMouseLocation:[NSEvent mouseLocation]])];
+         if (locked != self.cursorClipLocksWindows) [self updateWindowsForCursorClipping];
+@@ -2694,10 +2729,15 @@
+             }
+             else
+             {
+-                cursorClickSerial++;
++                /* A new clip replaces any suspended one, but can arrive
++                 * before the click that caused it has acquired Wine focus. */
+                 suspendedCursorWindow = 0;
+                 cursorUnlocked = CGRectIsNull(*newClip);
+-                if (cursorUnlocked) [self endMouseLook:FALSE];
++                if (cursorUnlocked)
++                {
++                    cursorClickSerial++;
++                    [self endMouseLook:FALSE];
++                }
+             }
+             wineCursorClip = cursorUnlocked ? CGRectInfinite : *newClip;
+             wineCursorWindow = 0;
+@@ -2723,9 +2763,12 @@
+             {
+                 NSRect content = [key contentRectForFrameRect:[key frame]];
+                 NSRect screen = wine_screen_frame([key screen]);
+-                if (!requested || NSContainsRect(clip, screen))
++                BOOL fullscreen = [key finewineIsFullScreenOnDisplay];
++                /* Some games clip through the last pixel, not the exclusive
++                 * right and bottom edges. Never expand the game's bounds. */
++                if (!requested || NSContainsRect(clip, screen) ||
++                    (fullscreen && clientWantsCursorHidden && NSContainsRect(clip, NSInsetRect(screen, 2, 2))))
+                 {
+-                    BOOL fullscreen = [key finewineIsFullScreenOnDisplay];
+                     BOOL center = fullscreen && clientWantsCursorHidden && ![windowsBeingDragged count] &&
+                                   suspendedCursorWindow != key.windowNumber && macdrv_get_window_hwnd(key) &&
+                                   NtUserGetForegroundWindow() == macdrv_get_window_hwnd(key);
+@@ -2788,7 +2831,9 @@
+                 if (status == STATUS_NOT_FOUND) [self finewineUpdateCursorClip:&CGRectNull];
+                 if (status != STATUS_RETRY) return;
+             }
+-            else if (!clientWantsCursorHidden || ![window finewineIsFullScreenOnDisplay] ||
++            /* A stationary press can itself enter camera mode. Don't finish
++             * this click early just because the cursor is still visible. */
++            else if (![window finewineIsFullScreenOnDisplay] || ![window finewineDrawsWithGPU] ||
+                      NtUserGetForegroundWindow() == macdrv_get_window_hwnd(window))
+             {
+                 /* A system grab can re-associate the mouse without moving it.
+@@ -3048,6 +3093,17 @@
+             macdrv_send_mouse_input(macdrv_get_window_hwnd(targetWindow), flags, x, y, 0, time_ms, NULL);
+ 
+             lastTargetWindow = targetWindow;
++
++            /* A system grab can re-associate the pointer behind our back.
++             * Use the event's location as a cheap drift detector; only query
++             * the actual cursor and revalidate focus if it left the center.
++             * Send the motion first so a repair warp can't eat its delta. */
++            if (centeredCursorWindow)
++            {
++                CGRect rect = clipCursorHandler.cursorClipRect;
++                if (fabs(point.x - CGRectGetMidX(rect)) >= 1 || fabs(point.y - CGRectGetMidY(rect)) >= 1)
++                    [self finewineUpdateCursorClip:NULL];
++            }
+         }
+         else
+             lastTargetWindow = nil;
+diff --git a/dlls/winemac.drv/cocoa_cursorclipping.h b/dlls/winemac.drv/cocoa_cursorclipping.h
+--- a/dlls/winemac.drv/cocoa_cursorclipping.h
++++ b/dlls/winemac.drv/cocoa_cursorclipping.h
+@@ -69,5 +69,6 @@
+ 
+     /* Returns true if the API in use by this handler is available. */
+     + (BOOL) isAvailable;
++    - (BOOL) startClippingCursor:(CGRect)rect pinCenter:(BOOL)pin;
+ 
+ @end
+diff --git a/dlls/winemac.drv/cocoa_cursorclipping.m b/dlls/winemac.drv/cocoa_cursorclipping.m
+--- a/dlls/winemac.drv/cocoa_cursorclipping.m
++++ b/dlls/winemac.drv/cocoa_cursorclipping.m
+@@ -451,6 +451,11 @@
+ 
+     - (BOOL) startClippingCursor:(CGRect)rect
+     {
++        return [self startClippingCursor:rect pinCenter:NO];
++    }
++
++    - (BOOL) startClippingCursor:(CGRect)rect pinCenter:(BOOL)pin
++    {
+         /* A panel can be ahead of the game in the all-Spaces window list. Only
+          * the key window (or a child of it) has effective confinement. */
+         NSWindow *ownerWindow = [NSApp keyWindow];
+@@ -467,6 +472,12 @@
+             return FALSE;
+         }
+ 
++        /* Keep the logical clip for SetCursorPos. Only the native pointer is
++         * confined to a single point if a system grab re-attaches the mouse. */
++        if (pin)
++            clipRectInWindowCoords = NSMakeRect(NSMidX(clipRectInWindowCoords) - 0.5,
++                                               NSMidY(clipRectInWindowCoords) - 0.5, 1, 1);
++
+         /* AppKit can drop the rect without changing Wine's cached screen rect.
+          * Moving the window also changes its window-relative coordinates. */
+         if (!clippingCursor || ![ownerWindow respondsToSelector:@selector(mouseConfinementRect)] ||

@@ -1,0 +1,333 @@
+ntdll: accelerate checked mixed-page reads on Apple silicon
+
+Keep four recent host PCs per set so interleaved loads can warm up.
+Preserve the pin, revalidation and acquire semantics of 0160. On an
+interruption inside the pinned leaf drop the pin and resume as a cache
+miss before a handler can suspend or enter the VM. Pair the copy-out
+guard with the Darwin _longjmp used by 0167.
+
+See tests/runtime/code-remap.c and tests/runtime/bench-mixed-read.c.
+
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index b27d05b..7c33191 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -75,7 +75,6 @@ struct arm64_thread_data
+     ULONG_PTR exclusive_addr;
+     ULONG64 exclusive_value;
+     SIZE_T exclusive_size;
+-    ULONG_PTR mixed_reads[8];
+ #endif
+ };
+ 
+@@ -339,6 +338,32 @@ static inline struct thread_data *init_handler( ucontext_t *sigcontext )
+     return get_thread_data();
+ }
+ 
++#ifdef __APPLE__
++/* An asynchronous handler can suspend, exit, replace the context, or need
++ * virtual_mutex itself. The interrupted syscall must not retain a pin in
++ * any of those cases. x6 is the reader count throughout [pinned,unpinned).
++ * Resume as a miss, never at an instruction that still uses the alias. */
++static inline BOOL interrupt_mixed_read( struct thread_data *data, ucontext_t *ctx )
++{
++    extern const ULONG_PTR mixed_pinned, mixed_unpinned, mixed_miss;
++
++    if (PC_sig(ctx) < mixed_pinned || PC_sig(ctx) >= mixed_unpinned ||
++        !data || !is_inside_syscall( data, SP_sig(ctx) )) return FALSE;
++    __atomic_sub_fetch( (unsigned int *)REGn_sig(6, ctx), 1, __ATOMIC_SEQ_CST );
++    PC_sig(ctx) = mixed_miss;
++    return TRUE;
++}
++#endif
++
++static inline struct thread_data *init_async_handler( ucontext_t *ctx )
++{
++    struct thread_data *data = init_handler( ctx );
++#ifdef __APPLE__
++    interrupt_mixed_read( data, ctx );
++#endif
++    return data;
++}
++
+ 
+ /***********************************************************************
+  *           leave_handler
+@@ -1649,25 +1674,34 @@ static BOOL emulate_jit_write( struct thread_data *data, ucontext_t *ctx )
+ }
+ 
+ 
+-/* AArch64 PCs are aligned. Keep the first three hits in the low bits of
+- * a small per-thread table. Collisions delay promotion, never grant access. */
++/* Four ways let neighbouring loads warm up together. Keep the most recent
++ * PC first, including sites that have already sent their notification. */
+ static BOOL hot_mixed_read( struct thread_data *data, ucontext_t *ctx )
+ {
+     CHPE_V2_CPU_AREA_INFO *cpu = data->teb->ChpeV2CpuAreaInfo;
+-    ULONG_PTR pc = PC_sig(ctx) - 4, *sites = arm64_thread_data(data)->mixed_reads;
+-    ULONG_PTR *slot = &sites[((pc >> 2) ^ (pc >> 6)) & 7];
++    ULONG_PTR pc = PC_sig(ctx) - 4, previous = pc | 1, *sites;
++    unsigned int i;
+ 
+     if (!__atomic_load_n( &mixed_read_feedback, __ATOMIC_RELAXED ) || !cpu || !cpu->InSimulation ||
+         cpu->InSyscallCallback || (void *)REGn_sig(28, ctx) != cpu->EmulatorData[0] ||
+         SP_sig(ctx) < cpu->EmulatorStackLimit || SP_sig(ctx) > cpu->EmulatorStackBase) return FALSE;
+-    if ((*slot & ~(ULONG_PTR)3) != pc) *slot = pc | 1;
+-    else if ((*slot & 3) == 3)
++
++    sites = data->mixed_reads[((pc >> 2) ^ (pc >> 8) ^ (pc >> 16)) % ARRAY_SIZE(data->mixed_reads)];
++    for (i = 0; i < ARRAY_SIZE(data->mixed_reads[0]); i++)
+     {
+-        *slot = pc;
+-        count_mixed( MIXED_HOT );
+-        return TRUE;
++        ULONG_PTR entry = sites[i];
++        sites[i] = previous;
++        if ((entry & ~(ULONG_PTR)3) == pc)
++        {
++            /* Low bits 1..3 count hits; zero means already reported. */
++            sites[0] = pc | ((entry & 3) ? (entry + 1) & 3 : 0);
++            if ((entry & 3) != 3) return FALSE;
++            count_mixed( MIXED_HOT );
++            return TRUE;
++        }
++        if (!entry) break;
++        previous = entry;
+     }
+-    else if (*slot & 3) ++*slot;
+     return FALSE;
+ }
+ 
+@@ -1841,6 +1875,14 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)PC_sig(sigcontext) };
+     DWORD64 esr = get_fault_esr( sigcontext );
+ 
++#ifdef __APPLE__
++    /* An alias fault must not enter virtual_mutex with the pin held. */
++    if (interrupt_mixed_read( data, sigcontext ))
++    {
++        leave_handler( data, sigcontext );
++        return;
++    }
++#endif
+     switch (ESR_ELx_EC(esr))
+     {
+     case ESR_ELx_EC_IABT_LOW:
+@@ -1939,7 +1981,7 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ static void ill_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ {
+     ucontext_t *sigcontext = _sigcontext;
+-    struct thread_data *data = init_handler( sigcontext );
++    struct thread_data *data = init_async_handler( sigcontext );
+     CONTEXT context;
+     EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION,
+                              .ExceptionAddress = (void *)PC_sig(sigcontext) };
+@@ -1977,7 +2019,7 @@ static void ill_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ {
+     ucontext_t *sigcontext = _sigcontext;
+-    struct thread_data *data = init_handler( sigcontext );
++    struct thread_data *data = init_async_handler( sigcontext );
+     CONTEXT context;
+     EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION,
+                              .ExceptionAddress = (void *)PC_sig(sigcontext) };
+@@ -2049,7 +2091,7 @@ static void trap_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ {
+     ucontext_t *sigcontext = _sigcontext;
+-    struct thread_data *data = init_handler( sigcontext );
++    struct thread_data *data = init_async_handler( sigcontext );
+     CONTEXT context;
+     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)PC_sig(sigcontext) };
+ 
+@@ -2115,7 +2157,7 @@ static void fpe_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ static void int_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ {
+     ucontext_t *sigcontext = _sigcontext;
+-    struct thread_data *data = init_handler( sigcontext );
++    struct thread_data *data = init_async_handler( sigcontext );
+     HANDLE handle;
+ 
+     if (p__wine_ctrl_routine)
+@@ -2136,7 +2178,7 @@ static void int_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ static void abrt_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ {
+     ucontext_t *sigcontext = _sigcontext;
+-    struct thread_data *data = init_handler( sigcontext );
++    struct thread_data *data = init_async_handler( sigcontext );
+     CONTEXT context;
+     EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_WINE_ASSERTION,
+                              .ExceptionFlags = EXCEPTION_NONCONTINUABLE,
+@@ -2160,7 +2202,7 @@ static void abrt_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ static void quit_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ {
+     ucontext_t *sigcontext = _sigcontext;
+-    struct thread_data *data = init_handler( sigcontext );
++    struct thread_data *data = init_async_handler( sigcontext );
+ 
+     if (is_inside_syscall( data, SP_sig(sigcontext) )) abort_thread(0);
+     user_mode_abort_thread( 0, get_syscall_frame( data ));
+@@ -2200,7 +2242,7 @@ static void save_syscall_entry_frame( ucontext_t *sigcontext )
+ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ {
+     ucontext_t *sigcontext = _sigcontext;
+-    struct thread_data *data = init_handler( sigcontext );
++    struct thread_data *data = init_async_handler( sigcontext );
+     CHPE_V2_CPU_AREA_INFO *chpe;
+     CONTEXT context;
+ 
+@@ -2277,7 +2319,7 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ {
+     ucontext_t *sigcontext = _sigcontext;
+-    struct thread_data *data = init_handler( sigcontext );
++    struct thread_data *data = init_async_handler( sigcontext );
+     struct syscall_frame *frame = get_syscall_frame( data );
+     DWORD i;
+ 
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index b252c90..19567c1 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -128,6 +128,9 @@ struct thread_data
+     void        *param;             /* thread entry point parameter */
+     struct list  entry;             /* entry in TEB list */
+     char         debug_info[0x800]; /* debug_info structure */
++#if defined(__APPLE__) && defined(__aarch64__)
++    ULONG_PTR    mixed_reads[64][4]; /* host PC and promotion count, never page rights */
++#endif
+     char         signal_stack[];    /* signal stack */
+     /* char kernel_stack[] */
+ };
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index b145872..22e0349 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -89,6 +89,9 @@
+ #include "winnt.h"
+ #include "winternl.h"
+ #include "ddk/wdm.h"
++#if defined(__APPLE__) && defined(__aarch64__)
++#include "wine/asm.h"
++#endif
+ #include "wine/list.h"
+ #include "wine/rbtree.h"
+ #include "unix_private.h"
+@@ -5667,6 +5670,59 @@ void virtual_end_locked_access( struct locked_access *access )
+     }
+ }
+ 
++/* Like pin_alias(), but no signal-mask syscalls on a hit. The pin is owned
++ * exactly between the two LDADDALs: a signal delivered in that interval
++ * releases it and redirects to the miss return (see signal_arm64.c). Keep x6
++ * live and never call out or touch the caller's memory while pinned. */
++C_ASSERT( offsetof(struct page_alias, page) == 0 );
++C_ASSERT( offsetof(struct page_alias, readers) == 8 );
++C_ASSERT( offsetof(struct page_alias, mapping) == 16 );
++C_ASSERT( offsetof(struct page_alias, readable) == 24 );
++extern BOOL read_mixed_alias( struct page_alias *slot, ULONG_PTR page, unsigned int mask,
++                              SIZE_T offset, SIZE_T len, ULONG64 *value );
++__ASM_GLOBAL_FUNC( read_mixed_alias,
++                   "add x6, x0, #8\n\t"
++                   "mov w7, #1\n\t"
++                   "ldaddal w7, w9, [x6]\n"
++                   __ASM_LOCAL_LABEL("mixed_pinned") ":\n\t"
++                   "mov w8, #0\n\t"
++                   "ldar x9, [x0]\n\t"
++                   "cmp x9, x1\n\t"
++                   "b.ne 6f\n\t"
++                   "ldr w9, [x0, #24]\n\t"
++                   "tst w9, w2\n\t"
++                   "b.eq 6f\n\t"
++                   "ldr x9, [x0, #16]\n\t"
++                   "add x9, x9, x3\n\t"
++                   "tbnz w4, #0, 1f\n\t"
++                   "tbnz w4, #1, 2f\n\t"
++                   "tbnz w4, #2, 3f\n\t"
++                   "tbnz w4, #3, 4f\n\t"
++                   "ldr q0, [x9]\n\t"
++                   "b 5f\n"
++                   "1: ldr b0, [x9]\n\t"
++                   "b 5f\n"
++                   "2: ldr h0, [x9]\n\t"
++                   "b 5f\n"
++                   "3: ldr s0, [x9]\n\t"
++                   "b 5f\n"
++                   "4: ldr d0, [x9]\n"
++                   "5: dmb ishld\n\t"
++                   "mov w8, #1\n"
++                   "6: mov w7, #-1\n\t"
++                   "ldaddal w7, w9, [x6]\n"
++                   __ASM_LOCAL_LABEL("mixed_unpinned") ":\n\t"
++                   "cbz w8, 7f\n\t"
++                   "str q0, [x5]\n\t"
++                   "mov w0, #1\n\t"
++                   "ret\n"
++                   __ASM_LOCAL_LABEL("mixed_miss") ":\n"
++                   "7: mov w0, #0\n\t"
++                   "ret" )
++__ASM_GLOBAL_POINTER( __ASM_NAME("mixed_pinned"), __ASM_LOCAL_LABEL("mixed_pinned") )
++__ASM_GLOBAL_POINTER( __ASM_NAME("mixed_unpinned"), __ASM_LOCAL_LABEL("mixed_unpinned") )
++__ASM_GLOBAL_POINTER( __ASM_NAME("mixed_miss"), __ASM_LOCAL_LABEL("mixed_miss") )
++
+ /* The null-address probe negotiates feedback with FEX. A real load pins the
+  * current alias, and drops the pin before touching the caller's buffer. */
+ static NTSTATUS query_mixed_read( ULONG_PTR addr, void *buffer, SIZE_T len )
+@@ -5674,9 +5730,8 @@ static NTSTATUS query_mixed_read( ULONG_PTR addr, void *buffer, SIZE_T len )
+     ULONG_PTR page = addr & ~host_page_mask;
+     struct page_alias *slot;
+     unsigned int mask;
+-    const BYTE *ptr;
+-    ULONG64 value[2] = {0};
+-    sigset_t sigset;
++    ULONG64 value[2];
++    jmp_buf jmp;
+ 
+     if (host_page_size != 0x4000 || !is_arm64ec()) return STATUS_NOT_SUPPORTED;
+     if (!buffer) return STATUS_INVALID_PARAMETER;
+@@ -5691,37 +5746,19 @@ static NTSTATUS query_mixed_read( ULONG_PTR addr, void *buffer, SIZE_T len )
+         }
+         slot = alias_slot( page );
+         mask = 1u << ((addr - page) >> page_shift);
+-        pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
+-        if ((ptr = pin_alias( slot, page, mask, FALSE )))
+-        {
+-            ptr += addr - page;
+-            switch (len)
+-            {
+-            case 1: value[0] = *ptr; break;
+-            case 2: memcpy( value, ptr, 2 ); break;
+-            case 4: memcpy( value, ptr, 4 ); break;
+-            case 8: memcpy( value, ptr, 8 ); break;
+-            case 16: memcpy( value, ptr, 16 ); break;
+-            }
+-            __atomic_thread_fence( __ATOMIC_ACQUIRE );
+-            __atomic_sub_fetch( &slot->readers, 1, __ATOMIC_SEQ_CST );
+-        }
+-        pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+-        if (!ptr)
++        if (__atomic_load_n( &slot->page, __ATOMIC_RELAXED ) != page ||
++            !read_mixed_alias( slot, page, mask, addr - page, len, value ))
+         {
+             count_mixed( MIXED_MISS );
+             return STATUS_NOT_FOUND;
+         }
+     }
+-    __TRY
+-    {
+-        memcpy( buffer, value, len );
+-    }
+-    __EXCEPT
+-    {
+-        return STATUS_ACCESS_VIOLATION;
+-    }
+-    __ENDTRY
++    /* Match handle_syscall_fault's Darwin _longjmp. The copy does not
++     * change the signal mask; saving it and the altstack costs two traps. */
++    if (_setjmp( jmp )) return STATUS_ACCESS_VIOLATION;
++    ntdll_set_exception_jmp_buf( jmp );
++    memcpy( buffer, value, len );
++    ntdll_set_exception_jmp_buf( NULL );
+     if (!addr) __atomic_store_n( &mixed_read_feedback, TRUE, __ATOMIC_RELAXED );
+     else count_mixed( len == 16 ? MIXED_HIT128 : MIXED_HIT );
+     return STATUS_SUCCESS;

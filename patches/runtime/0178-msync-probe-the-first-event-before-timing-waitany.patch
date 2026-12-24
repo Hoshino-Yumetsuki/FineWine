@@ -1,0 +1,39 @@
+From: FineWine
+Subject: [PATCH] msync: Probe a mapped first event before timing WaitAny.
+
+A non-alertable WaitAny with a relative timeout used to read the clock and
+look up the entire set even when the first event was already signaled.
+After inproc_wait has checked and pinned every handle, allow one bounded
+probe of that event. On a miss the relative budget starts after the probe.
+Start it before a cold mapping, a mutex or semaphore acquisition loop or a
+second slot. Keep the original ordered scan and deadline across retries.
+
+No new switch. Run tests/test-msync-waitall.py on the patched tree and the
+wait-any-timed group in tests/runtime/bench.c. With MSync on and diagnostics
+off, 12 alternating pairs against 0177 took a median 39.55 to 19.95 ns on
+ARM64 and 42.45 to 23.65 ns on x64/FEX for two warm events, first ready,
+5 s timeout. Later hits were up to 1.3% slower in this run.
+
+Generated-by: LLM
+---
+diff --git a/dlls/ntdll/unix/msync.c b/dlls/ntdll/unix/msync.c
+index 2577438..f5e33dc 100644
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -874,6 +874,16 @@ NTSTATUS msync_wait_objs( const DWORD count, const int *objs, BOOLEAN wait_any,
+         return STATUS_TIMEOUT;
+     }
+
++    /* As for a single wait, only a mapped event has a bounded first probe.
++     * Start the relative timeout before mapping or trying any other slot. */
++    if (count > 1 && wait_any && !alert_obj && timeout && timeout->QuadPart < 0)
++    {
++        struct event *first = lookup_shm( objs[0], FALSE );
++        if (first && first->msync_type != MSYNC_MUTEX && first->msync_type != MSYNC_SEMAPHORE &&
++            msync_try_acquire( first, current_tid ) == STATUS_SUCCESS)
++            return STATUS_SUCCESS;
++    }
++
+     objs_shm = count <= ARRAY_SIZE( small_shm ) ? small_shm : multi_shm;
+     if (alert_obj)
+     {

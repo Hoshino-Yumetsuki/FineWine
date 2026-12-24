@@ -3,19 +3,22 @@ import Foundation
 /// Pulls the icon out of a Windows executable so its shortcut app can wear it.
 public enum PEIcon {
     private struct Reader {
-        let bytes: [UInt8]
-        func u8(_ o: Int) -> Int? { o >= 0 && o < bytes.count ? Int(bytes[o]) : nil }
+        let bytes: UnsafeRawBufferPointer
+
+        func contains(_ offset: Int, _ count: Int) -> Bool {
+            offset >= 0 && count >= 0 && offset <= bytes.count - count
+        }
         func u16(_ o: Int) -> Int? {
-            guard o >= 0, o + 2 <= bytes.count else { return nil }
+            guard contains(o, 2) else { return nil }
             return Int(bytes[o]) | Int(bytes[o + 1]) << 8
         }
         func u32(_ o: Int) -> Int? {
-            guard o >= 0, o + 4 <= bytes.count else { return nil }
+            guard contains(o, 4) else { return nil }
             return Int(bytes[o]) | Int(bytes[o + 1]) << 8 | Int(bytes[o + 2]) << 16 | Int(bytes[o + 3]) << 24
         }
-        func slice(_ o: Int, _ count: Int) -> [UInt8]? {
-            guard o >= 0, count >= 0, o + count <= bytes.count else { return nil }
-            return Array(bytes[o..<o + count])
+        func slice(_ o: Int, _ count: Int) -> UnsafeRawBufferPointer? {
+            guard contains(o, count) else { return nil }
+            return UnsafeRawBufferPointer(rebasing: bytes[o..<(o + count)])
         }
     }
 
@@ -26,7 +29,13 @@ public enum PEIcon {
 
     /// The executable's first icon group as `.ico` file data, or `nil` if it has none.
     public static func icoData(fromExecutable data: Data) -> Data? {
-        let r = Reader(bytes: [UInt8](data))
+        // Keep all views of the mapped executable inside this borrow. Only the ICO owns its bytes.
+        data.withUnsafeBytes { bytes in
+            parse(Reader(bytes: bytes))
+        }
+    }
+
+    private static func parse(_ r: Reader) -> Data? {
         guard r.u16(0) == 0x5A4D, let pe = r.u32(0x3C), r.u32(pe) == 0x0000_4550,
               let sectionCount = r.u16(pe + 6), let optionalSize = r.u16(pe + 20) else { return nil }
         let optional = pe + 24
@@ -68,7 +77,7 @@ public enum PEIcon {
             return out
         }
         /// The bytes of the first language's data under a name/id entry.
-        func resourceData(_ entry: (id: Int?, offset: Int, isDirectory: Bool)) -> [UInt8]? {
+        func resourceData(_ entry: (id: Int?, offset: Int, isDirectory: Bool)) -> UnsafeRawBufferPointer? {
             var leaf = entry
             if leaf.isDirectory {
                 guard let first = entries(at: leaf.offset).first, !first.isDirectory else { return nil }
@@ -89,10 +98,10 @@ public enum PEIcon {
         // GRPICONDIR: reserved, type (1 = icon), count, then 14-byte entries ending in an icon id.
         let g = Reader(bytes: group)
         guard g.u16(2) == 1, let count = g.u16(4), count > 0 else { return nil }
-        var images: [(header: [UInt8], data: [UInt8])] = []
+        var images: [(header: UnsafeRawBufferPointer, data: UnsafeRawBufferPointer)] = []
         for i in 0..<count {
             let e = 6 + i * 14
-            guard let header = g.slice(e, 12), let id = g.u16(e + 12),
+            guard let header = g.slice(e, 8), let id = g.u16(e + 12),
                   let icon = icons.first(where: { $0.id == id }),
                   let image = resourceData(icon) else { continue }
             images.append((header, image))
@@ -100,16 +109,18 @@ public enum PEIcon {
         guard !images.isEmpty else { return nil }
 
         // An .ico file is the same directory with file offsets in place of resource ids.
-        var ico: [UInt8] = [0, 0, 1, 0, UInt8(images.count & 0xFF), UInt8(images.count >> 8)]
+        var ico = Data([0, 0, 1, 0, UInt8(images.count & 0xFF), UInt8(images.count >> 8)])
         var offset = 6 + images.count * 16
         for image in images {
-            ico += image.header.prefix(8)
-            ico += le32(image.data.count)
-            ico += le32(offset)
+            guard offset <= Int(UInt32.max) else { return nil }
+            ico.append(contentsOf: image.header)
+            ico.append(contentsOf: le32(image.data.count))
+            ico.append(contentsOf: le32(offset))
             offset += image.data.count
         }
-        for image in images { ico += image.data }
-        return Data(ico)
+        ico.reserveCapacity(offset)
+        for image in images { ico.append(contentsOf: image.data) }
+        return ico
     }
 
     static func le32(_ value: Int) -> [UInt8] {

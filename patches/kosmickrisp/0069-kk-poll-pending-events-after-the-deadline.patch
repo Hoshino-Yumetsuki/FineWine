@@ -1,0 +1,59 @@
+kk: avoid blocking on pending events when the deadline has passed
+
+WaitSemaphores and WaitForFences convert a zero timeout to a deadline
+of now. With a pending MTLSharedEvent on an M5, even a zero-ms Metal
+wait took about 10 us per call. Check the value once the deadline has
+passed and return timeout (or device lost) on a miss, about 22 ns in
+the same test. A hit costs an extra read: always leave the successful
+wait and its memory visibility guarantees to Metal.
+
+Mesa also passes literal zero for GetFenceStatus and for each event
+in a wait-any loop. Skip the unnecessary clock read there, but keep
+Metal's wait rather than turn that loop into a tight value poll.
+No new switch. Test with tests/kosmickrisp/sync-poll.sh on a patched
+Mesa tree; add --metal for the before/after shared event benchmark.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_sync.c b/src/kosmickrisp/vulkan/kk_sync.c
+index a764c95..723f71a 100644
+--- a/src/kosmickrisp/vulkan/kk_sync.c
++++ b/src/kosmickrisp/vulkan/kk_sync.c
+@@ -60,21 +60,25 @@ kk_timeline_wait(struct vk_device *device, struct vk_sync *sync,
+    struct kk_sync_timeline *timeline =
+       container_of(sync, struct kk_sync_timeline, base);
+
+-   /* abs_timeout_ns is the point in time when we should stop waiting, not the
+-    * absolute time in ns. Therefore, we need to compute the delta from now to
+-    * when we should stop waiting and convert to ms for Metal to be happy
+-    * (Similar to what dzn does).
++   /* GetFenceStatus and Mesa's wait-any loop pass zero. Skip the clock
++    * but keep the Metal wait so the loop doesn't spin on signaledValue.
+     */
+-   uint64_t timeout_ms = 0u;
++   uint64_t timeout_ms = 0;
+    if (abs_timeout_ns == OS_TIMEOUT_INFINITE) {
+       timeout_ms = OS_TIMEOUT_INFINITE;
+-   } else {
+-      uint64_t cur_time = os_time_get_nano();
+-      uint64_t rel_timeout_ns =
+-         abs_timeout_ns > cur_time ? abs_timeout_ns - cur_time : 0;
+-
+-      timeout_ms =
+-         (rel_timeout_ns / 1000000) + (rel_timeout_ns % 1000000 ? 1 : 0);
++   } else if (abs_timeout_ns != 0) {
++      const uint64_t now = os_time_get_nano();
++      if (abs_timeout_ns > now) {
++         const uint64_t ns = abs_timeout_ns - now;
++         timeout_ms = ns / 1000000 + (ns % 1000000 != 0);
++      } else if (mtl_shared_event_get_signaled_value(timeline->mtl_handle) <
++                 wait_value) {
++         /* A zero relative timeout becomes an absolute deadline of now.
++          * Metal can block even for zero ms on a pending event. Only rule
++          * out success here: a successful wait must still go through Metal.
++          */
++         return vk_device_is_lost(device) ? VK_ERROR_DEVICE_LOST : VK_TIMEOUT;
++      }
+    }
+    const uint64_t slice_ms = 100u;
+    for (;;) {

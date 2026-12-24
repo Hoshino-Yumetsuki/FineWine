@@ -1,8 +1,17 @@
+winemetal: reuse compiled pipelines in a per-prefix Metal archive
+
+Look up earlier chunks before compiling and serialize new chunks while idle.
+Small archives used to hit a 128-file ceiling well below the disk budget.
+Keep the newest chunks by total bytes alone. Zero MiB means unlimited;
+unset FW_DXMT_PIPELINE_ARCHIVE_DIR to disable this archive entirely.
+Check retention with tests/dxmt/run-archive-budget.sh on a patched tree.
+
+Generated-by: LLM
+
 diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
-index 8ac40b4..ebd45de 100644
 --- a/src/winemetal/unix/winemetal_unix.c
 +++ b/src/winemetal/unix/winemetal_unix.c
-@@ -11,10 +11,346 @@
+@@ -11,10 +11,363 @@
  #include <mach/mach_port.h>
  #include <dispatch/dispatch.h>
  #include <notify.h>
@@ -20,7 +29,7 @@ index 8ac40b4..ebd45de 100644
 + * checks them first with MTLPipelineOptionFailOnBinaryArchiveMiss, and records only newly
 + * compiled pipelines into a writable chunk archive. Serialization is idle-gated (never runs
 + * concurrently with pipeline builds) to avoid Metal's concurrent-archive SIGSEGV, writes
-+ * atomically via .tmp + rename, deletes corrupt/incompatible chunks, and enforces file/MB caps. */
++ * atomically via .tmp + rename, deletes corrupt/incompatible chunks, and enforces a byte budget. */
 +static struct {
 +  bool initialized;
 +  bool on;
@@ -37,7 +46,6 @@ index 8ac40b4..ebd45de 100644
 +  uint64_t idle_ns;
 +  uint64_t flush_ns;
 +  uint64_t last_write_ns;
-+  uint32_t max_files;
 +  uint64_t max_bytes;
 +  dispatch_source_t timer;
 +} fw_dxmt_archive;
@@ -65,6 +73,23 @@ index 8ac40b4..ebd45de 100644
 +  if (end == v || (end && *end != '\0'))
 +    return fallback;
 +  return (uint64_t)parsed;
++}
++
++/* The app passes MiB; only an explicit zero disables the budget. */
++static uint64_t
++fw_dxmt_archive_max_bytes(void) {
++  const uint64_t fallback = UINT64_C(32768) << 20;
++  const char *s = getenv("FW_DXMT_PIPELINE_ARCHIVE_MAX_MB");
++  if (!s || !*s)
++    return fallback;
++  uint64_t mib = 0;
++  for (; *s; ++s) {
++    unsigned digit = *s - '0';
++    if (digit > 9 || mib > ((UINT64_MAX >> 20) - digit) / 10)
++      return fallback;
++    mib = mib * 10 + digit;
++  }
++  return mib << 20;
 +}
 +
 +static void
@@ -124,7 +149,9 @@ index 8ac40b4..ebd45de 100644
 +}
 +
 +static void
-+fw_dxmt_archive_prune(void) {
++fw_dxmt_archive_prune(bool startup) {
++  if (!startup && !fw_dxmt_archive.max_bytes)
++    return;
 +  @autoreleasepool {
 +    NSFileManager *fm = [NSFileManager defaultManager];
 +    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:fw_dxmt_archive.dir error:nil];
@@ -134,32 +161,30 @@ index 8ac40b4..ebd45de 100644
 +    uint64_t total_bytes = 0;
 +    for (NSString *name in names) {
 +      NSString *full = [fw_dxmt_archive.dir stringByAppendingPathComponent:name];
-+      if ([name hasSuffix:@".tmp"]) {
++      if (startup && [name hasSuffix:@".tmp"]) {
 +        [fm removeItemAtPath:full error:nil];
 +        continue;
 +      }
-+      if (![name hasSuffix:@".mtlarchive"])
++      if (!fw_dxmt_archive.max_bytes || ![name hasSuffix:@".mtlarchive"])
 +        continue;
-+      NSDictionary *attrs = [fm attributesOfItemAtPath:full error:nil];
++      NSDictionary *attrs = [fm attributesOfItemAtPath:full error:NULL];
++      if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular])
++        continue;
 +      NSDate *mtime = attrs[NSFileModificationDate] ?: [NSDate distantPast];
 +      uint64_t fsize = [attrs[NSFileSize] unsignedLongLongValue];
 +      total_bytes += fsize;
 +      [chunks addObject:@{@"path": full, @"mtime": mtime, @"size": @(fsize)}];
 +    }
-+    /* Sort oldest first so we delete oldest chunks when over cap. */
++    if (total_bytes <= fw_dxmt_archive.max_bytes)
++      return;
 +    [chunks sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
 +      return [a[@"mtime"] compare:b[@"mtime"]];
 +    }];
-+    NSUInteger remaining = chunks.count;
 +    for (NSDictionary *entry in chunks) {
-+      bool over_files = fw_dxmt_archive.max_files > 0 && remaining > fw_dxmt_archive.max_files;
-+      bool over_bytes = fw_dxmt_archive.max_bytes > 0 && total_bytes > fw_dxmt_archive.max_bytes;
-+      if (!over_files && !over_bytes)
++      if (total_bytes <= fw_dxmt_archive.max_bytes)
 +        break;
-+      [fm removeItemAtPath:entry[@"path"] error:nil];
-+      uint64_t sz = [entry[@"size"] unsignedLongLongValue];
-+      total_bytes = total_bytes > sz ? total_bytes - sz : 0;
-+      remaining--;
++      if ([fm removeItemAtPath:entry[@"path"] error:NULL])
++        total_bytes -= [entry[@"size"] unsignedLongLongValue];
 +    }
 +  }
 +}
@@ -207,7 +232,7 @@ index 8ac40b4..ebd45de 100644
 +          }
 +          atomic_store(&fw_dxmt_archive.pending, 0);
 +          fw_dxmt_archive.last_write_ns = fw_dxmt_now_ns();
-+          fw_dxmt_archive_prune();
++          fw_dxmt_archive_prune(false);
 +        } else {
 +          unlink([tmpPath fileSystemRepresentation]);
 +        }
@@ -268,14 +293,15 @@ index 8ac40b4..ebd45de 100644
 +    fw_dxmt_archive.log_enabled = fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_LOG", 0) != 0;
 +    fw_dxmt_archive.idle_ns = fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_IDLE_S", 5) * 1000000000ull;
 +    fw_dxmt_archive.flush_ns = fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_FLUSH_S", 60) * 1000000000ull;
-+    fw_dxmt_archive.max_files = (uint32_t)fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_MAX_FILES", 128);
-+    fw_dxmt_archive.max_bytes = fw_dxmt_env_u64("FW_DXMT_PIPELINE_ARCHIVE_MAX_MB", 2048) * 1024ull * 1024ull;
++    fw_dxmt_archive.max_bytes = fw_dxmt_archive_max_bytes();
++    if (fw_dxmt_archive.log_enabled)
++      fprintf(stderr, "dxmt-archive: byte budget %llu (0 unlimited)\n", (unsigned long long)fw_dxmt_archive.max_bytes);
 +    fw_dxmt_archive.session = [[NSString stringWithFormat:@"%ld-%d", (long)time(NULL), (int)getpid()] retain];
 +    fw_dxmt_archive.lookup_archives = [[NSMutableArray alloc] init];
 +    fw_dxmt_archive.last_write_ns = fw_dxmt_now_ns();
 +
 +    /* Clean stale .tmp files and enforce limits before loading existing chunks. */
-+    fw_dxmt_archive_prune();
++    fw_dxmt_archive_prune(true);
 +
 +    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:nil];
 +    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
@@ -349,7 +375,7 @@ index 8ac40b4..ebd45de 100644
  /* FineWine: whether a picture smaller than its window is to be upscaled by MetalFX. The
   * switch can be thrown while the program runs: FINEWINE_METALFX_AUTO=0 starts with it off,
   * and the state of the notification "finewine.metalfx.<process id>" overrides that (1 on,
-@@ -511,19 +847,62 @@ _MTLDevice_newComputePipelineState(void *obj) {
+@@ -511,19 +864,62 @@ _MTLDevice_newComputePipelineState(void *obj) {
      if (info->immutable_buffers & (1 << i))
        descriptor.buffers[i].mutability = MTLMutabilityImmutable;
    }
@@ -421,7 +447,7 @@ index 8ac40b4..ebd45de 100644
    }
    [descriptor release];
    return STATUS_SUCCESS;
-@@ -695,21 +1074,62 @@ _MTLDevice_newRenderPipelineState(void *obj) {
+@@ -695,21 +1091,62 @@ _MTLDevice_newRenderPipelineState(void *obj) {
    descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
    descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
  
@@ -494,7 +520,7 @@ index 8ac40b4..ebd45de 100644
    }
    [descriptor release];
    return STATUS_SUCCESS;
-@@ -763,31 +1183,76 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
+@@ -763,31 +1200,76 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
    descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->object_tgsize_is_multiple_of_sgwidth;
    descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
  

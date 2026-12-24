@@ -26,6 +26,35 @@ final class PEIconTests: XCTestCase {
         XCTAssertEqual(Array(ico.suffix(140)), small + large)
     }
 
+    func testMappedSliceProducesAnIndependentIco() throws {
+        let exe = PEBuilder.make(images: [(16, 16, [1, 2, 3]), (32, 32, [4, 5])])
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("fw-icon-\(UUID().uuidString).exe")
+        try (Data([0xFF]) + exe).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        let ico: Data
+        do {
+            let slice = try Data(contentsOf: file, options: .alwaysMapped).dropFirst()
+            // The group ends at EOF. The last byte is mapped but outside the truncated slice.
+            XCTAssertNil(PEIcon.icoData(fromExecutable: slice.dropLast()))
+            ico = try XCTUnwrap(PEIcon.icoData(fromExecutable: slice))
+        }
+        XCTAssertEqual(ico, Data([
+            0, 0, 1, 0, 2, 0,
+            16, 16, 0, 0, 1, 0, 32, 0, 3, 0, 0, 0, 38, 0, 0, 0,
+            32, 32, 0, 0, 1, 0, 32, 0, 2, 0, 0, 0, 41, 0, 0, 0,
+            1, 2, 3, 4, 5
+        ]))
+    }
+
+    func testRejectsOutOfBoundsResourceSize() {
+        var exe = PEBuilder.make(images: [(16, 16, [1])])
+        // PEBuilder ends with the group data entry (16 bytes), image (1), then group (20).
+        let groupEntry = exe.count - 16 - 1 - 20
+        exe.replaceSubrange((groupEntry + 4)..<(groupEntry + 8), with: Bytes.le32(0xFFFF_FFFF))
+        XCTAssertNil(PEIcon.icoData(fromExecutable: exe))
+    }
+
     func testWorksForPE32AsWell() {
         let exe = PEBuilder.make(images: [(32, 32, [1, 2, 3, 4])], pe32Plus: false)
         XCTAssertEqual(PEIcon.icoData(fromExecutable: exe)?.suffix(4), Data([1, 2, 3, 4]))

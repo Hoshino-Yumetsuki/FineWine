@@ -1,13 +1,5 @@
-/* Proton's per-program command-line additions (runtime patch 0120): a program started from a
- * path that names one of Proton's entries gets its switch appended, whether CreateProcess is
- * given the program's name or only a command line; other programs do not.
- *
- * Copies itself to %TEMP%\8Bit Fiesta Steam\nw.exe and to %TEMP%\finewine-plain\nw.exe, starts
- * them with the argument "child", which print their own command line, and prints
- *
- *   cmdline-additions: named=<0|1> cmdline=<0|1> other=<0|1>
- *
- * where 1 means the child saw --disable_direct_composition=1. Expected: 1 1 0. */
+/* Only the ARM64 WebView2 startup workaround belongs in CreateProcess. A program with
+ * a formerly matched game's name but no Chromium must keep its original arguments. */
 #include <windows.h>
 #include <stdio.h>
 #include <wchar.h>
@@ -43,15 +35,17 @@ static int run(const WCHAR *exe, BOOL with_app_name)
     CloseHandle(pi.hThread);
     CloseHandle(rd);
     MultiByteToWideChar(CP_UTF8, 0, buf, -1, out, ARRAYSIZE(out));
-    return wcsstr(out, L"--disable_direct_composition=1") != NULL;
+    if (!wcsstr(out, L" child") || wcsstr(out, L"--disable_direct_composition") ||
+        wcsstr(out, L"--in-process-gpu") || wcsstr(out, L"--disable-direct-composition")) return -1;
+    return wcsstr(out, L"--no-sandbox") != NULL;
 }
 
-static void place(const WCHAR *self, const WCHAR *temp, const WCHAR *folder, WCHAR *exe)
+static void place(const WCHAR *self, const WCHAR *temp, const WCHAR *folder, const WCHAR *name, WCHAR *exe)
 {
     WCHAR dir[MAX_PATH];
     swprintf(dir, MAX_PATH, L"%ls%ls", temp, folder);
     CreateDirectoryW(dir, NULL);
-    swprintf(exe, MAX_PATH, L"%ls\\nw.exe", dir);
+    swprintf(exe, MAX_PATH, L"%ls\\%ls", dir, name);
     CopyFileW(self, exe, FALSE);
 }
 
@@ -66,8 +60,8 @@ int wmain(int argc, WCHAR **argv)
     }
     GetModuleFileNameW(NULL, self, MAX_PATH);
     GetTempPathW(MAX_PATH, temp);
-    place(self, temp, L"8Bit Fiesta Steam", game);
-    place(self, temp, L"finewine-plain", plain);
+    place(self, temp, L"finewine-webview", L"msedgewebview2.exe", game);
+    place(self, temp, L"8Bit Fiesta Steam", L"nw.exe", plain);
     printf("cmdline-additions: named=%d cmdline=%d other=%d\n", run(game, TRUE), run(game, FALSE), run(plain, FALSE));
     return 0;
 }

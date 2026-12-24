@@ -117,6 +117,42 @@ static __attribute__((noinline)) ULONG64 sum_reads(const BYTE *src)
     return sum;
 }
 
+/* Exercise Wine's private checked read directly. A failed copy-out must
+ * leave neither a pinned mapping nor a stale exception jump buffer. */
+static int checked_reads(void)
+{
+    typedef LONG (WINAPI *query_fn)(HANDLE, const void *, ULONG, void *, SIZE_T, SIZE_T *);
+    query_fn query = (query_fn)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryVirtualMemory");
+    const ULONG mixed = 0x4659;
+    HANDLE process = GetCurrentProcess();
+    BYTE *p = VirtualAlloc(NULL, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    BYTE result[18], pattern[16];
+    DWORD old;
+
+    CHECK(p && query);
+    for (unsigned i = 0; i < sizeof(pattern); i++) pattern[i] = 17 + i * 13;
+    memcpy(p + 3, pattern, sizeof(pattern));
+    CHECK(VirtualProtect(p + 0x1000, 0x1000, PAGE_NOACCESS, &old));
+    CHECK(VirtualProtect(p + 0x4000, 0x4000, PAGE_NOACCESS, &old));
+    CHECK(*(volatile BYTE *)(p + 3) == pattern[0]); /* populate the alias */
+    for (SIZE_T len = 1; len <= sizeof(pattern); len *= 2)
+    {
+        memset(result, 0xcc, sizeof(result));
+        CHECK(query(process, p + 3, mixed, p + 0x4000, len, NULL) == (LONG)0xc0000005);
+        CHECK(!query(process, p + 3, mixed, result + 1, len, NULL));
+        CHECK(result[0] == 0xcc && result[len + 1] == 0xcc);
+        CHECK(!memcmp(result + 1, pattern, len));
+    }
+    CHECK(query(process, p + 3, mixed, result, 3, NULL) == (LONG)0xc000000d);
+    CHECK(query(process, p + 0xfff, mixed, result, 2, NULL) == (LONG)0xc000000d);
+    CHECK(query(process, p + 0x1000, mixed, result, 1, NULL) == (LONG)0xc0000225);
+    CHECK(VirtualProtect(p, 0x1000, PAGE_NOACCESS, &old));
+    CHECK(*(volatile BYTE *)(p + 0x2000) == 0); /* cache the new permission mask */
+    CHECK(query(process, p + 3, mixed, result, 1, NULL) == (LONG)0xc0000225);
+    CHECK(VirtualFree(p, 0, MEM_RELEASE));
+    return 0;
+}
+
 static volatile LONG progress, stop_reading;
 
 static DWORD WINAPI read_loop(void *arg)
@@ -238,8 +274,15 @@ static int mixed_reads(void)
     return 0;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    /* Keep direct queries out of the JIT promotion counters. */
+    if (argc == 2 && !strcmp(argv[1], "--checked-reads"))
+    {
+        CHECK(!checked_reads());
+        puts("checked-reads: ok");
+        return 0;
+    }
     HANDLE process = GetCurrentProcess();
     alloc2_fn alloc2 = (alloc2_fn)GetProcAddress(GetModuleHandleA("kernelbase.dll"), "VirtualAlloc2");
     MEMORY_BASIC_INFORMATION info;

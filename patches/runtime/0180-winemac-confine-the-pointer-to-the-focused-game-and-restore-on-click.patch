@@ -1,0 +1,505 @@
+winemac, server: confine the pointer to the focused game and restore on click
+
+Silver Palace could lose the pointer even after clicking back into the game. The
+window list can have a narrow panel above the game. Wine used that list for a
+program's own ClipCursor, although AppKit applies confinement to the key window
+and its children. A cached screen rect also said nothing about whether the window
+still had the right confinement rect. Patch 0172 only guarded full-screen games.
+
+Use the actual key window, check its local confinement on clicks and geometry
+changes, and bound game clips by the content area. Confine a hidden game pointer
+in windowed mode too. Keep tighter locks, including a single Retina pixel, and
+keep the full-screen Dock inset. Rechecking doesn't warp or start raw mouse look.
+
+Losing foreground releases the desktop. Remember an explicit clip on that input
+queue; on a click back in the same GPU window, let the server restore it only if
+it is still current. A later unlock or replacement wins. Automatic full-screen
+clips never become saved game requests. Regenerate the protocol header with
+tools/make_requests as in the runtime build.
+
+Tests: tests/winemac/run-fullscreen-cursor.sh and run-game-input-source.sh on
+the patched Wine tree. Neither test takes focus or moves the real mouse.
+
+Generated-by: LLM
+
+diff --git a/dlls/winemac.drv/cocoa_app.h b/dlls/winemac.drv/cocoa_app.h
+--- a/dlls/winemac.drv/cocoa_app.h
++++ b/dlls/winemac.drv/cocoa_app.h
+@@ -95,7 +95,9 @@
+ 
+     id<WineClipCursorHandler> clipCursorHandler;
+     CGRect wineCursorClip;           /* requested, in Windows coordinates; not the inset Mac clip */
+-    NSInteger cursorGuardWindow;     /* key game window guarded against the Dock, or zero */
++    NSInteger wineCursorWindow;      /* owner of an explicit request, zero until it has a key window */
++    NSInteger suspendedCursorWindow; /* ask the server once on a click back in this game */
++    BOOL cursorGuard;                /* implicit game bounds, not a geometry lock */
+ 
+     NSImage* applicationIcon;
+ 
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -2594,8 +2594,11 @@
+         }
+     }
+ 
+-    - (BOOL) startClippingCursor:(CGRect)rect
++    - (BOOL) applyCursorClip:(CGRect)rect guard:(BOOL)guard warp:(BOOL)warp
+     {
++        BOOL locked = self.cursorClipLocksWindows;
++        BOOL changed = !self.clippingCursor || !CGRectEqualToRect(rect, clipCursorHandler.cursorClipRect);
++
+         if (!clipCursorHandler) {
+             if (use_confinement_cursor_clipping && [WineConfinementClipCursorHandler isAvailable])
+                 clipCursorHandler = [[WineConfinementClipCursorHandler alloc] init];
+@@ -2603,21 +2606,21 @@
+                 clipCursorHandler = [[WineEventTapClipCursorHandler alloc] init];
+         }
+ 
+-        /* FineWine: the event-tap clipper detaches the mouse itself; it and mouse look
+-           must not overlap. */
+         if ([clipCursorHandler respondsToSelector:@selector(setCursorPosition:)])
++        {
++            /* The event tap detaches the mouse itself, independently of mouse look. */
+             [self endMouseLook:TRUE];
+-
+-        if (self.clippingCursor && CGRectEqualToRect(rect, clipCursorHandler.cursorClipRect))
+-            return TRUE;
+-
++            if (!changed) return TRUE;
++        }
+         if (![clipCursorHandler startClippingCursor:rect])
++        {
++            if (locked != self.cursorClipLocksWindows) [self updateWindowsForCursorClipping];
+             return FALSE;
+-
+-        [self setCursorPosition:NSPointToCGPoint([self flippedMouseLocation:[NSEvent mouseLocation]])];
+-
+-        [self updateWindowsForCursorClipping];
+-
++        }
++        cursorGuard = guard;
++        if (changed && warp)
++            [self setCursorPosition:NSPointToCGPoint([self flippedMouseLocation:[NSEvent mouseLocation]])];
++        if (locked != self.cursorClipLocksWindows) [self updateWindowsForCursorClipping];
+         return TRUE;
+     }
+ 
+@@ -2629,10 +2632,17 @@
+         if (![clipCursorHandler stopClippingCursor])
+             return FALSE;
+ 
+-        lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
++        if (cursorGuard)
++        {
++            cursorGuard = FALSE;
++            forceNextMouseMoveAbsolute = TRUE;
++        }
++        else
++        {
++            lastSetCursorPositionTime = [[NSProcessInfo processInfo] systemUptime];
++            [self updateWindowsForCursorClipping];
++        }
+ 
+-        [self updateWindowsForCursorClipping];
+-
+         return TRUE;
+     }
+ 
+@@ -2643,63 +2653,83 @@
+         return frame;
+     }
+ 
+-    /* FineWine (runtime patch 0172): keep an active game's cursor off the Dock, hot
+-     * corners and neighbouring displays. NULL rechecks the last request on a state
+-     * change; CGRectInfinite releases a program's clip. All geometry here is in points. */
++    /* NULL rechecks the current request. CGRectInfinite releases the Mac clip.
++     * Work in AppKit screen points until the final flip to Wine's top-down space. */
+     - (BOOL) finewineUpdateCursorClip:(const CGRect*)newClip
+     {
+         WineWindow* key = (WineWindow*)[NSApp keyWindow];
+-        if (newClip) wineCursorClip = *newClip;
+-        BOOL requested = !CGRectIsInfinite(wineCursorClip);
+-        CGRect rect = requested ? cgrect_mac_from_win(wineCursorClip) : CGRectInfinite;
+-        NSRect clip = NSRectFromCGRect(rect);
++        if (newClip)
++        {
++            if (!CGRectIsInfinite(*newClip)) suspendedCursorWindow = 0;
++            else if (wineCursorWindow) suspendedCursorWindow = wineCursorWindow;
++            wineCursorClip = *newClip;
++            wineCursorWindow = 0;
++        }
+ 
++        BOOL requested = !CGRectIsInfinite(wineCursorClip);
++        if (![NSApp isActive] || (!requested && !clientWantsCursorHidden)) return [self stopClippingCursor];
++        BOOL native = use_confinement_cursor_clipping && [WineConfinementClipCursorHandler isAvailable];
++        if (!native && !newClip) return TRUE;
++        NSRect clip = requested ? NSRectFromCGRect(cgrect_mac_from_win(wineCursorClip)) : NSZeroRect;
+         if (requested) [self flipRect:&clip];
+-        if ([NSApp isActive] && (requested || clientWantsCursorHidden) &&
+-            [key isKindOfClass:[WineWindow class]] && [key finewineIsFullScreenOnDisplay] &&
+-            [key finewineDrawsWithGPU] && use_confinement_cursor_clipping &&
+-            [WineConfinementClipCursorHandler isAvailable])
++
++        if (native)
+         {
+-            NSRect frame = wine_screen_frame([key screen]);
+-            if (!requested || NSContainsRect(clip, frame))
++            if (![key isKindOfClass:[WineWindow class]] || ![key isVisible] || [key isMiniaturized] ||
++                ![key isOnActiveSpace] || ![key screen] || [key finewineInFullScreenTransition])
++                return [self stopClippingCursor];
++            if (requested && !wineCursorWindow) wineCursorWindow = key.windowNumber;
++            if (requested && wineCursorWindow != key.windowNumber) return [self stopClippingCursor];
++
++            if ([key finewineDrawsWithGPU])
+             {
+-                /* Confinement to the very edge can still reveal the Dock. Use the key
+-                 * window, not the first panel in the list of windows across all Spaces.
+-                 * Don't warp here: a warp would also start raw mouse look (patch 0070). */
+-                NSRect inner = NSInsetRect(frame, 2, 2);
+-                [self flipRect:&inner];
+-                if (cursorGuardWindow == key.windowNumber && self.clippingCursor &&
+-                    CGRectEqualToRect(clipCursorHandler.cursorClipRect, NSRectToCGRect(inner)))
+-                    return TRUE;
+-                if (!cursorGuardWindow && ![self stopClippingCursor]) return FALSE;
+-                if (!clipCursorHandler) clipCursorHandler = [[WineConfinementClipCursorHandler alloc] init];
+-                cursorGuardWindow = 0;
+-                if (![(WineConfinementClipCursorHandler*)clipCursorHandler startClippingCursor:NSRectToCGRect(inner)
+-                                                                                    inWindow:key]) return FALSE;
+-                cursorGuardWindow = key.windowNumber;
+-                return TRUE;
++                NSRect content = [key contentRectForFrameRect:[key frame]];
++                NSRect screen = wine_screen_frame([key screen]);
++                if (!requested || NSContainsRect(clip, screen))
++                {
++                    /* No warp or geometry lock for a hidden game pointer or a display clip. */
++                    if ([key finewineIsFullScreenOnDisplay])
++                        content = NSIntersectionRect(content, NSInsetRect(screen, 2, 2));
++                    if (NSIsEmptyRect(content)) return [self stopClippingCursor];
++                    [self flipRect:&content];
++                    return [self applyCursorClip:NSRectToCGRect(content) guard:TRUE warp:FALSE];
++                }
++                clip = NSIntersectionRect(clip, content);
++                if (NSIsEmptyRect(clip)) return [self stopClippingCursor];
+             }
+         }
+ 
+-        if (cursorGuardWindow)
+-        {
+-            [clipCursorHandler stopClippingCursor];
+-            cursorGuardWindow = 0;
+-            forceNextMouseMoveAbsolute = TRUE;
+-        }
+-
+-        /* Never replay an ordinary clip (and warp the mouse) on a focus change.
+-         * A clip covering the entire Windows desktop normally means no clip (0153). */
+-        if (!newClip) return TRUE;
+         if (requested)
+             for (NSScreen* screen in [NSScreen screens])
+-                if (!NSContainsRect(clip, wine_screen_frame(screen))) return [self startClippingCursor:rect];
++                if (!NSContainsRect(clip, wine_screen_frame(screen)))
++                {
++                    [self flipRect:&clip];
++                    return [self applyCursorClip:NSRectToCGRect(clip) guard:FALSE warp:newClip != NULL];
++                }
+         return [self stopClippingCursor];
+     }
+ 
++    - (void) finewineCursorClick:(WineWindow*)window
++    {
++        if (![NSApp isActive] || window != [NSApp keyWindow] || ![window isVisible] ||
++            [window isMiniaturized] || ![window isOnActiveSpace] || [window finewineInFullScreenTransition]) return;
++        if (suspendedCursorWindow == window.windowNumber && [window finewineDrawsWithGPU])
++        {
++            SERVER_START_REQ(set_cursor)
++            {
++                req->flags = SET_CURSOR_RESTORE;
++                req->handle = wine_server_user_handle(macdrv_get_window_hwnd(window));
++                wine_server_call(req);
++            }
++            SERVER_END_REQ;
++            suspendedCursorWindow = 0;
++        }
++        [self finewineUpdateCursorClip:NULL];
++    }
++
+     - (BOOL) cursorClipLocksWindows
+     {
+-        return !cursorGuardWindow && cursor_clipping_locks_windows && self.clippingCursor;
++        return !cursorGuard && cursor_clipping_locks_windows && self.clippingCursor;
+     }
+ 
+     - (BOOL) clippingCursor
+@@ -3037,7 +3067,18 @@
+                     }
+                 }
+                 if (process)
++                {
+                     unmatchedMouseDowns |= NSEventMaskFromType(type);
++                    /* Let AppKit finish activating the clicked window first. Never
++                     * re-arm from a title bar, a captured click elsewhere or Cmd-click. */
++                    if (window == [theEvent window] && ![theEvent wine_commandKeyDown] &&
++                        (clientWantsCursorHidden || suspendedCursorWindow == window.windowNumber ||
++                         !CGRectIsInfinite(wineCursorClip)))
++                    {
++                        if ([NSApp isActive] && [window isKeyWindow]) [self finewineCursorClick:window];
++                        else dispatch_async(dispatch_get_main_queue(), ^{ [self finewineCursorClick:window]; });
++                    }
++                }
+             }
+             else
+             {
+@@ -3408,6 +3449,8 @@
+             if ([window isKindOfClass:[WineWindow class]] && [(WineWindow*)window isFakingClose])
+                 return;
+             [keyWindows removeObjectIdenticalTo:window];
++            if (window.windowNumber == wineCursorWindow) [self finewineUpdateCursorClip:&CGRectInfinite];
++            if (window.windowNumber == suspendedCursorWindow) suspendedCursorWindow = 0;
+             if (window == lastTargetWindow)
+                 lastTargetWindow = nil;
+             if (window == self.mouseCaptureWindow)
+@@ -3692,13 +3735,14 @@
+         retina_on = mode;
+ 
+         /* The edge guard was measured in AppKit points, not Windows pixels. */
+-        if (!cursorGuardWindow) [clipCursorHandler setRetinaMode:mode];
++        if (!cursorGuard) [clipCursorHandler setRetinaMode:mode];
+ 
+         for (WineWindow* window in [NSApp windows])
+         {
+             if ([window isKindOfClass:[WineWindow class]])
+                 [window setRetinaMode:mode];
+         }
++        [self finewineUpdateCursorClip:NULL];
+     }
+ 
+ 
+@@ -3825,8 +3869,9 @@
+         TRACE("\n");
+         macdrv_finewine_game_window_state_changed();  /* FineWine: runtime patch 0142 */
+ 
++        /* Setting the desktop foreground below already releases Wine's clip.
++         * Calling ClipCursor(NULL) here would look like an unlock by the game. */
+         [self finewineUpdateCursorClip:&CGRectInfinite];
+-        NtUserClipCursor(NULL);
+ 
+         for (window in [NSApp windows])
+         {
+diff --git a/dlls/winemac.drv/cocoa_cursorclipping.h b/dlls/winemac.drv/cocoa_cursorclipping.h
+--- a/dlls/winemac.drv/cocoa_cursorclipping.h
++++ b/dlls/winemac.drv/cocoa_cursorclipping.h
+@@ -69,6 +69,5 @@
+ 
+     /* Returns true if the API in use by this handler is available. */
+     + (BOOL) isAvailable;
+-    - (BOOL) startClippingCursor:(CGRect)rect inWindow:(NSWindow*)ownerWindow;
+ 
+ @end
+diff --git a/dlls/winemac.drv/cocoa_cursorclipping.m b/dlls/winemac.drv/cocoa_cursorclipping.m
+--- a/dlls/winemac.drv/cocoa_cursorclipping.m
++++ b/dlls/winemac.drv/cocoa_cursorclipping.m
+@@ -93,14 +93,10 @@
+ 
+ static void clip_cursor_location(CGRect cursorClipRect, CGPoint *location)
+ {
+-    if (location->x < CGRectGetMinX(cursorClipRect))
+-        location->x = CGRectGetMinX(cursorClipRect);
+-    if (location->y < CGRectGetMinY(cursorClipRect))
+-        location->y = CGRectGetMinY(cursorClipRect);
+-    if (location->x > CGRectGetMaxX(cursorClipRect) - 1)
+-        location->x = CGRectGetMaxX(cursorClipRect) - 1;
+-    if (location->y > CGRectGetMaxY(cursorClipRect) - 1)
+-        location->y = CGRectGetMaxY(cursorClipRect) - 1;
++    /* A one-pixel ClipCursor can be only half a point wide on Retina. */
++    CGFloat pixel = retina_on ? 0.5 : 1;
++    location->x = MAX(CGRectGetMinX(cursorClipRect), MIN(location->x, CGRectGetMaxX(cursorClipRect) - pixel));
++    location->y = MAX(CGRectGetMinY(cursorClipRect), MIN(location->y, CGRectGetMaxY(cursorClipRect) - pixel));
+ }
+ 
+ 
+@@ -455,32 +451,27 @@
+ 
+     - (BOOL) startClippingCursor:(CGRect)rect
+     {
+-        return [self startClippingCursor:rect inWindow:[[WineApplicationController sharedController] frontWineWindow]];
+-    }
++        /* A panel can be ahead of the game in the all-Spaces window list. Only
++         * the key window (or a child of it) has effective confinement. */
++        NSWindow *ownerWindow = [NSApp keyWindow];
++        if (clippingCursor && clippingWindowNumber != ownerWindow.windowNumber)
++            [self stopClippingCursor];
++        if (![ownerWindow isKindOfClass:[WineWindow class]]) return FALSE;
+ 
+-    - (BOOL) startClippingCursor:(CGRect)rect inWindow:(NSWindow*)ownerWindow
+-    {
+-        if (clippingCursor && ![self stopClippingCursor])
+-            return FALSE;
+-
+-        if (!ownerWindow)
+-        {
+-            /* There's nothing we can do here in this case, since confinement
+-             * rects must be tied to a window. */
+-            return FALSE;
+-        }
+-
+         NSRect clipRectInWindowCoords = [WineConfinementClipCursorHandler rectForScreenRect:rect
+                                                                                    inWindow:ownerWindow];
+ 
+         if (NSIsEmptyRect(clipRectInWindowCoords))
+         {
+-            /* If the clip region is entirely outside of the bounds of the
+-             * window, there's again nothing we can do. */
++            if (clippingCursor) [self stopClippingCursor];
+             return FALSE;
+         }
+ 
+-        [ownerWindow setMouseConfinementRect:clipRectInWindowCoords];
++        /* AppKit can drop the rect without changing Wine's cached screen rect.
++         * Moving the window also changes its window-relative coordinates. */
++        if (!clippingCursor || ![ownerWindow respondsToSelector:@selector(mouseConfinementRect)] ||
++            !NSEqualRects([ownerWindow mouseConfinementRect], clipRectInWindowCoords))
++            [ownerWindow setMouseConfinementRect:clipRectInWindowCoords];
+ 
+         clippingWindowNumber = ownerWindow.windowNumber;
+         cursorClipRect = rect;
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -3199,6 +3199,7 @@
+         autoFullScreenSuppressed = TRUE;   /* FineWine: do not keep trying */
+         if (pendingOrderOut)
+             [self doOrderOut];
++        [[WineApplicationController sharedController] finewineUpdateCursorClip:NULL];
+     }
+ 
+     - (void) windowDidFailToExitFullScreen:(NSWindow*)window
+@@ -3275,6 +3276,7 @@
+ 
+         [[[self contentView] inputContext] invalidateCharacterCoordinates];
+         [self updateFullscreen];
++        if ([self isKeyWindow]) [[WineApplicationController sharedController] finewineUpdateCursorClip:NULL];
+     }
+ 
+     - (void)windowDidResize:(NSNotification *)notification
+@@ -3364,6 +3366,7 @@
+ 
+         enteringFullScreen = TRUE;
+         nonFullscreenFrame = self.wine_fractionalFrame;
++        [[WineApplicationController sharedController] finewineUpdateCursorClip:NULL];
+     }
+ 
+     - (void) windowWillExitFullScreen:(NSNotification*)notification
+diff --git a/server/protocol.def b/server/protocol.def
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4070,6 +4070,7 @@
+ #define SET_CURSOR_CLIP   0x08
+ #define SET_CURSOR_NOCLIP 0x10
+ #define SET_CURSOR_FSCLIP 0x20
++#define SET_CURSOR_RESTORE 0x40  /* resume a game clip after a click; handle is the window */
+ 
+ /* Get the history of the 64 last cursor positions */
+ @REQ(get_cursor_history)
+diff --git a/server/queue.c b/server/queue.c
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -121,6 +121,8 @@
+     struct list            msg_list;      /* list of hardware messages */
+     struct list            attachments;
+     timeout_t              user_time;     /* time of last user input */
++    user_handle_t          suspended_clip_window;
++    struct rectangle       suspended_clip;
+     unsigned char          desktop_keystate[256]; /* desktop keystate when keystate was synced */
+     input_shm_t           *shared;        /* thread input in session shared memory */
+ };
+@@ -226,6 +228,7 @@
+         list_init( &input->msg_list );
+         list_init( &input->attachments );
+         input->user_time = 0;
++        input->suspended_clip_window = 0;
+         input->shared = NULL;
+ 
+         memcpy( input->desktop_keystate, (const void *)input->desktop->shared->keystate,
+@@ -645,6 +648,19 @@
+         queue_cursor_message( desktop, 0, WM_WINE_CLIPCURSOR, flags, reset );
+ }
+ 
++/* Keep only a program's own clip, never Wine's automatic monitor clip. */
++static void suspend_cursor_clip( struct desktop *desktop )
++{
++    struct thread_input *fg = desktop->foreground_input;
++
++    if (fg && desktop->clip_flags == SET_CURSOR_CLIP)
++    {
++        fg->suspended_clip_window = fg->shared->active;
++        fg->suspended_clip = desktop->shared->cursor.clip;
++    }
++    set_clip_rectangle( desktop, NULL, SET_CURSOR_NOCLIP, 1 );
++}
++
+ /* change the foreground input and reset the cursor clip rect */
+ static void set_foreground_input( struct desktop *desktop, struct process *process, struct thread_input *input )
+ {
+@@ -656,7 +672,7 @@
+     input_shm = input ? input->shared : &dummy_obj.shm.input;
+     old_input_shm = desktop->foreground_input ? desktop->foreground_input->shared : &dummy_obj.shm.input;
+ 
+-    set_clip_rectangle( desktop, NULL, SET_CURSOR_NOCLIP, 1 );
++    suspend_cursor_clip( desktop );
+     stop_key_repeat( desktop );
+     desktop->foreground_input = input;
+     desktop->foreground_pid = process->id;
+@@ -1393,6 +1409,7 @@
+     struct thread_input *input = queue->input;
+     input_shm_t *input_shm = input->shared;
+ 
++    if (window == input->suspended_clip_window) input->suspended_clip_window = 0;
+     SHARED_WRITE_BEGIN( input_shm, input_shm_t )
+     {
+         if (window == shared->focus) shared->focus = 0;
+@@ -3999,6 +4016,35 @@
+     reply->time = last_input_time;
+ }
+ 
++/* The Mac activation click can arrive before the game processes its focus
++ * messages. Check the owner and consume the saved request on the server, in
++ * order with respect to a newer ClipCursor or ClipCursor(NULL). */
++static void update_cursor_clip( struct thread_input *input, const struct set_cursor_request *req )
++{
++    struct desktop *desktop = input->desktop;
++    struct thread_input *fg = desktop->foreground_input;
++
++    if (req->flags & SET_CURSOR_RESTORE)
++    {
++        if (!fg || !req->handle || desktop->foreground_pid != current->process->id ||
++            fg->shared->active != req->handle || fg->suspended_clip_window != req->handle) return;
++        fg->suspended_clip_window = 0;
++        set_clip_rectangle( desktop, &fg->suspended_clip, SET_CURSOR_CLIP, 0 );
++    }
++    else if (req->flags & SET_CURSOR_FSCLIP)
++    {
++        if (desktop->clip_flags != SET_CURSOR_CLIP)
++            set_clip_rectangle( desktop, &req->clip, req->flags, 0 );
++    }
++    else
++    {
++        input->suspended_clip_window = 0;
++        if (fg) fg->suspended_clip_window = 0;
++        if (req->flags & SET_CURSOR_CLIP) set_clip_rectangle( desktop, &req->clip, req->flags, 0 );
++        else set_clip_rectangle( desktop, NULL, SET_CURSOR_NOCLIP, 0 );
++    }
++}
++
+ /* set/get the current cursor */
+ DECL_HANDLER(set_cursor)
+ {
+@@ -4041,8 +4087,7 @@
+     SHARED_WRITE_END;
+ 
+     if (req->flags & SET_CURSOR_POS) set_cursor_pos( desktop, req->x, req->y );
+-    if (req->flags & SET_CURSOR_CLIP) set_clip_rectangle( desktop, &req->clip, req->flags, 0 );
+-    if (req->flags & SET_CURSOR_NOCLIP) set_clip_rectangle( desktop, NULL, SET_CURSOR_NOCLIP, 0 );
++    if (req->flags & (SET_CURSOR_CLIP | SET_CURSOR_NOCLIP | SET_CURSOR_RESTORE)) update_cursor_clip( input, req );
+ 
+     new_cursor = input_shm->cursor_count < 0 ? 0 : input_shm->cursor;
+     if (prev_cursor != new_cursor) update_desktop_cursor_handle( desktop, input, new_cursor );

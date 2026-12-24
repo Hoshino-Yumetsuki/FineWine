@@ -1,0 +1,42 @@
+kk: release pipeline archive scan temporaries per chunk
+
+Drain temporary Foundation and Metal objects after each chunk instead
+of keeping them alive until the end of startup or a checkpoint. The
+catalog and index retain the same chunks, archives and keys.
+
+A synthetic scan of 256 files with 12 autoreleased test objects per
+archive open reduced peak live test objects from 2568 to 12, with the
+same archive order, retained bytes, index and evictions.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index f15481d..2ccf704 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -343,9 +343,11 @@
+    for (NSString *name in names) {
+       if (![name hasSuffix:@".mtl4archive"])
+          continue;
+-      NSDictionary *chunk = fw_archive_chunk(fm, [fw_archive.dir stringByAppendingPathComponent:name]);
+-      if (chunk)
+-         [found addObject:chunk];
++      @autoreleasepool {
++         NSDictionary *chunk = fw_archive_chunk(fm, [fw_archive.dir stringByAppendingPathComponent:name]);
++         if (chunk)
++            [found addObject:chunk];
++      }
+    }
+    [found sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+       return fw_archive_chunk_order(a, b);
+@@ -356,7 +358,9 @@
+    uint64_t kept = 0;
+    [fw_archive.chunks removeAllObjects];
+    fw_archive.head = 0;
+-   for (NSDictionary *chunk in found.reverseObjectEnumerator) {
++   /* Do not keep Metal's temporary objects and duplicate index keys for the
++    * whole scan. The destination collections own the objects that survive it. */
++   for (NSDictionary *chunk in found.reverseObjectEnumerator) @autoreleasepool {
+       NSString *file = chunk[@"file"];
+       uint64_t size = [chunk[@"size"] unsignedLongLongValue];
+       bool keep = !full && (!fw_archive.max_bytes || size <= fw_archive.max_bytes);

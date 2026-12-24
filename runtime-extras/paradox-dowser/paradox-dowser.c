@@ -280,20 +280,6 @@ static BOOL newest_launcher(const WCHAR *launcher_dir, WCHAR *exe, size_t size)
     return found;
 }
 
-/* The launcher is Electron. Drawing in software, Chromium still sets up Vulkan through the
- * vulkan-1.dll it ships, meant to reach SwiftShader (vk_swiftshader.dll beside it). Wine loads
- * its own vulkan-1.dll in its place, so Chromium reaches the Mac's driver instead, which faults
- * in vkCreateBuffer; the launcher then waits forever behind a hidden 500x500 window. Its own
- * loader is used for this program only (Wine's per-program DllOverrides), so the game and
- * everything else keep Wine's. */
-static void use_launchers_own_vulkan_loader(void)
-{
-    static const WCHAR key[] = L"Software\\Wine\\AppDefaults\\Paradox Launcher.exe\\DllOverrides";
-    static const WCHAR value[] = L"native,builtin";
-    LSTATUS status = RegSetKeyValueW(HKEY_CURRENT_USER, key, L"vulkan-1", REG_SZ, value, sizeof(value));
-    if (status) say(L"could not set the launcher's Vulkan loader (error %ld)", status);
-}
-
 /* bootstrapper-v2.exe's job: start the newest installed Paradox Launcher.exe with
  * --pdxlLauncherInvokedTimestamp <ms since 1970> followed by the bootstrapper's own arguments. */
 static int bootstrap(const WCHAR *launcher_dir, WCHAR **args, int count)
@@ -303,7 +289,6 @@ static int bootstrap(const WCHAR *launcher_dir, WCHAR **args, int count)
     FILETIME ft;
     ULARGE_INTEGER now;
 
-    use_launchers_own_vulkan_loader();
     if (!newest_launcher(launcher_dir, exe, ARRAYSIZE(exe))) {
         fail(L"No installed Paradox Launcher (launcher-v2.*\\Paradox Launcher.exe) was found.", launcher_dir);
         return 1;

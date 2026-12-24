@@ -885,18 +885,21 @@
 "tag_color.gray" = "灰色";
 
 "config.pipeline_archive_title" = "在前綴中保留已編譯的著色器";
-"config.pipeline_archive_desc" = "KosmicKrisp 會把它建立的著色器的 GPU 程式碼儲存在此前綴中，下次啟動時直接使用，不必重新編譯。只有在 KosmicKrisp 上執行的程式會用到。";
+"config.pipeline_archive_desc" = "DXMT 和 KosmicKrisp 會分別在此容器中儲存已編譯的管線，供下次啟動時重用。Metal 容量上限分別套用至兩份封存檔。";
 "config.tune_compile_title" = "讓著色器編譯配合這台 Mac";
 "config.tune_compile_desc" = "Metal 可使用這台 Mac 允許的最多編譯執行緒；Unreal Engine 遊戲預先編譯著色器時使用 %@ 個執行緒（每個效能核心一個）。";
 "config.skip_unreal_setup_title" = "略過 Unreal Engine 著色器準備";
 "config.skip_unreal_setup_desc" = "Unreal Engine 遊戲啟動時不再先編譯全部著色器（「Setup in progress」）。啟動更快，但每個著色器在首次需要時才建立，遊戲過程中會出現卡頓。";
 "shadercache.card" = "已編譯的著色器";
+"shadercache.defaults" = "全域著色器快取上限";
+"shadercache.defaults_desc" = "每個容器分別使用以下上限。容器中設為「預設」的項目會隨這裡的設定變更，無需開啟背景準備。";
+"shadercache.inherit" = "選取「預設」即可沿用「設定 › 著色器準備」中的全域上限。";
 "shadercache.archive_limit" = "Metal 管線封存上限";
 "shadercache.mesa_limit" = "Mesa 著色器快取上限";
 "shadercache.presets" = "選擇預設容量";
 "shadercache.unlimited" = "無限制";
 "shadercache.limits" = "輸入整數或選擇預設值。兩項上限分開計算，重新啟動程式後生效。選擇「無限制」可能用盡磁碟空間。";
-"shadercache.legacy" = "此執行環境僅支援輸入容量，Metal 封存可能仍有檔案數量限制。";
+"shadercache.legacy" = "選擇「無限制」時，舊版圖形後端仍使用上次設定的數值。";
 "shadercache.shared_running" = "請先結束所有容器中的程式，再清除共用快取。";
 "validation.shader_cache_limit" = "請為每個著色器快取輸入 1 到 %@ 之間的整數（GiB）。";
 "shadercache.footnote" = "刪除快取只會花費時間：遊戲下次需要時會重新編譯著色器。";
@@ -913,7 +916,7 @@
 "shadercache.kind.kosmicKrispShaders" = "KosmicKrisp 著色器快取";
 "shadercache.kind.vkd3dProton" = "vkd3d-proton（Direct3D 12）";
 "shadercache.kind.dxvk" = "DXVK（Direct3D 9）";
-"shadercache.kind.dxmt" = "DXMT 與 Metal（依程式）";
+"shadercache.kind.dxmt" = "DXMT 與 Metal";
 "shadercache.kind.mtld3d" = "mtld3d（Direct3D 9）";
 "shadercache.kind.glDirect" = "GLDirect（OpenGL）";
 "shadercache.kind.metal" = "Metal";
@@ -1439,7 +1442,7 @@
 "env_known.WINE_HEAP_TOP_DOWN" = "1 優先從高位址配置記憶體。";
 "env_known.WINE_DISABLE_SFN" = "1 關閉 8.3 短檔名（如 PROGRA~1）。";
 "env_known.FINEWINE_NO_REDIST_STANDIN" = "0 用一個什麼都不做的程式代替 32 位元 Visual C++ 和 DirectX 安裝程式，而不是執行它們。";
-"env_known.FINEWINE_CHROMIUM_FLAGS" = "網頁型啟動器（Chromium、CEF）的開關。\"none\" 不加入；預設在主行程中以軟體繪製。";
+"env_known.FINEWINE_CHROMIUM_FLAGS" = "以 Chromium 為基礎的啟動器參數。預設在主行程中使用 GPU 合成。設為 \"none\" 則不加入參數。";
 "env_known.FINEWINE_BREAK_JOIN_DEADLOCK" = "0 關閉針對執行緒等待自己等待者所持鎖的修正（《全境封鎖》結束時卡住）。";
 "env_known.FINEWINE_DUALSTACK_IPV4_OPTIONS" = "0 關閉 IPv6 通訊端上的 IPv4 選項。";
 "env_known.WINE_IGNORE_STARTUP_SHOW_WINDOW" = "1 忽略程式啟動時指定的視窗狀態，適用於從啟動器開啟時最小化或隱藏的遊戲。";

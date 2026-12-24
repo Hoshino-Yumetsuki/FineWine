@@ -1,0 +1,172 @@
+ntdll: distinguish repeated mixed-read faults during a long wait
+
+Generated-by: LLM
+
+Split the existing read count by eligibility and per-thread feedback state.
+Keep a single read-class increment per emulation. Alias fills include stores;
+these counts do not identify any guest addresses, values or thread names.
+No change to memory permissions or the criteria for notifying FEX.
+
+Test: tests/runtime/stall-trace.c
+
+diff --git a/dlls/ntdll/unix/msync.c b/dlls/ntdll/unix/msync.c
+index fbf01c7..9e12025 100644
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -72,6 +72,7 @@ WINE_DEFAULT_DEBUG_CHANNEL(sync);
+ 
+ #ifdef __aarch64__
+ BOOL fw_trace_waits;
++unsigned int fw_alias_fills;
+ unsigned int fw_faults[FW_ROLES][FW_FAULTS];
+ static const char *const fw_roles[] = { "other", "game", "render", "rhi", "worker" };
+ static ULONGLONG fw_signals[4096];
+@@ -79,7 +80,7 @@ static ULONGLONG fw_signals[4096];
+ struct fw_wait_sample
+ {
+     ULONGLONG start, signal;
+-    unsigned int role, faults[FW_ROLES][FW_FAULTS];
++    unsigned int role, fills, faults[FW_ROLES][FW_FAULTS];
+ };
+ 
+ static unsigned int fw_current_role(void)
+@@ -109,6 +110,7 @@ static void fw_wait_begin( struct fw_wait_sample *sample, unsigned int obj )
+     unsigned int i, j;
+     sample->role = fw_current_role();
+     if (sample->role != FW_GAME && sample->role != FW_RENDER && sample->role != FW_RHI) return;
++    sample->fills = __atomic_load_n( &fw_alias_fills, __ATOMIC_RELAXED );
+     sample->signal = __atomic_load_n( fw_signal_slot( obj ), __ATOMIC_RELAXED );
+     for (i = 0; i < FW_ROLES; ++i)
+         for (j = 0; j < FW_FAULTS; ++j)
+@@ -123,7 +125,7 @@ static void fw_wait_end( const struct fw_wait_sample *sample, unsigned int obj,
+     unsigned int i, j, by_role[FW_ROLES] = {0}, total[FW_FAULTS] = {0};
+     const char *source = "unknown";
+     int len, saved_errno = errno;
+-    char line[640];
++    char line[768];
+     if (end - sample->start < 100000) return;
+     signal = __atomic_load_n( fw_signal_slot( obj ), __ATOMIC_RELAXED );
+     if (status == STATUS_SUCCESS && signal != sample->signal && (signal >> 36) == obj &&
+@@ -140,13 +142,19 @@ static void fw_wait_end( const struct fw_wait_sample *sample, unsigned int obj,
+     len = snprintf( line, sizeof(line), "FineWine wait: pid=%d tid=%x role=%s us=%llu/%llu "
+                     "ms=%.2f obj=%u type=%u status=%x signal_candidate=%s "
+                     "faults=%u game/render/rhi/worker/other=%u/%u/%u/%u/%u "
+-                    "mixed_load/store/atomic=%u/%u/%u teb=%u shared=%u jit=%u vm=%u raised=%u\n",
++                    "mixed_load/store/atomic=%u/%u/%u teb=%u shared=%u jit=%u vm=%u raised=%u "
++                    "load_split/pair/outside/warm/notify/repeat=%u/%u/%u/%u/%u/%u alias_fills=%u\n",
+                     getpid(), (unsigned int)GetCurrentThreadId(), fw_roles[sample->role],
+                     (unsigned long long)sample->start, (unsigned long long)end,
+                     (end - sample->start) / 1000.0, obj, type, (unsigned int)status, source,
+                     total[FW_SEGV], by_role[FW_GAME], by_role[FW_RENDER], by_role[FW_RHI],
+-                    by_role[FW_WORKER], by_role[FW_OTHER], total[FW_MIXED_LOAD], total[FW_MIXED_STORE],
+-                    total[FW_ATOMIC], total[FW_TEB], total[FW_SHARED], total[FW_JIT], total[FW_VM], total[FW_RAISE] );
++                    by_role[FW_WORKER], by_role[FW_OTHER],
++                    total[FW_LOAD_SPLIT] + total[FW_LOAD_PAIR] + total[FW_LOAD_OUTSIDE] +
++                    total[FW_LOAD_WARM] + total[FW_LOAD_NOTIFY] + total[FW_LOAD_REPEAT], total[FW_MIXED_STORE],
++                    total[FW_ATOMIC], total[FW_TEB], total[FW_SHARED], total[FW_JIT], total[FW_VM], total[FW_RAISE],
++                    total[FW_LOAD_SPLIT], total[FW_LOAD_PAIR], total[FW_LOAD_OUTSIDE], total[FW_LOAD_WARM],
++                    total[FW_LOAD_NOTIFY], total[FW_LOAD_REPEAT],
++                    __atomic_load_n( &fw_alias_fills, __ATOMIC_RELAXED ) - sample->fills );
+     if (len > 0 && len < sizeof(line)) write( STDERR_FILENO, line, len );
+     errno = saved_errno;
+ }
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index 14a2352..ed0e473 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1676,7 +1676,7 @@ static BOOL emulate_jit_write( struct thread_data *data, ucontext_t *ctx )
+ 
+ /* Four ways let neighbouring loads warm up together. Keep the most recent
+  * PC first, including sites that have already sent their notification. */
+-static BOOL hot_mixed_read( struct thread_data *data, ucontext_t *ctx )
++static enum fw_fault classify_mixed_read( struct thread_data *data, ucontext_t *ctx )
+ {
+     CHPE_V2_CPU_AREA_INFO *cpu = data->teb->ChpeV2CpuAreaInfo;
+     ULONG_PTR pc = PC_sig(ctx) - 4, previous = pc | 1, *sites;
+@@ -1684,7 +1684,7 @@ static BOOL hot_mixed_read( struct thread_data *data, ucontext_t *ctx )
+ 
+     if (!__atomic_load_n( &mixed_read_feedback, __ATOMIC_RELAXED ) || !cpu || !cpu->InSimulation ||
+         cpu->InSyscallCallback || (void *)REGn_sig(28, ctx) != cpu->EmulatorData[0] ||
+-        SP_sig(ctx) < cpu->EmulatorStackLimit || SP_sig(ctx) > cpu->EmulatorStackBase) return FALSE;
++        SP_sig(ctx) < cpu->EmulatorStackLimit || SP_sig(ctx) > cpu->EmulatorStackBase) return FW_LOAD_OUTSIDE;
+ 
+     sites = data->mixed_reads[((pc >> 2) ^ (pc >> 8) ^ (pc >> 16)) % ARRAY_SIZE(data->mixed_reads)];
+     for (i = 0; i < ARRAY_SIZE(data->mixed_reads[0]); i++)
+@@ -1695,14 +1695,15 @@ static BOOL hot_mixed_read( struct thread_data *data, ucontext_t *ctx )
+         {
+             /* Low bits 1..3 count hits; zero means already reported. */
+             sites[0] = pc | ((entry & 3) ? (entry + 1) & 3 : 0);
+-            if ((entry & 3) != 3) return FALSE;
++            if (!(entry & 3)) return FW_LOAD_REPEAT;
++            if ((entry & 3) != 3) return FW_LOAD_WARM;
+             count_mixed( MIXED_HOT );
+-            return TRUE;
++            return FW_LOAD_NOTIFY;
+         }
+         if (!entry) break;
+         previous = entry;
+     }
+-    return FALSE;
++    return FW_LOAD_WARM;
+ }
+ 
+ /* No TLS lookup, clock, allocation or logging in exception context. */
+@@ -1750,16 +1751,24 @@ static BOOL emulate_locked_page_access( struct thread_data *data, ucontext_t *ct
+     }
+     virtual_end_locked_access( &access );
+     if (!ret) return FALSE;
+-    fw_count_fault( data, op != op_normal ? FW_ATOMIC : store ? FW_MIXED_STORE : FW_MIXED_LOAD );
+     count_mixed( op != op_normal ? MIXED_ATOMIC : store ? MIXED_WRITE : MIXED_READ );
+     if (op == op_normal && (insn & 0x04000000) && (insn & 0x0a000000) == 0x08000000)
+         count_mixed( MIXED_VECTOR );
+     if ((addr & 0xfff) + len > 0x1000) count_mixed( MIXED_SPLIT );
+-    else if (!store && op == op_normal && len <= 16 && (insn & 0x3a000000) != 0x28000000 && hot_mixed_read( data, ctx ))
++    if (op != op_normal || store) fw_count_fault( data, op != op_normal ? FW_ATOMIC : FW_MIXED_STORE );
++    else
+     {
+-        /* Private notification negotiated by the 0x4659 probe. Resume AFTER the load. */
+-        rec->ExceptionCode = 0x40004659;
+-        rec->NumberParameters = 0;
++        enum fw_fault path;
++        if ((addr & 0xfff) + len > 0x1000) path = FW_LOAD_SPLIT;
++        else if (len > 16 || (insn & 0x3a000000) == 0x28000000) path = FW_LOAD_PAIR;
++        else path = classify_mixed_read( data, ctx );
++        fw_count_fault( data, path );
++        if (path == FW_LOAD_NOTIFY)
++        {
++            /* Private notification negotiated by the 0x4659 probe. Resume AFTER the load. */
++            rec->ExceptionCode = 0x40004659;
++            rec->NumberParameters = 0;
++        }
+     }
+     return ret;
+ }
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index c4e6fd8..150cd56 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -110,8 +110,10 @@ static inline ULONG_PTR get_system_affinity_mask(void)
+ 
+ #if defined(__APPLE__) && defined(__aarch64__)
+ enum fw_role { FW_OTHER, FW_GAME, FW_RENDER, FW_RHI, FW_WORKER, FW_ROLES };
+-enum fw_fault { FW_SEGV, FW_MIXED_LOAD, FW_MIXED_STORE, FW_ATOMIC, FW_TEB,
+-                FW_SHARED, FW_JIT, FW_VM, FW_RAISE, FW_FAULTS };
++enum fw_fault { FW_SEGV, FW_MIXED_STORE, FW_ATOMIC, FW_TEB, FW_SHARED, FW_JIT, FW_VM, FW_RAISE,
++                FW_LOAD_SPLIT, FW_LOAD_PAIR, FW_LOAD_OUTSIDE, FW_LOAD_WARM, FW_LOAD_NOTIFY,
++                FW_LOAD_REPEAT, FW_FAULTS };
++extern unsigned int fw_alias_fills;
+ extern BOOL fw_trace_waits;
+ extern unsigned int fw_faults[FW_ROLES][FW_FAULTS];
+ #endif
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 22e0349..3897b73 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -5648,6 +5648,7 @@ BYTE *virtual_begin_locked_access( ULONG_PTR addr, SIZE_T len, BOOL write, EXCEP
+             if (write && (prot & PROT_WRITE)) slot->writable |= 1u << i;
+         }
+         alias_count++;
++        if (fw_trace_waits) __atomic_fetch_add( &fw_alias_fills, 1, __ATOMIC_RELAXED );
+         __atomic_add_fetch( &slot->readers, 1, __ATOMIC_SEQ_CST );
+         __atomic_store_n( &slot->page, page, __ATOMIC_SEQ_CST );
+         __atomic_store_n( &mixed_pages[slot - aliases], page >> 14, __ATOMIC_RELAXED );

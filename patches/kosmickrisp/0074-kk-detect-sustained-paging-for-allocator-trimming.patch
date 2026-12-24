@@ -1,0 +1,181 @@
+kk: detect sustained paging for idle allocator retirement
+
+Sample displayed intervals only when requested by the pressure trim
+option. Track task swap-ins, decompression rate and late frames with
+hysteresis. Publish a boolean for the submitter. Do not modify FIFO or
+IMMEDIATE presentation durations. Test: tests/kosmickrisp/swap-pressure.c.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_wsi.c b/src/kosmickrisp/vulkan/kk_wsi.c
+index 212acda..788e3fa 100644
+--- a/src/kosmickrisp/vulkan/kk_wsi.c
++++ b/src/kosmickrisp/vulkan/kk_wsi.c
+@@ -18,6 +18,8 @@
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ 
+ #include "util/log.h"
++#include <stdlib.h>
++#include <string.h>
+ 
+ static PFN_vkVoidFunction
+ kk_instance_get_proc_addr_unchecked(const struct vk_instance *instance,
+@@ -209,7 +211,10 @@ kk_init_wsi(struct kk_physical_device *pdev)
+    wsi->metal.encode_drawable_present = kk_encode_drawable_present;
+    wsi->metal.set_drawable_present_duration = kk_set_drawable_present_duration;
+ #ifdef __APPLE__
+-   if (mtl_fw_stats_on())
++   wsi->metal.report_activity = mtl_fw_stats_on();
++   const char *trim = getenv("FW_KK_TRIM_IDLE_ALLOCATORS");
++   wsi->metal.monitor_pressure = trim && !strcmp(trim, "pressure");
++   if (wsi->metal.report_activity || wsi->metal.monitor_pressure)
+       wsi->metal.read_activity = mtl_fw_read_activity;
+ #endif
+    wsi->metal.cmd_blit_image = kk_wsi_cmd_blit_image;
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index dba25f0..9819c52 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -164,6 +164,8 @@ struct wsi_device {
+       /* Set the requested duration on that blit before it is submitted. */
+       void (*set_drawable_present_duration)(VkCommandBuffer cmd, double duration);
+       void (*read_activity)(struct wsi_metal_activity *out);
++      bool report_activity;
++      bool monitor_pressure;
+       /* Required to work around Metal4 presentation bug. */
+       void (*cmd_blit_image)(VkCommandBuffer cmd,
+                              const VkBlitImageInfo2 *blit_info,
+diff --git a/src/vulkan/wsi/wsi_common_metal.c b/src/vulkan/wsi/wsi_common_metal.c
+index 4c58847..a9aab67 100644
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -376,6 +376,9 @@ struct wsi_metal_present_info {
+     * already be gone when this present completes; keep no pointer to either. */
+    void (*read_activity)(struct wsi_metal_activity *out);
+    struct wsi_metal_frame_stats *frames;
++   bool monitor_pressure;
++   struct wsi_metal_pressure pressure;
++   uint32_t pressure_active; /* atomic: presented callback to submitter */
+    /* Present info is ref-counted so that, if a lingering present handler is
+     * waiting to execute after the swapchain is freed, we can defer freeing it
+     * until after we are done. */
+@@ -1255,12 +1258,22 @@ wsi_metal_present_info_complete(struct wsi_metal_present_info *present_info,
+    /* Snapshot the task outside the presentation lock. Late/unshown frames
+     * are filtered by tick; a hidden callback must still break the chain. */
+    struct wsi_metal_activity activity = {0};
+-   if (present_info->frames && presented_time > 0.0) {
++   if (present_info->read_activity && presented_time > 0.0) {
+       present_info->read_activity(&activity);
+       activity.prepared = prepared;
+       activity.acquire_ms = acquire_ms;
+    }
++   uint32_t pressure_active = 0;
++   bool changed = false;
+    mtx_lock(&present_info->mutex);
++   if (present_info->monitor_pressure) {
++      wsi_metal_pressure_tick(&present_info->pressure, presented_time,
++                              p_atomic_read(&present_info->window_hidden), activity);
++      pressure_active = present_info->pressure.level != 0;
++      changed = pressure_active != p_atomic_read(&present_info->pressure_active);
++      if (changed)
++         p_atomic_set(&present_info->pressure_active, pressure_active);
++   }
+    if (present_info->frames) {
+       emit = wsi_metal_frame_tick(present_info->frames, presented_time,
+                                   p_atomic_read(&present_info->window_hidden), activity, &report);
+@@ -1269,6 +1282,8 @@ wsi_metal_present_info_complete(struct wsi_metal_present_info *present_info,
+       present_info->present_id = present_id;
+    u_cnd_monotonic_broadcast(&present_info->present_id_cond);
+    mtx_unlock(&present_info->mutex);
++   if (changed && present_info->frames)
++      mesa_logi("FineWine paging: pressure monitor active=%u", pressure_active);
+    if (emit) {
+       mesa_logi("FineWine shown frames: %u in %.2fs, p99=%u%s ms max=%.2f ms "
+                 ">50ms=%u >100ms=%u; of >50ms: compiler=%u archive_without_compiler=%u gate_wait=%u",
+@@ -1768,7 +1783,9 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
+ 
+    if (wsi_device->metal.read_activity) {
+       chain->present_info->read_activity = wsi_device->metal.read_activity;
+-      chain->present_info->frames = calloc(1, sizeof(*chain->present_info->frames));
++      chain->present_info->monitor_pressure = wsi_device->metal.monitor_pressure;
++      if (wsi_device->metal.report_activity)
++         chain->present_info->frames = calloc(1, sizeof(*chain->present_info->frames));
+    }
+ 
+    /* A swapchain recreated for a resize keeps presenting at the rate of the
+diff --git a/src/vulkan/wsi/wsi_metal_frame_stats.h b/src/vulkan/wsi/wsi_metal_frame_stats.h
+index ff12f9d..87079e7 100644
+--- a/src/vulkan/wsi/wsi_metal_frame_stats.h
++++ b/src/vulkan/wsi/wsi_metal_frame_stats.h
+@@ -16,6 +16,71 @@ struct wsi_metal_activity {
+    double prepared, acquire_ms;
+ };
+ 
++/* A long interval alone is not evidence of memory pressure. Count
++ * intervals with new task swap-ins and the decompression rate, not
++ * system swap occupancy or the raw number of pages in a slow frame.
++ * Per swapchain, protected by the present-info mutex. */
++struct wsi_metal_pressure {
++   double last, elapsed;
++   uint64_t swapins, pages;
++   uint32_t decompressions, samples, swapped, slow, hot, cool, level;
++};
++
++static inline void
++wsi_metal_pressure_tick(struct wsi_metal_pressure *s, double shown,
++                        bool hidden, struct wsi_metal_activity a)
++{
++   if (!hidden && !(shown > s->last))
++      return;
++   if (hidden || !a.vm_valid) {
++      *s = (struct wsi_metal_pressure){0};
++      return;
++   }
++   const double dt = shown - s->last;
++   if (!s->last || dt > 0.5 || a.swapins < s->swapins) {
++      /* No evidence across a loading pause, counter reset or hide. */
++      *s = (struct wsi_metal_pressure){ .last = shown, .swapins = a.swapins,
++                                       .decompressions = a.decompressions };
++      return;
++   }
++   s->last = shown;
++   s->elapsed += dt;
++   s->samples++;
++   s->slow += dt > 0.0500005;
++   s->swapped += a.swapins != s->swapins;
++   s->pages += (uint32_t)(a.decompressions - s->decompressions);
++   s->decompressions = a.decompressions;
++   s->swapins = a.swapins;
++   if (s->elapsed < 0.5)
++      return;
++
++   /* Require two busy windows before trimming. Sustained pressure
++    * needs two quiet periods to clear. Never change presentation timing. */
++   const bool busy = s->samples >= 6 && s->swapped * 2 >= s->samples &&
++                     s->pages >= 8192.0 * s->elapsed;
++   const bool quiet = s->swapped * 4 < s->samples ||
++                      s->pages < 4096.0 * s->elapsed;
++   if (busy && s->slow) {
++      if (++s->hot == 2) {
++         if (s->level < 2)
++            s->level++;
++         s->hot = 0;
++      }
++   } else {
++      s->hot = 0;
++   }
++   if (s->level && quiet) {
++      if (++s->cool == 4) {
++         s->level--;
++         s->cool = 0;
++      }
++   } else {
++      s->cool = 0;
++   }
++   s->elapsed = 0;
++   s->pages = s->samples = s->swapped = s->slow = 0;
++}
++
+ struct wsi_metal_report {
+    uint32_t intervals, p99_ms, slow, severe, builds, only_hits, waits;
+    double seconds, max_ms;

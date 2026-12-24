@@ -266,32 +266,35 @@ public struct LaunchPlanner {
         if vulkan.driver == .kosmickrisp, let settings = runtime.kosmicKrispSettingsFolder {
             env[Self.mesaSettingsFolderVariable] = settings.path
         }
-        if activeGraphicsBackend == .dxmt {
+        // DXMT and KosmicKrisp use separate per-prefix Metal archives, but share the same
+        // global archive budget and the same independent per-prefix override. Read the effective
+        // values once at launch; changing Settings therefore affects only prefixes still on Default.
+        let usesDXMT = activeGraphicsBackend == .dxmt
+        let usesKosmicKrisp = vulkan.driver == .kosmickrisp
+        if usesDXMT || usesKosmicKrisp {
             let settings = prefix.metadata.settings
-            let supportsLimits = runtime.supportsShaderCacheLimits
-            let archive = settings.pipelineArchiveLimit
-            if settings.metalPipelineArchive, let gib = archive.gib {
-                env[Self.dxmtPipelineArchiveVariable] = ShaderCaches.dxmtArchiveDirectory(inPrefix: prefix.directory).path
-                env[Self.dxmtPipelineArchiveSizeVariable] = supportsLimits && archive.unlimited ? "0" : String(gib * 1024)
+            let limits = settings.shaderCacheLimits(defaults: ShaderPreparation.cacheLimits)
+            if settings.metalPipelineArchive, let gib = limits.archive.gib {
+                let finite = String(gib * 1024)
+                if usesDXMT {
+                    env[Self.dxmtPipelineArchiveVariable] = ShaderCaches.dxmtArchiveDirectory(inPrefix: prefix.directory).path
+                    env[Self.dxmtPipelineArchiveSizeVariable] = limits.archive.unlimited && runtime.supportsDXMTArchiveLimits ? "0" : finite
+                }
+                if usesKosmicKrisp {
+                    // Older KosmicKrisp drivers interpret zero as their small built-in default.
+                    env[Self.pipelineArchiveVariable] = ShaderCaches.kosmicKrispArchiveDirectory(inPrefix: prefix.directory).path
+                    env[Self.pipelineArchiveSizeVariable] = limits.archive.unlimited && runtime.supportsShaderCacheLimits ? "0" : finite
+                }
             }
-            if settings.tuneShaderCompilation {
+            if usesDXMT && settings.tuneShaderCompilation {
                 env[Self.dxmtMaximumCompilationVariable] = "1"
             }
-        }
-        // Older drivers interpret zero as their small built-in default, not unlimited.
-        // The prefix and program environment overrides below still take precedence.
-        if vulkan.driver == .kosmickrisp {
-            let settings = prefix.metadata.settings
-            let supportsLimits = runtime.supportsShaderCacheLimits
-            let archive = settings.pipelineArchiveLimit
-            if settings.metalPipelineArchive, let gib = archive.gib {
-                env[Self.pipelineArchiveVariable] = ShaderCaches.kosmicKrispArchiveDirectory(inPrefix: prefix.directory).path
-                env[Self.pipelineArchiveSizeVariable] = supportsLimits && archive.unlimited ? "0" : String(gib * 1024)
-            }
-            let mesa = settings.mesaShaderLimit
-            env[Self.mesaCacheVariable] = ShaderCaches.mesaDirectory(inPrefix: prefix.directory).path
-            if let gib = mesa.gib {
-                env[Self.mesaCacheSizeVariable] = supportsLimits && mesa.unlimited ? "unlimited" : "\(gib)G"
+            if usesKosmicKrisp {
+                let mesa = limits.mesa
+                env[Self.mesaCacheVariable] = ShaderCaches.mesaDirectory(inPrefix: prefix.directory).path
+                if let gib = mesa.gib {
+                    env[Self.mesaCacheSizeVariable] = mesa.unlimited && runtime.supportsShaderCacheLimits ? "unlimited" : "\(gib)G"
+                }
             }
         }
         // The lists of what KosmicKrisp builds (patch 0038), for shader preparation and the

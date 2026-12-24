@@ -988,7 +988,7 @@
 "tag_color.gray" = "Gris";
 
 "config.pipeline_archive_title" = "Guardar los shaders compilados en el prefijo";
-"config.pipeline_archive_desc" = "KosmicKrisp guarda el código de GPU de los shaders que compila en este prefijo, así el siguiente inicio lo encuentra ahí en vez de volver a compilarlo. Solo lo usan los programas que funcionan con KosmicKrisp.";
+"config.pipeline_archive_desc" = "DXMT y KosmicKrisp guardan las canalizaciones compiladas en este prefijo para reutilizarlas en el próximo inicio. El límite de Metal se aplica a cada archivo por separado.";
 "config.tune_compile_title" = "Ajustar la compilación de shaders a esta Mac";
 "config.tune_compile_desc" = "Metal puede usar tantos hilos de compilación como permita esta Mac, y los juegos de Unreal Engine compilan sus shaders por adelantado con %@ hilos, uno por núcleo de rendimiento.";
 "config.skip_unreal_setup_title" = "Omitir la preparación de shaders de Unreal Engine";
@@ -1001,12 +1001,15 @@
 "shaderoverlay.compact" = "Compacto";
 "shaderoverlay.detailed" = "Detallado";
 "shadercache.card" = "Shaders compilados";
+"shadercache.defaults" = "Límites predeterminados de caché de shaders";
+"shadercache.defaults_desc" = "Los límites se aplican a cada prefijo por separado. Los que estén en Predeterminado siguen estos ajustes incluso con la preparación en segundo plano desactivada.";
+"shadercache.inherit" = "Elige Predeterminado para usar el límite de Ajustes › Preparación de shaders.";
 "shadercache.archive_limit" = "Límite del archivo de pipelines de Metal";
 "shadercache.mesa_limit" = "Límite de la caché de shaders de Mesa";
 "shadercache.presets" = "Elegir un tamaño";
 "shadercache.unlimited" = "Sin límite";
 "shadercache.limits" = "Introduce un número entero o elige un tamaño. Cada límite se aplica por separado al reiniciar el programa. Sin límite, la caché puede llenar el disco.";
-"shadercache.legacy" = "Este entorno de ejecución usa los tamaños introducidos y también puede limitar el número de archivos de Metal.";
+"shadercache.legacy" = "Al elegir Sin límite, los motores antiguos siguen usando el último tamaño numérico.";
 "shadercache.shared_running" = "Cierra los programas de todos los prefijos antes de borrar las cachés compartidas.";
 "validation.shader_cache_limit" = "Introduce un número entero entre 1 y %@ GiB para cada caché de shaders.";
 "shadercache.footnote" = "Borrar una caché solo cuesta tiempo: los shaders se vuelven a compilar la próxima vez que un juego los necesite.";
@@ -1023,7 +1026,7 @@
 "shadercache.kind.kosmicKrispShaders" = "Caché de shaders de KosmicKrisp";
 "shadercache.kind.vkd3dProton" = "vkd3d-proton (Direct3D 12)";
 "shadercache.kind.dxvk" = "DXVK (Direct3D 9)";
-"shadercache.kind.dxmt" = "DXMT y Metal, por programa";
+"shadercache.kind.dxmt" = "DXMT y Metal";
 "shadercache.kind.mtld3d" = "mtld3d (Direct3D 9)";
 "shadercache.kind.glDirect" = "GLDirect (OpenGL)";
 "shadercache.kind.metal" = "Metal";
@@ -1496,7 +1499,7 @@
 "env_known.WINE_HEAP_TOP_DOWN" = "1 asigna primero la memoria de las direcciones altas.";
 "env_known.WINE_DISABLE_SFN" = "1 desactiva los nombres de archivo cortos 8.3 (como PROGRA~1).";
 "env_known.FINEWINE_NO_REDIST_STANDIN" = "0 sustituye los instaladores de Visual C++ y DirectX de 32 bits por uno que no hace nada, en lugar de ejecutarlos.";
-"env_known.FINEWINE_CHROMIUM_FLAGS" = "Opciones para lanzadores web (Chromium, CEF). \"none\" no agrega ninguna; por defecto se dibuja por software en el proceso principal.";
+"env_known.FINEWINE_CHROMIUM_FLAGS" = "Opciones para lanzadores basados en Chromium. Por defecto, la composición por GPU se ejecuta en el proceso principal. Usa \"none\" para no añadir opciones.";
 "env_known.FINEWINE_BREAK_JOIN_DEADLOCK" = "0 desactiva el arreglo para un hilo que espera un bloqueo que tiene quien lo espera a él (el congelamiento al salir de The Division).";
 "env_known.FINEWINE_DUALSTACK_IPV4_OPTIONS" = "0 desactiva las opciones de socket IPv4 en sockets IPv6.";
 "env_known.WINE_IGNORE_STARTUP_SHOW_WINDOW" = "1 ignora el estado de ventana con el que se abrió un programa, para juegos que se abren minimizados u ocultos desde un lanzador.";

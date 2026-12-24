@@ -1,0 +1,229 @@
+kk: reuse indexed pipeline archives without restarting the game
+
+An idle or batch checkpoint emptied the serializer, but its pipelines
+were only looked up after the next process start. Index published chunks
+outside the build gate and the directory lock, pinning a candidate while
+Metal checks the descriptor. Bound the FIFO by files, keys and bytes.
+
+For deferred batches, keep the first 512 hints in the original attribute
+and store up to another 7680 separately. Neither index is required for
+the normal compiler path. Exercise idle and oversize replay, in process
+and across restarts, in tests/kosmickrisp/pipeline-archive.m.
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index ee729a5..b33e172 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -71,7 +71,8 @@ static struct {
+    bool on;
+    id<MTL4PipelineDataSetSerializer> serializer;
+    MTL4CompilerTaskOptions *options;
+-   NSMutableDictionary<NSNumber *, id<MTL4Archive>> *lookup;
++   NSMutableDictionary<NSNumber *, id<MTL4Archive>> *lookup; /* immutable after startup */
++   NSMutableDictionary<NSNumber *, id<MTL4Archive>> *recent;
+    id<MTLDevice> device;
+    NSString *dir;
+    NSString *session;
+@@ -97,10 +98,12 @@ static struct {
+ /* Metal does not expose the serializer's pending size. Bound the batch by build
+  * calls instead; a single call (notably MetalFX) may record more than one binary. */
+ #define FW_ARCHIVE_BATCH_LIMIT 64
+-/* Give the index room for builds already in flight when the batch limit is hit.
+- * Missing index entries only cost a normal compiler lookup. */
+-#define FW_ARCHIVE_INDEX_LIMIT (8 * FW_ARCHIVE_BATCH_LIMIT)
++/* Keep the v1 prefix readable by older drivers. A busy checkpoint can be
++ * deferred for thousands of builds. Losing either hint is always safe. */
++#define FW_ARCHIVE_V1_LIMIT (8 * FW_ARCHIVE_BATCH_LIMIT)
++#define FW_ARCHIVE_INDEX_LIMIT (16 * FW_ARCHIVE_V1_LIMIT)
+ #define FW_ARCHIVE_INDEX_ATTR "org.finewine.kk-pipelines.v1"
++#define FW_ARCHIVE_EXTRA_ATTR FW_ARCHIVE_INDEX_ATTR ".extra"
+ #define FW_ARCHIVE_DRAIN_COOLDOWN_NS (30 * NSEC_PER_SEC)
+ 
+ enum fw_archive_checkpoint {
+@@ -220,9 +223,9 @@ fw_archive_record_mtime(bool valid)
+ static void
+ fw_archive_index_chunk(NSString *file, id<MTL4Archive> archive)
+ {
+-   uint64_t keys[FW_ARCHIVE_INDEX_LIMIT];
+-   ssize_t bytes = getxattr(file.fileSystemRepresentation, FW_ARCHIVE_INDEX_ATTR,
+-                            keys, sizeof(keys), 0, XATTR_NOFOLLOW);
++   uint64_t keys[FW_ARCHIVE_V1_LIMIT];
++   const char *path = file.fileSystemRepresentation;
++   ssize_t bytes = getxattr(path, FW_ARCHIVE_INDEX_ATTR, keys, sizeof(keys), 0, XATTR_NOFOLLOW);
+    if (bytes <= 0 || bytes % sizeof(*keys))
+       return;
+    for (size_t i = 0; i < (size_t)bytes / sizeof(*keys); i++) {
+@@ -230,6 +233,99 @@ fw_archive_index_chunk(NSString *file, id<MTL4Archive> archive)
+       if (!fw_archive.lookup[key])
+          fw_archive.lookup[key] = archive;
+    }
++   if (bytes != sizeof(keys))
++      return;
++
++   size_t capacity = sizeof(fw_pending_keys) - sizeof(keys);
++   uint64_t *extra = malloc(capacity);
++   if (!extra)
++      return;
++   bytes = getxattr(path, FW_ARCHIVE_EXTRA_ATTR, extra, capacity, 0, XATTR_NOFOLLOW);
++   if (bytes > 0 && !(bytes % sizeof(*extra))) {
++      for (size_t i = 0; i < (size_t)bytes / sizeof(*extra); i++) {
++         NSNumber *key = @(extra[i]);
++         if (!fw_archive.lookup[key])
++            fw_archive.lookup[key] = archive;
++      }
++   }
++   free(extra);
++}
++
++/* Only the checkpoint queue owns the FIFO. Builders see a single synchronized
++ * index. Retain on lookup: an eviction can race the call into Metal. Keep the
++ * original compiler options and the startup dictionary immutable. */
++static id<MTL4Archive>
++fw_archive_candidate(uint64_t hash)
++{
++   if (!hash)
++      return nil;
++   NSNumber *key = @(hash);
++   id<MTL4Archive> archive;
++   @synchronized (fw_archive.recent) {
++      archive = [fw_archive.recent[key] retain];
++   }
++   return archive ? [archive autorelease] : fw_archive.lookup[key];
++}
++
++static void
++fw_archive_remember(NSString *file, uint64_t size, const uint64_t *keys, unsigned count)
++{
++   enum { max_chunks = 128, max_keys = 32768 };
++   static struct {
++      id<MTL4Archive> archive;
++      uint64_t *keys;
++      unsigned count;
++      uint64_t size;
++   } fifo[max_chunks];
++   static unsigned head, used, key_count;
++   static uint64_t bytes;
++   uint64_t budget = UINT64_C(2048) << 20;
++   if (fw_archive.max_bytes)
++      budget = MIN(budget, fw_archive.max_bytes);
++   if (!count || size > budget)
++      return;
++
++   /* No compiler gate, directory lock or index lock during Metal I/O. Another
++    * process may already have evicted this file, which is a harmless miss. */
++   id<MTL4Archive> archive = [fw_archive.device newArchiveWithURL:[NSURL fileURLWithPath:file] error:nil];
++   if (!archive)
++      return;
++   uint64_t *copy = malloc(count * sizeof(*keys));
++   if (!copy) {
++      [archive release];
++      return;
++   }
++   memcpy(copy, keys, count * sizeof(*keys));
++   while (used == max_chunks || key_count + count > max_keys || bytes > budget - size) {
++      /* Evict only mappings still owned by this chunk. Keep the FIFO's +1
++       * until outside the lock, including on duplicate or replaced keys. */
++      for (unsigned i = 0; i < fifo[head].count; i++) {
++         NSNumber *key = @(fifo[head].keys[i]);
++         @synchronized (fw_archive.recent) {
++            if (fw_archive.recent[key] == fifo[head].archive)
++               [fw_archive.recent removeObjectForKey:key];
++         }
++      }
++      bytes -= fifo[head].size;
++      key_count -= fifo[head].count;
++      free(fifo[head].keys);
++      [fifo[head].archive release];
++      head = (head + 1) % max_chunks;
++      used--;
++   }
++   unsigned slot = (head + used++) % max_chunks;
++   fifo[slot].archive = archive;
++   fifo[slot].keys = copy;
++   fifo[slot].count = count;
++   fifo[slot].size = size;
++   bytes += size;
++   key_count += count;
++   for (unsigned i = 0; i < count; i++) {
++      NSNumber *key = @(keys[i]);
++      @synchronized (fw_archive.recent) {
++         fw_archive.recent[key] = archive;
++      }
++   }
+ }
+ 
+ /* Rescan at startup or when the shared directory changed. Read the newest
+@@ -314,7 +410,8 @@ fw_archive_catalog_current(void)
+ /* Called after serialization and after reopening the build gate. Publish by
+  * atomic rename; never touch another writer's temporary files. */
+ static void
+-fw_archive_publish(NSString *tmp, NSString *name, unsigned built, const char *why)
++fw_archive_publish(NSString *tmp, NSString *name, unsigned built, const char *why,
++                   const uint64_t *keys, unsigned count)
+ {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *file = [fw_archive.dir stringByAppendingPathComponent:name];
+@@ -369,6 +466,8 @@ fw_archive_publish(NSString *tmp, NSString *name, unsigned built, const char *wh
+       }
+    }
+    flock(fw_archive.dir_fd, LOCK_UN);
++   if (!fw_archive_stopping)
++      fw_archive_remember(file, size, keys, count);
+    mesa_logi("FineWine pipeline archive: wrote %s (%u pipelines, %" PRIu64 " KB, %s)",
+              name.UTF8String, built, size / 1024, why);
+ }
+@@ -491,7 +590,9 @@ fw_archive_checkpoint(enum fw_archive_checkpoint reason)
+       bool flushed = [fw_archive.serializer serializeAsArchiveAndFlushToURL:url error:&error];
+       /* Snapshot this chunk's index before admitting next-chunk builders. */
+       unsigned built = fw_pending, key_count = fw_pending_key_count;
+-      uint64_t keys[FW_ARCHIVE_INDEX_LIMIT];
++      /* Only the serial checkpoint queue uses this scratch buffer. Keep a
++       * large deferred checkpoint off the dispatch worker's stack. */
++      static uint64_t keys[FW_ARCHIVE_INDEX_LIMIT];
+       if (flushed && key_count)
+          memcpy(keys, fw_pending_keys, key_count * sizeof(*keys));
+ 
+@@ -511,10 +612,14 @@ fw_archive_checkpoint(enum fw_archive_checkpoint reason)
+       pthread_mutex_unlock(&fw_gate_lock);
+ 
+       if (flushed) {
+-         if (key_count && setxattr(tmp.fileSystemRepresentation, FW_ARCHIVE_INDEX_ATTR, keys,
+-                                  key_count * sizeof(*keys), 0, XATTR_NOFOLLOW))
++         unsigned prefix = MIN(key_count, FW_ARCHIVE_V1_LIMIT);
++         const char *path = tmp.fileSystemRepresentation;
++         if ((prefix && setxattr(path, FW_ARCHIVE_INDEX_ATTR, keys,
++                                prefix * sizeof(*keys), 0, XATTR_NOFOLLOW)) ||
++             (key_count > prefix && setxattr(path, FW_ARCHIVE_EXTRA_ATTR, keys + prefix,
++                                            (key_count - prefix) * sizeof(*keys), 0, XATTR_NOFOLLOW)))
+             mesa_logw("FineWine pipeline archive: could not index %s: %s", name.UTF8String, strerror(errno));
+-         fw_archive_publish(tmp, name, built, why);
++         fw_archive_publish(tmp, name, built, why, keys, key_count);
+       } else {
+          mesa_logw("FineWine pipeline archive: could not write %s: %s", name.UTF8String,
+                    error ? error.localizedDescription.UTF8String : "Metal serialization failed");
+@@ -612,6 +717,7 @@ fw_archive_init(id<MTLDevice> dev)
+       NSMutableArray<id<MTL4Archive>> *archives = [NSMutableArray array];
+       fw_archive.device = [dev retain];
+       fw_archive.lookup = [NSMutableDictionary new];
++      fw_archive.recent = [NSMutableDictionary new];
+       fw_archive_scan(dev, archives, &dropped);
+       flock(fw_archive.dir_fd, LOCK_UN);
+ 
+@@ -1375,7 +1481,7 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+       NSError *error;
+       uint64_t fw_t0 = mtl_fw_stat_now();
+       uint64_t key = fw_archive_compute_key(comp, desc);
+-      id<MTL4Archive> archive = key && fw_archive.lookup.count ? fw_archive.lookup[@(key)] : nil;
++      id<MTL4Archive> archive = fw_archive_candidate(key);
+       id<MTLComputePipelineState> pipeline = [archive newComputePipelineStateWithDescriptor:desc error:NULL];
+       if (pipeline) {
+          mtl_fw_stat_add(MTL_FW_STAT_ARCHIVE, fw_t0, 0);
+@@ -1568,7 +1674,7 @@ mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *desc
+       NSError *error = nil;
+       uint64_t fw_t0 = mtl_fw_stat_now();
+       uint64_t key = fw_archive_render_key(comp, desc, &fields);
+-      id<MTL4Archive> archive = key && fw_archive.lookup.count ? fw_archive.lookup[@(key)] : nil;
++      id<MTL4Archive> archive = fw_archive_candidate(key);
+       id<MTLRenderPipelineState> pipeline = [archive newRenderPipelineStateWithDescriptor:desc error:NULL];
+       if (pipeline) {
+          mtl_fw_stat_add(MTL_FW_STAT_ARCHIVE, fw_t0, 0);

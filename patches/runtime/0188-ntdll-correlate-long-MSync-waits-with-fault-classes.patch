@@ -1,0 +1,290 @@
+ntdll: correlate long MSync waits with Wine fault classes on Apple silicon
+
+Opt in with FINEWINE_STALL_TRACE=1. Classify named UE threads, time only
+pending direct waits and report completed waits of at least 100 ms. The
+signal path only increments lock-free counters. No guest addresses, stack
+values or user-provided names are logged. Same-process signal candidates
+are hints, never synchronization inputs. Compare CLOCK_UPTIME_RAW times
+with the actual presented callback pairs in KosmicKrisp 0083.
+
+Generated-by: LLM
+
+diff --git a/dlls/ntdll/unix/msync.c b/dlls/ntdll/unix/msync.c
+index f5e33dc..fbf01c7 100644
+--- a/dlls/ntdll/unix/msync.c
++++ b/dlls/ntdll/unix/msync.c
+@@ -55,6 +55,7 @@
+ #include <dlfcn.h>
+ #include <sched.h>
+ #include <unistd.h>
++#include <time.h>
+ 
+ #include "ntstatus.h"
+ #define WIN32_NO_STATUS
+@@ -69,6 +70,88 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(sync);
+ 
++#ifdef __aarch64__
++BOOL fw_trace_waits;
++unsigned int fw_faults[FW_ROLES][FW_FAULTS];
++static const char *const fw_roles[] = { "other", "game", "render", "rhi", "worker" };
++static ULONGLONG fw_signals[4096];
++
++struct fw_wait_sample
++{
++    ULONGLONG start, signal;
++    unsigned int role, faults[FW_ROLES][FW_FAULTS];
++};
++
++static unsigned int fw_current_role(void)
++{
++    struct thread_data *data = get_thread_data();
++    unsigned int role = data ? __atomic_load_n( &data->fw_role, __ATOMIC_RELAXED ) : 0;
++    return role < FW_ROLES ? role : FW_OTHER;
++}
++
++/* A local signal on this object is a candidate, not proof of ownership.
++ * A hash collision must lose evidence, never attribute another object's wake.
++ * Keep the full 28-bit object index, role and low 32 bits of uptime in us. */
++static inline ULONGLONG *fw_signal_slot( unsigned int obj )
++{
++    return &fw_signals[(obj ^ (obj >> 12)) % ARRAY_SIZE(fw_signals)];
++}
++
++static void fw_note_signal( unsigned int obj )
++{
++    unsigned int key = (obj << 4) | fw_current_role();
++    unsigned int when = clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) / 1000;
++    __atomic_store_n( fw_signal_slot( obj ), ((ULONGLONG)key << 32) | when, __ATOMIC_RELAXED );
++}
++
++static void fw_wait_begin( struct fw_wait_sample *sample, unsigned int obj )
++{
++    unsigned int i, j;
++    sample->role = fw_current_role();
++    if (sample->role != FW_GAME && sample->role != FW_RENDER && sample->role != FW_RHI) return;
++    sample->signal = __atomic_load_n( fw_signal_slot( obj ), __ATOMIC_RELAXED );
++    for (i = 0; i < FW_ROLES; ++i)
++        for (j = 0; j < FW_FAULTS; ++j)
++            sample->faults[i][j] = __atomic_load_n( &fw_faults[i][j], __ATOMIC_RELAXED );
++    sample->start = clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) / 1000;
++}
++
++static void fw_wait_end( const struct fw_wait_sample *sample, unsigned int obj, unsigned int type,
++                         NTSTATUS status )
++{
++    ULONGLONG end = clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) / 1000, signal;
++    unsigned int i, j, by_role[FW_ROLES] = {0}, total[FW_FAULTS] = {0};
++    const char *source = "unknown";
++    int len, saved_errno = errno;
++    char line[640];
++    if (end - sample->start < 100000) return;
++    signal = __atomic_load_n( fw_signal_slot( obj ), __ATOMIC_RELAXED );
++    if (status == STATUS_SUCCESS && signal != sample->signal && (signal >> 36) == obj &&
++        ((signal >> 32) & 15) < FW_ROLES && end - sample->start < 0xffffffffu &&
++        (unsigned int)(end - signal) <= end - sample->start)
++        source = fw_roles[(signal >> 32) & 15];
++    for (i = 0; i < FW_ROLES; ++i)
++        for (j = 0; j < FW_FAULTS; ++j)
++        {
++            unsigned int delta = __atomic_load_n( &fw_faults[i][j], __ATOMIC_RELAXED ) - sample->faults[i][j];
++            total[j] += delta;
++            if (j == FW_SEGV) by_role[i] = delta;
++        }
++    len = snprintf( line, sizeof(line), "FineWine wait: pid=%d tid=%x role=%s us=%llu/%llu "
++                    "ms=%.2f obj=%u type=%u status=%x signal_candidate=%s "
++                    "faults=%u game/render/rhi/worker/other=%u/%u/%u/%u/%u "
++                    "mixed_load/store/atomic=%u/%u/%u teb=%u shared=%u jit=%u vm=%u raised=%u\n",
++                    getpid(), (unsigned int)GetCurrentThreadId(), fw_roles[sample->role],
++                    (unsigned long long)sample->start, (unsigned long long)end,
++                    (end - sample->start) / 1000.0, obj, type, (unsigned int)status, source,
++                    total[FW_SEGV], by_role[FW_GAME], by_role[FW_RENDER], by_role[FW_RHI],
++                    by_role[FW_WORKER], by_role[FW_OTHER], total[FW_MIXED_LOAD], total[FW_MIXED_STORE],
++                    total[FW_ATOMIC], total[FW_TEB], total[FW_SHARED], total[FW_JIT], total[FW_VM], total[FW_RAISE] );
++    if (len > 0 && len < sizeof(line)) write( STDERR_FILENO, line, len );
++    errno = saved_errno;
++}
++#endif
++
+ int msync_stats_enabled;
+ static __thread unsigned long long counters[MSYNC_STAT_COUNT], samples;
+ 
+@@ -556,6 +639,10 @@ void msync_init(void)
+     const char *stats = getenv( "FINEWINE_SYNC_STATS" );
+ 
+     msync_stats_enabled = stats && !strcmp( stats, "1" );
++#ifdef __aarch64__
++    stats = getenv( "FINEWINE_STALL_TRACE" );
++    fw_trace_waits = stats && !strcmp( stats, "1" );
++#endif
+     if (!do_msync())
+     {
+         /* make sure the server isn't running with WINEMSYNC */
+@@ -623,6 +710,9 @@ static inline void signal_all( void *shm, unsigned int shm_idx )
+     __thread static mach_msg_header_t send_header;
+     struct event *event_obj = (struct event *)shm;
+ 
++#ifdef __aarch64__
++    if (fw_trace_waits && __atomic_load_n( &event_obj->waiters, __ATOMIC_RELAXED )) fw_note_signal( shm_idx );
++#endif
+     if (!msync_wake_waiters( shm, &event_obj->waiters )) return;
+     MSYNC_COUNT( MSYNC_NOTIFY );
+ 
+@@ -1130,6 +1220,9 @@ NTSTATUS msync_wait_one( int obj, HANDLE handle, const LARGE_INTEGER *timeout )
+ {
+     LARGE_INTEGER interval = { .QuadPart = timeout ? timeout->QuadPart : TIMEOUT_INFINITE };
+     struct event *slot = lookup_shm( obj, FALSE );
++#ifdef __aarch64__
++    struct fw_wait_sample sample;
++#endif
+     struct teb_data *teb_data = NULL;
+     ULONGLONG end, *deadline = NULL;
+     NTSTATUS status;
+@@ -1155,6 +1248,10 @@ NTSTATUS msync_wait_one( int obj, HANDLE handle, const LARGE_INTEGER *timeout )
+     }
+     if (!deadline) deadline = msync_deadline( &interval, &end );
+ 
++#ifdef __aarch64__
++    sample.start = 0;
++    if (fw_trace_waits) fw_wait_begin( &sample, obj );
++#endif
+     /* Join-deadlock detection only needs the handle while we can block. */
+     if (!timeout && (teb_data = get_teb_data( get_thread_data() ))) teb_data->finewine_wait_handle = handle;
+     do
+@@ -1165,6 +1262,9 @@ NTSTATUS msync_wait_one( int obj, HANDLE handle, const LARGE_INTEGER *timeout )
+         if (status == STATUS_PENDING) MSYNC_COUNT( MSYNC_RETRY );
+     } while (status == STATUS_PENDING);
+     if (teb_data) teb_data->finewine_wait_handle = 0;
++#ifdef __aarch64__
++    if (sample.start) fw_wait_end( &sample, obj, slot->msync_type, status );
++#endif
+     return status;
+ }
+ 
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index 7c33191..14a2352 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1705,6 +1705,17 @@ static BOOL hot_mixed_read( struct thread_data *data, ucontext_t *ctx )
+     return FALSE;
+ }
+ 
++/* No TLS lookup, clock, allocation or logging in exception context. */
++C_ASSERT( __atomic_always_lock_free( sizeof(unsigned int), 0 ) );
++static inline void fw_count_fault( struct thread_data *data, enum fw_fault fault )
++{
++    if (fw_trace_waits && data)
++    {
++        unsigned int role = __atomic_load_n( &data->fw_role, __ATOMIC_RELAXED );
++        if (role < FW_ROLES) __atomic_fetch_add( &fw_faults[role][fault], 1, __ATOMIC_RELAXED );
++    }
++}
++
+ static BOOL emulate_locked_page_access( struct thread_data *data, ucontext_t *ctx, EXCEPTION_RECORD *rec )
+ {
+     struct locked_access access;
+@@ -1739,6 +1750,7 @@ static BOOL emulate_locked_page_access( struct thread_data *data, ucontext_t *ct
+     }
+     virtual_end_locked_access( &access );
+     if (!ret) return FALSE;
++    fw_count_fault( data, op != op_normal ? FW_ATOMIC : store ? FW_MIXED_STORE : FW_MIXED_LOAD );
+     count_mixed( op != op_normal ? MIXED_ATOMIC : store ? MIXED_WRITE : MIXED_READ );
+     if (op == op_normal && (insn & 0x04000000) && (insn & 0x0a000000) == 0x08000000)
+         count_mixed( MIXED_VECTOR );
+@@ -1876,6 +1888,7 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+     DWORD64 esr = get_fault_esr( sigcontext );
+ 
+ #ifdef __APPLE__
++    fw_count_fault( data, FW_SEGV );
+     /* An alias fault must not enter virtual_mutex with the pin held. */
+     if (interrupt_mixed_read( data, sigcontext ))
+     {
+@@ -1921,18 +1934,21 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+     if (rec.ExceptionInformation[0] == EXCEPTION_WRITE_FAULT &&
+         virtual_is_jit_range( (ULONG_PTR)siginfo->si_addr, 1 ) && emulate_jit_write( data, sigcontext ))
+     {
++        fw_count_fault( data, FW_JIT );
+         leave_handler( data, sigcontext );
+         return;
+     }
+     if (rec.ExceptionInformation[0] == EXCEPTION_READ_FAULT &&
+         emulate_shared_data_read( sigcontext, siginfo->si_addr ))
+     {
++        fw_count_fault( data, FW_SHARED );
+         leave_handler( data, sigcontext );
+         return;
+     }
+     if (rec.ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT &&
+         fixup_teb_access( sigcontext, siginfo->si_addr, data ))
+     {
++        fw_count_fault( data, FW_TEB );
+         leave_handler( data, sigcontext );
+         return;
+     }
+@@ -1963,10 +1979,16 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+ 
+     if (!virtual_handle_fault( data, &rec, (void *)SP_sig(sigcontext) ))
+     {
++#ifdef __APPLE__
++        fw_count_fault( data, FW_VM );
++#endif
+         leave_handler( data, sigcontext );
+         return;
+     }
+     if (handle_syscall_fault( data, sigcontext, &rec )) return;
++#ifdef __APPLE__
++    fw_count_fault( data, FW_RAISE );
++#endif
+ 
+     save_context( &context, sigcontext );
+     setup_raise_exception( data, sigcontext, &rec, &context );
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 6bb7706..57e1293 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -2165,6 +2165,17 @@ static void set_native_thread_name( HANDLE handle, const UNICODE_STRING *name )
+ 
+     len = ntdll_wcstoumbs( name->Buffer, name->Length / sizeof(WCHAR), nameA, sizeof(nameA) - 1, FALSE );
+     nameA[len] = '\0';
++#ifdef __aarch64__
++    if (fw_trace_waits)
++    {
++        unsigned int role = FW_OTHER;
++        if (!strncmp( nameA, "GameThread", 10 )) role = FW_GAME;
++        else if (!strncmp( nameA, "RenderThread", 12 )) role = FW_RENDER;
++        else if (!strncmp( nameA, "RHIThread", 9 )) role = FW_RHI;
++        else if (strstr( nameA, "Worker" )) role = FW_WORKER;
++        __atomic_store_n( &get_thread_data()->fw_role, role, __ATOMIC_RELAXED );
++    }
++#endif
+     pthread_setname_np( nameA );
+ #elif defined(__FreeBSD__)
+     unsigned int status;
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 19567c1..c4e6fd8 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -108,6 +108,14 @@ static inline ULONG_PTR get_system_affinity_mask(void)
+ }
+ 
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++enum fw_role { FW_OTHER, FW_GAME, FW_RENDER, FW_RHI, FW_WORKER, FW_ROLES };
++enum fw_fault { FW_SEGV, FW_MIXED_LOAD, FW_MIXED_STORE, FW_ATOMIC, FW_TEB,
++                FW_SHARED, FW_JIT, FW_VM, FW_RAISE, FW_FAULTS };
++extern BOOL fw_trace_waits;
++extern unsigned int fw_faults[FW_ROLES][FW_FAULTS];
++#endif
++
+ /* per-thread data for the Unix side, stored at the bottom of the signal stack */
+ 
+ struct thread_data
+@@ -129,6 +137,7 @@ struct thread_data
+     struct list  entry;             /* entry in TEB list */
+     char         debug_info[0x800]; /* debug_info structure */
+ #if defined(__APPLE__) && defined(__aarch64__)
++    unsigned int fw_role;          /* classification only, never the user thread name */
+     ULONG_PTR    mixed_reads[64][4]; /* host PC and promotion count, never page rights */
+ #endif
+     char         signal_stack[];    /* signal stack */

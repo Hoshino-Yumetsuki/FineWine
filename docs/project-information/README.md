@@ -112,6 +112,7 @@ Written before the fix existed. Several claims were later corrected; [13](13-wor
 | [60](60-about-and-licences.md) | Settings › About: build details, runtime components, and the licences of FineWine and every upstream, bundled offline. | 🔄 Uncommitted; unit-tested, not yet looked at on screen. |
 | [61](61-steam-bridge-exit-thunks.md) | Issue 167: missing ARM64EC exit thunks in the Steam bridge and nine Wine modules when loading Microsoft's Visual C++ libraries. | ✅ Merged in #173. Import lists checked and x64 mixed-runtime probe passed in a fresh prefix. |
 | [62](62-genshin-trail-freeze.md) | Genshin Impact freezes in the open world: a trail effect with an update rate of 0 loops for ever. | ❌ Not fixed. The loop is known; what leaves the rate at 0 is not. |
+| [63](63-sync-and-shader-hot-paths.md) | User-space SRW and thread-alert paths, timed event waits, and shader cache CPU costs. | 🔄 Tested on Apple Silicon with isolated runtimes and native shader probes; no game frame-time measurements. |
 
 ## Reference
 

@@ -65,7 +65,7 @@ than on Linux; still a throttle, not a stall. Whether it shortens DS2's 0% shade
 | Patch / entry | From Valve | What it does on the Mac |
 | --- | --- | --- |
 | runtime 0119 | 1729f00e, CW 28612 | DS2 GetConnectivity throttle (above) |
-| runtime 0120 | kernelbase `hack_append_command_line` (whole table as of bleeding-edge; new: 7cc96673 CW 27281, 7384aee3 CW 27656) | Switches for named Chromium programs: `msedgewebview2.exe --no-sandbox` on ARM64 (x64 WebView2 under FEX too), `--disable_direct_composition=1` for NW.js games (8Bit Fiesta and others), SwiftShader/ANGLE choices for some CEF launchers. Proton's Paradox Launcher entry left out: FineWine's 0105 gives it switches checked with the 2026.15 launcher. FineWine's own Chromium switches (0015/0105) come later on the command line, so they keep precedence where both apply |
+| runtime 0120 | kernelbase `hack_append_command_line` (7cc96673 CW 27281) | `msedgewebview2.exe --no-sandbox` on ARM64 (x64 WebView2 under FEX too). The original per-game graphics table was superseded by engine detection and in-process GPU compositing in 0015. |
 | runtime 0121 | b109a685, 60875765 (CW 22581), e8ca5806 (CW 27953) | H.264 decoder: no Direct3D 11 output for 2009100, 2555360, 4115450 (Phantom Blade Zero); no low-latency mode for 2009100, 2555360, 1630110 |
 | runtime 0122 | 6fda07c3, CW 27969 | `WINE_IGNORE_STARTUP_SHOW_WINDOW=1` ignores the show state a program was started with |
 | runtime 0123 | 0be231de, CW 28091 | The root of the volume holding STEAM_COMPAT_INSTALL_PATH is not reported as a mount point (Z:\ for a library on the Mac's disk, the drive's root for an external one) |
@@ -81,8 +81,8 @@ All in `scripts/test-finewine-runtime.sh` except 0124, run by hand on 2026-12-04
 `build/finewine-runtime`:
 
 - `connectivity-throttle.c`: with/without SteamGameId=3280350 (and with SteamAppId alone).
-- `command-line-additions.c`: a copy of the test as `8Bit Fiesta Steam\nw.exe` sees the switch,
-  started with and without an application name; a plain `nw.exe` does not (ARM64, x64).
+- `command-line-additions.c` now checks both CreateProcess paths for WebView2 and that a
+  game path alone does not select a graphics backend (ARM64, x64).
 - `h264-game-cases.c`: MF_SA_D3D11_AWARE is 1 without the id and 0 with 4115450.
 - `startup-show-window.c`: a child started with SW_SHOWMINNOACTIVE is minimised without the
   switch and not with it (ARM64, x64).

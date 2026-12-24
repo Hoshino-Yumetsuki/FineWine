@@ -16,7 +16,7 @@
 #                lib/wine/aarch64-windows/winemetal.dll                always present
 #                lib/wine/aarch64-windows/{nvngx,nvapi64}.dll          DLSS as MetalFX, NVAPI
 #                lib/wine/aarch64-unix/winemetal.so
-#              plus a "dxmt" entry in runtime.json
+#              plus a "dxmt" entry in runtime.json with shaderCacheLimits for byte-only archives
 #   32-bit     when the Wine build tree has a 32-bit side, DXMT's Windows DLLs are built a
 #              second time for 32-bit x86 programs (DXMT's own build-win32.txt):
 #                lib/dxmt/i386-windows/{d3d11,d3d10core,dxgi}.dll
@@ -228,13 +228,19 @@ cmd_install(){
     cp "$STAGE32/i386-windows/winemetal.dll" "$RUNTIME_DIR/lib/wine/i386-windows/winemetal.dll"
     echo "installed: $RUNTIME_DIR/lib/dxmt/i386-windows (for 32-bit programs)"
   fi
-  python3 - "$RUNTIME_DIR/runtime.json" <<'PY'
+  # Package can reuse a staged bridge from a previous build. Inspect the installed binary.
+  local limits=false
+  if LC_ALL=C grep -a -q -F 'dxmt-archive: byte budget' "$unix/winemetal.so"; then limits=true; fi
+  python3 - "$RUNTIME_DIR/runtime.json" "$limits" <<'PY'
 import json, sys
 path = sys.argv[1]
 manifest = json.load(open(path))
 # No overrides are needed: the DLLs are Wine built-ins, found first because their folder is
 # ahead of Wine's own in WINEDLLPATH.
-manifest.setdefault("graphics", {})["dxmt"] = {"dllPath": "lib/dxmt", "overrides": {}}
+entry = {"dllPath": "lib/dxmt", "overrides": {}}
+if sys.argv[2] == "true":
+    entry["shaderCacheLimits"] = True
+manifest.setdefault("graphics", {})["dxmt"] = entry
 json.dump(manifest, open(path, "w"), indent=2)
 open(path, "a").write("\n")
 PY

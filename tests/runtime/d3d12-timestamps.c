@@ -20,6 +20,7 @@
 #include <initguid.h>
 #include <d3d12.h>
 #include <stdio.h>
+#include <string.h>
 
 #define HEAP_COUNT 8192
 
@@ -29,9 +30,15 @@ static int fail(const char *what, HRESULT hr)
     return 1;
 }
 
-int main(void)
+/* Exercise the process-wide counter heap limit separately from the per-heap
+ * entry limit. Keep every logical heap alive and write into three of them. */
+#define LIVE_HEAPS 40
+
+int main(int argc, char **argv)
 {
     static const UINT entries[] = { 4095, 4097, 8191 };
+    const UINT heaps = argc > 1 && !strcmp(argv[1], "--many") ? LIVE_HEAPS : 1;
+    const UINT targets[] = { 0, heaps / 2, heaps - 1 };
     const UINT n = sizeof(entries) / sizeof(entries[0]);
     D3D12_COMMAND_QUEUE_DESC qd = { D3D12_COMMAND_LIST_TYPE_DIRECT };
     D3D12_QUERY_HEAP_DESC hd = { D3D12_QUERY_HEAP_TYPE_TIMESTAMP, HEAP_COUNT, 0 };
@@ -39,7 +46,7 @@ int main(void)
     D3D12_RESOURCE_DESC bd = { D3D12_RESOURCE_DIMENSION_BUFFER, 0, HEAP_COUNT * sizeof(UINT64), 1, 1, 1,
                                DXGI_FORMAT_UNKNOWN, { 1, 0 }, D3D12_TEXTURE_LAYOUT_ROW_MAJOR };
     ID3D12Device *device; ID3D12CommandQueue *queue; ID3D12CommandAllocator *alloc;
-    ID3D12GraphicsCommandList *list; ID3D12QueryHeap *heap; ID3D12Resource *buf; ID3D12Fence *fence;
+    ID3D12GraphicsCommandList *list; ID3D12QueryHeap *heap[LIVE_HEAPS]; ID3D12Resource *buf; ID3D12Fence *fence;
     UINT64 freq = 0, *v; D3D12_RANGE r = { 0, HEAP_COUNT * sizeof(UINT64) };
     HANDLE ev; HRESULT hr; UINT i; int bad = 0;
 
@@ -47,9 +54,19 @@ int main(void)
         return fail("D3D12CreateDevice", hr);
     if (FAILED(hr = ID3D12Device_CreateCommandQueue(device, &qd, &IID_ID3D12CommandQueue, (void **)&queue)))
         return fail("CreateCommandQueue", hr);
-    if (FAILED(hr = ID3D12Device_CreateQueryHeap(device, &hd, &IID_ID3D12QueryHeap, (void **)&heap)))
-        return fail("CreateQueryHeap (8192 timestamps)", hr);
-    printf("timestamp query heap of %u: made\n", HEAP_COUNT);
+    for (i = 0; i < heaps; i++)
+    {
+        hr = ID3D12Device_CreateQueryHeap(device, &hd, &IID_ID3D12QueryHeap, (void **)&heap[i]);
+        if (FAILED(hr))
+        {
+            printf("created %u of %u timestamp heaps of %u\n", i, heaps, HEAP_COUNT);
+            while (i) { --i; ID3D12QueryHeap_Release(heap[i]); }
+            ID3D12CommandQueue_Release(queue);
+            ID3D12Device_Release(device);
+            return fail("CreateQueryHeap (8192 timestamps)", hr);
+        }
+    }
+    printf("created %u of %u timestamp heaps of %u\n", heaps, heaps, HEAP_COUNT);
     if (FAILED(hr = ID3D12Device_CreateCommittedResource(device, &rb, D3D12_HEAP_FLAG_NONE, &bd,
             D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void **)&buf)))
         return fail("CreateCommittedResource", hr);
@@ -58,9 +75,9 @@ int main(void)
             &IID_ID3D12GraphicsCommandList, (void **)&list);
 
     for (i = 0; i < n; i++)
-        ID3D12GraphicsCommandList_EndQuery(list, heap, D3D12_QUERY_TYPE_TIMESTAMP, entries[i]);
+        ID3D12GraphicsCommandList_EndQuery(list, heap[targets[i]], D3D12_QUERY_TYPE_TIMESTAMP, entries[i]);
     for (i = 0; i < n; i++)
-        ID3D12GraphicsCommandList_ResolveQueryData(list, heap, D3D12_QUERY_TYPE_TIMESTAMP, entries[i], 1,
+        ID3D12GraphicsCommandList_ResolveQueryData(list, heap[targets[i]], D3D12_QUERY_TYPE_TIMESTAMP, entries[i], 1,
                 buf, entries[i] * sizeof(UINT64));
     ID3D12GraphicsCommandList_Close(list);
     ID3D12CommandQueue_ExecuteCommandLists(queue, 1, (ID3D12CommandList **)&list);
@@ -84,7 +101,9 @@ int main(void)
     printf("timestamp frequency: %llu\n", (unsigned long long)freq);
 
     ID3D12Fence_Release(fence); ID3D12GraphicsCommandList_Release(list); ID3D12CommandAllocator_Release(alloc);
-    ID3D12Resource_Release(buf); ID3D12QueryHeap_Release(heap); ID3D12CommandQueue_Release(queue);
+    ID3D12Resource_Release(buf);
+    for (i = 0; i < heaps; i++) ID3D12QueryHeap_Release(heap[i]);
+    ID3D12CommandQueue_Release(queue);
     ID3D12Device_Release(device);
     if (bad) return 1;
     printf("d3d12-timestamps: ok\n");

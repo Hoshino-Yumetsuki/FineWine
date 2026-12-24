@@ -1,0 +1,164 @@
+kk: keep compatible Mesa shader records across driver rebuilds
+
+Two launches on successive builds wrote over 50,000 Mesa cache entries
+apiece. Even identical serialized shaders were under different IDs: the
+private cache key started with the Mach-O build UUID.
+
+Keep application-facing UUIDs build-specific. For Mesa's own disk cache,
+fingerprint the translation and serialization sources, Mesa revision and
+SPIRV-Tools version instead. Include the target GPU, MSL version, compiler
+settings and native shader record size. Do not adopt old build-specific
+records whose compatibility cannot be established. FW_KK_DISK_CACHE=0 still
+disables the cache. Log both IDs with diagnostics or FW_KK_COMPILE_STATS=1.
+
+Test: tests/kosmickrisp/disk-cache.sh with shader-activity and two builds.
+
+diff --git a/src/kosmickrisp/vulkan/kk_disk_cache_abi.py b/src/kosmickrisp/vulkan/kk_disk_cache_abi.py
+new file mode 100644
+--- /dev/null
++++ b/src/kosmickrisp/vulkan/kk_disk_cache_abi.py
+@@ -0,0 +1,36 @@
++# SPDX-License-Identifier: MIT
++"""Fingerprint the sources that produce and consume Mesa's private shader records."""
++
++import hashlib
++import sys
++from pathlib import Path
++
++
++# Mesa's revision covers upstream changes. Include the patched sources too:
++# a change to a lowering pass or to a serialized field need not change HEAD.
++# Leave presentation, diagnostics and Metal archive management out of this key.
++source = Path(__file__).resolve().parents[2]
++inputs = (
++    'compiler/*', 'compiler/nir/*', 'compiler/spirv/*', 'poly/*', 'poly/nir/*',
++    'kosmickrisp/compiler/*', 'kosmickrisp/bridge/mtl_types.h',
++    'kosmickrisp/bridge/mtl_format.h', 'kosmickrisp/bridge/vk_to_mtl_map.*',
++    'kosmickrisp/vulkan/kk_shader.*', 'kosmickrisp/vulkan/kk_nir_*',
++    'kosmickrisp/vulkan/kk_descriptor*', 'kosmickrisp/vulkan/kk_format.*',
++    'kosmickrisp/vulkan/kk_sampler.*', 'kosmickrisp/vulkan/kk_private.h',
++    'vulkan/runtime/vk_pipeline*', 'vulkan/runtime/vk_shader*',
++    'vulkan/runtime/vk_nir*', 'vulkan/runtime/vk_graphics_state.*',
++    'vulkan/runtime/vk_blend.*', 'util/blob.*', 'util/disk_cache*',
++)
++
++output = Path(sys.argv[1])
++digest = hashlib.sha256(sys.argv[2].encode() + b'\0')  # SPIRV-Tools version
++for pattern in inputs:
++    for path in sorted(source.glob(pattern)):
++        if path.suffix not in ('.c', '.cpp', '.h', '.py', '.xml', '.json'):
++            continue
++        digest.update(path.relative_to(source).as_posix().encode() + b'\0')
++        digest.update(hashlib.sha256(path.read_bytes()).digest())
++
++header = f'#define KK_DISK_CACHE_ABI "{digest.hexdigest()}"\n'
++if not output.exists() or output.read_text() != header:
++    output.write_text(header)
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -8,10 +8,12 @@
+ #include "kk_physical_device.h"
+ 
+ #include "kk_debug.h"
++#include "kk_disk_cache_abi.h"
+ #include "kk_entrypoints.h"
+ #include "kk_image.h"
+ #include "kk_instance.h"
+ #include "kk_nir_lower_vbo.h"
++#include "kk_shader.h"
+ #include "kk_sync.h"
+ #include "kk_wsi.h"
+ 
+@@ -20,6 +22,7 @@
+ #include "kosmickrisp/compiler/nir_to_msl.h"
+ 
+ #include "util/disk_cache.h"
++#include "util/log.h"
+ #include "util/mesa-blake3.h"
+ #include "util/os_misc.h"
+ #include "git_sha1.h"
+@@ -1100,20 +1103,28 @@
+    memcpy(pdev->vk.properties.shaderBinaryUUID, blake3, VK_UUID_SIZE);
+ 
+ #ifdef ENABLE_SHADER_CACHE
+-   /* FineWine: keep compiled shaders between runs (Mesa's disk cache), so a
+-    * game's second start skips NIR and MSL work for every pipeline it saw.
+-    * The key also covers what changes the MSL without changing the build:
+-    * workaround settings, the forced-unroll limit, MSL packing, the GPU.
+-    * FW_KK_DISK_CACHE=0 turns it off. */
++   /* The UUIDs above protect application binaries. Only Mesa's private
++    * shader records can survive a relink with the same compiler and ABI. */
+    const char *fw_cache = getenv("FW_KK_DISK_CACHE");
+    if (!(fw_cache && !strcmp(fw_cache, "0"))) {
+       blake3_hasher key;
+       _mesa_blake3_init(&key);
+-      _mesa_blake3_update(&key, blake3, sizeof(blake3));
+-      _mesa_blake3_update(&key, &instance->drirc.misc,
+-                          sizeof(instance->drirc.misc));
+-      _mesa_blake3_update(&key, &pdev->settings.disabled_workarounds,
+-                          sizeof(pdev->settings.disabled_workarounds));
++      static const char abi[] = "finewine-kk-v1:" PACKAGE_VERSION MESA_GIT_SHA1
++                                ":" KK_DISK_CACHE_ABI;
++      _mesa_blake3_update(&key, abi, sizeof(abi));
++      /* kk_shader_serialize writes kk_shader_info verbatim. Do not hash
++       * padding in the device or drirc structs. */
++      const uint64_t options[] = {
++         sizeof(struct kk_shader_info),
++         pdev->info.gpu_apple_family,
++         pdev->info.msl_version,
++         pdev->settings.disabled_workarounds,
++         instance->drirc.misc.position_always_invariant,
++         instance->drirc.misc.fake_depth_bounds,
++         instance->drirc.misc.sync_render_passes,
++         KK_DEBUG(FORCE_ROBUSTNESS),
++      };
++      _mesa_blake3_update(&key, options, sizeof(options));
+       static const char *const fw_keys[] = {"FW_KK_UNROLL_LIMIT",
+                                             "FW_KK_PACK_MSL",
+                                             "FW_KK_CUSTOM_BORDER_LIMIT",
+@@ -1121,6 +1132,8 @@
+       for (unsigned i = 0; i < ARRAY_SIZE(fw_keys); i++) {
+          const char *v = getenv(fw_keys[i]);
+          _mesa_blake3_update(&key, fw_keys[i], strlen(fw_keys[i]) + 1);
++         const uint8_t present = v != NULL;
++         _mesa_blake3_update(&key, &present, sizeof(present));
+          if (v)
+             _mesa_blake3_update(&key, v, strlen(v) + 1);
+       }
+@@ -1134,6 +1147,8 @@
+       _mesa_blake3_format(driver_id, id);
+ 
+       pdev->vk.disk_cache = disk_cache_create("kosmickrisp", driver_id, 0);
++      if (kk_log_failures || mtl_fw_stats_on())
++         mesa_logi("FineWine Mesa shader cache: ABI %s, key %s", abi, driver_id);
+    }
+ #endif
+ }
+diff --git a/src/kosmickrisp/vulkan/meson.build b/src/kosmickrisp/vulkan/meson.build
+--- a/src/kosmickrisp/vulkan/meson.build
++++ b/src/kosmickrisp/vulkan/meson.build
+@@ -168,12 +168,23 @@
+   idep_libkk_shaders_h,
+ ]
+ 
++# Like git_sha1.h, refresh on incremental builds and leave the header alone
++# when its contents have not changed. This also picks up new lowering passes.
++kk_disk_cache_abi = custom_target(
++  'kk_disk_cache_abi.h',
++  output : 'kk_disk_cache_abi.h',
++  command : [prog_python, files('kk_disk_cache_abi.py'), '@OUTPUT@',
++             dep_spirv_tools.found() ? dep_spirv_tools.version() : 'none'],
++  build_always_stale : true,
++)
++
+ libkk = static_library(
+   'kk',
+   [
+     kk_files,
+     kk_entrypoints,
+     kk_drirc,
++    kk_disk_cache_abi,
+     sha1_h,
+   ],
+   include_directories : [

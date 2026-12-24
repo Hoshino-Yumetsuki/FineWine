@@ -1,0 +1,259 @@
+kk: timestamp individual slow Metal calls on Wine's wait clock
+
+Aggregate maxima can straddle two samples. Measure the synchronous calls
+separately from archive lookup, checkpoint admission and capture bookkeeping.
+Label the enclosing Vulkan pipeline request, including whether the thread
+has entered shader compilation. Keep bounded descriptor and function family
+history for diagnosis only. Do not change the Mesa shader cache ABI.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.h b/src/kosmickrisp/bridge/mtl_compiler.h
+index cf30a67..30b01d1 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.h
++++ b/src/kosmickrisp/bridge/mtl_compiler.h
+@@ -34,6 +34,15 @@ enum mtl_fw_stat {
+    MTL_FW_STAT_PIPELINE, /* render or compute compiler call, not a direct hit */
+    MTL_FW_STAT_COUNT,
+ };
++/* Only synchronous work inside this thread's vkCreate*Pipelines call. */
++struct mtl_fw_request {
++   const char *kind;
++   const unsigned *compiles;
++   unsigned before;
++   uint64_t start;
++};
++struct mtl_fw_request *
++mtl_fw_set_request(struct mtl_fw_request *request);
+ bool mtl_fw_stats_on(void);
+ struct wsi_metal_activity;
+ void mtl_fw_read_activity(struct wsi_metal_activity *out);
+diff --git a/src/kosmickrisp/bridge/mtl_compiler.m b/src/kosmickrisp/bridge/mtl_compiler.m
+index 1ece019..cde03d3 100644
+--- a/src/kosmickrisp/bridge/mtl_compiler.m
++++ b/src/kosmickrisp/bridge/mtl_compiler.m
+@@ -1077,6 +1077,79 @@ fw_archive_render_key(id<MTL4Compiler> comp, MTL4RenderPipelineDescriptor *desc,
+    return fw_fnv(fields->color, sizeof(fields->color), hash);
+ }
+ 
++/* Only with compile statistics. Keep the clock used by Wine waits and
++ * presented callbacks, not the reporting time of the aggregate counters. */
++static _Thread_local struct mtl_fw_request *fw_request;
++struct mtl_fw_request *
++mtl_fw_set_request(struct mtl_fw_request *request)
++{
++   struct mtl_fw_request *outer = fw_request;
++   fw_request = request;
++   return outer;
++}
++
++#ifndef FW_SLOW_METAL_NS
++#define FW_SLOW_METAL_NS (100 * NSEC_PER_MSEC)
++#endif
++
++/* Advisory process-local history only. No names, hashes or addresses in
++ * the log. Do not retain any Metal objects. A full probe set is unknown,
++ * never evidence of a new pipeline. Only record completed successes. */
++enum fw_seen { FW_UNKNOWN, FW_NEW, FW_REPEAT };
++static enum fw_seen
++fw_observe(_Atomic uint64_t *table, uint64_t key, bool success)
++{
++   if (!key || !success)
++      return FW_UNKNOWN;
++   for (unsigned i = 0; i < 16; i++) {
++      _Atomic uint64_t *slot = &table[((key ^ (key >> 32)) + i) & 65535];
++      uint64_t value = atomic_load_explicit(slot, memory_order_relaxed);
++      if (!value && atomic_compare_exchange_strong_explicit(slot, &value, key,
++                                                            memory_order_relaxed, memory_order_relaxed))
++         return FW_NEW;
++      if (value == key)
++         return FW_REPEAT;
++   }
++   return FW_UNKNOWN;
++}
++
++static void
++fw_log_call(const char *kind, uint64_t start, uint64_t end, bool ok,
++            const char *history, bool candidate, uint64_t lookup_ns, uint64_t admission_ns,
++            unsigned long archives)
++{
++   if (!start || end < start || end - start < FW_SLOW_METAL_NS)
++      return;
++   struct mtl_fw_request *r = fw_request;
++   mesa_logi("FineWine slow Metal: pid=%d uptime_us=%" PRIu64 "/%" PRIu64
++             " stage=%s ok=%d request=%s request_us=%" PRIu64 " sets=%u history=%s"
++             " candidate=%d lookup_us=%" PRIu64 " admission_us=%" PRIu64 " archives=%lu",
++             getpid(), start / 1000, end / 1000, kind, ok, r ? r->kind : "outside",
++             r ? r->start / 1000 : 0, r ? *r->compiles - r->before : 0, history,
++             candidate, lookup_ns / 1000, admission_ns / 1000, archives);
++}
++
++static void
++fw_note_pipeline(uint64_t key, MTL4FunctionDescriptor *first, MTL4FunctionDescriptor *second,
++                 bool compute, bool ok, bool candidate, uint64_t lookup, uint64_t checked,
++                 uint64_t call, uint64_t end, MTL4CompilerTaskOptions *options)
++{
++   static _Atomic uint64_t descriptors[65536], families[65536];
++   uint64_t family = compute ? 'c' : 'r';
++   if (!key || !fw_archive_hash_function(first, &family) ||
++       (second && !fw_archive_hash_function(second, &family)))
++      family = 0;
++   enum fw_seen desc = fw_observe(descriptors, key, ok);
++   enum fw_seen funcs = fw_observe(families, family, ok);
++   const char *history = desc == FW_REPEAT ? "descriptor" :
++      desc == FW_UNKNOWN || funcs == FW_UNKNOWN ? "unknown" :
++      funcs == FW_REPEAT ? "functions" : "unseen";
++   fw_log_call("archive", lookup, checked, !call, history, candidate, 0, 0, 0);
++   if (call && end - call >= FW_SLOW_METAL_NS)
++      fw_log_call(compute ? "compute" : "render", call, end, ok, history, candidate,
++                  checked - lookup, call - checked, options.lookupArchives.count);
++}
++
+ /* Static depth/stencil state, for example, changes the Vulkan shader key
+  * but has a separate Metal object. Keep at most 64 successful render PSOs
+  * per compiler, with their libraries retained to prevent pointer reuse. */
+@@ -1479,12 +1552,15 @@ mtl_new_library(mtl_compiler *compiler, const char *src,
+       uint64_t fw_t0 = mtl_fw_stat_now();
+       if (fw_t0)
+          atomic_fetch_add(&fw_active, 1);
++      uint64_t call = fw_t0 ? fw_now_ns() : 0;
+       id<MTLLibrary> lib = [comp newLibraryWithDescriptor:desc error:&error];
++      uint64_t end = call ? fw_now_ns() : 0;
+       if (fw_t0) {
+          atomic_fetch_add(&fw_libraries, 1);
+          atomic_fetch_sub(&fw_active, 1);
+       }
+       mtl_fw_stat_add(MTL_FW_STAT_LIBRARY, fw_t0, strlen(src));
++      fw_log_call("library", call, end, lib != nil, "unknown", false, 0, 0, 0);
+       fw_rec_library(lib, src, opts);
+       if (comp.device == fw_archive.device)
+          fw_archive_tag_library(lib, src, opts);
+@@ -1583,16 +1659,21 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+       uint64_t fw_t0 = mtl_fw_stat_now();
+       uint64_t key = fw_archive_compute_key(comp, desc);
+       id<MTL4Archive> archive = fw_archive_candidate(key);
++      uint64_t lookup = fw_t0 ? fw_now_ns() : 0;
+       id<MTLComputePipelineState> pipeline = [archive newComputePipelineStateWithDescriptor:desc error:NULL];
++      uint64_t checked = lookup ? fw_now_ns() : 0, call = 0, end = 0;
++      MTL4CompilerTaskOptions *options = nil;
+       if (pipeline) {
+          mtl_fw_stat_add(MTL_FW_STAT_ARCHIVE, fw_t0, 0);
+       } else {
+-         MTL4CompilerTaskOptions *options = fw_build_begin();
++         options = fw_build_begin();
+          struct finewine_shader_activity *fw = report_compile ? finewine_shader_compile_begin() : NULL;
+          fw_t0 = mtl_fw_stat_now();
+          if (fw_t0)
+             atomic_fetch_add(&fw_active, 1);
++         call = fw_t0 ? fw_now_ns() : 0;
+          pipeline = [comp newComputePipelineStateWithDescriptor:desc compilerTaskOptions:options error:&error];
++         end = call ? fw_now_ns() : 0;
+          if (fw_t0) {
+             atomic_fetch_add(&fw_pipelines, 1);
+             atomic_fetch_sub(&fw_active, 1);
+@@ -1602,6 +1683,9 @@ mtl_new_compute_pipeline_state(mtl_compiler *compiler,
+          mtl_fw_stat_add(MTL_FW_STAT_PIPELINE, fw_t0, 0);
+       }
+ 
++      if (lookup)
++         fw_note_pipeline(key, desc.computeFunctionDescriptor, nil, true,
++                          pipeline != nil, archive != nil, lookup, checked, call, end, options);
+       if (pipeline == nil) {
+          mesa_loge("Failed to create MTLComputePipelineState: %s", [error.localizedDescription UTF8String]);
+       }
+@@ -1782,16 +1866,21 @@ mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *desc
+       uint64_t fw_t0 = mtl_fw_stat_now();
+       uint64_t key = fw_archive_render_key(comp, desc, &fields);
+       id<MTL4Archive> archive = fw_archive_candidate(key);
++      uint64_t lookup = fw_t0 ? fw_now_ns() : 0;
+       id<MTLRenderPipelineState> pipeline = [archive newRenderPipelineStateWithDescriptor:desc error:NULL];
++      uint64_t checked = lookup ? fw_now_ns() : 0, call = 0, end = 0;
++      MTL4CompilerTaskOptions *options = nil;
+       if (pipeline) {
+          mtl_fw_stat_add(MTL_FW_STAT_ARCHIVE, fw_t0, 0);
+       } else {
+-         MTL4CompilerTaskOptions *options = fw_build_begin();
++         options = fw_build_begin();
+          struct finewine_shader_activity *fw = report_compile ? finewine_shader_compile_begin() : NULL;
+          fw_t0 = mtl_fw_stat_now();
+          if (fw_t0)
+             atomic_fetch_add(&fw_active, 1);
++         call = fw_t0 ? fw_now_ns() : 0;
+          pipeline = [comp newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:options error:&error];
++         end = call ? fw_now_ns() : 0;
+          if (fw_t0) {
+             atomic_fetch_add(&fw_pipelines, 1);
+             atomic_fetch_sub(&fw_active, 1);
+@@ -1801,6 +1890,9 @@ mtl_new_render_pipeline(mtl_compiler *compiler, mtl_render_pass_descriptor *desc
+          mtl_fw_stat_add(MTL_FW_STAT_PIPELINE, fw_t0, 0);
+       }
+ 
++      if (lookup)
++         fw_note_pipeline(key, desc.vertexFunctionDescriptor, desc.fragmentFunctionDescriptor, false,
++                          pipeline != nil, archive != nil, lookup, checked, call, end, options);
+       if (pipeline == nil) {
+          mesa_loge("Failed to create MTLRenderPipelineState: %s", [error.localizedDescription UTF8String]);
+       } else {
+diff --git a/src/kosmickrisp/bridge/stubs/mtl_compiler.c b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+index 6bb2e4a..c8535d2 100644
+--- a/src/kosmickrisp/bridge/stubs/mtl_compiler.c
++++ b/src/kosmickrisp/bridge/stubs/mtl_compiler.c
+@@ -30,6 +30,12 @@ mtl_fw_build_end(void)
+ {
+ }
+ 
++struct mtl_fw_request *
++mtl_fw_set_request(struct mtl_fw_request *request)
++{
++   return NULL;
++}
++
+ bool
+ mtl_fw_stats_on(void)
+ {
+diff --git a/src/kosmickrisp/vulkan/kk_fw_pipelines.c b/src/kosmickrisp/vulkan/kk_fw_pipelines.c
+index cf2eeac..db052c0 100644
+--- a/src/kosmickrisp/vulkan/kk_fw_pipelines.c
++++ b/src/kosmickrisp/vulkan/kk_fw_pipelines.c
+@@ -11,6 +11,7 @@
+ #include "kk_device.h"
+ #include "kk_entrypoints.h"
+ #include "kk_shader_activity.h"
++#include "kosmickrisp/bridge/mtl_compiler.h"
+ 
+ #include "vk_common_entrypoints.h"
+ #include "vk_meta.h"
+@@ -42,9 +43,16 @@ kk_CreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
+    for (uint32_t i = 0; i < createInfoCount; i++)
+       a = finewine_shader_pipeline_begin();
+    unsigned before = kk_fw_thread_compiles;
++   struct mtl_fw_request request = {
++      .kind = "graphics", .compiles = &kk_fw_thread_compiles,
++      .before = before, .start = mtl_fw_stat_now(),
++   };
++   struct mtl_fw_request *outer = request.start ? mtl_fw_set_request(&request) : NULL;
+    VkResult result = vk_common_CreateGraphicsPipelines(
+       device, pipelineCache, createInfoCount, pCreateInfos, pAllocator,
+       pPipelines);
++   if (request.start)
++      mtl_fw_set_request(outer);
+    kk_fw_pipelines_end(a, createInfoCount, before);
+    return result;
+ }
+@@ -65,9 +73,16 @@ kk_CreateComputePipelines(VkDevice device, VkPipelineCache pipelineCache,
+    for (uint32_t i = 0; i < createInfoCount; i++)
+       a = finewine_shader_pipeline_begin();
+    unsigned before = kk_fw_thread_compiles;
++   struct mtl_fw_request request = {
++      .kind = "compute", .compiles = &kk_fw_thread_compiles,
++      .before = before, .start = mtl_fw_stat_now(),
++   };
++   struct mtl_fw_request *outer = request.start ? mtl_fw_set_request(&request) : NULL;
+    VkResult result = vk_common_CreateComputePipelines(
+       device, pipelineCache, createInfoCount, pCreateInfos, pAllocator,
+       pPipelines);
++   if (request.start)
++      mtl_fw_set_request(outer);
+    kk_fw_pipelines_end(a, createInfoCount, before);
+    return result;
+ }

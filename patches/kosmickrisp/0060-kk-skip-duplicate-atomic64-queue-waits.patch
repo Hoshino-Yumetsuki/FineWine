@@ -1,0 +1,40 @@
+kk: skip duplicate atomic64 queue waits after contention
+
+Two shader workers can both miss the fast check. By the time the second
+gets the mutex the first may have enabled every requested class, and a
+submission may have put new work on the queue in between. Recheck under
+the submission mutex and drain only for new classes. Publish the combined
+mask after setting their flags, as before.
+
+CPU regression: tests/kosmickrisp/atomic64-lock.c
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_device.c b/src/kosmickrisp/vulkan/kk_device.c
+index 60a5a00..dac10b1 100644
+--- a/src/kosmickrisp/vulkan/kk_device.c
++++ b/src/kosmickrisp/vulkan/kk_device.c
+@@ -288,12 +288,17 @@ kk_device_lock_atomic64(struct kk_device *dev, uint32_t classes)
+       return;
+
+    simple_mtx_lock(&dev->atomic64.lock);
+-   if (dev->has_queue)
+-      kk_queue_wait_for_idle(&dev->queue);
+-   uint32_t *flags = dev->atomic64.bo->cpu;
+-   u_foreach_bit(c, classes)
+-      p_atomic_set(&flags[c], 1u);
+-   p_atomic_set(&dev->atomic64.locked, dev->atomic64.locked | classes);
++   /* Another shader may have enabled some or all classes while we waited. */
++   const uint32_t locked = p_atomic_read(&dev->atomic64.locked);
++   const uint32_t missing = classes & ~locked;
++   if (missing) {
++      if (dev->has_queue)
++         kk_queue_wait_for_idle(&dev->queue);
++      uint32_t *flags = dev->atomic64.bo->cpu;
++      u_foreach_bit(c, missing)
++         p_atomic_set(&flags[c], 1u);
++      p_atomic_set(&dev->atomic64.locked, locked | missing);
++   }
+    simple_mtx_unlock(&dev->atomic64.lock);
+ }
+

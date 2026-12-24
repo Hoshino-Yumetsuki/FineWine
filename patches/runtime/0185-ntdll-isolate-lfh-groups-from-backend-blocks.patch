@@ -1,0 +1,620 @@
+ntdll: isolate LFH groups from ordinary heap blocks
+
+Give small LFH groups their own free lists and growth policy. Reserve
+regions on demand and keep a single subheap list for walks, validation
+and teardown. Very large groups still get a dedicated virtual allocation.
+
+Do not enable bins under the existing delayed-free policy. Validate the
+free pattern only when written, and bound the pending ring before reading
+its next slot. Keep free list entries aligned like their block headers.
+
+Exercise with tests/runtime/heap-lfh.c.
+
+--- a/dlls/ntdll/heap.c
++++ b/dlls/ntdll/heap.c
+@@ -110,12 +110,14 @@
+ #define BLOCK_USER_FLAGS( heap_flags ) (((heap_flags) >> 5) & BLOCK_FLAG_USER_MASK)
+ #define HEAP_USER_FLAGS( block_flags ) (((block_flags) & BLOCK_FLAG_USER_MASK) << 5)
+ 
+-/* entry to link free blocks in free lists */
+-
+-struct DECLSPEC_ALIGN(BLOCK_ALIGN) entry
++/* Free list entry. The payload, not the preceding header, is BLOCK_ALIGN aligned. */
++struct entry
+ {
+     struct block block;
+     struct list entry;
++#ifdef _WIN64
++    SIZE_T pad;
++#endif
+ };
+ 
+ C_ASSERT( sizeof(struct entry) == 2 * BLOCK_ALIGN );
+@@ -174,9 +176,19 @@
+ /* for reference, update this when changing parameters */
+ C_ASSERT( FREE_LIST_COUNT == 0x3d );
+ 
++struct heap_pool
++{
++    SIZE_T grow_size;
++    struct entry free_lists[FREE_LIST_COUNT];
++};
++
+ typedef struct DECLSPEC_ALIGN(BLOCK_ALIGN) tagSUBHEAP
+ {
+-    SIZE_T __pad[sizeof(SIZE_T) / sizeof(DWORD)];
++    union
++    {
++        SIZE_T __pad[sizeof(SIZE_T) / sizeof(DWORD)];
++        struct heap_pool *pool;
++    };
+     SIZE_T block_size;
+     SIZE_T data_size;
+     struct list entry;
+@@ -276,6 +288,13 @@
+     return bin->affinity_group_base + affinity * BLOCK_SIZE_BIN_COUNT;
+ }
+ 
++struct heap_lfh
++{
++    struct heap_pool pool;
++    struct bin bins[BLOCK_SIZE_BIN_COUNT];
++    struct group *affinity_groups[ARRAY_SIZE(affinity_mapping) * BLOCK_SIZE_BIN_COUNT];
++};
++
+ struct heap
+ {                                  /* win32/win64 */
+     DWORD_PTR        unknown1[2];   /* 0000/0000 */
+@@ -292,14 +311,13 @@
+     struct list      entry;         /* Entry in process heap list */
+     struct list      subheap_list;  /* Sub-heap list */
+     struct list      large_list;    /* Large blocks list */
+-    SIZE_T           grow_size;     /* Size of next subheap for growing heap */
+     SIZE_T           min_size;      /* Minimum committed size */
+     DWORD            magic;         /* Magic number */
+     DWORD            pending_pos;   /* Position in pending free requests ring */
+     struct block   **pending_free;  /* Ring buffer for pending free requests */
+     RTL_CRITICAL_SECTION cs;
+-    struct entry     free_lists[FREE_LIST_COUNT];
+-    struct bin      *bins;
++    struct heap_pool backend;
++    struct heap_lfh *lfh;
+     SUBHEAP          subheap;
+ };
+ 
+@@ -444,6 +462,7 @@
+ static inline BOOL check_subheap( const SUBHEAP *subheap, const struct heap *heap )
+ {
+     if (subheap->user_value != heap) return FALSE;
++    if (subheap->pool != &heap->backend && (!heap->lfh || subheap->pool != &heap->lfh->pool)) return FALSE;
+ 
+     return contains( &subheap->block, subheap->block_size, subheap + 1, subheap->data_size );
+ }
+@@ -649,13 +668,24 @@
+ }
+ 
+ /* locate a free list entry of the appropriate size */
+-static inline struct entry *find_free_list( struct heap *heap, SIZE_T block_size, BOOL last )
++static inline struct entry *find_free_list( struct heap_pool *pool, SIZE_T block_size, BOOL last )
+ {
+     unsigned int index = get_free_list_index( block_size );
+     if (last && ++index == FREE_LIST_COUNT) index = 0;
+-    return &heap->free_lists[index];
++    return &pool->free_lists[index];
+ }
+ 
++static void dump_free_lists( const struct heap_pool *pool )
++{
++    unsigned int i;
++
++    TRACE( "  free_lists: %p\n", pool->free_lists );
++    for (i = 0; i < FREE_LIST_COUNT; i++)
++        TRACE( "    %p: size %#8Ix, prev %p, next %p\n", pool->free_lists + i, get_free_list_block_size( i ),
++               LIST_ENTRY( pool->free_lists[i].entry.prev, struct entry, entry ),
++               LIST_ENTRY( pool->free_lists[i].entry.next, struct entry, entry ) );
++}
++
+ static void heap_dump( const struct heap *heap )
+ {
+     const struct block *block;
+@@ -667,20 +697,17 @@
+     TRACE( "  next %p\n", LIST_ENTRY( heap->entry.next, struct heap, entry ) );
+ 
+     TRACE( "  bins:\n" );
+-    for (i = 0; heap->bins && i < BLOCK_SIZE_BIN_COUNT; i++)
++    for (i = 0; heap->lfh && i < BLOCK_SIZE_BIN_COUNT; i++)
+     {
+-        const struct bin *bin = heap->bins + i;
++        const struct bin *bin = heap->lfh->bins + i;
+         ULONG alloc = ReadNoFence( &bin->count_alloc ), freed = ReadNoFence( &bin->count_freed );
+         if (!alloc && !freed) continue;
+         TRACE( "    %3u: size %#4Ix, alloc %ld, freed %ld, enabled %lu\n", i, BLOCK_BIN_SIZE( i ),
+                alloc, freed, ReadNoFence( &bin->enabled ) );
+     }
+ 
+-    TRACE( "  free_lists: %p\n", heap->free_lists );
+-    for (i = 0; i < FREE_LIST_COUNT; i++)
+-        TRACE( "    %p: size %#8Ix, prev %p, next %p\n", heap->free_lists + i, get_free_list_block_size( i ),
+-               LIST_ENTRY( heap->free_lists[i].entry.prev, struct entry, entry ),
+-               LIST_ENTRY( heap->free_lists[i].entry.next, struct entry, entry ) );
++    dump_free_lists( &heap->backend );
++    if (heap->lfh) dump_free_lists( &heap->lfh->pool );
+ 
+     TRACE( "  subheaps: %p\n", &heap->subheap_list );
+     LIST_FOR_EACH_ENTRY( subheap, &heap->subheap_list, SUBHEAP, entry )
+@@ -866,7 +893,7 @@
+     if (end > (char *)(entry + 1)) mark_block_free( entry + 1, end - (char *)(entry + 1), flags );
+ }
+ 
+-static void insert_free_block( struct heap *heap, ULONG flags, SUBHEAP *subheap, struct block *block )
++static void insert_free_block( SUBHEAP *subheap, struct block *block )
+ {
+     struct entry *entry = (struct entry *)block, *list;
+     struct block *next;
+@@ -879,7 +906,7 @@
+         *((struct block **)next - 1) = block;
+     }
+ 
+-    list = find_free_list( heap, block_get_size( block ), !next );
++    list = find_free_list( subheap->pool, block_get_size( block ), !next );
+     if (!next) list_add_before( &list->entry, &entry->entry );
+     else list_add_after( &list->entry, &entry->entry );
+ }
+@@ -943,7 +970,7 @@
+     }
+ 
+     block_init_free( block, flags, subheap, block_size );
+-    insert_free_block( heap, flags, subheap, block );
++    insert_free_block( subheap, block );
+ 
+     /* keep room for a full committed block as hysteresis */
+     if (!next) subheap_decommit( heap, subheap, (char *)((struct entry *)block + 1) + REGION_ALIGN );
+@@ -1097,7 +1124,8 @@
+ }
+ 
+ 
+-static SUBHEAP *create_subheap( struct heap *heap, DWORD flags, SIZE_T total_size, SIZE_T commit_size )
++static SUBHEAP *create_subheap( struct heap *heap, struct heap_pool *pool, DWORD flags,
++                               SIZE_T total_size, SIZE_T commit_size )
+ {
+     SIZE_T block_size;
+     SUBHEAP *subheap;
+@@ -1108,19 +1136,22 @@
+     if (!(subheap = allocate_region( heap, flags, &total_size, &commit_size ))) return NULL;
+ 
+     subheap->user_value = heap;
++    subheap->pool = pool;
+     subheap_set_bounds( subheap, (char *)subheap + commit_size, (char *)subheap + total_size );
+     block_size = (SIZE_T)ROUND_ADDR( subheap_size( subheap ) - subheap_overhead( subheap ), BLOCK_ALIGN - 1 );
+     block_init_free( first_block( subheap ), flags, subheap, block_size );
+ 
+-    list_add_head( &heap->subheap_list, &subheap->entry );
++    /* One region list for heap walks, validation and destruction, backend before LFH. */
++    if (pool == &heap->backend) list_add_head( &heap->subheap_list, &subheap->entry );
++    else list_add_tail( &heap->subheap_list, &subheap->entry );
+ 
+     return subheap;
+ }
+ 
+ 
+-static struct block *find_free_block( struct heap *heap, ULONG flags, SIZE_T block_size )
++static struct block *find_free_block( struct heap *heap, struct heap_pool *pool, ULONG flags, SIZE_T block_size )
+ {
+-    struct list *ptr = &find_free_list( heap, block_size, FALSE )->entry;
++    struct list *ptr = &find_free_list( pool, block_size, FALSE )->entry;
+     struct entry *entry;
+     struct block *block;
+     SIZE_T total_size;
+@@ -1128,7 +1159,7 @@
+ 
+     /* Find a suitable free list, and in it find a block large enough */
+ 
+-    while ((ptr = list_next( &heap->free_lists[0].entry, ptr )))
++    while ((ptr = list_next( &pool->free_lists[0].entry, ptr )))
+     {
+         entry = LIST_ENTRY( ptr, struct entry, entry );
+         block = &entry->block;
+@@ -1145,15 +1176,15 @@
+     total_size = sizeof(SUBHEAP) + block_size + sizeof(struct entry);
+     if (total_size < block_size) return NULL;  /* overflow */
+ 
+-    if ((subheap = create_subheap( heap, flags, max( heap->grow_size, total_size ), total_size )))
++    if ((subheap = create_subheap( heap, pool, flags, max( pool->grow_size, total_size ), total_size )))
+     {
+-        heap->grow_size = min( heap->grow_size * 2, HEAP_MAX_GROW_SIZE );
++        pool->grow_size = min( pool->grow_size * 2, HEAP_MAX_GROW_SIZE );
+     }
+     else while (!subheap)  /* shrink the grow size again if we are running out of space */
+     {
+-        if (heap->grow_size <= total_size || heap->grow_size <= 4 * 1024 * 1024) return NULL;
+-        heap->grow_size /= 2;
+-        subheap = create_subheap( heap, flags, max( heap->grow_size, total_size ), total_size );
++        if (pool->grow_size <= total_size || pool->grow_size <= 4 * 1024 * 1024) return NULL;
++        pool->grow_size /= 2;
++        subheap = create_subheap( heap, pool, flags, max( pool->grow_size, total_size ), total_size );
+     }
+ 
+     TRACE( "created new sub-heap %p of %#Ix bytes for heap %p\n", subheap, subheap_size( subheap ), heap );
+@@ -1162,12 +1193,13 @@
+ }
+ 
+ 
+-static BOOL is_valid_free_block( const struct heap *heap, const struct block *block )
++static BOOL is_valid_free_block( const struct heap *heap, const struct heap_pool *pool, const struct block *block )
+ {
++    const SUBHEAP *subheap = find_subheap( heap, block, FALSE );
+     unsigned int i;
+ 
+-    if (find_subheap( heap, block, FALSE )) return TRUE;
+-    for (i = 0; i < FREE_LIST_COUNT; i++) if (block == &heap->free_lists[i].block) return TRUE;
++    if (subheap) return subheap->pool == pool;
++    for (i = 0; i < FREE_LIST_COUNT; i++) if (block == &pool->free_lists[i].block) return TRUE;
+     return FALSE;
+ }
+ 
+@@ -1186,11 +1218,11 @@
+         err = "invalid block flags";
+     else if (!contains( base, subheap_size( subheap ), block, block_get_size( block ) ))
+         err = "invalid block size";
+-    else if (!is_valid_free_block( heap, (next = &LIST_ENTRY( entry->entry.next, struct entry, entry )->block) ))
++    else if (!is_valid_free_block( heap, subheap->pool, (next = &LIST_ENTRY( entry->entry.next, struct entry, entry )->block) ))
+         err = "invalid next free block pointer";
+     else if (!(block_get_flags( next ) & BLOCK_FLAG_FREE) || block_get_type( next ) != BLOCK_TYPE_FREE)
+         err = "invalid next free block header";
+-    else if (!is_valid_free_block( heap, (prev = &LIST_ENTRY( entry->entry.prev, struct entry, entry )->block) ))
++    else if (!is_valid_free_block( heap, subheap->pool, (prev = &LIST_ENTRY( entry->entry.prev, struct entry, entry )->block) ))
+         err = "invalid previous free block pointer";
+     else if (!(block_get_flags( prev ) & BLOCK_FLAG_FREE) || block_get_type( prev ) != BLOCK_TYPE_FREE)
+         err = "invalid previous free block header";
+@@ -1274,17 +1306,18 @@
+     else if (block_get_flags( block ) & BLOCK_FLAG_PREV_FREE)
+     {
+         const struct block *prev = *((struct block **)block - 1);
+-        if (!is_valid_free_block( heap, prev ))
++        if (!subheap || !is_valid_free_block( heap, subheap->pool, prev ))
+             err = "invalid previous block pointer";
+         else if (!(block_get_flags( prev ) & BLOCK_FLAG_FREE) || block_get_type( prev ) != BLOCK_TYPE_FREE)
+             err = "invalid previous block flags";
+-        if ((char *)prev + block_get_size( prev ) != (char *)block)
++        else if ((char *)prev + block_get_size( prev ) != (char *)block)
+             err = "invalid previous block size";
+     }
+ 
+     if (!err && block_get_type( block ) == BLOCK_TYPE_DEAD)
+     {
+         const char *ptr = (char *)(block + 1), *end = (char *)block + block_get_size( block );
++        if (!(flags & HEAP_FREE_CHECKING_ENABLED)) return TRUE;
+         while (!err && ptr < end)
+         {
+             if (*(DWORD *)ptr != BLOCK_FILL_FREE) err = "free block overwritten";
+@@ -1397,7 +1430,7 @@
+     else if (block_get_flags( block ) & BLOCK_FLAG_LFH)
+     {
+         /* LFH block base_offset points to the group, not the subheap */
+-        if (block_get_type( block ) != BLOCK_TYPE_USED)
++        if (!heap->lfh || block_get_type( block ) != BLOCK_TYPE_USED)
+             err = "invalid block type";
+     }
+     else if ((subheap = block_get_subheap( heap, block )) >= (SUBHEAP *)block)
+@@ -1495,8 +1528,8 @@
+         }
+     }
+ 
+-    if (delay_heap_free || ((heap->flags & HEAP_GROWABLE) && !heap->pending_free &&
+-        ((flags & HEAP_FREE_CHECKING_ENABLED) || RUNNING_ON_VALGRIND)))
++    if (!heap->pending_free && (delay_heap_free || ((heap->flags & HEAP_GROWABLE) &&
++        ((flags & HEAP_FREE_CHECKING_ENABLED) || RUNNING_ON_VALGRIND))))
+     {
+         heap->pending_free = RtlAllocateHeap( handle, HEAP_ZERO_MEMORY,
+                                               MAX_FREE_PENDING * sizeof(*heap->pending_free) );
+@@ -1505,13 +1538,29 @@
+ }
+ 
+ 
++static void init_heap_pool( struct heap_pool *pool )
++{
++    struct entry *entry;
++    unsigned int i;
++
++    pool->grow_size = HEAP_INITIAL_GROW_SIZE;
++    list_init( &pool->free_lists[0].entry );
++    for (i = 0, entry = pool->free_lists; i < FREE_LIST_COUNT; i++, entry++)
++    {
++        block_set_flags( &entry->block, ~0, BLOCK_FLAG_FREE_LINK );
++        block_set_size( &entry->block, 0 );
++        block_set_type( &entry->block, BLOCK_TYPE_FREE );
++        block_set_base( &entry->block, ROUND_ADDR( pool, REGION_ALIGN - 1 ) );
++        if (i) list_add_after( &entry[-1].entry, &entry->entry );
++    }
++}
++
+ /***********************************************************************
+  *           RtlCreateHeap   (NTDLL.@)
+  */
+ HANDLE WINAPI RtlCreateHeap( ULONG flags, void *addr, SIZE_T total_size, SIZE_T commit_size,
+                              void *lock, RTL_HEAP_PARAMETERS *params )
+ {
+-    struct entry *entry;
+     struct heap *heap;
+     SIZE_T block_size;
+     SUBHEAP *subheap;
+@@ -1541,20 +1590,12 @@
+     heap->flags         = (flags & ~HEAP_SHARED);
+     heap->compat_info   = HEAP_STD;
+     heap->magic         = HEAP_MAGIC;
+-    heap->grow_size     = HEAP_INITIAL_GROW_SIZE;
++    heap->lfh           = NULL;
+     heap->min_size      = commit_size;
+     list_init( &heap->subheap_list );
+     list_init( &heap->large_list );
+ 
+-    list_init( &heap->free_lists[0].entry );
+-    for (i = 0, entry = heap->free_lists; i < FREE_LIST_COUNT; i++, entry++)
+-    {
+-        block_set_flags( &entry->block, ~0, BLOCK_FLAG_FREE_LINK );
+-        block_set_size( &entry->block, 0 );
+-        block_set_type( &entry->block, BLOCK_TYPE_FREE );
+-        block_set_base( &entry->block, heap );
+-        if (i) list_add_after( &entry[-1].entry, &entry->entry );
+-    }
++    init_heap_pool( &heap->backend );
+ 
+     if (!process_heap)  /* do it by hand to avoid memory allocations */
+     {
+@@ -1574,26 +1615,27 @@
+ 
+     subheap = &heap->subheap;
+     subheap->user_value = heap;
++    subheap->pool = &heap->backend;
+     subheap_set_bounds( subheap, (char *)heap + commit_size, (char *)heap + total_size );
+     block_size = (SIZE_T)ROUND_ADDR( subheap_size( subheap ) - subheap_overhead( subheap ), BLOCK_ALIGN - 1 );
+     block_init_free( first_block( subheap ), flags, subheap, block_size );
+ 
+-    insert_free_block( heap, flags, subheap, first_block( subheap ) );
++    insert_free_block( subheap, first_block( subheap ) );
+     list_add_head( &heap->subheap_list, &subheap->entry );
+ 
+     heap_set_debug_flags( heap );
+ 
+-    if (heap->flags & HEAP_GROWABLE)
++    if ((heap->flags & HEAP_GROWABLE) && !delay_heap_free)
+     {
+-        SIZE_T size = (sizeof(struct bin) + sizeof(struct group *) * ARRAY_SIZE(affinity_mapping)) * BLOCK_SIZE_BIN_COUNT;
+-        NtAllocateVirtualMemory( NtCurrentProcess(), (void *)&heap->bins,
+-                                 0, &size, MEM_COMMIT, PAGE_READWRITE );
+-
+-        for (i = 0; heap->bins && i < BLOCK_SIZE_BIN_COUNT; ++i)
++        SIZE_T size = sizeof(*heap->lfh);
++        if (!NtAllocateVirtualMemory( NtCurrentProcess(), (void **)&heap->lfh, 0, &size, MEM_COMMIT, PAGE_READWRITE ))
+         {
+-            RtlInitializeSListHead( &heap->bins[i].groups );
+-            /* offset affinity_group_base to interleave the bin affinity group pointers */
+-            heap->bins[i].affinity_group_base = (struct group **)(heap->bins + BLOCK_SIZE_BIN_COUNT) + i;
++            init_heap_pool( &heap->lfh->pool );
++            for (i = 0; i < BLOCK_SIZE_BIN_COUNT; ++i)
++            {
++                RtlInitializeSListHead( &heap->lfh->bins[i].groups );
++                heap->lfh->bins[i].affinity_group_base = heap->lfh->affinity_groups + i;
++            }
+         }
+     }
+ 
+@@ -1650,7 +1692,7 @@
+     if ((pending = heap->pending_free))
+     {
+         heap->pending_free = NULL;
+-        for (tmp = pending; *tmp && tmp != pending + MAX_FREE_PENDING; ++tmp)
++        for (tmp = pending; tmp != pending + MAX_FREE_PENDING && *tmp; ++tmp)
+         {
+             if (!heap_free_block_lfh( heap, heap->flags, *tmp )) continue;
+             heap_free_block( heap, heap->flags, *tmp );
+@@ -1685,7 +1727,7 @@
+         NtFreeVirtualMemory( NtCurrentProcess(), &addr, &size, MEM_RELEASE );
+     }
+     valgrind_notify_free_all( &heap->subheap, heap );
+-    if ((addr = heap->bins))
++    if ((addr = heap->lfh))
+     {
+         size = 0;
+         NtFreeVirtualMemory( NtCurrentProcess(), &addr, &size, MEM_RELEASE );
+@@ -1716,7 +1758,8 @@
+     return block_size;
+ }
+ 
+-static NTSTATUS heap_allocate_block( struct heap *heap, ULONG flags, SIZE_T block_size, SIZE_T size, void **ret )
++static NTSTATUS heap_allocate_block( struct heap *heap, struct heap_pool *pool, ULONG flags,
++                                     SIZE_T block_size, SIZE_T size, void **ret )
+ {
+     struct block *block, *next;
+     SIZE_T old_block_size;
+@@ -1724,7 +1767,7 @@
+ 
+     /* Locate a suitable free block */
+ 
+-    if (!(block = find_free_block( heap, flags, block_size ))) return STATUS_NO_MEMORY;
++    if (!(block = find_free_block( heap, pool, flags, block_size ))) return STATUS_NO_MEMORY;
+     /* read the free block size, changing block type or flags may alter it */
+     old_block_size = block_get_size( block );
+     subheap = block_get_subheap( heap, block );
+@@ -1732,7 +1775,7 @@
+     if ((next = split_block( heap, flags, block, old_block_size, block_size )))
+     {
+         block_init_free( next, flags, subheap, old_block_size - block_size );
+-        insert_free_block( heap, flags, subheap, next );
++        insert_free_block( subheap, next );
+     }
+ 
+     block_set_type( block, BLOCK_TYPE_USED );
+@@ -1798,7 +1841,7 @@
+     return group_get_block( group, block_size, i );
+ }
+ 
+-/* allocate a new group block using non-LFH allocation, returns a group owned by current thread */
++/* Reserve LFH groups in their own regions, never in holes between ordinary allocations. */
+ static struct group *group_allocate( struct heap *heap, ULONG flags, SIZE_T block_size )
+ {
+     SIZE_T i, group_size, group_block_size;
+@@ -1813,13 +1856,12 @@
+     if (group_block_size >= HEAP_MIN_LARGE_BLOCK_SIZE)
+         status = heap_allocate_large( heap, flags & ~HEAP_ZERO_MEMORY, group_block_size, group_size, (void **)&group );
+     else
+-        status = heap_allocate_block( heap, flags & ~HEAP_ZERO_MEMORY, group_block_size, group_size, (void **)&group );
++        status = heap_allocate_block( heap, &heap->lfh->pool, flags & ~HEAP_ZERO_MEMORY,
++                                      group_block_size, group_size, (void **)&group );
+ 
++    if (!status) block_set_flags( (struct block *)group - 1, 0, BLOCK_FLAG_LFH );
+     heap_unlock( heap, flags );
+-
+     if (status) return NULL;
+-
+-    block_set_flags( (struct block *)group - 1, 0, BLOCK_FLAG_LFH );
+     group->free_bits = ~GROUP_FLAG_FREE;
+ 
+     for (i = 0; i < GROUP_BLOCK_COUNT; ++i)
+@@ -1836,7 +1878,7 @@
+     return group;
+ }
+ 
+-/* release a fully freed group to the non-LFH subheap, group must be owned by current thread */
++/* The group is owned by the current thread. Its subheap selects the free list. */
+ static NTSTATUS group_release( struct heap *heap, ULONG flags, struct bin *bin, struct group *group )
+ {
+     struct block *block = (struct block *)group - 1;
+@@ -1935,11 +1977,10 @@
+ static NTSTATUS heap_allocate_block_lfh( struct heap *heap, ULONG flags, SIZE_T block_size,
+                                          SIZE_T size, void **ret )
+ {
+-    struct bin *bin, *last = heap->bins + BLOCK_SIZE_BIN_COUNT - 1;
++    struct bin *bin = heap->lfh->bins + BLOCK_SIZE_BIN( block_size );
+     struct block *block;
+ 
+-    bin = heap->bins + BLOCK_SIZE_BIN( block_size );
+-    if (bin == last) return STATUS_UNSUCCESSFUL;
++    if (bin == heap->lfh->bins + BLOCK_SIZE_BIN_COUNT - 1) return STATUS_UNSUCCESSFUL;
+ 
+     /* paired with WriteRelease in bin_try_enable. */
+     if (!ReadAcquire( &bin->enabled )) return STATUS_UNSUCCESSFUL;
+@@ -1961,15 +2002,17 @@
+ 
+ static NTSTATUS heap_free_block_lfh( struct heap *heap, ULONG flags, struct block *block )
+ {
+-    struct bin *bin, *last = heap->bins + BLOCK_SIZE_BIN_COUNT - 1;
+-    SIZE_T i, block_size = block_get_size( block );
+-    struct group *group = block_get_group( block );
++    struct bin *bin;
++    struct group *group;
++    SIZE_T i, block_size;
+     NTSTATUS status = STATUS_SUCCESS;
+ 
+     if (!(block_get_flags( block ) & BLOCK_FLAG_LFH)) return STATUS_UNSUCCESSFUL;
+ 
+-    bin = heap->bins + BLOCK_SIZE_BIN( block_size );
+-    if (bin == last) return STATUS_UNSUCCESSFUL;
++    block_size = block_get_size( block );
++    group = block_get_group( block );
++    bin = heap->lfh->bins + BLOCK_SIZE_BIN( block_size );
++    if (bin == heap->lfh->bins + BLOCK_SIZE_BIN_COUNT - 1) return STATUS_UNSUCCESSFUL;
+ 
+     i = block_get_group_index( block );
+     valgrind_make_writable( block, sizeof(*block) );
+@@ -1991,12 +2034,12 @@
+ static void bin_try_enable( struct heap *heap, struct bin *bin )
+ {
+     ULONG alloc = ReadNoFence( &bin->count_alloc ), freed = ReadNoFence( &bin->count_freed );
+-    SIZE_T block_size = BLOCK_BIN_SIZE( bin - heap->bins );
++    SIZE_T index = bin - heap->lfh->bins, block_size = BLOCK_BIN_SIZE( index );
+     BOOL enable = FALSE;
+ 
+-    if (bin == heap->bins && alloc > 0x10) enable = TRUE;
+-    else if (bin - heap->bins < 0x30 && alloc > 0x800) enable = TRUE;
+-    else if (bin - heap->bins < 0x30 && alloc - freed > 0x10) enable = TRUE;
++    if (!index && alloc > 0x10) enable = TRUE;
++    else if (index < 0x30 && alloc > 0x800) enable = TRUE;
++    else if (index < 0x30 && alloc - freed > 0x10) enable = TRUE;
+     else if (alloc - freed > 0x400000 / block_size) enable = TRUE;
+     if (!enable) return;
+ 
+@@ -2021,11 +2064,11 @@
+ {
+     ULONG i, affinity = NtCurrentTeb()->HeapVirtualAffinity;
+ 
+-    if (!heap->bins) return;
++    if (!heap->lfh) return;
+ 
+     for (i = 0; i < BLOCK_SIZE_BIN_COUNT; ++i)
+     {
+-        struct bin *bin = heap->bins + i;
++        struct bin *bin = heap->lfh->bins + i;
+         struct group *group;
+         if (!(group = InterlockedExchangePointer( (void *)bin_get_affinity_group( bin, affinity ), NULL ))) continue;
+         RtlInterlockedPushEntrySList( &bin->groups, &group->entry );
+@@ -2062,19 +2105,19 @@
+         status = STATUS_NO_MEMORY;
+     else if (block_size >= HEAP_MIN_LARGE_BLOCK_SIZE)
+         status = heap_allocate_large( heap, heap_flags, block_size, size, &ptr );
+-    else if (heap->bins && !heap_allocate_block_lfh( heap, heap_flags, block_size, size, &ptr ))
++    else if (heap->lfh && !heap_allocate_block_lfh( heap, heap_flags, block_size, size, &ptr ))
+         status = STATUS_SUCCESS;
+     else
+     {
+         heap_lock( heap, heap_flags );
+-        status = heap_allocate_block( heap, heap_flags, block_size, size, &ptr );
++        status = heap_allocate_block( heap, &heap->backend, heap_flags, block_size, size, &ptr );
+         heap_unlock( heap, heap_flags );
+ 
+-        if (!status && heap->bins)
++        if (!status && heap->lfh)
+         {
+-            SIZE_T bin = BLOCK_SIZE_BIN( block_get_size( (struct block *)ptr - 1 ) );
+-            InterlockedIncrement( &heap->bins[bin].count_alloc );
+-            if (!ReadNoFence( &heap->bins[bin].enabled )) bin_try_enable( heap, &heap->bins[bin] );
++            struct bin *bin = heap->lfh->bins + BLOCK_SIZE_BIN( block_get_size( (struct block *)ptr - 1 ) );
++            InterlockedIncrement( &bin->count_alloc );
++            if (!ReadNoFence( &bin->enabled )) bin_try_enable( heap, bin );
+         }
+     }
+ 
+@@ -2118,7 +2161,7 @@
+         status = heap_free_block( heap, heap_flags, block );
+         heap_unlock( heap, heap_flags );
+ 
+-        if (!status && heap->bins) InterlockedIncrement( &heap->bins[bin].count_freed );
++        if (!status && heap->lfh) InterlockedIncrement( &heap->lfh->bins[bin].count_freed );
+     }
+ 
+     TRACE( "handle %p, flags %#lx, ptr %p, return %u, status %#lx.\n", handle, flags, ptr, !status, status );
+@@ -2173,7 +2216,7 @@
+     if ((next = split_block( heap, flags, block, old_block_size, block_size )))
+     {
+         block_init_free( next, flags, subheap, old_block_size - block_size );
+-        insert_free_block( heap, flags, subheap, next );
++        insert_free_block( subheap, next );
+     }
+ 
+     valgrind_notify_resize( block + 1, *old_size, size );
+@@ -2226,12 +2269,12 @@
+     status = heap_resize_block( heap, flags, block, block_size, size, old_block_size, old_size, ret );
+     heap_unlock( heap, flags );
+ 
+-    if (!status && heap->bins)
++    if (!status && heap->lfh)
+     {
+-        SIZE_T new_bin = BLOCK_SIZE_BIN( block_size );
+-        InterlockedIncrement( &heap->bins[old_bin].count_freed );
+-        InterlockedIncrement( &heap->bins[new_bin].count_alloc );
+-        if (!ReadNoFence( &heap->bins[new_bin].enabled )) bin_try_enable( heap, &heap->bins[new_bin] );
++        struct bin *bin = heap->lfh->bins + BLOCK_SIZE_BIN( block_size );
++        InterlockedIncrement( &heap->lfh->bins[old_bin].count_freed );
++        InterlockedIncrement( &bin->count_alloc );
++        if (!ReadNoFence( &bin->enabled )) bin_try_enable( heap, bin );
+     }
+ 
+     return status;
+@@ -2488,6 +2531,7 @@
+         entry->cbOverhead = 0;
+         entry->iRegionIndex = 0;
+         entry->wFlags = RTL_HEAP_ENTRY_REGION;
++        if (subheap->pool != &heap->backend) entry->wFlags |= RTL_HEAP_ENTRY_LFH;
+         entry->Region.dwCommittedSize = (char *)subheap_commit_end( subheap ) - base;
+         entry->Region.dwUnCommittedSize = subheap_size( subheap ) - entry->Region.dwCommittedSize;
+         entry->Region.lpFirstBlock = base + entry->cbData;

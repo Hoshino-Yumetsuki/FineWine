@@ -1,0 +1,115 @@
+winemetal: borrow the shader variant key for one SQLite operation
+
+Tracing find_cached_variant showed that every lookup, hit or miss, wrapped
+its two digests in a temporary NSData and reset the prepared statement twice.
+Pass the translated address and length directly, also on inserts. Reset once
+on exit and clear SQLITE_STATIC bindings before the caller's temporary key
+or the writer's mapped bytes go away. Keep the copy of a hit: Metal consumes
+it after the reader has unlocked and SQLite may have reused the row.
+
+No format or locking changes. DXMT_SHADER_CACHE=0 still disables this cache.
+tests/dxmt/run-shader-cache.sh checked one reset and no outstanding bindings
+per operation, translated 32-bit keys and held hits after DB close. In ten
+interleaved runs per build (--bench, 100000 warm 4 KiB hits each), median
+lookup time was 1931 vs 1901 ns on arm64. The ranges overlap; this tests
+the native cache bridge alone, not Metal compilation or frame times.
+
+Generated-by: LLM
+
+diff --git a/src/winemetal/unix/cache.c b/src/winemetal/unix/cache.c
+--- a/src/winemetal/unix/cache.c
++++ b/src/winemetal/unix/cache.c
+@@ -6,13 +6,19 @@
+
+ @interface CacheReader : NSObject
+ - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
+-- (dispatch_data_t)get:(NSData *)key;
++- (dispatch_data_t)get:(const void *)key length:(uint64_t)length;
+ @end
+
+ @interface CacheWriter : NSObject
+ - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
+-- (void)set:(NSData *)key value:(dispatch_data_t)value;
++- (void)set:(const void *)key length:(uint64_t)key_length value:(dispatch_data_t)value;
+ @end
+
++static inline int
++bind_cache_key(sqlite3_stmt *stmt, const void *key, uint64_t length) {
++  /* Match the NULL bytes pointer of an empty NSData. */
++  return sqlite3_bind_blob64(stmt, 1, length ? key : NULL, length, SQLITE_STATIC);
++}
++
+ @interface CacheReader () {
+   sqlite3 *_db;
+@@ -70,15 +76,13 @@
+-- (dispatch_data_t)get:(NSData *)key {
+-  sqlite3_reset(_stmt);
+-  sqlite3_clear_bindings(_stmt);
+-  sqlite3_bind_blob64(_stmt, 1, key.bytes, key.length, SQLITE_STATIC);
+-
++- (dispatch_data_t)get:(const void *)key length:(uint64_t)length {
+   dispatch_data_t result = nil;
+-  if (sqlite3_step(_stmt) == SQLITE_ROW) {
++  if (bind_cache_key(_stmt, key, length) == SQLITE_OK && sqlite3_step(_stmt) == SQLITE_ROW) {
+     const void *bytes = sqlite3_column_blob(_stmt, 0);
+     int len = sqlite3_column_bytes(_stmt, 0);
+     result = dispatch_data_create(bytes, len, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+   }
++  /* Reset ends the read transaction but does not unbind the borrowed key. */
+   sqlite3_reset(_stmt);
++  sqlite3_clear_bindings(_stmt);
+   return result;
+ }
+
+@@ -157,19 +161,17 @@
+-- (void)set:(NSData *)key value:(dispatch_data_t)value {
+-  sqlite3_reset(_stmt);
+-  sqlite3_clear_bindings(_stmt);
+-  sqlite3_bind_blob64(_stmt, 1, key.bytes, key.length, SQLITE_STATIC);
+-
++- (void)set:(const void *)key length:(uint64_t)key_length value:(dispatch_data_t)value {
+   const void *bytes = NULL;
+   size_t length = 0;
+   dispatch_data_t flat = dispatch_data_create_map(value, &bytes, &length);
+-  sqlite3_bind_blob64(_stmt, 2, bytes, length, SQLITE_STATIC);
+
+-  if (sqlite3_step(_stmt) != SQLITE_DONE) {
++  if (bind_cache_key(_stmt, key, key_length) != SQLITE_OK ||
++      sqlite3_bind_blob64(_stmt, 2, bytes, length, SQLITE_STATIC) != SQLITE_OK ||
++      sqlite3_step(_stmt) != SQLITE_DONE) {
+     NSLog(@"[CacheWriter] Failed to insert: %s", sqlite3_errmsg(_db));
+   }
+
+-  dispatch_release(flat);
+   sqlite3_reset(_stmt);
++  sqlite3_clear_bindings(_stmt);
++  dispatch_release(flat);
+ }
+
+ - (void)dealloc {
+@@ -195,11 +197,8 @@
+ _CacheReader_get(void *obj) {
+   struct unixcall_cache_get *params = obj;
+-  NSData *key =
+-      [[NSData alloc] initWithBytesNoCopy:(void *)WMT_HOSTPTR(params->key.ptr) length:params->key_length freeWhenDone:false];
+   CacheReader *reader = (CacheReader *)params->cache;
+-  params->ret_data = (obj_handle_t)[reader get:key];
+-  [key release];
++  params->ret_data = (obj_handle_t)[reader get:WMT_HOSTPTR(params->key.ptr) length:params->key_length];
+   return 0;
+ }
+
+ int
+@@ -215,11 +214,8 @@
+ _CacheWriter_set(void *obj) {
+   struct unixcall_cache_set *params = obj;
+-  NSData *key =
+-      [[NSData alloc] initWithBytesNoCopy:(void *)WMT_HOSTPTR(params->key.ptr) length:params->key_length freeWhenDone:false];
+   CacheWriter *writer = (CacheWriter *)params->cache;
+-  [writer set:key value:(dispatch_data_t)params->value_data];
+-  [key release];
++  [writer set:WMT_HOSTPTR(params->key.ptr) length:params->key_length value:(dispatch_data_t)params->value_data];
+   return 0;
+ }
+
+ #ifndef DXMT_NO_PRIVATE_API

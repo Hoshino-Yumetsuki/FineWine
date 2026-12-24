@@ -1,0 +1,447 @@
+Subject: [PATCH] vkd3d: report slow graphics PSO provenance
+
+A slow Vulkan pipeline call can come from initial D3D12 PSO creation
+or from a new variant needed while recording draw commands. Distinguish
+these paths without logging shader hashes or changing pipeline cache keys.
+
+Enable with VKD3D_CONFIG=fw_pipeline_provenance VKD3D_DEBUG=info.
+Report synchronous graphics pipeline creation calls taking at least 100 ms,
+up to 64 lines per phase per process. A bounded process-local history of
+original stage-tagged shader tuples also observes fast calls. "seen" means
+an earlier request reached a Vulkan graphics pipeline call, not that it
+completed successfully or hit a cache. If the tracker cannot place a
+new tuple, report "unknown". Keep the same observation for a request's
+GPL pieces, link and retry. Internal meta pipelines are not instrumented.
+
+Test with tests/vkd3d-proton/pipeline-provenance.py on the patched tree.
+It drives the helpers with a synthetic clock and Vulkan callback, including
+20,000 distinct tuples followed by saturation. Omit the option to disable.
+
+Generated-by: LLM
+
+diff --git a/include/private/config_flag_decl.h b/include/private/config_flag_decl.h
+index 50c6761..2f7f237 100644
+--- a/include/private/config_flag_decl.h
++++ b/include/private/config_flag_decl.h
+@@ -76,3 +76,4 @@ VKD3D_DECL_CONFIG("adreno_7xx_extra_compat", ADRENO_7XX_EXTRA_COMPAT)
+ VKD3D_DECL_CONFIG("descriptor_heap_robustness", DESCRIPTOR_HEAP_ROBUSTNESS)
+ VKD3D_DECL_CONFIG("no_default_heap_robustness", NO_DEFAULT_HEAP_ROBUSTNESS)
+ VKD3D_DECL_CONFIG("clear_table_offsets_on_rebind", CLEAR_TABLE_OFFSETS_ON_REBIND)
++VKD3D_DECL_CONFIG("fw_pipeline_provenance", FW_PIPELINE_PROVENANCE)
+diff --git a/include/private/config_flags.h b/include/private/config_flags.h
+index a5768a3..361c54d 100644
+--- a/include/private/config_flags.h
++++ b/include/private/config_flags.h
+@@ -31,7 +31,7 @@ struct vkd3d_config_flags_bitfield
+ 	 * we may end up with stray uninitialized bits which can subtly break bitwise operations later.
+ 	 * Adding more configs will cause the static assert below to fail,
+ 	 * which indicates the need to subtract a reserved bit. */
+-	uint32_t reserved0 : 20;
++	uint32_t reserved0 : 19;
+ };
+ 
+ STATIC_ASSERT(sizeof(struct vkd3d_config_flags_bitfield) == 12);
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+index 38e17f3..e771c1d 100644
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -11643,7 +11643,7 @@ void d3d12_device_mark_as_removed(struct d3d12_device *device, HRESULT reason,
+ }
+ 
+ VkPipeline d3d12_device_get_or_create_vertex_input_pipeline(struct d3d12_device *device,
+-        const struct vkd3d_vertex_input_pipeline_desc *desc)
++        const struct vkd3d_vertex_input_pipeline_desc *desc, struct vkd3d_fw_pipeline_request *request)
+ {
+     struct vkd3d_vertex_input_pipeline pipeline, *entry;
+ 
+@@ -11665,7 +11665,7 @@ VkPipeline d3d12_device_get_or_create_vertex_input_pipeline(struct d3d12_device
+         entry = (void*)hash_map_insert(&device->vertex_input_pipelines, desc, &pipeline.entry);
+ 
+         if (!entry->vk_pipeline)
+-            entry->vk_pipeline = vkd3d_vertex_input_pipeline_create(device, desc);
++            entry->vk_pipeline = vkd3d_vertex_input_pipeline_create(device, desc, request);
+ 
+         pipeline.vk_pipeline = entry->vk_pipeline;
+         rwlock_unlock_write(&device->vertex_input_lock);
+@@ -11675,7 +11675,7 @@ VkPipeline d3d12_device_get_or_create_vertex_input_pipeline(struct d3d12_device
+ }
+ 
+ VkPipeline d3d12_device_get_or_create_fragment_output_pipeline(struct d3d12_device *device,
+-        const struct vkd3d_fragment_output_pipeline_desc *desc)
++        const struct vkd3d_fragment_output_pipeline_desc *desc, struct vkd3d_fw_pipeline_request *request)
+ {
+     struct vkd3d_fragment_output_pipeline pipeline, *entry;
+ 
+@@ -11697,7 +11697,7 @@ VkPipeline d3d12_device_get_or_create_fragment_output_pipeline(struct d3d12_devi
+         entry = (void*)hash_map_insert(&device->fragment_output_pipelines, desc, &pipeline.entry);
+ 
+         if (!entry->vk_pipeline)
+-            entry->vk_pipeline = vkd3d_fragment_output_pipeline_create(device, desc);
++            entry->vk_pipeline = vkd3d_fragment_output_pipeline_create(device, desc, request);
+ 
+         pipeline.vk_pipeline = entry->vk_pipeline;
+         rwlock_unlock_write(&device->fragment_output_lock);
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+index df8f584..1b4721b 100644
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -4496,10 +4496,135 @@ bool vkd3d_vertex_input_pipeline_desc_compare(const void *key, const struct hash
+     return !memcmp(desc, &pipeline->desc, sizeof(*desc));
+ }
+ 
+-VkPipeline vkd3d_vertex_input_pipeline_create(struct d3d12_device *device,
+-        const struct vkd3d_vertex_input_pipeline_desc *desc)
++/* Diagnostic-only history, using the existing stage-tagged DXBC hashes. */
++/* Leave room for tens of thousands of startup requests before the first draw. */
++#define FW_PIPELINE_HISTORY_SIZE 65536u
++#define FW_PIPELINE_HISTORY_PROBES 16u
++#define FW_PIPELINE_LOG_LIMIT 64u /* Per phase, per process. */
++#define FW_PIPELINE_SLOW_NS (100 * 1000000ull)
++
++enum vkd3d_fw_shader_history
++{
++    VKD3D_FW_SHADER_UNSEEN,
++    VKD3D_FW_SHADER_SEEN,
++    VKD3D_FW_SHADER_UNKNOWN,
++};
++
++struct vkd3d_fw_pipeline_request
++{
++    const uint64_t *hashes; /* Non-null until the first Vulkan call. */
++    bool draw_variant;
++    enum vkd3d_fw_shader_history history;
++};
++
++static enum vkd3d_fw_shader_history vkd3d_fw_observe_shaders(
++        const uint64_t hashes[VKD3D_MAX_SHADER_STAGES])
++{
++    static uint64_t entries[FW_PIPELINE_HISTORY_SIZE][VKD3D_MAX_SHADER_STAGES];
++    static const uint64_t empty[VKD3D_MAX_SHADER_STAGES];
++    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++    enum vkd3d_fw_shader_history history = VKD3D_FW_SHADER_UNKNOWN;
++    uint64_t hash = hash_fnv1_init();
++    unsigned int i, slot;
++
++    if (!memcmp(hashes, empty, sizeof(empty)))
++        return history;
++
++    for (i = 0; i < VKD3D_MAX_SHADER_STAGES; i++)
++        hash = hash_fnv1_iterate_u64(hash, hashes[i]);
++
++    pthread_mutex_lock(&lock);
++    for (i = 0; i < FW_PIPELINE_HISTORY_PROBES; i++)
++    {
++        slot = ((hash ^ (hash >> 32)) + i * ((hash >> 16) | 1)) & (FW_PIPELINE_HISTORY_SIZE - 1);
++        if (!memcmp(entries[slot], hashes, sizeof(empty)))
++        {
++            history = VKD3D_FW_SHADER_SEEN;
++            break;
++        }
++        if (!memcmp(entries[slot], empty, sizeof(empty)))
++        {
++            memcpy(entries[slot], hashes, sizeof(empty));
++            history = VKD3D_FW_SHADER_UNSEEN;
++            break;
++        }
++    }
++    pthread_mutex_unlock(&lock);
++    return history;
++}
++
++static inline struct vkd3d_fw_pipeline_request *vkd3d_fw_begin_pipeline_request(
++        struct vkd3d_fw_pipeline_request *request, const struct d3d12_pipeline_state *state, bool draw_variant)
+ {
++    if (!VKD3D_CONFIG_FLAG_IS_SET(FW_PIPELINE_PROVENANCE))
++        return NULL;
++
++    /* Snapshot once per request, before any GPL pieces, link or retry. */
++    request->draw_variant = draw_variant;
++    request->hashes = state->pipeline_cache_compat.dxbc_blob_hashes;
++    return request;
++}
++
++static VkResult vkd3d_fw_time_graphics_pipeline(struct d3d12_device *device, VkPipelineCache cache,
++        const VkGraphicsPipelineCreateInfo *create_info, VkPipeline *pipeline,
++        struct vkd3d_fw_pipeline_request *request, const char *call)
++{
++    static const char * const histories[] = {"unseen", "seen", "unknown"};
++    static uint32_t log_count[2];
+     const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    uint32_t *count = &log_count[request->draw_variant];
++    uint64_t start, end;
++    uint32_t n;
++    VkResult vr;
++
++    /* Even with this phase's log quota exhausted, the other phase needs history. */
++    if (request->hashes)
++    {
++        request->history = vkd3d_fw_observe_shaders(request->hashes);
++        request->hashes = NULL;
++    }
++
++    if (vkd3d_atomic_uint32_load_explicit(count, vkd3d_memory_order_relaxed) >= FW_PIPELINE_LOG_LIMIT)
++        return VK_CALL(vkCreateGraphicsPipelines(device->vk_device, cache, 1, create_info, NULL, pipeline));
++
++    start = vkd3d_get_current_time_ns();
++    vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device, cache, 1, create_info, NULL, pipeline));
++    end = vkd3d_get_current_time_ns();
++    if (end < start || end - start < FW_PIPELINE_SLOW_NS)
++        return vr;
++
++    n = vkd3d_atomic_uint32_load_explicit(count, vkd3d_memory_order_relaxed);
++    while (n < FW_PIPELINE_LOG_LIMIT)
++    {
++        uint32_t previous = vkd3d_atomic_uint32_compare_exchange(count, n, n + 1,
++                vkd3d_memory_order_relaxed, vkd3d_memory_order_relaxed);
++        if (previous == n)
++        {
++            INFO("FineWine slow Vulkan graphics: phase=%s call=%s shaders=%s result=%d "
++                    "mono_us=%"PRIu64"/%"PRIu64" elapsed_us=%"PRIu64"\n",
++                    request->draw_variant ? "draw-variant" : "pso-create", call, histories[request->history],
++                    (int)vr, start / 1000, end / 1000, (end - start) / 1000);
++            break;
++        }
++        n = previous;
++    }
++    return vr;
++}
++
++static inline VkResult vkd3d_create_graphics_pipeline(struct d3d12_device *device, VkPipelineCache cache,
++        const VkGraphicsPipelineCreateInfo *create_info, VkPipeline *pipeline,
++        struct vkd3d_fw_pipeline_request *request, const char *call)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++
++    if (VKD3D_EXPECT_FALSE(request != NULL))
++        return vkd3d_fw_time_graphics_pipeline(device, cache, create_info, pipeline, request, call);
++    return VK_CALL(vkCreateGraphicsPipelines(device->vk_device, cache, 1, create_info, NULL, pipeline));
++}
++
++VkPipeline vkd3d_vertex_input_pipeline_create(struct d3d12_device *device,
++        const struct vkd3d_vertex_input_pipeline_desc *desc, struct vkd3d_fw_pipeline_request *request)
++{
+     VkGraphicsPipelineLibraryCreateInfoEXT library_create_info;
+     struct vkd3d_vertex_input_pipeline_desc desc_copy = *desc;
+     VkGraphicsPipelineCreateInfo create_info;
+@@ -4532,8 +4657,7 @@ VkPipeline vkd3d_vertex_input_pipeline_create(struct d3d12_device *device,
+     else if (d3d12_device_uses_descriptor_buffers(device))
+         flags2.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
+ 
+-    if ((vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device,
+-            VK_NULL_HANDLE, 1, &create_info, NULL, &vk_pipeline))))
++    if ((vr = vkd3d_create_graphics_pipeline(device, VK_NULL_HANDLE, &create_info, &vk_pipeline, request, "vertex-input")))
+     {
+         ERR("Failed to create vertex input pipeline, vr %d.\n", vr);
+         return VK_NULL_HANDLE;
+@@ -4655,9 +4779,8 @@ bool vkd3d_fragment_output_pipeline_desc_compare(const void *key, const struct h
+ }
+ 
+ VkPipeline vkd3d_fragment_output_pipeline_create(struct d3d12_device *device,
+-        const struct vkd3d_fragment_output_pipeline_desc *desc)
++        const struct vkd3d_fragment_output_pipeline_desc *desc, struct vkd3d_fw_pipeline_request *request)
+ {
+-    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
+     struct vkd3d_fragment_output_pipeline_desc desc_copy = *desc;
+     VkGraphicsPipelineLibraryCreateInfoEXT library_create_info;
+     VkGraphicsPipelineCreateInfo create_info;
+@@ -4691,8 +4814,7 @@ VkPipeline vkd3d_fragment_output_pipeline_create(struct d3d12_device *device,
+     else if (d3d12_device_uses_descriptor_buffers(device))
+         flags2.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
+ 
+-    if ((vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device,
+-            VK_NULL_HANDLE, 1, &create_info, NULL, &vk_pipeline))))
++    if ((vr = vkd3d_create_graphics_pipeline(device, VK_NULL_HANDLE, &create_info, &vk_pipeline, request, "fragment-output")))
+     {
+         ERR("Failed to create fragment output pipeline, vr %d.\n", vr);
+         return VK_NULL_HANDLE;
+@@ -6084,12 +6206,18 @@ static HRESULT d3d12_pipeline_state_init_graphics_spirv(struct d3d12_pipeline_st
+     return d3d12_pipeline_state_graphics_handle_meta(state, device);
+ }
+ 
++static VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_state *state,
++        const struct vkd3d_pipeline_key *key, const struct vkd3d_format *dsv_format, VkPipelineCache vk_cache,
++        VkGraphicsPipelineLibraryFlagsEXT library_flags, uint32_t *dynamic_state_flags,
++        struct vkd3d_fw_pipeline_request *request);
++
+ static HRESULT d3d12_pipeline_state_init_static_pipeline(struct d3d12_pipeline_state *state,
+         const struct d3d12_pipeline_state_desc *desc)
+ {
+     struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
+     bool can_compile_pipeline_early, has_gpl, create_library = false;
+     VkGraphicsPipelineLibraryFlagsEXT library_flags = 0;
++    struct vkd3d_fw_pipeline_request request, *diagnostic;
+     unsigned int i;
+ 
+     for (i = 0; i < graphics->stage_count; i++)
+@@ -6150,17 +6278,18 @@ static HRESULT d3d12_pipeline_state_init_static_pipeline(struct d3d12_pipeline_s
+     graphics->library_flags = 0;
+     graphics->library_create_flags = 0;
+ 
++    diagnostic = vkd3d_fw_begin_pipeline_request(&request, state, false);
+     if (create_library && has_gpl)
+     {
+         if (!(graphics->library = d3d12_pipeline_state_create_pipeline_variant(state, NULL, graphics->dsv_format,
+-                state->vk_pso_cache, library_flags, &graphics->pipeline_dynamic_states)))
++                state->vk_pso_cache, library_flags, &graphics->pipeline_dynamic_states, diagnostic)))
+             return E_OUTOFMEMORY;
+     }
+ 
+     if (can_compile_pipeline_early)
+     {
+         if (!(graphics->pipeline = d3d12_pipeline_state_create_pipeline_variant(state, NULL, graphics->dsv_format,
+-                state->vk_pso_cache, 0, &graphics->pipeline_dynamic_states)))
++                state->vk_pso_cache, 0, &graphics->pipeline_dynamic_states, diagnostic)))
+             return E_OUTOFMEMORY;
+     }
+ 
+@@ -6688,9 +6817,8 @@ static void d3d12_pipeline_state_log_graphics_state(const struct d3d12_pipeline_
+ 
+ static VkResult d3d12_pipeline_state_link_pipeline_variant(struct d3d12_pipeline_state *state,
+         const struct vkd3d_pipeline_key *key, const struct vkd3d_format *dsv_format, VkPipelineCache vk_cache,
+-        uint32_t dynamic_state_flags, VkPipeline *vk_pipeline)
++        uint32_t dynamic_state_flags, VkPipeline *vk_pipeline, struct vkd3d_fw_pipeline_request *request)
+ {
+-    const struct vkd3d_vk_device_procs *vk_procs = &state->device->vk_procs;
+     struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
+     struct vkd3d_fragment_output_pipeline_desc fragment_output_desc;
+     struct vkd3d_vertex_input_pipeline_desc vertex_input_desc;
+@@ -6708,14 +6836,16 @@ static VkResult d3d12_pipeline_state_link_pipeline_variant(struct d3d12_pipeline
+             (!(graphics->library_flags & VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT)))
+     {
+         vkd3d_vertex_input_pipeline_desc_init(&vertex_input_desc, state, key, dynamic_state_flags);
+-        vk_libraries[library_count++] = d3d12_device_get_or_create_vertex_input_pipeline(state->device, &vertex_input_desc);
++        vk_libraries[library_count++] = d3d12_device_get_or_create_vertex_input_pipeline(
++                state->device, &vertex_input_desc, request);
+     }
+ 
+     if (!(graphics->library_flags & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT))
+     {
+         vkd3d_fragment_output_pipeline_desc_init(&fragment_output_desc, state, dsv_format,
+                 key ? key->view_mask : 0, dynamic_state_flags);
+-        vk_libraries[library_count++] = d3d12_device_get_or_create_fragment_output_pipeline(state->device, &fragment_output_desc);
++        vk_libraries[library_count++] = d3d12_device_get_or_create_fragment_output_pipeline(
++                state->device, &fragment_output_desc, request);
+     }
+ 
+     memset(&flags2, 0, sizeof(flags2));
+@@ -6753,8 +6883,7 @@ static VkResult d3d12_pipeline_state_link_pipeline_variant(struct d3d12_pipeline
+     if (flags2.flags)
+         vk_prepend_struct(&create_info, &flags2);
+ 
+-    vr = VK_CALL(vkCreateGraphicsPipelines(state->device->vk_device,
+-            vk_cache, 1, &create_info, NULL, vk_pipeline));
++    vr = vkd3d_create_graphics_pipeline(state->device, vk_cache, &create_info, vk_pipeline, request, "link");
+ 
+     if (vkd3d_queue_timeline_trace_cookie_is_valid(cookie))
+     {
+@@ -6772,9 +6901,10 @@ static VkResult d3d12_pipeline_state_link_pipeline_variant(struct d3d12_pipeline
+     return vr;
+ }
+ 
+-VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_state *state,
++static VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_state *state,
+         const struct vkd3d_pipeline_key *key, const struct vkd3d_format *dsv_format, VkPipelineCache vk_cache,
+-        VkGraphicsPipelineLibraryFlagsEXT library_flags, uint32_t *dynamic_state_flags)
++        VkGraphicsPipelineLibraryFlagsEXT library_flags, uint32_t *dynamic_state_flags,
++        struct vkd3d_fw_pipeline_request *request)
+ {
+     const struct vkd3d_vk_device_procs *vk_procs = &state->device->vk_procs;
+     VkDynamicState dynamic_state_buffer[ARRAY_SIZE(vkd3d_dynamic_state_list)];
+@@ -6807,7 +6937,7 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
+     if (!library_flags && graphics->library)
+     {
+         if (d3d12_pipeline_state_link_pipeline_variant(state, key, dsv_format,
+-                vk_cache, *dynamic_state_flags, &vk_pipeline) == VK_SUCCESS)
++                vk_cache, *dynamic_state_flags, &vk_pipeline, request) == VK_SUCCESS)
+             return vk_pipeline;
+     }
+ 
+@@ -6964,7 +7094,8 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
+     if (flags2.flags)
+         vk_prepend_struct(&pipeline_desc, &flags2);
+ 
+-    vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device, vk_cache, 1, &pipeline_desc, NULL, &vk_pipeline));
++    vr = vkd3d_create_graphics_pipeline(device, vk_cache, &pipeline_desc, &vk_pipeline,
++            request, library_flags ? "shader-library" : "pipeline");
+ 
+     if (vkd3d_queue_timeline_trace_cookie_is_valid(cookie))
+     {
+@@ -7014,7 +7145,7 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
+         pipeline_desc.pStages = state->graphics.stages;
+ 
+         cookie = vkd3d_queue_timeline_trace_register_pso_compile(&device->queue_timeline_trace);
+-        vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device, vk_cache, 1, &pipeline_desc, NULL, &vk_pipeline));
++        vr = vkd3d_create_graphics_pipeline(device, vk_cache, &pipeline_desc, &vk_pipeline, request, "retry");
+ 
+         if (vkd3d_queue_timeline_trace_cookie_is_valid(cookie))
+         {
+@@ -7120,6 +7251,7 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+     const struct vkd3d_vk_device_procs *vk_procs = &state->device->vk_procs;
+     struct d3d12_graphics_pipeline_state *graphics = &state->graphics;
+     struct d3d12_device *device = state->device;
++    struct vkd3d_fw_pipeline_request request;
+     struct vkd3d_pipeline_key pipeline_key;
+     VkPipeline vk_pipeline;
+ 
+@@ -7157,7 +7289,8 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+     FIXME("Compiling a fallback pipeline late!\n");
+ 
+     vk_pipeline = d3d12_pipeline_state_create_pipeline_variant(state,
+-            &pipeline_key, dsv_format, VK_NULL_HANDLE, 0, dynamic_state_flags);
++            &pipeline_key, dsv_format, VK_NULL_HANDLE, 0, dynamic_state_flags,
++            vkd3d_fw_begin_pipeline_request(&request, state, true));
+ 
+     if (!vk_pipeline)
+     {
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 56e8659..060ad86 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -84,6 +84,7 @@ typedef ID3D12Fence1 d3d12_fence_iface;
+ struct d3d12_command_list;
+ struct d3d12_command_allocator;
+ struct d3d12_device;
++struct vkd3d_fw_pipeline_request;
+ struct d3d12_resource;
+ 
+ struct vkd3d_bindless_set_info;
+@@ -2248,7 +2249,7 @@ struct vkd3d_vertex_input_pipeline
+ uint32_t vkd3d_vertex_input_pipeline_desc_hash(const void *key);
+ bool vkd3d_vertex_input_pipeline_desc_compare(const void *key, const struct hash_map_entry *entry);
+ VkPipeline vkd3d_vertex_input_pipeline_create(struct d3d12_device *device,
+-        const struct vkd3d_vertex_input_pipeline_desc *desc);
++        const struct vkd3d_vertex_input_pipeline_desc *desc, struct vkd3d_fw_pipeline_request *request);
+ void vkd3d_vertex_input_pipeline_free(struct hash_map_entry *entry, void *userdata);
+ 
+ #define VKD3D_MAX_FRAGMENT_OUTPUT_DYNAMIC_STATES (1u)
+@@ -2279,7 +2280,7 @@ struct vkd3d_fragment_output_pipeline
+ uint32_t vkd3d_fragment_output_pipeline_desc_hash(const void *key);
+ bool vkd3d_fragment_output_pipeline_desc_compare(const void *key, const struct hash_map_entry *entry);
+ VkPipeline vkd3d_fragment_output_pipeline_create(struct d3d12_device *device,
+-        const struct vkd3d_fragment_output_pipeline_desc *desc);
++        const struct vkd3d_fragment_output_pipeline_desc *desc, struct vkd3d_fw_pipeline_request *request);
+ void vkd3d_fragment_output_pipeline_free(struct hash_map_entry *entry, void *userdata);
+ 
+ #define VKD3D_SHADER_SPEC_INFO_MAP_ENTRIES 4
+@@ -2552,9 +2553,6 @@ VkPipeline d3d12_pipeline_state_get_or_create_pipeline(struct d3d12_pipeline_sta
+ VkPipeline d3d12_pipeline_state_get_pipeline(struct d3d12_pipeline_state *state,
+         const struct vkd3d_dynamic_state *dyn_state, const struct vkd3d_format *dsv_format,
+         uint32_t *dynamic_state_flags);
+-VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_state *state,
+-        const struct vkd3d_pipeline_key *key, const struct vkd3d_format *dsv_format,
+-        VkPipelineCache vk_cache, VkGraphicsPipelineLibraryFlagsEXT library_flags, uint32_t *dynamic_state_flags);
+ 
+ static inline struct d3d12_pipeline_state *impl_from_ID3D12PipelineState(ID3D12PipelineState *iface)
+ {
+@@ -6036,9 +6034,9 @@ VkResult d3d12_device_poll_device_faults(struct d3d12_device *device, uint64_t t
+ HRESULT d3d12_device_removed_reason(struct d3d12_device *device);
+ 
+ VkPipeline d3d12_device_get_or_create_vertex_input_pipeline(struct d3d12_device *device,
+-        const struct vkd3d_vertex_input_pipeline_desc *desc);
++        const struct vkd3d_vertex_input_pipeline_desc *desc, struct vkd3d_fw_pipeline_request *request);
+ VkPipeline d3d12_device_get_or_create_fragment_output_pipeline(struct d3d12_device *device,
+-        const struct vkd3d_fragment_output_pipeline_desc *desc);
++        const struct vkd3d_fragment_output_pipeline_desc *desc, struct vkd3d_fw_pipeline_request *request);
+ 
+ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device, D3D12_DESCRIPTOR_HEAP_TYPE heap_type);
+ 

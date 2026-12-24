@@ -1,0 +1,103 @@
+kk: keep small frames on hot uploads and pair full buffer updates
+
+FIFO rotated a small working set through every idle heap after a burst.
+Return idle BOs at the front. A second, non-owning cursor pairs 64 KiB
+uploads in one 128 KiB BO instead of interleaving dispatch roots between
+all of them. Preserve both kinds of offsets for temporary meta buffers.
+Reset both cursors together; no changes to GPU lifetime or pool limits.
+
+Run run-submit-reuse.sh for the post-burst working set, pool-upload.c for
+allocation counts and trim-upload.c for GPU readback and reset/trim.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.c b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+index 3401ae5..0e26ef4 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.c
+@@ -240,6 +240,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
+    kk_cmd_return_allocator(cmd);
+    kk_cmd_release_resources(dev, cmd);
+ 
++   cmd->uploader.half = NULL;
+    cmd->uploader.bo = NULL;
+    cmd->uploader.offset = 0;
+ 
+@@ -1010,6 +1011,35 @@ kk_pool_alloc(struct kk_cmd_buffer *cmd, uint32_t size_B, uint32_t alignment_B)
+    assert(size_B <= KK_CMD_BO_SIZE);
+    assert(alignment_B > 0);
+ 
++   /* A full vkCmdUpdateBuffer and its meta dispatch alternate 64 KiB
++    * data and small roots. A single cursor wastes almost half of each
++    * heap. Do not reserve anything until the first full update arrives. */
++   if (size_B == KK_CMD_BO_SIZE / 2 && alignment_B <= size_B) {
++      struct kk_bo *half = uploader->half;
++      if (half) {
++         uploader->half = NULL;
++         return (struct kk_ptr){
++            .gpu = half->gpu + size_B, .cpu = half->cpu + size_B,
++            .buffer = half->map, .offset = size_B,
++         };
++      }
++      /* A single update and its root should still fit into one BO.
++       * Only separate the streams once the first BO is in use. */
++      if (uploader->bo && uploader->offset > size_B) {
++         struct kk_cmd_bo *next;
++         VkResult result = kk_cmd_buffer_alloc_bo(cmd, &next);
++         if (unlikely(result != VK_SUCCESS)) {
++            vk_command_buffer_set_error(&cmd->vk, result);
++            return (struct kk_ptr){0};
++         }
++         uploader->half = next->bo;
++         return (struct kk_ptr){
++            .gpu = next->bo->gpu, .cpu = next->bo->cpu,
++            .buffer = next->bo->map, .offset = 0,
++         };
++      }
++   }
++
+    const uint32_t offset = align(uploader->offset, alignment_B);
+ 
+    assert(offset <= KK_CMD_BO_SIZE);
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_buffer.h b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+index 63bb3e9..e83591e 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_buffer.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_buffer.h
+@@ -239,6 +239,10 @@ struct kk_uploader {
+    /** List of kk_cmd_bo */
+    struct list_head bos;
+ 
++   /* Pack pairs of half-BO uploads without a descriptor between them.
++    * This BO is already on bos and never aliases the regular cursor. */
++   struct kk_bo *half;
++
+    /* Current addresses */
+    struct kk_bo *bo;
+    uint32_t offset;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_meta.c b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+index 9163df5..afe425c 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_meta.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_meta.c
+@@ -33,6 +33,7 @@ kk_cmd_bind_map_buffer(struct vk_command_buffer *vk_cmd,
+    /* Need to retain since VkBuffers release the metal.handle too */
+    mtl_retain(buf.buffer);
+    buffer->metal.handle = buf.buffer;
++   buffer->metal.offset = buf.offset;
+    buffer->vk.device_address = buf.gpu;
+    *map_out = buf.cpu;
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+index f85b91b..4d7226e 100644
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -87,7 +87,9 @@ kk_cmd_pool_free_bo_list(struct kk_cmd_pool *pool, struct list_head *bos)
+       if (pool->num_free_bos >= KK_CMD_POOL_BO_MAX) {
+          kk_cmd_bo_destroy(pool, bo);
+       } else {
+-         list_addtail(&bo->link, &pool->free_bos);
++         /* Prefer the just-written set over rotating through cold heaps
++          * left behind by a burst. These BOs are all idle. */
++         list_add(&bo->link, &pool->free_bos);
+          pool->num_free_bos++;
+       }
+    }

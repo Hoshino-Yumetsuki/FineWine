@@ -20,7 +20,7 @@
  *                           recording permission of whatever started the test)
  *
  * What a window run checks:
- *   - nothing is shown before the first compile;
+ *   - neither a pipeline-only burst nor one short, completed compile opens the compact panel;
  *   - during a burst (4 threads, 20 compiles each, 60 ms each, 80 queued): the overlay is on
  *     screen as a child of the program's window, in its top right corner, with the expected
  *     material, "Compiling shaders… N (M waiting)", ignoring the mouse, never key;
@@ -426,6 +426,20 @@ static void run_window(void)
     describe("before any compile", &before);
     check(!shown(&before), "nothing is shown before the first compile");
 
+    /* Compact must not even construct the panel for pipeline traffic alone,
+     * whether still in flight or already back from the cache. */
+    struct finewine_shader_activity *pipeline = finewine_shader_pipeline_begin();
+    usleep(250000);
+    check(probe(&p) && !p.panel_exists, "no compact panel for a pipeline without Metal work");
+    finewine_shader_pipeline_end(pipeline, 1);
+    for (int i = 0; i < 30; i++)
+    {
+        finewine_shader_pipeline_end(finewine_shader_pipeline_begin(), 1);
+        usleep(10000);
+    }
+    check(probe(&p) && !p.panel_exists && __atomic_load_n(&a->pipelines_cached, __ATOMIC_ACQUIRE) == 31,
+          "31 cache hits counted without creating a panel");
+
     pthread_create(&tid, NULL, burst_thread, &b);
     usleep(600000);
     probe(&p);
@@ -499,6 +513,8 @@ static void run_window(void)
         if (now() < t_end + 1.4) usleep((useconds_t)((t_end + 1.4 - now()) * 1e6));
         while (now() - t_end < 4.0)
         {
+            /* Pipeline hits alone must not keep Compact alive or cancel its fade. */
+            finewine_shader_pipeline_end(finewine_shader_pipeline_begin(), 1);
             probe(&p);
             if (!shown(&p)) break;
             if (!p.bar_indeterminate && p.bar_value >= 1.0) { if (!full) describe("bar full", &p); full = 1; }
@@ -528,7 +544,11 @@ static void run_window(void)
         hidden = wait_hidden(begun, 6.0, &p);
         check(hidden >= 1.5 && hidden <= 3.2, "and it goes again %.2f s later", hidden);
     }
-    probe(&p);
+    finewine_shader_compile_end(finewine_shader_compile_begin());
+    usleep(350000);
+    check(probe(&p) && !shown(&p) && __atomic_load_n(&a->finished, __ATOMIC_ACQUIRE) == 82 &&
+          __atomic_load_n(&a->sleeping, __ATOMIC_SEQ_CST),
+          "one already-completed compile is counted without reopening the panel, then sleeps");
     check(p.front_pid == before.front_pid && p.app_active == before.app_active && !strcmp(p.key_class, before.key_class),
           "the app in front, this app's activity and key window are as before (pid %d, active %d, key \"%s\")",
           (int)p.front_pid, p.app_active, p.key_class);

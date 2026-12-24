@@ -32,8 +32,14 @@ int main(int argc, char **argv)
     ShowWindow(window, SW_SHOW); SetForegroundWindow(window);
     printf("fullscreen: covering %dx%d\n", w, h);
     pump(seconds * 1000);
-    RECT r; GetWindowRect(window, &r);
+    RECT r;
+    if (!GetWindowRect(window, &r)) { printf("fullscreen: GetWindowRect failed %lu\n", GetLastError()); return 1; }
     printf("fullscreen: still %ldx%ld, minimised %d\n", r.right - r.left, r.bottom - r.top, IsIconic(window));
+    if (r.left || r.top || r.right != w || r.bottom != h) {
+        printf("fullscreen: expected 0,0-%d,%d, got %ld,%ld-%ld,%ld\n", w, h, r.left, r.top, r.right, r.bottom);
+        DestroyWindow(window);
+        return 1;
+    }
     SetWindowLongW(window, GWL_STYLE, WS_OVERLAPPEDWINDOW | WS_VISIBLE);
     SetWindowPos(window, NULL, 100, 100, 640, 480, SWP_NOZORDER | SWP_FRAMECHANGED);
     printf("fullscreen: windowed\n");

@@ -32,6 +32,7 @@ arm64(){ # output source [libs...]
 T="$REPO/tests/runtime"
 clang -O2 -arch arm64 -o "$WORK/native" "$T/bench.c" && clang -O2 -arch x86_64 -o "$WORK/rosetta" "$T/bench.c" \
   && arm64 "$WORK/arm64.exe" "$T/bench.c" && "$MINGW" -O2 -o "$WORK/x64.exe" "$T/bench.c" \
+  && "$MINGW" -O2 -o "$WORK/mixed-read.exe" "$T/bench-mixed-read.c" \
   && arm64 "$WORK/d3d11-arm64.exe" "$T/bench-d3d11.c" -ld3d11 -ld3dcompiler -ldxguid -luuid \
   && "$MINGW" -O2 -o "$WORK/d3d11-x64.exe" "$T/bench-d3d11.c" -ld3d11 -ld3dcompiler_47 -ldxguid -luuid \
   && arm64 "$WORK/d3d12-arm64.exe" "$T/bench-d3d12.c" -ld3d12 -ld3dcompiler -ldxguid -luuid \
@@ -44,6 +45,10 @@ echo "runtime: $RT ($("$RT/bin/wine" --version)), MSync $SYNC"
 arch -x86_64 "$WORK/rosetta" > "$WORK/rosetta.txt" 2>/dev/null || : > "$WORK/rosetta.txt"
 "$RT/bin/wine" "$WORK/arm64.exe" </dev/null 2>/dev/null | tr -d '\r' > "$WORK/arm64.txt"
 "$RT/bin/wine" "$WORK/x64.exe" </dev/null 2>/dev/null | tr -d '\r' > "$WORK/x64.txt"
+# The mixed-page specialization is specific to x64 under FEX. Atomic diagnostic
+# counters are useful for checking promotion but distort the timed loops.
+FINEWINE_MIXED_STATS=0 "$RT/bin/wine" "$WORK/mixed-read.exe" </dev/null 2>"$WORK/mixed-read.log" \
+  | tr -d '\r' >> "$WORK/x64.txt" || { echo "mixed-read benchmark failed"; tail -n 5 "$WORK/mixed-read.log"; exit 1; }
 if [ -f "$RT/lib/dxmt/aarch64-windows/d3d11.dll" ]; then
   WINEDLLPATH="$RT/lib/dxmt" "$RT/bin/wine" "$WORK/d3d11-arm64.exe" </dev/null 2>/dev/null | tr -d '\r' >> "$WORK/arm64.txt"
   WINEDLLPATH="$RT/lib/dxmt" "$RT/bin/wine" "$WORK/d3d11-x64.exe" </dev/null 2>/dev/null | tr -d '\r' >> "$WORK/x64.txt"

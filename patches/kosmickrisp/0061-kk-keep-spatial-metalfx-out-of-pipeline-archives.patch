@@ -1,0 +1,79 @@
+kk: avoid recording spatial MetalFX pipelines on each launch
+
+MetalFX creates its own pipelines. The spatial scaler takes a Metal 4
+compiler but no task options for looking up archived states. Its opaque
+pipelines had no lookup keys and produced the same unindexed chunk on
+each warm start. Reuse a lazy non-recording compiler for swapchains
+sharing the same game compiler. If creation fails, preserve the original
+gated path. Leave temporal scaling, interpolation, and indexed game
+pipelines alone.
+
+With an active spatial scaler, three warm x64 d3d12-clear runs each
+added 63,680 bytes on an M5 before this patch and none after it.
+The four scaler creations and presentation tests succeeded in each run.
+
+Generated-by: LLM
+---
+diff --git a/src/kosmickrisp/bridge/mtl_metalfx.m b/src/kosmickrisp/bridge/mtl_metalfx.m
+index 302e47e..4760259 100644
+--- a/src/kosmickrisp/bridge/mtl_metalfx.m
++++ b/src/kosmickrisp/bridge/mtl_metalfx.m
+@@ -13,6 +13,7 @@
+ 
+ #import <Metal/Metal.h>
+ #import <MetalFX/MetalFX.h>
++#import <objc/runtime.h>
+ 
+ /* Hands obj to the command buffer's caller with a reference of its own (see
+  * mtl_metalfx.h), once. */
+@@ -450,6 +451,28 @@ mtl_metalfx_copy(mtl_command_buffer *cmd_buf, mtl_fence *fence_handle,
+ 
+ /* Spatial scaler */
+ 
++/* Spatial MetalFX accepts a compiler but no archive lookup options. Recording
++ * its opaque pipelines adds the same unindexed chunk on every launch. Share
++ * one non-recording compiler across swapchains using the same game compiler. */
++static id<MTL4Compiler>
++spatial_compiler(id<MTL4Compiler> compiler)
++{
++   static char tag;
++   if (!compiler.pipelineDataSetSerializer)
++      return compiler;
++
++   @synchronized (compiler) {
++      id<MTL4Compiler> plain = objc_getAssociatedObject(compiler, &tag);
++      if (!plain) {
++         MTL4CompilerDescriptor *desc = [[MTL4CompilerDescriptor new] autorelease];
++         plain = [[compiler.device newCompilerWithDescriptor:desc error:NULL] autorelease];
++         if (plain)
++            objc_setAssociatedObject(compiler, &tag, plain, OBJC_ASSOCIATION_RETAIN);
++      }
++      return plain;
++   }
++}
++
+ struct mtl_metalfx_spatial {
+    id<MTL4FXSpatialScaler> scaler;
+    id<MTLTexture> own_output;
+@@ -553,10 +576,17 @@ mtl_metalfx_spatial_encode(struct mtl_metalfx_spatial *s, mtl_device *device,
+                MTLFXSpatialScalerColorProcessingModePerceptual;
+             break;
+          }
+-         mtl_fw_build_begin();
+-         s->scaler = [desc newSpatialScalerWithDevice:dev
+-                                             compiler:(id<MTL4Compiler>)compiler];
+-         mtl_fw_build_end();
++         id<MTL4Compiler> game = (id<MTL4Compiler>)compiler;
++         id<MTL4Compiler> plain = spatial_compiler(game);
++         if (plain && !plain.pipelineDataSetSerializer)
++            s->scaler = [desc newSpatialScalerWithDevice:dev compiler:plain];
++         /* Preserve the original, gated path if a separate compiler or its
++          * scaler could not be created. Never retry the same plain compiler. */
++         if (!s->scaler && game.pipelineDataSetSerializer) {
++            mtl_fw_build_begin();
++            s->scaler = [desc newSpatialScalerWithDevice:dev compiler:game];
++            mtl_fw_build_end();
++         }
+          if (!s->scaler) {
+             if (error_size)
+                snprintf(error, error_size,
