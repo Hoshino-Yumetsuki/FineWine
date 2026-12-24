@@ -30,7 +30,9 @@
 #   5d. checks the pieces of macOS Game Mode: the game loader, and that rendering programs are
 #      recognised (whether macOS turns Game Mode on needs a full-screen game, and is not checked)
 #   5b. renders with Direct3D 11 through DXMT, from ARM64 and from x64 (tests/runtime/d3d11-clear.c),
-#      if DXMT is installed
+#      if DXMT is installed, including live alpha changes on local and remote layered hosts
+#      and a cross-process child's position, size, visibility and lifetime.
+#      Check WebView2's embedded browser arguments with a stub engine (webview-flags.c).
 #   6. repairs TEB accesses made through x18 (tests/runtime/arm64-x18.c)
 #      and lets a fault on a thread Wine did not create crash the process instead of hanging it
 #      (tests/runtime/native-thread-fault.c)
@@ -1043,6 +1045,27 @@ else
   else
     fail "could not build tests/runtime/chromium.c"; tail -n 3 "$WORK/engine-build.log"
   fi
+  # WebView2: the engine and the embedded-browser switch are both required.
+  if mkdir -p "$WORK/webview" && "$MINGW" -O1 -DENGINE_STUB -shared -o "$WORK/webview/msedge_elf.dll" \
+       -Wl,--out-implib,"$WORK/webview/engine.a" "$REPO/tests/runtime/webview-flags.c" >"$WORK/webview-build.log" 2>&1 \
+     && "$MINGW" -O1 -o "$WORK/webview/browser.exe" "$REPO/tests/runtime/webview-flags.c" "$WORK/webview/engine.a" >>"$WORK/webview-build.log" 2>&1; then
+    if (cd "$WORK/webview" || exit 1
+        export FINEWINE_CHROMIUM_FLAGS=
+        embedded=--embedded-browser-webview=1
+        fallback=ForceSWDCompWhenDCompFallbackRequired
+        browser(){ "$RT/bin/wine" browser.exe "$@"; }
+        browser plain && browser plain --embedded-browser-webview=10 &&
+        browser plain "--label=not a switch $embedded" && browser plain "$embedded" --type=renderer &&
+        browser "$fallback" "$embedded" && browser "$fallback" "$embedded" --disable-features= &&
+        browser "$fallback,Alpha,Beta" "$embedded" --disable-features=Alpha,Beta --in-process-gpu &&
+        browser "Alpha,$fallback" "$embedded" "--disable-features=Alpha,$fallback" &&
+        FINEWINE_CHROMIUM_FLAGS=none browser plain "$embedded" &&
+        FINEWINE_CHROMIUM_FLAGS=--use-angle=gl browser override "$embedded") </dev/null; then
+      pass "WebView2 keeps its feature list, GPU composition, child arguments and user overrides"
+    else fail "WebView2 graphics switches"; fi
+  else
+    fail "could not build tests/runtime/webview-flags.c"; tail -n 3 "$WORK/webview-build.log"
+  fi
   # The stand-in for the Steam client: a program started through it finds Steam "running".
   STEAM="$RT/share/finewine/steam/steam.exe"
   if [ ! -f "$STEAM" ]; then
@@ -1190,8 +1213,8 @@ fi
 MINGWX="$REPO/build/llvm-mingw/bin/x86_64-w64-mingw32-clang"
 if [ ! -f "$RT/lib/dxmt/aarch64-windows/d3d11.dll" ] && [ ! -d "$RT/lib/dxmt" ]; then
   echo "  - Direct3D 11 window check skipped: DXMT is not in this runtime"
-elif "$MINGWA" -O1 -o "$WORK/d3dwin-arm64.exe" "$REPO/tests/runtime/d3d11-window.c" -ld3d11 -ldxgi -ldxguid -luuid >"$WORK/d3dwin-build.log" 2>&1 \
-     && "$MINGWX" -O1 -o "$WORK/d3dwin-x64.exe" "$REPO/tests/runtime/d3d11-window.c" -ld3d11 -ldxgi -ldxguid -luuid >>"$WORK/d3dwin-build.log" 2>&1; then
+elif "$MINGWA" -O1 -o "$WORK/d3dwin-arm64.exe" "$REPO/tests/runtime/d3d11-window.c" -ld3d11 -ldxgi -ldxguid -luuid -lgdi32 >"$WORK/d3dwin-build.log" 2>&1 \
+     && "$MINGWX" -O1 -o "$WORK/d3dwin-x64.exe" "$REPO/tests/runtime/d3d11-window.c" -ld3d11 -ldxgi -ldxguid -luuid -lgdi32 >>"$WORK/d3dwin-build.log" 2>&1; then
   one="$(WINEDLLPATH="$RT/lib/dxmt" "$RT/bin/wine" "$WORK/d3dwin-arm64.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
   two="$(WINEDLLPATH="$RT/lib/dxmt" "$RT/bin/wine" "$WORK/d3dwin-x64.exe" 0 0 </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
   case "$one|$two" in "d3d11-window: ok|d3d11-window: ok") pass "Direct3D 11 presents into a window through DXMT (swap chain, clear, present, read back): ARM64 and x64" ;;
@@ -1199,6 +1222,45 @@ elif "$MINGWA" -O1 -o "$WORK/d3dwin-arm64.exe" "$REPO/tests/runtime/d3d11-window
   recreate="$(D3D11_WINDOW_RECREATE=1 WINEDLLPATH="$RT/lib/dxmt" "$RT/bin/wine" "$WORK/d3dwin-x64.exe" 0 0 </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
   case "$recreate" in "d3d11-window: ok") pass "Direct3D 11 keeps presenting after recreating a swap chain on the same window" ;;
     *) fail "Direct3D 11 swap chain recreation failed ('$recreate')" ;; esac
+  # Back-buffer readback alone passes even when no pixels reach the host window.
+  if "$MINGWA" -O1 -o "$WORK/d3dhost.exe" "$REPO/tests/runtime/d3d11-host.c" -luser32 -lgdi32 >>"$WORK/d3dwin-build.log" 2>&1 \
+     && clang -fobjc-arc -framework AppKit "$REPO/tests/runtime/d3d11-host.m" -o "$WORK/check-host" >>"$WORK/d3dwin-build.log" 2>&1; then
+    # The renderer checks source pixels. Follow the same Metal layer through a
+    # live switch from per-pixel to constant alpha and back, without moving it.
+    metal_alpha_cycle() {
+      awk '/Metal layer .* composite [01] opaque [01] background alpha/ {
+        for (i=1; i<=NF; i++) if ($i=="composite") {
+          id=$(i-1)
+          if ($(i+1)==1 && $(i+3)==0 && $(i+6)==0) {
+            if (state[id]==2) ok=1
+            state[id]=1
+          } else if ($(i+1)==0 && $(i+3)==1 && $(i+6)==1 && state[id]==1) state[id]=2
+        }
+      } END {exit !ok}' "$1"
+    }
+    if WINEDEBUG=-all,trace+macdrv WINEDLLPATH="$RT/lib/dxmt" D3D11_WINDOW_RECREATE=1 \
+         "$RT/bin/wine" "$WORK/d3dwin-arm64.exe" --local-child </dev/null >"$WORK/local-child.log" 2>&1 \
+       && metal_alpha_cycle "$WORK/local-child.log"; then
+      pass "DXMT source pixels and same-process Metal alpha mode changes"
+    else
+      fail "same-process DXMT alpha"; tail -n 8 "$WORK/local-child.log"
+    fi
+    "$RT/bin/wine" "$WORK/d3dhost.exe" </dev/null >"$WORK/host.log" 2>&1 & host_pid=$!
+    "$WORK/check-host" "$host_pid" >"$WORK/hits.log" 2>&1 & hits_pid=$!
+    WINEDEBUG=-all,trace+macdrv WINEDLLPATH="$RT/lib/dxmt" D3D11_WINDOW_RECREATE=1 \
+      "$RT/bin/wine" "$WORK/d3dwin-x64.exe" --child </dev/null >"$WORK/child.log" 2>&1 & child_pid=$!
+    host_ok=1
+    wait "$child_pid" || host_ok=0
+    wait "$hits_pid" || host_ok=0
+    wait "$host_pid" || host_ok=0
+    if [ "$host_ok" = 1 ] && metal_alpha_cycle "$WORK/child.log"; then
+      pass "DXMT child follows geometry, visibility, alpha mode and destruction in another process's window"
+    else
+      fail "cross-process DXMT window"; tail -n 5 "$WORK/host.log" "$WORK/child.log" "$WORK/hits.log"
+    fi
+  else
+    fail "could not build DXMT host checks"; tail -n 3 "$WORK/d3dwin-build.log"
+  fi
   # A picture smaller than its window in display pixels is upscaled by MetalFX, unless that is turned off.
   mkdir -p "$WORK/fxlog"
   small="$(DXMT_LOG_PATH="$WORK/fxlog" DXMT_LOG_LEVEL=info WINEDLLPATH="$RT/lib/dxmt" "$RT/bin/wine" "$WORK/d3dwin-x64.exe" 0 0 240 160 </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
@@ -2040,7 +2102,7 @@ elif "$MINGW32" -O1 -o "$WORK/suite32.exe" "$REPO/tests/runtime/suite32.c" -luse
   if [ ! -f "$RT/lib/dxmt/i386-windows/d3d11.dll" ]; then
     echo "  - 32-bit Direct3D 11 checks skipped: DXMT has no 32-bit side in this runtime (scripts/build-dxmt.sh build install)"
   elif "$MINGW32" -O1 -o "$WORK/d3d-32.exe" "$REPO/tests/runtime/d3d11-clear.c" -ld3d11 -ldxgi -ldxguid -luuid >"$WORK/d3d32-build.log" 2>&1 \
-       && "$MINGW32" -O1 -o "$WORK/d3dwin-32.exe" "$REPO/tests/runtime/d3d11-window.c" -ld3d11 -ldxgi -ldxguid -luuid >>"$WORK/d3d32-build.log" 2>&1; then
+       && "$MINGW32" -O1 -o "$WORK/d3dwin-32.exe" "$REPO/tests/runtime/d3d11-window.c" -ld3d11 -ldxgi -ldxguid -luuid -lgdi32 >>"$WORK/d3d32-build.log" 2>&1; then
     out="$(WINEDLLPATH="$RT/lib/dxmt" "$RT/bin/wine" "$WORK/d3d-32.exe" </dev/null 2>/dev/null | tr -d '\r')"
     case "$out" in *"d3d11-clear: ok"*) pass "Direct3D 11 on Metal, 32-bit program ($(echo "$out" | sed -n 's/^adapter: //p'))" ;;
       *) fail "Direct3D 11 from a 32-bit program: $(echo "$out" | tail -n 1)" ;; esac

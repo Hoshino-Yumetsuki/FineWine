@@ -1,0 +1,236 @@
+winemac: host a DXMT child window in another process's top level
+
+Generated-by: LLM
+
+A browser can present every frame successfully while the layered window
+around it stays transparent. The child owns the swap chain but has no Mac
+window for its foreign root. A detached NSView also has no assembled layer
+tree. Put the Metal layer in an explicit child-sized CAContext and use the
+existing remote layer messages to host it. Track this surface in win32u for
+position, visibility and destruction. No per-frame copies or same-process
+swap chain changes. Build win32u and winemac together.
+
+Test: tests/runtime/d3d11-host.c, d3d11-window.c --child and d3d11-host.m.
+The original driver passes readback but fails the first visible region.
+
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index d45ad3d..8e3170a 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -351,7 +351,6 @@ extern HWND get_client_surface_window( struct client_surface *surface );
+ extern void client_surface_update( struct client_surface *surface );
+ extern BOOL client_surface_set_color_space( struct client_surface *surface, VkColorSpaceKHR color_space );
+ extern BOOL client_surface_get_size( struct client_surface *surface, SIZE *virtual_size, SIZE *monitor_size );
+-extern void use_window_client_surface( struct client_surface *surface, BOOL use );
+ extern struct client_surface *get_unused_client_surface( HWND hwnd, int format, BOOL raw );
+ extern SIZE get_client_swapchain_size( HWND toplevel, HWND hwnd );
+ extern HICON get_window_icon_info( HWND hwnd, UINT type, HICON icon, ICONINFO *ret );
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 8169141..de538e2 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -297,6 +297,9 @@ @interface WineContentView : WineBaseView <NSTextInput, NSViewLayerContentScaleD
+     int backingSize[2];
+ 
+     WineMetalView *_metalView;
++    CAContext *_remoteContext;
++    void *_remoteParent;
++    BOOL _remoteVisible;
+     NSMutableDictionary<NSNumber*, CALayerHost*>* _caLayerHosts;
+ }
+ 
+@@ -312,6 +315,7 @@ - (void) wine_setBackingSize:(const int*)newBackingSize;
+     - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device;
+     - (BOOL) hasMetalDescendant;
+     - (void) updateCompositesAlpha;
++    - (void) setRemoteParent:(void*)parent visible:(BOOL)visible;
+     - (void) addCALayerHostViewWithContextId:(CAContextID)contextId;
+     - (void) removeCALayerHostView:(CAContextID)contextId;
+ 
+@@ -684,6 +688,54 @@ - (WineMetalView*) newMetalViewWithDevice:(id<MTLDevice>)device
+         return _metalView;
+     }
+ 
++    /* The top-level window lives in a different process. Its layer host spans the
++     * window, so put the offset on the exported root, in the same points as AppKit. */
++    - (void) setRemoteParent:(void*)parent visible:(BOOL)visible
++    {
++        if (_remoteParent != parent)
++        {
++            if (_remoteParent)
++            {
++                macdrv_release_remote_layer(_remoteParent, _remoteContext.contextId);
++                [_metalView.layer removeFromSuperlayer];
++                _remoteContext.layer = nil;
++                [_remoteContext release];
++                _remoteContext = nil;
++                _remoteParent = NULL;
++            }
++            if (!parent || !_metalView) return;
++
++            CAContext *context = [CAContext contextWithCGSConnection:CGSMainConnectionID() options:@{}];
++            if (!context.contextId) return;
++            _remoteContext = [context retain];
++            _remoteParent = parent;
++            [self removeFromSuperview];
++
++            /* AppKit does not assemble the backing layers of detached views. */
++            CALayer *root = [CALayer layer];
++            root.anchorPoint = CGPointZero;
++            root.frame = self.frame;
++            [root addSublayer:_metalView.layer];
++            context.layer = root;
++            macdrv_create_remote_layer(parent, context.contextId);
++        }
++        if (!_remoteContext) return;
++
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        _remoteVisible = visible;
++        _remoteContext.layer.frame = self.frame;
++        _metalView.layer.frame = _remoteContext.layer.bounds;
++        _remoteContext.layer.hidden = !visible || self.hidden;
++        [CATransaction commit];
++    }
++
++    - (void) setHidden:(BOOL)hidden
++    {
++        [super setHidden:hidden];
++        if (_remoteContext) [self setRemoteParent:_remoteParent visible:_remoteVisible];
++    }
++
+     - (void) addCALayerHostViewWithContextId:(CAContextID)contextId
+     {
+         if (!_caLayerHosts)
+@@ -831,7 +883,10 @@ - (void) willRemoveSubview:(NSView*)subview
+                 [self invalidateHasGLDescendant];
+         }
+         if (subview == _metalView)
++        {
++            if (_remoteContext) [self setRemoteParent:NULL visible:NO];
+             _metalView = nil;
++        }
+         [super willRemoveSubview:subview];
+     }
+ 
+@@ -4032,6 +4087,7 @@ void macdrv_dispose_view(WineContentView *view)
+         [nc removeObserver:view
+                       name:WineDisplayConfigurationChangedNotification
+                     object:NSApp];
++        [view setRemoteParent:NULL visible:NO];
+         [view removeFromSuperview];
+         [view release];
+         [window updateForGLSubviews];
+@@ -4069,6 +4125,14 @@ void macdrv_set_view_frame(WineContentView *view, CGRect rect)
+ }
+ }
+ 
++void macdrv_set_remote_parent(WineContentView *view, void *parent, bool visible)
++{
++@autoreleasepool
++{
++    OnMainThreadAsync(^{ [view setRemoteParent:parent visible:visible]; });
++}
++}
++
+ /***********************************************************************
+  *              macdrv_set_view_superview
+  *
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index cc40cac..8c0d37c 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -271,6 +271,7 @@ extern void macdrv_ime_set_text(HWND hwnd, CFStringRef text, bool complete,
+     struct client_surface   client;
+     WineContentView        *cocoa_view;
+     WineMetalSwapChain_id   metal_swapchain;
++    bool                    remote_dxmt;  /* DXMT child tracked by win32u */
+ };
+ 
+ extern struct macdrv_client_surface *impl_from_client_surface(struct client_surface *client);
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 0871dce..8dfe849 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -582,6 +582,7 @@ extern int macdrv_draw_control(unsigned int kind, unsigned int state, unsigned i
+ extern WineContentView *macdrv_create_view(CGRect rect);
+ extern void macdrv_dispose_view(WineContentView *view);
+ extern void macdrv_set_view_frame(WineContentView *view, CGRect rect);
++extern void macdrv_set_remote_parent(WineContentView *view, void *parent, bool visible);
+ extern void macdrv_set_view_superview(WineContentView *view, WineContentView *parent, WineWindow *window, WineContentView *prev, WineContentView *next);
+ extern void macdrv_set_view_hidden(WineContentView *view, bool hidden);
+ extern void macdrv_add_view_opengl_context(WineContentView *view, WineOpenGLContext *context);
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 26bf41b..5d56a05 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -1314,8 +1314,15 @@ static void macdrv_client_surface_update(struct client_surface *client)
+ 
+     TRACE("%s\n", debugstr_client_surface(client));
+ 
+-    if (!(data = get_win_data(toplevel))) return;
++    data = get_win_data(toplevel);
++    if (!data && !surface->remote_dxmt) return;
+     macdrv_set_view_frame(surface->cocoa_view, cgrect_from_rect(client->monitor_rect));
++    if (surface->remote_dxmt)
++    {
++        macdrv_set_remote_parent(surface->cocoa_view, data ? NULL : toplevel,
++                                 !IsRectEmpty(&client->monitor_rect) && NtUserIsWindowVisible(hwnd));
++        if (!data) return;
++    }
+     macdrv_set_view_superview(surface->cocoa_view, toplevel == hwnd ? NULL : data->client_view, data->cocoa_window, NULL, NULL);
+     release_win_data(data);
+ }
+@@ -2451,6 +2458,8 @@ static void finewine_dxmt_show_remaining(HWND hwnd, struct client_surface *leavi
+     struct client_surface *remaining = NULL;
+     unsigned int i, order = 0;
+ 
++    /* DestroyWindow can detach tracked surfaces before DXMT releases them. */
++    if (!hwnd) return;
+     pthread_mutex_lock(&finewine_dxmt_mutex);
+     for (i = 0; i < ARRAY_SIZE(finewine_dxmt_views); i++)
+         if (finewine_dxmt_views[i].surface && finewine_dxmt_views[i].metal_view &&
+@@ -2544,6 +2553,8 @@ static void finewine_dxmt_release_win_data(struct finewine_dxmt_win_data *data)
+ static WineMetalView *finewine_dxmt_create_metal_view(WineContentView *view, MTLDevice_id device)
+ {
+     WineMetalView *metal_view;
++    struct client_surface *client = NULL;
++    DWORD pid = 0;
+     unsigned int i;
+ 
+     if (!view) return NULL;
+@@ -2553,9 +2564,22 @@ static WineMetalView *finewine_dxmt_create_metal_view(WineContentView *view, MTL
+         if (finewine_dxmt_views[i].surface && finewine_dxmt_views[i].client_view == view && !finewine_dxmt_views[i].metal_view)
+         {
+             finewine_dxmt_views[i].metal_view = metal_view;
++            client = finewine_dxmt_views[i].surface;
+             break;
+         }
+     pthread_mutex_unlock(&finewine_dxmt_mutex);
++
++    /* Only a foreign root needs a layer host. Register after the Metal view exists:
++     * win32u will update the child on show, move and resize, and detach it on destroy.
++     * Its last release removes it from the non-owning list, not the GL/Vulkan cache. */
++    if (client && client->toplevel && client->toplevel != client->hwnd &&
++        NtUserGetWindowThread(client->toplevel, &pid) && pid != GetCurrentProcessId() &&
++        NtUserGetWindowThread(client->hwnd, &pid) && pid == GetCurrentProcessId())
++    {
++        impl_from_client_surface(client)->remote_dxmt = TRUE;
++        macdrv_set_view_hidden(view, FALSE);
++        use_window_client_surface(client, TRUE);
++    }
+     return metal_view;
+ }
+ 
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+index 590cf10..7dfd79c 100644
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -289,6 +289,7 @@ W32KAPI void *client_surface_create( const struct client_surface_funcs *funcs, H
+ W32KAPI void client_surface_add_ref( struct client_surface *surface );
+ W32KAPI void client_surface_release( struct client_surface *surface );
+ W32KAPI void client_surface_present( struct client_surface *surface );
++W32KAPI void use_window_client_surface( struct client_surface *surface, BOOL use );
+ W32KAPI void update_client_surfaces( HWND hwnd );
+ W32KAPI void detach_client_surfaces( HWND hwnd );
+ 

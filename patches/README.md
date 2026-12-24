@@ -1494,6 +1494,26 @@ input-method ones:
   aliases (including writes), not all cache lookups or disk page-ins. No guest address
   or bytes are logged. `stall-trace.c` also performs 128 split reads and warms a
   regular mixed load. The six counters should sum to `mixed_load`.
+- `0190-winemac-host-dxmt-child-windows-across-processes.patch`: when DXMT renders into
+  a local child of another process's top-level window, host its Metal layer there through
+  Wine's existing remote layer messages. Track the child in win32u so the layer follows
+  its position, size, visibility and lifetime. Build `win32u.so` and `winemac.so` together.
+  `tests/runtime/d3d11-host.c`, `d3d11-window.c --child` and `d3d11-host.m` check the
+  visible regions of a transparent window, not just the swap chain's back buffer.
+- `0191-kernelbase-use-hwnd-presentation-for-embedded-webview2.patch`: extend `0015`
+  to the loaded WebView2 engine in embedded browser mode. Keep the GPU in the browser
+  process and disable `ForceSWDCompWhenDCompFallbackRequired` without replacing the
+  browser's other disabled features. `FINEWINE_CHROMIUM_FLAGS` still overrides the
+  defaults; `none` opts out. `0120` remains a separate startup fix. Tests:
+  `tests/runtime/webview-flags.c`, `command-line-additions.c` and `chromium.c`.
+- `0192-winemac-preserve-source-alpha-in-metal-windows.patch`: pass `AC_SRC_ALPHA`
+  through win32u. A Metal layer in a per-pixel host or a DWM blur-behind window
+  needs both a clear backing colour and non-opaque presentation. Keep the host's
+  own layered image, including borders and shadows. Follow changes on attached
+  remote layers without polling. Constant opacity alone does not opt in. Build
+  `win32u.so` and `winemac.so` together. `tests/winemac/run-metal-alpha.sh`
+  checks the composited pixels; the D3D11 tests also switch modes on live layers
+  in one and two processes. See [note 64](../docs/project-information/64-embedded-browser-presentation.md).
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:

@@ -1,0 +1,123 @@
+kernelbase: let embedded WebView2 present to its own HWND
+
+Generated-by: LLM
+
+DCompositionCreateDevice3 returns E_NOTIMPL, including on Edge's forced
+software fallback. With only that fallback disabled DXMT rejects the GPU
+process presenting to the browser's HWND. Keep GPU work in the embedded
+browser and add the fallback to its disabled features, without replacing
+other entries or changing renderer arguments. Require the loaded engine
+and the embedded mode switch. FINEWINE_CHROMIUM_FLAGS replaces the defaults;
+none opts out. Do not log the browser's command line.
+
+Test: tests/runtime/webview-flags.c, command-line-additions.c and chromium.c.
+With 0190 the browser can present in another process's layered host.
+
+diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+index ff21e85..47a14d2 100644
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -1362,2 +1362,58 @@ void init_startup_info( RTL_USER_PROCESS_PARAMETERS *params )
+ 
++/* Locate a WebView2 switch without mistaking text inside another argument for one.
++ * Keep pointers into the original command line so quoting and unrelated switches survive. */
++static const WCHAR *webview_switch( const WCHAR *name )
++{
++    const WCHAR *p = command_lineW, *arg, *found = NULL;
++    size_t len = wcslen( name );
++    BOOL quoted, escaped;
++
++    while (*p)
++    {
++        while (*p == ' ' || *p == '\t') p++;
++        arg = p + (*p == '"');
++        quoted = escaped = FALSE;
++        while (*p && (quoted || (*p != ' ' && *p != '\t')))
++        {
++            if (*p == '"' && !escaped) quoted = !quoted;
++            escaped = *p == '\\' && !escaped;
++            p++;
++        }
++        if (p - arg == 2 && !wcsncmp( arg, L"--", 2 )) break;
++        if (p - arg < len || wcsncmp( arg, name, len )) continue;
++        if (name[len - 1] == '=' || p - arg == len || (p - arg == len + 1 && p[-1] == '"'))
++            found = arg + len;
++    }
++    return found;
++}
++
++/* Even with --disable-direct-composition, Edge's software fallback needs a DComp
++ * device. Prepend the feature to the effective list, preserving all other entries. */
++static const WCHAR *webview_defaults( WCHAR *flags, const WCHAR **insert )
++{
++    static const WCHAR fallback[] = L"ForceSWDCompWhenDCompFallbackRequired";
++    const WCHAR *list = webview_switch( L"--disable-features=" ), *p;
++
++    flags[0] = 0;
++    if (!webview_switch( L"--in-process-gpu" )) wcscpy( flags, L"--in-process-gpu" );
++    if (!list)
++    {
++        if (flags[0]) wcscat( flags, L" " );
++        wcscat( flags, L"--disable-features=" );
++        wcscat( flags, fallback );
++        return L"";
++    }
++
++    if (*list == '"') list++;
++    for (p = list; ; p++)
++    {
++        size_t n = wcscspn( p, L",\" \t" );
++        if (n == ARRAY_SIZE(fallback) - 1 && !wcsncmp( p, fallback, n )) return L"";
++        p += n;
++        if (*p != ',') break;
++    }
++    *insert = list;
++    return wcschr( L"\" \t", *list ) ? fallback : L"ForceSWDCompWhenDCompFallbackRequired,";
++}
++
+ /* DXMT cannot present into another process's window. Keep Chromium's GPU work in the
+@@ -1369,4 +1425,6 @@ void finewine_check_chromium(void)
+     RTL_USER_PROCESS_PARAMETERS *params = NtCurrentTeb()->Peb->ProcessParameters;
++    const WCHAR *insert = command_lineW, *feature = L"";
+     WCHAR flags[256], path[MAX_PATH], *end, *line;
+     ANSI_STRING ansi;
++    BOOL webview;
+     DWORD len;
+@@ -1374,2 +1432,3 @@ void finewine_check_chromium(void)
+     if (done || !command_lineW) return;
++    webview = GetModuleHandleW( L"msedge_elf.dll" ) && webview_switch( L"--embedded-browser-webview=1" );
+     /* Only a CEF under its own name. Games also embed renamed builds that draw off screen
+@@ -1378,3 +1437,3 @@ void finewine_check_chromium(void)
+      * disappear, so chrome_elf.dll, which would catch them, is deliberately not looked for. */
+-    if (!GetModuleHandleW( L"libcef.dll" ))
++    if (!webview && !GetModuleHandleW( L"libcef.dll" ))
+     {
+@@ -1393,5 +1452,11 @@ void finewine_check_chromium(void)
+ 
+-    if (wcsstr( command_lineW, L"--type=" )) return;
++    if (webview ? !!webview_switch( L"--type=" ) : !!wcsstr( command_lineW, L"--type=" )) return;
+     len = GetEnvironmentVariableW( L"FINEWINE_CHROMIUM_FLAGS", flags, ARRAY_SIZE(flags) );
+-    if (!len || len >= ARRAY_SIZE(flags))
++    if (len >= ARRAY_SIZE(flags)) return;
++    if (!len && webview)
++    {
++        feature = webview_defaults( flags, &insert );
++        if (!flags[0] && !*feature) return;
++    }
++    else if (!len)
+     {
+@@ -1406,6 +1471,11 @@ void finewine_check_chromium(void)
+ 
+-    len = wcslen( command_lineW ) + wcslen( flags ) + 2;
++    len = wcslen( command_lineW ) + wcslen( feature ) + wcslen( flags ) + !!flags[0] + 1;
++    if (len > 0xffff / sizeof(WCHAR)) return;
+     if (!(line = RtlAllocateHeap( GetProcessHeap(), 0, len * sizeof(WCHAR) ))) return;
+-    swprintf( line, len, L"%s %s", command_lineW, flags );
+-    TRACE( "Chromium in this process: command line is now %s\n", debugstr_w(line) );
++    memcpy( line, command_lineW, (insert - command_lineW) * sizeof(WCHAR) );
++    wcscpy( line + (insert - command_lineW), feature );
++    wcscat( line, insert );
++    if (flags[0]) wcscat( line, L" " );
++    wcscat( line, flags );
++    TRACE( "Applied Chromium graphics switches (WebView2 %u)\n", webview );
+ 

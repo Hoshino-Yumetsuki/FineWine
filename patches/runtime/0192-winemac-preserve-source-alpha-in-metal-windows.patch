@@ -1,0 +1,452 @@
+winemac: preserve source alpha in Metal windows
+
+Generated-by: LLM
+
+A layered host showed black tips around a rounded GPU child. DXMT sets
+all layers opaque, and clearing that bit alone leaves a black background.
+The D3D11 source had zero-alpha corners; a native Metal test measured
+255 there and on a half-transparent edge with the old window policy.
+
+Pass AC_SRC_ALPHA from win32u to the driver. Only that request or DWM
+blur-behind overrides presentation. Keep the host's own layered image,
+apply constant opacity once, and restore the presenter's preference on
+reset. A remote context reads its host's mode on attachment and on change
+notifications, not on Present. No application list or switch is needed.
+Build win32u and winemac together.
+
+Tests: tests/winemac/run-metal-alpha.sh (corners 0, side 128, center 255;
+all 255 in opaque mode), and the local and cross-process D3D11 window
+checks in scripts/test-finewine-runtime.sh (live changes and recreation).
+
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 48c12df..4a67207 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2827,12 +2827,18 @@ BOOL WINAPI NtUserUpdateLayeredWindow( HWND hwnd, HDC hdc_dst, const POINT *pts_
+ 
+     TRACE( "window %p new_rects %s\n", hwnd, debugstr_window_rects( &new_rects ) );
+ 
++    /* ULW_ALPHA alone also covers constant opacity. Tell the driver when the
++     * source actually supplies per-pixel alpha, without changing the public flags. */
++    if ((flags & ULW_ALPHA) && blend && (blend->AlphaFormat & AC_SRC_ALPHA)) flags |= WINE_ULW_SRC_ALPHA;
++
+     surface = get_window_surface( hwnd, swp_flags, TRUE, &new_rects, &surface_rect );
+     apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, NULL );
+     if (!surface) return FALSE;
+ 
+     if (!hdc_src || surface == &dummy_surface || NtUserWindowFromDC( hdc_src ) == hwnd)
+     {
++        /* A position-only update does not replace the current layered image. */
++        if (!hdc_src && !(flags & (ULW_ALPHA | ULW_OPAQUE | ULW_COLORKEY))) flags |= WINE_ULW_KEEP_ALPHA;
+         user_driver->pUpdateLayeredWindow( hwnd, source_alpha, flags );
+         ret = TRUE;
+     }
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index de538e2..420e96f 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -26,6 +26,7 @@
+ #import <Metal/Metal.h>
+ #import <QuartzCore/QuartzCore.h>
+ #include <dlfcn.h>
++#include <notify.h>
+ #include <stdatomic.h>
+ 
+ #import "cocoa_window.h"
+@@ -266,15 +267,65 @@ static inline BOOL stage_manager_enabled(void)
+  * Windows would have composited (see macdrv_window_composite_alpha). DXMT declares every
+  * layer opaque; it cannot know. */
+ @interface WineMetalLayer : CAMetalLayer
+-@property (atomic) BOOL compositesAlpha;
++{
++    BOOL compositesAlpha, presenterTransparent;
++    CAContextID remoteID;
++    int alphaToken;
++}
++    - (void) applyWindowAlpha:(BOOL)composite;
++    - (void) followWindow:(void*)hwnd contextId:(CAContextID)contextId;
+ @end
+ 
+-@implementation WineMetalLayer
+-    @synthesize compositesAlpha;
++/* A context is shared with exactly one host. The notification carries no state:
++ * always read the current mode from the HWND in our own Wine server. */
++static NSString* metal_alpha_notification(CAContextID contextId)
++{
++    return [NSString stringWithFormat:@"finewine.metal.alpha.%u", contextId];
++}
+ 
++@implementation WineMetalLayer
++    /* The presenter may set opaque again on resize or a colour space change.
++     * Remember its preference so ending the override also works for Vulkan. */
+     - (void) setOpaque:(BOOL)opaque
+     {
+-        [super setOpaque:opaque && !self.compositesAlpha];
++        @synchronized(self)
++        {
++            presenterTransparent = !opaque;
++            [super setOpaque:opaque && !compositesAlpha];
++        }
++    }
++
++    - (void) applyWindowAlpha:(BOOL)composite
++    {
++        @synchronized(self)
++        {
++            CGColorRef color = CGColorGetConstantColor(composite ? kCGColorClear : kCGColorBlack);
++            if (compositesAlpha == composite && self.backgroundColor == color) return;
++            compositesAlpha = composite;
++            [CATransaction begin];
++            [CATransaction setDisableActions:YES];
++            self.backgroundColor = color;
++            [super setOpaque:!composite && !presenterTransparent];
++            [CATransaction commit];
++            TRACE("Metal layer %p composite %d opaque %d background alpha %g\n", self, composite,
++                  self.opaque, CGColorGetAlpha(self.backgroundColor));
++        }
++    }
++
++    /* Subscribe before sampling to cover a host changing mode during attachment.
++     * Both CAContext owners stop observing on the main thread before detaching. */
++    - (void) followWindow:(void*)hwnd contextId:(CAContextID)contextId
++    {
++        if (remoteID && alphaToken != NOTIFY_TOKEN_INVALID) notify_cancel(alphaToken);
++        remoteID = contextId;
++        if (!contextId) return;
++        if (notify_register_dispatch([metal_alpha_notification(contextId) UTF8String], &alphaToken,
++                                     dispatch_get_main_queue(), ^(int token) {
++            if (remoteID == contextId && token == alphaToken)
++                [self applyWindowAlpha:macdrv_remote_metal_alpha(hwnd)];
++        }) != NOTIFY_STATUS_OK)
++            alphaToken = NOTIFY_TOKEN_INVALID;
++        [self applyWindowAlpha:macdrv_remote_metal_alpha(hwnd)];
+     }
+ @end
+ 
+@@ -339,9 +390,12 @@ static inline BOOL stage_manager_enabled(void)
+ @property (nonatomic) BOOL shapeChangedSinceLastDraw;
+ @property (readonly, nonatomic) BOOL needsTransparency;
+     - (void) wine_updateRoundedCorners;
++    - (void) checkTransparency;
+ 
+ @property (nonatomic) BOOL usePerPixelAlpha;
++@property (nonatomic) BOOL sourceAlpha;
+ @property (nonatomic) BOOL compositesAlpha;
++@property (readonly, nonatomic) BOOL compositesMetalAlpha;
+ 
+ @property (nonatomic) BOOL commandDone;
+ 
+@@ -461,9 +515,10 @@ static NSString* finewine_inserted_text;
+         if (window.closing)
+             return;
+ 
+-        /* FineWine: the window surface sits behind the Metal view and has no alpha, so it
+-         * would show (white) wherever the swap chain's picture is transparent. */
+-        if (window.compositesAlpha && ([self hasMetalDescendant] || [self hasGLDescendant]))
++        /* Blur-only windows have an opaque backing surface. A layered host can
++         * instead supply its own alpha, shadow and border behind the GPU view. */
++        if (window.compositesAlpha && !window.sourceAlpha &&
++            ([_caLayerHosts count] || [self hasMetalDescendant] || [self hasGLDescendant]))
+         {
+             layer.contents = nil;
+             return;
+@@ -658,6 +713,8 @@ static NSString* finewine_inserted_text;
+     - (void) updateCompositesAlpha
+     {
+         [_metalView updateCompositesAlpha];
++        for (NSNumber* key in _caLayerHosts)
++            notify_post([metal_alpha_notification(key.unsignedIntValue) UTF8String]);
+         [self updateGLSurfaceOpacities];
+         for (WineContentView* view in [self subviews])
+         {
+@@ -677,7 +734,7 @@ static NSString* finewine_inserted_text;
+         [self addSubview:view positioned:NSWindowBelow relativeTo:nil];
+         _metalView = view;
+         macdrv_finewine_game_window_state_changed();  /* FineWine: runtime patch 0142 */
+-        if (((WineWindow*)self.window).compositesAlpha)
++        if (((WineWindow*)self.window).compositesMetalAlpha)
+         {
+             [view updateCompositesAlpha];
+             [[self.window contentView] setNeedsDisplay:YES];
+@@ -696,6 +753,7 @@ static NSString* finewine_inserted_text;
+         {
+             if (_remoteParent)
+             {
++                [(WineMetalLayer*)_metalView.layer followWindow:NULL contextId:0];
+                 macdrv_release_remote_layer(_remoteParent, _remoteContext.contextId);
+                 [_metalView.layer removeFromSuperlayer];
+                 _remoteContext.layer = nil;
+@@ -715,6 +773,7 @@ static NSString* finewine_inserted_text;
+             CALayer *root = [CALayer layer];
+             root.anchorPoint = CGPointZero;
+             root.frame = self.frame;
++            [(WineMetalLayer*)_metalView.layer followWindow:parent contextId:context.contextId];
+             [root addSublayer:_metalView.layer];
+             context.layer = root;
+             macdrv_create_remote_layer(parent, context.contextId);
+@@ -752,6 +811,9 @@ static NSString* finewine_inserted_text;
+ 
+         [self.layer addSublayer:host];
+         [_caLayerHosts setObject:host forKey:@(contextId)];
++        /* The host could have changed mode between export and this message. */
++        notify_post([metal_alpha_notification(contextId) UTF8String]);
++        if (((WineWindow*)self.window).compositesAlpha) [self setNeedsDisplay:YES];
+ 
+         [(WineWindow*)self.window windowDidDrawContent];
+     }
+@@ -761,6 +823,7 @@ static NSString* finewine_inserted_text;
+         NSNumber* key = @(contextId);
+         [[_caLayerHosts objectForKey:key] removeFromSuperlayer];
+         [_caLayerHosts removeObjectForKey:key];
++        if (((WineWindow*)self.window).compositesAlpha) [self setNeedsDisplay:YES];
+     }
+ 
+     - (void) setLayerRetinaProperties:(BOOL)mode
+@@ -1045,7 +1108,7 @@ static NSString* finewine_inserted_text;
+         layer.device = _device;
+         layer.framebufferOnly = YES;
+         layer.magnificationFilter = kCAFilterNearest;
+-        layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
++        [layer applyWindowAlpha:NO];
+         layer.contentsScale = retina_on ? 2.0 : 1.0;
+         /* FineWine: a new layer starts with Metal's overlay as the user last left it. */
+         if (@available(macOS 13.0, *))
+@@ -1059,19 +1122,14 @@ static NSString* finewine_inserted_text;
+ 
+     - (BOOL) isOpaque
+     {
+-        return !((WineWindow*)self.window).compositesAlpha;
++        return !((WineWindow*)self.window).compositesMetalAlpha;
+     }
+ 
+-    /* FineWine: see macdrv_window_composite_alpha. */
+     - (void) updateCompositesAlpha
+     {
+-        BOOL compositesAlpha = ((WineWindow*)self.window).compositesAlpha;
+         WineMetalLayer* layer = (WineMetalLayer*)self.layer;
+-
+-        if (![layer isKindOfClass:[WineMetalLayer class]]) return;
+-        layer.compositesAlpha = compositesAlpha;
+-        layer.backgroundColor = CGColorGetConstantColor(compositesAlpha ? kCGColorClear : kCGColorBlack);
+-        layer.opaque = !compositesAlpha;
++        if ([layer isKindOfClass:[WineMetalLayer class]])
++            [layer applyWindowAlpha:((WineWindow*)self.window).compositesMetalAlpha];
+     }
+ 
+     /* The view is made before it is in its window, which is where the answer comes from. */
+@@ -1079,7 +1137,7 @@ static NSString* finewine_inserted_text;
+     {
+         [super viewDidMoveToWindow];
+         [self updateCompositesAlpha];
+-        if (((WineWindow*)self.window).compositesAlpha)
++        if (((WineWindow*)self.window).compositesMetalAlpha)
+         {
+             [[self.window contentView] setNeedsDisplay:YES];
+             [(WineWindow*)self.window checkTransparency];
+@@ -1106,10 +1164,15 @@ static NSString* finewine_inserted_text;
+     @synthesize disabled, noForeground, preventsAppActivation, floating, fullscreen, fakingClose, closing, latentParentWindow, hwnd, queue;
+     @synthesize drawnSinceShown;
+     @synthesize shapeChangedSinceLastDraw;
+-    @synthesize usePerPixelAlpha, compositesAlpha;
++    @synthesize usePerPixelAlpha, sourceAlpha, compositesAlpha;
+     @synthesize commandDone;
+     @synthesize contentViewMaskLayer;
+ 
++    - (BOOL) compositesMetalAlpha
++    {
++        return self.compositesAlpha || self.sourceAlpha;
++    }
++
+     + (WineWindow*) createWindowWithFeatures:(const struct macdrv_window_features*)wf
+                                  windowFrame:(NSRect)window_frame
+                                         hwnd:(void*)hwnd
+@@ -3975,12 +4038,17 @@ void macdrv_window_composite_alpha(WineWindow *window, bool composite_alpha)
+ /***********************************************************************
+  *              macdrv_window_use_per_pixel_alpha
+  */
+-void macdrv_window_use_per_pixel_alpha(WineWindow *window, bool use_per_pixel_alpha)
++void macdrv_window_use_per_pixel_alpha(WineWindow *window, bool use_per_pixel_alpha, bool source_alpha)
+ {
+ @autoreleasepool
+ {
+     OnMainThread(^{
+         window.usePerPixelAlpha = use_per_pixel_alpha;
++        if (window.sourceAlpha != source_alpha)
++        {
++            window.sourceAlpha = source_alpha;
++            [(WineContentView*)window.contentView updateCompositesAlpha];
++        }
+         [window wine_updateRoundedCorners];
+         [window checkTransparency];
+     });
+@@ -4327,7 +4395,7 @@ void macdrv_view_release_metal_view(WineMetalView *view)
+ {
+     void* hwnd;
+     id<MTLDevice> device;
+-    CAMetalLayer* offscreen_layer;
++    WineMetalLayer* offscreen_layer;
+     CAContext* remote_context;
+     CAContextID context_id;
+ }
+@@ -4350,7 +4418,7 @@ void macdrv_view_release_metal_view(WineMetalView *view)
+         return nil;
+     }
+ 
+-    offscreen_layer = [[CAMetalLayer alloc] init];
++    offscreen_layer = [[WineMetalLayer alloc] init];
+     if (!offscreen_layer)
+     {
+         macdrv_release_metal_device(device);
+@@ -4362,7 +4430,6 @@ void macdrv_view_release_metal_view(WineMetalView *view)
+     offscreen_layer.device = (id<MTLDevice>)device;
+     offscreen_layer.framebufferOnly = YES;
+     offscreen_layer.magnificationFilter = kCAFilterNearest;
+-    offscreen_layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+     offscreen_layer.contentsScale = retina_on ? 2.0 : 1.0;
+     [offscreen_layer setBounds:cgrect_mac_from_win(bounds)];
+     [offscreen_layer setAnchorPoint:CGPointMake(0, 0)];
+@@ -4372,8 +4439,9 @@ void macdrv_view_release_metal_view(WineMetalView *view)
+     OnMainThread(^{
+         remote_context = [[CAContext contextWithCGSConnection:CGSMainConnectionID()
+                                                       options:[NSDictionary dictionary]] retain];
+-        [remote_context setLayer:offscreen_layer];
+         context_id = [remote_context contextId];
++        if (context_id) [offscreen_layer followWindow:hwnd contextId:context_id];
++        [remote_context setLayer:offscreen_layer];
+     });
+ 
+     if (!remote_context || !context_id)
+@@ -4395,10 +4463,11 @@ void macdrv_view_release_metal_view(WineMetalView *view)
+ {
+     if (context_id) macdrv_release_remote_layer(hwnd, context_id);
+     CAContext *context = remote_context;
+-    CAMetalLayer *layer = offscreen_layer;
++    WineMetalLayer *layer = offscreen_layer;
+     id<MTLDevice> dev = device;
+ 
+     OnMainThreadAsync(^{
++        [layer followWindow:NULL contextId:0];
+         [context setLayer:nil];
+         [context release];
+         [layer release];
+diff --git a/dlls/winemac.drv/macdrv.h b/dlls/winemac.drv/macdrv.h
+index 8c0d37c..0c429eb 100644
+--- a/dlls/winemac.drv/macdrv.h
++++ b/dlls/winemac.drv/macdrv.h
+@@ -257,8 +257,9 @@ struct macdrv_win_data
+     unsigned int        shaped : 1;             /* is window using a custom region shape? */
+     unsigned int        layered : 1;            /* is window layered and with valid attributes? */
+     unsigned int        ulw_layered : 1;        /* has UpdateLayeredWindow() been called for window? */
+-    unsigned int        per_pixel_alpha : 1;    /* is window using per-pixel alpha? */
+-    unsigned int        composite_alpha : 1;    /* FineWine: does the window server composite its Metal alpha? */
++    unsigned int        per_pixel_alpha : 1;    /* using a layered backing image */
++    unsigned int        source_alpha : 1;       /* ULW_ALPHA with AC_SRC_ALPHA, not constant opacity */
++    unsigned int        composite_alpha : 1;    /* DWM blur-behind request */
+     unsigned int        minimized : 1;          /* is window minimized? */
+     unsigned int        fullscreen : 1;         /* is the window visible rect fullscreen? (unrelated to native AppKit/Cocoa fullscreen) */
+     unsigned int        menu_bar_known : 1;     /* FineWine: has its Cocoa window been given its menu bar? */
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 8dfe849..65f6a34 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -574,7 +574,7 @@ extern int macdrv_draw_control(unsigned int kind, unsigned int state, unsigned i
+                                unsigned int scale, void *bits);
+ extern void macdrv_set_window_shape(WineWindow *window, const CGRect *rects, int count);
+ extern void macdrv_set_window_alpha(WineWindow *window, CGFloat alpha);
+-extern void macdrv_window_use_per_pixel_alpha(WineWindow *window, bool use_per_pixel_alpha);
++extern void macdrv_window_use_per_pixel_alpha(WineWindow *window, bool use_per_pixel_alpha, bool source_alpha);
+ extern void macdrv_window_composite_alpha(WineWindow *window, bool composite_alpha);
+ extern void macdrv_set_window_mask(WineWindow *window, CGRect rect);
+ extern void macdrv_give_cocoa_window_focus(WineWindow *window, bool activate);
+@@ -583,6 +583,7 @@ extern WineContentView *macdrv_create_view(CGRect rect);
+ extern void macdrv_dispose_view(WineContentView *view);
+ extern void macdrv_set_view_frame(WineContentView *view, CGRect rect);
+ extern void macdrv_set_remote_parent(WineContentView *view, void *parent, bool visible);
++extern bool macdrv_remote_metal_alpha(void *hwnd);
+ extern void macdrv_set_view_superview(WineContentView *view, WineContentView *parent, WineWindow *window, WineContentView *prev, WineContentView *next);
+ extern void macdrv_set_view_hidden(WineContentView *view, bool hidden);
+ extern void macdrv_add_view_opengl_context(WineContentView *view, WineOpenGLContext *context);
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 5d56a05..a865e89 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -335,12 +335,17 @@ static void sync_window_region(struct macdrv_win_data *data, HRGN win_region)
+ }
+ 
+ 
++/* The rendering process cannot inspect the host's WineWindow. Publish only
++ * changes of alpha mode, not a property write on every layered update. */
++static const WCHAR source_alpha_prop[] = {'_','_','w','i','n','e','_','m','a','c','_','s','r','c','_','a','l','p','h','a',0};
++
+ /***********************************************************************
+  *              sync_window_opacity
+  */
+ static void sync_window_opacity(struct macdrv_win_data *data, BYTE alpha,
+                                 BOOL per_pixel_alpha, DWORD flags)
+ {
++    BOOL source_alpha = per_pixel_alpha && (flags & WINE_ULW_SRC_ALPHA);
+     CGFloat opacity = 1.0;
+ 
+     if (flags & LWA_ALPHA) opacity = alpha / 255.0;
+@@ -348,10 +353,21 @@ static void sync_window_opacity(struct macdrv_win_data *data, BYTE alpha,
+     TRACE("setting window %p/%p alpha to %g\n", data->hwnd, data->cocoa_window, opacity);
+     macdrv_set_window_alpha(data->cocoa_window, opacity);
+ 
+-    if (!data->per_pixel_alpha != !per_pixel_alpha)
++    if (data->per_pixel_alpha != !!per_pixel_alpha || data->source_alpha != source_alpha)
+     {
+-        TRACE("setting window %p/%p per-pixel-alpha to %d\n", data->hwnd, data->cocoa_window, per_pixel_alpha);
+-        macdrv_window_use_per_pixel_alpha(data->cocoa_window, per_pixel_alpha);
++        TRACE("setting window %p/%p per-pixel-alpha to %d, source alpha %d\n",
++              data->hwnd, data->cocoa_window, per_pixel_alpha, source_alpha);
++        if (data->source_alpha != source_alpha)
++        {
++            if (source_alpha)
++            {
++                if (!NtUserSetProp(data->hwnd, source_alpha_prop, ULongToHandle(1)))
++                    WARN("could not publish source alpha for window %p\n", data->hwnd);
++            }
++            else NtUserRemoveProp(data->hwnd, source_alpha_prop);
++            data->source_alpha = source_alpha;
++        }
++        macdrv_window_use_per_pixel_alpha(data->cocoa_window, per_pixel_alpha, source_alpha);
+         data->per_pixel_alpha = per_pixel_alpha;
+     }
+ }
+@@ -373,6 +389,13 @@ static BOOL window_composites_alpha(HWND hwnd)
+ }
+ 
+ 
++/* Mirror the local WineWindow policy for a Metal layer with no NSWindow. */
++bool macdrv_remote_metal_alpha(void *hwnd)
++{
++    return NtUserGetProp(hwnd, source_alpha_prop) || window_composites_alpha(hwnd);
++}
++
++
+ /***********************************************************************
+  *              sync_window_composite_alpha
+  */
+@@ -1742,7 +1765,8 @@ void macdrv_UpdateLayeredWindow(HWND hwnd, BYTE alpha, UINT flags)
+             show_window(data);
+ 
+         /* The ULW flags are a superset of the LWA flags. */
+-        sync_window_opacity(data, alpha, TRUE, flags);
++        if (!data->per_pixel_alpha || !(flags & WINE_ULW_KEEP_ALPHA))
++            sync_window_opacity(data, alpha, TRUE, flags);
+         release_win_data(data);
+     }
+ }
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+index 7dfd79c..9f70c2b 100644
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -370,6 +370,8 @@ struct gdi_device_manager
+ #define WINE_DM_UNSUPPORTED 0x80000000
+ #define WINE_SWP_FULLSCREEN 0x80000000
+ #define WINE_SWP_RESIZABLE  0x40000000
++#define WINE_ULW_SRC_ALPHA  0x80000000 /* pUpdateLayeredWindow: the source uses AC_SRC_ALPHA */
++#define WINE_ULW_KEEP_ALPHA 0x40000000 /* no new source or blend mode */
+ 
+ struct vulkan_driver_funcs;
+ struct opengl_driver_funcs;

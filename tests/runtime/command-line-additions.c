@@ -20,7 +20,7 @@ static int run(const WCHAR *exe, BOOL with_app_name)
     si.hStdOutput = wr;
     si.hStdError = wr;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    swprintf(cmd, ARRAYSIZE(cmd), L"\"%ls\" child", exe);
+    swprintf(cmd, ARRAYSIZE(cmd), L"\"%ls\" child --embedded-browser-webview=1", exe);
     if (!CreateProcessW(with_app_name ? exe : NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi))
     {
         CloseHandle(rd);
@@ -35,7 +35,8 @@ static int run(const WCHAR *exe, BOOL with_app_name)
     CloseHandle(pi.hThread);
     CloseHandle(rd);
     MultiByteToWideChar(CP_UTF8, 0, buf, -1, out, ARRAYSIZE(out));
-    if (!wcsstr(out, L" child") || wcsstr(out, L"--disable_direct_composition") ||
+    if (!wcsstr(out, L" child --embedded-browser-webview=1") || wcsstr(out, L"--disable-features=") ||
+        wcsstr(out, L"--disable_direct_composition") ||
         wcsstr(out, L"--in-process-gpu") || wcsstr(out, L"--disable-direct-composition")) return -1;
     return wcsstr(out, L"--no-sandbox") != NULL;
 }
