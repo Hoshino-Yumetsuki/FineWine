@@ -1521,6 +1521,11 @@ input-method ones:
   earlier GDI directory scan so the external fonts stay registered for DirectWrite.
   `tests/runtime/cjk.c` enumerates the folder and reads the font headers through Win32.
   See [note 26](../docs/project-information/26-chinese-japanese-and-korean-text.md).
+- `0194-winemac-defer-pending-opengl-updates-to-the-render-thread.patch`: a minimized
+  window could keep downloading but stop responding to the Dock. In `viewWillDraw`,
+  mark pending GL contexts for the render thread instead of attaching a drawable
+  during an AppKit redraw. `tests/winemac/run-pending-gl.sh` checks both bound and
+  latent contexts. See [note 64](../docs/project-information/64-embedded-browser-presentation.md).
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:

@@ -109,3 +109,34 @@ mode on KosmicKrisp. Both kept presenting as the host switched alpha modes.
 The Metal background alpha changed from 0 to 1 to 0, and the presenter’s
 non-opaque choice survived. These were layer-state checks, not measurements
 of the final Vulkan pixel values or a test of foreign child HWND support.
+
+## An unresponsive window during restore (2026-12-25)
+
+A download made a separate host-side problem easier to reproduce. With the
+installed runtime through 0191 and MSync enabled, the launcher minimized but
+would not come back on a macOS reopen request. Files kept changing and the
+host and browser HWNDs answered `WM_NULL`. Neither proved that AppKit was
+processing events. The top-level window stayed iconic at `(-32000,-32000)`.
+
+A sample of the host showed `WineContentView.viewWillDraw` eagerly updating a
+pending OpenGL context. For an attached context, `macdrv_update_opengl_context`
+called `OnMainThread` from the main thread and waited for its own run loop.
+Running the request inline failed on the second restore: AppKit was attaching
+a latent view in `CGLSetSurface` while the WineD3D command thread resized the
+backing surface in `CGLSetParameter`. Both were stuck in the OpenGL renderer.
+The WebView2 Metal layer was not the blocked thread.
+
+Patch 0194 promotes pending contexts to the active list and sets `needsUpdate`.
+The existing make-current or flush path consumes it on the GL thread, just as
+for an already visible view. AppKit work still goes to the main thread. No
+change to the global dispatch helper, download code or browser flags is needed.
+
+`tests/winemac/run-pending-gl.sh <patched Wine tree>` exercises the driver’s
+redraw and flush methods with stand-in contexts. It fails on the original
+synchronous call and checks that both kinds of pending context are handled
+on the next flush. For an end-to-end check, resume a download in a disposable
+prefix, use the page's minimize button, then activate and reopen the macOS
+application. Check that writes continue while minimized, the native page
+reappears, the host and browser respond, and the pause button stops writes.
+Five cycles passed on 0191 with just this change and four on the signed
+runtime through 0194, with a pause at the end of each run.

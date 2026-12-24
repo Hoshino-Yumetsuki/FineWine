@@ -1,0 +1,40 @@
+winemac: defer pending OpenGL updates to the render thread
+
+Generated-by: LLM
+
+A layered launcher kept downloading but stopped responding to the Dock
+when minimized. A sample showed AppKit's main thread in viewWillDraw ->
+macdrv_update_opengl_context -> OnMainThread, waiting for its own run
+loop. Running the request inline did not fix the other path: a second
+sample showed AppKit attaching the latent view in CGLSetSurface while
+WineD3D was resizing the backing surface in CGLSetParameter. Both were
+stuck in the OpenGL renderer.
+
+Promote pending contexts and flag them for update, as for a visible
+view. The existing make-current and flush paths consume that flag on
+the GL thread and marshal AppKit operations to the main thread as usual.
+No new lock, polling, timeout or application switch.
+
+Test: tests/winemac/run-pending-gl.sh on the patched Wine tree. Also
+minimize a layered window during a download, restore it from the Dock,
+check the native window reappears and pause the download from the page.
+
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 420e96f..f1d5f9d 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -566,11 +566,11 @@ - (void) viewWillDraw
+
+         [super viewWillDraw];
+
++        /* As for an already visible view, let the GL thread consume the update
++         * when making the context current or flushing. Updating here can wait
++         * on this same run loop, or attach a drawable while it is resized. */
+         for (WineOpenGLContext* context in pendingGlContexts)
+-        {
+             context.needsUpdate = TRUE;
+-            macdrv_update_opengl_context(context);
+-        }
+         [glContexts addObjectsFromArray:pendingGlContexts];
+         [pendingGlContexts removeAllObjects];
+     }
