@@ -2642,6 +2642,8 @@ Each patch says how it was checked; all four are FineWine's own.
   timing. Run `tests/runtime/d3d12-timestamps.c` with no argument and with `--many`
   (40 simultaneous heaps and writes in the first, middle and last). This allocation
   test does not create a swapchain or require a particular MetalFX setting.
+  `tests/runtime/d3d12-timestamp-heaps.c` only creates heaps, of a given size and number
+  (40 of 8192 by default), and says how many were made.
 - `0072`: drain autoreleased temporaries per archive chunk. Retained archives, index
   ownership and eviction order are unchanged. Check `pipeline-archive.m` across restarts.
 - `0073`: return idle upload BOs to the front. After a large burst the four-BO loop
