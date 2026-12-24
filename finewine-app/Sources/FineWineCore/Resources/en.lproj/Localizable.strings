@@ -132,6 +132,8 @@
 "settings.login_item" = "Open FineWine at login";
 "settings.shortcuts_row" = "Shortcut apps";
 "settings.prefixes_logs_row" = "Prefixes and logs";
+"settings.log_limit_label" = "Launch log limit";
+"settings.log_limit_desc" = "Past this size, a log keeps its beginning and its newest output.";
 
 /* Prefix Context Menu */
 "context.run_installer" = "Run Installer…";

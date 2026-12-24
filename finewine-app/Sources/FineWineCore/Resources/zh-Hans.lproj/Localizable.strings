@@ -120,6 +120,8 @@
 "settings.login_item" = "登录时自动打开 FineWine";
 "settings.shortcuts_row" = "快捷应用目录";
 "settings.prefixes_logs_row" = "容器与日志目录";
+"settings.log_limit_label" = "运行日志大小上限";
+"settings.log_limit_desc" = "超过此大小后，日志只保留开头和最新的输出。";
 
 /* Prefix Context Menu */
 "context.run_installer" = "运行安装程序…";

@@ -120,6 +120,8 @@
 "settings.login_item" = "ログイン時に FineWine を開く";
 "settings.shortcuts_row" = "ショートカットアプリ";
 "settings.prefixes_logs_row" = "プレフィックスとログ";
+"settings.log_limit_label" = "起動ログの上限";
+"settings.log_limit_desc" = "このサイズを超えたログは、先頭と最新の出力だけを残します。";
 
 /* Prefix Context Menu */
 "context.run_installer" = "インストーラーを実行…";

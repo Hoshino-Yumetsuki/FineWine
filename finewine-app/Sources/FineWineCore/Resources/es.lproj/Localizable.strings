@@ -132,6 +132,8 @@
 "settings.login_item" = "Abrir FineWine al iniciar sesión";
 "settings.shortcuts_row" = "Apps de acceso directo";
 "settings.prefixes_logs_row" = "Prefijos y registros";
+"settings.log_limit_label" = "Límite de cada registro de arranque";
+"settings.log_limit_desc" = "Al superar este tamaño, un registro conserva su principio y la salida más reciente.";
 
 /* Menú contextual del prefijo */
 "context.run_installer" = "Ejecutar instalador…";

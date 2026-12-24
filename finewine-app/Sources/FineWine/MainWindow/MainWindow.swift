@@ -702,7 +702,7 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
     /// The strings of the settings in it, which the search looks through.
     private var keys: [String] {
         switch self {
-        case .general: return ["app.show_in_finder", "settings.currently_opens_with", "settings.general_card", "settings.language_card", "settings.language_label", "settings.login_item", "settings.open_with_finewine_desc", "settings.open_with_finewine_title", "settings.prefixes_logs_row", "settings.shortcuts_row", "settings.status_card", "settings.status_toggle_desc", "settings.status_toggle_title", "settings.when_opened_desc", "settings.when_opened_label", "settings.win_files_card", "settings.win_files_footnote"]
+        case .general: return ["app.show_in_finder", "settings.currently_opens_with", "settings.general_card", "settings.language_card", "settings.language_label", "settings.log_limit_desc", "settings.log_limit_label", "settings.login_item", "settings.open_with_finewine_desc", "settings.open_with_finewine_title", "settings.prefixes_logs_row", "settings.shortcuts_row", "settings.status_card", "settings.status_toggle_desc", "settings.status_toggle_title", "settings.when_opened_desc", "settings.when_opened_label", "settings.win_files_card", "settings.win_files_footnote"]
         case .appearance: return ["config.appearance_card", "settings.accent_color", "settings.appearance_footnote", "settings.icon_style", "settings.icon_style_color", "settings.icon_style_desc", "settings.icon_style_monochrome", "settings.appearance_preview"]
         case .runtimes: return ["dialog.choose_runtime_folder", "main.add_runtime_btn", "runtime_regen.action_btn", "settings.no_runtimes", "settings.runtimes_card", "settings.runtimes_footnote"]
         case .updates: return ["update.automatic_desc", "update.automatic_title", "update.card", "update.card_footnote", "update.channel_beta", "update.channel_detail", "update.channel_label", "update.channel_nightly", "update.channel_release", "update.check_now", "update.checking", "update.current_build", "update.downloading_title", "update.installing_title", "update.last_checked", "update.never_checked", "update.status_available", "update.view"]
@@ -871,6 +871,7 @@ struct SettingsView: View {
                             Row(label: l10n.tr("settings.prefixes_logs_row"), detail: model.service.paths.root.path) {
                                 Button(l10n.tr("app.show_in_finder")) { reveal(model.service.paths.root) }.fwButton()
                             }
+                            LaunchLogLimitRow()
                         }
                         Card(title: l10n.tr("settings.status_card"), symbol: "hourglass") {
                             Toggle(isOn: Binding(get: { model.showsStatusWindow }, set: { model.showsStatusWindow = $0 })) {

@@ -60,8 +60,10 @@ public struct SystemProcessRunner: ProcessRunning {
         if let logFile {
             try FileManager.default.createDirectory(at: logFile.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
-            FileManager.default.createFile(atPath: logFile.path, contents: nil)
-            handle = try FileHandle(forWritingTo: logFile)
+            // Appending, so that `LaunchLogLimit` can shorten the log while programs write to it.
+            let fd = open(logFile.path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0o644)
+            guard fd >= 0 else { throw FineWineError(tr("error.step_failed", logFile.lastPathComponent, Int(errno))) }
+            handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             if !plan.notes.isEmpty { try? handle?.write(contentsOf: Data((plan.notes.joined(separator: "\n") + "\n").utf8)) }
         }
         process.standardOutput = handle ?? FileHandle.nullDevice

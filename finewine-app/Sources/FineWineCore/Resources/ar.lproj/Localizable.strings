@@ -119,6 +119,8 @@
 "settings.login_item" = "فتح FineWine عند تسجيل الدخول";
 "settings.shortcuts_row" = "تطبيقات الاختصارات";
 "settings.prefixes_logs_row" = "الحاويات والسجلات";
+"settings.log_limit_label" = "الحد الأقصى لسجل التشغيل";
+"settings.log_limit_desc" = "عند تجاوز هذا الحجم، يحتفظ السجل ببدايته وبأحدث مخرجاته.";
 
 /* Prefix Context Menu */
 "context.run_installer" = "تشغيل المثبت…";
