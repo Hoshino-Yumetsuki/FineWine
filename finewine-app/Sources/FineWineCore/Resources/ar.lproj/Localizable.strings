@@ -496,8 +496,8 @@
 "d3d12backend.vkd3d_proton" = "vkd3d-proton";
 "d3d12backend.vkd3d_desc" = "Direct3D 12 من Wine. الخيار الافتراضي مع MoltenVK.";
 "d3d12backend.vkd3d_proton_desc" = "Direct3D 12 من Proton، للألعاب الأحدث التي لا يستطيع vkd3d من Wine تشغيلها (قد تقول اللعبة إن وحدة معالجة الرسوميات لا تدعم Shader Model 6.5 أو resource binding tier 3). لبرامج 64-بت؛ أما برامج 32-بت فتبقى على vkd3d من Wine. جديد: إن ظهرت لعبة بشكل خاطئ أو لم تبدأ أصلاً فاختر الخيار الآخر.";
-"backend.scope_note" = "يحدد طريقة رسم Direct3D 10 و11. لـ Direct3D 9 والإصدارات الأقدم إعداد منفصل. يستخدم Direct3D 12 وVulkan برنامج تشغيل Vulkan الخاص بالبادئة.";
-"steamsettings.graphics_runtime_note" = "يجب أن توفر بيئة تشغيل اللعبة الواجهة الخلفية المختارة لـ Direct3D 10/11. وجود DXVK لـ Direct3D 9 فقط لا يتيح خيار DXVK هنا. الخيارات غير المتاحة لا تغيّر إعدادات البادئة.";
+"backend.scope_note" = "يحدد طريقة رسم Direct3D 10 و11. لـ Direct3D 9 والإصدارات الأقدم إعداد منفصل. يستخدم Direct3D 12 وVulkan برنامج تشغيل Vulkan الخاص بالحاوية.";
+"steamsettings.graphics_runtime_note" = "يجب أن توفر بيئة تشغيل اللعبة الواجهة الخلفية المختارة لـ Direct3D 10/11. وجود DXVK لـ Direct3D 9 فقط لا يتيح خيار DXVK هنا. الخيارات غير المتاحة لا تغيّر إعدادات الحاوية.";
 
 /* Full Screen Modes */
 "fullscreen.space" = "ملء الشاشة (مساحة عمل منفصلة)";
@@ -1161,7 +1161,7 @@
 "runtime_move.action_button" = "نقل بيئة التشغيل";
 "dialog.err_runtime_move" = "تعذّر نقل بيئة التشغيل";
 "shaderoverlay.card" = "مؤشر تجميع المظللات";
-"shaderoverlay.footnote" = "يظهر في نافذة لعبة FineWine أثناء تجميعها للمظللات. يعدّ الوضع المفصّل خطوط المعالجة (Pipelines) الكاملة حيث يبلغ عنها برنامج تشغيل الرسوميات (KosmicKrisp): المبنية، وفي الثانية، ومن ذاكرة المظللات المؤقتة، وقيد البناء. يسري على الألعاب قيد التشغيل فورًا.";
+"shaderoverlay.footnote" = "تظهر هذه الملاحظة في نافذة لعبة FineWine أثناء تجميع المظللات. يحصي الوضع المفصّل خطوط المعالجة (Pipelines) الكاملة التي يبلّغ عنها برنامج تشغيل الرسوميات (KosmicKrisp)، فيبيّن ما تم بناؤه ومعدل ذلك في الثانية، وما أُخذ من ذاكرة التخزين المؤقت للمظللات، وما لا يزال قيد البناء. ويسري ذلك فورًا على الألعاب قيد التشغيل.";
 "shaderoverlay.scope" = "هذا الاختيار واحد لكل الحاويات، وفي نافذة > Metal HUD.";
 "shaderoverlay.show" = "إظهار المؤشر";
 "shaderoverlay.detail" = "التفاصيل";
@@ -1188,7 +1188,7 @@
 "macfolder.notify_drive_body_here" = "يمنع macOS وصول FineWine إلى القرص “%@”. اسمح لـ FineWine بالوصول إلى وحدات التخزين القابلة للإزالة أو وحدات تخزين الشبكة في الخصوصية والأمن > الملفات والمجلدات.";
 "macfolder.notify_drive_body_other" = "بدأ اللعبةَ تطبيقٌ آخر، مثل Steam، يمنع macOS وصوله إلى القرص “%@”. اسمح لذلك التطبيق في الخصوصية والأمن > الملفات والمجلدات.";
 "config.folders_card" = "مجلدات Windows";
-"config.folders_footnote" = "تحتفظ كل حاوية بمجلد المستندات الخاص بها، فتبقى إعدادات الألعاب وملفات حفظها مع الحاوية وتظهر في ملفات الألعاب. يُربط مجلد التنزيلات بمجلد الـ Mac ما لم تحتفظ به هنا؛ وعندها لا يسأل macOS قبل أن يستخدمه برنامج.";
+"config.folders_footnote" = "تحتفظ كل حاوية بمجلد المستندات الخاص بها، فتبقى إعدادات الألعاب وملفات حفظها مع الحاوية وتظهر في ملفات الألعاب. يُربط مجلد التنزيلات بمجلد الـ Mac ما لم تحتفظ به هنا؛ وعندها لا يسأل macOS قبل أن يستخدمه البرنامج.";
 "config.folder_keep_title" = "إبقاء %@ داخل هذه الحاوية";
 "config.folder_keep_desc" = "تحصل البرامج على مجلد %@ خاص بها بدلًا من مجلدك. إيقاف هذا الخيار يعيد ربطه بمجلدك، عندما يكون مجلد الحاوية فارغًا.";
 "gamefiles.root_documents" = "المستندات";
@@ -1319,7 +1319,7 @@
 "crossover.err_invalid_app" = "اختر تطبيق CrossOver معدّلًا صالحًا.";
 "crossover.err_no_steam" = "Steam غير مثبّت لهذا المستخدم.";
 "crossover.err_copy_runner" = "تعذّر نسخ مشغّل CrossOver (الحالة %d).";
-"settings.appearance_footnote" = "يغيّر صبغة الزجاج والأزرار البارزة في FineWine. لا يغيّر لون التمييز في macOS.";
+"settings.appearance_footnote" = "يغيّر صبغة الزجاج والأزرار البارزة في FineWine.لكنه لا يغيّر لون التمييز في macOS.";
 "settings.accent_color" = "لون التمييز";
 "settings.appearance_preview" = "معاينة";
 "settings.icon_style" = "أيقونات الإعدادات";
@@ -1368,7 +1368,7 @@
 "nsis.missing_data" = "يشير المثبّت إلى بيانات غير موجودة.";
 "nsis.decompressor" = "تعذّر بدء أداة فك الضغط.";
 "nsis.damaged" = "بيانات المثبّت تالفة أو مضغوطة بطريقة لا يعرفها FineWine.";
-"nsis.lzma_library" = "هذا المثبّت مضغوط باستخدام LZMA، وتعذّر تحميل مكتبة LZMA على هذا الـ Mac.";
+"nsis.lzma_library" = "هذا المثبّت مضغوط باستخدام LZMA، وتعذّر تحميل مكتبة LZMA الخاصة بهذا الـ Mac.";
 "nsis.lzma_start" = "تعذّر بدء أداة فك ضغط LZMA.";
 "nsis.lzma_damaged" = "بيانات LZMA في المثبّت تالفة.";
 "nsis.header_too_short" = "ترويسة المثبّت قصيرة جدًا.";
@@ -1391,18 +1391,18 @@
 
 /* Diagnostics: hang snapshot (HangSnapshot) */
 "config.hang_card" = "برنامج لا يستجيب";
-"config.hang_desc" = "عندما تتوقف لعبة أو برنامج عن الاستجابة، التقط لقطة التجمّد قبل فرض إنهائه. يوقف FineWine كل خيط من خيوطه لحظة واحدة، 20 مرة، ليرى الشيفرة التي يشغّلها ومن استدعاها، ويضيف عيّنة macOS قصيرة. يبقى البرنامج قيد التشغيل.";
-"config.hang_footnote" = "تُحفظ في سجلات هذه البادئة وتظهر في Finder؛ ويضيف جمع السجلات أحدث لقطتين. تذكر اللقطة ملفات البرنامج وعناوين الشيفرة التي كان عندها فقط، ولا شيء من مستنداتك.";
+"config.hang_desc" = "عندما تتوقف لعبة أو برنامج عن الاستجابة، التقط لقطة التجمّد قبل فرض إنهائه. يوقف FineWine كل خيط من خيوطه للحظة 20 مرة ليرى الشيفرة التي يشغّلها ومن استدعاها، ويضيف عيّنة macOS قصيرة. يبقى البرنامج قيد التشغيل.";
+"config.hang_footnote" = "تُحفظ في سجلات هذه الحاوية وتظهر في فايندر؛ ويضيف جمع السجلات أحدث لقطتين. تتضمن اللقطة ملفات البرنامج وعناوين الشيفرة التي كان عندها فقط، ولا تحتوي على شيء من مستنداتك.";
 "config.hang_capture" = "التقاط لقطة التجمّد";
 "config.hang_show" = "عرض اللقطات";
-"config.hang_not_running" = "لا شيء يعمل في هذه البادئة. التقط اللقطة والبرنامج المتجمّد ما زال مفتوحًا.";
-"config.hang_runtime_lacks" = "بيئة التشغيل “%@” لا تتضمن أداة لقطة التجمّد. بيئة تشغيل FineWine أحدث تتضمنها.";
-"config.hang_no_runtime" = "ليست لهذه البادئة بيئة تشغيل.";
+"config.hang_not_running" = "لا شيء يعمل في هذه الحاوية. التقط اللقطة والبرنامج المتجمّد ما زال مفتوحًا.";
+"config.hang_runtime_lacks" = "لا تتضمن بيئة التشغيل “%@” أداة لقطة التجمّد. وهي متوفرة في إصدار أحدث من بيئة تشغيل FineWine.";
+"config.hang_no_runtime" = "لا تحتوي هذه الحاوية على بيئة تشغيل.";
 "context.capture_hang_snapshot" = "التقاط لقطة التجمّد";
 "splash.capturing_hang_snapshot" = "جارٍ التقاط لقطة التجمّد…";
 "dialog.err_hang_snapshot" = "تعذّر التقاط لقطة التجمّد";
 "error.hang_snapshot_missing" = "بيئة التشغيل “%@” لا تتضمن أداة لقطة التجمّد.";
-"error.hang_snapshot_not_running" = "لا شيء يعمل في هذه البادئة.";
+"error.hang_snapshot_not_running" = "لا توجد برامج قيد التشغيل في هذه الحاوية.";
 
 /* Emulator and anti-cheat switches; known environment variables */
 "config.check_code_title" = "التحقق من الكود المُعاد كتابته قبل كل تشغيل";
@@ -1412,7 +1412,7 @@
 "config.ace_callbacks_title" = "استدعاءات النواة لمكافحة الغش (ACE)";
 "config.ace_callbacks_desc" = "يستدعي الاستدعاءات التي يسجّلها برنامج تشغيل Anti-Cheat Expert كما يفعل Windows. تحتاجها Arknights: Endfield، ولا تؤثر في الألعاب التي ليس فيها برنامج تشغيل كهذا. عطّلها إذا ساءت لعبة ACE أخرى بسببها.";
 "editor.known_variables" = "متغيرات معروفة";
-"editor.known_variables_help" = "أضف متغيراً يفهمه وقت التشغيل، مع القيمة التي تغيّر سلوكه الافتراضي.";
+"editor.known_variables_help" = "أضف متغيراً تفهمه بيئة التشغيل، مع القيمة التي تغيّر سلوكه الافتراضي.";
 "env_known.group.emulator" = "محاكي x64";
 "env_known.group.compatibility" = "التوافق";
 "env_known.group.display" = "النوافذ والشاشات";
@@ -1437,26 +1437,26 @@
 "env_known.FINEWINE_ACTIVATION_FIXES" = "‏0 يعطّل الإصلاحات التي تعيد اللعبة بملء الشاشة بعد Command-Tab.";
 "env_known.FINEWINE_FORCE_ACTIVATION" = "‏0 يمنع البرنامج الذي يتركه macOS غير نشط عند البدء من تنشيط نفسه.";
 "env_known.FINEWINE_COMMAND_SHORTCUTS" = "‏0 يمنع Command-C وV وX وA وZ من العمل كاختصارات Control.";
-"env_known.FINEWINE_GAME_INPUT_SOURCE" = "‏0 يوقف الكتابة بالإنجليزية في نوافذ الألعاب أياً كان مصدر الإدخال في Mac.";
+"env_known.FINEWINE_GAME_INPUT_SOURCE" = "‏0 يمنع نوافذ الألعاب من الكتابة بالإنجليزية وتجاهل مصدر الإدخال في Mac.";
 "env_known.FINEWINE_MAC_DROPDOWNS" = "‏0 يعرض القوائم المنسدلة بطريقة Windows بدلاً من قوائم Mac.";
 "env_known.FINEWINE_AUDIO_FOLLOW_OUTPUT" = "‏0 يُبقي الصوت على الجهاز الذي بدأ عليه عندما يتغير مخرج الصوت في Mac.";
 "env_known.FINEWINE_GAME_PRESENCE" = "‏0 يمنع Discord من عرض اللعبة التي تُلعب.";
-"env_known.MESA_SHADER_CACHE_MAX_SIZE" = "حد حجم ذاكرة تخزين التظليل المؤقتة لـ KosmicKrisp لكل بادئة (الافتراضي 16G). ارفعه إذا ظلت لعبة كبيرة تُترجم التظليل عند كل تشغيل.";
+"env_known.MESA_SHADER_CACHE_MAX_SIZE" = "حد حجم ذاكرة تخزين التظليل المؤقتة لـ KosmicKrisp لكل حاوية (الافتراضي 16G). ارفعه إذا ظلت لعبة كبيرة تُترجم التظليل عند كل تشغيل.";
 "env_known.FINEWINE_PRECISE_PAGES" = "‏0 يوقف فرض أجزاء Windows ذات 4 كيلوبايت الممنوع الوصول إليها في صورة البرنامج على صفحات Mac ذات 16 كيلوبايت (تحتاجها حماية مثل حماية Silver Palace).";
 
 /* Settings > About (AboutSettings.swift) */
 "about.category" = "حول";
-"about.card_app" = "إصدار FineWine هذا";
+"about.card_app" = "إصدار FineWine";
 "about.version" = "الإصدار";
 "about.channel" = "القناة";
-"about.channel_dev" = "إصدار التطوير";
+"about.channel_dev" = "تطوير";
 "about.commit" = "الإيداع";
 "about.view_commit" = "عرض هذا الإيداع على GitHub";
 "about.built" = "تاريخ البناء";
 "about.macos_minimum" = "يعمل على";
-"about.macos_or_later" = "macOS %@ أو أحدث";
+"about.macos_or_later" = "‏macOS %@ أو أحدث";
 "about.sdk" = "SDK";
-"about.macos_sdk" = "SDK لنظام macOS %@";
+"about.macos_sdk" = "‏SDK لنظام macOS %@";
 "about.architecture" = "البنية";
 "about.bundle_id" = "معرّف الحزمة";
 "about.not_recorded" = "غير مسجّل";
@@ -1502,10 +1502,10 @@
 "steam.play_confirm_message" = "لا يحتفظ Steam بأداة اللعبة إلا إذا كان مغلقًا أثناء تغييرها. سيُغلق FineWine تطبيق Steam بأمر الإنهاء المعتاد، ويختار «%@»، ثم يفتح Steam من جديد لتشغيل اللعبة.";
 "steam.play_confirm_ok" = "إغلاق Steam واللعب";
 "steam.play_blocked_title" = "لن تعمل «%@» عبر FineWine";
-"steam.play_blocked_message" = "تبدأ خيارات التشغيل في Steam بـ «%@»، ولا يستطيع Steam تشغيل لعبة بهذه الصيغة عبر FineWine (يعرض «OS Error 260»). في Steam، افتح خصائص اللعبة وضع هذه الإعدادات بعد %%command%% أو امسحها. لم يتغير شيء.";
+"steam.play_blocked_message" = "تبدأ خيارات التشغيل في Steam بـ «%@»، ولا يستطيع Steam تشغيل لعبة بهذه الصيغة عبر FineWine (يعرض «OS Error 260»). افتح خصائص اللعبة في Steam وضع هذه الإعدادات بعد %%command%% أو امسحها. لم يتغير شيء.";
 "steam.choice_err_title" = "تعذّر تغيير أداة اللعبة";
 "steam.choice_err_running" = "لم يُغلق Steam في الوقت المناسب، لذلك لم يُغيَّر شيء. أغلق Steam وحاول مرة أخرى.";
-"steam.choice_err_no_list" = "لا توجد في Steam بعد قائمة بأدوات الألعاب. في Steam، اختر أداة أي لعبة مرة واحدة (الخصائص ← التوافق) ثم حاول مرة أخرى.";
+"steam.choice_err_no_list" = "لا توجد في Steam بعد قائمة بأدوات الألعاب. اختر أداة أي لعبة في Steam مرة واحدة (الخصائص ← التوافق) ثم حاول مرة أخرى.";
 "steam.choice_err_unreadable" = "ملف إعدادات Steam ليس بالشكل الذي يتوقعه FineWine، لذلك تُرك كما هو. اختر الأداة في Steam (الخصائص ← التوافق).";
 "steam.choice_err_prefix_in_the_way" = "توقّف FineWine: يوجد بالفعل مجلد بالاسم الذي يحتاجه للاحتفاظ بملفات Windows لكل أداة على حدة، في مجلد compatdata الخاص بهذه اللعبة في Steam. لم يُغيَّر شيء.";
 "steam.play_confirm_set_aside" = "لهذه اللعبة ملفات Windows أنشأتها أداة أخرى ولا يستطيع FineWine استخدامها. يعيد FineWine تسمية ذلك المجلد إلى «pfx.before-finewine» (دون حذف أي شيء) ويعيده عندما تختار تلك الأداة هنا مرة أخرى.";
@@ -1519,34 +1519,34 @@
 "config.health_recent_errors" = "نتائج سجل التشغيل الأخير (%d):";
 "config.health_show_all" = "إظهار الكل (%d)";
 "config.health_show_less" = "إظهار أقل";
-"config.retina_desc_scaled" = "ترسم البرامج بكامل دقة هذه الشاشة %d × %d بكسل (%d× بكسلات أكثر من %d × %d)، فتكون حادة مثل تطبيقات Mac. في الألعاب ثلاثية الأبعاد يزيد ذلك حمل معالج الرسوميات واستهلاك الذاكرة والحرارة — عطّله (أو اختر دقة أقل داخل اللعبة) إذا تقطّعت اللعبة أو أبطأت، وسيتولى MetalFX رفع الدقة تلقائياً.";
-"config.retina_metalfx_action" = "إيقاف الدقة العالية";
-"config.retina_metalfx_hint" = "وضع الدقة العالية مفعّل، لذا تُعرض ألعاب ملء الشاشة بدقة %d × %d (%d× بكسل) ويبقى MetalFX التلقائي خاملاً. عطّله للعرض بدقة %d × %d وترك MetalFX يرفع الدقة.";
-"runner.err_file_kind" = "لا يمكن تشغيل %@ في الجهاز الافتراضي: تُدعم ملفات .exe و.msi فقط.";
-"runner.err_no_target" = "اختر أولاً الجهاز الافتراضي الذي يشغّل «%1$@» برامجه فيه من إعداداته (بيئة التشغيل: %2$@).";
-"runner.err_old_guest_tools" = "أدوات Seemless Tools في «%1$@» قديمة جداً، ولم يتمكن Seemless من تحديثها تلقائياً. في Seemless اختر VM ▸ Actions ▸ Install Seemless Tools، أو شغّل seemlessctl tools update --name '%2$@' ثم أعد المحاولة.";
+"config.retina_desc_scaled" = "ترسم البرامج بكامل دقة هذه الشاشة %d × %d بكسل (%d× بكسلات أكثر من %d × %d)، فتكون حادة مثل تطبيقات Mac. في الألعاب ثلاثية الأبعاد يزيد ذلك حمل معالج الرسوميات واستهلاك الذاكرة والحرارة — عطّله (أو اختر دقة أقل داخل اللعبة) إذا تقطّعت اللعبة أو أبطأت، وسيتولى MetalFX ترقية الدقة تلقائياً.";
+"config.retina_metalfx_action" = "تعطيل الدقة العالية";
+"config.retina_metalfx_hint" = "وضع الدقة العالية مفعّل، لذا تُعرض ألعاب ملء الشاشة بدقة %d × %d (%d× بكسل) ويبقى MetalFX التلقائي خاملاً. عطّله للعرض بدقة %d × %d وترك MetalFX يرقي الدقة.";
+"runner.err_file_kind" = "لا يمكن تشغيل %@ في الآلة الافتراضية: الملفات المدعومة هي .exe و.msi فقط.";
+"runner.err_no_target" = "اختر أولاً الآلة الافتراضية الذي يشغّل «%1$@» برامجه فيها من إعداداتها (بيئة التشغيل: %2$@).";
+"runner.err_old_guest_tools" = "أدوات Seemless Tools في «%1$@» قديمة جداً، ولم يتمكن Seemless من تحديثها تلقائياً. في Seemless اختر VM ▸ Actions ▸ Install Seemless Tools، أو شغّل seemlessctl tools update --name '%2$@' ثم أعد المحاولة مرة أخرى.";
 "runner.err_refused" = "رفض Windows تشغيله: %@";
 "runner.err_runner" = "تعذّر على %1$@ تشغيله: %2$@";
 "runner.err_runtime_gone" = "يشغّل «%1$@» برامجه عبر المشغّل «%2$@»، وهو لم يعد مثبّتاً. أعد تفعيله في تطبيقه الأصلي أو اختر بيئة تشغيل أخرى في إعدادات الحاوية.";
 "runner.err_usage" = "لم يقبل %1$@ ما طلبه FineWine: %2$@";
-"runner.err_vm" = "تعذّر على الجهاز الافتراضي «%1$@» تشغيله: %2$@";
+"runner.err_vm" = "تعذّر على الآلة الافتراضية «%1$@» تشغيله: %2$@";
 "runner.err_wine_only" = "يشغّل «%1$@» برامجه عبر %2$@ وليس Wine، لذا لا تنطبق خطوة Wine هذه عليه.";
 "runner.pill" = "مشغّل";
 "runner.programs_add" = "إضافة";
-"runner.programs_button" = "إضافة برامج من الجهاز الافتراضي…";
-"runner.programs_err" = "تعذّر سرد برامج الجهاز الافتراضي";
-"runner.programs_loading" = "جارٍ طلب قائمة البرامج من الجهاز الافتراضي. إذا لم يكن قيد التشغيل فسيُشغَّل أولاً، وقد يستغرق ذلك دقيقة.";
-"runner.programs_none" = "لم يتم العثور على برامج في الجهاز الافتراضي.";
+"runner.programs_button" = "إضافة برامج من الآلة الافتراضية…";
+"runner.programs_err" = "تعذّر سرد برامج الآلة الافتراضية";
+"runner.programs_loading" = "جارٍ طلب قائمة البرامج من الآلة الافتراضية. إذا لم تكن قيد التشغيل فستُشغَّل أولاً، وقد يستغرق ذلك حوالي دقيقة.";
+"runner.programs_none" = "لم يتم العثور على برامج في الآلة الافتراضية.";
 "runner.programs_store" = "تطبيق المتجر";
 "runner.programs_title" = "البرامج في «%@»";
 "runner.reason_unknown" = "لم يُذكر سبب.";
-"runner.starting_title" = "جارٍ تشغيل %@ في الجهاز الافتراضي";
-"runner.target_help" = "تعمل برامج هذه الحاوية داخل هذا الجهاز الافتراضي. يمكن لعدة حاويات استخدام الجهاز نفسه.";
-"runner.target_label" = "الجهاز الافتراضي";
-"runner.target_loading" = "جارٍ طلب الأجهزة الافتراضية من %@…";
+"runner.starting_title" = "جارٍ تشغيل %@ في الآلة الافتراضية";
+"runner.target_help" = "تعمل برامج هذه الحاوية داخل هذه الآلة الافتراضية. يمكن لعدة حاويات استخدام الآلة نفسها.";
+"runner.target_label" = "الآلة الافتراضية (VM)";
+"runner.target_loading" = "جارٍ طلب الآلات الافتراضية من %@…";
 "runner.target_none" = "اختر…";
 "runner.target_unavailable" = "%1$@ (غير متاح: %2$@)";
-"runner.targets_err" = "تعذّر سرد الأجهزة الافتراضية للمشغّل";
+"runner.targets_err" = "تعذّر سرد الآلات الافتراضية للمشغّل";
 "runner.vm.ready" = "Windows جاهز.";
 "runner.vm.restarting" = "لم يبدأ Windows. جارٍ إعادة تشغيل %@…";
 "runner.vm.resuming" = "جارٍ استئناف %@…";
@@ -1576,7 +1576,7 @@
 "settings.discord_picker_use_builtin" = "استخدام معرّف FineWine";
 "settings.discord_status_showing_as" = "يُعرض باسم «%@» (باستخدام %@).";
 "snapshot.other_drive_detail" = "نسخة كاملة على قرص آخر: تستهلك المساحة نفسها التي تستهلكها الحاوية، وتحميها إذا تعطل قرص الحاوية.";
-"steam.err_runner_guest_files" = "تعذّر وضع ملفات Steam الخاصة بـ FineWine داخل الجهاز الافتراضي (%1$@). السجل موجود في %2$@.";
-"steam.err_runner_no_game" = "طلب Steam الملف %@ وهو خارج مجلد اللعبة، لذا لا يمكن إظهاره للجهاز الافتراضي.";
-"steam.err_runner_no_play" = "يشغّل «%1$@» برامجه عبر %2$@ الذي لا يدعم تشغيل ألعاب Steam بعد. حدّث Seemless ثم أعد المحاولة.";
-"steam.err_runner_no_vm_bridge" = "يشغّل «%@» برامجه في جهاز افتراضي، ولا تحتوي أي بيئة تشغيل في FineWine على جسر Steam للأجهزة الافتراضية. حدّث FineWine ثم أعد المحاولة.";
+"steam.err_runner_guest_files" = "تعذّر وضع ملفات Steam الخاصة بـ FineWine داخل الآلة الافتراضية (%1$@). السجل موجود في %2$@.";
+"steam.err_runner_no_game" = "طلب Steam الملف %@ وهو خارج مجلد اللعبة، لذا لا يمكن إظهاره للآلة الافتراضية.";
+"steam.err_runner_no_play" = "يشغّل «%1$@» برامجه عبر %2$@ الذي لا يدعم تشغيل ألعاب Steam بعد. حدّث Seemless ثم أعد المحاولة مرة أخرى.";
+"steam.err_runner_no_vm_bridge" = "يشغّل «%@» برامجه في آلة افتراضية، ولا تحتوي أي بيئة تشغيل في FineWine على جسر Steam للآلات الافتراضية (VM). حدّث FineWine ثم أعد المحاولة مرة أخرى.";
