@@ -549,6 +549,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0187` | winemac: hand off fullscreen focus before the first click after launch | FineWine |
 | `0188` | ntdll: correlate long direct MSync waits with handled memory faults | FineWine |
 | `0189` | ntdll: separate repeated mixed read faults from ineligible loads and alias fills | FineWine |
+| `0193` | win32u: expose Mac system fonts to programs that read the Windows Fonts folder directly | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -1514,6 +1515,12 @@ input-method ones:
   `win32u.so` and `winemac.so` together. `tests/winemac/run-metal-alpha.sh`
   checks the composited pixels; the D3D11 tests also switch modes on live layers
   in one and two processes. See [note 64](../docs/project-information/64-embedded-browser-presentation.md).
+- `0193-win32u-expose-mac-system-fonts-to-file-based-loaders.patch`: some programs read
+  font names straight from files under `C:\windows\Fonts`. Link the public system files
+  during Wine's CoreText scan, leaving existing files alone. Skip those links in the
+  earlier GDI directory scan so the external fonts stay registered for DirectWrite.
+  `tests/runtime/cjk.c` enumerates the folder and reads the font headers through Win32.
+  See [note 26](../docs/project-information/26-chinese-japanese-and-korean-text.md).
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:

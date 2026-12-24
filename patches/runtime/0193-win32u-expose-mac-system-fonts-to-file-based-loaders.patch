@@ -1,0 +1,131 @@
+win32u: expose Mac system fonts to programs that read Windows Fonts directly
+
+Some programs scan the directory and read the family from each file rather
+than using GDI or DirectWrite. Reuse the CoreText pass to link only public
+system files, leaving installed fonts in place. Do not load the links in
+the earlier directory pass: otherwise they supersede the external faces
+and Wine can drop their DirectWrite registry entries on the next boot.
+
+Tested with tests/runtime/cjk.c and a Unity settings panel. See note 26.
+
+diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
+index 93984d0..88933a7 100644
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -1084,6 +1084,20 @@ static INT AddFontToList(const WCHAR *dos_name, const char *unix_name, void *fon
+     return ret;
+ }
+ 
++#if defined(__APPLE__) && !defined(SONAME_LIBFONTCONFIG)
++static const char system_fonts[] = "/System/Library/Fonts/";
++
++/* Windows Fonts is scanned before CoreText. Loading our links as installed fonts
++ * would hide the external faces, removing their registry entries from DirectWrite. */
++static BOOL is_mac_font_link( const char *path )
++{
++    char target[sizeof(system_fonts) - 1];
++
++    return readlink( path, target, sizeof(target) ) == sizeof(target) &&
++           !memcmp( target, system_fonts, sizeof(target) );
++}
++#endif
++
+ /*************************************************************
+  * freetype_add_font
+  */
+@@ -1095,6 +1109,15 @@ static INT freetype_add_font( const WCHAR *file, UINT flags )
+     ntdll_get_unix_file_name( file, &unixname, FILE_OPEN_IF );
+     if (unixname)
+     {
++#if defined(__APPLE__) && !defined(SONAME_LIBFONTCONFIG)
++        /* Only the Windows Fonts directory scan passes zero flags. Explicit
++         * AddFontResource and the normal external font scan are unaffected. */
++        if (!flags && is_mac_font_link( unixname ))
++        {
++            free( unixname );
++            return 0;
++        }
++#endif
+         ret = AddFontToList( file, unixname, NULL, 0, flags );
+         free( unixname );
+     }
+@@ -1379,8 +1402,56 @@ static void load_mac_font(const char *path)
+     AddFontToList(NULL, path, NULL, 0, ADDFONT_EXTERNAL_FONT);
+ }
+ 
++/* File-based font loaders enumerate %WINDIR%\Fonts and read family names from
++ * the files. Wine's registry substitutions cannot help them. Never redirect the
++ * folder itself: it belongs to the prefix and installers must be able to use it. */
++static DIR *open_windows_fonts(void)
++{
++    const char *prefix = getenv( "WINEPREFIX" );
++    int root, fd;
++    DIR *fonts;
++
++    if (!prefix || prefix[0] != '/') return NULL;
++    root = open( prefix, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC );
++    if (root == -1) return NULL;
++    fd = openat( root, "drive_c/windows/Fonts", O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC );
++    close( root );
++    if (fd == -1) return NULL;
++    if (!(fonts = fdopendir( fd ))) close( fd );
++    return fonts;
++}
++
++static void link_mac_font( DIR *fonts, const char *path )
++{
++    const char *name, *ext;
++    char resolved[PATH_MAX];
++    struct stat st;
++    int fd;
++
++    if (!fonts || strncmp( path, system_fonts, sizeof(system_fonts) - 1 )) return;
++    name = strrchr( path, '/' ) + 1;
++    if (*name == '.' || !(ext = strrchr( name, '.' ))) return;
++    if (strcasecmp( ext, ".ttf" ) && strcasecmp( ext, ".ttc" ) &&
++        strcasecmp( ext, ".otf" ) && strcasecmp( ext, ".otc" )) return;
++
++    /* Never replace an installed font or even a dangling symlink. Only expose
++     * regular files on the read-only system volume, not private or user fonts. */
++    fd = dirfd( fonts );
++    if (!fstatat( fd, name, &st, AT_SYMLINK_NOFOLLOW )) return;
++    if (fpathconf( fd, _PC_CASE_SENSITIVE ) != 0)
++    {
++        struct dirent *entry;
++        rewinddir( fonts );
++        while ((entry = readdir( fonts )))
++            if (!strcasecmp( entry->d_name, name )) return;
++    }
++    if (!realpath( path, resolved ) || strncmp( resolved, system_fonts, sizeof(system_fonts) - 1 )) return;
++    if (!stat( path, &st ) && S_ISREG( st.st_mode ) && !access( path, R_OK )) symlinkat( path, fd, name );
++}
++
+ static void load_mac_fonts(void)
+ {
++    DIR *fonts;
+     CFMutableSetRef seen;
+     CFArrayRef urls;
+     CFIndex i;
+@@ -1399,6 +1470,7 @@ static void load_mac_fonts(void)
+         return;
+     }
+ 
++    fonts = open_windows_fonts();
+     /* Different faces can have URLs for the same file, i.e.
+      * file:///System/Library/Fonts/Menlo.ttc#postscript-name=Menlo-Italic */
+     for (i = 0; i < CFArrayGetCount(urls); i++)
+@@ -1409,10 +1481,14 @@ static void load_mac_fonts(void)
+         {
+             CFSetAddValue(seen, path);
+             if (CFStringGetFileSystemRepresentation(path, buffer, sizeof(buffer)))
++            {
+                 load_mac_font(buffer);
++                link_mac_font( fonts, buffer );
++            }
+         }
+         CFRelease(path);
+     }
++    if (fonts) closedir( fonts );
+ 
+     /* FineWine (runtime patch 0137): CoreText does not list the Mac's system font, which Wine's
+      * own dialogs and programs are set in ("System Font"), so it is added by its path. */

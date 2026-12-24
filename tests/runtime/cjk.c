@@ -5,6 +5,7 @@
  *   - that the East Asian code pages (932 Shift-JIS, 936 GBK, 949 Korean, 950 Big5) turn their
  *     bytes into the right characters and back, and that the ANSI code page does too when it is
  *     one of them (the "-A" functions of programs that are not Unicode go through it);
+ *   - that a program scanning the Windows Fonts folder can open individual fonts and collections;
  *   - for a set of fonts programs ask for (Windows' own dialog and East Asian font names), whether
  *     each sample character draws as a real glyph rather than the empty box drawn for a character
  *     no font has (GDI);
@@ -36,6 +37,51 @@ static void result(int ok, const char *fmt, ...)
     printf("\n");
     va_end(args);
     if (!ok) failures++;
+}
+
+/* Some programs never ask GDI or DirectWrite for these fonts. Exercise their file
+ * lookup in the prefix, including opening the results rather than just counting names. */
+static void check_font_files(void)
+{
+    WIN32_FIND_DATAW entry;
+    WCHAR path[MAX_PATH];
+    DWORD n = GetWindowsDirectoryW(path, ARRAYSIZE(path));
+    unsigned int singles = 0, collections = 0;
+    HANDLE search;
+
+    if (!n || n + ARRAYSIZE(L"\\Fonts\\*") > ARRAYSIZE(path))
+    {
+        result(0, "cannot locate Windows Fonts");
+        return;
+    }
+    wcscat(path, L"\\Fonts\\*");
+    n = wcslen(path) - 1;
+    search = FindFirstFileW(path, &entry);
+    if (search != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            HANDLE file;
+            char magic[4];
+            DWORD size;
+            const WCHAR *ext = wcsrchr(entry.cFileName, '.');
+            if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !ext ||
+                (wcsicmp(ext, L".ttf") && wcsicmp(ext, L".otf") &&
+                 wcsicmp(ext, L".ttc") && wcsicmp(ext, L".otc"))) continue;
+            if (n + wcslen(entry.cFileName) >= ARRAYSIZE(path)) continue;
+            wcscpy(path + n, entry.cFileName);
+            file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+            if (file == INVALID_HANDLE_VALUE) continue;
+            if (ReadFile(file, magic, sizeof(magic), &size, NULL) && size == sizeof(magic))
+            {
+                if (!memcmp(magic, "ttcf", 4)) collections++;
+                else if (!memcmp(magic, "\0\1\0\0", 4) || !memcmp(magic, "true", 4) || !memcmp(magic, "OTTO", 4)) singles++;
+            }
+            CloseHandle(file);
+        } while (FindNextFileW(search, &entry));
+        FindClose(search);
+    }
+    result(singles && collections, "Windows Fonts: opened %u single fonts and %u collections", singles, collections);
 }
 
 /* Each code page with a short sample in its own encoding and the characters it stands for. */
@@ -281,6 +327,7 @@ int wmain(int argc, WCHAR **argv)
     DeleteDC(dc);
     DeleteObject(bitmap);
 
+    check_font_files();
     check_directwrite();
     printf("%s\n", failures ? "cjk: some checks failed" : "cjk: all checks passed");
     return failures ? 1 : 0;

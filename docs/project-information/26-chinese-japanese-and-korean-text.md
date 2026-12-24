@@ -1,15 +1,13 @@
 # Chinese, Japanese and Korean text
 
-FineWine's runtime shows Chinese, Japanese and Korean text in every Windows program, in any
-prefix, with nothing to install. This page covers what was broken, what the runtime does now
-(`patches/runtime/0029`), the per-prefix "Language for non-Unicode programs", and what is still
-untested.
+FineWine uses the Mac's fonts for Chinese, Japanese and Korean text. Programs can ask Windows
+for a font by name or read the font files themselves. The two paths need different fixes.
 
 > [!NOTE]
-> **Status (2026-12-10):** runtime 0029 and `CJKFonts.swift` are in the repo; 0029 was widened for
-> Wine 12 ([54-wine-12-rebase.md](54-wine-12-rebase.md)). Typing with input methods is covered in
-> [35-keys-with-a-chinese-input-method.md](35-keys-with-a-chinese-input-method.md). Real CJK
-> programs are still not recorded as tried.
+> **Status (2026-12-24):** Runtime patch 0029 and `CJKFonts.swift` handle Windows font names
+> and fallback. The patch was widened for Wine 12 ([54-wine-12-rebase.md](54-wine-12-rebase.md)).
+> Runtime patch 0193 handles programs that scan the fonts folder, checked in a Chinese-language
+> game. For input methods see [35-keys-with-a-chinese-input-method.md](35-keys-with-a-chinese-input-method.md).
 
 ## What was wrong
 
@@ -94,6 +92,32 @@ After the change, the same test passes in full:
 - The DirectWrite fallback finds a font for each script in each locale, and follows the locale:
   Simplified forms for zh-CN, Traditional for zh-TW, Hangul first for ko-KR.
 
+## Programs that read the font files
+
+A Unity game drew its embedded Chinese text but left four buttons blank. The icons still
+appeared. A file trace showed the game enumerating `C:\windows\Fonts\*` for the other labels.
+The folder was empty even though Wine already listed the Mac's fonts in the registry. The
+loader reads family names from the files themselves. Registry aliases cannot change those
+names. In separate test prefixes, Winetricks `unifont`, `cjkfonts`, `corefonts` and a combination
+of the last two did not restore the missing text.
+
+[Runtime patch 0193](../../patches/runtime/0193-win32u-expose-mac-system-fonts-to-file-based-loaders.patch)
+uses win32u's existing CoreText scan to link public `.ttf`, `.otf`, `.ttc` and `.otc` files from
+`/System/Library/Fonts` into the prefix's Windows Fonts folder. It links each collection once,
+not once per face. No font data is copied. It leaves installed files and links in place, skips
+redirected directories and does not link fonts from user-writable locations. Existing prefixes
+pick up the links when the updated runtime initializes fonts. There is no need to recreate them.
+
+Wine scans Windows Fonts **before** loading external fonts. Treating these links as local
+installations made some external faces disappear from DirectWrite's registry list after a
+restart. The directory scan now skips links to the system font tree; CoreText continues to
+register the originals. Programs can still open the links directly.
+
+With the patched runtime, all four labels returned in the same saved scene. On the test Mac,
+`tests/runtime/cjk.c` opened 90 individual fonts and 112 collections through Win32. The code
+page, GDI and DirectWrite results matched the unmodified runtime across the default, Japanese,
+Simplified Chinese, Traditional Chinese and Korean starts, including restarts of the same prefix.
+
 ## Language for non-Unicode programs
 
 Unicode programs, most games among them, show every language whatever this is set to.
@@ -127,7 +151,7 @@ both the language and the region. Choose 日本語 for 932.
   keyboard.
 - **Console windows** (`cmd`, a program's console) draw with GDI fonts and should get the same
   fallback. Nothing has looked at one.
-- **Real programs.** Nothing here has opened a Chinese, Japanese or Korean installer or
-  launcher yet. Arknights: Endfield's CN launcher would be a good first test.
+- **Installers and launchers.** The in-game check above does not cover Chinese, Japanese or
+  Korean installers or launchers.
 
 The checks run as part of `scripts/test-finewine-runtime.sh` (step 6a).

@@ -70,7 +70,7 @@ Written before the fix existed. Several claims were later corrected; [13](13-wor
 | [23](23-behaving-like-a-mac-game.md) | Full-screen Spaces, Game Mode, Metal HUD, force shut down, overlay Spaces. | 🔄 Built; most hand checks open. |
 | [24](24-steam-stand-in-for-hoyoverse.md) | A `steam.exe` stand-in for HoYoverse games, plus Star Rail workarounds. | 🔄 Built, on by default; untested with games. |
 | [25](25-32-bit-programs-and-installers.md) | 32-bit programs: the 4 GB window at 1 TB, FEX changes, the NSIS interpreter. | ✅ Works; 32-bit games barely tried. |
-| [26](26-chinese-japanese-and-korean-text.md) | CJK fonts, DirectWrite fallback, the non-Unicode language setting. | 🔄 Built; real CJK programs untested. |
+| [26](26-chinese-japanese-and-korean-text.md) | CJK fonts, DirectWrite fallback, Windows Fonts folder, non-Unicode language setting. | 🔄 File loading checked in a Chinese-language game; installers and launchers untested. |
 | [27](27-prefixes-on-external-drives.md) | Prefixes on external APFS/HFS drives, UUID tracking, the 1.5 GB check. | 🔄 Built and tested on disk images; real drives unchecked. |
 | [28](28-moving-prefixes-and-snapshots.md) | Move To, clone and copy snapshots, recovery from interruptions. | 🔄 Built and tested on disk images; screens unchecked. |
 | [29](29-performance-analysis.md) | Genshin (GPU-bound) and Endfield (memory runaway) measured. | ✅ Memory growth fixed (30). |
