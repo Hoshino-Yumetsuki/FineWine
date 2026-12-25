@@ -120,6 +120,8 @@
 "settings.login_item" = "로그인 시 FineWine 자동 시작";
 "settings.shortcuts_row" = "바로가기 앱 위치";
 "settings.prefixes_logs_row" = "프리픽스 및 로그 위치";
+"settings.log_limit_label" = "실행 로그 크기 제한";
+"settings.log_limit_desc" = "이 크기를 넘으면 로그의 앞부분과 최신 출력만 남깁니다.";
 
 /* Prefix Context Menu */
 "context.run_installer" = "설치 프로그램 실행…";

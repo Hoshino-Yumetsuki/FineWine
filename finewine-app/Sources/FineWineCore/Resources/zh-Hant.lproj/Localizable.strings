@@ -120,6 +120,8 @@
 "settings.login_item" = "登入時自動開啟 FineWine";
 "settings.shortcuts_row" = "捷徑 App 目錄";
 "settings.prefixes_logs_row" = "容器與記錄檔目錄";
+"settings.log_limit_label" = "執行記錄檔大小上限";
+"settings.log_limit_desc" = "超過此大小後，記錄檔只保留開頭和最新的輸出。";
 
 /* Prefix Context Menu */
 "context.run_installer" = "執行安裝程式…";

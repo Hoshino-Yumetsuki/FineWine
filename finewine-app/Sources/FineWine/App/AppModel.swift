@@ -52,6 +52,7 @@ final class AppModel: ObservableObject {
     private var sizeMeasuringUnderWay = false
     private var aliveTimer: Timer?
     private var aliveLookupUnderWay = false
+    private var logLimitUnderWay = false
     /// What a prefix is busy with ("Setting up…"), shown in place of its controls.
     @Published var busy: [UUID: String] = [:]
     /// Copies under way (a move, snapshot or restore), by prefix, so they can be cancelled.
@@ -436,6 +437,7 @@ final class AppModel: ObservableObject {
     /// is done off the main thread, and never twice at the same time.
     func refreshAlive() {
         reloadIfPrefixesChangedOnDisk()
+        limitLaunchLogs()
         guard !aliveLookupUnderWay else { return }
         aliveLookupUnderWay = true
         let all = prefixes
@@ -463,6 +465,16 @@ final class AppModel: ObservableObject {
             warmPrefixes.subtract(idle)
             if found != alive { alive = found }
             for id in liveUpscaling.keys where !found.contains(id) { liveUpscaling[id] = nil }
+        }
+    }
+
+    private func limitLaunchLogs() {
+        guard !logLimitUnderWay, let limit = LaunchLogLimit() else { return }
+        logLimitUnderWay = true
+        let logs = service.paths.logs
+        Task { @MainActor in
+            await Task.detached(priority: .utility) { limit.apply(to: logs) }.value
+            logLimitUnderWay = false
         }
     }
     var runningCount: Int { running.values.reduce(0) { $0 + $1.count } }

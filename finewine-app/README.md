@@ -267,6 +267,8 @@ gains).
   settings and a summary of versions; with Debug logging on, the layer logs and macOS' GPU
   messages too. Your account name is taken out of paths; a game's own logs can still name a game
   account, so look through the file before posting it.
+- **Launch log limit.** While FineWine is open, a launch log that passes 100 MiB keeps its
+  beginning and its newest output. Settings > General changes the size or removes the limit.
 - **Discord activity.** Off by default. With it on (Settings > Discord), the program you started
   is your Discord activity while it runs, under FineWine's own Discord application, or one of
   your own if you enter its Application ID. FineWine talks only to the Discord app on the Mac.
