@@ -195,6 +195,11 @@ struct PerformanceReportingCard: View {
                     HStack {
                         Label("Collection complete", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                         Spacer()
+                        Button("Record again") {
+                            capture.start(prefix: prefix, settings: settings) { model.isRunning(prefix) }
+                        }
+                        .fwButton()
+                        .disabled(!model.isRunning(prefix))
                         Button("Report performance") { showingReport = true }
                             .fwProminentButton()
                     }
@@ -257,7 +262,7 @@ struct PerformanceReportSheet: View {
                 Spacer()
                 Button("Submit") { submit() }
                     .fwProminentButton()
-                    .disabled(submitting || report.avgFps == nil || PerformanceReporting.endpoint == nil)
+                    .disabled(submitting || PerformanceReporting.endpoint == nil)
             }
         }
         .padding(20).frame(width: 620, height: 500)
