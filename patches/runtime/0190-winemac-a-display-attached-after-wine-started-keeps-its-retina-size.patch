@@ -1,0 +1,108 @@
+winemac: a display attached after Wine started keeps its Retina size
+
+In Retina mode a display is reported in pixels only while its mode matches the original mode
+recorded under HKLM\Software\Wine\Mac Driver\Initial Display Mode. The modes are recorded once,
+when the first process of a Wine session loads the driver, and only for the displays attached at
+that moment. A display attached later has no entry, so it is reported in points while windows are
+still drawn at half size.
+
+Found with a game launcher left open overnight on a MacBook with its external monitor unplugged.
+With the monitor plugged back in, the launcher dragged onto it was tiny and the game it started in
+full screen covered a quarter of the display. Quitting every Wine process cured it.
+
+A display with no entry now gets one from its current mode the first time it is looked up. Every
+Wine process looks a new display up at about the same time, so an entry is written under a
+temporary name and renamed once it is complete, and the first one stays.
+
+tests/runtime/late-display.m adds a HiDPI virtual display of 1280x720 points while
+tests/runtime/late-display.c prints each monitor's mode. With four copies of the latter running,
+the new monitor was 1280x720 in all of them before the change (3 runs) and 2560x1440 after
+(6 runs). Not covered: a display whose mode is changed in System Settings while Wine runs, which
+still stops matching its entry.
+
+Generated-by: LLM
+
+diff --git a/dlls/winemac.drv/display.c b/dlls/winemac.drv/display.c
+index 76ec134..0328920 100644
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -185,7 +185,9 @@ static BOOL set_setting_value(HKEY hkey, const char *name, DWORD val)
+ static BOOL write_display_settings(HKEY parent_hkey, CGDirectDisplayID displayID)
+ {
+     BOOL ret = FALSE;
+-    char display_key_name[19];
++    char display_key_name[19], tmp_key_name[32];
++    WCHAR nameW[32];
++    UNICODE_STRING name = { .Buffer = nameW };
+     HKEY display_hkey;
+     CGDisplayModeRef display_mode;
+     UNICODE_STRING str = RTL_CONSTANT_STRING(pixelencodingW);
+@@ -195,8 +197,10 @@ static BOOL write_display_settings(HKEY parent_hkey, CGDirectDisplayID displayID
+     WCHAR* buf = NULL;
+ 
+     snprintf(display_key_name, sizeof(display_key_name), "Display 0x%08x", CGDisplayUnitNumber(displayID));
++    /* Other processes open the key by its name, so it gets the name once it is complete. */
++    snprintf(tmp_key_name, sizeof(tmp_key_name), "%s.%04x", display_key_name, (int)GetCurrentThreadId());
+     /* @@ Wine registry key: HKLM\Software\Wine\Mac Driver\Initial Display Mode\Display 0xnnnnnnnn */
+-    if (!(display_hkey = reg_create_ascii_key(parent_hkey, display_key_name, REG_OPTION_VOLATILE, NULL)))
++    if (!(display_hkey = reg_create_ascii_key(parent_hkey, tmp_key_name, REG_OPTION_VOLATILE, NULL)))
+         return FALSE;
+ 
+     display_mode = CGDisplayCopyDisplayMode(displayID);
+@@ -231,17 +235,15 @@ static BOOL write_display_settings(HKEY parent_hkey, CGDirectDisplayID displayID
+     if (NtSetValueKey(display_hkey, &str, 0, REG_SZ, (const BYTE*)buf, (len + 1) * sizeof(WCHAR)))
+         goto fail;
+ 
+-    ret = TRUE;
++    name.Length = asciiz_to_unicode(nameW, display_key_name) - sizeof(WCHAR);
++    ret = !NtRenameKey(display_hkey, &name);
+ 
+ fail:
+     free(buf);
+     if (display_mode) CGDisplayModeRelease(display_mode);
+     NtClose(display_hkey);
+     if (!ret)
+-    {
+-        WCHAR nameW[64];
+-        reg_delete_tree(parent_hkey, nameW, asciiz_to_unicode(nameW, display_key_name) - sizeof(WCHAR));
+-    }
++        reg_delete_tree(parent_hkey, nameW, asciiz_to_unicode(nameW, tmp_key_name) - sizeof(WCHAR));
+     return ret;
+ }
+ 
+@@ -311,6 +313,21 @@ done:
+ }
+ 
+ 
++static void add_original_display_mode(CGDirectDisplayID displayID)
++{
++    static const char parent_key[] =
++        "\\Registry\\Machine\\Software\\Wine\\Mac Driver\\Initial Display Mode";
++    WCHAR nameW[ARRAYSIZE(parent_key)];
++    HKEY parent_hkey;
++
++    if (!(parent_hkey = reg_open_key(NULL, nameW, asciiz_to_unicode(nameW, parent_key) - sizeof(WCHAR))))
++        return;
++
++    write_display_settings(parent_hkey, displayID);
++    NtClose(parent_hkey);
++}
++
++
+ static BOOL read_dword(HKEY hkey, const char* name, DWORD* val)
+ {
+     char buffer[offsetof(KEY_VALUE_PARTIAL_INFORMATION, Data[sizeof(*val)])];
+@@ -353,7 +370,12 @@ static struct display_mode_descriptor* create_original_display_mode_descriptor(C
+     snprintf(display_key, sizeof(display_key), display_key_format, CGDisplayUnitNumber(displayID));
+     /* @@ Wine registry key: HKLM\Software\Wine\Mac Driver\Initial Display Mode\Display 0xnnnnnnnn */
+     if (!(hkey = reg_open_key(NULL, nameW, asciiz_to_unicode(nameW, display_key) - sizeof(WCHAR))))
+-        return NULL;
++    {
++        /* A display attached after the modes were first recorded has no entry yet. */
++        add_original_display_mode(displayID);
++        if (!(hkey = reg_open_key(NULL, nameW, asciiz_to_unicode(nameW, display_key) - sizeof(WCHAR))))
++            return NULL;
++    }
+ 
+     desc = malloc(sizeof(*desc));
+     desc->pixel_encoding = NULL;

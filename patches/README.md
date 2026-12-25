@@ -549,6 +549,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0187` | winemac: hand off fullscreen focus before the first click after launch | FineWine |
 | `0188` | ntdll: correlate long direct MSync waits with handled memory faults | FineWine |
 | `0189` | ntdll: separate repeated mixed read faults from ineligible loads and alias fills | FineWine |
+| `0190` | winemac: a display attached after Wine started gets its original mode recorded, so Retina mode reports it in pixels (it was reported in points, and windows on it were half size) | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -1494,6 +1495,14 @@ input-method ones:
   aliases (including writes), not all cache lookups or disk page-ins. No guest address
   or bytes are logged. `stall-trace.c` also performs 128 split reads and warms a
   regular mixed load. The six counters should sum to `mixed_load`.
+- `0190-winemac-a-display-attached-after-wine-started-keeps-its-retina-size.patch`: Retina mode
+  reports a display in pixels only while its mode matches the original mode recorded for it,
+  and the modes were recorded once per Wine session for the displays attached then. A monitor
+  plugged in later was reported in points, so a launcher dragged onto it was tiny and a
+  full-screen game covered a quarter of it until every Wine process had quit. A display with
+  no entry now gets one from its current mode when it is first looked up, published under its
+  name only once complete. `tests/runtime/late-display.m` attaches a HiDPI virtual display and
+  `tests/runtime/late-display.c` prints what programs see.
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:
