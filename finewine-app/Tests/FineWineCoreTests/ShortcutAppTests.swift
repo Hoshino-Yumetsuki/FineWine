@@ -86,6 +86,47 @@ final class ShortcutAppBuilderTests: XCTestCase {
                        Data("icns-bytes".utf8))
     }
 
+    func testSpotlightCanMatchAnExecutableNameOrTitleWithoutTheVersion() throws {
+        let (_, builder, prefix, _) = fixture()
+        let program = Program(name: "ZUX Professional 9.5", windowsPath: #"C:\Tools\zux.exe"#)
+        let app = try builder.build(for: program, in: prefix, icon: nil)
+        let info = try plist(app)
+        XCTAssertEqual(info["CFBundleDisplayName"] as? String, program.name)
+        XCTAssertEqual(info["CFBundleAlternateNames"] as? [String], [program.name, "ZUX Professional", "zux"])
+        XCTAssertEqual(app.lastPathComponent, "ZUX Professional 9.5.app")
+    }
+
+    func testSearchNamesDeduplicateCaseAndKeepSequelNumbers() {
+        let game = Program(name: "Night Sky 2", windowsPath: "C:/Games/NIGHT SKY 2.EXE")
+        XCTAssertEqual(ShortcutAppBuilder.searchNames(for: game), ["Night Sky 2"])
+        let tool = Program(name: "星图 v2", windowsPath: #"C:\Tool\run.bat"#)
+        XCTAssertEqual(ShortcutAppBuilder.searchNames(for: tool), ["星图 v2", "星图"])
+    }
+
+    func testSearchUpgradeOnlyRebuildsAnOwnedLegacyShortcutOnce() throws {
+        let (sandbox, builder, prefix, original) = fixture()
+        var program = original
+        let icon = Data("existing icon".utf8)
+        let app = try builder.build(for: program, in: prefix, icon: icon)
+        program.shortcutPath = app.path
+        let infoURL = app.appendingPathComponent("Contents/Info.plist")
+        var old = try plist(app)
+        old.removeValue(forKey: "CFBundleAlternateNames")
+        sandbox.write(try PropertyListSerialization.data(fromPropertyList: old, format: .xml, options: 0), to: infoURL)
+
+        var other = program
+        other.id = UUID()
+        XCTAssertNil(try builder.upgradeSearchNames(for: other, in: prefix))
+        XCTAssertNil(try plist(app)["CFBundleAlternateNames"])
+        XCTAssertEqual(try builder.upgradeSearchNames(for: program, in: prefix), app)
+        XCTAssertEqual(try plist(app)["CFBundleAlternateNames"] as? [String], ["The Game", "Game"])
+        XCTAssertEqual(try Data(contentsOf: app.appendingPathComponent("Contents/Resources/AppIcon.icns")), icon)
+        XCTAssertNil(try builder.upgradeSearchNames(for: program, in: prefix))
+        try builder.remove(programID: program.id)
+        XCTAssertNil(try builder.upgradeSearchNames(for: program, in: prefix))
+        XCTAssertTrue(builder.list().isEmpty)
+    }
+
     func testTheLauncherScriptIsValidShell() throws {
         let (_, builder, prefix, _) = fixture()
         // A hostile program name must stay inside the comment line.

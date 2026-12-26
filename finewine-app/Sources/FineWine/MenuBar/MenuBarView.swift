@@ -285,7 +285,7 @@ private struct MenuProgramGrid: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .glassCard(padding: 12)
         } else {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 8)], spacing: 12) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 8, alignment: .top)], spacing: 12) {
                 ForEach(entries, id: \.1.id) { prefix, program in
                     Button {
                         model.launch(program, in: prefix)

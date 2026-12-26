@@ -29,6 +29,24 @@ public struct ShortcutAppBuilder {
         // Replace this program's own shortcut if it has one; otherwise pick a free name.
         let existing = list().first { $0.programID == program.id }
         let app = existing?.url ?? freeURL(for: program.name)
+        return try build(for: program, in: prefix, icon: icon, at: app)
+    }
+
+    /// Give an older shortcut search aliases without re-extracting its icon or moving it in the Dock.
+    /// Only rebuild a known shortcut in our folder, never a missing or reassigned app.
+    public func upgradeSearchNames(for program: Program, in prefix: Prefix) throws -> URL? {
+        guard let path = program.shortcutPath else { return nil }
+        let app = directory.appendingPathComponent((path as NSString).lastPathComponent, isDirectory: true)
+        guard app.path == path, app.pathExtension == "app",
+              let bundle = Self.readBundle(at: app),
+              bundle.shortcut.prefixID == prefix.id, bundle.shortcut.programID == program.id,
+              bundle.info["CFBundleAlternateNames"] == nil else { return nil }
+        let iconURL = app.appendingPathComponent("Contents/Resources/AppIcon.icns")
+        let icon = bundle.info["CFBundleIconFile"] == nil ? nil : try Data(contentsOf: iconURL)
+        return try build(for: program, in: prefix, icon: icon, at: app)
+    }
+
+    private func build(for program: Program, in prefix: Prefix, icon: Data?, at app: URL) throws -> URL {
         let staging = directory.appendingPathComponent(".building-\(UUID().uuidString).app", isDirectory: true)
         let contents = staging.appendingPathComponent("Contents", isDirectory: true)
         let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
@@ -46,6 +64,7 @@ public struct ShortcutAppBuilder {
             var plist: [String: Any] = [
                 "CFBundleName": program.name,
                 "CFBundleDisplayName": program.name,
+                "CFBundleAlternateNames": Self.searchNames(for: program),
                 "CFBundleExecutable": "launcher",
                 "CFBundleIdentifier": Self.bundleIDPrefix + program.id.uuidString.lowercased(),
                 "CFBundlePackageType": "APPL",
@@ -64,8 +83,11 @@ public struct ShortcutAppBuilder {
             let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             try data.write(to: contents.appendingPathComponent("Info.plist"))
 
-            if fm.fileExists(atPath: app.path) { try fm.removeItem(at: app) }
-            try fm.moveItem(at: staging, to: app)
+            if fm.fileExists(atPath: app.path) {
+                _ = try fm.replaceItemAt(app, withItemAt: staging)
+            } else {
+                try fm.moveItem(at: staging, to: app)
+            }
         } catch {
             try? fm.removeItem(at: staging)
             throw error
@@ -81,12 +103,16 @@ public struct ShortcutAppBuilder {
     }
 
     public static func read(shortcut url: URL) -> Shortcut? {
+        readBundle(at: url)?.shortcut
+    }
+
+    private static func readBundle(at url: URL) -> (shortcut: Shortcut, info: [String: Any])? {
         guard let data = try? Data(contentsOf: url.appendingPathComponent("Contents/Info.plist")),
               let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
               let marker = plist[markerKey] as? [String: Any],
               let prefix = (marker["prefix"] as? String).flatMap(UUID.init(uuidString:)),
               let program = (marker["program"] as? String).flatMap(UUID.init(uuidString:)) else { return nil }
-        return Shortcut(url: url, prefixID: prefix, programID: program)
+        return (Shortcut(url: url, prefixID: prefix, programID: program), plist)
     }
 
     /// Removes the shortcut for one program, if there is one.
@@ -105,6 +131,25 @@ public struct ShortcutAppBuilder {
     }
 
     // MARK: Names
+
+    /// Spotlight can keep the `.app` suffix after a dotted version. Index the title itself,
+    /// the title without that version and the executable's short name as exact alternatives.
+    static func searchNames(for program: Program) -> [String] {
+        let title = oneLine(program.name).trimmingCharacters(in: .whitespaces)
+        var names = title.isEmpty ? [] : [title]
+        let words = title.split(whereSeparator: \.isWhitespace)
+        if words.count > 1, let last = words.last, InstallName.isVersion(last.lowercased()) {
+            names.append(words.dropLast().joined(separator: " "))
+        }
+        let file = WindowsPath.lastComponent(program.windowsPath) as NSString
+        if file.pathExtension.lowercased() == "exe" {
+            let stem = file.deletingPathExtension
+            if !stem.isEmpty, !names.contains(where: { $0.caseInsensitiveCompare(stem) == .orderedSame }) {
+                names.append(stem)
+            }
+        }
+        return names
+    }
 
     /// A name Finder accepts: no slashes or colons, no leading dot, not empty.
     static func sanitizedName(_ raw: String) -> String {
