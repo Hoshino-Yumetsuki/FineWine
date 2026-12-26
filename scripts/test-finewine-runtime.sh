@@ -14,6 +14,8 @@
 #      (tests/runtime/memtrace.c)
 #   4c2. enforces 4K no-access pages of a program's image inside 16K host pages
 #      (tests/runtime/precise-pages.c)
+#   4c3. reclaims the footprint of dirty pages on MEM_RESET with and without zero pages
+#      and preserves mixed pages, write tracking and shared views (tests/runtime/mem-reset.c)
 #   4d. never runs x86 code in its old form after a program rewrote it without notice
 #      (tests/runtime/code-rewrite-silent.c)
 #   4e. with FINEWINE_TEST_VCRUNTIME140=/path/to/vcruntime140.dll, loads Wine's msvcp140 with
@@ -44,7 +46,9 @@
 #      (tests/runtime/retina-start.c)
 #   6c. with FINEWINE_TEST_ACTIVATE=1 (it switches apps three times): switching to a program does
 #      not make Wine read the displays again when they have not changed (tests/runtime/idle-window.c)
-#   6d. with KosmicKrisp in the runtime and on macOS 26 or later: a Vulkan device and a window
+#   6d. with KosmicKrisp in the runtime and on macOS 26 or later: the live memory budget and
+#      host port references (tests/kosmickrisp/memory-budget.c, optional KK_VULKAN_INCLUDE
+#      for the headers), a Vulkan device and a window
 #      through KosmicKrisp, the fall back to MoltenVK, Direct3D 12 through Wine's vkd3d on it, and,
 #      with vkd3d-proton in the runtime, what that offers, renders and presents on KosmicKrisp, and
 #      whether its minimum and maximum filtering samplers reduce and ExecuteIndirect changes state
@@ -192,9 +196,28 @@ else
   echo "  - mixed VC++ check skipped: set FINEWINE_TEST_VCRUNTIME140 to Microsoft's local x64 vcruntime140.dll"
 fi
 
-# x64 programs, translated by FEX. Needs FEX in the runtime (scripts/build-fex.sh) and the
-# llvm-mingw compiler it downloads, to build the two x64 test programs.
+# Unlike the architecture-paired tests below, the footprint test only needs x64 MinGW.
 MINGW="$REPO/build/llvm-mingw/bin/x86_64-w64-mingw32-clang"
+reset_cc="$MINGW"
+[ -x "$reset_cc" ] || reset_cc="$(command -v x86_64-w64-mingw32-gcc || :)"
+if [ -f "$RT/lib/wine/aarch64-windows/xtajit64.dll.winestub" ] && [ -x "$reset_cc" ]; then
+  if "$reset_cc" -O1 -o "$WORK/mem-reset.exe" "$REPO/tests/runtime/mem-reset.c" >"$WORK/mem-reset-build.log" 2>&1 \
+     && /usr/bin/clang -O1 -o "$WORK/mem-reset" "$REPO/tests/runtime/mem-reset.c" >>"$WORK/mem-reset-build.log" 2>&1; then
+    for zero in 0 1; do
+      if FINEWINE_ZERO_PAGES=$zero "$WORK/mem-reset" "$RT/bin/wine" "$WORK/mem-reset.exe" >"$WORK/mem-reset-$zero.log" 2>&1; then
+        pass "x64: MEM_RESET drops dirty pages (zero pages=$zero)"
+      else
+        fail "x64: MEM_RESET (zero pages=$zero)"; tail -n 8 "$WORK/mem-reset-$zero.log"
+      fi
+    done
+  else
+    fail "could not build tests/runtime/mem-reset.c"; tail -n 3 "$WORK/mem-reset-build.log"
+  fi
+else
+  echo "  - MEM_RESET footprint skipped: needs FEX and an x64 MinGW compiler"
+fi
+
+# Other x64 programs translated by FEX need the llvm-mingw toolchain from scripts/build-fex.sh.
 if [ ! -f "$RT/lib/wine/aarch64-windows/xtajit64.dll.winestub" ]; then
   echo "  - x64 checks skipped: FEX is not installed in this runtime (scripts/build-fex.sh all)"
 elif [ ! -x "$MINGW" ]; then
@@ -980,11 +1003,13 @@ else
   # modules that asked for them, and totals with its footprint every five seconds (patch 0034).
   if "$MINGW" -O1 -o "$WORK/memtrace.exe" "$REPO/tests/runtime/memtrace.c" >"$WORK/memtrace-build.log" 2>&1; then
     mkdir -p "$WORK/memtrace"
-    out="$(FINEWINE_MEMORY_TRACE="$WORK/memtrace" "$RT/bin/wine" "$WORK/memtrace.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
+    out="$(FINEWINE_ZERO_PAGES=1 FINEWINE_MEMORY_TRACE="$WORK/memtrace" \
+           "$RT/bin/wine" "$WORK/memtrace.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
     mlog="$(ls "$WORK/memtrace"/memtrace-*.log 2>/dev/null | head -n 1)"
     missing=""
     for want in 'reserve+commit .*size=32.00 .*callers: .*memtrace.exe' 'reset .*size=32.00' 'decommit .*size=32.00' \
-                'release .*size=32.00' 'map .*size=16.00' 'unmap .*size=16.00' 'totals footprint=[1-9].* decommit-kept=[0-9]'; do
+                'release .*size=32.00' 'map .*size=16.00' 'unmap .*size=16.00' 'totals footprint=[1-9].* decommit-kept=[0-9]' \
+                'reset-remapped=33\.00'; do
       [ -n "$mlog" ] && [ "$(grep -c -e "$want" "$mlog")" -ge 1 ] || missing="$missing [$want]"
     done
     quiet="$("$RT/bin/wine" "$WORK/memtrace.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
@@ -2482,6 +2507,16 @@ if [ ! -f "$KK_LIB" ]; then
 elif ! [ "${KK_MACOS%%.*}" -ge 26 ] 2>/dev/null; then
   echo "  - KosmicKrisp checks skipped: the driver needs macOS 26 or later, and this Mac has macOS ${KK_MACOS:-of an unknown version}"
 else
+  kk_headers="${KK_VULKAN_INCLUDE:-$REPO/build/kosmickrisp-deps-src/mesa/include}"
+  [ -f "$kk_headers/vulkan/vulkan.h" ] || kk_headers="$VKH"
+  if [ ! -f "$kk_headers/vulkan/vulkan.h" ]; then
+    echo "  - KosmicKrisp memory budget skipped: set KK_VULKAN_INCLUDE to the Vulkan headers directory"
+  elif /usr/bin/clang -O1 -I"$kk_headers" -o "$WORK/memory-budget" "$REPO/tests/kosmickrisp/memory-budget.c" >"$WORK/kk-budget.log" 2>&1 \
+       && MESA_SHADER_CACHE_DIR="$WORK" FW_KK_PIPELINE_ARCHIVE_DIR=0 "$WORK/memory-budget" "$KK_LIB" >>"$WORK/kk-budget.log" 2>&1; then
+    pass "KosmicKrisp: stable Vulkan heap limits, Metal allocation accounting and balanced host port references"
+  else
+    fail "KosmicKrisp: memory budget"; tail -n 8 "$WORK/kk-budget.log"
+  fi
   kk_archs="ARM64"; kk_count=1
   [ "$have_x64" = 1 ] && { kk_archs="ARM64 and x64"; kk_count=2; }
   kk_programs(){ # test [libs...] -> the test's programs, built now if an earlier check did not

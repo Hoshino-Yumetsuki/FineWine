@@ -1,0 +1,138 @@
+kk: bound live UMA headroom and release the host port
+
+The availability query used by 0049 leaves two Mach host send rights per
+budget request (8 to 264 across 128 queries). It counts all inactive pages
+as available, including anonymous pages that may require compression or swap.
+On a 16 GiB Mac the game process itself can already exceed physical RAM.
+
+Take one host sample with a balanced send right and use the kernel page
+size. Bound the inactive contribution by non-speculative file pages; the
+kernel does not report the intersection, so this is still an estimate.
+Limit additional growth to the space between task footprint and Metal's
+recommended working set, bounded by physical RAM. These are two bounds on
+the same shared memory, not separate charges. Keep 0049's 90% margin, floor
+and actual Metal usage. A failed host query adds no room. With no footprint
+sample use the host estimate, still bounded by the working set. No work on
+draws or allocations unless the caller explicitly requests a budget.
+
+Leave heap size, single-resource limits, DXGI overrides and caches alone.
+
+Tested with tests/kosmickrisp/memory-budget.c on Apple silicon: host send
+rights stayed at 2 over 128 queries, Metal usage went from
+5 to 37 to 5 MiB and heap size stayed at 8192 MiB. Also run the arithmetic
+checks in tests/kosmickrisp/memory-headroom.sh with the patched source.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+index 912ae6a..c733560 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -33,6 +33,8 @@
+ #include "vk_drm_syncobj.h"
+ #include "vk_shader_module.h"
+
++#include <mach/mach.h>
++#include <mach/vm_page_size.h>
+ #include <stdlib.h>
+ #include <string.h>
+
+@@ -1213,13 +1215,44 @@ kk_sysmem_heap_budget(uint64_t heap_size, uint64_t used, uint64_t available)
+ }
+
+ static uint64_t
+-kk_get_sysmem_heap_budget(uint64_t heap_size, uint64_t used)
++kk_sysmem_available(const vm_statistics64_data_t *vm, uint64_t page_size,
++                    uint64_t working_set, uint64_t footprint)
+ {
+-   uint64_t available;
+-   if (!os_get_available_system_memory(&available))
+-      available = 0;
++   /* Inactive anonymous pages may need compression or swap. File pages
++    * are only an upper bound on the reclaimable part of the inactive
++    * list. Speculative pages are already included in free_count. */
++   uint64_t file = vm->external_page_count;
++   file -= MIN2(file, vm->speculative_count);
++   uint64_t inactive = MIN2(vm->inactive_count, file);
++   uint64_t available = (vm->free_count + inactive) * page_size;
++
++   /* Only constrain further growth. The task footprint can already include
++    * Metal resources; never subtract currentAllocatedSize from it again. */
++   return MIN2(available, working_set - MIN2(working_set, footprint));
++}
+
+-   return kk_sysmem_heap_budget(heap_size, used, available);
++static uint64_t
++kk_get_sysmem_heap_budget(const struct kk_memory_heap *heap, uint64_t used)
++{
++   vm_statistics64_data_t vm;
++   mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
++   host_t host = mach_host_self();
++   kern_return_t kr = host_statistics64(host, HOST_VM_INFO64,
++                                        (host_info64_t)&vm, &count);
++   mach_port_deallocate(mach_task_self(), host);
++   if (kr != KERN_SUCCESS || count < HOST_VM_INFO64_REV1_COUNT)
++      return kk_sysmem_heap_budget(heap->size, used, 0);
++
++   uint64_t footprint = 0;
++   task_vm_info_data_t task;
++   count = TASK_VM_INFO_COUNT;
++   if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&task,
++                 &count) == KERN_SUCCESS && count >= TASK_VM_INFO_REV1_COUNT)
++      footprint = task.phys_footprint;
++
++   uint64_t available = kk_sysmem_available(&vm, vm_kernel_page_size,
++                                            heap->working_set, footprint);
++   return kk_sysmem_heap_budget(heap->size, used, available);
+ }
+
+ static void
+@@ -1360,9 +1393,12 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+    uint64_t physical;
+    if (!os_get_total_physical_memory(&physical))
+       physical = 0;
+-   const uint64_t sysmem_size_B = kk_sysmem_heap_size(
+-      mtl_device_recommended_max_working_set_size(pdev->mtl_dev_handle),
+-      physical);
++   const uint64_t recommended =
++      mtl_device_recommended_max_working_set_size(pdev->mtl_dev_handle);
++   const uint64_t sysmem_size_B = kk_sysmem_heap_size(recommended, physical);
++   uint64_t working_set = recommended ? recommended : physical;
++   if (physical)
++      working_set = MIN2(working_set, physical);
+    if (sysmem_size_B == 0) {
+       result = vk_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
+                          "Failed to size the unified memory heap");
+@@ -1403,6 +1439,7 @@ kk_enumerate_physical_devices(struct vk_instance *_instance)
+    pdev->mem_heaps[sysmem_heap_idx] = (struct kk_memory_heap){
+       .size = sysmem_size_B,
+       .flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
++      .working_set = working_set,
+       .budget = kk_get_sysmem_heap_budget,
+       .used = kk_get_sysmem_heap_used,
+    };
+@@ -1517,7 +1554,7 @@ kk_GetPhysicalDeviceMemoryProperties2(
+          for (unsigned i = 0; i < pdev->mem_heap_count; i++) {
+             const struct kk_memory_heap *heap = &pdev->mem_heaps[i];
+             p->heapUsage[i] = heap->used(pdev);
+-            p->heapBudget[i] = heap->budget(heap->size, p->heapUsage[i]);
++            p->heapBudget[i] = heap->budget(heap, p->heapUsage[i]);
+          }
+
+          /* From the Vulkan 1.3.278 spec:
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.h b/src/kosmickrisp/vulkan/kk_physical_device.h
+index fc9ddbe..37db220 100644
+--- a/src/kosmickrisp/vulkan/kk_physical_device.h
++++ b/src/kosmickrisp/vulkan/kk_physical_device.h
+@@ -30,9 +30,10 @@ struct kk_queue_family {
+
+ struct kk_memory_heap {
+    uint64_t size;
+    VkMemoryHeapFlags flags;
+-   uint64_t (*budget)(uint64_t heap_size, uint64_t used);
++   uint64_t working_set;
++   uint64_t (*budget)(const struct kk_memory_heap *heap, uint64_t used);
+    uint64_t (*used)(struct kk_physical_device *pdev);
+ };
+
+ struct kk_device_info {

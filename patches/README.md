@@ -551,6 +551,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0189` | ntdll: separate repeated mixed read faults from ineligible loads and alias fills | FineWine |
 | `0193` | win32u: expose Mac system fonts to programs that read the Windows Fonts folder directly | FineWine |
 | `0195` | winemac: a display attached after Wine started gets its original mode recorded, so Retina mode reports it in pixels (it was reported in points, and windows on it were half size) | FineWine |
+| `0196` | ntdll: reclaim private copies of zero pages on `MEM_RESET` on Apple silicon | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -1535,6 +1536,14 @@ input-method ones:
   no entry now gets one from its current mode when it is first looked up, published under its
   name only once complete. `tests/runtime/late-display.m` attaches a HiDPI virtual display and
   `tests/runtime/late-display.c` prints what programs see.
+- `0196-ntdll-reclaim-zero-backed-pages-on-mem-reset.patch`: on Apple silicon, the reusable
+  advice in `0168` succeeds but leaves dirty copies of `0036`'s zero file in the footprint.
+  For private zero-backed allocations, remap only whole host pages of plain committed read/write
+  memory. Skip mixed and partial pages, write tracking and JIT buffers. With zero pages disabled,
+  the anonymous path is unchanged. Many separate small resets can split mappings; the
+  memory log's `reset-remapped` counts MiB replaced, not unique pages or physical savings.
+  `tests/runtime/mem-reset.c` measures the Wine process before and after each reset and
+  checks page protections, write tracking and shared mappings.
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:
@@ -2122,6 +2131,7 @@ user's decision). See [37-kosmickrisp-and-vkd3d-proton.md](../docs/project-infor
 | `0085` | correlate slow Metal calls with Vulkan pipeline requests and Wine waits | FineWine |
 | `0086` | share large Metal libraries across concurrent and repeated requests | FineWine |
 | `0087` | keep colliding stages and overlap two cold graphics libraries | FineWine |
+| `0088` | bound live UMA budget headroom and release the host port after each query | FineWine |
 
 - `0001-kk-transform-feedback.patch`: VK_EXT_transform_feedback, which vkd3d-proton will not
   create a device without ("Lacking support for transform feedback") and Direct3D stream
@@ -2549,8 +2559,8 @@ Each patch says how it was checked; all four are FineWine's own.
   per shader. Write-up: [`docs/project-information/50-re-engine.md`](../docs/project-information/50-re-engine.md).
 
 - `0049`: the Vulkan heap is at most half of physical RAM (8 GiB on a 16 GiB Mac) and no
-  larger than Metal's recommended working set. Its live budget accounts for usage and free
-  and inactive memory. This is an advertised budget, not a cap on total process memory.
+  larger than Metal's recommended working set. See `0088` for the live budget. This is
+  an advertised budget, not a cap on total process memory.
 - `0050`: in addition to 0036's idle writes, pending builds trigger a checkpoint after 64
   build calls or the flush interval. New builds wait while admitted builds drain and Metal
   writes the chunk. See 0059 for the drain timeouts. The trigger counts calls, not bytes.
@@ -2821,6 +2831,14 @@ Each patch says how it was checked; all four are FineWine's own.
   or serialization still invalidate it. Run `python3 -I tests/kosmickrisp/library-pair.py
   <patched-mesa>` for deliberately colliding keys, failures and opposing
   concurrent requests. Use `disk-cache.sh` in both directions for `0086`/`0087`.
+- `0088`: `VK_EXT_memory_budget` no longer treats every inactive page as free. Bound
+  the inactive contribution by non-speculative file pages and the extra headroom by
+  Metal's recommended working set minus the task footprint. The latter can already
+  include GPU allocations. Keep `0049`'s 90% margin, heap size and resource limits.
+  Release the Mach host port after each query. This is advice for Vulkan clients;
+  DXMT's DXGI budget is separate. `tests/kosmickrisp/memory-budget.c` checks allocation, free and port
+  references. Run `sh tests/kosmickrisp/memory-headroom.sh <patched-mesa>` to check
+  the arithmetic without putting the machine under pressure.
 
 ## `vkd3d-proton/` — Direct3D 12 on KosmicKrisp
 

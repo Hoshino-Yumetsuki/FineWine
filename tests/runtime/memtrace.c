@@ -39,6 +39,8 @@ int main( void )
     if (small)
     {
         memset( small, 0x33, SMALL );
+        /* Below the event threshold: only the middle MiB is remappable. */
+        ok &= VirtualAlloc( small + 4096, 1024 * 1024 + 16384, MEM_RESET, PAGE_READWRITE ) != NULL;
         for (i = 0; i < 100; i++) ok &= VirtualFree( small + i * 2 * 4096, 4096, MEM_DECOMMIT );
     }
     Sleep( 5200 );  /* past the trace's five-second totals interval */
