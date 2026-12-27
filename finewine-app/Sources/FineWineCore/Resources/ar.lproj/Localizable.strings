@@ -1582,3 +1582,5 @@
 "steam.err_runner_no_game" = "طلب Steam الملف %@ وهو خارج مجلد اللعبة، لذا لا يمكن إظهاره للآلة الافتراضية.";
 "steam.err_runner_no_play" = "يشغّل «%1$@» برامجه عبر %2$@ الذي لا يدعم تشغيل ألعاب Steam بعد. حدّث Seemless ثم أعد المحاولة مرة أخرى.";
 "steam.err_runner_no_vm_bridge" = "يشغّل «%@» برامجه في آلة افتراضية، ولا تحتوي أي بيئة تشغيل في FineWine على جسر Steam للآلات الافتراضية (VM). حدّث FineWine ثم أعد المحاولة مرة أخرى.";
+"config.unreal_engine_videos_title" = "Unreal Engine videos (experimental)";
+"config.unreal_engine_videos_desc" = "Offers Unreal Engine Electra the system-memory NV12 video path needed by some macOS games. Per prefix, off by default; turn it off to restore the normal decoder path.";

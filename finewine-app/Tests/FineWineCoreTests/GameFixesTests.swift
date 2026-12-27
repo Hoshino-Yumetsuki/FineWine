@@ -55,6 +55,14 @@ final class GameFixesTests: XCTestCase {
         XCTAssertEqual(settings.environmentVariables().first { $0.0 == "FINEWINE_HIDE_WINE_EXPORTS" }?.1, "1")
         XCTAssertNil(settings.environmentVariables(supporting: []).first { $0.0 == "FINEWINE_HIDE_WINE_EXPORTS" })
     }
+
+    func testUnrealEngineVideoWorkaroundIsPerPrefixAndOffByDefault() {
+        var settings = PrefixSettings()
+        XCTAssertFalse(settings.unrealEngineVideos)
+        XCTAssertNil(settings.environmentVariables().first { $0.0 == "FINEWINE_UNREAL_ENGINE_VIDEOS" })
+        settings.unrealEngineVideos = true
+        XCTAssertEqual(settings.environmentVariables().first { $0.0 == "FINEWINE_UNREAL_ENGINE_VIDEOS" }?.1, "1")
+    }
 }
 
 final class StartupDialogTests: XCTestCase {

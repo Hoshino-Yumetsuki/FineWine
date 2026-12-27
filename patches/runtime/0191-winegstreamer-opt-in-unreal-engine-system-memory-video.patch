@@ -1,0 +1,49 @@
+winegstreamer: opt in to Unreal Engine system-memory video output
+
+Unreal Electra needs the Media Foundation decoder's system-memory output
+path on macOS. This opt-in version refuses the D3D manager, disables D3D
+awareness, and asks the allocator to provide samples with IMF2DBuffer.
+
+The source approach is adapted from the winevideo changes carried by
+MacGameVideoFix/MacGameFix. It is guarded by FINEWINE_UNREAL_ENGINE_VIDEOS
+so other prefixes retain normal behavior. Attribution and licensing are
+documented in docs/project-information/64-unreal-engine-videos.md.
+
+diff --git a/dlls/winegstreamer/video_decoder.c b/dlls/winegstreamer/video_decoder.c
+--- a/dlls/winegstreamer/video_decoder.c
++++ b/dlls/winegstreamer/video_decoder.c
+@@ -840,5 +840,10 @@ static HRESULT WINAPI transform_ProcessMessage(IMFTransform *iface, MFT_MESSAGE_TYPE message,
+     switch (message)
+     {
+     case MFT_MESSAGE_SET_D3D_MANAGER:
++        if (getenv("FINEWINE_UNREAL_ENGINE_VIDEOS") && param)
++        {
++            WARN("FINEWINE_UNREAL_ENGINE_VIDEOS: refusing D3D manager; using system-memory output.\n");
++            return E_NOTIMPL;
++        }
+         if (FAILED(hr = IMFVideoSampleAllocatorEx_SetDirectXManager(decoder->allocator, (IUnknown *)param)))
+             return hr;
+@@ -1660,6 +1665,6 @@ static HRESULT video_decoder_create_with_types(const GUID *const *input_types, UINT input_type_count,
+     if (FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_LOW_LATENCY, FALSE))
+-            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D_AWARE, TRUE))
+-            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D11_AWARE, TRUE))
++            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D_AWARE, !getenv("FINEWINE_UNREAL_ENGINE_VIDEOS")))
++            || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes, &MF_SA_D3D11_AWARE, !getenv("FINEWINE_UNREAL_ENGINE_VIDEOS")))
+             || FAILED(hr = IMFAttributes_SetUINT32(decoder->attributes,
+                     &MFT_DECODER_EXPOSE_OUTPUT_TYPES_IN_NATIVE_ORDER, FALSE)))
+         goto failed;
+@@ -1690,3 +1696,6 @@ static HRESULT video_decoder_create_with_types(const GUID *const *input_types, UINT input_type_count,
+ 
++    if (getenv("FINEWINE_UNREAL_ENGINE_VIDEOS"))
++        decoder->output_info.dwFlags |= MFT_OUTPUT_STREAM_PROVIDES_SAMPLES;
++
+     if (FAILED(hr = MFCreateAttributes(&decoder->output_attributes, 0)))
+         goto failed;
+@@ -1742,6 +1751,6 @@ HRESULT h264_decoder_create(REFIID riid, void **out)
+     decoder->input_info.dwFlags = MFT_INPUT_STREAM_WHOLE_SAMPLES | MFT_INPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER
+             | MFT_INPUT_STREAM_FIXED_SAMPLE_SIZE;
+     decoder->input_info.cbSize = 0x1000;
+-    decoder->output_info.dwFlags = MFT_OUTPUT_STREAM_WHOLE_SAMPLES | MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER
++    decoder->output_info.dwFlags |= MFT_OUTPUT_STREAM_WHOLE_SAMPLES | MFT_OUTPUT_STREAM_SINGLE_SAMPLE_PER_BUFFER
+             | MFT_OUTPUT_STREAM_FIXED_SAMPLE_SIZE;
+     decoder->output_info.cbSize = 1920 * 1088 * 2;

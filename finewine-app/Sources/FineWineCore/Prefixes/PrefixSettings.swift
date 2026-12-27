@@ -471,6 +471,10 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
     /// `r.ShaderPipelineCache.Enabled=0` in the game's Engine.ini): they start sooner, and
     /// build each pipeline when it is first needed instead, which stutters while playing.
     public var skipUnrealShaderSetup: Bool = false
+    /// Make Wine's Media Foundation H.264 decoder expose the system-memory NV12/2D path that
+    /// Unreal Engine's Electra video player requires on macOS. Off by default because it is a
+    /// compatibility workaround, not a general media setting; it is scoped to this prefix.
+    public var unrealEngineVideos: Bool = false
     /// Let games that offer NVIDIA DLSS use Apple's MetalFX instead: super resolution as
     /// MetalFX upscaling, frame generation as MetalFX frame interpolation. Direct3D 10 and 11
     /// games get it from DXMT; Direct3D 12 and Vulkan games from the runtime's MoltenVK. FSR
@@ -731,6 +735,7 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
             ?? (mesaShaderLimit == d.mesaShaderLimit)
         tuneShaderCompilation = try c.decodeIfPresent(Bool.self, forKey: .tuneShaderCompilation) ?? d.tuneShaderCompilation
         skipUnrealShaderSetup = try c.decodeIfPresent(Bool.self, forKey: .skipUnrealShaderSetup) ?? d.skipUnrealShaderSetup
+        unrealEngineVideos = try c.decodeIfPresent(Bool.self, forKey: .unrealEngineVideos) ?? d.unrealEngineVideos
         debugChannels = try c.decodeIfPresent(String.self, forKey: .debugChannels) ?? d.debugChannels
         streamlineLog = try c.decodeIfPresent(Bool.self, forKey: .streamlineLog) ?? d.streamlineLog
         debugLogging = try c.decodeIfPresent(Bool.self, forKey: .debugLogging) ?? d.debugLogging
@@ -1028,6 +1033,7 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
         // Live controls draw over the controls that "Match macOS" draws, so they need it on.
         if has(.liveControls), liveMacControls, macAppearance { out.append(("FINEWINE_LIVE_CONTROLS", "1")) }
         if has(.starRailWorkarounds), !starRailWorkarounds { out.append(("FINEWINE_STARRAIL_WORKAROUNDS", "0")) }
+        if unrealEngineVideos { out.append(("FINEWINE_UNREAL_ENGINE_VIDEOS", "1")) }
         if has(.compatSwitches), hideWineExports { out.append(("FINEWINE_HIDE_WINE_EXPORTS", "1")) }
         if has(.emulator), hideHypervisor { out.append(("FEX_HIDEHYPERVISORBIT", "1")) }
         if has(.zeroPages), zeroPages { out.append(("FINEWINE_ZERO_PAGES", "1")) }

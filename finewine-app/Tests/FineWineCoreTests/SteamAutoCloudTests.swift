@@ -183,6 +183,23 @@ final class SteamAutoCloudTests: XCTestCase {
         XCTAssertEqual(try text(other.appendingPathComponent("pfx/drive_c/users/steamuser/Saved Games/save")), "first")
     }
 
+    func testReusesItsOwnedCompatdataAfterSteamRecreatesWineRegistries() throws {
+        try launch()
+        let system = compat.appendingPathComponent("pfx/system.reg")
+        let userReg = compat.appendingPathComponent("pfx/user.reg")
+        sandbox.write("system", to: system)
+        sandbox.write("user", to: userReg)
+
+        XCTAssertNoThrow(try launch())
+        XCTAssertFalse(fm.fileExists(atPath: system.path))
+        XCTAssertFalse(fm.fileExists(atPath: userReg.path))
+        let backups = try fm.contentsOfDirectory(at: compat, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(".finewine-registry-backup-") }
+        let backup = try XCTUnwrap(backups.first)
+        XCTAssertEqual(try text(backup.appendingPathComponent("system.reg")), "system")
+        XCTAssertEqual(try text(backup.appendingPathComponent("user.reg")), "user")
+    }
+
     func testDoesNotReplaceDirectoriesOrFollowLinkedProfilesAndSaveFiles() throws {
         let outside = sandbox.root.appendingPathComponent("Mac Documents"), original = outside.appendingPathComponent("private")
         sandbox.write("private", to: original)
