@@ -12,6 +12,8 @@
 #      (tests/runtime/hang-target.c, runtime-extras/hang-snapshot)
 #   4c. writes a memory log when asked: large allocations with their caller, and totals
 #      (tests/runtime/memtrace.c)
+#   4c1. gives memory back to macOS on MEM_RESET, with and without zero pages
+#      (tests/runtime/mem-reset.c, mem-reset.sh)
 #   4c2. enforces 4K no-access pages of a program's image inside 16K host pages
 #      (tests/runtime/precise-pages.c)
 #   4d. never runs x86 code in its old form after a program rewrote it without notice
@@ -991,6 +993,20 @@ else
     else fail "memory log is missing lines:$missing (program said '$out')"; fi
   else
     fail "could not build tests/runtime/memtrace.c"; tail -n 3 "$WORK/memtrace-build.log"
+  fi
+  if "$MINGW" -O1 -o "$WORK/mem-reset.exe" "$REPO/tests/runtime/mem-reset.c" >"$WORK/mem-reset-build.log" 2>&1; then
+    if "$REPO/tests/runtime/mem-reset.sh" "$RT" "$WORK/mem-reset.exe" >"$WORK/mem-reset.log" 2>&1; then
+      pass "MEM_RESET gives memory back to macOS, with and without zero pages"
+    else fail "MEM_RESET does not give memory back:"; tail -n 3 "$WORK/mem-reset.log"; fi
+  else
+    fail "could not build tests/runtime/mem-reset.c"; tail -n 3 "$WORK/mem-reset-build.log"
+  fi
+  if "$REPO/build/llvm-mingw/bin/aarch64-w64-mingw32-clang" -O1 -o "$WORK/mem-reset-arm64.exe" "$REPO/tests/runtime/mem-reset.c" >"$WORK/mem-reset-build.log" 2>&1; then
+    if "$REPO/tests/runtime/mem-reset.sh" "$RT" "$WORK/mem-reset-arm64.exe" >"$WORK/mem-reset.log" 2>&1; then
+      pass "MEM_RESET gives memory back in an ARM64 program and leaves MAP_JIT code buffers alone"
+    else fail "MEM_RESET in an ARM64 program:"; tail -n 3 "$WORK/mem-reset.log"; fi
+  else
+    fail "could not build tests/runtime/mem-reset.c for ARM64"; tail -n 3 "$WORK/mem-reset-build.log"
   fi
   # An installer that starts the 32-bit setup program of a runtime Wine has built in must see
   # it succeed without it running (a stand-in runs). Any other 32-bit program runs when the

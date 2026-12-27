@@ -1,0 +1,91 @@
+ntdll: give MEM_RESET memory back to macOS by mapping fresh pages
+
+A program resets memory (VirtualAlloc with MEM_RESET) to say that it no longer needs what is in
+it. The first version of this patch passed that on with madvise(MADV_FREE_REUSABLE). It had been
+measured only in a native program with anonymous memory, and did nothing for most players: with
+FINEWINE_ZERO_PAGES=1 (patch 0036), which FineWine sets by default, a program's memory is a
+private mapping of a file, where macOS answers success and frees nothing. Reported by moonchime
+in #169. It also treated memory shared through a section like the program's own.
+
+The range is now mapped again, the way decommit_pages() does it: with zero pages when they are
+on, with anonymous memory otherwise. Only whole host pages (16K) that are plain committed
+read-write are replaced. Pages with any other protection, the 4K pages at the edges, and
+sections keep their contents. So do the bytes that share a page with a range that starts or ends
+inside one: they are outside of what the program gave. Code buffers in MAP_JIT memory are left
+alone (patch 0170).
+
+Measured on an M1 Pro (macOS 27.2.1) in Wine, median of 3 runs, the footprint after writing 256 MB,
+after MEM_RESET, and after writing it again:
+
+                          before              after
+  ARM64, zero pages on    261, 261, 261 MB    261, 4, 261 MB
+  ARM64, zero pages off   261, 5, 5 MB        261, 4, 261 MB
+  x64, zero pages on      268, 268, 268 MB    268, 12, 268 MB
+  x64, zero pages off     268, 12, 12 MB      268, 12, 268 MB
+
+The last column of "before" is the other fault: memory marked reusable stayed out of the
+footprint while the program was using it again.
+
+There is no switch: MEM_RESET is a hint, and only programs that use it are affected.
+Test: tests/runtime/mem-reset.c and mem-reset.sh.
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index c4c3a6d..11fbb1d 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -6058,6 +6058,45 @@ void virtual_enable_write_exceptions( BOOL enable )
+ }
+ 
+ 
++#ifdef __APPLE__
++/* FineWine: give the memory of a MEM_RESET range back to macOS, by mapping fresh pages over it.
++ *
++ * madvise() is no use here. MADV_DONTNEED keeps the pages charged to the process, and
++ * MADV_FREE_REUSABLE answers success but frees nothing on a private file mapping, which is what
++ * zero_pages_map() makes; on anonymous memory it leaves the pages out of the footprint even
++ * after the program has written them again.
++ *
++ * Only host pages that are plain committed read-write in all of their 4K pages are replaced;
++ * the rest keep their contents, which MEM_RESET allows. The range is the one the program gave, not
++ * rounded out to pages: what shares a page with its ends is still in use.
++ * virtual_mutex must be held by caller. */
++static void reset_pages( char *base, size_t size )
++{
++    const BYTE rw = VPROT_COMMITTED | VPROT_READ | VPROT_WRITE;
++    char *ptr = ROUND_ADDR( base + host_page_mask, host_page_mask );
++    char *end = ROUND_ADDR( base + size, host_page_mask ), *start = NULL;
++
++    for ( ; ptr <= end; ptr += host_page_size)
++    {
++        BOOL plain = ptr < end;
++        size_t i;
++
++        for (i = 0; plain && i < host_page_size; i += page_size) plain = get_page_vprot( ptr + i ) == rw;
++        if (plain)
++        {
++            if (!start) start = ptr;
++            continue;
++        }
++        if (!start) continue;
++        if (zero_pages_fd != -1) zero_pages_map( start, ptr - start, PROT_READ | PROT_WRITE );
++        else anon_mmap_fixed( start, ptr - start, PROT_READ | PROT_WRITE, 0 );
++        if (needs_force_exec( start )) mprotect_range( start, ptr - start, 0, 0 );
++        start = NULL;
++    }
++}
++#endif
++
++
+ /***********************************************************************
+  *             allocate_virtual_memory
+  *
+@@ -6164,6 +6203,9 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+     else if (type & MEM_RESET)
+     {
+         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
++#ifdef __APPLE__
++        else if (is_view_valloc( view ) && !(view->protect & VPROT_SYSTEM)) reset_pages( *ret, *size_ptr );
++#endif
+         else madvise( base, size, MADV_DONTNEED );
+     }
+     else  /* commit the pages */

@@ -146,3 +146,7 @@ Start at the **[documentation index](docs/README.md)**. The main entry points:
 ## Contributing
 
 PRs that improve the build and deploy scripts, the apps, and testing on more chips and macOS versions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). The two Rosetta signal-handling fixes are general CrossOver-on-Apple-Silicon bugs and are worth reporting to CodeWeavers (WineHQ bug 45083 is the reference).
+
+## Contributors
+
+[![Contributors](https://contrib.rocks/image?repo=stoicswe/FineWine)](https://github.com/stoicswe/FineWine/graphs/contributors)

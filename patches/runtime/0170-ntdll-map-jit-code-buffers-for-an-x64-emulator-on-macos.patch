@@ -22,9 +22,10 @@ NtQueryVirtualMemory class MemoryFineWineJit (0x465a), one ULONG operation:
 
 A converted range is in a small table (64 entries, read without a lock).
 mprotect_range leaves it alone, because macOS refuses mprotect on MAP_JIT memory.
-Decommitting it clears it instead of remapping it, and freeing it drops it from
-the table. Windows protections set later are recorded but not enforced on the
-host. Only the emulator's own buffers are converted.
+Decommitting it clears it instead of remapping it, MEM_RESET (0168) leaves it as
+it is, and freeing it drops it from the table. Windows protections set later are
+recorded but not enforced on the host. Only the emulator's own buffers are
+converted.
 
 The kernel restores a thread's write or execute choice when a signal handler
 returns, so the fault handler cannot change it. A store into a converted range
@@ -419,7 +420,18 @@ index 2e6cf27..b145872 100644
  #endif
  
  
-@@ -7218,6 +7444,9 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
+@@ -6076,6 +6302,10 @@ static void reset_pages( char *base, size_t size )
+     char *ptr = ROUND_ADDR( base + host_page_mask, host_page_mask );
+     char *end = ROUND_ADDR( base + size, host_page_mask ), *start = NULL;
+ 
++#if defined(__APPLE__) && defined(__aarch64__)
++    /* FineWine: a converted code buffer cannot be remapped without losing MAP_JIT; keep it. */
++    if (jit_range_end && virtual_is_jit_range( (ULONG_PTR)base, size )) return;
++#endif
+     for ( ; ptr <= end; ptr += host_page_size)
+     {
+         BOOL plain = ptr < end;
+@@ -7218,6 +7448,9 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
          case MemoryFineWineMixedRead:
              if (process != GetCurrentProcess()) return STATUS_INVALID_HANDLE;
              return query_mixed_read( (ULONG_PTR)addr, buffer, len );
