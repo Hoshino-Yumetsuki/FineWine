@@ -248,6 +248,7 @@ struct PerformanceReportSheet: View {
     let completion: (Result<Void, Error>) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var submitting = false
+    @State private var submissionError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -257,6 +258,11 @@ struct PerformanceReportSheet: View {
             TextEditor(text: .constant(report.json))
                 .font(.system(.body, design: .monospaced))
                 .frame(minHeight: 300).border(.quaternary)
+            if let submissionError {
+                Label(submissionError, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Button("Cancel", role: .cancel) { dismiss() }
                 Spacer()
@@ -269,17 +275,23 @@ struct PerformanceReportSheet: View {
     }
 
     private func submit() {
-        guard let endpoint = PerformanceReporting.endpoint, report.avgFps != nil else {
+        guard let endpoint = PerformanceReporting.endpoint else {
+            submissionError = PerformanceReportingError.endpointUnavailable.localizedDescription
             completion(.failure(PerformanceReportingError.endpointUnavailable))
             return
         }
         submitting = true
+        submissionError = nil
         Task {
             do {
                 try await PerformanceReporting.send(report, to: endpoint)
                 await MainActor.run { completion(.success(())); dismiss() }
             } catch {
-                await MainActor.run { submitting = false; completion(.failure(error)) }
+                await MainActor.run {
+                    submitting = false
+                    submissionError = error.localizedDescription
+                    completion(.failure(error))
+                }
             }
         }
     }
