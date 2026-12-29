@@ -131,6 +131,9 @@ static void check_view(BOOL redirected)
     close_handle(check_path(NULL, NAME(NATIVE L"\\DriverStore\\FileRepository"), FILE_DIRECTORY_FILE,
                             redirected ? WINDOWS L"\\sysnative\\DriverStore\\FileRepository" :
                                          NATIVE L"\\DriverStore\\FileRepository"));
+    close_handle(check_path(NULL, COUNTED(SYSTEM L"\\DriverStore\\FileRepository"), FILE_DIRECTORY_FILE,
+                            redirected ? WINDOWS L"\\sysnative\\DriverStore\\FileRepository" :
+                                         NATIVE L"\\DriverStore\\FileRepository"));
     check_attributes(COUNTED(ROOT), WINDOWS);
     check_attributes(COUNTED(SYSTEM L"\\ntdll.dll"), dll);
     root = check_path(NULL, NAME(ROOT), FILE_DIRECTORY_FILE, WINDOWS);

@@ -1,0 +1,21 @@
+Subject: [PATCH] services: Match the native DriverStore directory when choosing a driver host.
+
+Keep the service manager's System32 exception in sync with the WOW64
+redirectors. A same-named i386 file must not change the selected host
+for a path below the native DriverStore. Keep component boundaries.
+
+FineWine.
+---
+diff --git a/programs/services/services.c b/programs/services/services.c
+index 9906bc8..139c8db 100644
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -888,7 +888,7 @@ static BOOL has_wow64_driver(const WCHAR *path, const WCHAR *system_dir)
+ {
+     static const WCHAR * const exceptions[] =
+     {
+-        L"catroot", L"catroot2", L"driversstore", L"drivers\\etc", L"logfiles", L"spool"
++        L"catroot", L"catroot2", L"driverstore", L"drivers\\etc", L"logfiles", L"spool"
+     };
+     WCHAR dir[MAX_PATH], *redirected;
+     SIZE_T len = wcslen(system_dir), size;

@@ -256,6 +256,7 @@ if [ -f "$rt/lib/wine/aarch64-windows/xtajit.dll" ] && [ -f "$rt/lib/wine/i386-w
     winecc i386 -mconsole -o "$work/process-i386.exe" "$here/driver-process.c" -lntdll & jobs+=($!)
     # Also exercise the 15-argument stdcall import in the 32-bit host.
     driver i386 OrchardI386 "$here/driver-file.c" & jobs+=($!)
+    driver i386 OrchardFail32 "$src/dlls/ntoskrnl.exe/tests/driver3.c" & jobs+=($!)
     driver i386 OrchardRegister32 "$here/driver-register.c" & jobs+=($!)
     driver i386 OrchardNested32 "$here/driver-nested.c" & jobs+=($!)
     driver i386 OrchardPointer32 -DDRIVER_POINTER_KERNEL "$here/driver-pointer.c" -lhal & jobs+=($!)
@@ -652,6 +653,27 @@ if [ -f "$work/OrchardI386.sys" ]; then
     check_clients OrchardI386
     stop_driver FineWineDual
     wine "$work/modules-arm64.exe" -OrchardI386.sys
+    # A WoW64 installer with two images must use native DriverStore, but
+    # not a directory that merely starts with that name. Only the expected
+    # image can complete DriverEntry in each of these private test folders.
+    for store in DriverStore DriverStoreX; do
+        native=OrchardFile; redirected=OrchardFail32
+        if [ "$store" = DriverStoreX ]; then native=OrchardFail; redirected=OrchardI386; fi
+        for dir in system32 syswow64; do
+            target="$WINEPREFIX/drive_c/windows/$dir/$store/OrchardPrivate"
+            mkdir -p "${target%/*}"
+            mkdir "$target"
+            image=$native; [ "$dir" = system32 ] || image=$redirected
+            cp "$work/$image.sys" "$target/OrchardStore.sys"
+        done
+        wine 'C:\windows\syswow64\sc.exe' create "FineWine$store" type= kernel start= demand \
+            binPath= "C:\\windows\\system32\\$store\\OrchardPrivate\\OrchardStore.sys"
+        start_driver "FineWine$store"
+        wine "$work/modules-arm64.exe" +OrchardStore.sys 1
+        stop_driver "FineWine$store"
+        wine "$work/modules-arm64.exe" -OrchardStore.sys
+        printf 'Driver host selection: %s passed\n' "$store"
+    done
 fi
 stop_driver FineWineFirst
 wine "$work/modules-arm64.exe" +OrchardShared.sys 1
