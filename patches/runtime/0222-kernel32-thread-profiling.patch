@@ -1,0 +1,264 @@
+Subject: [PATCH] kernel32: Support per-thread hardware counter profiles.
+
+Wuthering Waves 4.0 reported kernel32 error 39 when these four exports were
+absent. Track ownership and handle lifetime independently of the caller's
+thread handle. With no PMCs configured by a driver, Windows specifies zero
+at each requested counter index. Decline dispatch profiling: thread CPU
+time cannot supply scheduler switch counts or wait reasons.
+
+FineWine. See Microsoft Learn, EnableThreadProfiling and PERFORMANCE_DATA;
+compare wine-dwproton 55af83a7597236051301173f1cef0653a63f995c for the
+missing exports. Regression: tests/runtime/missing-functions.c.
+---
+diff --git a/dlls/kernel32/kernel32.spec b/dlls/kernel32/kernel32.spec
+--- a/dlls/kernel32/kernel32.spec
++++ b/dlls/kernel32/kernel32.spec
+@@ -373,7 +373,7 @@
+ @ stdcall DeleteFileTransactedW(wstr ptr)
+ @ stdcall -import DeleteFileW(wstr)
+ @ stdcall -import DeleteProcThreadAttributeList(ptr)
+-# @ stub DisableThreadProfiling
++@ stdcall DisableThreadProfiling(long)
+ @ stdcall DisassociateCurrentThreadFromCallback(ptr) NTDLL.TpDisassociateCallback
+ @ stdcall DiscardVirtualMemory(ptr long) kernelbase.DiscardVirtualMemory
+ @ stdcall DeleteSynchronizationBarrier(ptr)
+@@ -395,7 +395,7 @@
+ # @ stub DosPathToSessionPathW
+ @ stdcall DuplicateConsoleHandle(long long long long)
+ @ stdcall -import DuplicateHandle(long long long ptr long long long)
+-# @ stub EnableThreadProfiling
++@ stdcall EnableThreadProfiling(long long int64 ptr)
+ @ stdcall EncodePointer(ptr) NTDLL.RtlEncodePointer
+ @ stdcall EncodeSystemPointer(ptr) NTDLL.RtlEncodeSystemPointer
+ @ stdcall EndUpdateResourceA(long long)
+@@ -1217,7 +1217,7 @@
+ # @ stub QueryProcessAffinityUpdateMode
+ @ stdcall -import QueryProcessCycleTime(long ptr)
+ @ stdcall -import QueryThreadCycleTime(long ptr)
+-# @ stub QueryThreadProfiling
++@ stdcall QueryThreadProfiling(long ptr)
+ @ stdcall -import QueryThreadpoolStackInformation(ptr ptr)
+ @ stdcall -arch=win64 QueryUmsThreadInformation(ptr long ptr long ptr)
+ @ stdcall -import QueryUnbiasedInterruptTime(ptr)
+@@ -1243,7 +1243,7 @@
+ @ stdcall -import ReadFileEx(long ptr long ptr ptr)
+ @ stdcall -import ReadFileScatter(long ptr long ptr ptr)
+ @ stdcall -import ReadProcessMemory(long ptr ptr long ptr)
+-# @ stub ReadThreadProfilingData
++@ stdcall ReadThreadProfilingData(long long ptr)
+ @ stdcall -private -import RegCloseKey(long)
+ @ stdcall -private -import RegCreateKeyExA(long str long ptr long long ptr ptr ptr)
+ @ stdcall -private -import RegCreateKeyExW(long wstr long ptr long long ptr ptr ptr)
+diff --git a/dlls/kernel32/thread.c b/dlls/kernel32/thread.c
+--- a/dlls/kernel32/thread.c
++++ b/dlls/kernel32/thread.c
+@@ -30,6 +30,7 @@
+ 
+ #include "wine/asm.h"
+ #include "wine/debug.h"
++#include "wine/list.h"
+ #include "kernel_private.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(thread);
+@@ -157,3 +158,123 @@
+ {
+     return HandleToULong(NtCurrentTeb()->ClientId.UniqueThread);
+ }
++
++struct thread_profile
++{
++    struct list entry;
++    HANDLE owner, cookie;
++    DWORD tid, counters;
++};
++
++static struct list profiles = LIST_INIT( profiles );
++static RTL_SRWLOCK profiles_lock;
++
++static struct thread_profile *find_profile( DWORD tid )
++{
++    struct thread_profile *profile;
++
++    LIST_FOR_EACH_ENTRY( profile, &profiles, struct thread_profile, entry )
++        if (profile->tid == tid) return profile;
++    return NULL;
++}
++
++DWORD WINAPI QueryThreadProfiling( HANDLE thread, BOOLEAN *enabled )
++{
++    DWORD tid;
++    BOOLEAN active;
++
++    if (!enabled) return ERROR_INVALID_PARAMETER;
++    if (!(tid = GetThreadId( thread ))) return GetLastError();
++    RtlAcquireSRWLockShared( &profiles_lock );
++    active = !!find_profile( tid );
++    RtlReleaseSRWLockShared( &profiles_lock );
++    *enabled = active;
++    return ERROR_SUCCESS;
++}
++
++DWORD WINAPI EnableThreadProfiling( HANDLE thread, DWORD flags, DWORD64 counters, HANDLE *handle )
++{
++    static ULONG_PTR next_cookie;
++    struct thread_profile *profile;
++    DWORD tid, error;
++
++    if (!handle || (flags & ~THREAD_PROFILING_FLAG_DISPATCH) || (counters >> MAX_HW_COUNTERS))
++        return ERROR_INVALID_PARAMETER;
++    if (!(tid = GetThreadId( thread ))) return GetLastError();
++    if (tid != GetCurrentThreadId()) return ERROR_INVALID_PARAMETER;
++    /* Wine has no per-thread scheduler switch counts or wait reasons. */
++    if (flags & THREAD_PROFILING_FLAG_DISPATCH) return ERROR_NOT_SUPPORTED;
++    if (!counters) return ERROR_INVALID_PARAMETER;
++
++    /* Only the owner can enable or disable its profile. */
++    RtlAcquireSRWLockShared( &profiles_lock );
++    profile = find_profile( tid );
++    RtlReleaseSRWLockShared( &profiles_lock );
++    if (profile) return ERROR_ALREADY_EXISTS;
++    if (!(profile = HeapAlloc( GetProcessHeap(), 0, sizeof(*profile) ))) return ERROR_NOT_ENOUGH_MEMORY;
++    /* Pin the thread id even if its owner exits without disabling profiling. */
++    if (!DuplicateHandle( GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &profile->owner,
++                          THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0 ))
++    {
++        error = GetLastError();
++        HeapFree( GetProcessHeap(), 0, profile );
++        return error;
++    }
++    profile->tid = tid;
++    profile->counters = counters;
++    RtlAcquireSRWLockExclusive( &profiles_lock );
++    if (!++next_cookie) ++next_cookie;
++    profile->cookie = (HANDLE)next_cookie;
++    list_add_head( &profiles, &profile->entry );
++    RtlReleaseSRWLockExclusive( &profiles_lock );
++    *handle = profile->cookie;
++    return ERROR_SUCCESS;
++}
++
++DWORD WINAPI DisableThreadProfiling( HANDLE handle )
++{
++    struct thread_profile *profile;
++
++    RtlAcquireSRWLockExclusive( &profiles_lock );
++    profile = find_profile( GetCurrentThreadId() );
++    if (!profile || profile->cookie != handle)
++    {
++        RtlReleaseSRWLockExclusive( &profiles_lock );
++        return ERROR_INVALID_HANDLE;
++    }
++    list_remove( &profile->entry );
++    RtlReleaseSRWLockExclusive( &profiles_lock );
++    CloseHandle( profile->owner );
++    HeapFree( GetProcessHeap(), 0, profile );
++    return ERROR_SUCCESS;
++}
++
++DWORD WINAPI ReadThreadProfilingData( HANDLE handle, DWORD flags, PERFORMANCE_DATA *data )
++{
++    struct thread_profile *profile;
++    DWORD counters = 0, i;
++
++    if (!data || data->Size != sizeof(*data) || data->Version != PERFORMANCE_DATA_VERSION ||
++        flags != READ_THREAD_PROFILING_FLAG_HARDWARE_COUNTERS) return ERROR_INVALID_PARAMETER;
++    RtlAcquireSRWLockShared( &profiles_lock );
++    LIST_FOR_EACH_ENTRY( profile, &profiles, struct thread_profile, entry )
++        if (profile->cookie == handle)
++        {
++            counters = profile->counters;
++            break;
++        }
++    RtlReleaseSRWLockShared( &profiles_lock );
++    if (!counters) return ERROR_INVALID_HANDLE;
++
++    /* No driver configures PMCs here. Windows returns zero at the requested
++     * indices for unconfigured counters, including non-contiguous masks. */
++    data->HwCountersCount = 0;
++    data->Reserved = 0;
++    for (i = 0; i < MAX_HW_COUNTERS; i++)
++    {
++        if (!(counters & (1u << i))) continue;
++        data->HwCounters[i] = (HARDWARE_COUNTER_DATA){ .Type = PMCCounter };
++        data->HwCountersCount++;
++    }
++    return ERROR_SUCCESS;
++}
+diff --git a/include/winbase.h b/include/winbase.h
+--- a/include/winbase.h
++++ b/include/winbase.h
+@@ -1786,6 +1786,7 @@
+ WINADVAPI  BOOL        WINAPI DestroyPrivateObjectSecurity(PSECURITY_DESCRIPTOR*);
+ WINBASEAPI BOOL        WINAPI DeviceIoControl(HANDLE,DWORD,LPVOID,DWORD,LPVOID,DWORD,LPDWORD,LPOVERLAPPED);
+ WINBASEAPI BOOL        WINAPI DisableThreadLibraryCalls(HMODULE);
++WINBASEAPI DWORD       WINAPI DisableThreadProfiling(HANDLE);
+ WINBASEAPI BOOL        WINAPI DisconnectNamedPipe(HANDLE);
+ WINBASEAPI BOOL        WINAPI DnsHostnameToComputerNameA(LPCSTR,LPSTR,LPDWORD);
+ WINBASEAPI BOOL        WINAPI DnsHostnameToComputerNameW(LPCWSTR,LPWSTR,LPDWORD);
+@@ -1795,6 +1796,7 @@
+ WINADVAPI  BOOL        WINAPI DuplicateToken(HANDLE,SECURITY_IMPERSONATION_LEVEL,PHANDLE);
+ WINADVAPI  BOOL        WINAPI DuplicateTokenEx(HANDLE,DWORD,LPSECURITY_ATTRIBUTES,SECURITY_IMPERSONATION_LEVEL,TOKEN_TYPE,PHANDLE);
+ WINBASEAPI BOOL        WINAPI EscapeCommFunction(HANDLE,DWORD);
++WINBASEAPI DWORD       WINAPI EnableThreadProfiling(HANDLE,DWORD,DWORD64,HANDLE*);
+ WINBASEAPI void *      WINAPI EncodePointer(void *);
+ WINBASEAPI void *      WINAPI EncodeSystemPointer(void *);
+ WINADVAPI  BOOL        WINAPI EncryptFileA(LPCSTR);
+@@ -2357,6 +2359,7 @@
+ WINBASEAPI BOOL        WINAPI QueryMemoryResourceNotification(HANDLE,PBOOL);
+ WINBASEAPI BOOL        WINAPI QueryPerformanceCounter(LARGE_INTEGER*);
+ WINBASEAPI BOOL        WINAPI QueryPerformanceFrequency(LARGE_INTEGER*);
++WINBASEAPI DWORD       WINAPI QueryThreadProfiling(HANDLE,PBOOLEAN);
+ WINBASEAPI BOOL        WINAPI QueryUmsThreadInformation(PUMS_CONTEXT,UMS_THREAD_INFO_CLASS,PVOID,ULONG,PULONG);
+ WINBASEAPI BOOL        WINAPI QueueUserWorkItem(LPTHREAD_START_ROUTINE,PVOID,ULONG);
+ WINBASEAPI void        WINAPI RaiseException(DWORD,DWORD,DWORD,const ULONG_PTR *);
+@@ -2370,6 +2373,7 @@
+ WINBASEAPI BOOL        WINAPI ReadFileEx(HANDLE,LPVOID,DWORD,LPOVERLAPPED,LPOVERLAPPED_COMPLETION_ROUTINE);
+ WINBASEAPI BOOL        WINAPI ReadFileScatter(HANDLE,FILE_SEGMENT_ELEMENT*,DWORD,LPDWORD,LPOVERLAPPED);
+ WINBASEAPI BOOL        WINAPI ReadProcessMemory(HANDLE,LPCVOID,LPVOID,SIZE_T,SIZE_T*);
++WINBASEAPI DWORD       WINAPI ReadThreadProfilingData(HANDLE,DWORD,PPERFORMANCE_DATA);
+ WINBASEAPI HRESULT     WINAPI RegisterApplicationRecoveryCallback(APPLICATION_RECOVERY_CALLBACK,PVOID,DWORD,DWORD);
+ WINBASEAPI HRESULT     WINAPI RegisterApplicationRestart(PCWSTR,DWORD);
+ WINADVAPI  HANDLE      WINAPI RegisterEventSourceA(LPCSTR,LPCSTR);
+diff --git a/include/winnt.h b/include/winnt.h
+--- a/include/winnt.h
++++ b/include/winnt.h
+@@ -7495,7 +7495,39 @@
+     BYTE Number;
+     BYTE Reserved;
+ } PROCESSOR_NUMBER, *PPROCESSOR_NUMBER;
++
++#define THREAD_PROFILING_FLAG_DISPATCH                0x00000001
++#define READ_THREAD_PROFILING_FLAG_DISPATCHING        0x00000001
++#define READ_THREAD_PROFILING_FLAG_HARDWARE_COUNTERS  0x00000002
++#define MAX_HW_COUNTERS 16
++#define PERFORMANCE_DATA_VERSION 1
++
++typedef enum _HARDWARE_COUNTER_TYPE
++{
++    PMCCounter,
++    MaxHardwareCounterType
++} HARDWARE_COUNTER_TYPE, *PHARDWARE_COUNTER_TYPE;
++
++typedef struct _HARDWARE_COUNTER_DATA
++{
++    HARDWARE_COUNTER_TYPE Type;
++    DWORD Reserved;
++    DWORD64 Value;
++} HARDWARE_COUNTER_DATA, *PHARDWARE_COUNTER_DATA;
+ 
++typedef struct _PERFORMANCE_DATA
++{
++    WORD Size;
++    BYTE Version;
++    BYTE HwCountersCount;
++    DWORD ContextSwitchCount;
++    DWORD64 WaitReasonBitMap;
++    DWORD64 CycleTime;
++    DWORD RetryCount;
++    DWORD Reserved;
++    HARDWARE_COUNTER_DATA HwCounters[MAX_HW_COUNTERS];
++} PERFORMANCE_DATA, *PPERFORMANCE_DATA;
++
+ typedef struct _PROCESSOR_RELATIONSHIP
+ {
+     BYTE Flags;

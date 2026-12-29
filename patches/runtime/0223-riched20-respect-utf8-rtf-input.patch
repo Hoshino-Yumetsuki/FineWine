@@ -1,0 +1,105 @@
+Subject: [PATCH] riched20: Preserve explicit UTF-8 in RTF and display saved field results.
+
+EM_SETTEXTEX dropped CP_UTF8 when opening RTF. Decode literal bytes in the
+requested encoding but keep hex escapes in the current document charset.
+Read the saved result of a field, not its instruction. Wuthering Waves
+uses both for the text and link labels in its Chinese agreement.
+
+FineWine. See also the literal/escape distinction in timetetng's
+wutheringwaves-cli-manager vendor/riched20-utf8-patch. Regression:
+tests/runtime/richedit-utf8.c.
+---
+diff --git a/dlls/riched20/editor.c b/dlls/riched20/editor.c
+--- a/dlls/riched20/editor.c
++++ b/dlls/riched20/editor.c
+@@ -1716,6 +1716,7 @@
+       memset(&parser, 0, sizeof parser);
+       RTFSetEditStream(&parser, &inStream);
+       parser.rtfFormat = format&(SF_TEXT|SF_RTF);
++      parser.utf8_literals = (format & SF_USECODEPAGE) && HIWORD(format) == CP_UTF8;
+       parser.editor = editor;
+       parser.style = style;
+       WriterInit(&parser);
+@@ -1879,7 +1880,7 @@
+ }
+ 
+ static void
+-ME_StreamInRTFString(ME_TextEditor *editor, BOOL selection, char *string)
++ME_StreamInRTFString(ME_TextEditor *editor, DWORD flags, char *string)
+ {
+   EDITSTREAM es;
+   ME_RTFStringStreamStruct data;
+@@ -1889,7 +1890,7 @@
+   data.pos = 0;
+   es.dwCookie = (DWORD_PTR)&data;
+   es.pfnCallback = ME_ReadFromRTFString;
+-  ME_StreamIn(editor, SF_RTF | (selection ? SFF_SELECTION : 0), &es, TRUE);
++  ME_StreamIn(editor, SF_RTF | flags, &es, TRUE);
+ }
+ 
+ 
+@@ -3496,7 +3497,9 @@
+     }
+ 
+     if (bRtf) {
+-      ME_StreamInRTFString(editor, bSelection, (char *)lParam);
++      DWORD flags = bSelection ? SFF_SELECTION : 0;
++      if (pStruct->codepage == CP_UTF8) flags |= MAKELONG(SF_USECODEPAGE, CP_UTF8);
++      ME_StreamInRTFString(editor, flags, (char *)lParam);
+       if (bSelection) {
+         /* FIXME: The length returned doesn't include the rtf control
+          * characters, only the actual text. */
+diff --git a/dlls/riched20/reader.c b/dlls/riched20/reader.c
+--- a/dlls/riched20/reader.c
++++ b/dlls/riched20/reader.c
+@@ -220,6 +220,9 @@
+ 	RTFSetDestinationCallback (info, rtfInfo, ReadInfoGroup);
+ 	RTFSetDestinationCallback (info, rtfPict, ReadPictGroup);
+ 	RTFSetDestinationCallback (info, rtfObject, ReadObjGroup);
++        /* Show the saved field result, never the field instruction. */
++        RTFSetDestinationCallback(info, rtfField, RTFReadGroup);
++        RTFSetDestinationCallback(info, rtfFieldResult, RTFReadGroup);
+ 
+ 
+ 	RTFSetReadHook (info, NULL);
+@@ -2625,7 +2628,7 @@
+         WCHAR *buffer = malloc(bufferMax);
+         int length;
+ 
+-        length = MultiByteToWideChar(info->codePage, 0, info->cpOutputBuffer,
++        length = MultiByteToWideChar(info->buffered_codepage, 0, info->cpOutputBuffer,
+                                      info->dwCPOutputCount, buffer, bufferMax/sizeof(WCHAR));
+         info->dwCPOutputCount = 0;
+ 
+@@ -2654,6 +2657,12 @@
+ static void
+ RTFPutCodePageChar(RTF_Info *info, int c)
+ {
++        /* Only literal bytes use the stream encoding. Hex escapes such as
++         * \'e9 still belong to the current RTF character set. */
++        UINT cp = info->utf8_literals && info->rtfTextLen == 1 ? CP_UTF8 : info->codePage;
++
++        if (info->dwCPOutputCount && info->buffered_codepage != cp) RTFFlushCPOutputBuffer(info);
++        info->buffered_codepage = cp;
+         /* Use dynamic buffer here because it's the best way to handle
+          * MBCS codepages without having to worry about partial chars */
+         if (info->dwCPOutputCount >= info->dwMaxCPOutputCount)
+diff --git a/dlls/riched20/rtf.h b/dlls/riched20/rtf.h
+--- a/dlls/riched20/rtf.h
++++ b/dlls/riched20/rtf.h
+@@ -1114,6 +1114,7 @@
+     int	rtfMinor;
+     int	rtfParam;
+     int rtfFormat;
++    BOOL utf8_literals;
+     char *rtfTextBuf;
+     int	rtfTextLen;
+ 
+@@ -1161,6 +1162,7 @@
+     DWORD    dwOutputCount;
+     WCHAR    OutputBuffer[0x1000];
+ 
++    UINT     buffered_codepage;
+     DWORD    dwCPOutputCount;
+     DWORD    dwMaxCPOutputCount;
+     char     *cpOutputBuffer;

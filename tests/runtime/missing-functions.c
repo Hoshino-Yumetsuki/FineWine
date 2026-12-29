@@ -1,4 +1,5 @@
-/* Functions games and launchers ask for (runtime patch 0065):
+/* Functions games and launchers ask for (runtime patches 0065 and 0222):
+ *   - kernel32 manages per-thread profiles and reads sparse unconfigured counters;
  *   - SetThreadIdealProcessorEx works for group 0 and says ERROR_INVALID_PARAMETER for others;
  *   - kernel32 has FindPackagesByPackageFamily, which finds no packages;
  *   - user32 has GetPointerDevice, which fails without crashing;
@@ -46,6 +47,85 @@ static void test_ideal_processor( void )
         FAIL( "GetThreadIdealProcessorEx failed, error %lu", GetLastError() );
     else if (ideal.Group != 0)
         FAIL( "GetThreadIdealProcessorEx gave group %u", ideal.Group );
+}
+
+struct profile_test
+{
+    HANDLE owner, profile;
+};
+
+static DWORD WINAPI check_profile_owner( void *arg )
+{
+    struct profile_test *test = arg;
+    BOOLEAN enabled;
+    HANDLE other;
+
+    if (QueryThreadProfiling( test->owner, &enabled ) || !enabled) return 1;
+    if (QueryThreadProfiling( GetCurrentThread(), &enabled ) || enabled) return 2;
+    if (!EnableThreadProfiling( test->owner, 0, 1, &other )) return 3;
+    if (!DisableThreadProfiling( test->profile )) return 4;
+    if (EnableThreadProfiling( GetCurrentThread(), 0, 1, &other )) return 5;
+    if (DisableThreadProfiling( other )) return 6;
+    return 0;
+}
+
+static void test_thread_profiling( void )
+{
+    const DWORD hw = READ_THREAD_PROFILING_FLAG_HARDWARE_COUNTERS;
+    struct profile_test test;
+    BOOLEAN enabled[2] = { TRUE, 0xcc };
+    PERFORMANCE_DATA data;
+    HANDLE thread = GetCurrentThread(), worker, other;
+    DWORD ret;
+
+    if (QueryThreadProfiling( thread, enabled ) || enabled[0] || enabled[1] != 0xcc)
+        FAIL( "unexpected initial thread profiling state or BOOLEAN width" );
+    if (EnableThreadProfiling( thread, THREAD_PROFILING_FLAG_DISPATCH, 0, &other ) != ERROR_NOT_SUPPORTED)
+        FAIL( "reported scheduler data without dispatch accounting" );
+    if (!EnableThreadProfiling( thread, 0, 1ull << 32, &other )) FAIL( "accepted out-of-range counter" );
+    if (!(test.owner = OpenThread( THREAD_QUERY_INFORMATION, FALSE, GetCurrentThreadId() )))
+    {
+        FAIL( "OpenThread failed: %lu", GetLastError() );
+        return;
+    }
+    ret = EnableThreadProfiling( test.owner, 0, (1u << 3) | (1u << 15), &test.profile );
+    if (ret)
+    {
+        FAIL( "EnableThreadProfiling failed: %lu", ret );
+        CloseHandle( test.owner );
+        return;
+    }
+    if (!EnableThreadProfiling( thread, 0, 1, &other )) FAIL( "enabled a second profile" );
+    worker = CreateThread( NULL, 0, check_profile_owner, &test, 0, NULL );
+    if (!worker) FAIL( "could not start profile observer: %lu", GetLastError() );
+    else
+    {
+        WaitForSingleObject( worker, INFINITE );
+        if (!GetExitCodeThread( worker, &ret ) || ret) FAIL( "profile ownership check failed at step %lu", ret );
+        CloseHandle( worker );
+    }
+    CloseHandle( test.owner );
+
+    memset( &data, 0xcc, sizeof(data) );
+    data.Size = sizeof(data) - 1;
+    data.Version = PERFORMANCE_DATA_VERSION;
+    if (!ReadThreadProfilingData( test.profile, hw, &data )) FAIL( "accepted short profile buffer" );
+    data.Size = sizeof(data);
+    if (!ReadThreadProfilingData( test.profile, READ_THREAD_PROFILING_FLAG_DISPATCHING, &data ))
+        FAIL( "read dispatch data from a counters-only profile" );
+    ret = ReadThreadProfilingData( test.profile, hw, &data );
+    if (ret || data.HwCountersCount != 2 || data.HwCounters[3].Value || data.HwCounters[15].Value ||
+        data.HwCounters[3].Type != PMCCounter || data.HwCounters[15].Reserved)
+        FAIL( "sparse counter read failed: %lu, count %u", ret, data.HwCountersCount );
+    if (DisableThreadProfiling( test.profile ) || QueryThreadProfiling( thread, enabled ) || enabled[0])
+        FAIL( "profile still enabled after disable" );
+    if (EnableThreadProfiling( thread, 0, 1, &other )) FAIL( "could not re-enable profiling" );
+    else
+    {
+        if (!ReadThreadProfilingData( test.profile, hw, &data ) || !DisableThreadProfiling( test.profile ))
+            FAIL( "expired handle refers to a new profile" );
+        if (DisableThreadProfiling( other )) FAIL( "could not disable replacement profile" );
+    }
 }
 
 static void test_find_packages( void )
@@ -144,6 +224,7 @@ int main( void )
     int devices;
 
     test_ideal_processor();
+    test_thread_profiling();
     test_find_packages();
     test_pointer_device();
     devices = test_enumerator_name();
