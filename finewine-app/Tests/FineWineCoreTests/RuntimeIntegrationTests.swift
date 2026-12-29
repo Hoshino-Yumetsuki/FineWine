@@ -8,7 +8,6 @@ import XCTest
 ///
 /// Set `FINEWINE_TEST_HOME` to keep the prefixes it makes (for looking at them afterwards).
 final class RuntimeIntegrationTests: XCTestCase {
-    private var keptRoot: URL?
     private var sandbox: Sandbox?
 
     private func makeService() throws -> (PrefixService, WineRuntime) {
@@ -18,8 +17,9 @@ final class RuntimeIntegrationTests: XCTestCase {
         }
         let paths: FineWinePaths
         if let home = env["FINEWINE_TEST_HOME"], home.hasPrefix("/") {
+            // Keep each test separately. Never clear a caller-supplied directory.
             let root = URL(fileURLWithPath: home, isDirectory: true)
-            try? FileManager.default.removeItem(at: root)
+                .appendingPathComponent("finewine-test-\(UUID().uuidString)", isDirectory: true)
             paths = FineWinePaths(root: root.appendingPathComponent("Support"), shortcuts: root.appendingPathComponent("Shortcuts"))
         } else {
             let sandbox = Sandbox()
@@ -53,6 +53,139 @@ final class RuntimeIntegrationTests: XCTestCase {
         XCTAssertEqual(result.trimmingCharacters(in: .whitespacesAndNewlines), "one run only")
         XCTAssertTrue(try String(decoding: Data(contentsOf: file), as: UTF8.self).contains("one run only"))
         XCTAssertEqual(service.prefixes.prefix(id: prefix.id)?.metadata.programs, [])
+    }
+
+    func testFirstCommandCapturesDriverHostInItsOwnLog() throws {
+        let (service, runtime) = try makeService()
+        var prefix = try service.createPrefix(name: "Driver trace", runtime: runtime)
+        defer { try? service.stopAll(in: prefix) }
+        try service.stopAll(in: prefix)
+        prefix.metadata.settings.startWineAhead = true
+        let program = try Program.command(#"cmd /c echo traced & echo traced > C:\trace-result.txt"#, in: prefix)
+        let file = service.logFile(for: prefix, name: "Driver trace")
+        // start /wait gives cmd a separate console. Trace it as well as the service host.
+        let log = CommandLog(file: file, extraChannels: "+timestamp,+pid,trace+wdfldr,trace+driverinit,+console")
+        let ended = expectation(description: "diagnostic command exits")
+        try service.launch(program, in: prefix, commandLog: log, onExit: { status in
+            XCTAssertEqual(status, 0)
+            ended.fulfill()
+        })
+        wait(for: [ended], timeout: 25)
+        let text = try String(decoding: Data(contentsOf: file), as: UTF8.self)
+        let result = try String(contentsOf: prefix.driveC.appendingPathComponent("trace-result.txt"), encoding: .utf8)
+        XCTAssertEqual(result.trimmingCharacters(in: .whitespacesAndNewlines), "traced")
+        XCTAssertTrue(text.contains("traced"))
+        XCTAssertTrue(text.contains(":trace:driverinit:init_driver Service L\"MountMgr\": calling DriverEntry."))
+        XCTAssertTrue(text.contains(":trace:driverinit:init_driver Service L\"MountMgr\": DriverEntry returned status 0."))
+        XCTAssertFalse(text.contains("Wine was already running"))
+    }
+
+    /// Only the private ARM64 pair built from tests/runtime/driver-wdf-ddi*.c.
+    /// Neither the system KMDF mapping nor an installed prefix is involved.
+    func testDriverLookupFailureAndRecoveryReachTheCollectedLog() throws {
+        guard let path = ProcessInfo.processInfo.environment["FINEWINE_TEST_DRIVER_DIR"], path.hasPrefix("/") else {
+            throw XCTSkip("set FINEWINE_TEST_DRIVER_DIR to the self-built OrchardDdi pair")
+        }
+        let (service, runtime) = try makeService()
+        var prefix = try service.createPrefix(name: "Orchard", runtime: runtime)
+        defer { try? service.stopAll(in: prefix) }
+        prefix.metadata.settings.startWineAhead = true
+        let planner = try service.planner(for: prefix)
+        let key = #"HKLM\System\CurrentControlSet\Control\Wdf\Kmdf\OrchardDdi\Versions"#
+        func setup(_ arguments: [String]) throws {
+            var plan = try planner.plan(for: WineTool.cmd)
+            plan.arguments = arguments
+            plan.discardsOutput = true // The SCM may outlive this command.
+            XCTAssertEqual(try service.runner.run(plan).status, 0, arguments.joined(separator: " "))
+        }
+        func cold() throws {
+            try service.stopAll(in: prefix)
+            var plan = try planner.killPlan()
+            plan.arguments = ["-w"]
+            XCTAssertEqual(try service.runner.run(plan).status, 0)
+            XCTAssertTrue(service.findProcesses(prefix.directory).isEmpty)
+        }
+        func launch(_ name: String, expected: Int32) throws -> URL {
+            let file = service.logFile(for: prefix, name: name)
+            let command = try Program.command("sc.exe start OrchardDdiClient", in: prefix)
+            let log = CommandLog(file: file, extraChannels: "+timestamp,+pid,trace+wdfldr,trace+driverinit")
+            let ended = expectation(description: name)
+            try service.launch(command, in: prefix, commandLog: log, onExit: { status in
+                XCTAssertEqual(status, expected)
+                ended.fulfill()
+            })
+            wait(for: [ended], timeout: 45)
+            return file
+        }
+        for name in ["OrchardDdiClient", "OrchardDdiProvider"] {
+            let source = URL(fileURLWithPath: path).appendingPathComponent(name + ".sys")
+            let target = prefix.driveC.appendingPathComponent("windows/system32/drivers/\(name).sys")
+            try FileManager.default.copyItem(at: source, to: target)
+            try setup(["sc", "create", name, "type=", "kernel", "start=", "demand", "group=", "OrchardDdi",
+                       "binPath=", #"C:\windows\system32\drivers\"# + name + ".sys"])
+        }
+        // An existing key without Service gives NAME_NOT_FOUND, not PATH_NOT_FOUND.
+        try setup(["reg", "add", key, "/f"])
+        try cold()
+        let failure = try launch("Unmapped", expected: 2)
+        let failed = try String(contentsOf: failure, encoding: .utf8)
+        XCTAssertFalse(failed.contains(PrefixService.driverTraceExistingHostNote))
+        XCTAssertTrue(failed.contains(#"Component L"OrchardDdi", target 1.25.0, minimum minor 25, 453 functions."#))
+        XCTAssertTrue(failed.contains("Service lookup failed, status 0xc0000034."))
+        XCTAssertTrue(failed.contains(#"Service L"OrchardDdiClient": DriverEntry returned status 0xc0000034."#))
+        XCTAssertFalse(failed.contains("Provider bind status"))
+
+        try setup(["reg", "add", key, "/v", "Service", "/t", "REG_SZ", "/d", "OrchardDdiProvider", "/f"])
+        try cold()
+        let success = try launch("Mapped", expected: 0)
+        let recovered = try String(contentsOf: success, encoding: .utf8)
+        XCTAssertTrue(recovered.contains("Provider bind status 0."))
+        XCTAssertTrue(recovered.contains("Client unbind status 0."))
+        XCTAssertTrue(recovered.contains(#"Service L"OrchardDdiClient": DriverEntry returned status 0."#))
+        try cold()
+        XCTAssertTrue(service.startWineAhead(in: prefix))
+        let before = Set(service.findProcesses(prefix.directory))
+        XCTAssertFalse(before.isEmpty)
+        let warm = try launch("Existing host", expected: 0)
+        let note = try String(contentsOf: warm, encoding: .utf8)
+        XCTAssertTrue(note.contains(PrefixService.driverTraceExistingHostNote))
+        XCTAssertFalse(note.contains("OrchardDdiClient\": calling DriverEntry"))
+        XCTAssertFalse(before.isDisjoint(with: service.findProcesses(prefix.directory)))
+
+        var collector = LogCollector(paths: service.paths, diagnosticReports: nil)
+        collector.unifiedLog = false
+        collector.displays = { [] }
+        let folder = service.paths.root.appendingPathComponent("Driver collection")
+        let files = try collector.write(for: prefix, runtime: runtime, appVersion: "test", to: folder)
+        // These short logs fit without clipping. Check the actual records, including
+        // the SCM's separate PID, rather than just the collector's list of files.
+        func observations(_ file: URL) throws -> [Substring] {
+            try String(contentsOf: file, encoding: .utf8).split(whereSeparator: \.isNewline).filter {
+                $0.contains(":trace:driverinit:") || $0.contains(":trace:wdfldr:") ||
+                    $0 == PrefixService.driverTraceExistingHostNote
+            }
+        }
+        for file in [failure, success, warm] {
+            let relative = "finewine/" + file.lastPathComponent
+            XCTAssertTrue(files.contains(relative))
+            XCTAssertEqual(try observations(folder.appendingPathComponent(relative)), try observations(file), relative)
+        }
+        XCTAssertTrue(failed.split(whereSeparator: \.isNewline).contains {
+            $0.contains(#"svcctl_SetServiceStatus Service L"OrchardDdiClient": reported STOPPED, host "#) &&
+                $0.hasSuffix(", Win32 2, specific 0.")
+        })
+        // A directly loaded provider can be running without an SCM host association.
+        XCTAssertTrue(recovered.contains(#"Service L"OrchardDdiProvider": reported RUNNING, host 0000, Win32 0, specific 0."#))
+        XCTAssertTrue(recovered.split(whereSeparator: \.isNewline).contains {
+            $0.contains(#"svcctl_SetServiceStatus Service L"OrchardDdiClient": reported RUNNING, host "#) &&
+                !$0.contains("host 0000,") && $0.hasSuffix(", Win32 0, specific 0.")
+        })
+        let summary = try String(contentsOf: folder.appendingPathComponent("summary.txt"), encoding: .utf8)
+        for message in ["WDF service lookup returned 0xc0000034", "DriverEntry (OrchardDdiClient) returned 0xc0000034"] {
+            XCTAssertTrue(summary.contains(message))
+            let findings = collector.recentDiagnosticFindings(for: prefix).filter { $0.summary == message }
+            XCTAssertEqual(findings.map(\.source), ["finewine/" + failure.lastPathComponent])
+        }
     }
 
     func testCreateConfigureAndRestyleAPrefix() throws {

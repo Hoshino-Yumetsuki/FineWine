@@ -1174,13 +1174,18 @@ final class AppModel: ObservableObject {
             }
             return
         }
+        let driverTrace = LaunchPlanner.requestsDriverTrace(in: prefix, for: program) && !isOnRunner(prefix)
+        if driverTrace, selection == prefix.id { wineAheadTask?.cancel() }
         // The Mac folders the prefix links to: macOS asks FineWine, before the program starts.
         Task {
-            // A prefix on an older FineWine runtime is offered the newest one first.
-            let prefix = await offerRuntimeUpgrade(for: prefix)
-            guard let ready = await MacFolderPermissions.shared.prepare(toStart: program.name, in: prefix),
-                  let current = ready.program(id: program.id) else { return }
-            start(current, in: ready, memoryTrace: memoryTrace)
+            await withDriverTraceLaunch(driverTrace, in: prefix) {
+                // Keep the existing runtime upgrade flow. If accepted, its Wine work can
+                // start the host before the launch; in that case the launch log warns.
+                let prefix = await offerRuntimeUpgrade(for: prefix)
+                guard let ready = await MacFolderPermissions.shared.prepare(toStart: program.name, in: prefix),
+                      let current = ready.program(id: program.id) else { return }
+                start(current, in: ready, memoryTrace: memoryTrace, driverTrace: driverTrace)
+            }
         }
     }
 
@@ -1223,13 +1228,26 @@ final class AppModel: ObservableObject {
 
     func runCommand(_ program: Program, in prefix: Prefix, log: CommandLog?) {
         ShaderPreparationScheduler.shared.stop()
+        let driverTrace = LaunchPlanner.requestsDriverTrace(in: prefix, for: program, commandLog: log) && !isOnRunner(prefix)
+        if driverTrace, selection == prefix.id { wineAheadTask?.cancel() }
         Task {
-            guard let ready = await MacFolderPermissions.shared.prepare(toStart: program.name, in: prefix) else { return }
-            start(program, in: ready, memoryTrace: false, commandLog: log)
+            await withDriverTraceLaunch(driverTrace, in: prefix) {
+                guard let ready = await MacFolderPermissions.shared.prepare(toStart: program.name, in: prefix),
+                      !Task.isCancelled else { return }
+                start(program, in: ready, memoryTrace: false, driverTrace: driverTrace, commandLog: log)
+            }
         }
     }
 
-    private func start(_ program: Program, in prefix: Prefix, memoryTrace: Bool, commandLog: CommandLog? = nil) {
+    private func withDriverTraceLaunch(_ driverTrace: Bool, in prefix: Prefix, _ body: @MainActor () async -> Void) async {
+        if driverTrace {
+            await service.withWineAheadPaused(in: prefix, body)
+        } else {
+            await body()
+        }
+    }
+
+    private func start(_ program: Program, in prefix: Prefix, memoryTrace: Bool, driverTrace: Bool, commandLog: CommandLog? = nil) {
         let box = PIDBox()
         let prefixID = prefix.id
         // The icon of the program's shortcut app, when it has one: that is the program's own.
@@ -1249,7 +1267,7 @@ final class AppModel: ObservableObject {
             })
             box.pid = pid
             track(pid, in: prefix.id)
-            if allowsWineAhead(prefix) { warmPrefixes.insert(prefix.id) }
+            if !driverTrace, allowsWineAhead(prefix) { warmPrefixes.insert(prefix.id) }
             if !program.isCommand { notePlaying(program, in: prefix) }
         } catch {
             StatusSplash.shared.hide(status)
@@ -1261,6 +1279,12 @@ final class AppModel: ObservableObject {
     /// (light to dark, or a new accent colour), the styling is brought up to date first so the
     /// tool opens matching the Mac.
     func open(_ tool: WineTool, in prefix: Prefix) async {
+        // Appearance refresh imports registry settings through Wine. Keep the requested tool
+        // as the first client during a driver-trace launch.
+        if LaunchPlanner.requestsDriverTrace(in: prefix), !isOnRunner(prefix) {
+            launch(tool, in: prefix)
+            return
+        }
         var current = prefix
         let appearance = currentAppearance
         if service.needsAppearanceRefresh(prefix, current: appearance),

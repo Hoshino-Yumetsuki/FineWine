@@ -36,8 +36,8 @@ public struct PrefixService {
     public let profiles: ProfileStore
     public let shortcuts: ShortcutAppBuilder
     public let runner: ProcessRunning
-    /// Keeps Wine from being started ahead of time in a prefix while its files are copied,
-    /// moved or deleted. Shared by every copy of the service.
+    /// Keeps Wine from being started ahead of time during prefix file operations or a traced
+    /// launch. Shared by every copy of the service.
     let wineAheadGate = WineAheadGate()
 
     public init(paths: FineWinePaths, runner: ProcessRunning = SystemProcessRunner(), runtimes: RuntimeStore? = nil,
@@ -595,6 +595,21 @@ public struct PrefixService {
         }
     }
 
+    static let driverTraceExistingHostNote = "FineWine: Wine was already running. Driver traces may be missing or in an earlier log."
+
+    /// The first Wine client owns the service manager's stderr. If another client got there
+    /// first, warn in the launch's selected log rather than restarting the existing server.
+    private func startTracingDriver(_ plan: LaunchPlan, in prefix: Prefix, log: URL, debugFolder: URL?,
+                                    onExit: @escaping @Sendable (Int32) -> Void) throws -> Int32 {
+        try withWineHeld(prefix) {
+            var plan = plan
+            if !findProcesses(prefix.directory).isEmpty {
+                plan.notes.append(Self.driverTraceExistingHostNote)
+            }
+            return try start(plan, log: log, debugFolder: debugFolder, onExit: onExit)
+        }
+    }
+
     /// The launch log's line that says where the layers' logs are.
     static func debugLoggingNote(folder: URL) -> String {
         "FineWine: debug logging is on; layer logs: \(folder.path)"
@@ -681,6 +696,14 @@ public struct PrefixService {
         }
         if let debugFolder { plan.notes.append(Self.debugLoggingNote(folder: debugFolder)) }
         prepareToStart(plan, planner: planner, in: prefix)
+        if LaunchPlanner.requestsDriverTrace(plan.environment["WINEDEBUG"]) {
+            // Spawning the game first does not guarantee it connects to Wine first. The
+            // answerer could start services.exe with stderr in its separate log instead.
+            if !program.isCommand, (try? planner.dialogAnswererPlan(for: program)) != nil {
+                plan.notes.append("FineWine: Automatic start-up dialog answers are off for driver tracing. Answer any dialogs manually.")
+            }
+            return try startTracingDriver(plan, in: prefix, log: commandLog?.file ?? log, debugFolder: debugFolder, onExit: onExit)
+        }
         if planner.startsWineAhead {
             if planner.sharesWarmServer(plan) {
                 // Wine stays ready after the program, for the next start (a game that starts
@@ -744,6 +767,16 @@ public struct PrefixService {
             _ = try? runner.run(boot)
             return true
         } ?? false
+    }
+
+    /// Reserve the first logged Wine launch across a permission prompt. Wait
+    /// for an in-flight warm-up off the main thread, without ending it.
+    @MainActor public func withWineAheadPaused(in prefix: Prefix, _ body: @MainActor () async throws -> Void) async rethrows {
+        let gate = wineAheadGate, id = prefix.id
+        gate.reserve(id)
+        defer { gate.release(id) }
+        await Task.detached { gate.finishInFlightStart() }.value
+        if !Task.isCancelled { try await body() }
     }
 
     /// Keeps Wine from being started ahead of time in the prefix while `body` works on its files.
@@ -823,10 +856,8 @@ public struct PrefixService {
         var planner = try planner(for: prefix)
         let debugFolder = plannedDebugLogFolder(forLog: log, in: prefix)
         planner.debugLogFolder = debugFolder
-        var plan = try planner.plan(for: tool)
-        if let debugFolder { plan.notes.append(Self.debugLoggingNote(folder: debugFolder)) }
-        prepareToStart(plan, planner: planner, in: prefix)
-        return try start(plan, log: log, debugFolder: debugFolder, onExit: onExit)
+        return try startStandalone(planner.plan(for: tool), planner: planner, in: prefix, log: log,
+                                   debugFolder: debugFolder, onExit: onExit)
     }
 
     /// Runs an installer or any other executable from the Mac filesystem in the prefix.
@@ -843,9 +874,18 @@ public struct PrefixService {
         let debugFolder = plannedDebugLogFolder(forLog: log, in: prefix)
         planner.debugLogFolder = debugFolder
         refreshEmulator(in: prefix, from: planner.runtime)
-        var plan = try planner.plan(forExecutableAt: executable)
+        return try startStandalone(planner.plan(forExecutableAt: executable), planner: planner, in: prefix, log: log,
+                                   debugFolder: debugFolder, onExit: onExit)
+    }
+
+    private func startStandalone(_ plan: LaunchPlan, planner: LaunchPlanner, in prefix: Prefix, log: URL,
+                                 debugFolder: URL?, onExit: @escaping @Sendable (Int32) -> Void) throws -> Int32 {
+        var plan = plan
         if let debugFolder { plan.notes.append(Self.debugLoggingNote(folder: debugFolder)) }
         prepareToStart(plan, planner: planner, in: prefix)
+        if LaunchPlanner.requestsDriverTrace(plan.environment["WINEDEBUG"]) {
+            return try startTracingDriver(plan, in: prefix, log: log, debugFolder: debugFolder, onExit: onExit)
+        }
         return try start(plan, log: log, debugFolder: debugFolder, onExit: onExit)
     }
 

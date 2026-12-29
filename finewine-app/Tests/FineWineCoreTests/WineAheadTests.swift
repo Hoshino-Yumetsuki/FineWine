@@ -172,6 +172,147 @@ final class WineAheadTests: XCTestCase {
         XCTAssertEqual(order.get(), ["start", "hold"])
     }
 
+    func testExplicitDriverChannelsKeepTheFirstWineClientForTheLog() throws {
+        let f = Fixture()
+        var prefix = try warmPrefix(f)
+        f.runner.ran.removeAll()
+        for channels in ["-all,trace+wdfldr", "+driverinit", "trace+driverinit,+wdfldr,-wdfldr"] {
+            prefix.metadata.settings.debugChannels = channels
+            XCTAssertFalse(f.service.startWineAhead(in: prefix))
+        }
+        let command = try Program.command("cmd /c exit", in: prefix)
+        let log = CommandLog(file: f.sandbox.root.appendingPathComponent("Orchard.log"), extraChannels: " +pid, trace+wdfldr ")
+        XCTAssertTrue(log.requestsDriverTrace)
+        try f.service.launch(command, in: prefix, commandLog: log)
+        XCTAssertEqual(f.runner.started.last?.logFile, log.file)
+        XCTAssertEqual(f.runner.started.last?.plan.environment["WINEDEBUG"], "trace+driverinit,+wdfldr,-wdfldr,+pid,trace+wdfldr")
+        XCTAssertTrue(f.runner.ran.isEmpty)
+        prefix.metadata.settings.environment = [.init(name: "WINEDEBUG", value: "-all,+wdfldr,trace-wdfldr")]
+        XCTAssertTrue(f.service.startWineAhead(in: prefix), "the last explicit WINEDEBUG wins")
+        prefix.metadata.settings.environment = []
+        for channels in ["-all", "trace+all", "+wdfldr2", "err+wdfldr", "trace+driverinit,-driverinit", "+pid"] {
+            prefix.metadata.settings.debugChannels = channels
+            XCTAssertTrue(LaunchPlanner.startsWineAhead(in: prefix, runtime: f.runtime), channels)
+        }
+    }
+
+    func testOneShotDriverTraceNeverEndsAnExistingHost() throws {
+        var f = Fixture(processes: [10])
+        f.service.commandsOfProcesses = { _ in [#"C:\windows\system32\services.exe"#] }
+        let prefix = try warmPrefix(f)
+        let cmd = try Program.command("cmd /c exit", in: prefix, environment: [.init(name: "WINEMSYNC", value: "0")])
+        let log = CommandLog(file: f.sandbox.root.appendingPathComponent("Orchard.log"), extraChannels: "trace+driverinit")
+        f.runner.ran.removeAll()
+        try f.service.launch(cmd, in: prefix, commandLog: log)
+        XCTAssertTrue(f.runner.ran.isEmpty, "no -p or -k for a diagnostic launch")
+        let plan = try XCTUnwrap(f.runner.started.last?.plan)
+        XCTAssertTrue(plan.notes.contains { $0.contains("Wine was already running") })
+        XCTAssertEqual(plan.environment["WINEMSYNC"], "0")
+        XCTAssertEqual(plan.environment["WINEDEBUG"], "-all,trace+driverinit")
+        XCTAssertFalse(CommandLog(file: log.file, extraChannels: "+wdfldr, -wdfldr").requestsDriverTrace)
+    }
+
+    func testTransientCommandTraceUsesTheEffectiveChannelsAndKeepsALogWithoutALogOption() throws {
+        let f = Fixture()
+        var prefix = try warmPrefix(f)
+        prefix.metadata.settings.debugChannels = "trace+wdfldr"
+        prefix.metadata.settings.environment = [.init(name: "WINEDEBUG", value: "err+all")]
+        let command = try Program.command("cmd /c exit", in: prefix,
+                                          environment: [.init(name: "WINEDEBUG", value: "-all,trace+driverinit")])
+        let customLog = CommandLog(file: f.sandbox.root.appendingPathComponent("Custom.log"), extraChannels: " trace-driverinit ")
+        XCTAssertFalse(LaunchPlanner.requestsDriverTrace(in: prefix))
+        XCTAssertTrue(LaunchPlanner.requestsDriverTrace(in: prefix, for: command))
+        XCTAssertFalse(LaunchPlanner.requestsDriverTrace(in: prefix, for: command, commandLog: customLog))
+
+        f.runner.ran.removeAll()
+        try f.service.launch(command, in: prefix)
+        XCTAssertTrue(f.runner.ran.isEmpty)
+        let started = try XCTUnwrap(f.runner.started.last)
+        XCTAssertNotNil(started.logFile, "the unsaved command otherwise discards Wine's stderr")
+        XCTAssertEqual(started.plan.environment["WINEDEBUG"], "-all,trace+driverinit")
+
+        try f.service.launch(command, in: prefix, commandLog: customLog)
+        XCTAssertEqual(f.runner.ran.map(\.arguments), [["-p\(LaunchPlanner.warmSeconds)"]])
+        XCTAssertEqual(f.runner.started.last?.logFile, customLog.file)
+        XCTAssertEqual(f.runner.started.last?.plan.environment["WINEDEBUG"], "-all,trace+driverinit,trace-driverinit")
+    }
+
+    func testExistingHostWarningIsWrittenIntoTheCustomLog() async throws {
+        let f = Fixture()
+        let prefix = try warmPrefix(f)
+        var service = PrefixService(paths: f.sandbox.paths, runtimes: f.service.runtimes)
+        service.findProcesses = { _ in [10] }
+        // The fixture uses a harmless shell stub for wine. Use the production process runner
+        // so the test sees the actual log, not just the recording runner's plan notes.
+        let cmd = try Program.command("cmd /c exit", in: prefix)
+        let log = CommandLog(file: f.sandbox.root.appendingPathComponent("Custom/Trace.log"), extraChannels: "trace+wdfldr")
+        let done = expectation(description: "finished launching the stub")
+        try service.launch(cmd, in: prefix, commandLog: log, onExit: { _ in done.fulfill() })
+        await fulfillment(of: [done], timeout: 2)
+        let text = try String(contentsOf: log.file, encoding: .utf8)
+        XCTAssertTrue(text.contains("Wine was already running. Driver traces may be missing or in an earlier log."))
+    }
+
+    func testPersistentTraceWarnsInToolAndInstallerLogsWithoutReplacingTheHost() throws {
+        let f = Fixture(processes: [10])
+        var prefix = try warmPrefix(f)
+        prefix.metadata.settings.environment = [.init(name: "WINEDEBUG", value: "trace+driverinit")]
+        f.runner.ran.removeAll()
+        f.runner.started.removeAll()
+        let installer = f.sandbox.root.appendingPathComponent("setup.exe")
+        try f.service.launch(tool: .winecfg, in: prefix)
+        try f.service.launch(executable: installer, in: prefix)
+        XCTAssertTrue(f.runner.ran.isEmpty)
+        XCTAssertEqual(f.runner.started.map(\.plan.arguments), [["winecfg"], [installer.path]])
+        for launch in f.runner.started {
+            XCTAssertNotNil(launch.logFile)
+            XCTAssertEqual(launch.plan.environment["WINEDEBUG"], "trace+driverinit")
+            XCTAssertTrue(launch.plan.notes.contains(PrefixService.driverTraceExistingHostNote))
+        }
+    }
+
+    @MainActor func testLaunchHoldBlocksWarmupAcrossPromptAndReleasesOnError() async throws {
+        let f = Fixture()
+        let prefix = try warmPrefix(f)
+        f.runner.ran.removeAll()
+        do {
+            try await f.service.withWineAheadPaused(in: prefix) {
+                await Task.yield()
+                XCTAssertFalse(f.service.startWineAhead(in: prefix))
+                XCTAssertTrue(f.runner.ran.isEmpty)
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            XCTFail("expected simulated log failure")
+        } catch let error as CocoaError { XCTAssertEqual(error.code, .fileWriteNoPermission) }
+        XCTAssertTrue(f.service.startWineAhead(in: prefix))
+    }
+
+    @MainActor func testCancelledTraceWaitingForWarmupReleasesItsReservation() async throws {
+        let f = Fixture()
+        let prefix = try warmPrefix(f)
+        let gate = f.service.wineAheadGate
+        let entered = expectation(description: "warm-up in flight")
+        let release = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            _ = gate.whileNotHeld(prefix.id) {
+                entered.fulfill()
+                XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+            }
+        }
+        await fulfillment(of: [entered], timeout: 2)
+        let launch = Task { @MainActor in
+            await f.service.withWineAheadPaused(in: prefix) { XCTFail("a cancelled launch must not start") }
+        }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !gate.isHeld(prefix.id), ContinuousClock.now < deadline { await Task.yield() }
+        XCTAssertTrue(gate.isHeld(prefix.id))
+        launch.cancel()
+        release.signal()
+        await launch.value
+        XCTAssertFalse(gate.isHeld(prefix.id))
+        XCTAssertTrue(f.service.startWineAhead(in: prefix))
+    }
+
     func testDuplicatingEndsIdleWineFirst() throws {
         var f = Fixture(processes: [10])
         f.service.commandsOfProcesses = { _ in [#"C:\windows\system32\services.exe"#] }

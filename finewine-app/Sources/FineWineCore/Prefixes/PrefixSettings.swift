@@ -693,6 +693,17 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
     /// exception that ends a program is reported as an error anyway.
     public static let debugLoggingWineChannels = "+timestamp,+pid,err+all,fixme+all,warn+threadname,+loaddll"
 
+    private var defaultWineDebugChannels: String {
+        if debugChannels.isEmpty || debugChannels == "-all" {
+            return debugLogging ? Self.debugLoggingWineChannels : "-all"
+        }
+        return debugChannels
+    }
+
+    var wineDebugChannels: String {
+        environment.last { $0.name == "WINEDEBUG" }?.value ?? defaultWineDebugChannels
+    }
+
     public init() {}
 
     // Decoded field by field so a metadata file written by an older FineWine (missing newer
@@ -994,7 +1005,7 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
                                      kosmicKrispTakesDLSS: Bool = false)
         -> [(name: String, value: String)] {
         func has(_ capability: RuntimeCapability) -> Bool { capabilities.contains(capability) }
-        var out: [(String, String)] = [("WINEDEBUG", debugChannels.isEmpty ? "-all" : debugChannels)]
+        var out: [(String, String)] = [("WINEDEBUG", defaultWineDebugChannels)]
         switch syncMode {
         case .standard: break
         case .msync: if has(.msync) { out.append(("WINEMSYNC", "1")) }
@@ -1058,8 +1069,6 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
             // MESA_KK_GPU_CAPTURE* and MESA_VK_ABORT_ON_DEVICE_LOSS; Metal's MTL_DEBUG_LAYER and
             // MTL_SHADER_VALIDATION; FEX's code dumps and disassembly; mtld3d's RUST_LOG (it
             // stays at info, and its log is collected already).
-            // Wine: only in place of the default; channels the user typed are kept.
-            if debugChannels.isEmpty || debugChannels == "-all" { out[0] = ("WINEDEBUG", Self.debugLoggingWineChannels) }
             // Wine's vkd3d keeps err/fixme/message with this; vkd3d-proton's API channel.
             out.append(("VKD3D_DEBUG", "fixme"))
             // vkd3d-proton's shader channel (Wine's vkd3d does not read it).

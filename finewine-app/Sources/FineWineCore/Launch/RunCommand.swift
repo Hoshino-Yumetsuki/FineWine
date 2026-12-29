@@ -39,7 +39,7 @@ extension Program {
 }
 
 /// Output and additional WINEDEBUG channels for this invocation only, not part of a
-/// saved program. A nil file leaves just the prefix's own diagnostics, if enabled.
+/// saved program.
 public struct CommandLog: Sendable {
     public let file: URL
     public let extraChannels: String
@@ -49,10 +49,24 @@ public struct CommandLog: Sendable {
         self.extraChannels = extraChannels
     }
 
+    private var channels: String {
+        extraChannels.split(separator: ",").lazy
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: ",")
+    }
+
+    public var requestsDriverTrace: Bool {
+        LaunchPlanner.requestsDriverTrace(channels)
+    }
+
+    func wineDebugChannels(appendingTo base: String) -> String {
+        let extra = channels
+        if base.isEmpty { return extra }
+        return extra.isEmpty ? base : base + "," + extra
+    }
+
     func apply(to plan: inout LaunchPlan) {
-        let extra = extraChannels.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        guard !extra.isEmpty else { return }
         let base = plan.environment["WINEDEBUG"] ?? ""
-        plan.environment["WINEDEBUG"] = ([base] + extra).filter { !$0.isEmpty }.joined(separator: ",")
+        let effective = wineDebugChannels(appendingTo: base)
+        if effective != base { plan.environment["WINEDEBUG"] = effective }
     }
 }

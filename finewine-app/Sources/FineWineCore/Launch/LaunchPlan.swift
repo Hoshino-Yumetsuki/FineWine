@@ -716,8 +716,39 @@ public struct LaunchPlanner {
 
     /// The same rule for a prefix and the runtime it uses, for where no planner is at hand.
     public static func startsWineAhead(in prefix: Prefix, runtime: WineRuntime) -> Bool {
-        prefix.metadata.settings.startWineAhead && (prefix.metadata.steamAppID ?? "").isEmpty
-            && runtime.wineserverBinary != nil
+        let settings = prefix.metadata.settings
+        guard settings.startWineAhead, (prefix.metadata.steamAppID ?? "").isEmpty,
+              runtime.wineserverBinary != nil else { return false }
+        // A background cmd would start the service manager with its stderr discarded.
+        return !requestsDriverTrace(in: prefix)
+    }
+
+    /// Whether a standalone launch opts into named driver tracing, for callers that must
+    /// keep the first Wine client for the log before building the launch plan.
+    public static func requestsDriverTrace(in prefix: Prefix, for program: Program? = nil,
+                                           commandLog: CommandLog? = nil) -> Bool {
+        let channels = program?.environment.last { $0.name == "WINEDEBUG" }?.value
+            ?? prefix.metadata.settings.wineDebugChannels
+        if program?.isCommand == true, let commandLog {
+            return requestsDriverTrace(commandLog.wineDebugChannels(appendingTo: channels))
+        }
+        return requestsDriverTrace(channels)
+    }
+
+    /// Only explicit, named requests. Wine's `all` sets defaults, not
+    /// subsequent overrides of an already named channel (ntdll/unix/debug.c).
+    static func requestsDriverTrace(_ channels: String?) -> Bool {
+        var loader = false, entry = false
+        for option in (channels ?? "").split(separator: ",") {
+            switch option {
+            case "trace+wdfldr", "+wdfldr", "wdfldr": loader = true
+            case "trace-wdfldr", "-wdfldr": loader = false
+            case "trace+driverinit", "+driverinit", "driverinit": entry = true
+            case "trace-driverinit", "-driverinit": entry = false
+            default: break
+            }
+        }
+        return loader || entry
     }
 
     /// The variables Wine's server reads when it starts, and that its programs must agree with:

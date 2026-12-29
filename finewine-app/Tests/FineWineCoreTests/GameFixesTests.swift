@@ -133,6 +133,19 @@ final class StartupDialogTests: XCTestCase {
             .environment[LaunchPlanner.nativeMessageBoxesVariable])
     }
 
+    func testTheAnswererCannotTakeTheFirstDriverTraceLaunch() throws {
+        let f = Fixture(answerer: true)
+        var prefix = try f.prefix(withGameAt: #"C:\Games\BO3\BlackOps3.exe"#, steamAppID: "311210")
+        prefix.metadata.settings.debugChannels = "-all,trace+wdfldr"
+        f.runner.started.removeAll()
+        try f.service.launch(programID: prefix.metadata.programs[0].id, in: prefix)
+        XCTAssertEqual(f.runner.started.count, 1, "the answerer could win the race to start the service manager")
+        let launch = try XCTUnwrap(f.runner.started.first)
+        XCTAssertEqual(launch.plan.arguments.first, #"C:\Games\BO3\BlackOps3.exe"#)
+        XCTAssertEqual(launch.plan.environment["WINEDEBUG"], "-all,trace+wdfldr")
+        XCTAssertTrue(launch.plan.notes.contains { $0.contains("Answer any dialogs manually") })
+    }
+
     func testNoAnswererWithoutTheSettingOrTheRuntimesProgram() throws {
         let f = Fixture(answerer: true)
         var cod = try f.prefix(withGameAt: #"C:\Games\BO3\BlackOps3.exe"#, steamAppID: "311210")

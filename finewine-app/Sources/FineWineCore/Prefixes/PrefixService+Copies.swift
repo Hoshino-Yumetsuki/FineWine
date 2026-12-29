@@ -75,19 +75,25 @@ extension PrefixService {
 }
 
 /// Keeps Wine from being started ahead of time (`PrefixService.startWineAhead`) in a prefix
-/// whose files are being copied, moved or deleted. A start that is under way when a hold is
-/// asked for is finished first, so the hold's own ending of Wine (`prepareForCopy`) catches
-/// everything it started; one asked for during a hold does nothing.
+/// whose files are being copied, moved or deleted, or that is about to run a logged launch.
+/// A start already under way finishes before the holder can proceed; new ones do nothing.
 final class WineAheadGate: @unchecked Sendable {
-    /// Taken for a whole start, and to take a hold, so the two never overlap.
+    /// Taken for a whole start; a holder waits on it before working in the prefix.
     private let serial = NSLock()
     private let state = NSLock()
     private var held: [UUID: Int] = [:]
 
-    func hold(_ id: UUID) {
-        serial.lock()
+    func reserve(_ id: UUID) {
         state.lock(); held[id, default: 0] += 1; state.unlock()
-        serial.unlock()
+    }
+
+    func finishInFlightStart() {
+        serial.lock(); serial.unlock()
+    }
+
+    func hold(_ id: UUID) {
+        reserve(id)
+        finishInFlightStart()
     }
 
     func release(_ id: UUID) {
@@ -103,6 +109,7 @@ final class WineAheadGate: @unchecked Sendable {
 
     /// Runs `body` unless the prefix is held; nil when it is.
     func whileNotHeld<T>(_ id: UUID, _ body: () throws -> T) rethrows -> T? {
+        guard !isHeld(id) else { return nil }
         serial.lock(); defer { serial.unlock() }
         guard !isHeld(id) else { return nil }
         return try body()
