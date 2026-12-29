@@ -258,9 +258,23 @@ For a direct `kmdf-checks.sh` run, set `WINEDEBUG=-all,+timestamp,+pid,trace+dri
 | Device and link records (`0254`) | Opening a link for deletion does not prove removal. |
 | `device-open` (`0255`) | `--trace-driver-io` sets `FINEWINE_DEVICE_OPEN=1` on the server. `open` includes exclusive failures, `handle` includes access checks and `handoff` with `0x103` means pending. |
 | `lookup` (`0259`, `0261`) | `lookup-dos`, `lookup-device` and `lookup-pipe` distinguish missing leaves. `0261` separates `lookup-drive`. A zero host identifies no target. |
+| `claim` (`0281`) | The original opener collected a managed device's CREATE result. An opener can exit after `handoff` without collecting the result. Counts alone cannot match requests. |
+| `driverpath` (`0281`) | The namespace, first component class (`guid` means a braced, hyphenated GUID), suffix presence, delegated result and whether Unix ntdll returned a handle. |
 
 The I/O and server open records omit names and payloads. Other channels may identify users or services.
 Use the [matching server protocol and runtime files](../docs/project-information/65-driver-host-and-wdf.md#reproducing-the-checks). The [driver tests](../docs/project-information/65-driver-host-and-wdf.md#0260-and-0261-synthetic-checks) run in a disposable prefix without a game.
+
+On `0281` or later, add `--trace-driver-path` to enable `trace+driverpath` without recording path names or identifiers.
+It includes non-driver objects but skips successful Unix fast-path opens, invalid headers, unreadable prefixes and components beyond the 64-character window.
+
+```sh
+bash tests/runtime/driver-checks.sh "$RT" "$SRC" "$OBJ" \
+  --trace-driver-io --trace-driver-path 2>paths.log
+python3 -IB tests/runtime/driver-io-check.py --paths <paths.log
+```
+
+`--paths` requires successful and rejected claims, a successful DOS GUID open and the object-only drive child fallback from the self-built suite.
+It is mutually exclusive with `--legacy`. All modes check the format and reject additional private fields when these records are present.
 
 ### Process exit status check
 

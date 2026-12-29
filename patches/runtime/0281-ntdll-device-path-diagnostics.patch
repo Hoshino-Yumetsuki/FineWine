@@ -1,0 +1,177 @@
+Subject: [PATCH] server, ntdll: Trace CREATE claims and coarse path forms on request.
+
+A pending handoff is not a completed file open. Report an actual collected
+result on the existing opt-in server channel. Separately, trace+driverpath
+records the spelling class of a delegated open and the final ntdll result,
+not its path, drive letter, identifier, payload or handle value. Classify a
+bounded prefix before blocking. Do not infer a device from a failed lookup.
+
+No protocol or access policy changes. Rebuild wineserver and Unix ntdll.
+Tests: tests/runtime/driver-checks.sh --trace-driver-io --trace-driver-path
+and tests/runtime/driver-io-check.py --paths.
+
+FineWine.
+---
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index a35caea..4536aae 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -128,6 +128,7 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(file);
+ WINE_DECLARE_DEBUG_CHANNEL(winediag);
++WINE_DECLARE_DEBUG_CHANNEL(driverpath);
+ 
+ #define MAX_DOS_DRIVES 26
+ 
+@@ -5980,10 +5981,96 @@ static void set_sync_iosb( IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR info,
+ }
+ 
+ 
++/* Capture only a coarse spelling before the server call can block. No
++ * borrowed pointer, actual name, drive letter or stable identifier survives
++ * this function. This is the submitted form, not a resolved device name. */
++struct driver_path
++{
++    const char *scope, *kind, *tail;
++};
++
++static BOOL guid_component( const WCHAR *str, unsigned int len )
++{
++    unsigned int i;
++
++    if (len != 38 || str[0] != '{' || str[37] != '}') return FALSE;
++    for (i = 1; i < 37; i++)
++    {
++        WCHAR c = str[i];
++        if (i == 9 || i == 14 || i == 19 || i == 24)
++        {
++            if (c != '-') return FALSE;
++        }
++        else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
++            return FALSE;
++    }
++    return TRUE;
++}
++
++static BOOL classify_driver_path( const OBJECT_ATTRIBUTES *attr, struct driver_path *path )
++{
++    static const WCHAR globalW[] = {'G','l','o','b','a','l','\\'};
++    static const WCHAR rootW[] = {'\\','G','L','O','B','A','L','?','?','\\'};
++    static const WCHAR deviceW[] = {'\\','D','e','v','i','c','e','\\'};
++    UNICODE_STRING name = *attr->ObjectName;
++    unsigned int len, pos = 0, n;
++    WCHAR prefix[64];
++
++    if (!name.Length || name.Length % sizeof(WCHAR) || name.Length > name.MaximumLength) return FALSE;
++    len = min( name.Length / sizeof(WCHAR), ARRAY_SIZE(prefix) );
++    if (!virtual_snapshot_user_buffer( name.Buffer, prefix, len * sizeof(WCHAR) )) return FALSE;
++    name.Buffer = prefix;
++    if (attr->RootDirectory) path->scope = "relative";
++    else if ((pos = get_dos_prefix_len( &name )))
++    {
++        path->scope = "dos";
++        if (len - pos >= ARRAY_SIZE(globalW) && !wcsnicmp( prefix + pos, globalW, ARRAY_SIZE(globalW) ))
++        {
++            pos += ARRAY_SIZE(globalW);
++            path->scope = "global";
++        }
++    }
++    else if (len >= ARRAY_SIZE(rootW) && !wcsnicmp( prefix, rootW, ARRAY_SIZE(rootW) ))
++    {
++        pos = ARRAY_SIZE(rootW);
++        path->scope = "global";
++    }
++    else if (len >= ARRAY_SIZE(deviceW) && !wcsnicmp( prefix, deviceW, ARRAY_SIZE(deviceW) ))
++    {
++        pos = ARRAY_SIZE(deviceW);
++        path->scope = "device";
++    }
++    else
++    {
++        pos = prefix[0] == '\\';
++        path->scope = "other";
++    }
++    for (n = pos; n < len && prefix[n] != '\\'; n++) ;
++    /* Do not infer a leaf when the bounded prefix stops in a component. */
++    if (n == len && len * sizeof(WCHAR) != name.Length) return FALSE;
++    path->tail = n == len ? "leaf" : "child";
++    if (n - pos == 2 && prefix[pos + 1] == ':' &&
++        ((prefix[pos] >= 'A' && prefix[pos] <= 'Z') || (prefix[pos] >= 'a' && prefix[pos] <= 'z')))
++        path->kind = "drive";
++    else if (guid_component( prefix + pos, n - pos )) path->kind = "guid";
++    else path->kind = "other";
++    return TRUE;
++}
++
++static void trace_driver_path( const struct driver_path *path, BOOL device_only, unsigned int status, BOOL returned )
++{
++    TRACE_(driverpath)( "scope=%s kind=%s tail=%s route=%s status=%08x handle=%s.\n",
++                        path->scope, path->kind, path->tail, device_only ? "drive-fallback" : "server",
++                        status, returned ? "returned" : "none" );
++}
++
+ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                                              ULONG sharing, ULONG options, ULONG disposition, ULONG file_attrs,
+                                              ULONG_PTR *information, HANDLE *guard, BOOL device_only )
+ {
++    struct driver_path path;
++    BOOL trace_path = TRACE_ON(driverpath) && classify_driver_path( attr, &path );
++    BOOL returned = FALSE;
+     ULONG_PTR result = FILE_OPENED; /* open_file implementations without a driver IRP */
+     unsigned int status;
+     obj_handle_t wait;
+@@ -6033,11 +6120,13 @@ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK acc
+             wait = 0;
+         }
+         *ret_handle = handle;
++        returned = !!handle;
+         if (information) *information = result;
+         else status = STATUS_SUCCESS; /* internal callers only need the handle */
+     }
+     else if (handle) NtClose( handle );
+     if (wait) NtClose( wine_server_ptr_handle( wait ) );
++    if (trace_path) trace_driver_path( &path, device_only, status, returned );
+     return status;
+ }
+ 
+diff --git a/server/async.c b/server/async.c
+index f43c50e..8d0d9c9 100644
+--- a/server/async.c
++++ b/server/async.c
+@@ -1035,6 +1035,9 @@ DECL_HANDLER(get_device_create_result)
+             if (req->temporary) async->borrowed_open = 1;
+             else async->data.handle = 0;
+         }
++        /* A pending handoff only proves submission. This thread has now
++         * claimed the final result, which may be a driver rejection. */
++        trace_device_open( async->open_file, "claim", status );
+         set_error( status );
+     }
+     release_object( async );
+diff --git a/server/device.c b/server/device.c
+index 3f3499d..ff41c04 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -609,7 +609,8 @@ void notify_image_mapping( struct thread *thread, const union irp_params *params
+     queue_notification( thread, *params, name );
+ }
+ 
+-/* Called only from open_file_object. A failed name lookup has no known
++/* A submitted CREATE has a device, a collected result a retained file.
++ * A failed name lookup has no known
+  * target, and is not evidence that any particular device was requested. */
+ void trace_device_open( const struct object *obj, const char *stage, unsigned int status )
+ {
+@@ -619,8 +620,9 @@ void trace_device_open( const struct object *obj, const char *stage, unsigned in
+ 
+     if (obj)
+     {
+-        if (obj->ops != &device_ops) return;
+-        device = (const struct device *)obj;
++        if (obj->ops == &device_file_ops) device = ((const struct device_file *)obj)->device;
++        else if (obj->ops == &device_ops) device = (const struct device *)obj;
++        else return;
+         if (!device->manager) return;
+         host = device->manager->process->id;
+     }

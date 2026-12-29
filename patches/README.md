@@ -636,6 +636,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0278` | server, ntoskrnl: publish startup and later user image mappings to subscribed driver hosts | FineWine |
 | `0279` | ntdll, server: resolve child opens on managed object-only drive letters | FineWine |
 | `0280` | ntoskrnl, server: pair object callbacks with local kernel handle creation, not reference lookup | FineWine |
+| `0281` | ntdll, server: distinguish submitted path forms and collected device CREATE results on request | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -1705,6 +1706,10 @@ input-method ones:
   pointer opens. Referencing an existing handle does not create one. Regenerate
   protocol 1011; rebuild wineserver, Unix ntdll and both ntoskrnl images.
   [Test and scope](../docs/project-information/65-driver-host-and-wdf.md#0280-object-handle-creation).
+- `0281-ntdll-device-path-diagnostics.patch`: optional `trace+driverpath`
+  reports bounded spelling classes and the delegated open result without
+  names or handle values. `FINEWINE_DEVICE_OPEN=1` now distinguishes `claim`
+  from `handoff`. No new protocol. [Trace verification](../scripts/README.md#driver-io-traces).
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Standalone Wine only: never register test services in the caller's prefix.
-# Usage: bash tests/runtime/driver-checks.sh RUNTIME PATCHED_WINE_SOURCE WINE_BUILD [--trace-wdf] [--trace-driver-io]
+# Usage: bash tests/runtime/driver-checks.sh RUNTIME PATCHED_WINE_SOURCE WINE_BUILD [--trace-wdf] [--trace-driver-io] [--trace-driver-path]
 # Leave stderr with the caller. For a full --trace-driver-io run, see driver-io-check.py.
 set -euo pipefail
 rt="${1:?missing runtime}"; src="${2:?missing Wine source}"; obj="${3:?missing Wine build}"
@@ -20,16 +20,18 @@ unset WINELOADER FINEWINE_LOADER
 export FINEWINE_DOCK_NAMES=0 FINEWINE_GAME_PRESENCE=0
 trace_wdf=0
 trace_driver_io=0
+trace_driver_path=0
 for option in "${@:4}"; do
     case "$option" in
         --trace-wdf) trace_wdf=1 ;;
         --trace-driver-io) trace_driver_io=1 ;;
-        *) printf 'Expected --trace-wdf or --trace-driver-io after WINE_BUILD\n' >&2; exit 2 ;;
+        --trace-driver-path) trace_driver_path=1 ;;
+        *) printf 'Expected --trace-wdf, --trace-driver-io or --trace-driver-path after WINE_BUILD\n' >&2; exit 2 ;;
     esac
 done
 if [ "$trace_wdf" = 1 ]; then
     export WINEDEBUG=-all,+timestamp,+pid,trace+wdfldr,trace+driverinit
-elif [ "$trace_driver_io" = 1 ]; then
+elif [ "$trace_driver_io" = 1 ] || [ "$trace_driver_path" = 1 ]; then
     export WINEDEBUG=-all,+timestamp,+pid
 fi
 if [ "$trace_driver_io" = 1 ]; then
@@ -37,6 +39,9 @@ if [ "$trace_driver_io" = 1 ]; then
     export FINEWINE_DEVICE_OPEN=1
 else
     unset FINEWINE_DEVICE_OPEN
+fi
+if [ "$trace_driver_path" = 1 ]; then
+    WINEDEBUG+=,trace+driverpath
 fi
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"

@@ -81,6 +81,10 @@ def records(events):
             for i, event in enumerate(events)]
 
 
+def cli(data, *args):
+    return subprocess.run([sys.executable, '-B', str(VERIFIER), *args], input=data, capture_output=True)
+
+
 LEGACY_SERVER = [
     b'0.001:abcd:device-open:lookup host=0000 status=c000003a\n',
     b'154.999:0004:device-open:handle host=12345 status=c0000022\n',
@@ -90,6 +94,16 @@ LEGACY_SERVER = [
 LEAVES = [b'0.002:abcd:device-open:lookup-' + ns + b' host=0000 status=c0000034\n'
           for ns in (b'dos', b'drive', b'device', b'pipe')]
 SERVER = LEGACY_SERVER + LEAVES
+CLAIMS = [
+    b'1.024:0012:device-open:claim host=0024 status=00000000\n',
+    b'1.025:0012:device-open:claim host=12345 status=c0000034\r\n',
+]
+PATHS = [
+    b'  1.023:0004:00a8:trace:driverpath:trace_driver_path scope=dos kind=drive tail=child '
+    b'route=drive-fallback status=00000000 handle=returned.\r\n',
+    b'12345.123:0004:00a8:trace:driverpath:trace_driver_path scope=dos kind=guid tail=leaf '
+    b'route=server status=00000000 handle=returned.\n',
+]
 
 
 class TraceEvidence(unittest.TestCase):
@@ -159,14 +173,75 @@ class TraceEvidence(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'missing device-open'):
                 check(records(EVENTS) + partial, legacy=True)
 
+    def test_optional_paths_and_claims(self):
+        failure = PATHS[1].replace(b'00000000 handle=returned', b'c0000034 handle=none')
+        extra = [b' 12.345:12345:abcd:trace:driverpath:trace_driver_path scope=' + scope +
+                 b' kind=other tail=child route=server status=c0000022 handle=none.\n'
+                 for scope in (b'global', b'device', b'relative', b'other')]
+        for legacy in (False, True):
+            check(records(EVENTS) + SERVER + [failure] + extra, legacy=legacy)
+            check(records(EVENTS) + SERVER + CLAIMS[:1], legacy=legacy)
+        # Collected CREATE results need not correspond one-to-one with handoffs.
+        check(CLAIMS + records(EVENTS) + SERVER * 3 + PATHS + [failure], paths=True)
+        no_handoff = [line for line in SERVER if b':handoff ' not in line]
+        pending = CLAIMS[0].replace(b'00000000', b'00000103')
+        for mode in ({}, {'legacy': True}, {'paths': True}):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'handoff status=00000103'):
+                check(records(EVENTS) + no_handoff + CLAIMS + PATHS + [pending], **mode)
+
+    def test_paths_requires_all_four_results_and_0261(self):
+        base = records(EVENTS) + SERVER
+        evidence = CLAIMS + PATHS
+        for i, line in enumerate(evidence):
+            wrong = line.replace(b'00000000', b'c0000022').replace(b'c0000034', b'c0000022')
+            with self.subTest(i=i), self.assertRaisesRegex(ValueError, 'missing'):
+                check(base + evidence[:i] + [wrong] + evidence[i + 1:], paths=True)
+        for old, new in ((b'dos', b'global'), (b'guid', b'other'), (b'leaf', b'child'),
+                         (b'server', b'drive-fallback'), (b'returned', b'none')):
+            with self.subTest(field=old), self.assertRaisesRegex(ValueError, 'missing driverpath'):
+                check(base + CLAIMS + [PATHS[0], PATHS[1].replace(old, new)], paths=True)
+        with self.assertRaisesRegex(ValueError, 'missing device-open'):
+            check(records(EVENTS) + LEGACY_SERVER + evidence, paths=True)
+        with self.assertRaisesRegex(ValueError, 'missing driverio'):
+            check(SERVER + evidence, paths=True)
+
+    def test_path_and_claim_format_in_all_modes(self):
+        base = records(EVENTS) + SERVER + CLAIMS + PATHS
+        bad = [CLAIMS[1].replace(old, new) for old, new in (
+            (b'host=12345', b'host=0000'), (b'c0000034', b'C0000034'),
+            (b'c0000034', b'0000034'), (b'c0000034', b'c00000340'))]
+        bad.extend(PATHS[1].replace(old, new) for old, new in (
+            (b'12345.123:', b''), (b'.123:', b'.12:'), (b'0004:', b''), (b'00a8:', b'00xz:'),
+            (b'trace:', b'warn:'), (b'trace_driver_path', b'other'), (b'dos', b'PRIVATE'),
+            (b'guid', b'volume'), (b'leaf', b'root'), (b'server', b'local'),
+            (b'00000000', b'C0000034'), (b'00000000', b'0x0'), (b'returned', b'0x1234'),
+            (b'.\n', b'\n'), (b'.\n', b'. name=PRIVATE\n')))
+        for mode in ({}, {'legacy': True}, {'paths': True}):
+            for i, line in enumerate(bad):
+                with self.subTest(mode=mode, i=i), self.assertRaisesRegex(ValueError, 'public format'):
+                    check(base + [line], **mode)
+
+    def test_paths_cli(self):
+        data = b''.join(records(EVENTS) + SERVER)
+        self.assertEqual(cli(data).returncode, 0)
+        self.assertEqual(cli(data, '--paths').returncode, 1)
+        data += b''.join(CLAIMS + PATHS).rstrip(b'\n')
+        result = cli(data, '--paths')
+        self.assertEqual((result.returncode, result.stderr), (0, b''))
+        result = cli(data, '--paths', '--legacy')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b'usage:', result.stderr)
+
     def test_no_input_echo(self):
-        data = b''.join(records(EVENTS) + SERVER) + b'UNRELATED\xff\ntrace:driverio:PRIVATE\xff\n'
+        data = b''.join(records(EVENTS) + SERVER + CLAIMS + PATHS) + b'UNRELATED\xff\ntrace:driverio:PRIVATE\xff\n'
         data += b'1.023:0012:device-open:open host=0001 status=c0000022 SERVER_SECRET\xff\n'
-        result = subprocess.run([sys.executable, '-B', str(VERIFIER)], input=data, capture_output=True)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn(b'public format', result.stderr)
-        for secret in (b'UNRELATED', b'PRIVATE', b'SERVER_SECRET'):
-            self.assertNotIn(secret, result.stdout + result.stderr)
+        data += CLAIMS[0].rstrip() + b' CLAIM_SECRET\xff\n' + PATHS[1].rstrip() + b' PATH_SECRET\xff\n'
+        for args in ([], ['--legacy'], ['--paths']):
+            result = cli(data, *args)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(b'4 driverio/device-open/driverpath record(s) outside the public format', result.stderr)
+            for secret in (b'UNRELATED', b'PRIVATE', b'SERVER_SECRET', b'CLAIM_SECRET', b'PATH_SECRET'):
+                self.assertNotIn(secret, result.stdout + result.stderr)
 
 
 if __name__ == '__main__':
