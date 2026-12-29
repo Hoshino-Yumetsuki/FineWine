@@ -1888,14 +1888,38 @@ A separate, disposable **shortened** probe tested cancellation of a request stil
 
 ### Cold starts with an AMD64 application
 
-The default observer is ARM64 even when it controls an AMD64 driver. To test the opposite combination, use `--mixed-queue-soak` with the **ARM64** framework. The test builds AMD64 module and device observers for FEX, checks the PE headers of both observers and both ARM64 client images, and waits for the private wineserver to exit between setup and each client cycle. The observers check that neither driver is loaded before starting the client. The client must locate the provider via the persisted mapping; the script never starts the provider directly.
+The default observer is ARM64 even when it controls an AMD64 driver. The
+following two checks instead use AMD64 observers under FEX. Each selects a
+matching pair of **self-built** driver and provider images. Neither mode
+changes a third-party application's choice of driver or the system architecture.
 
 ```sh
-# KMDF_ARM64_SYS points to the self-built ARM64 Wdf01000.sys, not the AMD64 build.
-WINEDEBUG=-all,+timestamp,+pid,trace+wdfldr,trace+driverinit \
-  bash tests/runtime/kmdf-checks.sh "$RT" "$SRC" "$OBJ" \
-    "$WDF_SRC/src/publicinc/wdf/kmdf/1.15" "$KMDF_ARM64_SYS" --mixed-queue-soak
+headers="$WDF_SRC/src/publicinc/wdf/kmdf/1.15"
+bash tests/runtime/kmdf-checks.sh "$RT" "$SRC" "$OBJ" "$headers" "$KMDF_AMD64_SYS" --amd64-queue-soak
+bash tests/runtime/kmdf-checks.sh "$RT" "$SRC" "$OBJ" "$headers" "$KMDF_ARM64_SYS" --mixed-queue-soak
 ```
+
+Each check verifies the PE types of the provider, both drivers and both
+observers, uses only the private C: drive and starts a fresh wineserver
+between setup and each cycle. The driver must find the provider via the
+persisted mapping. The observer opens the one active host in the test
+service group and checks `GetProcessInformation(ProcessMachineTypeInfo)`
+on that live process and itself. In this Wine build the legacy
+`IsWow64Process2` view cannot distinguish the two 64-bit machines reliably.
+An ARM64X host's file header is not evidence of its running machine.
+
+| Runtime 0273 | Observer machine | Host machine on all three starts | Final sample | Queue dispatches |
+|---|---|---|---:|---:|
+| AMD64 driver and provider | AMD64 (`0x8664`) | AMD64 (`0x8664`) | 62.036 s | 9 |
+| ARM64 driver and provider | AMD64 (`0x8664`) | ARM64 (`0xaa64`) | 62.033 s | 9 |
+
+Both runs recorded 0, 80, 160 and 244 callbacks. The count remained 244
+through drain and the final sample. All six original hosts exited zero.
+Either mode rejected the other provider architecture before creating a
+prefix. A separate negative control compiled only the observer with an
+incorrect expected machine. It rejected an actual AMD64 host on the first
+cycle. These checks establish the Wine user-mode host path, not native
+Windows kernel execution or compatibility of a particular protected game.
 
 An independent comparison kept both ARM64 driver images and the ARM64 provider byte-identical and changed only the user-mode observers. Each private prefix went through setup, a short cycle, a queue cycle and a final module check, separated by `wineserver -w`. After setup, each new instance read the saved 1.15.0 mapping. Both observers verified nine dispatches, counts of 0, 80, 160 and 244 through 61 seconds, then 244 at drain and a second later. Time to first STOP was 62.132 s with the ARM64 observer and 62.143 s with the AMD64 observer. The original hosts exited with code zero. The provider and mapping lived in the disposable test prefixes only. These are self-built client results, not a new game launch.
 

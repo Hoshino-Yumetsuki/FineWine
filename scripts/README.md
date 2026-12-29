@@ -95,9 +95,19 @@ To add a third, longer cycle to the manual-mapping check, append **one** of thes
 
 - `--soak`: the driver handles buffered control requests in its WDM preprocessing callback. This tests the KMDF timer, not framework queue dispatch.
 - `--queue-soak`: requires runtime `0232` or later plus `wdfrequest.h` and `wdfio.h` from the same 1.15 headers. KMDF dispatches the requests through a sequential default queue. The observer checks three rejected requests, then verifies the data and sequence number of each successful reply. See [control-device initialization](../docs/project-information/65-driver-host-and-wdf.md#control-device-initialization-and-io-queues).
-- `--mixed-queue-soak`: the same queue test with **AMD64 user-mode observers and ARM64 drivers**. Pass the ARM64 framework, not the AMD64 one. This needs FEX and an AMD64 MinGW compiler (`X64_CC` overrides automatic selection). The script waits for its own wineserver to exit after mapping the provider and between cycles. Both modules must be absent before each cold start of the client. No mapping or service is installed outside the disposable prefix.
+- `--mixed-queue-soak`: AMD64 observers with ARM64 drivers. Pass an **ARM64** framework.
+- `--amd64-queue-soak`: AMD64 observers, driver host, test driver and provider. Pass an **AMD64** framework.
 
-All three modes build a separate client with a 250 ms periodic timer. The observer keeps the same host process and device handles while it checks both running services and reads the callback count for over a minute. The count must advance between samples, then stay fixed for one second after a synchronous stop. The observer closes the device before sending SCM STOP and checks the original process for exit. Only this cycle retries `ERROR_BUSY` after close, for up to one second and only while both services are still running without errors and the original host is alive. It logs each retry and requires STOP to succeed. Only this observer gets a 100-second timeout; other commands retain their 45-second limit.
+Both explicit AMD64-observer modes require FEX and an x64 MinGW compiler
+(`X64_CC` overrides the default). They check the PE images, use a disposable
+C:-only prefix and wait for wineserver to exit before each of three cycles.
+Before communicating with the device, the observer checks its own machine
+and the active driver host's machine using `GetProcessInformation`.
+The driver must find the framework through its persistent mapping. This is a
+[self-built test](../docs/project-information/65-driver-host-and-wdf.md#cold-starts-with-an-amd64-application),
+not a switch for the driver selected by an application.
+
+All four modes build a separate client with a 250 ms periodic timer. The observer keeps the same host process and device handles while it checks both running services and reads the callback count for over a minute. The count must advance between samples, then stay fixed for one second after a synchronous stop. The observer closes the device before sending SCM STOP and checks the original process for exit. Only this cycle retries `ERROR_BUSY` after close, for up to one second and only while both services are still running without errors and the original host is alive. It logs each retry and requires STOP to succeed. Only this observer gets a 100-second timeout; other commands retain their 45-second limit.
 
 ### New KMDF developer prefix
 
