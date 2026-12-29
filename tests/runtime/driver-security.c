@@ -1,4 +1,14 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
+#define TEST_GUID L"{54d9db73-90fd-482f-8eb1-1f7b6904cf86}"
+#define GUID_DEVICE L"\\Device\\" TEST_GUID
+#define GUID_GLOBAL L"\\DosDevices\\Global\\" TEST_GUID
+#define GUID_ALIAS L"\\DosDevices\\{206ea973-3e27-4b6a-9209-8d4a562a49d9}"
+#define FIXED_SUFFIX L"\\MiXeD\\\x03a9"
+#define GUID_LEAF L"\\Leaf\x4e2d"
+#define INSPECT_TAIL CTL_CODE(FILE_DEVICE_UNKNOWN, 0x820, METHOD_BUFFERED, FILE_READ_ACCESS)
+#define WRITE_TAIL CTL_CODE(FILE_DEVICE_UNKNOWN, 0x821, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+enum { TAIL_ROOT = 1, TAIL_FIXED, TAIL_CHILD };
+
 #ifdef DRIVER_SECURITY_KERNEL
 #include <stdarg.h>
 #include <ntstatus.h>
@@ -10,19 +20,61 @@
 
 static const GUID test_class = {0x6ecfc647, 0x9129, 0x4f16, {0x90,0x39,0xcc,0xe1,0x15,0x4d,0x05,0xb4}};
 static const GUID invalid_class = {0x6ecfc648, 0x9129, 0x4f16, {0x90,0x39,0xcc,0xe1,0x15,0x4d,0x05,0xb4}};
-#define FIXED_SUFFIX L"\\MiXeD\\\x03a9"
-static const WCHAR *links[] = {L"\\DosDevices\\OrchardRead", L"\\DosDevices\\OrchardClosed",
-                               L"\\DosDevices\\OrchardSingle", L"\\DosDevices\\OrchardFixed"};
-static DEVICE_OBJECT *fixed_device;
+static const struct { const WCHAR *name, *link; } devices[] =
+{
+    {L"\\Device\\OrchardRead", L"\\DosDevices\\OrchardRead"},
+    {L"\\Device\\OrchardClosed", L"\\DosDevices\\OrchardClosed"},
+    {L"\\Device\\OrchardSingle", L"\\DosDevices\\OrchardSingle"},
+    {L"\\Device\\OrchardRef", L"\\DosDevices\\OrchardFixed"},
+};
+static UNICODE_STRING links[ARRAYSIZE(devices) + 2]; /* Two links for the GUID device. */
+static DEVICE_OBJECT *fixed_device, *guid_device;
 static unsigned int installed;
+
+/* Identify the resolved, counted name at CREATE. CONTROL must see the same
+ * file context and exact UTF-16 tail, not the spelling used to open it. */
+static NTSTATUS check_tail(IRP *irp, IO_STACK_LOCATION *stack, ULONG_PTR *info)
+{
+    static struct { const WCHAR *name; ULONG id; } tails[] =
+    {
+        {L"", TAIL_ROOT}, {FIXED_SUFFIX, TAIL_FIXED}, {FIXED_SUFFIX GUID_LEAF, TAIL_CHILD}
+    };
+    FILE_OBJECT *file = stack->FileObject;
+    UNICODE_STRING expected;
+    unsigned int i;
+
+    if (file->DeviceObject != guid_device || file != irp->Tail.Overlay.OriginalFileObject ||
+        file->FileName.Length > file->FileName.MaximumLength || (file->FileName.Length && !file->FileName.Buffer))
+        return STATUS_ASSERTION_FAILURE;
+    for (i = 0; i < ARRAYSIZE(tails); ++i)
+    {
+        RtlInitUnicodeString(&expected, tails[i].name);
+        if (RtlEqualUnicodeString(&file->FileName, &expected, FALSE)) break;
+    }
+    if (i == ARRAYSIZE(tails)) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (stack->MajorFunction == IRP_MJ_CREATE)
+        file->FsContext = &tails[i];
+    else
+    {
+        if (file->FsContext != &tails[i] || !file->ReadAccess || file->WriteAccess)
+            return STATUS_ASSERTION_FAILURE;
+        if (stack->Parameters.DeviceIoControl.IoControlCode != INSPECT_TAIL) return STATUS_INVALID_DEVICE_REQUEST;
+        if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
+        if (!irp->AssociatedIrp.SystemBuffer) return STATUS_ASSERTION_FAILURE;
+        *(ULONG *)irp->AssociatedIrp.SystemBuffer = tails[i].id;
+        *info = sizeof(ULONG);
+    }
+    return STATUS_SUCCESS;
+}
 
 static NTSTATUS WINAPI complete(DEVICE_OBJECT *dev, IRP *irp)
 {
     IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
     NTSTATUS status = STATUS_SUCCESS;
+    ULONG_PTR info = 0;
 
-    if (dev->Flags & DO_DEVICE_INITIALIZING) status = STATUS_ASSERTION_FAILURE;
-    if (stack->MajorFunction == IRP_MJ_CREATE)
+    if ((dev->Flags & DO_DEVICE_INITIALIZING) || !stack->FileObject) status = STATUS_ASSERTION_FAILURE;
+    else if (stack->MajorFunction == IRP_MJ_CREATE)
     {
         IO_SECURITY_CONTEXT *security = stack->Parameters.Create.SecurityContext;
         if (!security || !security->AccessState || !stack->FileObject->ReadAccess || stack->FileObject->WriteAccess ||
@@ -39,38 +91,46 @@ static NTSTATUS WINAPI complete(DEVICE_OBJECT *dev, IRP *irp)
             if (!RtlEqualUnicodeString(name, &fixed, FALSE) && !RtlEqualUnicodeString(name, &child, FALSE))
                 status = STATUS_OBJECT_NAME_NOT_FOUND;
         }
+        else if (dev == guid_device) status = check_tail(irp, stack, &info);
+        if (!status) info = FILE_OPENED;
     }
+    else if (stack->MajorFunction == IRP_MJ_DEVICE_CONTROL)
+        status = dev == guid_device ? check_tail(irp, stack, &info) : STATUS_INVALID_DEVICE_REQUEST;
     irp->IoStatus.Status = status;
-    irp->IoStatus.Information = !status && stack->MajorFunction == IRP_MJ_CREATE ? FILE_OPENED : 0;
+    irp->IoStatus.Information = info;
     IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return status;
+}
+
+static NTSTATUS publish_link(const WCHAR *name, UNICODE_STRING *target)
+{
+    NTSTATUS status;
+
+    if (installed == ARRAYSIZE(links)) return STATUS_ASSERTION_FAILURE;
+    RtlInitUnicodeString(&links[installed], name);
+    if (!(status = IoCreateSymbolicLink(&links[installed], target))) ++installed;
     return status;
 }
 
 static void WINAPI unload(DRIVER_OBJECT *driver)
 {
-    UNICODE_STRING link;
-    while (installed)
-    {
-        RtlInitUnicodeString(&link, links[--installed]);
-        IoDeleteSymbolicLink(&link);
-    }
+    while (installed) IoDeleteSymbolicLink(&links[--installed]);
     while (driver->DeviceObject) IoDeleteDevice(driver->DeviceObject);
 }
 
 NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
 {
-    static const WCHAR *names[] = {L"\\Device\\OrchardRead", L"\\Device\\OrchardClosed",
-                                   L"\\Device\\OrchardSingle", L"\\Device\\OrchardRef"};
     static WCHAR invalid[] = L"D:P(A;;GR;;;WD)\0(A;;GW;;;WD)";
-    UNICODE_STRING acl, name, link;
+    UNICODE_STRING acl, name;
     DEVICE_OBJECT *device = (void *)1;
     NTSTATUS status;
     unsigned int i;
 
     (void)path;
     driver->DriverUnload = unload;
-    driver->MajorFunction[IRP_MJ_CREATE] = driver->MajorFunction[IRP_MJ_CLEANUP] = driver->MajorFunction[IRP_MJ_CLOSE] = complete;
-    RtlInitUnicodeString(&name, names[0]);
+    driver->MajorFunction[IRP_MJ_CREATE] = driver->MajorFunction[IRP_MJ_CLEANUP] =
+        driver->MajorFunction[IRP_MJ_CLOSE] = driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = complete;
+    RtlInitUnicodeString(&name, devices[0].name);
     acl.Buffer = invalid;
     acl.MaximumLength = acl.Length = sizeof(invalid) - sizeof(WCHAR);
     status = IoCreateDeviceSecure(driver, 0, &name, FILE_DEVICE_UNKNOWN, 0, FALSE, &acl, NULL, &device);
@@ -88,10 +148,10 @@ NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
     RtlInitUnicodeString(&acl, L"D:P(A;;GA;;;WD)");
     if (!IoCreateDeviceSecure(driver, 0, &name, FILE_DEVICE_UNKNOWN, 0, FALSE, &acl, &invalid_class, &device) || device)
         goto failed;
-    for (i = 0; i < ARRAYSIZE(names); ++i)
+    for (i = 0; i < ARRAYSIZE(devices); ++i)
     {
         RtlInitUnicodeString(&acl, i == 1 ? L"D:P" : i == 2 ? L"D:P(A;;GA;;;WD)" : L"D:P(A;;0x80000000;;;WD)");
-        RtlInitUnicodeString(&name, names[i]);
+        RtlInitUnicodeString(&name, devices[i].name);
         status = IoCreateDeviceSecure(driver, 0, &name, FILE_DEVICE_UNKNOWN, 0, FALSE, &acl,
                                       i == 2 ? &test_class : NULL, &device);
         if (status || !(device->Flags & DO_DEVICE_INITIALIZING) || !!(device->Flags & DO_EXCLUSIVE) != (i == 2))
@@ -104,11 +164,18 @@ NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
             fixed_device = device;
             RtlInitUnicodeString(&name, L"\\Device\\OrchardRef" FIXED_SUFFIX);
         }
-        RtlInitUnicodeString(&link, links[i]);
-        if (IoCreateSymbolicLink(&link, &name)) goto failed;
-        ++installed;
+        if (publish_link(devices[i].link, &name)) goto failed;
         device->Flags &= ~DO_DEVICE_INITIALIZING;
     }
+
+    RtlInitUnicodeString(&acl, L"D:P(A;;GR;;;WD)");
+    RtlInitUnicodeString(&name, GUID_DEVICE);
+    if (IoCreateDeviceSecure(driver, 0, &name, FILE_DEVICE_UNKNOWN, FILE_DEVICE_SECURE_OPEN, FALSE,
+                             &acl, NULL, &guid_device) || publish_link(GUID_GLOBAL, &name)) goto failed;
+    /* The second link traverses the first and contributes its own tail. */
+    RtlInitUnicodeString(&name, GUID_GLOBAL FIXED_SUFFIX);
+    if (publish_link(GUID_ALIAS, &name)) goto failed;
+    guid_device->Flags &= ~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
 failed:
     unload(driver);
@@ -185,11 +252,11 @@ static BOOL check_missing_drive(void)
 
 /* All four object-manager spellings must reach the same live directory
  * and link. A different spelling must not grant additional rights. */
-static BOOL check_namespaces(void)
+static BOOL check_namespaces(const WCHAR *leaf, const WCHAR *device)
 {
     static const WCHAR *dirs[] = {L"\\??", L"\\DosDevices", L"\\DosDevices\\Global", L"\\GLOBAL??"};
     UNICODE_STRING name, expected, target = {0};
-    HANDLE first = NULL, dir, link, file;
+    HANDLE first = NULL, first_link = NULL, dir, link, file;
     OBJECT_ATTRIBUTES attr;
     IO_STATUS_BLOCK io;
     NTSTATUS status;
@@ -197,7 +264,7 @@ static BOOL check_namespaces(void)
     unsigned int i;
     BOOL ok = TRUE;
 
-    RtlInitUnicodeString(&expected, L"\\Device\\OrchardRead");
+    RtlInitUnicodeString(&expected, device);
     for (i = 0; i < ARRAYSIZE(dirs); ++i)
     {
         RtlInitUnicodeString(&name, dirs[i]);
@@ -211,7 +278,7 @@ static BOOL check_namespaces(void)
         if (!first) first = dir;
         else if (NtCompareObjects(first, dir)) ok = FALSE;
 
-        RtlInitUnicodeString(&name, L"oRchardRead");
+        RtlInitUnicodeString(&name, leaf);
         attr.RootDirectory = dir;
         if (NtOpenSymbolicLinkObject(&link, GENERIC_READ, &attr)) ok = FALSE;
         else
@@ -220,7 +287,12 @@ static BOOL check_namespaces(void)
             target.MaximumLength = sizeof(buf);
             if (NtQuerySymbolicLinkObject(link, &target, NULL) || !RtlEqualUnicodeString(&target, &expected, FALSE))
                 ok = FALSE;
-            NtClose(link);
+            if (!first_link) first_link = link;
+            else
+            {
+                if (NtCompareObjects(first_link, link)) ok = FALSE;
+                NtClose(link);
+            }
         }
         if (NtOpenFile(&file, GENERIC_READ, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 0)) ok = FALSE;
         else NtClose(file);
@@ -229,9 +301,81 @@ static BOOL check_namespaces(void)
         if (status != STATUS_ACCESS_DENIED) ok = FALSE;
         if (dir != first) NtClose(dir);
     }
+    if (first_link) NtClose(first_link);
     if (first) NtClose(first);
-    if (!ok) puts("driver-security: DOS directory, link or relative open mismatch");
+    if (!ok) printf("driver-security: DOS directory, link or relative open mismatch for %ls\n", leaf);
     return ok;
+}
+
+static BOOL native_open(const WCHAR *path, ACCESS_MASK access, NTSTATUS expected, HANDLE *keep)
+{
+    IO_STATUS_BLOCK io = { .Status = STATUS_PENDING };
+    OBJECT_ATTRIBUTES attr;
+    UNICODE_STRING name;
+    NTSTATUS status;
+    HANDLE file = NULL;
+
+    RtlInitUnicodeString(&name, path);
+    InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    status = NtCreateFile(&file, access | SYNCHRONIZE, &attr, &io, NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (status != expected || (status && file) ||
+        (!status && (!file || file == INVALID_HANDLE_VALUE || io.Status || io.Information != FILE_OPENED)))
+    {
+        printf("driver-security: %ls access %#lx CREATE %#lx expected %#lx, iosb %#lx/%llu handle %s\n",
+               path, access, status, expected, io.Status, (unsigned long long)io.Information, file ? "set" : "absent");
+        if (file && file != INVALID_HANDLE_VALUE) NtClose(file);
+        return FALSE;
+    }
+    if (keep) *keep = file;
+    return TRUE;
+}
+
+static BOOL check_guid_paths(void)
+{
+    static const struct { const WCHAR *path; ULONG tail; } cases[] =
+    {
+        {GUID_DEVICE, TAIL_ROOT},
+        {GUID_GLOBAL, TAIL_ROOT},
+        {L"\\DosDevices\\" TEST_GUID, TAIL_ROOT},
+        {L"\\??\\" TEST_GUID, TAIL_ROOT},
+        {L"\\??\\Global\\" TEST_GUID, TAIL_ROOT},
+        {L"\\GLOBAL??\\" TEST_GUID, TAIL_ROOT},
+        {GUID_DEVICE FIXED_SUFFIX GUID_LEAF, TAIL_CHILD},
+        {GUID_GLOBAL FIXED_SUFFIX GUID_LEAF, TAIL_CHILD},
+        {GUID_ALIAS, TAIL_FIXED},
+        {GUID_ALIAS GUID_LEAF, TAIL_CHILD},
+    };
+    unsigned int i;
+
+    if (!check_namespaces(TEST_GUID, GUID_DEVICE) ||
+        !native_open(GUID_GLOBAL FIXED_SUFFIX L"\\Leaf\x4e2e", GENERIC_READ, STATUS_OBJECT_NAME_NOT_FOUND, NULL) ||
+        !native_open(GUID_ALIAS L"\\leaf\x4e2d", GENERIC_READ, STATUS_OBJECT_NAME_NOT_FOUND, NULL)) return FALSE;
+    for (i = 0; i < ARRAYSIZE(cases); ++i)
+    {
+        NTSTATUS denied, status, closed, stale, again;
+        IO_STATUS_BLOCK io = { .Status = STATUS_PENDING }, unused;
+        ULONG tail = 0, dummy;
+        HANDLE file;
+
+        if (!native_open(cases[i].path, GENERIC_WRITE, STATUS_ACCESS_DENIED, NULL) ||
+            !native_open(cases[i].path, GENERIC_READ, STATUS_SUCCESS, &file)) return FALSE;
+        denied = NtDeviceIoControlFile(file, NULL, NULL, NULL, &unused, WRITE_TAIL, NULL, 0, &dummy, sizeof(dummy));
+        status = NtDeviceIoControlFile(file, NULL, NULL, NULL, &io, INSPECT_TAIL, NULL, 0, &tail, sizeof(tail));
+        /* No intervening opens that could recycle this handle value. */
+        closed = NtClose(file);
+        stale = NtDeviceIoControlFile(file, NULL, NULL, NULL, &unused, INSPECT_TAIL, NULL, 0, &dummy, sizeof(dummy));
+        again = NtClose(file);
+        if (denied != STATUS_ACCESS_DENIED || status || io.Status || io.Information != sizeof(tail) ||
+            tail != cases[i].tail || closed || stale != STATUS_INVALID_HANDLE || again != STATUS_INVALID_HANDLE)
+        {
+            printf("driver-security: %ls write/read CONTROL %#lx/%#lx iosb %#lx/%llu tail %lu expected %lu, "
+                   "close/stale/reclose %#lx/%#lx/%#lx\n", cases[i].path, denied, status, io.Status,
+                   (unsigned long long)io.Information, tail, cases[i].tail, closed, stale, again);
+            return FALSE;
+        }
+    }
+    return TRUE;
 }
 
 int main(int argc, char **argv)
@@ -251,7 +395,7 @@ int main(int argc, char **argv)
         !expect(L"\\\\.\\OrchardMissingDos", GENERIC_READ, ERROR_FILE_NOT_FOUND, NULL) ||
         !expect(L"\\\\?\\GLOBALROOT\\Device\\OrchardMissingDevice", GENERIC_READ, ERROR_FILE_NOT_FOUND, NULL) ||
         !expect(L"\\\\.\\pipe\\OrchardMissingPipe", GENERIC_READ, ERROR_FILE_NOT_FOUND, NULL)) return 1;
-    if (!check_namespaces() ||
+    if (!check_namespaces(L"oRchardRead", L"\\Device\\OrchardRead") || !check_guid_paths() ||
         !expect(L"\\\\.\\OrchardFixed", GENERIC_READ, ERROR_SUCCESS, NULL) ||
         !expect(L"\\\\.\\OrchardFixed\\Leaf", GENERIC_READ, ERROR_SUCCESS, NULL) ||
         !expect(L"\\\\.\\OrchardFixed\\leaf", GENERIC_READ, ERROR_FILE_NOT_FOUND, NULL) ||
