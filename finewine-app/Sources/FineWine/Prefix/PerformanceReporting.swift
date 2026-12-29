@@ -195,6 +195,11 @@ struct PerformanceReportingCard: View {
                     HStack {
                         Label("Collection complete", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                         Spacer()
+                        Button("Record again") {
+                            capture.start(prefix: prefix, settings: settings) { model.isRunning(prefix) }
+                        }
+                        .fwButton()
+                        .disabled(!model.isRunning(prefix))
                         Button("Report performance") { showingReport = true }
                             .fwProminentButton()
                     }
@@ -243,6 +248,7 @@ struct PerformanceReportSheet: View {
     let completion: (Result<Void, Error>) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var submitting = false
+    @State private var submissionError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -252,29 +258,40 @@ struct PerformanceReportSheet: View {
             TextEditor(text: .constant(report.json))
                 .font(.system(.body, design: .monospaced))
                 .frame(minHeight: 300).border(.quaternary)
+            if let submissionError {
+                Label(submissionError, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Button("Cancel", role: .cancel) { dismiss() }
                 Spacer()
                 Button("Submit") { submit() }
                     .fwProminentButton()
-                    .disabled(submitting || report.avgFps == nil || PerformanceReporting.endpoint == nil)
+                    .disabled(submitting || PerformanceReporting.endpoint == nil)
             }
         }
         .padding(20).frame(width: 620, height: 500)
     }
 
     private func submit() {
-        guard let endpoint = PerformanceReporting.endpoint, report.avgFps != nil else {
+        guard let endpoint = PerformanceReporting.endpoint else {
+            submissionError = PerformanceReportingError.endpointUnavailable.localizedDescription
             completion(.failure(PerformanceReportingError.endpointUnavailable))
             return
         }
         submitting = true
+        submissionError = nil
         Task {
             do {
                 try await PerformanceReporting.send(report, to: endpoint)
                 await MainActor.run { completion(.success(())); dismiss() }
             } catch {
-                await MainActor.run { submitting = false; completion(.failure(error)) }
+                await MainActor.run {
+                    submitting = false
+                    submissionError = error.localizedDescription
+                    completion(.failure(error))
+                }
             }
         }
     }

@@ -527,7 +527,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0165` | end the Visual C++ redistributable with 0 when a newer runtime is installed (`FINEWINE_VCREDIST_STRICT=1` keeps 1638) | FineWine |
 | `0166` | ole32: `RevokeDragDrop` refuses another process's window instead of releasing its pointer (Tauri/WebView2 launchers crashed) | FineWine |
 | `0167` | ntdll: use `_longjmp` in `handle_syscall_fault` on macOS | FineWine |
-| `0168` | ntdll: reclaim anonymous `MEM_RESET` pages with `MADV_FREE_REUSABLE` on macOS | FineWine |
+| `0168` | ntdll: give `MEM_RESET` memory back to macOS by mapping fresh pages | FineWine |
 | `0169` | winemac: Retina mode only when a display has Retina pixels (on 1x displays it quadrupled the pixels drawn and halved cursors; `FINEWINE_RETINA_ON_1X=1` keeps it) | FineWine |
 | `0170` | ntdll: MAP_JIT code buffers for an x64 emulator on macOS, with a per-thread write scope (paired with fex 0024; `FINEWINE_JIT=0` turns it off) | FineWine |
 | `0171` | winemac: publish the initial display mode atomically so a cold start cannot halve the Retina work area | FineWine |
@@ -551,7 +551,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0189` | ntdll: separate repeated mixed read faults from ineligible loads and alias fills | FineWine |
 | `0193` | win32u: expose Mac system fonts to programs that read the Windows Fonts folder directly | FineWine |
 | `0195` | winemac: a display attached after Wine started gets its original mode recorded, so Retina mode reports it in pixels (it was reported in points, and windows on it were half size) | FineWine |
-| `0196` | ntdll: reclaim private copies of zero pages on `MEM_RESET` on Apple silicon | FineWine |
+| `0196` | ntdll: protect tracked views and count remapped zero pages on `MEM_RESET` | FineWine |
 | `0197` | ntoskrnl: report the current thread's owning process, PID and user TEB | DWProton port |
 | `0198` | ntoskrnl, server, ntdll, wow64: enumerate loaded driver images in both system module lists | DWProton port, reworked for Wine 12 |
 | `0199` | ntoskrnl, ntdll, wow64: keep data section views alive while locked MDLs alias them | DWProton behavior, reworked for Wine 12 |
@@ -629,6 +629,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0271` | services: use the native DriverStore exception when selecting a driver host | FineWine |
 | `0272` | ntdll: avoid sharing conflicts on intermediate path components | FineWine |
 | `0273` | ntoskrnl: own kernel-built buffered control requests through final completion | FineWine |
+| `0274` | winegstreamer: opt in to system-memory video output for Unreal Engine | winevideo, adapted for FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -1434,7 +1435,10 @@ input-method ones:
   with WebView2 revoke every child window, Chromium's cross-process ones included; Hawakening
   Launcher crashed in `IDropTarget_Release`. Test: `tests/runtime/revoke-foreign-drop.c`.
 - `0167-ntdll-use-_longjmp-in-handle_syscall_fault-on-macos.patch`: use `_longjmp` in the macOS syscall fault handler.
-- `0168-ntdll-use-madv_free_reusable-for-mem_reset-on-macos.patch`: mark anonymous pages reusable on `MEM_RESET` on macOS.
+- `0168-ntdll-map-fresh-pages-for-mem_reset-on-macos.patch`: `MEM_RESET` maps fresh pages over
+  the plain read-write host pages of the range, zero pages (0036) when they are on. `madvise`
+  frees nothing on those. Pages the range only partly covers and MAP_JIT code buffers (0170)
+  are left alone. Test: `tests/runtime/mem-reset.c`, `mem-reset.sh`.
 - `0169-winemac-retina-mode-only-on-displays-with-retina-pixels.patch`: at start-up the Mac
   driver keeps Retina mode off when no active display has more pixels than points. On a 1x
   display (a 3440x1440 ultrawide) Retina mode told programs the screen was 6880x2880, so they
@@ -1613,14 +1617,12 @@ input-method ones:
   no entry now gets one from its current mode when it is first looked up, published under its
   name only once complete. `tests/runtime/late-display.m` attaches a HiDPI virtual display and
   `tests/runtime/late-display.c` prints what programs see.
-- `0196-ntdll-reclaim-zero-backed-pages-on-mem-reset.patch`: on Apple silicon, the reusable
-  advice in `0168` succeeds but leaves dirty copies of `0036`'s zero file in the footprint.
-  For private zero-backed allocations, remap only whole host pages of plain committed read/write
-  memory. Skip mixed and partial pages, write tracking and JIT buffers. With zero pages disabled,
-  the anonymous path is unchanged. Many separate small resets can split mappings; the
-  memory log's `reset-remapped` counts MiB replaced, not unique pages or physical savings.
-  `tests/runtime/mem-reset.c` measures the Wine process before and after each reset and
-  checks page protections, write tracking and shared mappings.
+- `0196-ntdll-reclaim-zero-backed-pages-on-mem-reset.patch`: extend `0168` to skip write-watch,
+  ARM64EC, placeholder and uncached views and invalidate aliases before remapping. On Apple
+  silicon, only allocations backed by `0036` use the zero file. The memory log's `reset-remapped`
+  counts MiB replaced on zero-backed resets, not unique pages or physical savings.
+  `tests/runtime/mem-reset-pages.c` measures repeated resets and readback and checks mixed
+  protections, write tracking and shared mappings.
 
 - `0197-ntoskrnl-thread-information.patch`: port the current thread process, process ID and
   TEB queries from `wine-dwproton` `635747b5530b`. During an I/O request they refer to the
@@ -2085,6 +2087,9 @@ input-method ones:
   and ownership separate for `METHOD_BUFFERED` calls built by a driver.
   Return valid output only at final completion. Rebuild both native and i386
   `ntoskrnl.exe`. See [driver-buffered-ioctl.c](../tests/runtime/driver-buffered-ioctl.c).
+- `0274-winegstreamer-opt-in-unreal-engine-system-memory-video.patch`: with
+  `FINEWINE_UNREAL_ENGINE_VIDEOS=1`, use system-memory samples for Unreal Engine's Electra
+  player. See [note 66](../docs/project-information/66-unreal-engine-videos.md).
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:

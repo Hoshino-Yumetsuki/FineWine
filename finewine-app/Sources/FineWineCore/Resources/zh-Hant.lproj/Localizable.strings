@@ -1596,3 +1596,5 @@
 "steam.err_runner_no_game" = "Steam 要求的 %@ 不在遊戲資料夾內，因此無法提供給虛擬機器。";
 "steam.err_runner_no_play" = "「%1$@」使用 %2$@ 執行程式，目前尚無法遊玩 Steam 遊戲。請更新 Seemless 後再試。";
 "steam.err_runner_no_vm_bridge" = "「%@」在虛擬機器中執行程式，而 FineWine 的執行階段均缺少虛擬機器用的 Steam 橋接。請更新 FineWine 後再試。";
+"config.unreal_engine_videos_title" = "Unreal Engine videos (experimental)";
+"config.unreal_engine_videos_desc" = "Offers Unreal Engine Electra the system-memory NV12 video path needed by some macOS games. Per prefix, off by default; turn it off to restore the normal decoder path.";

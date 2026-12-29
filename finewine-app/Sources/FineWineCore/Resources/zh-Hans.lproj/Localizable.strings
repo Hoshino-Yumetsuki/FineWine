@@ -1596,3 +1596,5 @@
 "steam.err_runner_no_game" = "Steam 请求的 %@ 不在游戏文件夹内，因此无法向虚拟机公开。";
 "steam.err_runner_no_play" = "“%1$@”使用 %2$@ 运行程序，目前尚不支持运行 Steam 游戏。请更新 Seemless 后重试。";
 "steam.err_runner_no_vm_bridge" = "“%@”在虚拟机中运行程序，而当前 FineWine 的所有运行时都缺少适用于虚拟机的 Steam 桥接。请更新 FineWine 后重试。";
+"config.unreal_engine_videos_title" = "Unreal Engine videos (experimental)";
+"config.unreal_engine_videos_desc" = "Offers Unreal Engine Electra the system-memory NV12 video path needed by some macOS games. Per prefix, off by default; turn it off to restore the normal decoder path.";

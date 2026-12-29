@@ -14,10 +14,12 @@
 #      (tests/runtime/hang-target.c, runtime-extras/hang-snapshot)
 #   4c. writes a memory log when asked: large allocations with their caller, and totals
 #      (tests/runtime/memtrace.c)
+#   4c1. gives memory back to macOS on MEM_RESET, with and without zero pages
+#      (tests/runtime/mem-reset.c, mem-reset.sh)
 #   4c2. enforces 4K no-access pages of a program's image inside 16K host pages
 #      (tests/runtime/precise-pages.c)
-#   4c3. reclaims the footprint of dirty pages on MEM_RESET with and without zero pages
-#      and preserves mixed pages, write tracking and shared views (tests/runtime/mem-reset.c)
+#   4c3. keeps the footprint low after reading reset zero pages, handles repeated resets
+#      and preserves mixed pages, write tracking and shared views (tests/runtime/mem-reset-pages.c)
 #   4d. never runs x86 code in its old form after a program rewrote it without notice
 #      (tests/runtime/code-rewrite-silent.c)
 #   4e. with FINEWINE_TEST_VCRUNTIME140=/path/to/vcruntime140.dll, loads Wine's msvcp140 with
@@ -248,25 +250,25 @@ else
   done
 fi
 
-# Unlike the architecture-paired tests below, the footprint test only needs x64 MinGW.
+# Run the repeated-reset and readback probe even without the paired LLVM toolchain.
 MINGW="$REPO/build/llvm-mingw/bin/x86_64-w64-mingw32-clang"
 reset_cc="$MINGW"
 [ -x "$reset_cc" ] || reset_cc="$(command -v x86_64-w64-mingw32-gcc || :)"
 if [ -f "$RT/lib/wine/aarch64-windows/xtajit64.dll.winestub" ] && [ -x "$reset_cc" ]; then
-  if "$reset_cc" -O1 -o "$WORK/mem-reset.exe" "$REPO/tests/runtime/mem-reset.c" >"$WORK/mem-reset-build.log" 2>&1 \
-     && /usr/bin/clang -O1 -o "$WORK/mem-reset" "$REPO/tests/runtime/mem-reset.c" >>"$WORK/mem-reset-build.log" 2>&1; then
+  if "$reset_cc" -O1 -o "$WORK/mem-reset-pages.exe" "$REPO/tests/runtime/mem-reset-pages.c" >"$WORK/mem-reset-pages-build.log" 2>&1 \
+     && /usr/bin/clang -O1 -o "$WORK/mem-reset-pages" "$REPO/tests/runtime/mem-reset-pages.c" >>"$WORK/mem-reset-pages-build.log" 2>&1; then
     for zero in 0 1; do
-      if FINEWINE_ZERO_PAGES=$zero "$WORK/mem-reset" "$RT/bin/wine" "$WORK/mem-reset.exe" >"$WORK/mem-reset-$zero.log" 2>&1; then
-        pass "x64: MEM_RESET drops dirty pages (zero pages=$zero)"
+      if FINEWINE_ZERO_PAGES=$zero "$WORK/mem-reset-pages" "$RT/bin/wine" "$WORK/mem-reset-pages.exe" >"$WORK/mem-reset-pages-$zero.log" 2>&1; then
+        pass "x64: repeated MEM_RESET drops dirty pages (zero pages=$zero)"
       else
-        fail "x64: MEM_RESET (zero pages=$zero)"; tail -n 8 "$WORK/mem-reset-$zero.log"
+        fail "x64: repeated MEM_RESET (zero pages=$zero)"; tail -n 8 "$WORK/mem-reset-pages-$zero.log"
       fi
     done
   else
-    fail "could not build tests/runtime/mem-reset.c"; tail -n 3 "$WORK/mem-reset-build.log"
+    fail "could not build tests/runtime/mem-reset-pages.c"; tail -n 3 "$WORK/mem-reset-pages-build.log"
   fi
 else
-  echo "  - MEM_RESET footprint skipped: needs FEX and an x64 MinGW compiler"
+  echo "  - repeated MEM_RESET skipped: needs FEX and an x64 MinGW compiler"
 fi
 
 # Other x64 programs translated by FEX need the llvm-mingw toolchain from scripts/build-fex.sh.
@@ -1077,6 +1079,20 @@ else
     else fail "memory log is missing lines:$missing (program said '$out')"; fi
   else
     fail "could not build tests/runtime/memtrace.c"; tail -n 3 "$WORK/memtrace-build.log"
+  fi
+  if "$MINGW" -O1 -o "$WORK/mem-reset.exe" "$REPO/tests/runtime/mem-reset.c" >"$WORK/mem-reset-build.log" 2>&1; then
+    if "$REPO/tests/runtime/mem-reset.sh" "$RT" "$WORK/mem-reset.exe" >"$WORK/mem-reset.log" 2>&1; then
+      pass "MEM_RESET gives memory back to macOS, with and without zero pages"
+    else fail "MEM_RESET does not give memory back:"; tail -n 3 "$WORK/mem-reset.log"; fi
+  else
+    fail "could not build tests/runtime/mem-reset.c"; tail -n 3 "$WORK/mem-reset-build.log"
+  fi
+  if "$REPO/build/llvm-mingw/bin/aarch64-w64-mingw32-clang" -O1 -o "$WORK/mem-reset-arm64.exe" "$REPO/tests/runtime/mem-reset.c" >"$WORK/mem-reset-build.log" 2>&1; then
+    if "$REPO/tests/runtime/mem-reset.sh" "$RT" "$WORK/mem-reset-arm64.exe" >"$WORK/mem-reset.log" 2>&1; then
+      pass "MEM_RESET gives memory back in an ARM64 program and leaves MAP_JIT code buffers alone"
+    else fail "MEM_RESET in an ARM64 program:"; tail -n 3 "$WORK/mem-reset.log"; fi
+  else
+    fail "could not build tests/runtime/mem-reset.c for ARM64"; tail -n 3 "$WORK/mem-reset-build.log"
   fi
   # An installer that starts the 32-bit setup program of a runtime Wine has built in must see
   # it succeed without it running (a stand-in runs). Any other 32-bit program runs when the

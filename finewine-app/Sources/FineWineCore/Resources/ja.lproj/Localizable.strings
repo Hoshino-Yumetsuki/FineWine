@@ -1580,3 +1580,5 @@
 "steam.err_runner_no_game" = "Steam が要求した %@ はゲームフォルダ外にあるため、仮想マシンに公開できません。";
 "steam.err_runner_no_play" = "「%1$@」は %2$@ で実行しますが、まだ Steam ゲームの起動に対応していません。Seemless を更新して再試行してください。";
 "steam.err_runner_no_vm_bridge" = "「%@」は仮想マシンで実行しますが、仮想マシン用 Steam ブリッジを備えた FineWine ランタイムがありません。FineWine を更新して再試行してください。";
+"config.unreal_engine_videos_title" = "Unreal Engine videos (experimental)";
+"config.unreal_engine_videos_desc" = "Offers Unreal Engine Electra the system-memory NV12 video path needed by some macOS games. Per prefix, off by default; turn it off to restore the normal decoder path.";

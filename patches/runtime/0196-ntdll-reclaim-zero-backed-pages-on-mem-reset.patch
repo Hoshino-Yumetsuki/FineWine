@@ -1,28 +1,21 @@
-ntdll: reclaim private copies of macOS zero pages on MEM_RESET
+ntdll: protect tracked views and account for zero-backed MEM_RESET remaps
 
-On Apple silicon, 0168's MADV_FREE_REUSABLE succeeds on the private
-mappings of 0036's zero file, but a 64 MiB write still costs 64 MiB after
-MEM_RESET. Decommitting drops the charge, but changes Windows semantics.
+Extend 0168's fresh-page reset without rounding the caller's range out to
+Windows pages. Walk runs of matching protection, skip mixed host pages and
+invalidate aliases before replacing the underlying memory. Leave write-watch,
+ARM64EC, placeholder and uncached views alone. Keep 0170's MAP_JIT guard.
 
-Mark the private VirtualAlloc views that actually use zero_pages_map. On
-reset, discard stale aliases and replace whole host pages inside contiguous
-runs of plain committed read/write pages with the same zero backing. Leave
-commitment and protection alone. Skip partial and mixed pages, write watch,
-code buffers, placeholders and uncached views. No change to the anonymous
-path (FINEWINE_ZERO_PAGES=0), shared sections or the Rosetta path.
+On Apple silicon, mark the private allocations that use 0036's zero file so
+resets do not introduce zero backing into other views. When zero pages are
+disabled, keep 0168's anonymous remap so later writes are charged again.
 
-Many small resets can split mappings. With memory tracing enabled,
-reset-remapped counts successfully replaced MiB (including repeats and
-clean pages), not physical savings. This includes requests below the
-event threshold.
-
-Tested with tests/runtime/mem-reset.c under x64 Wine on a 16 KiB host:
-with zero pages enabled, both 64 MiB writes now drop from about 76.6 to
-12.6 MiB on reset instead of staying at 76.6 MiB. Checked mixed rights,
-write watch, section sharing, decommit, precise-pages and code-remap.
+With memory tracing enabled, reset-remapped counts MiB successfully replaced
+on zero-backed resets, including small requests, repeats and clean pages.
+It is not a measure of physical savings. Tests: tests/runtime/mem-reset.c,
+mem-reset-pages.c and memtrace.c.
 
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
-index 3897b73..94aa78c 100644
+index 19ba209..a597af0 100644
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
 @@ -140,6 +140,7 @@ struct file_view
@@ -105,46 +98,60 @@ index 3897b73..94aa78c 100644
      clock_gettime( CLOCK_MONOTONIC, &now );
      if (size >= memtrace_min)
      {
-@@ -6322,6 +6330,38 @@ void virtual_enable_write_exceptions( BOOL enable )
- }
-
-
-+#if defined(__APPLE__) && defined(__aarch64__)
-+/* MADV_FREE_REUSABLE succeeds on the zero file but leaves its private copies
-+ * charged. MEM_RESET may discard data, not commitment or protection. Only
-+ * replace whole host pages inside runs of ordinary RW guest pages. The caller
-+ * holds virtual_mutex and has checked the range against this allocation. */
-+static SIZE_T reset_zero_pages( const struct file_view *view, char *base, SIZE_T size )
-+{
-+    char *start = (char *)ROUND_SIZE( 0, base, host_page_mask );
+@@ -6334,33 +6342,35 @@ void virtual_enable_write_exceptions( BOOL enable )
+  * the rest keep their contents, which MEM_RESET allows. The range is the one the program gave, not
+  * rounded out to pages: what shares a page with its ends is still in use.
+  * virtual_mutex must be held by caller. */
+-static void reset_pages( char *base, size_t size )
++static SIZE_T reset_pages( const struct file_view *view, char *base, size_t size )
+ {
+     const BYTE rw = VPROT_COMMITTED | VPROT_READ | VPROT_WRITE;
+-    char *ptr = ROUND_ADDR( base + host_page_mask, host_page_mask );
+-    char *end = ROUND_ADDR( base + size, host_page_mask ), *start = NULL;
++    char *start = ROUND_ADDR( base + host_page_mask, host_page_mask );
 +    char *end = ROUND_ADDR( base + size, host_page_mask );
 +    SIZE_T remapped = 0;
-+
+
+-#if defined(__APPLE__) && defined(__aarch64__)
 +    if (start >= end || (view->protect & (VPROT_WRITEWATCH | VPROT_ARM64EC | VPROT_PLACEHOLDER | SEC_NOCACHE))) return 0;
-+    if (needs_force_exec( base ) || (jit_range_end && virtual_is_jit_range( (ULONG_PTR)base, size ))) return 0;
-+
++#ifdef __aarch64__
++    if (zero_pages_fd != -1 && (!(view->protect & VPROT_ZERO_PAGES) || needs_force_exec( base ))) return 0;
+     /* FineWine: a converted code buffer cannot be remapped without losing MAP_JIT; keep it. */
+-    if (jit_range_end && virtual_is_jit_range( (ULONG_PTR)base, size )) return;
++    if (jit_range_end && virtual_is_jit_range( (ULONG_PTR)base, size )) return 0;
+ #endif
+-    for ( ; ptr <= end; ptr += host_page_size)
 +    while (start < end)
-+    {
+     {
+-        BOOL plain = ptr < end;
+-        size_t i;
 +        BYTE vprot;
 +        SIZE_T len = get_vprot_range_size( start, end - start, 0xff, &vprot );
 +        SIZE_T whole = len & ~host_page_mask;
-+
-+        if (whole && vprot == (VPROT_COMMITTED | VPROT_READ | VPROT_WRITE))
-+        {
+
+-        for (i = 0; plain && i < host_page_size; i += page_size) plain = get_page_vprot( ptr + i ) == rw;
+-        if (plain)
++        if (whole && vprot == rw)
+         {
+-            if (!start) start = ptr;
+-            continue;
 +            invalidate_aliases( start, whole );
-+            remapped += zero_pages_map( start, whole, PROT_READ | PROT_WRITE );
-+        }
++            if (zero_pages_fd != -1) remapped += zero_pages_map( start, whole, PROT_READ | PROT_WRITE );
++            else anon_mmap_fixed( start, whole, PROT_READ | PROT_WRITE, 0 );
++            if (needs_force_exec( start )) mprotect_range( start, whole, 0, 0 );
+         }
+-        if (!start) continue;
+-        if (zero_pages_fd != -1) zero_pages_map( start, ptr - start, PROT_READ | PROT_WRITE );
+-        else anon_mmap_fixed( start, ptr - start, PROT_READ | PROT_WRITE, 0 );
+-        if (needs_force_exec( start )) mprotect_range( start, ptr - start, 0, 0 );
+-        start = NULL;
 +        start += ROUND_SIZE( 0, len, host_page_mask );
-+    }
+     }
 +    return remapped;
-+}
-+#endif
-+
-+
- /***********************************************************************
-  *             allocate_virtual_memory
-  *
-@@ -6336,7 +6376,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+ }
+ #endif
+
+@@ -6379,7 +6389,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
      BOOL is_dos_memory = FALSE;
      struct file_view *view;
      sigset_t sigset;
@@ -153,7 +160,7 @@ index 3897b73..94aa78c 100644
      NTSTATUS status = STATUS_SUCCESS;
 
      /* Round parameters to a page boundary */
-@@ -6417,6 +6457,9 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+@@ -6460,6 +6470,9 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
                  if (zero_pages_fd != -1 && !is_dos_memory && !(type & MEM_RESERVE_PLACEHOLDER))
                  {
                      zero_pages_map( view->base, ROUND_SIZE( 0, view->size, host_page_mask ), PROT_NONE );
@@ -163,17 +170,16 @@ index 3897b73..94aa78c 100644
                      mprotect_range( view->base, view->size, 0, 0 );
                  }
                  else
-@@ -6428,6 +6471,9 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
-     else if (type & MEM_RESET)
+@@ -6472,7 +6485,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
      {
          if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
-+#if defined(__APPLE__) && defined(__aarch64__)
-+        else if (view->protect & VPROT_ZERO_PAGES) remapped = reset_zero_pages( view, base, size );
-+#endif
  #ifdef __APPLE__
-         else if (!(view->protect & (SEC_FILE | SEC_IMAGE | VPROT_SYSTEM)))
-         {
-@@ -6496,7 +6542,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+-        else if (is_view_valloc( view ) && !(view->protect & VPROT_SYSTEM)) reset_pages( *ret, *size_ptr );
++        else if (is_view_valloc( view ) && !(view->protect & VPROT_SYSTEM)) remapped = reset_pages( view, *ret, *size_ptr );
+ #endif
+         else madvise( base, size, MADV_DONTNEED );
+     }
+@@ -6510,7 +6523,7 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
          *size_ptr = size;
          if (memtrace_on())
              memtrace_event( (type & MEM_RESET) ? MT_RESET : !(type & MEM_RESERVE) ? MT_COMMIT :
@@ -182,7 +188,7 @@ index 3897b73..94aa78c 100644
      }
      else if (status == STATUS_NO_MEMORY)
          ERR( "out of memory for allocation, base %p size %08lx\n", base, size );
-@@ -6794,7 +6840,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
+@@ -6808,7 +6821,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
      }
      server_leave_uninterrupted_section( &virtual_mutex, &sigset );
      if (status == STATUS_SUCCESS && memtrace_on())
@@ -191,7 +197,7 @@ index 3897b73..94aa78c 100644
      return status;
  }
 
-@@ -7695,7 +7741,7 @@ NTSTATUS WINAPI NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *addr_p
+@@ -7709,7 +7722,7 @@ NTSTATUS WINAPI NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *addr_p
 
      res = virtual_map_section( handle, addr_ptr, 0, get_zero_bits_limit( zero_bits ), commit_size,
                                 offset_ptr, size_ptr, alloc_type, protect, 0 );
@@ -200,7 +206,7 @@ index 3897b73..94aa78c 100644
      return res;
  }
 
-@@ -7776,7 +7822,7 @@ NTSTATUS WINAPI NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID *addr
+@@ -7790,7 +7803,7 @@ NTSTATUS WINAPI NtMapViewOfSectionEx( HANDLE handle, HANDLE process, PVOID *addr
      {
          unsigned int ret = virtual_map_section( handle, addr_ptr, limit_low, limit_high, 0,
                                                  offset_ptr, size_ptr, alloc_type, protect, machine );
@@ -209,7 +215,7 @@ index 3897b73..94aa78c 100644
          return ret;
      }
  }
-@@ -7837,7 +7883,7 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
+@@ -7851,7 +7864,7 @@ static NTSTATUS unmap_view_of_section( HANDLE process, PVOID addr, ULONG flags )
      SERVER_END_REQ;
      if (!status)
      {

@@ -491,6 +491,10 @@ struct ConfigurationTab: View {
                     Text(l10n.tr("config.skip_unreal_setup_title"))
                     Text(l10n.tr("config.skip_unreal_setup_desc"))
                 }
+                Toggle(isOn: $draft.unrealEngineVideos) {
+                    Text(l10n.tr("config.unreal_engine_videos_title"))
+                    Text(l10n.tr("config.unreal_engine_videos_desc"))
+                }
                 Row(label: l10n.tr("config.fullscreen_label"), detail: l10n.tr("config.fullscreen_detail")) {
                     Picker(l10n.tr("config.fullscreen_label"), selection: $draft.fullScreenMode) {
                         ForEach(FullScreenMode.allCases, id: \.self) { Text($0.displayName).tag($0) }

@@ -115,6 +115,7 @@ Written before the fix existed. Several claims were later corrected; [13](13-wor
 | [63](63-sync-and-shader-hot-paths.md) | User-space SRW and thread-alert paths, timed event waits, and shader cache CPU costs. | 🔄 Tested on Apple Silicon with isolated runtimes and native shader probes; no game frame-time measurements. |
 | [64](64-embedded-browser-presentation.md) | A missing WebView2 child and black corners in layered Metal windows. | Tested with a cloned prefix, local and remote DXMT children, and Metal pixel samples. |
 | [65](65-driver-host-and-wdf.md) | Driver lifetime, WDF binding, [device opens](65-driver-host-and-wdf.md#0260-and-0261-synthetic-checks), [volume checks](65-driver-host-and-wdf.md#0265-volume-handles-and-regression-checks) and [test identity](65-driver-host-and-wdf.md#0259-controls-and-test-identity). | 🔄 [0273](65-driver-host-and-wdf.md#0273-launcher-result) exited before login with Wine debug channels on and off. [Buffered requests](65-driver-host-and-wdf.md#0271-to-0273-host-selection-and-buffered-requests) passed on three architectures. KMDF is not bundled. |
+| [66](66-unreal-engine-videos.md) | Opt-in system-memory video output for Unreal Engine's Electra player. | Per-prefix setting tested; in-game playback unverified. |
 
 ## Reference
 

@@ -74,13 +74,27 @@ struct SteamAutoCloud {
         let fm = Self.fm
         // Never take ownership of a full prefix managed by another compatibility tool.
         try Self.directory(compat.appendingPathComponent("pfx"), under: compat, create: true)
+        let binding = prefix.directory.appendingPathComponent(Self.binding)
+        let bound = try Self.boundPath(in: prefix)
+        if bound == compat.path {
+            let registries = try ["system.reg", "user.reg"].compactMap { name -> URL? in
+                let file = compat.appendingPathComponent("pfx/\(name)")
+                return try Self.kind(file) == nil ? nil : file
+            }
+            if !registries.isEmpty {
+                let backup = compat.appendingPathComponent(".finewine-registry-backup-\(UUID().uuidString)")
+                try fm.createDirectory(at: backup, withIntermediateDirectories: false)
+                for registry in registries {
+                    try fm.moveItem(at: registry, to: backup.appendingPathComponent(registry.lastPathComponent))
+                }
+                log?("Steam Auto-Cloud: preserved regenerated Wine registries at \(backup.path)")
+            }
+        }
         for registry in ["system.reg", "user.reg"] {
             let file = compat.appendingPathComponent("pfx/" + registry)
             guard try Self.kind(file) == nil else { throw Self.conflict(file, user) }
         }
 
-        let binding = prefix.directory.appendingPathComponent(Self.binding)
-        let bound = try Self.boundPath(in: prefix)
         if let old = bound, old != compat.path {
             // A library move can leave a second live library behind. Never hand it the same saves.
             if let prior = try Self.layout(path: old, prefix: prefix), try !prior.ownedLinks().isEmpty {
