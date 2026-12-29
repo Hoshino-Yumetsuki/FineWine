@@ -172,6 +172,7 @@ driver aarch64 OrchardShared "$src/dlls/ntoskrnl.exe/tests/driver2.c" & jobs+=($
 driver aarch64 OrchardFail "$src/dlls/ntoskrnl.exe/tests/driver3.c" & jobs+=($!)
 driver aarch64 OrchardMdl "$here/mdl-view-lifetime.c" & jobs+=($!)
 driver aarch64 OrchardStack "$here/driver-stack.c" & jobs+=($!)
+driver aarch64 OrchardObject "$here/driver-object-notify.c" & jobs+=($!)
 driver aarch64 OrchardFile "$here/driver-file.c" & jobs+=($!)
 driver aarch64 OrchardAvl "$here/driver-avl.c" & jobs+=($!)
 driver aarch64 OrchardRegister "$here/driver-register.c" & jobs+=($!)
@@ -659,7 +660,7 @@ stop_driver FineWineSecond
 wine "$work/modules-arm64.exe" -OrchardShared.sys
 
 # Each fixture returns an error from DriverEntry if a check fails.
-for fixture in Mdl Stack File Avl; do
+for fixture in Mdl Stack File Avl Object; do
     service="FineWine${fixture}Probe"
     install_driver "$service" "Orchard$fixture"
     start_driver "$service"

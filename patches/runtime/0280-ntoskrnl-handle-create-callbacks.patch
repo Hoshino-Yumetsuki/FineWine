@@ -1,0 +1,509 @@
+Subject: [PATCH] ntoskrnl: Notify process and thread handle creates on pointer opens.
+
+Referencing an existing handle is not an open. Query the manager's live
+object map without opening a handle, dispatch pre-operation callbacks on
+the requesting host thread, and return the actual result and granted access
+through paired post callbacks. Preserve each registration's own CallContext.
+A callback cannot add rights to the mapped request. Drain in-flight opens
+on removal or driver teardown, outside callbacks and without a global
+recursion flag. Trace operation classes only on request.
+
+This covers ObOpenObjectByPointer in this host, not user-mode handles,
+cross-host handle operations, altitude ordering or duplication.
+Regenerate protocol 1011 and rebuild wineserver, Unix ntdll and ntoskrnl.
+Tests: tests/runtime/driver-object-notify.c in driver-checks.sh.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index aa35fbf..2e8d793 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -83,14 +83,13 @@ static HANDLE ntoskrnl_heap;
+ 
+ static void *ldr_notify_cookie;
+ 
+-/* ObRegisterCallbacks support. ACE-CORE registers process/thread
+- * handle-operation callbacks; Wine stubbed this out entirely, so the callbacks
+- * (and any event they signal) never fired. We store the registrations and
+- * invoke them from the handle-open paths. */
++/* Registrations and in-flight opens are protected by drivers_cs. Capture
++ * the object type itself, not the caller's temporary pointer slot. */
+ struct ob_op_registration
+ {
+-    ULONG_PTR group;
+-    POBJECT_TYPE *object_type;
++    ULONG group;
++    struct wine_driver *owner;
++    POBJECT_TYPE type;
+     OB_OPERATION operations;
+     POB_PRE_OPERATION_CALLBACK pre;
+     POB_POST_OPERATION_CALLBACK post;
+@@ -99,9 +98,19 @@ struct ob_op_registration
+ 
+ static struct ob_op_registration ob_op_registrations[16];
+ static unsigned int ob_op_registration_count;
+-static ULONG_PTR ob_last_group;
+-DECLARE_CRITICAL_SECTION(ob_callback_cs);
+-static LONG ob_callback_in_progress;
++static ULONG ob_last_group;
++static CONDITION_VARIABLE ob_cv = CONDITION_VARIABLE_INIT;
++static struct list ob_opens = LIST_INIT(ob_opens);
++
++struct ob_open
++{
++    struct list entry;
++    DWORD tid;
++    POBJECT_TYPE type;
++    unsigned int count;
++    struct ob_op_registration ops[ARRAY_SIZE(ob_op_registrations)];
++    void *contexts[ARRAY_SIZE(ob_op_registrations)];
++};
+ 
+ static void retire_driver_notifications( struct wine_driver *driver, BOOL remove );
+ static void stop_lifecycle_notifications(void);
+@@ -542,70 +551,114 @@ static BOOL ace_callbacks_enabled(void)
+     return enabled;
+ }
+ 
+-/* Invoke the registered OB_PRE_OPERATION callbacks. The callbacks may shrink
+- * (or, for protected processes, zero) DesiredAccess; we propagate it back. */
+-static void ob_call_pre_operation_callbacks( POBJECT_TYPE type, OB_OPERATION operation,
+-                                             void *object, ACCESS_MASK *desired )
++/* A callback may open another handle. Do not suppress observations on
++ * other threads while one thread is in a callback. */
++static BOOL ob_observing( POBJECT_TYPE type )
+ {
+-    OB_PRE_OPERATION_PARAMETERS parameters;
+-    OB_PRE_OPERATION_INFORMATION information;
+-    unsigned int i;
++    struct ob_open *open;
++    BOOL ret;
+ 
+-    if (!ace_callbacks_enabled()) return;
+-    if (InterlockedCompareExchange( &ob_callback_in_progress, 1, 0 )) return;
++    if ((type && type != PsProcessType && type != PsThreadType) || !ace_callbacks_enabled()) return FALSE;
++    EnterCriticalSection( &drivers_cs );
++    ret = !!ob_op_registration_count;
++    LIST_FOR_EACH_ENTRY( open, &ob_opens, struct ob_open, entry )
++        if (open->tid == GetCurrentThreadId()) ret = FALSE;
++    LeaveCriticalSection( &drivers_cs );
++    return ret;
++}
+ 
+-    memset( &parameters, 0, sizeof(parameters) );
+-    parameters.CreateHandleInformation.DesiredAccess = *desired;
+-    parameters.CreateHandleInformation.OriginalDesiredAccess = *desired;
++/* Asking the server for the type avoids dereferencing an untyped, possibly
++ * stale pointer. This query neither allocates a handle nor transfers access. */
++static NTSTATUS ob_pre_open( struct ob_open *open, void *object, ULONG attr, ACCESS_MASK *access )
++{
++    ACCESS_MASK original = 0;
++    unsigned int i;
++    NTSTATUS status;
+ 
+-    memset( &information, 0, sizeof(information) );
+-    information.Operation = operation;
+-    information.Object = object;
+-    information.ObjectType = type;
+-    information.Parameters = &parameters;
++    SERVER_START_REQ( get_kernel_object_handle )
++    {
++        req->manager  = wine_server_obj_handle( get_device_manager() );
++        req->user_ptr = wine_server_client_ptr( object );
++        req->access   = *access;
++        req->query    = TRUE;
++        if (!(status = wine_server_call( req )))
++        {
++            if (reply->kind == KERNEL_OPEN_PROCESS) open->type = PsProcessType;
++            if (reply->kind == KERNEL_OPEN_THREAD) open->type = PsThreadType;
++            original = reply->access;
++        }
++    }
++    SERVER_END_REQ;
++    if (status || !open->type) return status;
+ 
++    EnterCriticalSection( &drivers_cs );
+     for (i = 0; i < ob_op_registration_count; i++)
+     {
+-        if (!ob_op_registrations[i].object_type || *ob_op_registrations[i].object_type != type) continue;
+-        if (!(ob_op_registrations[i].operations & operation)) continue;
+-        if (!ob_op_registrations[i].pre) continue;
+-        ob_op_registrations[i].pre( ob_op_registrations[i].context, &information );
++        const struct ob_op_registration *reg = &ob_op_registrations[i];
++        if (reg->type != open->type || !(reg->operations & OB_OPERATION_HANDLE_CREATE)) continue;
++        if (reg->owner->unloading || reg->owner->teardown_error) continue;
++        open->ops[open->count++] = *reg;
+     }
+-
+-    *desired = parameters.CreateHandleInformation.DesiredAccess;
+-
+-    InterlockedExchange( &ob_callback_in_progress, 0 );
++    open->tid = GetCurrentThreadId();
++    if (open->count) list_add_tail( &ob_opens, &open->entry );
++    LeaveCriticalSection( &drivers_cs );
++    if (!open->count) return STATUS_SUCCESS;
++
++    *access = original;
++    for (i = 0; i < open->count; i++)
++    {
++        const struct ob_op_registration *reg = &open->ops[i];
++        OB_PRE_OPERATION_INFORMATION info = {0};
++        OB_PRE_OPERATION_PARAMETERS params = {0};
++
++        if (!reg->pre) continue;
++        info.Operation = OB_OPERATION_HANDLE_CREATE;
++        info.KernelHandle = !!(attr & OBJ_KERNEL_HANDLE);
++        info.Object = object;
++        info.ObjectType = open->type;
++        info.Parameters = &params;
++        params.CreateHandleInformation.DesiredAccess = *access;
++        params.CreateHandleInformation.OriginalDesiredAccess = original;
++        TRACE_(drivernotify)( "Invoke object pre-open.\n" );
++        KeEnterCriticalRegion();
++        reg->pre( reg->context, &info );
++        KeLeaveCriticalRegion();
++        TRACE_(drivernotify)( "Return object pre-open.\n" );
++        open->contexts[i] = info.CallContext;
++        *access &= params.CreateHandleInformation.DesiredAccess; /* never add a right */
++    }
++    return STATUS_SUCCESS;
+ }
+ 
+-static void ob_call_post_operation_callbacks( POBJECT_TYPE type, OB_OPERATION operation,
+-                                              void *object, ACCESS_MASK granted, NTSTATUS status )
++static void ob_post_open( struct ob_open *open, void *object, ULONG attr, ACCESS_MASK granted, NTSTATUS status )
+ {
+-    OB_POST_OPERATION_PARAMETERS parameters;
+-    OB_POST_OPERATION_INFORMATION information;
+     unsigned int i;
+ 
+-    if (!ace_callbacks_enabled()) return;
+-    if (InterlockedCompareExchange( &ob_callback_in_progress, 1, 0 )) return;
+-
+-    memset( &parameters, 0, sizeof(parameters) );
+-    parameters.CreateHandleInformation.GrantedAccess = granted;
+-
+-    memset( &information, 0, sizeof(information) );
+-    information.Operation = operation;
+-    information.Object = object;
+-    information.ObjectType = type;
+-    information.ReturnStatus = status;
+-    information.Parameters = &parameters;
+-
+-    for (i = 0; i < ob_op_registration_count; i++)
+-    {
+-        if (!ob_op_registrations[i].object_type || *ob_op_registrations[i].object_type != type) continue;
+-        if (!(ob_op_registrations[i].operations & operation)) continue;
+-        if (!ob_op_registrations[i].post) continue;
+-        ob_op_registrations[i].post( ob_op_registrations[i].context, &information );
++    for (i = open->count; i; --i)
++    {
++        const struct ob_op_registration *reg = &open->ops[i - 1];
++        OB_POST_OPERATION_INFORMATION info = {0};
++        OB_POST_OPERATION_PARAMETERS params = {0};
++
++        if (!reg->post) continue;
++        info.Operation = OB_OPERATION_HANDLE_CREATE;
++        info.KernelHandle = !!(attr & OBJ_KERNEL_HANDLE);
++        info.Object = object;
++        info.ObjectType = open->type;
++        info.CallContext = open->contexts[i - 1];
++        info.ReturnStatus = status;
++        info.Parameters = &params;
++        params.CreateHandleInformation.GrantedAccess = granted;
++        TRACE_(drivernotify)( "Invoke object post-open.\n" );
++        KeEnterCriticalRegion();
++        reg->post( reg->context, &info );
++        KeLeaveCriticalRegion();
++        TRACE_(drivernotify)( "Return object post-open.\n" );
+     }
+-
+-    InterlockedExchange( &ob_callback_in_progress, 0 );
++    EnterCriticalSection( &drivers_cs );
++    list_remove( &open->entry );
++    WakeAllConditionVariable( &ob_cv );
++    LeaveCriticalSection( &drivers_cs );
+ }
+ 
+ /***********************************************************************
+@@ -627,14 +680,8 @@ NTSTATUS WINAPI ObReferenceObjectByHandle( HANDLE handle, ACCESS_MASK access,
+     }
+ 
+     status = kernel_object_from_handle( handle, type, ptr );
+-    if (!status)
+-    {
+-        POBJECT_TYPE object_type = ObGetObjectType( *ptr );
+-
+-        ob_call_pre_operation_callbacks( object_type, OB_OPERATION_HANDLE_CREATE, *ptr, &access );
+-        ObReferenceObject( *ptr );
+-        ob_call_post_operation_callbacks( object_type, OB_OPERATION_HANDLE_CREATE, *ptr, access, STATUS_SUCCESS );
+-    }
++    /* Referencing an existing handle does not create or duplicate it. */
++    if (!status) ObReferenceObject( *ptr );
+     return status;
+ }
+ 
+@@ -645,6 +692,8 @@ NTSTATUS WINAPI ObOpenObjectByPointer( void *obj, ULONG attr, ACCESS_STATE *acce
+                                        ACCESS_MASK access, POBJECT_TYPE type,
+                                        KPROCESSOR_MODE mode, HANDLE *handle )
+ {
++    struct ob_open open = {0};
++    ACCESS_MASK granted = 0;
+     NTSTATUS status;
+ 
+     TRACE( "%p %lx %p %lx %p %d %p\n", obj, attr, access_state, access, type, mode, handle );
+@@ -659,16 +708,22 @@ NTSTATUS WINAPI ObOpenObjectByPointer( void *obj, ULONG attr, ACCESS_STATE *acce
+     if (access_state) FIXME( "access_state not implemented\n" );
+ 
+     if (type && ObGetObjectType( obj ) != type) return STATUS_OBJECT_TYPE_MISMATCH;
++    if (ob_observing( type ) && (status = ob_pre_open( &open, obj, attr, &access ))) return status;
+ 
+     SERVER_START_REQ( get_kernel_object_handle )
+     {
+         req->manager  = wine_server_obj_handle( get_device_manager() );
+         req->user_ptr = wine_server_client_ptr( obj );
+         req->access   = access;
++        req->query    = FALSE;
+         if (!(status = wine_server_call( req )))
++        {
+             *handle = wine_server_ptr_handle( reply->handle );
++            granted = reply->access;
++        }
+     }
+     SERVER_END_REQ;
++    if (open.count) ob_post_open( &open, obj, attr, granted, status );
+     return status;
+ }
+ 
+@@ -5753,65 +5808,115 @@ void FASTCALL ObfDereferenceObject( void *obj )
+ /***********************************************************************
+  *           ObRegisterCallbacks (NTOSKRNL.EXE.@)
+  */
+-NTSTATUS WINAPI ObRegisterCallbacks(POB_CALLBACK_REGISTRATION callback, void **handle)
++NTSTATUS WINAPI ObRegisterCallbacks( POB_CALLBACK_REGISTRATION callback, void **handle )
+ {
+-    OB_OPERATION_REGISTRATION *op;
+-    ULONG_PTR group;
++    struct wine_driver *owner = TlsGetValue( driver_tls ), *driver;
++    const OB_OPERATION_REGISTRATION *op;
++    NTSTATUS status = STATUS_INVALID_PARAMETER;
++    ULONG group;
+     unsigned int i;
+ 
+-    TRACE( "callback %p, handle %p.\n", callback, handle );
+-
+-    if (!callback || !handle) return STATUS_INVALID_PARAMETER;
+-    if (callback->Version != OB_FLT_REGISTRATION_VERSION)
+-        FIXME( "unexpected version %#x\n", callback->Version );
+-
+-    EnterCriticalSection( &ob_callback_cs );
++    if (!callback || !handle || !callback->OperationRegistrationCount || !callback->OperationRegistration ||
++        callback->Version != OB_FLT_REGISTRATION_VERSION) return STATUS_INVALID_PARAMETER;
+ 
+-    if (ob_op_registration_count + callback->OperationRegistrationCount > ARRAY_SIZE(ob_op_registrations))
++    EnterCriticalSection( &drivers_cs );
++    if (callback->OperationRegistrationCount > ARRAY_SIZE(ob_op_registrations) - ob_op_registration_count)
+     {
+-        LeaveCriticalSection( &ob_callback_cs );
+-        return STATUS_INSUFFICIENT_RESOURCES;
++        status = STATUS_INSUFFICIENT_RESOURCES;
++        goto done;
+     }
+-
+-    group = ++ob_last_group;
+-    for (i = 0; i < callback->OperationRegistrationCount; i++)
++    for (i = 0; i < callback->OperationRegistrationCount; ++i)
+     {
+         op = &callback->OperationRegistration[i];
+-        TRACE( "  op type %p, operations %#lx, pre %p, post %p.\n",
+-               op->ObjectType, op->Operations, op->PreOperation, op->PostOperation );
+-        ob_op_registrations[ob_op_registration_count].group = group;
+-        ob_op_registrations[ob_op_registration_count].object_type = op->ObjectType;
+-        ob_op_registrations[ob_op_registration_count].operations = op->Operations;
+-        ob_op_registrations[ob_op_registration_count].pre = op->PreOperation;
+-        ob_op_registrations[ob_op_registration_count].post = op->PostOperation;
+-        ob_op_registrations[ob_op_registration_count].context = callback->RegistrationContext;
+-        ob_op_registration_count++;
++        if (!op->ObjectType || !*op->ObjectType || (!op->PreOperation && !op->PostOperation) || !op->Operations ||
++            (op->Operations & ~(OB_OPERATION_HANDLE_CREATE | OB_OPERATION_HANDLE_DUPLICATE))) goto done;
++    }
++    if (!owner)
++    {
++        op = callback->OperationRegistration;
++        WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
++        {
++            if (!library_callback( &driver->driver_obj, op->PreOperation ? (void *)op->PreOperation :
++                                                                         (void *)op->PostOperation )) continue;
++            if (owner) goto done;
++            owner = driver;
++        }
++    }
++    if (!owner) goto done;
++    if (drivers_stopping || owner->unloading || owner->teardown_error)
++    {
++        status = STATUS_DELETE_PENDING;
++        goto done;
+     }
++    if (!(group = ++ob_last_group)) group = ++ob_last_group;
++    for (i = 0; i < callback->OperationRegistrationCount; i++)
++    {
++        struct ob_op_registration *reg = &ob_op_registrations[ob_op_registration_count++];
++        op = &callback->OperationRegistration[i];
++        reg->group = group;
++        reg->owner = owner;
++        reg->type = *op->ObjectType;
++        reg->operations = op->Operations;
++        reg->pre = op->PreOperation;
++        reg->post = op->PostOperation;
++        reg->context = callback->RegistrationContext;
++    }
++    *handle = ULongToHandle( group );
++    status = STATUS_SUCCESS;
++done:
++    LeaveCriticalSection( &drivers_cs );
++    TRACE_(drivernotify)( "Register object status %#lx.\n", status );
++    return status;
++}
+ 
+-    LeaveCriticalSection( &ob_callback_cs );
++/* Remove the group from admission before waiting. Other threads retain
++ * their original pre/post pairing. Never call driver code under the lock. */
++static void drain_object_callbacks( struct wine_driver *owner, ULONG group, BOOL remove )
++{
++    struct ob_open *open;
++    unsigned int i, w = 0;
++    BOOL busy;
+ 
+-    *handle = UlongToHandle( group );
+-    return STATUS_SUCCESS;
++    EnterCriticalSection( &drivers_cs );
++    if (remove)
++    {
++        for (i = 0; i < ob_op_registration_count; i++)
++        {
++            const struct ob_op_registration *reg = &ob_op_registrations[i];
++            if (owner ? reg->owner == owner : reg->group == group) continue;
++            ob_op_registrations[w++] = *reg;
++        }
++        ob_op_registration_count = w;
++    }
++    do
++    {
++        busy = FALSE;
++        LIST_FOR_EACH_ENTRY( open, &ob_opens, struct ob_open, entry )
++        {
++            for (i = 0; i < open->count; i++)
++            {
++                struct ob_op_registration *reg = &open->ops[i];
++                if (owner ? reg->owner != owner : reg->group != group) continue;
++                if (open->tid != GetCurrentThreadId()) busy = TRUE;
++                else if (remove)
++                {
++                    reg->pre = NULL;
++                    reg->post = NULL;
++                }
++            }
++        }
++        if (busy) SleepConditionVariableCS( &ob_cv, &drivers_cs, INFINITE );
++    } while (busy);
++    LeaveCriticalSection( &drivers_cs );
+ }
+ 
+ /***********************************************************************
+  *           ObUnRegisterCallbacks (NTOSKRNL.EXE.@)
+  */
+-void WINAPI ObUnRegisterCallbacks(void *handle)
++void WINAPI ObUnRegisterCallbacks( void *handle )
+ {
+-    ULONG_PTR group = HandleToUlong( handle );
+-    unsigned int i = 0, w = 0;
+-
+-    TRACE( "(%p)\n", handle );
+-
+-    EnterCriticalSection( &ob_callback_cs );
+-    while (i < ob_op_registration_count)
+-    {
+-        if (ob_op_registrations[i].group == group) { i++; continue; }
+-        ob_op_registrations[w++] = ob_op_registrations[i++];
+-    }
+-    ob_op_registration_count = w;
+-    LeaveCriticalSection( &ob_callback_cs );
++    drain_object_callbacks( NULL, HandleToULong( handle ), TRUE );
++    TRACE_(drivernotify)( "Remove object.\n" );
+ }
+ 
+ /***********************************************************************
+@@ -6164,6 +6269,7 @@ static void retire_driver_notifications( struct wine_driver *driver, BOOL remove
+ {
+     unsigned int kind, i;
+ 
++    drain_object_callbacks( driver, 0, remove );
+     for (kind = 0; kind < NOTIFY_COUNT; kind++)
+         for (i = 0; i < ARRAY_SIZE(notify_slots[kind]); i++)
+         {
+diff --git a/server/device.c b/server/device.c
+index b598e63..3f3499d 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -1634,10 +1634,18 @@ DECL_HANDLER(get_kernel_object_handle)
+                                                              0, &device_manager_ops )))
+         return;
+ 
+-    if ((ref = kernel_object_from_ptr( manager, req->user_ptr )))
+-        reply->handle = alloc_handle_no_access_check( current->process, ref->object, req->access, 0 );
+-    else
++    if (manager->process != current->process || !(ref = kernel_object_from_ptr( manager, req->user_ptr )))
+         set_error( STATUS_INVALID_HANDLE );
++    else if (req->query)
++    {
++        /* Match the access mapping used for this kernel-mode open. */
++        unsigned int access = req->access & MAXIMUM_ALLOWED ? GENERIC_ALL : req->access;
++        if (ref->object->ops->type == &process_type) reply->kind = KERNEL_OPEN_PROCESS;
++        else if (ref->object->ops->type == &thread_type) reply->kind = KERNEL_OPEN_THREAD;
++        if (reply->kind) reply->access = map_obj_access( ref->object, access );
++    }
++    else if ((reply->handle = alloc_handle_no_access_check( current->process, ref->object, req->access, 0 )))
++        reply->access = get_handle_access( current->process, reply->handle );
+ 
+     release_object( manager );
+ }
+diff --git a/server/protocol.def b/server/protocol.def
+index 99bc33b..ca5c6ad 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -3899,13 +3899,18 @@ struct handle_info
+ @END
+ 
+ 
+-/* Get handle from kernel object pointer */
++/* Get handle from kernel object pointer. A query does not create a handle. */
++#define KERNEL_OPEN_PROCESS 1
++#define KERNEL_OPEN_THREAD  2
+ @REQ(get_kernel_object_handle)
+     obj_handle_t manager;         /* handle to the device manager */
+     client_ptr_t user_ptr;        /* kernel object pointer */
+     unsigned int access;          /* wanted access rights */
++    int          query;           /* classify a live object before pre-operation callbacks */
+ @REPLY
+     obj_handle_t handle;          /* kernel object handle */
++    unsigned int kind;            /* KERNEL_OPEN_* or zero for other types */
++    unsigned int access;          /* mapped request on query, granted mask on open */
+ @END
+ 
+ 
+diff --git a/tools/make_requests b/tools/make_requests
+index 231caaf..6b1efe3 100755
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,8 +327,8 @@ sub GET_PROTOCOL_VERSION()
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    # Managed drive child opens require protocol 1010.
+-    return $protocol < 1009 ? 1009 : $protocol;
++    # Driver handle creation metadata requires protocol 1011.
++    return $protocol < 1010 ? 1010 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server

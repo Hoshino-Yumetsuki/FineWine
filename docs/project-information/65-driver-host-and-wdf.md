@@ -501,6 +501,23 @@ permission failure (zero CREATEs), wrong suffix (one rejected CREATE) and
 missing link after close (zero CREATEs). The volume probe and system-root
 checks on ARM64, i386 and AMD64 passed separately.
 
+## 0280 object handle creation
+
+The [self-query fixture](../../tests/runtime/driver-object-notify.c) creates
+two read-only handles to the test host's own process and references them.
+On `0279` the two opens produced no callback pairs, but referencing the
+handles produced two. [0280](../../patches/runtime/0280-ntoskrnl-handle-create-callbacks.patch)
+reports a pair for each actual `ObOpenObjectByPointer` call, including the
+kernel-handle flag and the registration's own `CallContext`. The server
+classifies a live pointer before allocation without dereferencing an
+untyped pointer in the host. It reports the actual granted access on
+success. A reference lookup and the open after unregister produced no
+callbacks. The fixture does not modify the requested permissions.
+
+This covers local driver-host process and thread pointer opens. It is **not**
+a system-wide filter for user opens or handle duplication; cross-host
+pre-operation authorization and altitude sorting are not implemented.
+
 ## Collecting a startup trace
 
 Finish any runtime update and let Wine exit normally. In **Run Command**, enable logging for this run, add `+timestamp,+pid,trace+wdfldr,trace+driverinit` and run the command.
@@ -604,10 +621,18 @@ Verify installed copies in a fresh prefix. Matching protocol numbers alone canno
 | `0258` to `0259` | 1004 | Resolved link suffixes |
 | `0260` to `0264` | 1005 | CREATE fields and result widths. Rebuild `kernelbase.dll` for `0263` and `0264`. |
 | `0265` | 1006 | Temporary volume handles |
-| `0266` to `0273` | 1007 | Process handle count. Refresh `wow64.dll` and `services.exe` for later path and SCM changes. |
+| `0266` to `0276` | 1007 | Process handle count. Refresh `wow64.dll` and `services.exe` for later path and SCM changes. |
+| `0277` | 1008 | Process and thread lifetime notifications |
+| `0278` | 1009 | User image mappings |
+| `0279` | 1010 | Child opens on object-only drives |
+| `0280` | 1011 | Kernel handle creation |
 
 The recorded `0273` replay applied 284 patches to the pinned sources. It matched the 83 paths changed since `0197` and all three generated headers on both passes.
 Reversing and reapplying `0247` through `0273` reproduced the source bytes. These counts refer to that build, not the current branch.
+
+The `0280` replay applied 291 patches and matched 85 paths, both protocol generation passes and the reverse/forward replay of `0275` through `0280`.
+Both driver suite modes passed. The traced run yielded 25,698 driver I/O and 1,976 device open records, the quiet run none.
+Both AMD64-observer KMDF queue runs passed three cold starts and a 62-second soak with actual ARM64 and AMD64 hosts respectively.
 
 Run from the repository root:
 
