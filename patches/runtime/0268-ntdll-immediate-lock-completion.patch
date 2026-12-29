@@ -1,0 +1,48 @@
+Subject: [PATCH] ntdll: Post an IOCP packet for an inline overlapped file lock.
+
+LockFileEx passes an opaque completion context even if no port is
+associated. Post only after a successful lock on an overlapped handle,
+respect event suppression and leave association, key and skip-on-success
+to the existing fd completion request. Do not interpret the context as
+an IOSB or convert a conflict or a pending lock into a completion.
+
+Test: tests/runtime/file-lock-completion.c.
+
+FineWine.
+---
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 5ee89f9..e326038 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -7375,7 +7375,6 @@ NTSTATUS WINAPI NtLockFile( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void
+                             IO_STATUS_BLOCK *io_status, LARGE_INTEGER *offset,
+                             LARGE_INTEGER *count, ULONG *key, BOOLEAN dont_wait, BOOLEAN exclusive )
+ {
+-    static int warn;
+     unsigned int ret;
+     HANDLE handle;
+     BOOLEAN async;
+@@ -7385,7 +7384,6 @@ NTSTATUS WINAPI NtLockFile( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void
+         FIXME("Unimplemented yet parameter\n");
+         return STATUS_NOT_IMPLEMENTED;
+     }
+-    if (apc_user && !warn++) FIXME("I/O completion on lock not implemented yet\n");
+ 
+     for (;;)
+     {
+@@ -7403,7 +7401,14 @@ NTSTATUS WINAPI NtLockFile( HANDLE file, HANDLE event, PIO_APC_ROUTINE apc, void
+         SERVER_END_REQ;
+         if (ret != STATUS_PENDING)
+         {
+-            if (!ret && event) NtSetEvent( event, NULL );
++            if (!ret)
++            {
++                if (event) NtSetEvent( event, NULL );
++                /* The server granted the lock inline. apc_user is an opaque completion
++                 * value, not an IOSB. Let the fd enforce skip-on-success. */
++                if (async && apc_user && !((ULONG_PTR)event & 1))
++                    add_completion( file, (ULONG_PTR)apc_user, ret, 0, FALSE );
++            }
+             return ret;
+         }
+         if (async)
