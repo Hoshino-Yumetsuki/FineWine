@@ -1,0 +1,114 @@
+Subject: [PATCH] services: Preserve dependencies and refuse public starts after deletion.
+
+A missing dependency list is not an empty MULTI_SZ. Keep the existing
+service and group lists for a NULL update, publish both replacements
+only after validation and allocation, and use the normal rollback path.
+After checking SERVICE_START, reject a marked service even through a
+pre-existing handle. Keep temporary internal winedevice starts separate.
+
+Test: tests/runtime/service-configuration.c via multihost-checks.sh.
+
+FineWine.
+---
+diff --git a/programs/services/rpc.c b/programs/services/rpc.c
+index b3d6091..820a0a4 100644
+--- a/programs/services/rpc.c
++++ b/programs/services/rpc.c
+@@ -543,16 +543,11 @@ DWORD __cdecl svcctl_OpenServiceW(
+ 
+ static DWORD parse_dependencies(const WCHAR *dependencies, struct service_entry *entry)
+ {
+-    WCHAR *services = NULL, *groups, *s;
++    WCHAR *services = NULL, *groups = NULL, *s;
+     DWORD len, len_services = 0, len_groups = 0;
+     const WCHAR *ptr = dependencies;
+ 
+-    if (!dependencies || !dependencies[0])
+-    {
+-        entry->dependOnServices = NULL;
+-        entry->dependOnGroups = NULL;
+-        return ERROR_SUCCESS;
+-    }
++    if (!dependencies) return ERROR_SUCCESS;
+ 
+     while (*ptr)
+     {
+@@ -563,8 +558,7 @@ static DWORD parse_dependencies(const WCHAR *dependencies, struct service_entry
+             len_services += len;
+         ptr += len;
+     }
+-    if (!len_services) entry->dependOnServices = NULL;
+-    else
++    if (len_services)
+     {
+         services = malloc((len_services + 1) * sizeof(WCHAR));
+         if (!services)
+@@ -583,10 +577,8 @@ static DWORD parse_dependencies(const WCHAR *dependencies, struct service_entry
+             ptr += len;
+         }
+         *s = 0;
+-        entry->dependOnServices = services;
+     }
+-    if (!len_groups) entry->dependOnGroups = NULL;
+-    else
++    if (len_groups)
+     {
+         groups = malloc((len_groups + 1) * sizeof(WCHAR));
+         if (!groups)
+@@ -607,9 +599,11 @@ static DWORD parse_dependencies(const WCHAR *dependencies, struct service_entry
+             ptr += len;
+         }
+         *s = 0;
+-        entry->dependOnGroups = groups;
+     }
+ 
++    /* Publish both lists together, including NULL for an empty list. */
++    entry->dependOnServices = services;
++    entry->dependOnGroups = groups;
+     return ERROR_SUCCESS;
+ }
+ 
+@@ -860,13 +854,6 @@ DWORD __cdecl svcctl_ChangeServiceConfigW(
+     if (lpDisplayName != NULL)
+         new_entry.config.lpDisplayName = (LPWSTR)lpDisplayName;
+ 
+-    err = parse_dependencies((LPCWSTR)lpDependencies, &new_entry);
+-    if (err != ERROR_SUCCESS)
+-    {
+-        service_unlock(service->service_entry);
+-        return err;
+-    }
+-
+     if (!validate_service_config(&new_entry))
+     {
+         WINE_ERR("The configuration after the change wouldn't be valid\n");
+@@ -887,8 +874,9 @@ DWORD __cdecl svcctl_ChangeServiceConfigW(
+     if (lpDisplayName != NULL)
+         new_entry.config.lpDisplayName = wcsdup(lpDisplayName);
+ 
+-    /* try to save to Registry, commit or rollback depending on success */
+-    err = save_service_config(&new_entry);
++    /* NULL keeps both borrowed lists. An explicit empty MULTI_SZ clears both. */
++    err = parse_dependencies((LPCWSTR)lpDependencies, &new_entry);
++    if (!err) err = save_service_config(&new_entry);
+     if (ERROR_SUCCESS == err)
+     {
+         free_service_strings(service->service_entry, &new_entry);
+@@ -1368,8 +1356,15 @@ DWORD __cdecl svcctl_StartServiceW(
+     if ((err = validate_service_handle(hService, SERVICE_START, &service)) != 0)
+         return err;
+ 
+-    if (service->service_entry->config.dwStartType == SERVICE_DISABLED)
+-        return ERROR_SERVICE_DISABLED;
++    /* Only reject public starts. The SCM starts a temporary winedevice
++     * service internally after marking it for deletion. */
++    service_lock(service->service_entry);
++    if (is_marked_for_delete(service->service_entry))
++        err = ERROR_SERVICE_MARKED_FOR_DELETE;
++    else if (service->service_entry->config.dwStartType == SERVICE_DISABLED)
++        err = ERROR_SERVICE_DISABLED;
++    service_unlock(service->service_entry);
++    if (err) return err;
+ 
+     if (!scmdatabase_lock_startup(service->service_entry->db, 3000))
+         return ERROR_SERVICE_DATABASE_LOCKED;

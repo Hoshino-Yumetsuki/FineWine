@@ -202,6 +202,17 @@ These CLI checks use self-built clients. The [separate launcher UI experiment](.
 used its own harness, not `--kmdf-run` or the menu bar app. Neither login
 nor gameplay was observed in that experiment.
 
+### Service configuration and multihost checks
+
+```sh
+bash tests/runtime/multihost-checks.sh "$RT" "$SRC" "$OBJ"
+```
+
+The standalone `0270` suite creates a new C:-only prefix and loads only
+its own driver fixtures. It checks the last-host shutdown of a shared
+provider, dependency updates and starts through old handles after deletion.
+It does not change settings in the calling prefix.
+
 ### Service notification checks
 
 `test-finewine-runtime.sh` runs [service-notification-checks.sh](../tests/runtime/service-notification-checks.sh)
@@ -267,7 +278,7 @@ status, including the **open** for link deletion, not confirmation of removal.
 The driver checks cover [audit parameter construction](../tests/runtime/driver-audit.c)
 (`0252`) and [duplicate links and the original target](../tests/runtime/driver-pointer.c)
 (`0254`) without requiring tracing. `0258` and `0259` require protocol
-1004, `0260`–`0264` require 1005, `0265` requires 1006, and `0266`–`0269` use **1007**.
+1004, `0260`–`0264` require 1005, `0265` requires 1006, and `0266`–`0270` use **1007**.
 Regenerate with `perl tools/make_requests`
 in the patched source tree before building. Use the matching server, Unix
 `ntdll.so` and driver hosts, not a mix of earlier binaries. The new CREATE

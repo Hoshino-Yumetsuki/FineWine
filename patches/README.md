@@ -625,6 +625,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0267` | ntdll, wow64: open existing files under `\SystemRoot` and query their attributes | FineWine |
 | `0268` | ntdll: deliver completion packets after successful inline overlapped file locks | FineWine |
 | `0269` | wow64, ntdll: keep DriverStore in the native file-system view | FineWine |
+| `0270` | services: preserve dependencies on unrelated updates and reject starts of deleted services | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -2066,6 +2067,10 @@ input-method ones:
 - `0269-wow64-driver-store-redirection.patch`: match the actual `DriverStore`
   directory in both redirectors and exercise the native directory and
   `FileRepository` from i386. Keep normal `System32` redirection elsewhere.
+- `0270-services-configuration-lifetime.patch`: distinguish `NULL` from an
+  empty dependency list, publish group and service lists together and check
+  for deletion at the public SCM start entry. The SCM can still use a
+  temporary driver host. Rebuild `services.exe`. See [service-configuration.c](../tests/runtime/service-configuration.c).
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:

@@ -1172,6 +1172,20 @@ notification test also passed. The 280-patch replay (14 ARM and 266 runtime)
 matched all 83 changed source paths since `0197`, both passes of protocol
 1007 generation and rollback/reapplication from `0247`.
 
+## 0270 service configuration and deletion
+
+[0270](../../patches/runtime/0270-services-configuration-lifetime.patch)
+keeps the existing service and group dependencies when an unrelated setting
+changes. Explicitly empty lists still clear both. The [configuration probe](../../tests/runtime/service-configuration.c)
+checks the complete `REG_MULTI_SZ` values of its own test services, including
+a rejected configuration update. It checks that a previously opened start
+handle cannot start a service marked for deletion, but a temporary internal
+`winedevice` can still start, load its driver and stop. The probe requires a
+private, C:-only FineWine prefix. It failed 11 of 68 checks on `0269` and
+passed all 68 on `0270`; the original multihost lifecycle test also passed.
+`QueryServiceConfigW` dependency reporting and automatic dependency ordering
+are separate issues, not tested or implemented by this patch.
+
 ## Running a prepared workspace
 
 The [FineWine developer command](../../scripts/README.md#launch-a-prepared-kmdf-workspace-from-finewine)
