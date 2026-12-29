@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
 # Standalone FineWine (FEX for AMD64); all service and registry changes are private.
-# Usage: bash tests/runtime/kmdf-checks.sh RT SRC OBJ KMDF_115_PATH WDF01000_SYS [--inf-install|--fresh-install|--named-target|--request-timeout|--request-send|--soak|--queue-soak|--mixed-queue-soak]
+# Usage: bash tests/runtime/kmdf-checks.sh RT SRC OBJ KMDF_115_PATH WDF01000_SYS [--inf-install|--fresh-install|--named-target|--request-timeout|--request-send|--soak|--queue-soak|--mixed-queue-soak|--amd64-queue-soak]
 # --inf-install tests wineboot provisioning in a disposable copy instead of manual mapping.
 # --fresh-install provisions a new workspace, then tests delivery across a forced update.
 # --named-target also removes a real root node while a KMDF target is open by name.
 # --request-timeout checks queued asynchronous sends in both cold cycles.
 # --request-send also sends one request before stopping the target (0237+).
 # Soak modes add a periodic timer via WDM preprocessing or a KMDF queue after two short cycles.
-# Mixed mode runs AMD64 observers against ARM64 drivers across cold starts.
+# Both explicit queue modes use AMD64 observers and verify the live host machine.
+# --mixed-queue-soak needs an ARM64 provider; --amd64-queue-soak needs AMD64.
 # FINEWINE_TEST_KMDF_APP=/path/to/FineWine runs the fresh-workspace probes via the app CLI.
 # TMPDIR selects the sandbox; WINEDEBUG, CLANG, X64_CC and DLLTOOL are optional.
 set -euo pipefail
 fail() { printf 'kmdf-checks: %s\n' "$*" >&2; exit 1; }
 mode=kmdf
-mixed=0
+queue_arch=
 setup=manual
 cold=0
 named=0
@@ -27,8 +28,9 @@ case "$#:${6:-}" in
     6:--request-send) requests='send timeout cancel'; cold=1 ;;
     6:--soak) mode=kmdf-soak ;;
     6:--queue-soak) mode=kmdf-queue ;;
-    6:--mixed-queue-soak) mode=kmdf-queue; mixed=1; cold=1 ;;
-    *) fail 'usage: kmdf-checks.sh RT SRC OBJ KMDF_115_PATH WDF01000_SYS [--inf-install|--fresh-install|--named-target|--request-timeout|--request-send|--soak|--queue-soak|--mixed-queue-soak]' ;;
+    6:--mixed-queue-soak) mode=kmdf-queue; queue_arch=ARM64; cold=1 ;;
+    6:--amd64-queue-soak) mode=kmdf-queue; queue_arch=AMD64; cold=1 ;;
+    *) fail 'usage: kmdf-checks.sh RT SRC OBJ KMDF_115_PATH WDF01000_SYS [--inf-install|--fresh-install|--named-target|--request-timeout|--request-send|--soak|--queue-soak|--mixed-queue-soak|--amd64-queue-soak]' ;;
 esac
 app=${FINEWINE_TEST_KMDF_APP:-}
 if [ -n "$app" ]; then
@@ -63,8 +65,10 @@ pe_arch() {
     ' -- "$1" "$2"
 }
 arch=$(pe_arch "$framework" 1) || fail 'WDF01000_SYS must be a native ARM64 or AMD64 image'
-if [ "$mixed" = 1 ] && [ "$arch" != ARM64 ]; then fail '--mixed-queue-soak requires an ARM64 framework'; fi
-if [ "$arch" = AMD64 ] || [ "$mixed" = 1 ]; then
+if [ -n "$queue_arch" ] && [ "$arch" != "$queue_arch" ]; then
+    fail "$6 requires an $queue_arch framework"
+fi
+if [ "$arch" = AMD64 ] || [ -n "$queue_arch" ]; then
     [ -f "$rt/lib/wine/aarch64-windows/xtajit64.dll.winestub" ] || fail 'AMD64 requires FEX'
     x64="${X64_CC:-$repo/build/llvm-mingw/bin/x86_64-w64-mingw32-clang}"
     if [ -z "${X64_CC:-}" ] && [ ! -x "$x64" ]; then x64=x86_64-w64-mingw32-gcc; fi
@@ -91,7 +95,7 @@ export WINEDEBUG="${WINEDEBUG:--all}"
 export WINEDLLOVERRIDES='winedbg.exe=d;winemenubuilder.exe=d;mscoree=d;mshtml=d'
 server() { perl -e 'alarm 45; exec @ARGV or die $!' "$rt/bin/wineserver" "$@" </dev/null; }
 wine_timed() (
-    if [ "$setup" = fresh ]; then cd "$WINEPREFIX/drive_c" || exit 1; fi
+    if [ "$setup" = fresh ] || [ -n "$queue_arch" ]; then cd "$WINEPREFIX/drive_c" || exit 1; fi
     # Keep the forced update on the explicit maintenance path, with its
     # wineboot trace. Only application commands go through the app.
     if [ -n "$app" ] && [ "$2" != wineboot ]; then
@@ -172,11 +176,11 @@ case $mode in
     kmdf-soak) build_client periodic -DKMDF_SOAK ;;
     kmdf-queue) build_client periodic -DKMDF_SOAK -DKMDF_QUEUE ;;
 esac
-if [ "$mixed" = 1 ]; then
-    observercc=("$x64" -O2)
+if [ -n "$queue_arch" ]; then
+    observercc=("$x64" -O2 -D_WIN32_WINNT=0x0a00 "-DKMDF_EXPECT_HOST=IMAGE_FILE_MACHINE_$queue_arch")
     observer_arch=AMD64
     for image in "$client" periodic; do
-        [ "$(pe_arch "$work/$image.sys" 1)" = ARM64 ] || fail "expected ARM64 driver: $image"
+        [ "$(pe_arch "$work/$image.sys" 1)" = "$queue_arch" ] || fail "expected $queue_arch driver: $image"
     done
 else
     observercc=("${winecc[@]}")
@@ -245,15 +249,26 @@ if [ "$setup" = fresh ]; then
     [ -f "$workspace/kmdf.json" ] || fail 'missing cold readback'
     export WINEPREFIX="$workspace/pfx" HOME="$workspace/home" CFFIXED_USER_HOME="$workspace/home"
     export TMPDIR="$workspace/tmp/" WINEMSYNC=1 FINEWINE_WINEBOOT_WAIT=0
+else
+    if [ -n "$queue_arch" ]; then
+        # The two observer comparisons must use identical drive mappings.
+        mkdir -p "$WINEPREFIX/drive_c" "$WINEPREFIX/dosdevices"
+        ln -s ../drive_c "$WINEPREFIX/dosdevices/c:"
+    fi
+    wine wineboot --init
+    server -w
+fi
+if [ "$setup" = fresh ] || [ -n "$queue_arch" ]; then
     # This workspace has C: only. Do not rely on Wine mapping the host root.
+    set -- "$WINEPREFIX"/dosdevices/[a-zA-Z]:
+    [ "$#" -eq 1 ] && [ "$1" = "$WINEPREFIX/dosdevices/c:" ] && [ "$(readlink "$1")" = ../drive_c ] ||
+        fail 'expected only the private C: drive'
     for image in modules wdf-host; do
         (set -C; cat "$work/$image.exe" > "$WINEPREFIX/drive_c/$image.exe")
     done
     modules='C:\modules.exe'
     host='C:\wdf-host.exe'
 else
-    wine wineboot --init
-    server -w
     modules="$work/modules.exe"
     host="$work/wdf-host.exe"
 fi

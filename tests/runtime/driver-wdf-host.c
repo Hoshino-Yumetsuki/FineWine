@@ -98,6 +98,25 @@ static HANDLE open_host(SC_HANDLE scm, const WCHAR *group, DWORD *pid)
     return NULL;
 }
 
+#ifdef KMDF_EXPECT_HOST
+/* The legacy IsWow64Process2 view can conflate AMD64 with native ARM64.
+ * Ask Wine about the live process, not the on-disk ARM64X host image. */
+static BOOL check_machines(HANDLE process)
+{
+    PROCESS_MACHINE_INFORMATION observer = {0}, host = {0};
+
+    if (!GetProcessInformation(GetCurrentProcess(), ProcessMachineTypeInfo, &observer, sizeof(observer)) ||
+        !GetProcessInformation(process, ProcessMachineTypeInfo, &host, sizeof(host)))
+    {
+        fprintf(stderr, "driver-wdf: process machine query failed: %lu\n", GetLastError());
+        return FALSE;
+    }
+    printf("driver-wdf: observer machine %#x, host machine %#x (expected %#x)\n",
+           observer.ProcessMachine, host.ProcessMachine, KMDF_EXPECT_HOST);
+    return observer.ProcessMachine == IMAGE_FILE_MACHINE_AMD64 && host.ProcessMachine == KMDF_EXPECT_HOST;
+}
+#endif
+
 static BOOL stop_host(SC_HANDLE scm, const WCHAR *controller, HANDLE process, DWORD pid, const WCHAR *soak_provider)
 {
     SC_HANDLE service = OpenServiceW(scm, controller, SERVICE_STOP);
@@ -334,6 +353,9 @@ int main(int argc, char **argv)
     }
     failed = !kmdf && strcmp(argv[1], "normal") != 0;
     if (!(process = open_host(scm, group, &pid))) goto done;
+#ifdef KMDF_EXPECT_HOST
+    if (kmdf && !check_machines(process)) goto close_host;
+#endif
     if (soak)
     {
         if (!soak_host(scm, controller, provider, process, pid, queue)) goto close_host;
