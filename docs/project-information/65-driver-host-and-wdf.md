@@ -2,6 +2,7 @@
 
 > **2026-12-29, standalone Wine on Apple Silicon, macOS 27.2.**
 > [Wuthering Waves on 0273](#0273-launcher-result) reached shader compilation but exited before login with Wine debug channels on and off.
+> [Later runs through 0281](#0281-open-results-and-launcher-control) also exited before login. The driver tests do not establish the cause.
 > FineWine does not bundle KMDF. The tests use self-built drivers in user-mode hosts, not Windows kernel protection.
 
 See the [setup and test commands](../../scripts/README.md#optional-kmdf-build-and-client-check),
@@ -518,6 +519,70 @@ This covers local driver-host process and thread pointer opens. It is **not**
 a system-wide filter for user opens or handle duplication; cross-host
 pre-operation authorization and altitude sorting are not implemented.
 
+## 0281 open results and launcher control
+
+[0281](../../patches/runtime/0281-ntdll-device-path-diagnostics.patch)
+distinguishes a server handoff from a collected CREATE result. The private
+[driver suite](../../scripts/README.md#driver-io-traces) emitted 1,892
+handoffs but 1,891 claims, including five `STATUS_OBJECT_NAME_NOT_FOUND`
+results from actual CREATEs. A client may exit before collection. The
+classifier reported 1,601 opens; these include non-driver objects and
+exclude paths whose header or first component cannot be bounded. The quiet
+run emitted neither channel. Both runs passed, as did `--paths` validation.
+A clean replay of 292 patches matched 85 source paths, both generations of
+the three protocol headers (1011) and a reverse/forward replay from `0275`.
+
+The same two test loaders and isolated 4.0 installation were used for the
+following launcher controls, starting from the official launcher with the
+installed high-quality assets and DX11 unchecked. The loaders retained
+their original signatures. The runtime used private development modules,
+including an independently built ARM64 KMDF 1.33 provider. The 0274 Unreal
+video option was not enabled. Times are in seconds: client image load to
+exit and SCM RUNNING to STOPPED, **not** time to the first unload request.
+
+| Runtime | Client | First CORE | Second CORE | Observation |
+| --- | ---: | ---: | ---: | --- |
+| `0278` | 53.710 | 30.405 | 30.355 | Title screen, then exit |
+| `0280` | 52.623 | 30.298 | 30.320 | Title screen, then exit |
+| `0281` | 52.501 | 30.224 | 30.248 | Shader compilation visible, then exit |
+
+On `0281`, `ACE-Base64.dll` appeared in the client loader events. There was
+no corresponding observation of `ACE-BASE.sys`. These are different images;
+neither a dependency on an AMD64 base driver nor its absence as the cause
+has been established. The service executable made two create calls returning
+1073 and two successful start calls, then exited with status zero after
+0.423 seconds. The API channel identifies the caller, not the service name.
+Both CORE drivers bound, published a link and returned success from entry.
+Their hosts executed process notifications; the first also ran 121 user
+image callbacks, 256 thread creations, 90 thread exits and two pre/post
+open pairs. Invocations had matching returns. Registration windows differ
+from process lifetimes; creation and exit counts need not match.
+
+During the client lifetime the server recorded 65 handoffs and 65 successful
+claims, all on other hosts. The client itself accounted for 63 of each.
+There were 34 unresolved non-drive DOS lookups by the client. Between 6.694
+and 36.844 seconds, 31 delegated calls were classified as single DOS names,
+neither a drive nor a braced GUID, with `STATUS_OBJECT_NAME_NOT_FOUND` and
+no returned handle. No names were logged. The records neither identify a
+particular target nor exclude other attempted opens or transports. Do not
+infer that these failures caused the unload.
+
+Both hosts received unload requests and exited normally. The client's
+service notification reported `Length=144`, `MaximumLength=8` bytes and
+a non-null buffer. This explains the earlier capacity diagnostic, not the
+message text. No data past that header was examined in layout mode. The
+client requested its own exit with `0xDEADC0DE` and exited 17.058 seconds
+after the last STOPPED report. No working login flow or resolution of the
+previously displayed error has been established.
+
+For comparison the self-built AMD64 observer's three cold starts per
+architecture verified the actual host machine each time. Its ARM64 and
+AMD64 queue cycles ran for 62,036 and 62,039 ms, each with nine dispatches
+including three rejected requests and a stable 244 ticks after drain. The
+AMD64 STOP needed one permitted busy retry. The separate named-target
+checks also passed two cycles for each architecture. These are not tests
+of an alternate driver selected by the game.
+
 ## Collecting a startup trace
 
 Finish any runtime update and let Wine exit normally. In **Run Command**, enable logging for this run, add `+timestamp,+pid,trace+wdfldr,trace+driverinit` and run the command.
@@ -625,7 +690,7 @@ Verify installed copies in a fresh prefix. Matching protocol numbers alone canno
 | `0277` | 1008 | Process and thread lifetime notifications |
 | `0278` | 1009 | User image mappings |
 | `0279` | 1010 | Child opens on object-only drives |
-| `0280` | 1011 | Kernel handle creation |
+| `0280` to `0281` | 1011 | Kernel handle creation |
 
 The recorded `0273` replay applied 284 patches to the pinned sources. It matched the 83 paths changed since `0197` and all three generated headers on both passes.
 Reversing and reapplying `0247` through `0273` reproduced the source bytes. These counts refer to that build, not the current branch.
