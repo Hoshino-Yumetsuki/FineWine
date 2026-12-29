@@ -1,0 +1,43 @@
+Subject: [PATCH] ntdll: Revisit coalesced wakeups on insertion behind the head.
+
+When an early flexible timer is grouped with a later deadline, a new
+strict deadline between them must be able to bring the wakeup forward.
+Recompute on insertion within the head timer's window. Keep the fast
+path for a zero window and for timers outside that window, and retain
+the idle absolute timer optimization from 0179.
+
+Exercise both relative and absolute queues in tests/runtime/threadpool-timers.c.
+Rebuild the Windows ntdll images.
+
+FineWine.
+---
+diff --git a/dlls/ntdll/tests/threadpool.c b/dlls/ntdll/tests/threadpool.c
+index 7218205..d25d539 100644
+--- a/dlls/ntdll/tests/threadpool.c
++++ b/dlls/ntdll/tests/threadpool.c
+@@ -1641,7 +1641,6 @@ static void test_tp_window_length(void)
+     ok(result == WAIT_OBJECT_0, "WaitForSingleObject returned %lu\n", result);
+     ok(info1.ticks != 0 && info2.ticks != 0, "expected that ticks are nonzero\n");
+     merged = info2.ticks >= info1.ticks - 50 && info2.ticks <= info1.ticks + 50;
+-    todo_wine
+     ok(merged || broken(!merged) /* Win 10 */, "expected that timers are merged\n");
+ 
+     /* cleanup */
+diff --git a/dlls/ntdll/threadpool.c b/dlls/ntdll/threadpool.c
+index b59afed..94a1996 100644
+--- a/dlls/ntdll/threadpool.c
++++ b/dlls/ntdll/threadpool.c
+@@ -3152,8 +3152,11 @@ static BOOL tp_set_timer( TP_TIMER *timer, LARGE_INTEGER *timeout, LONG period,
+         }
+         list_add_before( &other_timer->u.timer.timer_entry, &this->u.timer.timer_entry );
+ 
+-        /* Update timeout if needed. */
+-        if (list_head( pending_timers ) == &this->u.timer.timer_entry )
++        /* A timer inserted behind the head can bring a coalesced wakeup
++         * forward, but only within the head's window. */
++        other_timer = LIST_ENTRY( list_head( pending_timers ), struct threadpool_object, u.timer.timer_entry );
++        if (other_timer == this || this->u.timer.timeout - other_timer->u.timer.timeout <
++                                   (ULONGLONG)other_timer->u.timer.window_length * 10000)
+         {
+             LARGE_INTEGER rel_now;
+             NtQueryPerformanceCounter( &rel_now, NULL );

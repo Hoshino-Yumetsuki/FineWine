@@ -1,0 +1,257 @@
+Subject: [PATCH] ntoskrnl: Pin extended completions and unwind pending IRPs.
+
+Select completion routines from the current NTSTATUS and cancel flag at
+each stack location. Forward pending when a routine is absent or filtered,
+but let an invoked routine decide whether to propagate it.
+
+Implement IoSetCompletionRoutineEx in the existing export slot. Reuse the
+file-device lifetime guard to keep the owner loaded until the callback
+returns. Retire the guard on filtered completions too. A completion that
+returns STATUS_MORE_PROCESSING_REQUIRED may already have freed the IRP.
+
+Rebuild both ntoskrnl images and import libraries. See the three-device
+and nested driver probes in tests/runtime and kmdf-checks.sh --request-send.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 6a120d0..b1a3303 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -704,7 +704,7 @@ static struct list pending_irps = LIST_INIT(pending_irps);
+ 
+ /* A device reference alone does not prevent ZwUnloadDriver from unmapping
+  * its dispatch routines. Serialize admission with unload and deletion. */
+-static NTSTATUS reference_file_device( DEVICE_OBJECT *device )
++static NTSTATUS reference_driver_device( DEVICE_OBJECT *device )
+ {
+     struct wine_driver *driver;
+     NTSTATUS status = STATUS_DELETE_PENDING;
+@@ -715,7 +715,7 @@ static NTSTATUS reference_file_device( DEVICE_OBJECT *device )
+         driver = CONTAINING_RECORD( device->DriverObject, struct wine_driver, driver_obj );
+         if (!driver->unloading && !driver->teardown_error)
+         {
+-            ++driver->open_files;
++            ++driver->device_users;
+             ObReferenceObject( driver );
+             ObReferenceObject( device );
+             status = STATUS_SUCCESS;
+@@ -725,12 +725,12 @@ static NTSTATUS reference_file_device( DEVICE_OBJECT *device )
+     return status;
+ }
+ 
+-static void dereference_file_device( DEVICE_OBJECT *device )
++static void dereference_driver_device( DEVICE_OBJECT *device )
+ {
+     struct wine_driver *driver = CONTAINING_RECORD( device->DriverObject, struct wine_driver, driver_obj );
+ 
+     EnterCriticalSection( &drivers_cs );
+-    --driver->open_files;
++    --driver->device_users;
+     LeaveCriticalSection( &drivers_cs );
+     ObDereferenceObject( driver );
+     ObDereferenceObject( device );
+@@ -738,8 +738,8 @@ static void dereference_file_device( DEVICE_OBJECT *device )
+ 
+ static void release_file_devices( struct wine_file *file )
+ {
+-    if (file->target) dereference_file_device( file->target );
+-    if (file->device) dereference_file_device( file->device );
++    if (file->target) dereference_driver_device( file->target );
++    if (file->device) dereference_driver_device( file->device );
+     file->target = file->device = NULL;
+ }
+ 
+@@ -927,7 +927,7 @@ static NTSTATUS open_device_file( struct wine_device *base, HANDLE handle, FILE_
+ 
+     if (!base) return STATUS_INVALID_HANDLE;
+     if (!(open = create_file_object( handle ))) return STATUS_NO_MEMORY;
+-    if ((status = reference_file_device( &base->device_obj ))) return status;
++    if ((status = reference_driver_device( &base->device_obj ))) return status;
+     open->device = open->file.DeviceObject = &base->device_obj;
+     TRACE( "device %p -> file %p\n", base, open );
+     *ret = &open->file;
+@@ -1590,8 +1590,8 @@ static BOOL driver_in_use( const struct wine_driver *driver )
+     BOOL busy;
+ 
+     if (library && library->clients) return TRUE;
+-    if (!library || !library->file) return !!driver->open_files;
+-    if (driver->open_files != 1) return TRUE;
++    if (!library || !library->file) return !!driver->device_users;
++    if (driver->device_users != 1) return TRUE;
+     EnterCriticalSection( &obref_cs );
+     busy = ((struct object_header *)library->file - 1)->ref != 1;
+     LeaveCriticalSection( &obref_cs );
+@@ -3065,7 +3065,7 @@ static NTSTATUS create_local_file( FILE_OBJECT *file, ACCESS_MASK access, ACCESS
+     }
+     if (device != file->DeviceObject)
+     {
+-        status = reference_file_device( device );
++        status = reference_driver_device( device );
+         ObDereferenceObject( device );
+         if (status) return status;
+         CONTAINING_RECORD( file, struct wine_file, file )->target = device;
+@@ -3538,6 +3538,72 @@ NTSTATUS WINAPI IoReportResourceUsage( UNICODE_STRING *name, DRIVER_OBJECT *drv_
+ }
+ 
+ 
++static BOOL invoke_completion( const IRP *irp, UCHAR flags )
++{
++    return (flags & (NT_SUCCESS(irp->IoStatus.Status) ? SL_INVOKE_ON_SUCCESS : SL_INVOKE_ON_ERROR)) ||
++           (irp->Cancel && (flags & SL_INVOKE_ON_CANCEL));
++}
++
++/* With no callback to propagate pending, the I/O manager does it. The
++ * creator's completion can run one location past the allocated stack. */
++static void propagate_pending( IRP *irp )
++{
++    if (irp->PendingReturned && irp->CurrentLocation <= irp->StackCount) IoMarkIrpPending( irp );
++}
++
++struct completion_context
++{
++    DEVICE_OBJECT *owner;
++    PIO_COMPLETION_ROUTINE routine;
++    void *context;
++    UCHAR flags;
++};
++
++static NTSTATUS WINAPI complete_ex( DEVICE_OBJECT *device, IRP *irp, void *context )
++{
++    struct completion_context *completion = context;
++    NTSTATUS status = STATUS_SUCCESS;
++
++    if (invoke_completion( irp, completion->flags ))
++        status = completion->routine( device, irp, completion->context );
++    else
++        propagate_pending( irp );
++
++    /* The callback may already have freed the IRP. */
++    dereference_driver_device( completion->owner );
++    free( completion );
++    return status;
++}
++
++/***********************************************************************
++ *           IoSetCompletionRoutineEx   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoSetCompletionRoutineEx( DEVICE_OBJECT *owner, IRP *irp, PIO_COMPLETION_ROUTINE routine,
++                                          void *context, BOOLEAN success, BOOLEAN error, BOOLEAN cancel )
++{
++    struct completion_context *completion;
++    NTSTATUS status;
++
++    TRACE( "owner %p, irp %p, routine %p, context %p, success %u, error %u, cancel %u.\n",
++           owner, irp, routine, context, success, error, cancel );
++
++    if (!owner || !irp || !routine || irp->CurrentLocation <= 1) return STATUS_INVALID_PARAMETER;
++    if (!(completion = malloc( sizeof(*completion) ))) return STATUS_INSUFFICIENT_RESOURCES;
++    if ((status = reference_driver_device( owner )))
++    {
++        free( completion );
++        return status;
++    }
++    completion->owner = owner;
++    completion->routine = routine;
++    completion->context = context;
++    completion->flags = (success ? SL_INVOKE_ON_SUCCESS : 0) | (error ? SL_INVOKE_ON_ERROR : 0) |
++                        (cancel ? SL_INVOKE_ON_CANCEL : 0);
++    /* Release the owner's unload reference even on filtered completions. */
++    IoSetCompletionRoutine( irp, complete_ex, completion, TRUE, TRUE, TRUE );
++    return STATUS_SUCCESS;
++}
++
+ /***********************************************************************
+  *           IoCompleteRequest   (NTOSKRNL.EXE.@)
+  */
+@@ -3545,43 +3611,33 @@ VOID WINAPI IoCompleteRequest( IRP *irp, UCHAR priority_boost )
+ {
+     IO_STACK_LOCATION *irpsp;
+     PIO_COMPLETION_ROUTINE routine;
+-    NTSTATUS status, stat;
++    NTSTATUS status;
+     DEVICE_OBJECT *device;
+-    int call_flag = 0;
++    UCHAR flags;
+ 
+     TRACE( "%p %u\n", irp, priority_boost );
+ 
+-    status = irp->IoStatus.Status;
+     while (irp->CurrentLocation <= irp->StackCount)
+     {
+         irpsp = irp->Tail.Overlay.CurrentStackLocation;
+         routine = irpsp->CompletionRoutine;
+-        call_flag = 0;
+-        if (routine)
+-        {
+-            if ((irpsp->Control & SL_INVOKE_ON_SUCCESS) && STATUS_SUCCESS == status)
+-                call_flag = 1;
+-            if ((irpsp->Control & SL_INVOKE_ON_ERROR) && STATUS_SUCCESS != status)
+-                call_flag = 1;
+-            if ((irpsp->Control & SL_INVOKE_ON_CANCEL) && irp->Cancel)
+-                call_flag = 1;
+-        }
++        flags = irpsp->Control;
+         ++irp->CurrentLocation;
+         ++irp->Tail.Overlay.CurrentStackLocation;
+         if (irp->CurrentLocation <= irp->StackCount)
+             device = IoGetCurrentIrpStackLocation(irp)->DeviceObject;
+         else
+             device = NULL;
+-        irp->PendingReturned = !!(irpsp->Control & SL_PENDING_RETURNED);
++        irp->PendingReturned = !!(flags & SL_PENDING_RETURNED);
+         irpsp->Control = 0;
+-        if (call_flag)
++        if (routine && invoke_completion( irp, flags ))
+         {
+             TRACE( "calling %p( %p, %p, %p )\n", routine, device, irp, irpsp->Context );
+-            stat = routine( device, irp, irpsp->Context );
+-            TRACE( "CompletionRoutine returned %lx\n", stat );
+-            if (STATUS_MORE_PROCESSING_REQUIRED == stat)
+-                return;
++            status = routine( device, irp, irpsp->Context );
++            TRACE( "CompletionRoutine returned %lx\n", status );
++            if (status == STATUS_MORE_PROCESSING_REQUIRED) return;
+         }
++        else propagate_pending( irp );
+     }
+ 
+     if (irp->Flags & IRP_DEALLOCATE_BUFFER)
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 0819f59..527a84e 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -479,7 +479,7 @@
+ @ stdcall IoReportTargetDeviceChangeAsynchronous(ptr ptr ptr ptr)
+ @ stub IoRequestDeviceEject
+ @ stdcall IoReuseIrp(ptr long)
+-@ stub IoSetCompletionRoutineEx
++@ stdcall IoSetCompletionRoutineEx(ptr ptr ptr ptr long long long)
+ @ stdcall IoSetDeviceInterfacePropertyData(ptr ptr long long long long ptr)
+ @ stdcall IoSetDeviceInterfaceState(ptr long)
+ @ stdcall IoSetDevicePropertyData(ptr ptr long long long long ptr)
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index d20872e..4662444 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -105,7 +105,7 @@ struct wine_driver
+     UNICODE_STRING registry_path;
+     SERVICE_STATUS_HANDLE service_handle;
+     DWORD service_type;
+-    unsigned int open_files;
++    unsigned int device_users; /* File references and extended IRP completions. */
+     DWORD init_thread;
+     struct driver_library *library;
+     struct driver_client *client;
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index 684d954..2eb9fd3 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -2043,6 +2043,7 @@ void      WINAPI IoReleaseRemoveLockEx(IO_REMOVE_LOCK*,void*,ULONG);
+ NTSTATUS  WINAPI IoReportTargetDeviceChange(DEVICE_OBJECT*,void*);
+ NTSTATUS  WINAPI IoReportTargetDeviceChangeAsynchronous(DEVICE_OBJECT*,void*,PDEVICE_CHANGE_COMPLETE_CALLBACK,void*);
+ void      WINAPI IoReuseIrp(IRP*,NTSTATUS);
++NTSTATUS  WINAPI IoSetCompletionRoutineEx(DEVICE_OBJECT*,IRP*,PIO_COMPLETION_ROUTINE,void*,BOOLEAN,BOOLEAN,BOOLEAN);
+ NTSTATUS  WINAPI IoSetDeviceInterfacePropertyData(UNICODE_STRING*,const DEVPROPKEY*,LCID,ULONG,DEVPROPTYPE,ULONG,void*);
+ NTSTATUS  WINAPI IoSetDeviceInterfaceState(UNICODE_STRING*,BOOLEAN);
+ NTSTATUS  WINAPI IoSetDevicePropertyData(DEVICE_OBJECT*,const DEVPROPKEY*,LCID,ULONG,DEVPROPTYPE,ULONG,void*);

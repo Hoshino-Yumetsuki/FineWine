@@ -1,0 +1,80 @@
+Subject: [PATCH] ntoskrnl: Associate WMI provider IDs with device objects.
+
+Use stable host-local 32-bit IDs for 64-bit devices and the device value
+itself on i386. Do not infer that a WMI provider has registered or that
+an event was delivered from the existence of an ID.
+
+Append the export. Rebuild both ntoskrnl images and import libraries.
+See tests/runtime/driver-metadata.c for the combined probe.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 4566bab..c3982e3 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -5889,6 +5889,29 @@ VOID WINAPI READ_REGISTER_BUFFER_UCHAR(PUCHAR Register, PUCHAR Buffer, ULONG Cou
+     FIXME("stub\n");
+ }
+ 
++/*****************************************************
++ *           IoWMIDeviceObjectToProviderId   (NTOSKRNL.EXE.@)
++ */
++ULONG WINAPI IoWMIDeviceObjectToProviderId( DEVICE_OBJECT *device )
++{
++#ifdef _WIN64
++    static LONG64 last_id;
++    struct wine_device *obj = CONTAINING_RECORD( device, struct wine_device, device_obj );
++    LONG64 id;
++    LONG previous;
++
++    /* WNODE_HEADER.ProviderId is a ULONG. Assign a host-local ID on first
++     * use, without truncating a pointer or reusing another device's ID. */
++    if ((previous = ReadAcquire( &obj->wmi_provider_id ))) return previous;
++    id = InterlockedIncrement64( &last_id );
++    if (id > MAXDWORD) return ReadAcquire( &obj->wmi_provider_id );
++    previous = InterlockedCompareExchange( &obj->wmi_provider_id, (LONG)id, 0 );
++    return previous ? (ULONG)previous : (ULONG)id;
++#else
++    return (ULONG_PTR)device;
++#endif
++}
++
+ /*****************************************************
+  *           IoWMIRegistrationControl   (NTOSKRNL.EXE.@)
+  */
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 7c5234a..378b2b8 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1757,3 +1757,4 @@
+ @ stdcall IoSetActivityIdIrp(ptr ptr)
+ @ stdcall PoGetSystemWake(ptr)
+ @ stdcall PoSetSystemWake(ptr)
++@ stdcall IoWMIDeviceObjectToProviderId(ptr)
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index bb978ad..6fcf3fa 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -140,6 +140,9 @@ struct wine_device
+     DEVICE_RELATIONS *children;
+     HKEY dyn_data_key;
+     BOOL deleted;
++#ifdef _WIN64
++    LONG wmi_provider_id;
++#endif
+ 
+     /* Combination of device_id and instance_id. Only set on PDO devices. */
+     WCHAR device_instance_id[MAX_DEVICE_ID_LEN];
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index 4b88f76..7b0f889 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -2049,6 +2049,7 @@ NTSTATUS  WINAPI IoSetCompletionRoutineEx(DEVICE_OBJECT*,IRP*,PIO_COMPLETION_ROU
+ NTSTATUS  WINAPI IoSetDeviceInterfacePropertyData(UNICODE_STRING*,const DEVPROPKEY*,LCID,ULONG,DEVPROPTYPE,ULONG,void*);
+ NTSTATUS  WINAPI IoSetDeviceInterfaceState(UNICODE_STRING*,BOOLEAN);
+ NTSTATUS  WINAPI IoSetDevicePropertyData(DEVICE_OBJECT*,const DEVPROPKEY*,LCID,ULONG,DEVPROPTYPE,ULONG,void*);
++ULONG     WINAPI IoWMIDeviceObjectToProviderId(PDEVICE_OBJECT);
+ NTSTATUS  WINAPI IoWMIRegistrationControl(PDEVICE_OBJECT,ULONG);
+ 
+ void    FASTCALL KeAcquireGuardedMutex(KGUARDED_MUTEX*);

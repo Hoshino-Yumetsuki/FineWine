@@ -1,0 +1,440 @@
+Subject: [PATCH] ntoskrnl: Support coalescable KTIMERs and queued timer DPCs.
+
+Track the active threadpool timer for each setting under sync_cs. Retire
+one-shots before delivery, reject stale pool callbacks by identity, and
+publish the signal and DPC before cancellation can return. Reserve the
+DPC worker up front and reuse it. A cancelled timer does not withdraw a
+queued KDPC or clear a signal. Observe synchronization timer consumption
+through the backing event while waiters exist.
+
+Forward the delay in milliseconds, treat expired absolute deadlines as
+immediate, and share the implementation with KeSetTimerEx. Correct the
+64-bit Period offset. Preserve existing export ordinals, implement
+KeReadStateTimer in place, and append KeSetCoalescableTimer.
+
+Rebuild both kernel images and import libraries. Test with
+tests/runtime/driver-scheduler.c. Apply 0236 for a deadline inserted
+inside an existing threadpool coalescing window.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 8c0eaf8..6a120d0 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -4371,7 +4371,9 @@ static void remove_dpc( SINGLE_LIST_ENTRY *prev, KDPC *dpc )
+     dpc->DpcData = NULL;
+ }
+ 
+-static void CALLBACK drain_dpcs( TP_CALLBACK_INSTANCE *instance, void *arg )
++static TP_WORK *dpc_work;
++
++static void CALLBACK drain_dpcs( TP_CALLBACK_INSTANCE *instance, void *arg, TP_WORK *work )
+ {
+     EnterCriticalSection( &dpc_queue_cs );
+     dpc_worker_id = GetCurrentThreadId();
+@@ -4399,13 +4401,29 @@ static void CALLBACK drain_dpcs( TP_CALLBACK_INSTANCE *instance, void *arg )
+     LeaveCriticalSection( &dpc_queue_cs );
+ }
+ 
++static BOOL CALLBACK init_dpc_work( INIT_ONCE *once, void *param, void **context )
++{
++    dpc_work = CreateThreadpoolWork( drain_dpcs, NULL, NULL );
++    return !!dpc_work;
++}
++
++/* Reserve the worker before arming a timer. Submitting an existing work
++ * item does not need a fresh allocation on each transition from idle. */
++BOOL prepare_dpc_queue(void)
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    return InitOnceExecuteOnce( &once, init_dpc_work, NULL, NULL );
++}
++
+ BOOLEAN WINAPI KeInsertQueueDpc( KDPC *dpc, void *arg1, void *arg2 )
+ {
+     BOOLEAN queued = FALSE;
+ 
++    if (!prepare_dpc_queue()) return FALSE;
+     EnterCriticalSection( &dpc_queue_cs );
+-    if (!dpc->DpcData && (dpc_scheduled || TrySubmitThreadpoolCallback( drain_dpcs, NULL, NULL )))
++    if (!dpc->DpcData)
+     {
++        if (!dpc_scheduled) SubmitThreadpoolWork( dpc_work );
+         dpc_scheduled = TRUE;
+         dpc->SystemArgument1 = arg1;
+         dpc->SystemArgument2 = arg2;
+@@ -7253,6 +7271,7 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
+         if (dpc_call_tp)
+             CloseThreadpool(dpc_call_tp);
+ 
++        if (dpc_work) CloseThreadpoolWork( dpc_work );
+         if (release_work) CloseThreadpoolWork( release_work );
+         if (ipi_pool) CloseThreadpool( ipi_pool );
+         if (ipi_tls != TLS_OUT_OF_INDEXES) TlsFree( ipi_tls );
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 27190a8..0819f59 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -640,7 +640,7 @@
+ @ stub KeReadStateMutex
+ @ stub KeReadStateQueue
+ @ stub KeReadStateSemaphore
+-@ stub KeReadStateTimer
++@ stdcall KeReadStateTimer(ptr)
+ @ stdcall KeRegisterBugCheckCallback(ptr ptr ptr long ptr)
+ @ stdcall KeRegisterBugCheckReasonCallback(ptr ptr long ptr)
+ @ stub KeReleaseInterruptSpinLock
+@@ -1751,3 +1751,4 @@
+ @ stdcall ExCancelTimer(ptr ptr)
+ @ stdcall ExDeleteTimer(ptr long long ptr)
+ @ stdcall ExSetTimer(ptr int64 int64 ptr)
++@ stdcall KeSetCoalescableTimer(ptr int64 long long ptr)
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 3158b32..d20872e 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -119,6 +119,8 @@ struct wine_driver
+ 
+ void ObReferenceObject( void *obj );
+ 
++BOOL prepare_dpc_queue(void);
++
+ void pnp_manager_start(void);
+ void pnp_manager_stop_driver( struct wine_driver *driver );
+ void pnp_manager_stop(void);
+diff --git a/dlls/ntoskrnl.exe/sync.c b/dlls/ntoskrnl.exe/sync.c
+index f7e3f29..bac0726 100644
+--- a/dlls/ntoskrnl.exe/sync.c
++++ b/dlls/ntoskrnl.exe/sync.c
+@@ -40,6 +40,18 @@ enum object_type
+ 
+ DECLARE_CRITICAL_SECTION(sync_cs);
+ 
++/* A synchronization timer's event can be consumed outside sync_cs. A new
++ * tick may also arrive before the awakened thread reacquires the lock. */
++static LONG timer_signal_state( const DISPATCHER_HEADER *header )
++{
++    EVENT_BASIC_INFORMATION info;
++
++    if (header->Type == TYPE_AUTO_TIMER && header->WaitListHead.Blink &&
++        !NtQueryEvent( header->WaitListHead.Blink, EventBasicInformation, &info, sizeof(info), NULL ))
++        return info.EventState;
++    return header->SignalState;
++}
++
+ /***********************************************************************
+  *           KeWaitForMultipleObjects   (NTOSKRNL.EXE.@)
+  */
+@@ -149,6 +161,8 @@ done:
+             switch (objs[i]->Type)
+             {
+             case TYPE_AUTO_TIMER:
++                objs[i]->SignalState = timer_signal_state( objs[i] );
++                /* fall through */
+             case TYPE_MANUAL_TIMER:
+             case TYPE_MANUAL_EVENT:
+             case TYPE_AUTO_EVENT:
+@@ -746,24 +760,64 @@ BOOLEAN WINAPI ExDeleteTimer( PEX_TIMER timer, BOOLEAN cancel, BOOLEAN wait, PEX
+     return cancelled;
+ }
+ 
+-static void CALLBACK ke_timer_complete_proc(PTP_CALLBACK_INSTANCE instance, void *timer_, PTP_TIMER tp_timer)
++/* Only armed KTIMERs have a registration. A cancelled pool callback can
++ * outlive the driver's storage, so look up the address under sync_cs before
++ * dereferencing it. Each arm has its own pool identity, even on rearm. */
++struct ke_timer
++{
++    struct wine_rb_entry entry;
++    KTIMER *timer;
++    TP_TIMER *pool;
++};
++
++static int compare_ke_timer( const void *key, const struct wine_rb_entry *entry )
++{
++    const struct ke_timer *arm = WINE_RB_ENTRY_VALUE( entry, struct ke_timer, entry );
++    return (ULONG_PTR)key < (ULONG_PTR)arm->timer ? -1 : (ULONG_PTR)key > (ULONG_PTR)arm->timer;
++}
++
++static struct wine_rb_tree ke_timers = { compare_ke_timer };
++
++static struct ke_timer *find_ke_timer( KTIMER *timer )
++{
++    struct wine_rb_entry *entry = wine_rb_get( &ke_timers, timer );
++    return entry ? WINE_RB_ENTRY_VALUE( entry, struct ke_timer, entry ) : NULL;
++}
++
++static void remove_ke_timer( struct ke_timer *arm )
+ {
+-    KTIMER *timer = timer_;
+-    KDPC *dpc = timer->Dpc;
++    arm->timer->Header.Inserted = FALSE;
++    wine_rb_remove( &ke_timers, &arm->entry );
++    CloseThreadpoolTimer( arm->pool );
++    HeapFree( GetProcessHeap(), 0, arm );
++}
+ 
+-    TRACE("instance %p, timer %p, tp_timer %p.\n", instance, timer, tp_timer);
++/* Publish the DPC under sync_cs before cancellation can return to a caller
++ * about to flush the queue. Never run driver code on the timer callback. */
++static void signal_ke_timer( KTIMER *timer )
++{
++    LARGE_INTEGER now;
+ 
+-    if (dpc && dpc->DeferredRoutine)
++    timer->Header.SignalState = TRUE;
++    if (timer->Header.WaitListHead.Blink) SetEvent( timer->Header.WaitListHead.Blink );
++    if (timer->Dpc)
+     {
+-        KIRQL old = KfRaiseIrql( DISPATCH_LEVEL );
+-        TRACE("Calling dpc->DeferredRoutine %p, dpc->DeferredContext %p.\n", dpc->DeferredRoutine, dpc->DeferredContext);
+-        dpc->DeferredRoutine(dpc, dpc->DeferredContext, dpc->SystemArgument1, dpc->SystemArgument2);
+-        KeLowerIrql( old );
++        NtQuerySystemTime( &now );
++        KeInsertQueueDpc( timer->Dpc, (void *)(ULONG_PTR)now.LowPart, (void *)(ULONG_PTR)(ULONG)now.HighPart );
+     }
++}
++
++static void CALLBACK ke_timer_complete_proc( TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *pool )
++{
++    KTIMER *timer = context;
++    struct ke_timer *arm;
++
+     EnterCriticalSection( &sync_cs );
+-    timer->Header.SignalState = TRUE;
+-    if (timer->Header.WaitListHead.Blink)
+-        SetEvent(timer->Header.WaitListHead.Blink);
++    if ((arm = find_ke_timer( timer )) && arm->pool == pool)
++    {
++        if (!timer->Period) remove_ke_timer( arm );
++        signal_ke_timer( timer );
++    }
+     LeaveCriticalSection( &sync_cs );
+ }
+ 
+@@ -774,12 +828,16 @@ void WINAPI KeInitializeTimerEx( KTIMER *timer, TIMER_TYPE type )
+ {
+     TRACE("timer %p, type %u.\n", timer, type);
+ 
+-    RtlZeroMemory(timer, sizeof(KTIMER));
++    EnterCriticalSection( &sync_cs );
++    /* Reinitializing a pending timer must not orphan its current setting. */
++    if (!find_ke_timer( timer )) RtlZeroMemory( timer, sizeof(*timer) );
++    else
++    {
++        timer->Header.SignalState = FALSE;
++        if (timer->Header.WaitListHead.Blink) ResetEvent( timer->Header.WaitListHead.Blink );
++    }
+     timer->Header.Type = (type == NotificationTimer) ? TYPE_MANUAL_TIMER : TYPE_AUTO_TIMER;
+-    timer->Header.SignalState = FALSE;
+-    timer->Header.Inserted = FALSE;
+-    timer->Header.WaitListHead.Blink = NULL;
+-    timer->Header.WaitListHead.Flink = NULL;
++    LeaveCriticalSection( &sync_cs );
+ }
+ 
+ /***********************************************************************
+@@ -790,72 +848,85 @@ void WINAPI KeInitializeTimer( KTIMER *timer )
+     KeInitializeTimerEx(timer, NotificationTimer);
+ }
+ 
+-/***********************************************************************
+- *           KeSetTimerEx (NTOSKRNL.EXE.@)
+- */
+-BOOLEAN WINAPI KeSetTimerEx( KTIMER *timer, LARGE_INTEGER duetime, LONG period, KDPC *dpc )
++BOOLEAN WINAPI KeReadStateTimer( KTIMER *timer )
+ {
+-    BOOL ret;
+-
+-    TRACE("timer %p, duetime %s, period %ld, dpc %p.\n",
+-        timer, wine_dbgstr_longlong(duetime.QuadPart), period, dpc);
++    BOOLEAN signaled;
+ 
+     EnterCriticalSection( &sync_cs );
+-
+-    if ((ret = timer->Header.Inserted))
+-        KeCancelTimer(timer);
+-
+-    timer->Header.Inserted = TRUE;
+-
+-    if (!timer->TimerListEntry.Blink)
+-        timer->TimerListEntry.Blink = (void *)CreateThreadpoolTimer(ke_timer_complete_proc, timer, NULL);
+-
+-    if (!timer->TimerListEntry.Blink)
+-        ERR("Could not create thread pool timer.\n");
+-
+-    timer->DueTime.QuadPart = duetime.QuadPart;
+-    timer->Period = period;
+-    timer->Dpc = dpc;
+-
+-    SetThreadpoolTimer((TP_TIMER *)timer->TimerListEntry.Blink, (FILETIME *)&duetime, period, 0);
++    signaled = timer_signal_state( &timer->Header ) != 0;
+     LeaveCriticalSection( &sync_cs );
+-
+-    return ret;
++    return signaled;
+ }
+ 
+-BOOLEAN WINAPI KeCancelTimer( KTIMER *timer )
++BOOLEAN WINAPI KeSetCoalescableTimer( KTIMER *timer, LARGE_INTEGER due, ULONG period, ULONG delay, KDPC *dpc )
+ {
+-    BOOL ret;
++    struct ke_timer *arm, *prev;
++    BOOLEAN pending, expired = FALSE;
++    LARGE_INTEGER now;
+ 
+-    TRACE("timer %p.\n", timer);
++    TRACE( "timer %p, due %s, period %lu, delay %lu, dpc %p.\n",
++           timer, wine_dbgstr_longlong(due.QuadPart), period, delay, dpc );
+ 
++    if (period > MAXLONG) return FALSE;
+     EnterCriticalSection( &sync_cs );
+-    if (timer->TimerListEntry.Blink)
++    pending = !!(prev = find_ke_timer( timer ));
++    if (prev) remove_ke_timer( prev );
++    timer->Header.SignalState = FALSE;
++    if (timer->Header.WaitListHead.Blink) ResetEvent( timer->Header.WaitListHead.Blink );
++    timer->DueTime.QuadPart = due.QuadPart;
++    timer->Period = period;
++    timer->Dpc = dpc;
++    if (dpc && !prepare_dpc_queue())
+     {
+-        SetThreadpoolTimer((TP_TIMER *)timer->TimerListEntry.Blink, NULL, 0, 0);
+-
++        ERR( "Could not allocate DPC worker for %p.\n", timer );
+         LeaveCriticalSection( &sync_cs );
+-        WaitForThreadpoolTimerCallbacks((TP_TIMER *)timer->TimerListEntry.Blink, TRUE);
+-        EnterCriticalSection( &sync_cs );
++        return pending;
++    }
+ 
+-        if (timer->TimerListEntry.Blink)
+-        {
+-            CloseThreadpoolTimer((TP_TIMER *)timer->TimerListEntry.Blink);
+-            timer->TimerListEntry.Blink = NULL;
+-        }
++    if (due.QuadPart >= 0)
++    {
++        NtQuerySystemTime( &now );
++        expired = due.QuadPart <= now.QuadPart;
++        if (expired) due.QuadPart = -(LONGLONG)period * 10000;
+     }
+-    timer->Header.SignalState = FALSE;
+-    if (timer->Header.WaitListHead.Blink && !*((ULONG_PTR *)&timer->Header.WaitListHead.Flink))
++    if (!expired || period)
+     {
+-        CloseHandle(timer->Header.WaitListHead.Blink);
+-        timer->Header.WaitListHead.Blink = NULL;
++        arm = HeapAlloc( GetProcessHeap(), 0, sizeof(*arm) );
++        if (arm && (arm->pool = CreateThreadpoolTimer( ke_timer_complete_proc, timer, NULL )))
++        {
++            arm->timer = timer;
++            wine_rb_put( &ke_timers, timer, &arm->entry );
++            timer->Header.Inserted = TRUE;
++            /* Both values are milliseconds. TpSetTimer uses a signed window. */
++            SetThreadpoolTimer( arm->pool, (FILETIME *)&due, period, min( delay, MAXLONG ) );
++        }
++        else
++        {
++            ERR( "Could not allocate timer for %p.\n", timer );
++            HeapFree( GetProcessHeap(), 0, arm );
++        }
+     }
+-
+-    ret = timer->Header.Inserted;
+-    timer->Header.Inserted = FALSE;
++    if (expired) signal_ke_timer( timer );
+     LeaveCriticalSection( &sync_cs );
++    return pending;
++}
+ 
+-    return ret;
++BOOLEAN WINAPI KeSetTimerEx( KTIMER *timer, LARGE_INTEGER due, LONG period, KDPC *dpc )
++{
++    return KeSetCoalescableTimer( timer, due, period, 0, dpc );
++}
++
++BOOLEAN WINAPI KeCancelTimer( KTIMER *timer )
++{
++    struct ke_timer *arm;
++    BOOLEAN pending;
++
++    TRACE( "timer %p.\n", timer );
++    EnterCriticalSection( &sync_cs );
++    pending = !!(arm = find_ke_timer( timer ));
++    if (arm) remove_ke_timer( arm );
++    LeaveCriticalSection( &sync_cs );
++    return pending;
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/ntoskrnl.exe/tests/driver.c b/dlls/ntoskrnl.exe/tests/driver.c
+index 7e3f062..fa40872 100644
+--- a/dlls/ntoskrnl.exe/tests/driver.c
++++ b/dlls/ntoskrnl.exe/tests/driver.c
+@@ -1041,7 +1041,7 @@ static void test_sync(void)
+ 
+     ret = wait_single(&timer, -40 * 10000);
+     ok(ret == 0, "got %#lx\n", ret);
+-    sleep_1ms();
++    KeFlushQueuedDpcs();
+     ok(dpc_context.called, "DPC was not called.\n");
+ 
+     ret = wait_single(&timer, -40 * 10000);
+@@ -1107,19 +1107,19 @@ static void test_sync(void)
+     dpc_context.called = 0;
+     ret = wait_single(&timer, -40 * 10000);
+     ok(ret == 0, "got %#lx\n", ret);
+-    sleep_1ms();
+-    todo_wine ok(dpc_context.called, "DPC was not called.\n");
++    KeFlushQueuedDpcs();
++    ok(dpc_context.called, "DPC was not called.\n");
+ 
+     ret = wait_single(&timer, 0);
+     ok(ret == WAIT_TIMEOUT, "got %#lx\n", ret);
+-    sleep_1ms();
+-    todo_wine ok(dpc_context.called, "DPC was not called.\n");
++    KeFlushQueuedDpcs();
++    ok(dpc_context.called, "DPC was not called.\n");
+ 
+     dpc_context.called = 0;
+     KeSetTimerEx(&timer, timeout, 0, &dpc);
+     ret = wait_single(&timer, -40 * 10000);
+     ok(ret == 0, "got %#lx\n", ret);
+-    sleep_1ms();
++    KeFlushQueuedDpcs();
+     ok(dpc_context.called, "DPC was not called.\n");
+ 
+     KeCancelTimer(&timer);
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index ed85749..684d954 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1378,7 +1378,10 @@ typedef struct _KTIMER {
+     ULARGE_INTEGER DueTime;
+     LIST_ENTRY TimerListEntry;
+     struct _KDPC *Dpc;
+-    LONG Period;
++#ifdef _WIN64
++    ULONG Processor;
++#endif
++    ULONG Period;
+ } KTIMER, *PKTIMER;
+ 
+ #define EX_TIMER_HIGH_RESOLUTION 0x00000004
+@@ -2101,6 +2104,7 @@ void      WINAPI KeQuerySystemTimePrecise(LARGE_INTEGER*);
+ void      WINAPI KeQueryTickCount(LARGE_INTEGER*);
+ ULONG     WINAPI KeQueryTimeIncrement(void);
+ LONG      WINAPI KeReadStateEvent(PRKEVENT);
++BOOLEAN   WINAPI KeReadStateTimer(KTIMER*);
+ void    FASTCALL KeReleaseGuardedMutex(KGUARDED_MUTEX*);
+ void    FASTCALL KeReleaseGuardedMutexUnsafe(KGUARDED_MUTEX*);
+ void    FASTCALL KeReleaseInStackQueuedSpinLockFromDpcLevel(KLOCK_QUEUE_HANDLE*);
+@@ -2114,6 +2118,7 @@ LONG      WINAPI KeResetEvent(PRKEVENT);
+ void      WINAPI KeRevertToUserAffinityThread(void);
+ void      WINAPI KeRevertToUserAffinityThreadEx(KAFFINITY affinity);
+ void      WINAPI KeRevertToUserGroupAffinityThread(GROUP_AFFINITY*);
++BOOLEAN   WINAPI KeSetCoalescableTimer(KTIMER*,LARGE_INTEGER,ULONG,ULONG,KDPC*);
+ LONG      WINAPI KeSetEvent(PRKEVENT,KPRIORITY,BOOLEAN);
+ KPRIORITY WINAPI KeSetPriorityThread(PKTHREAD,KPRIORITY);
+ void      WINAPI KeSetSystemAffinityThread(KAFFINITY);

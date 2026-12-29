@@ -27,7 +27,7 @@ static void CALLBACK timer_callback(PTP_CALLBACK_INSTANCE instance, void *contex
 }
 
 /* Negative milliseconds are relative; positive ones select a future wall time. */
-static void arm(int ms, DWORD period)
+static void arm_window(PTP_TIMER object, int ms, DWORD period, DWORD window)
 {
     LARGE_INTEGER due;
     FILETIME ft;
@@ -42,7 +42,39 @@ static void arm(int ms, DWORD period)
     due.QuadPart += ms * 10000LL;
     ft.dwLowDateTime = due.LowPart;
     ft.dwHighDateTime = due.HighPart;
-    SetThreadpoolTimer(timer, &ft, period, 0);
+    SetThreadpoolTimer(object, &ft, period, window);
+}
+
+static void arm(int ms, DWORD period)
+{
+    arm_window(timer, ms, period, 0);
+}
+
+/* Insert a strict deadline after a flexible timer has already been grouped
+ * with a distant wake. Only the middle timer signals the test event. */
+static void CALLBACK unused_wake(PTP_CALLBACK_INSTANCE instance, void *context, PTP_TIMER object)
+{
+    (void)instance; (void)context; (void)object;
+}
+
+static void check_window(int sign)
+{
+    PTP_TIMER anchor = CreateThreadpoolTimer(unused_wake, NULL, NULL);
+    PTP_TIMER early = CreateThreadpoolTimer(unused_wake, NULL, NULL);
+
+    require(anchor && early, "create coalescing timers");
+    arm_window(anchor, sign * 5000, 0, 0);
+    arm_window(early, sign * 100, 0, 6000);
+    arm(sign * 200, 0);
+    require(WaitForSingleObject(fired, 2000) == WAIT_OBJECT_0,
+            sign < 0 ? "relative deadline behind window" : "absolute deadline behind window");
+    SetThreadpoolTimer(early, NULL, 0, 0);
+    SetThreadpoolTimer(anchor, NULL, 0, 0);
+    CloseThreadpoolTimer(early);
+    CloseThreadpoolTimer(anchor);
+    WaitForThreadpoolTimerCallbacks(timer, FALSE);
+    require(callbacks == 1, "middle timer callback count");
+    callbacks = 0;
 }
 
 static void cancel(void)
@@ -92,7 +124,9 @@ static void regression(void)
     require(IsThreadpoolTimerSet(timer), "arm before cancellation");
     cancel();
     require(WaitForSingleObject(fired, 350) == WAIT_TIMEOUT && !callbacks, "cancelled timer fired");
-    puts("threadpool-timers: ok (relative rearm, absolute transitions, periodic expiry, cancellation)");
+    check_window(-1);
+    check_window(1);
+    puts("threadpool-timers: ok (relative rearm, absolute transitions, periodic expiry, cancellation, windows)");
 }
 
 static void bench(int count)

@@ -1,0 +1,356 @@
+Subject: [PATCH] ntoskrnl: Track thread activities and IRP metadata.
+
+Keep activity identifiers on logical kernel threads, not on the shared
+host request loop. Implement all five control codes. Use ExUuidCreate
+for new IDs and propagate randomness failures before publishing a new ID.
+
+Keep the request activity and system-wake mark separate from driver-owned
+IRP fields. Reserve them in the original allocation and use a bucketed
+index so getters never assume caller-provided buffers have extra space.
+Reset both on reuse, and unlink before free, not on a completion callback
+which may have retained the request. These are local annotations, not
+an ETW transport or a power management implementation.
+
+Append exports without renumbering existing entries. Rebuild ntoskrnl
+and its import libraries for both targets.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index b1a3303..4566bab 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1923,10 +1923,151 @@ NTSTATUS WINAPI IoQueryFullDriverPath( DRIVER_OBJECT *object, UNICODE_STRING *pa
+     return STATUS_SUCCESS;
+ }
+ 
++/* Reserve metadata in the IoAllocateIrp allocation, beyond the public stack.
++ * Look it up by address: a driver can also pass an exact-sized, caller-owned
++ * IRP to IoInitializeIrp or IoGetActivityIdIrp. Never probe past its end.
++ * In particular, marking a wait-wake request must not require allocation. */
++struct irp_metadata
++{
++    struct irp_metadata *next;
++    IRP *irp;
++    GUID activity;
++    BOOLEAN has_activity, wake;
++};
++
++C_ASSERT( !(sizeof(IRP) % __alignof__(struct irp_metadata)) );
++C_ASSERT( !(sizeof(IO_STACK_LOCATION) % __alignof__(struct irp_metadata)) );
++
++struct irp_bucket
++{
++    LONG lock;
++    struct irp_metadata *first;
++};
++
++static struct irp_bucket irp_buckets[128];
++
++static struct irp_bucket *lock_irp_bucket( const IRP *irp )
++{
++    ULONG_PTR key = (ULONG_PTR)irp >> 4;
++    struct irp_bucket *bucket = &irp_buckets[(key ^ (key >> 8)) % ARRAY_SIZE(irp_buckets)];
++
++    /* The explicit activity operations can run at any emulated IRQL. */
++    while (InterlockedCompareExchange( &bucket->lock, 1, 0 )) YieldProcessor();
++    return bucket;
++}
++
++static void unlock_irp_bucket( struct irp_bucket *bucket )
++{
++    WriteRelease( &bucket->lock, 0 );
++}
++
++static struct irp_metadata **find_irp_metadata( struct irp_bucket *bucket, IRP *irp )
++{
++    struct irp_metadata **cursor;
++
++    for (cursor = &bucket->first; *cursor && (*cursor)->irp != irp; cursor = &(*cursor)->next) ;
++    return cursor;
++}
++
++static void register_irp( IRP *irp, struct irp_metadata *data )
++{
++    struct irp_bucket *bucket = lock_irp_bucket( irp );
++
++    data->irp = irp;
++    data->has_activity = data->wake = FALSE;
++    data->next = bucket->first;
++    bucket->first = data;
++    unlock_irp_bucket( bucket );
++}
++
++static void unregister_irp( IRP *irp )
++{
++    struct irp_bucket *bucket = lock_irp_bucket( irp );
++    struct irp_metadata **slot = find_irp_metadata( bucket, irp );
++
++    if (*slot) *slot = (*slot)->next;
++    unlock_irp_bucket( bucket );
++}
++
+ /***********************************************************************
+- *           IoInitializeIrp  (NTOSKRNL.EXE.@)
++ *           IoGetActivityIdIrp  (NTOSKRNL.EXE.@)
+  */
+-void WINAPI IoInitializeIrp( IRP *irp, USHORT size, CCHAR stack_size )
++NTSTATUS WINAPI IoGetActivityIdIrp( IRP *irp, GUID *id )
++{
++    struct irp_bucket *bucket;
++    struct irp_metadata *data;
++    GUID value;
++    BOOLEAN found;
++
++    if (!irp || !id) return STATUS_INVALID_PARAMETER;
++    bucket = lock_irp_bucket( irp );
++    data = *find_irp_metadata( bucket, irp );
++    if ((found = data && data->has_activity)) value = data->activity;
++    unlock_irp_bucket( bucket );
++    if (!found) return STATUS_NOT_FOUND;
++    *id = value;
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           IoSetActivityIdIrp  (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoSetActivityIdIrp( IRP *irp, const GUID *id )
++{
++    struct irp_bucket *bucket;
++    struct irp_metadata *data;
++    NTSTATUS status;
++    GUID value;
++
++    if (!irp) return STATUS_INVALID_PARAMETER;
++    if (id) value = *id;
++    else
++    {
++        static const GUID empty;
++
++        if (!irp->Tail.Overlay.Thread || irp->Tail.Overlay.Thread != (PETHREAD)KeGetCurrentThread())
++            return STATUS_NOT_SUPPORTED;
++        if ((status = EtwActivityIdControl( EVENT_ACTIVITY_CTRL_GET_ID, &value ))) return status;
++        if (IsEqualGUID( &value, &empty )) return STATUS_NOT_SUPPORTED;
++    }
++
++    bucket = lock_irp_bucket( irp );
++    if ((data = *find_irp_metadata( bucket, irp )))
++    {
++        data->activity = value;
++        data->has_activity = TRUE;
++    }
++    unlock_irp_bucket( bucket );
++    return data ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
++}
++
++/***********************************************************************
++ *           PoGetSystemWake  (NTOSKRNL.EXE.@)
++ */
++BOOLEAN WINAPI PoGetSystemWake( IRP *irp )
++{
++    struct irp_bucket *bucket = lock_irp_bucket( irp );
++    struct irp_metadata *data = *find_irp_metadata( bucket, irp );
++    BOOLEAN wake = data && data->wake;
++
++    unlock_irp_bucket( bucket );
++    return wake;
++}
++
++/***********************************************************************
++ *           PoSetSystemWake  (NTOSKRNL.EXE.@)
++ */
++void WINAPI PoSetSystemWake( IRP *irp )
++{
++    struct irp_bucket *bucket = lock_irp_bucket( irp );
++    struct irp_metadata *data = *find_irp_metadata( bucket, irp );
++
++    if (data) data->wake = TRUE;
++    unlock_irp_bucket( bucket );
++    if (!data) WARN( "Not a system-allocated IRP %p.\n", irp );
++}
++
++static void initialize_irp( IRP *irp, USHORT size, CCHAR stack_size )
+ {
+     TRACE( "%p, %u, %d\n", irp, size, stack_size );
+ 
+@@ -1941,6 +2082,19 @@ void WINAPI IoInitializeIrp( IRP *irp, USHORT size, CCHAR stack_size )
+             (PIO_STACK_LOCATION)(irp + 1) + stack_size;
+ }
+ 
++/***********************************************************************
++ *           IoInitializeIrp  (NTOSKRNL.EXE.@)
++ */
++void WINAPI IoInitializeIrp( IRP *irp, USHORT size, CCHAR stack_size )
++{
++    struct irp_bucket *bucket = lock_irp_bucket( irp );
++    struct irp_metadata *data = *find_irp_metadata( bucket, irp );
++
++    if (data) data->has_activity = data->wake = FALSE;
++    unlock_irp_bucket( bucket );
++    initialize_irp( irp, size, stack_size );
++}
++
+ void WINAPI IoReuseIrp(IRP *irp, NTSTATUS iostatus)
+ {
+     UCHAR AllocationFlags;
+@@ -1998,10 +2152,9 @@ PIRP WINAPI IoAllocateIrp( CCHAR stack_size, BOOLEAN charge_quota )
+         loc_count = 8;
+ 
+     size = sizeof(IRP) + loc_count * sizeof(IO_STACK_LOCATION);
+-    irp = ExAllocatePool( NonPagedPool, size );
+-    if (irp == NULL)
+-        return NULL;
+-    IoInitializeIrp( irp, size, stack_size );
++    if (!(irp = ExAllocatePool( NonPagedPool, size + sizeof(struct irp_metadata) ))) return NULL;
++    initialize_irp( irp, size, stack_size );
++    register_irp( irp, (struct irp_metadata *)((char *)irp + size) );
+     if (stack_size >= 1 && stack_size <= 8)
+         irp->AllocationFlags = IRP_ALLOCATED_FIXED_SIZE;
+     if (charge_quota)
+@@ -2027,6 +2180,7 @@ void WINAPI IoFreeIrp( IRP *irp )
+         mdl = next;
+     }
+ 
++    unregister_irp( irp );
+     ExFreePool( irp );
+ }
+ 
+@@ -6880,7 +7034,7 @@ POBJECT_TYPE SeTokenObjectType = &token_type;
+  */
+ NTSTATUS WINAPI ExUuidCreate(UUID *uuid)
+ {
+-    RtlGenRandom(uuid, sizeof(*uuid));
++    if (!RtlGenRandom( uuid, sizeof(*uuid) )) return STATUS_UNSUCCESSFUL;
+     /* Clear the version bits and set the version (4) */
+     uuid->Data3 &= 0x0fff;
+     uuid->Data3 |= (4 << 12);
+@@ -7261,6 +7415,43 @@ void WINAPI KeLowerIrql( KIRQL level )
+     else if (level != old) TlsSetValue( irql_tls, UlongToPtr( level ) );
+ }
+ 
++/***********************************************************************
++ *           EtwActivityIdControl   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI EtwActivityIdControl( ULONG code, GUID *id )
++{
++    GUID previous, next;
++    PKTHREAD thread;
++    NTSTATUS status;
++
++    if (!id) return STATUS_INVALID_PARAMETER;
++    switch (code)
++    {
++    case EVENT_ACTIVITY_CTRL_CREATE_ID:
++        return ExUuidCreate( id );
++    case EVENT_ACTIVITY_CTRL_CREATE_SET_ID:
++        if ((status = ExUuidCreate( &next ))) return status;
++        break;
++    case EVENT_ACTIVITY_CTRL_GET_SET_ID:
++    case EVENT_ACTIVITY_CTRL_SET_ID:
++        next = *id;
++        break;
++    case EVENT_ACTIVITY_CTRL_GET_ID:
++        break;
++    default:
++        return STATUS_INVALID_PARAMETER;
++    }
++
++    /* One host thread may service requests from several logical threads. */
++    if (!(thread = KeGetCurrentThread())) return STATUS_UNSUCCESSFUL;
++    RtlAcquireSRWLockExclusive( &thread->activity_lock );
++    previous = thread->activity_id;
++    if (code != EVENT_ACTIVITY_CTRL_GET_ID) thread->activity_id = next;
++    RtlReleaseSRWLockExclusive( &thread->activity_lock );
++    if (code != EVENT_ACTIVITY_CTRL_SET_ID) *id = previous;
++    return STATUS_SUCCESS;
++}
++
+ typedef void (WINAPI *PETW_CLASSIC_CALLBACK)(
+     const GUID *guid, UCHAR control_code, void *enable_context, void *callback_context);
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 527a84e..7c5234a 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1752,3 +1752,8 @@
+ @ stdcall ExDeleteTimer(ptr long long ptr)
+ @ stdcall ExSetTimer(ptr int64 int64 ptr)
+ @ stdcall KeSetCoalescableTimer(ptr int64 long long ptr)
++@ stdcall EtwActivityIdControl(long ptr)
++@ stdcall IoGetActivityIdIrp(ptr ptr)
++@ stdcall IoSetActivityIdIrp(ptr ptr)
++@ stdcall PoGetSystemWake(ptr)
++@ stdcall PoSetSystemWake(ptr)
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 4662444..bb978ad 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -71,6 +71,8 @@ struct _KTHREAD
+     unsigned int guarded_region;
+     KAFFINITY system_affinity;
+     void *teb;
++    RTL_SRWLOCK activity_lock;
++    GUID activity_id;
+ };
+ 
+ struct _ETHREAD
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index 2eb9fd3..4b88f76 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1936,6 +1936,8 @@ typedef void (WINAPI *PREQUEST_POWER_COMPLETE)(DEVICE_OBJECT *device, UCHAR mino
+ 
+ NTSTATUS  WINAPI DbgQueryDebugFilterState(ULONG, ULONG);
+ 
++NTSTATUS  WINAPI EtwActivityIdControl(ULONG,GUID*);
++
+ void    FASTCALL ExAcquireFastMutex(FAST_MUTEX*);
+ void    FASTCALL ExAcquireFastMutexUnsafe(PFAST_MUTEX);
+ BOOLEAN   WINAPI ExAcquireResourceExclusiveLite(ERESOURCE*,BOOLEAN);
+@@ -2160,8 +2162,10 @@ NTSTATUS  WINAPI ObReferenceObjectByPointer(void*,ACCESS_MASK,POBJECT_TYPE,KPROC
+ void      WINAPI ObUnRegisterCallbacks(void*);
+ 
+ NTSTATUS  WINAPI PoCallDriver(DEVICE_OBJECT*,IRP*);
++BOOLEAN   WINAPI PoGetSystemWake(IRP*);
+ NTSTATUS  WINAPI PoRequestPowerIrp(DEVICE_OBJECT *device, UCHAR minor, POWER_STATE state, PREQUEST_POWER_COMPLETE complete_cb, void *ctx, IRP **irp);
+ POWER_STATE WINAPI PoSetPowerState(PDEVICE_OBJECT,POWER_STATE_TYPE,POWER_STATE);
++void      WINAPI PoSetSystemWake(IRP*);
+ void      WINAPI PoStartNextPowerIrp(IRP*);
+ 
+ NTSTATUS  WINAPI PsCreateSystemThread(PHANDLE,ULONG,POBJECT_ATTRIBUTES,HANDLE,PCLIENT_ID,PKSTART_ROUTINE,PVOID);
+diff --git a/include/ddk/ntddk.h b/include/ddk/ntddk.h
+index 5c7623d..eaee8ca 100644
+--- a/include/ddk/ntddk.h
++++ b/include/ddk/ntddk.h
+@@ -312,11 +312,13 @@ NTSTATUS  WINAPI IoCreateFileEx(PHANDLE,ACCESS_MASK,POBJECT_ATTRIBUTES,PIO_STATU
+                                 PIO_DRIVER_CREATE_CONTEXT);
+ NTSTATUS  WINAPI IoCreateFileSpecifyDeviceObjectHint(PHANDLE,ACCESS_MASK,POBJECT_ATTRIBUTES,PIO_STATUS_BLOCK,
+                                   PLARGE_INTEGER,ULONG,ULONG,ULONG,ULONG,void*,ULONG,CREATE_FILE_TYPE,void*,ULONG,void*);
++NTSTATUS  WINAPI IoGetActivityIdIrp(IRP*,GUID*);
+ NTSTATUS  WINAPI IoQueryDeviceDescription(PINTERFACE_TYPE,PULONG,PCONFIGURATION_TYPE,PULONG,
+                                   PCONFIGURATION_TYPE,PULONG,PIO_QUERY_DEVICE_ROUTINE,PVOID);
+ void      WINAPI IoRegisterBootDriverReinitialization(DRIVER_OBJECT*,PDRIVER_REINITIALIZE,void*);
+ void      WINAPI IoRegisterDriverReinitialization(PDRIVER_OBJECT,PDRIVER_REINITIALIZE,PVOID);
+ NTSTATUS  WINAPI IoRegisterShutdownNotification(PDEVICE_OBJECT);
++NTSTATUS  WINAPI IoSetActivityIdIrp(IRP*,const GUID*);
+ BOOLEAN   WINAPI KeAreApcsDisabled(void);
+ void      WINAPI DECLSPEC_NORETURN KeBugCheck(ULONG);
+ NTSTATUS  WINAPI KeExpandKernelStackAndCallout(PEXPAND_STACK_CALLOUT,void*,SIZE_T);
+diff --git a/include/evntprov.h b/include/evntprov.h
+index 5448524..6eacc56 100644
+--- a/include/evntprov.h
++++ b/include/evntprov.h
+@@ -30,6 +30,12 @@ extern "C" {
+ #define EVENT_LEVEL_MIN 0x00
+ #define EVENT_LEVEL_MAX 0xff
+ 
++#define EVENT_ACTIVITY_CTRL_GET_ID        1
++#define EVENT_ACTIVITY_CTRL_SET_ID        2
++#define EVENT_ACTIVITY_CTRL_CREATE_ID     3
++#define EVENT_ACTIVITY_CTRL_GET_SET_ID    4
++#define EVENT_ACTIVITY_CTRL_CREATE_SET_ID 5
++
+ typedef ULONGLONG REGHANDLE, *PREGHANDLE;
+ 
+ typedef struct _EVENT_DATA_DESCRIPTOR
