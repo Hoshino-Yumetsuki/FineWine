@@ -1,0 +1,37 @@
+Subject: [PATCH] msvcrt: Read FH4 descriptors with basic block transformation flags.
+
+The header check rejected FUNC_DESCR_BBT before the existing reader
+could consume its optional compressed integer. This skipped matching
+catch blocks. Accept that field while continuing to reject the reserved
+bit. Decode the full-width compact form from the four bytes after the
+tag without assuming alignment.
+
+Rebuild both vcruntime140_1 and ucrtbase. Exercise both exports with
+tests/runtime/msvc-fh4.S and a compiler-generated C++ throw.
+
+FineWine.
+---
+diff --git a/dlls/msvcrt/handler4.c b/dlls/msvcrt/handler4.c
+index 0abc448..c40c439 100644
+--- a/dlls/msvcrt/handler4.c
++++ b/dlls/msvcrt/handler4.c
+@@ -143,8 +143,8 @@ static UINT decode_uint(BYTE **b)
+     }
+     else
+     {
+-        FIXME("not implemented - expect crash\n");
+-        ret = 0;
++        /* The tag is followed by a full little-endian UINT, possibly unaligned. */
++        ret = p[1] | (p[2] << 8) | (p[3] << 16) | ((UINT)p[4] << 24);
+         p += 5;
+     }
+ 
+@@ -703,7 +703,7 @@ EXCEPTION_DISPOSITION __cdecl __CxxFrameHandler4(EXCEPTION_RECORD *rec,
+             rec->ExceptionCode != STATUS_LONGJUMP)
+         return ExceptionContinueSearch;  /* handle only c++ exceptions */
+ 
+-    if (descr.header & ~(FUNC_DESCR_IS_CATCH | FUNC_DESCR_IS_SEPARATED |
++    if (descr.header & ~(FUNC_DESCR_IS_CATCH | FUNC_DESCR_IS_SEPARATED | FUNC_DESCR_BBT |
+                 FUNC_DESCR_UNWIND_MAP | FUNC_DESCR_TRYBLOCK_MAP | FUNC_DESCR_EHS |
+                 FUNC_DESCR_NO_EXCEPT))
+     {
