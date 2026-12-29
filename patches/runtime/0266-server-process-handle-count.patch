@@ -1,0 +1,233 @@
+Subject: [PATCH] server, ntdll: Report live process handle counts.
+
+Count a slot only after allocation or actual inheritance, and drop it
+only on close. Use the same live count for process snapshots and the
+limited-query information request. The existing process-info reply is
+already at the protocol size limit; append a dedicated count request.
+No new handle enumeration or object information is exposed.
+
+Regenerate protocol 1007 and rebuild wineserver and Unix ntdll together.
+Tests: tests/runtime/process-handle-count.c, tests/runtime/driver-volume.c.
+
+FineWine.
+---
+diff --git a/dlls/ntdll/tests/info.c b/dlls/ntdll/tests/info.c
+index 84e54a6..1955678 100644
+--- a/dlls/ntdll/tests/info.c
++++ b/dlls/ntdll/tests/info.c
+@@ -2335,7 +2335,7 @@ static void test_query_process_handlecount(void)
+     ULONG ReturnLength;
+     DWORD handlecount;
+     BYTE buffer[2 * sizeof(DWORD)];
+-    HANDLE process;
++    HANDLE process, event;
+ 
+     status = NtQueryInformationProcess(NULL, ProcessHandleCount, NULL, sizeof(handlecount), NULL);
+     ok( status == STATUS_ACCESS_VIOLATION || status == STATUS_INVALID_HANDLE,
+@@ -2366,12 +2366,13 @@ static void test_query_process_handlecount(void)
+         "Expected STATUS_INFO_LENGTH_MISMATCH or STATUS_SUCCESS, got %08lx\n", status);
+     ok( sizeof(handlecount) == ReturnLength, "Inconsistent length %ld\n", ReturnLength);
+ 
+-    /* Check if we have some return values */
+-    if (winetest_debug > 1) trace("HandleCount : %ld\n", handlecount);
+-    todo_wine
+-    {
+-        ok( handlecount > 0, "Expected some handles, got 0\n");
+-    }
++    /* Another process can exit and release its table. Check our own live handle instead. */
++    event = CreateEventW( NULL, FALSE, FALSE, NULL );
++    ok( event != NULL, "CreateEventW failed: %lu\n", GetLastError() );
++    status = NtQueryInformationProcess( GetCurrentProcess(), ProcessHandleCount, &handlecount, sizeof(handlecount), NULL );
++    ok( status == STATUS_SUCCESS, "Expected STATUS_SUCCESS, got %08lx\n", status );
++    ok( handlecount > 0, "Expected some handles, got 0\n" );
++    if (event) CloseHandle( event );
+ }
+ 
+ static void test_query_process_image_file_name(void)
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 051705a..3826a20 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -1512,22 +1512,17 @@ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class
+         break;
+ 
+     case ProcessHandleCount:
+-        if (size >= 4)
++        len = sizeof(ULONG);
++        if (size != len) ret = STATUS_INFO_LENGTH_MISMATCH;
++        else if (!info) ret = STATUS_ACCESS_VIOLATION;
++        else
+         {
+-            if (!info) ret = STATUS_ACCESS_VIOLATION;
+-            else if (!handle) ret = STATUS_INVALID_HANDLE;
+-            else
++            SERVER_START_REQ(get_process_handle_count)
+             {
+-                FIXME( "ProcessHandleCount (%p,%p,0x%08x,%p) stub\n", handle, info, size, ret_len );
+-                memset(info, 0, 4);
+-                len = 4;
++                req->handle = wine_server_obj_handle( handle );
++                if (!(ret = wine_server_call( req ))) *(ULONG *)info = reply->count;
+             }
+-            if (size > 4) ret = STATUS_INFO_LENGTH_MISMATCH;
+-        }
+-        else
+-        {
+-            len = 4;
+-            ret = STATUS_INFO_LENGTH_MISMATCH;
++            SERVER_END_REQ;
+         }
+         break;
+ 
+diff --git a/include/processthreadsapi.h b/include/processthreadsapi.h
+index cefd702..314f4a2 100644
+--- a/include/processthreadsapi.h
++++ b/include/processthreadsapi.h
+@@ -172,6 +172,7 @@ WINBASEAPI BOOL        WINAPI GetExitCodeProcess(HANDLE,LPDWORD);
+ WINBASEAPI BOOL        WINAPI GetExitCodeThread(HANDLE,LPDWORD);
+ WINBASEAPI HRESULT     WINAPI GetMachineTypeAttributes(USHORT,MACHINE_ATTRIBUTES *);
+ WINBASEAPI DWORD       WINAPI GetPriorityClass(HANDLE);
++WINBASEAPI BOOL        WINAPI GetProcessHandleCount(HANDLE,PDWORD);
+ WINBASEAPI DWORD       WINAPI GetProcessId(HANDLE);
+ WINBASEAPI DWORD       WINAPI GetProcessIdOfThread(HANDLE);
+ WINBASEAPI BOOL        WINAPI GetProcessInformation(HANDLE,PROCESS_INFORMATION_CLASS,void*,DWORD);
+diff --git a/server/handle.c b/server/handle.c
+index c7129b7..0de45b4 100644
+--- a/server/handle.c
++++ b/server/handle.c
+@@ -49,7 +49,8 @@ struct handle_table
+ {
+     struct object        obj;         /* object header */
+     struct process      *process;     /* process owning this table */
+-    int                  count;       /* number of allocated entries */
++    int                  count;       /* table capacity */
++    unsigned int         used;        /* number of live handles */
+     int                  last;        /* last used entry */
+     int                  free;        /* first entry that may be free */
+     struct handle_entry *entries;     /* handle entries */
+@@ -164,11 +165,14 @@ static void handle_table_destroy( struct object *obj )
+         entry->ptr = NULL;
+         if (obj)
+         {
++            assert( table->used );
++            table->used--;
+             if (table->process && obj->ops->close_handle)
+                 obj->ops->close_handle( obj, table->process, index_to_handle(i) );
+             release_object_from_handle( obj );
+         }
+     }
++    assert( !table->used );
+     free( table->entries );
+ }
+ 
+@@ -191,6 +195,7 @@ struct handle_table *alloc_handle_table( struct process *process, int count )
+         return NULL;
+     table->process = process;
+     table->count   = count;
++    table->used    = 0;
+     table->last    = -1;
+     table->free    = 0;
+     if ((table->entries = mem_alloc( count * sizeof(*table->entries) ))) return table;
+@@ -232,6 +237,7 @@ static obj_handle_t alloc_entry( struct handle_table *table, void *obj, unsigned
+     table->free = i + 1;
+     entry->ptr    = grab_object_for_handle( obj );
+     entry->access = access;
++    table->used++;
+     return index_to_handle(i);
+ }
+ 
+@@ -354,6 +360,7 @@ static void inherit_handle( struct process *parent, const obj_handle_t handle, s
+     if (dst[index].ptr) return;
+     grab_object_for_handle( src->ptr );
+     dst[index] = *src;
++    table->used++;
+     table->last = max( table->last, index );
+ }
+ 
+@@ -396,7 +403,11 @@ struct handle_table *copy_handle_table( struct process *process, struct process
+             for (i = 0; i <= table->last; i++, ptr++)
+             {
+                 if (!ptr->ptr) continue;
+-                if (ptr->access & RESERVED_INHERIT) grab_object_for_handle( ptr->ptr );
++                if (ptr->access & RESERVED_INHERIT)
++                {
++                    grab_object_for_handle( ptr->ptr );
++                    table->used++;
++                }
+                 else ptr->ptr = NULL; /* don't inherit this entry */
+             }
+         }
+@@ -422,6 +433,8 @@ unsigned int close_handle( struct process *process, obj_handle_t handle )
+ 
+     table = handle_is_global(handle) ? global_table : process->handles;
+     table->entries[index].ptr = NULL;
++    assert( table->used );
++    table->used--;
+     if (index < table->free) table->free = index;
+     if (index == table->last) shrink_handle_table( table );
+     release_object_from_handle( obj );
+@@ -638,11 +651,11 @@ obj_handle_t open_object( struct process *process, obj_handle_t parent, unsigned
+     return handle;
+ }
+ 
+-/* return the size of the handle table of a given process */
++/* Count live handles, not slots in the table or distinct objects. */
+ unsigned int get_handle_table_count( struct process *process )
+ {
+     if (!process->handles) return 0;
+-    return process->handles->count;
++    return process->handles->used;
+ }
+ 
+ /* close a handle */
+diff --git a/server/process.c b/server/process.c
+index d13b390..004fa4e 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -1565,6 +1565,16 @@ DECL_HANDLER(get_process_info)
+     }
+ }
+ 
++/* Return only the count; do not enumerate or duplicate handles. */
++DECL_HANDLER(get_process_handle_count)
++{
++    struct process *process;
++
++    if (!(process = get_process_from_handle( req->handle, PROCESS_QUERY_LIMITED_INFORMATION ))) return;
++    reply->count = get_handle_table_count( process );
++    release_object( process );
++}
++
+ /* retrieve debug information about a process */
+ DECL_HANDLER(get_process_debug_info)
+ {
+diff --git a/server/protocol.def b/server/protocol.def
+index b7416c3..05c6012 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4446,3 +4446,10 @@ struct kernel_module_info
+     obj_handle_t handle;         /* opened file, only on success */
+     apc_param_t  information;    /* the driver's IoStatus.Information */
+ @END
++
++/* Query the number of live handles in a process. */
++@REQ(get_process_handle_count)
++    obj_handle_t handle;         /* process handle */
++@REPLY
++    unsigned int count;          /* live process handles */
++@END
+diff --git a/tools/make_requests b/tools/make_requests
+index 5b9dfc0..84930fa 100755
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,8 +327,8 @@ sub GET_PROTOCOL_VERSION()
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    # Internal device opens can keep a temporary handle bound to the wait.
+-    return $protocol < 1005 ? 1005 : $protocol;
++    # A separate process handle count request keeps get_process_info within 64 bytes.
++    return $protocol < 1006 ? 1006 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server
