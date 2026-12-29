@@ -87,6 +87,16 @@ To trace startup and shutdown, set `WINEDEBUG=-all,+timestamp,+pid,trace+wdfldr,
 To [inventory imports](../docs/project-information/65-driver-host-and-wdf.md#request-metadata-and-wmi-provider-ids) offline, run `python3 -I tests/runtime/kmdf-imports.py "$RT" "$SRC" "$PROVIDER"`.
 You can pass several providers. Use an `llvm-readobj` that prints both ARM64X views.
 
+For public WDK names instead of a provider, use the matching patched source tree and runtime:
+
+```sh
+python3 -IB tests/runtime/kmdf-imports.py "$RT" "$SRC" --wdk-names \
+  KeQueryPerformanceCounter HalQueryRealTimeClock MmMapIoSpaceEx
+```
+
+For each ARM64X view, the lookup tries `ntoskrnl.exe` before `hal.dll` and follows named forwarders.
+Both modes distinguish missing exports from `.spec` stubs. A hit does not prove that an application called the function or that its implementation works.
+
 Append at most one option after `Wdf01000.sys`. Use the 1.15 headers for every mode.
 
 | Option | Minimum runtime | What the test adds |
