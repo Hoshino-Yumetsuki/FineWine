@@ -1,0 +1,669 @@
+Subject: [PATCH] ntoskrnl, sechost: Reserve driver names through initialization and unload.
+
+A duplicate IoCreateDriver ran its initializer despite a failed tree insert.
+Its failure could then remove the original driver by name. Reserve the name
+under drivers_cs and remove only the owning registration. Take lookup
+references under the same lock, allow recursive PnP startup on the loader
+thread, and do not expose a partial driver to a competing thread.
+
+On host shutdown close admission, wait a bounded time for registration,
+root enumeration and explicit unload, then remove PnP devices before
+unloading services from a separate list. Do not walk a tree while unload
+callbacks remove and rebalance its entries. Leave busy images to process
+teardown rather than unloading them under active operations.
+
+Report the configured driver service type to the SCM. A hosted driver has
+no Win32 dispatcher thread to count. Still send the status RPC, but avoid
+entering the dispatcher lock when a joined system worker reports STOPPED.
+
+FineWine implementation. Tests: tests/runtime/driver-checks.sh with
+driver-register.c, driver-nested.c and driver-shutdown.c.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index e639b25..6a19072 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -139,23 +139,66 @@ static int wine_drivers_rb_compare( const void *key, const struct wine_rb_entry
+ static struct wine_rb_tree wine_drivers = { wine_drivers_rb_compare };
+ 
+ DECLARE_CRITICAL_SECTION(drivers_cs);
++static CONDITION_VARIABLE drivers_cv = CONDITION_VARIABLE_INIT;
++static BOOL drivers_stopping;
+ 
+-struct wine_driver *get_driver( const WCHAR *name )
++/* Caller holds drivers_cs. A reserved name does not imply a ready driver. */
++static struct wine_driver *find_driver( const UNICODE_STRING *name )
+ {
+-    static const WCHAR driverW[] = L"\\Driver\\";
+-    struct wine_rb_entry *entry;
++    struct wine_rb_entry *entry = wine_rb_get( &wine_drivers, name );
++    return entry ? WINE_RB_ENTRY_VALUE( entry, struct wine_driver, entry ) : NULL;
++}
++
++static BOOL driver_busy( const struct wine_driver *driver )
++{
++    return driver->init_thread || driver->enumerating || driver->unloading;
++}
++
++/* Drop the registration reference only for the object that owns the name.
++ * The loader owns service registrations and incomplete initializations. */
++static void unregister_driver( struct wine_driver *driver, BOOL loader )
++{
++    BOOL removed = FALSE;
++
++    EnterCriticalSection( &drivers_cs );
++    if (find_driver( &driver->driver_obj.DriverName ) == driver &&
++        (loader || (!driver->service_handle && !driver_busy( driver ))))
++    {
++        wine_rb_remove( &wine_drivers, &driver->entry );
++        removed = TRUE;
++        if (drivers_stopping) WakeConditionVariable( &drivers_cv );
++    }
++    LeaveCriticalSection( &drivers_cs );
++    if (removed) ObDereferenceObject( driver );
++}
++
++void CDECL wine_enumerate_root_devices( const WCHAR *name )
++{
++    WCHAR buffer[MAX_SERVICE_NAME + ARRAY_SIZE(L"\\Driver\\")];
++    struct wine_driver *driver;
+     UNICODE_STRING drv_name;
+ 
+-    drv_name.Length = (wcslen( driverW ) + wcslen( name )) * sizeof(WCHAR);
+-    if (!(drv_name.Buffer = malloc( drv_name.Length + sizeof(WCHAR) )))
+-        return NULL;
+-    wcscpy( drv_name.Buffer, driverW );
+-    wcscat( drv_name.Buffer, name );
+-    entry = wine_rb_get( &wine_drivers, &drv_name );
+-    free( drv_name.Buffer );
++    if (wcslen( name ) >= MAX_SERVICE_NAME) return;
++    swprintf( buffer, ARRAY_SIZE(buffer), L"\\Driver\\%s", name );
++    RtlInitUnicodeString( &drv_name, buffer );
++    EnterCriticalSection( &drivers_cs );
++    driver = find_driver( &drv_name );
++    if (drivers_stopping || !driver || !driver->service_handle || driver_busy( driver ))
++    {
++        LeaveCriticalSection( &drivers_cs );
++        return;
++    }
++    driver->enumerating = TRUE;
++    ObReferenceObject( driver );
++    LeaveCriticalSection( &drivers_cs );
+ 
+-    if (entry) return WINE_RB_ENTRY_VALUE( entry, struct wine_driver, entry );
+-    return NULL;
++    enumerate_root_devices( driver );
++
++    EnterCriticalSection( &drivers_cs );
++    driver->enumerating = FALSE;
++    if (drivers_stopping) WakeConditionVariable( &drivers_cv );
++    LeaveCriticalSection( &drivers_cs );
++    ObDereferenceObject( driver );
+ }
+ 
+ static HANDLE get_device_manager(void)
+@@ -1157,17 +1200,17 @@ static const dispatch_func dispatch_funcs[] =
+ };
+ 
+ /* helper function to update service status */
+-static void set_service_status( SERVICE_STATUS_HANDLE handle, DWORD state, DWORD accepted )
++static void set_service_status( struct wine_driver *driver, DWORD state, DWORD accepted )
+ {
+     SERVICE_STATUS status;
+-    status.dwServiceType             = SERVICE_WIN32;
++    status.dwServiceType             = driver->service_type;
+     status.dwCurrentState            = state;
+     status.dwControlsAccepted        = accepted;
+     status.dwWin32ExitCode           = 0;
+     status.dwServiceSpecificExitCode = 0;
+     status.dwCheckPoint              = 0;
+     status.dwWaitHint                = (state == SERVICE_START_PENDING) ? 10000 : 0;
+-    SetServiceStatus( handle, &status );
++    SetServiceStatus( driver->service_handle, &status );
+ }
+ 
+ static void set_kernel_module( HMODULE module, BOOL loaded )
+@@ -1184,25 +1227,15 @@ static void set_kernel_module( HMODULE module, BOOL loaded )
+     if (status) WARN( "module %p loaded %d, status %#lx\n", module, loaded, status );
+ }
+ 
+-static void unload_driver( struct wine_rb_entry *entry, void *context )
++/* The caller has claimed the service registration under drivers_cs. */
++static void unload_driver( struct wine_driver *driver )
+ {
+-    struct wine_driver *driver = WINE_RB_ENTRY_VALUE( entry, struct wine_driver, entry );
+     SERVICE_STATUS_HANDLE service_handle = driver->service_handle;
+-    LDR_DATA_TABLE_ENTRY *ldr;
+-
+-    if (!service_handle) return;    /* not a service */
++    LDR_DATA_TABLE_ENTRY *ldr = driver->driver_obj.DriverSection;
+ 
+     TRACE("%s\n", debugstr_us(&driver->driver_obj.DriverName));
+ 
+-    if (!driver->driver_obj.DriverUnload)
+-    {
+-        TRACE( "driver %s does not support unloading\n", debugstr_us(&driver->driver_obj.DriverName) );
+-        return;
+-    }
+-
+-    ldr = driver->driver_obj.DriverSection;
+-
+-    set_service_status( service_handle, SERVICE_STOP_PENDING, 0 );
++    set_service_status( driver, SERVICE_STOP_PENDING, 0 );
+ 
+     TRACE_(relay)( "\1Call driver unload %p (obj=%p)\n", driver->driver_obj.DriverUnload, &driver->driver_obj );
+ 
+@@ -1212,12 +1245,70 @@ static void unload_driver( struct wine_rb_entry *entry, void *context )
+ 
+     set_kernel_module( ldr->DllBase, FALSE );
+     FreeLibrary( ldr->DllBase );
+-    IoDeleteDriver( &driver->driver_obj );
+-
+-    set_service_status( service_handle, SERVICE_STOPPED, 0 );
++    /* Keep the name reserved until the last status update has reached the SCM. */
++    set_service_status( driver, SERVICE_STOPPED, 0 );
++    unregister_driver( driver, TRUE );
+     CloseServiceHandle( (void *)service_handle );
+ }
+ 
++static NTSTATUS stop_drivers(void)
++{
++    struct list services = LIST_INIT(services);
++    struct wine_driver *driver, *next;
++    DWORD start = NtGetTickCount(), elapsed;
++
++    /* This is the last operation of the request thread. A callback may be
++     * waiting for that thread, so never wait indefinitely or unload code
++     * underneath a callback on timeout. Leave it to process teardown. */
++    EnterCriticalSection( &drivers_cs );
++    drivers_stopping = TRUE;
++    for (;;)
++    {
++        BOOL busy = FALSE;
++
++        WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
++            if (driver_busy( driver ))
++            {
++                busy = TRUE;
++                break;
++            }
++        if (!busy) break;
++        elapsed = NtGetTickCount() - start;
++        if (elapsed >= 5000 || !SleepConditionVariableCS( &drivers_cv, &drivers_cs, 5000 - elapsed ))
++        {
++            LeaveCriticalSection( &drivers_cs );
++            WARN( "Timed out waiting for driver callbacks during shutdown.\n" );
++            return STATUS_IO_TIMEOUT;
++        }
++    }
++
++    /* Claim all service registrations before dropping the lock. Unloading
++     * removes and rebalances tree entries, so traverse a separate list. */
++    WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
++    {
++        if (!driver->service_handle) continue;
++        driver->unloading = TRUE;
++        list_add_tail( &services, &driver->shutdown_entry );
++    }
++    LeaveCriticalSection( &drivers_cs );
++
++    /* Remove all PnP devices before unloading any lower driver. */
++    LIST_FOR_EACH_ENTRY( driver, &services, struct wine_driver, shutdown_entry )
++        pnp_manager_stop_driver( driver );
++    LIST_FOR_EACH_ENTRY_SAFE( driver, next, &services, struct wine_driver, shutdown_entry )
++    {
++        BOOL busy;
++
++        list_remove( &driver->shutdown_entry );
++        EnterCriticalSection( &drivers_cs );
++        busy = driver->open_files || !list_empty( &driver->root_pnp_devices );
++        LeaveCriticalSection( &drivers_cs );
++        if (!busy && driver->driver_obj.DriverUnload) unload_driver( driver );
++    }
++    pnp_manager_stop();
++    return STATUS_SUCCESS;
++}
++
+ PEPROCESS PsInitialSystemProcess = NULL;
+ 
+ /***********************************************************************
+@@ -1228,8 +1319,7 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+     HANDLE manager = get_device_manager();
+     client_ptr_t next_id = 0;
+     struct dispatch_context context = {.in_size = 4096};
+-    NTSTATUS status = STATUS_SUCCESS;
+-    struct wine_driver *driver;
++    NTSTATUS status = STATUS_SUCCESS, stop_status;
+     HANDLE handles[2];
+ 
+     /* Set the system process global before setting up the request thread trickery  */
+@@ -1363,15 +1453,8 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+     }
+ 
+ done:
+-    /* Native PnP drivers expect that all of their devices will be removed when
+-     * their unload routine is called. Moreover, we cannot unload a module
+-     * until we have removed devices for all lower drivers, so we have to stop
+-     * all devices first, and then unload all drivers. */
+-    WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
+-        pnp_manager_stop_driver( driver );
+-    wine_rb_destroy( &wine_drivers, unload_driver, NULL );
+-    pnp_manager_stop();
+-    return status;
++    stop_status = stop_drivers();
++    return status ? status : stop_status;
+ }
+ 
+ /***********************************************************************
+@@ -1837,7 +1920,7 @@ PIRP WINAPI IoBuildSynchronousFsdRequest(ULONG majorfunc, PDEVICE_OBJECT device,
+     return irp;
+ }
+ 
+-static void build_driver_keypath( const WCHAR *name, UNICODE_STRING *keypath )
++static BOOL build_driver_keypath( const WCHAR *name, UNICODE_STRING *keypath )
+ {
+     WCHAR *str;
+ 
+@@ -1845,18 +1928,19 @@ static void build_driver_keypath( const WCHAR *name, UNICODE_STRING *keypath )
+     if (wcsncmp( name, servicesW, lstrlenW(servicesW) ) == 0)
+     {
+         FIXME( "Driver name %s is malformed as the keypath\n", debugstr_w(name) );
+-        RtlCreateUnicodeString( keypath, name );
+-        return;
++        return RtlCreateUnicodeString( keypath, name );
+     }
+     if (wcsncmp( name, L"\\Driver\\", lstrlenW(L"\\Driver\\") ) == 0)
+         name += lstrlenW(L"\\Driver\\");
+     else
+         FIXME( "Driver name %s does not properly begin with \\Driver\\\n", debugstr_w(name) );
+ 
+-    str = HeapAlloc( GetProcessHeap(), 0, sizeof(servicesW) + lstrlenW(name)*sizeof(WCHAR));
++    if (!(str = HeapAlloc( GetProcessHeap(), 0, sizeof(servicesW) + lstrlenW(name)*sizeof(WCHAR) )))
++        return FALSE;
+     lstrcpyW( str, servicesW );
+     lstrcatW( str, name );
+     RtlInitUnicodeString( keypath, str );
++    return TRUE;
+ }
+ 
+ 
+@@ -1888,18 +1972,18 @@ static struct _OBJECT_TYPE driver_type =
+ POBJECT_TYPE IoDriverObjectType = &driver_type;
+ 
+ 
+-/***********************************************************************
+- *           IoCreateDriver   (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
++static NTSTATUS create_driver( UNICODE_STRING *name, PDRIVER_INITIALIZE init,
++                               SERVICE_STATUS_HANDLE service, DWORD service_type )
+ {
+-    struct wine_driver *driver;
++    struct wine_driver *driver, *existing;
+     const WCHAR *key_name;
+     NTSTATUS status;
+     unsigned int i;
+ 
+     TRACE("(%s, %p)\n", debugstr_us(name), init);
+ 
++    if (!name || !name->Buffer || !name->Length || name->Length % sizeof(WCHAR) || !init)
++        return STATUS_INVALID_PARAMETER;
+     if (!(driver = alloc_kernel_object( IoDriverObjectType, NULL, sizeof(*driver), 1 )))
+         return STATUS_NO_MEMORY;
+ 
+@@ -1913,23 +1997,58 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
+     driver->driver_obj.DriverInit      = init;
+     driver->driver_obj.DriverExtension = &driver->driver_extension;
+     driver->driver_extension.DriverObject   = &driver->driver_obj;
+-    build_driver_keypath( driver->driver_obj.DriverName.Buffer, &driver->registry_path );
++    if (!build_driver_keypath( driver->driver_obj.DriverName.Buffer, &driver->registry_path ))
++    {
++        ObDereferenceObject( driver );
++        return STATUS_NO_MEMORY;
++    }
+     if ((key_name = wcsrchr( driver->registry_path.Buffer, '\\' ))) key_name++;
+     else key_name = driver->registry_path.Buffer;
+-    RtlCreateUnicodeString( &driver->driver_extension.ServiceKeyName, key_name );
++    if (!RtlCreateUnicodeString( &driver->driver_extension.ServiceKeyName, key_name ))
++    {
++        ObDereferenceObject( driver );
++        return STATUS_NO_MEMORY;
++    }
+     for (i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; i++)
+         driver->driver_obj.MajorFunction[i] = unhandled_irp;
+     list_init( &driver->root_pnp_devices );
++    driver->init_thread = GetCurrentThreadId();
++    driver->service_handle = service;
++    driver->service_type = service_type;
+ 
++    /* Reserve the name before notifying the SCM or calling any driver code.
++     * A losing caller must not run DriverEntry or stop the winning service. */
+     EnterCriticalSection( &drivers_cs );
+-    if (wine_rb_put( &wine_drivers, &driver->driver_obj.DriverName, &driver->entry ))
+-        ERR( "failed to insert driver %s in tree\n", debugstr_us(name) );
++    if (drivers_stopping) status = STATUS_SHUTDOWN_IN_PROGRESS;
++    else if (wine_rb_put( &wine_drivers, &driver->driver_obj.DriverName, &driver->entry ))
++    {
++        status = STATUS_OBJECT_NAME_COLLISION;
++        if (service)
++        {
++            existing = find_driver( &driver->driver_obj.DriverName );
++            if (existing->unloading || (existing->init_thread && existing->init_thread != driver->init_thread))
++                status = STATUS_DEVICE_BUSY;
++            else if (existing->service_handle)
++                status = STATUS_IMAGE_ALREADY_LOADED;
++        }
++    }
+     LeaveCriticalSection( &drivers_cs );
++    if (status)
++    {
++        ObDereferenceObject( driver );
++        return status;
++    }
+ 
+-    status = driver->driver_obj.DriverInit( &driver->driver_obj, &driver->registry_path );
++    if (service) set_service_status( driver, SERVICE_START_PENDING, 0 );
++    status = init( &driver->driver_obj, &driver->registry_path );
+     if (status)
+     {
+-        IoDeleteDriver( &driver->driver_obj );
++        if (service)
++        {
++            WARN( "Failed to initialize %s, status %#lx.\n", debugstr_us(name), status );
++            set_service_status( driver, SERVICE_STOPPED, 0 );
++        }
++        unregister_driver( driver, TRUE );
+         return status;
+     }
+ 
+@@ -1939,10 +2058,29 @@ NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
+         driver->driver_obj.MajorFunction[i] = unhandled_irp;
+     }
+ 
++    if (service)
++    {
++        /* PnP may request this driver again on the initializing thread. */
++        enumerate_root_devices( driver );
++        set_service_status( driver, SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN );
++    }
++    EnterCriticalSection( &drivers_cs );
++    driver->init_thread = 0;
++    if (drivers_stopping) WakeConditionVariable( &drivers_cv );
++    LeaveCriticalSection( &drivers_cs );
+     return STATUS_SUCCESS;
+ }
+ 
+ 
++/***********************************************************************
++ *           IoCreateDriver   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoCreateDriver( UNICODE_STRING *name, PDRIVER_INITIALIZE init )
++{
++    return create_driver( name, init, 0, 0 );
++}
++
++
+ /***********************************************************************
+  *           IoDeleteDriver   (NTOSKRNL.EXE.@)
+  */
+@@ -1950,11 +2088,7 @@ void WINAPI IoDeleteDriver( DRIVER_OBJECT *driver_object )
+ {
+     TRACE( "(%p)\n", driver_object );
+ 
+-    EnterCriticalSection( &drivers_cs );
+-    wine_rb_remove_key( &wine_drivers, &driver_object->DriverName );
+-    LeaveCriticalSection( &drivers_cs );
+-
+-    ObDereferenceObject( driver_object );
++    unregister_driver( CONTAINING_RECORD( driver_object, struct wine_driver, driver_obj ), FALSE );
+ }
+ 
+ 
+@@ -4010,7 +4144,7 @@ NTSTATUS WINAPI ObReferenceObjectByName( UNICODE_STRING *ObjectName,
+                                          void **Object)
+ {
+     struct wine_driver *driver;
+-    struct wine_rb_entry *entry;
++    NTSTATUS status = STATUS_SUCCESS;
+ 
+     TRACE("mostly-stub:%s %li %p %li %p %i %p %p\n", debugstr_us(ObjectName),
+         Attributes, AccessState, DesiredAccess, ObjectType, AccessMode,
+@@ -4027,18 +4161,16 @@ NTSTATUS WINAPI ObReferenceObjectByName( UNICODE_STRING *ObjectName,
+         return STATUS_NOT_IMPLEMENTED;
+     }
+ 
+-    EnterCriticalSection(&drivers_cs);
+-    entry = wine_rb_get(&wine_drivers, ObjectName);
+-    LeaveCriticalSection(&drivers_cs);
+-    if (!entry)
+-    {
+-        FIXME("Object (%s) not found, may not be tracked.\n", debugstr_us(ObjectName));
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-
+-    driver = WINE_RB_ENTRY_VALUE(entry, struct wine_driver, entry);
+-    ObReferenceObject( *Object = &driver->driver_obj );
+-    return STATUS_SUCCESS;
++    if (!Object) return STATUS_INVALID_PARAMETER;
++    *Object = NULL;
++    if (!ObjectName || !ObjectName->Buffer || ObjectName->Length % sizeof(WCHAR)) return STATUS_INVALID_PARAMETER;
++    EnterCriticalSection( &drivers_cs );
++    if (!(driver = find_driver( ObjectName ))) status = STATUS_NOT_IMPLEMENTED;
++    else if (driver->unloading) status = STATUS_DELETE_PENDING;
++    else if (driver->init_thread && driver->init_thread != GetCurrentThreadId()) status = STATUS_DEVICE_BUSY;
++    else ObReferenceObject( *Object = &driver->driver_obj );
++    LeaveCriticalSection( &drivers_cs );
++    return status;
+ }
+ 
+ 
+@@ -4903,7 +5035,7 @@ NTSTATUS WINAPI IoAttachDevice(DEVICE_OBJECT *source, UNICODE_STRING *target, DE
+ }
+ 
+ 
+-static NTSTATUS open_driver( const UNICODE_STRING *service_name, SC_HANDLE *service )
++static NTSTATUS open_driver( const UNICODE_STRING *service_name, SC_HANDLE *service, DWORD *type )
+ {
+     QUERY_SERVICE_CONFIGW *service_config = NULL;
+     SC_HANDLE manager_handle;
+@@ -4965,6 +5097,7 @@ static NTSTATUS open_driver( const UNICODE_STRING *service_name, SC_HANDLE *serv
+     }
+ 
+     TRACE( "opened service for driver %s\n", debugstr_us(service_name) );
++    *type = service_config->dwServiceType;
+     RtlFreeHeap( GetProcessHeap(), 0, service_config );
+     return STATUS_SUCCESS;
+ 
+@@ -5351,54 +5484,23 @@ NTSTATUS WINAPI ZwSetValueKey( HANDLE key, const UNICODE_STRING *name, ULONG ind
+  */
+ NTSTATUS WINAPI ZwLoadDriver( const UNICODE_STRING *service_name )
+ {
+-    SERVICE_STATUS_HANDLE service_handle;
+-    struct wine_rb_entry *entry;
+-    struct wine_driver *driver;
++    SC_HANDLE service;
+     UNICODE_STRING drv_name;
++    DWORD service_type;
+     NTSTATUS status;
+ 
+     TRACE( "(%s)\n", debugstr_us(service_name) );
+ 
+-    if ((status = open_driver( service_name, (SC_HANDLE *)&service_handle )) != STATUS_SUCCESS)
+-        return status;
+-
++    if ((status = open_driver( service_name, &service, &service_type ))) return status;
+     if (!get_drv_name( &drv_name, service_name ))
+     {
+-        CloseServiceHandle( (void *)service_handle );
++        CloseServiceHandle( service );
+         return STATUS_NO_MEMORY;
+     }
+ 
+-    if (wine_rb_get( &wine_drivers, &drv_name ))
+-    {
+-        TRACE( "driver %s already loaded\n", debugstr_us(&drv_name) );
+-        RtlFreeUnicodeString( &drv_name );
+-        CloseServiceHandle( (void *)service_handle );
+-        return STATUS_IMAGE_ALREADY_LOADED;
+-    }
+-
+-    set_service_status( service_handle, SERVICE_START_PENDING, 0 );
+-
+-    status = IoCreateDriver( &drv_name, init_driver );
+-    entry = wine_rb_get( &wine_drivers, &drv_name );
++    status = create_driver( &drv_name, init_driver, (SERVICE_STATUS_HANDLE)service, service_type );
+     RtlFreeUnicodeString( &drv_name );
+-    if (status != STATUS_SUCCESS)
+-    {
+-        ERR( "failed to create driver %s: %08lx\n", debugstr_us(service_name), status );
+-        goto error;
+-    }
+-
+-    driver = WINE_RB_ENTRY_VALUE( entry, struct wine_driver, entry );
+-    driver->service_handle = service_handle;
+-
+-    wine_enumerate_root_devices( service_name->Buffer + wcslen( servicesW ) );
+-
+-    set_service_status( service_handle, SERVICE_RUNNING,
+-                        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN );
+-    return STATUS_SUCCESS;
+-
+-error:
+-    set_service_status( service_handle, SERVICE_STOPPED, 0 );
+-    CloseServiceHandle( (void *)service_handle );
++    if (status) CloseServiceHandle( service );
+     return status;
+ }
+ 
+@@ -5407,9 +5509,9 @@ error:
+  */
+ NTSTATUS WINAPI ZwUnloadDriver( const UNICODE_STRING *service_name )
+ {
+-    struct wine_rb_entry *entry;
+     struct wine_driver *driver;
+     UNICODE_STRING drv_name;
++    NTSTATUS status = STATUS_SUCCESS;
+ 
+     TRACE( "(%s)\n", debugstr_us(service_name) );
+ 
+@@ -5417,32 +5519,18 @@ NTSTATUS WINAPI ZwUnloadDriver( const UNICODE_STRING *service_name )
+         return STATUS_NO_MEMORY;
+ 
+     EnterCriticalSection( &drivers_cs );
+-    entry = wine_rb_get( &wine_drivers, &drv_name );
+-    RtlFreeUnicodeString( &drv_name );
+-    if (!entry)
+-    {
+-        LeaveCriticalSection( &drivers_cs );
+-        ERR( "failed to locate driver %s\n", debugstr_us(service_name) );
+-        return STATUS_OBJECT_NAME_NOT_FOUND;
+-    }
+-    driver = WINE_RB_ENTRY_VALUE( entry, struct wine_driver, entry );
+-
+-    if (!driver->service_handle || !driver->driver_obj.DriverUnload || !list_empty( &driver->root_pnp_devices ))
+-    {
+-        LeaveCriticalSection( &drivers_cs );
+-        return STATUS_INVALID_DEVICE_REQUEST;
+-    }
+-    if (driver->unloading || driver->open_files)
+-    {
+-        LeaveCriticalSection( &drivers_cs );
+-        return STATUS_DEVICE_BUSY;
+-    }
+-    driver->unloading = TRUE;
++    if (drivers_stopping) status = STATUS_SHUTDOWN_IN_PROGRESS;
++    else if (!(driver = find_driver( &drv_name ))) status = STATUS_OBJECT_NAME_NOT_FOUND;
++    else if (driver_busy( driver )) status = STATUS_DEVICE_BUSY;
++    else if (!driver->service_handle || !driver->driver_obj.DriverUnload || !list_empty( &driver->root_pnp_devices ))
++        status = STATUS_INVALID_DEVICE_REQUEST;
++    else if (driver->open_files) status = STATUS_DEVICE_BUSY;
++    else driver->unloading = TRUE;
+     LeaveCriticalSection( &drivers_cs );
++    RtlFreeUnicodeString( &drv_name );
+ 
+-    unload_driver( entry, NULL );
+-
+-    return STATUS_SUCCESS;
++    if (!status) unload_driver( driver );
++    return status;
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 44ed6b6..5d38ac1 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -102,9 +102,13 @@ struct wine_driver
+     DRIVER_EXTENSION driver_extension;
+     UNICODE_STRING registry_path;
+     SERVICE_STATUS_HANDLE service_handle;
++    DWORD service_type;
+     unsigned int open_files;
++    DWORD init_thread;
++    BOOL enumerating;
+     BOOL unloading;
+     struct wine_rb_entry entry;
++    struct list shutdown_entry;
+     struct list root_pnp_devices;
+ };
+ 
+@@ -116,7 +120,7 @@ void pnp_manager_stop(void);
+ 
+ void CDECL wine_enumerate_root_devices( const WCHAR *driver_name );
+ 
+-struct wine_driver *get_driver( const WCHAR *name );
++void enumerate_root_devices( struct wine_driver *driver );
+ 
+ static const WCHAR servicesW[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
+ 
+diff --git a/dlls/ntoskrnl.exe/pnp.c b/dlls/ntoskrnl.exe/pnp.c
+index e0372a0..b031170 100644
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -1821,18 +1821,18 @@ void pnp_manager_stop_driver( struct wine_driver *driver )
+ 
+ void pnp_manager_stop(void)
+ {
+-    IoDeleteDriver( pnp_manager );
++    if (pnp_manager) IoDeleteDriver( pnp_manager );
+     RpcBindingFree( &plugplay_binding_handle );
+ }
+ 
+-void CDECL wine_enumerate_root_devices( const WCHAR *driver_name )
++void enumerate_root_devices( struct wine_driver *driver )
+ {
+     static const WCHAR root_container_id[] = L"{00000000-0000-0000-FFFF-FFFFFFFFFFFF}";
++    const WCHAR *driver_name = driver->driver_extension.ServiceKeyName.Buffer;
+     WCHAR buffer[MAX_SERVICE_NAME + ARRAY_SIZE(L"\\Driver\\")], id[MAX_DEVICE_ID_LEN];
+     SP_DEVINFO_DATA sp_device = {sizeof(sp_device)};
+     struct list new_list = LIST_INIT(new_list);
+     struct root_pnp_device *pnp_device, *next;
+-    struct wine_driver *driver;
+     DEVICE_OBJECT *device;
+     NTSTATUS status;
+     unsigned int i;
+@@ -1840,8 +1840,6 @@ void CDECL wine_enumerate_root_devices( const WCHAR *driver_name )
+ 
+     TRACE("Searching for new root-enumerated devices for driver %s.\n", debugstr_w(driver_name));
+ 
+-    driver = get_driver( driver_name );
+-
+     set = SetupDiGetClassDevsW( NULL, L"ROOT", NULL, DIGCF_ALLCLASSES );
+     if (set == INVALID_HANDLE_VALUE)
+     {
+diff --git a/dlls/sechost/service.c b/dlls/sechost/service.c
+index f05fd2d..d53e9e3 100644
+--- a/dlls/sechost/service.c
++++ b/dlls/sechost/service.c
+@@ -1510,7 +1510,10 @@ BOOL WINAPI DECLSPEC_HOTPATCH SetServiceStatus( SERVICE_STATUS_HANDLE service, S
+     if (!set_error( err ))
+         return FALSE;
+ 
+-    if (status->dwCurrentState == SERVICE_STOPPED)
++    /* A driver hosted by winedevice has no dispatcher thread of its own.
++     * Its worker may be reporting STOPPED while the dispatcher is waiting
++     * for that worker inside a forwarded driver control. */
++    if (status->dwCurrentState == SERVICE_STOPPED && !(status->dwServiceType & SERVICE_DRIVER))
+     {
+         unsigned int i, count = 0;
+         EnterCriticalSection( &service_cs );

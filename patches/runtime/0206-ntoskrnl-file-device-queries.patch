@@ -1,0 +1,96 @@
+Subject: [PATCH] ntoskrnl: Resolve the device stack associated with a file.
+
+Follow the volume parameter block retained by the file before consulting
+the underlying device. Do not redirect a direct storage open to the mounted
+volume. Return borrowed pointers for both queries, and take a reference on
+the selected stack when issuing an information IRP. No synthetic volumes.
+
+FineWine implementation. See the WDK IoGetRelatedDeviceObject documentation
+and the IoGetBaseFileSystemDeviceObject signature in ntifs.h. Exercise both
+stacks and a retained VPB in tests/runtime/driver-stack.c.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index cdd8d82..631acb8 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -2126,19 +2126,35 @@ NTSTATUS FASTCALL IofCallDriver( DEVICE_OBJECT *device, IRP *irp )
+ 
+ 
+ /***********************************************************************
+- *           IoGetRelatedDeviceObject    (NTOSKRNL.EXE.@)
++ *           IoGetBaseFileSystemDeviceObject   (NTOSKRNL.EXE.@)
+  */
+-PDEVICE_OBJECT WINAPI IoGetRelatedDeviceObject( PFILE_OBJECT obj )
++DEVICE_OBJECT * WINAPI IoGetBaseFileSystemDeviceObject( FILE_OBJECT *file )
+ {
+-    FIXME( "stub: %p\n", obj );
+-    return NULL;
++    DEVICE_OBJECT *device;
++
++    if (!file) return NULL;
++    device = file->DeviceObject;
++
++    /* The file can still refer to an earlier volume after a remount. A
++     * direct storage open must not follow the device's current volume. */
++    if (file->Vpb && file->Vpb->DeviceObject) return file->Vpb->DeviceObject;
++    if (device && !(file->Flags & FO_DIRECT_DEVICE_OPEN) && device->Vpb && device->Vpb->DeviceObject)
++        return device->Vpb->DeviceObject;
++    return device;
+ }
+ 
+-/* Called by ACE-CORE's ARM64 drivers. These fail cleanly, because a spec stub aborts the driver host. */
+-PDEVICE_OBJECT WINAPI IoGetBaseFileSystemDeviceObject( FILE_OBJECT *file )
++/***********************************************************************
++ *           IoGetRelatedDeviceObject    (NTOSKRNL.EXE.@)
++ */
++DEVICE_OBJECT * WINAPI IoGetRelatedDeviceObject( FILE_OBJECT *file )
+ {
+-    FIXME( "%p: stub\n", file );
+-    return NULL;
++    DEVICE_OBJECT *device = IoGetBaseFileSystemDeviceObject( file );
++
++    if (!device) return NULL;
++    EnterCriticalSection( &device_stack_cs );
++    device = IoGetAttachedDevice( device );
++    LeaveCriticalSection( &device_stack_cs );
++    return device;  /* borrowed, unlike IoGetAttachedDeviceReference */
+ }
+ 
+ /***********************************************************************
+@@ -2194,8 +2210,9 @@ NTSTATUS WINAPI IoQueryFileInformation( FILE_OBJECT *file, FILE_INFORMATION_CLAS
+ 
+         /* A device file must be queried directly, not via a server request
+          * back into the same driver host. Hold the target across completion. */
+-        if (!file->DeviceObject->DeviceObjectExtension) return STATUS_INVALID_DEVICE_REQUEST;
+-        device = IoGetAttachedDeviceReference( file->DeviceObject );
++        device = IoGetBaseFileSystemDeviceObject( file );
++        if (!device->DeviceObjectExtension) return STATUS_INVALID_DEVICE_REQUEST;
++        device = IoGetAttachedDeviceReference( device );
+         if (!(irp = IoAllocateIrp( device->StackSize, FALSE )))
+         {
+             ObDereferenceObject( device );
+diff --git a/include/ddk/ntifs.h b/include/ddk/ntifs.h
+index 8436573..1680731 100644
+--- a/include/ddk/ntifs.h
++++ b/include/ddk/ntifs.h
+@@ -223,6 +223,7 @@ typedef struct _REPARSE_GUID_DATA_BUFFER
+ NTSTATUS WINAPI FsRtlGetFileSize(PFILE_OBJECT, PLARGE_INTEGER);
+ BOOLEAN WINAPI FsRtlIsNameInExpression(PUNICODE_STRING, PUNICODE_STRING, BOOLEAN, PWCH);
+ DEVICE_OBJECT * WINAPI IoGetAttachedDevice(DEVICE_OBJECT*);
++PDEVICE_OBJECT WINAPI IoGetBaseFileSystemDeviceObject(PFILE_OBJECT);
+ PEPROCESS WINAPI IoGetRequestorProcess(IRP*);
+ ULONG WINAPI IoGetRequestorProcessId(IRP*);
+ NTSTATUS WINAPI IoQueryFileInformation(PFILE_OBJECT,FILE_INFORMATION_CLASS,ULONG,PVOID,PULONG);
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index 685d8dc..0809ebc 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -282,6 +282,8 @@ typedef struct _KGUARDED_MUTEX
+      };
+ } KGUARDED_MUTEX, *PKGUARDED_MUTEX;
+ 
++#define FO_DIRECT_DEVICE_OPEN             0x00000800
++#define VPB_MOUNTED                       0x0001
+ #define MAXIMUM_VOLUME_LABEL_LENGTH       (32 * sizeof(WCHAR))
+ 
+ typedef struct _VPB {

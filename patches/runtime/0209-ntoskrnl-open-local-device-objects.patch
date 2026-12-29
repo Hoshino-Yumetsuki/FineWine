@@ -1,0 +1,479 @@
+Subject: [PATCH] ntoskrnl, server: Open named devices in the calling driver host.
+
+IoGetDeviceObjectPointer returned a static device and no file without ever
+calling the target. A synchronous NtOpenFile from a dispatch routine would
+queue CREATE to the same request thread that is waiting for the result.
+
+Resolve the name and check access in the server. Give the owning manager
+an independent CREATE completion handle without replacing its current
+request. Dispatch directly, wait for pending completion, and hold a file
+reference before closing the temporary handle. Retain the base device and
+the selected stack top through the file lifetime. Do not return a pointer
+into another host or treat a deleted device as a successful open.
+
+FineWine implementation. Regenerate standalone protocol 997 and rebuild
+both server and clients. Tests: tests/runtime/driver-checks.sh with
+driver-pointer.c. Volume mounting and filesystem reparses are unsupported.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 09365c7..e639b25 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -112,6 +112,7 @@ struct wine_file
+ {
+     FILE_OBJECT file;
+     DEVICE_OBJECT *device;
++    DEVICE_OBJECT *target;  /* referenced stack top for a local open */
+     LONG refs;
+ };
+ 
+@@ -565,21 +566,45 @@ static void *create_file_object( HANDLE handle )
+ DECLARE_CRITICAL_SECTION(irp_completion_cs);
+ static struct list pending_irps = LIST_INIT(pending_irps);
+ 
+-static void release_file_object( struct wine_file *file )
++/* A device reference alone does not prevent ZwUnloadDriver from unmapping
++ * its dispatch routines. Serialize admission with unload and deletion. */
++static NTSTATUS reference_file_device( DEVICE_OBJECT *device )
+ {
+-    DEVICE_OBJECT *device = file->device;
++    struct wine_driver *driver;
++    NTSTATUS status = STATUS_DELETE_PENDING;
+ 
+-    if (InterlockedDecrement( &file->refs )) return;
+-    if (device)
++    EnterCriticalSection( &drivers_cs );
++    if (!CONTAINING_RECORD( device, struct wine_device, device_obj )->deleted)
+     {
+-        struct wine_driver *driver = CONTAINING_RECORD( device->DriverObject, struct wine_driver, driver_obj );
+-
+-        EnterCriticalSection( &drivers_cs );
+-        --driver->open_files;
+-        LeaveCriticalSection( &drivers_cs );
+-        ObDereferenceObject( driver );
+-        ObDereferenceObject( device );
++        driver = CONTAINING_RECORD( device->DriverObject, struct wine_driver, driver_obj );
++        if (!driver->unloading)
++        {
++            ++driver->open_files;
++            ObReferenceObject( driver );
++            ObReferenceObject( device );
++            status = STATUS_SUCCESS;
++        }
+     }
++    LeaveCriticalSection( &drivers_cs );
++    return status;
++}
++
++static void dereference_file_device( DEVICE_OBJECT *device )
++{
++    struct wine_driver *driver = CONTAINING_RECORD( device->DriverObject, struct wine_driver, driver_obj );
++
++    EnterCriticalSection( &drivers_cs );
++    --driver->open_files;
++    LeaveCriticalSection( &drivers_cs );
++    ObDereferenceObject( driver );
++    ObDereferenceObject( device );
++}
++
++static void release_file_object( struct wine_file *file )
++{
++    if (InterlockedDecrement( &file->refs )) return;
++    if (file->target) dereference_file_device( file->target );
++    if (file->device) dereference_file_device( file->device );
+     free_kernel_object( file );
+ }
+ 
+@@ -723,41 +748,34 @@ static NTSTATUS dispatch_irp( DEVICE_OBJECT *device, IRP *irp, struct dispatch_c
+     return status;
+ }
+ 
+-/* process a create request for a given file */
+-static NTSTATUS dispatch_create( struct dispatch_context *context )
++/* Both queued and local CREATEs retain the base device through final CLOSE. */
++static NTSTATUS open_device_file( struct wine_device *base, HANDLE handle, FILE_OBJECT **ret )
+ {
+-    IRP *irp;
+-    IO_STACK_LOCATION *irpsp;
+-    FILE_OBJECT *file;
+     struct wine_file *open;
+-    struct wine_driver *driver;
+-    struct wine_device *base = wine_server_get_ptr( context->params.create.device );
+-    HANDLE handle = wine_server_ptr_handle( context->params.create.file );
+-    DEVICE_OBJECT *device;
++    NTSTATUS status;
+ 
+     if (!base) return STATUS_INVALID_HANDLE;
+-    device = &base->device_obj;
+     if (!(open = create_file_object( handle ))) return STATUS_NO_MEMORY;
+-    file = &open->file;
+-    TRACE( "device %p -> file %p\n", device, file );
+-
+-    /* Stop must not unmap the dispatch routine while a file can still
+-     * receive IRPs. Do not hold drivers_cs across a driver callback. */
+-    EnterCriticalSection( &drivers_cs );
+-    driver = CONTAINING_RECORD( device->DriverObject, struct wine_driver, driver_obj );
+-    if (base->deleted || driver->unloading)
+-    {
+-        LeaveCriticalSection( &drivers_cs );
+-        return STATUS_DELETE_PENDING;
+-    }
+-    ++driver->open_files;
+-    ObReferenceObject( driver );
+-    ObReferenceObject( device );
+-    open->device = file->DeviceObject = device;
+-    LeaveCriticalSection( &drivers_cs );
++    if ((status = reference_file_device( &base->device_obj ))) return status;
++    open->device = open->file.DeviceObject = &base->device_obj;
++    TRACE( "device %p -> file %p\n", base, open );
++    *ret = &open->file;
++    return STATUS_SUCCESS;
++}
+ 
+-    device = IoGetAttachedDevice( device );
++/* process a create request for a given file */
++static NTSTATUS dispatch_create( struct dispatch_context *context )
++{
++    struct wine_device *base = wine_server_get_ptr( context->params.create.device );
++    HANDLE handle = wine_server_ptr_handle( context->params.create.file );
++    IO_STACK_LOCATION *irpsp;
++    DEVICE_OBJECT *device;
++    FILE_OBJECT *file;
++    NTSTATUS status;
++    IRP *irp;
+ 
++    if ((status = open_device_file( base, handle, &file ))) return status;
++    device = IoGetAttachedDevice( file->DeviceObject );
+     if (!(irp = IoAllocateIrp( device->StackSize, FALSE ))) return STATUS_NO_MEMORY;
+ 
+     irpsp = IoGetNextIrpStackLocation( irp );
+@@ -1677,7 +1695,6 @@ DEVICE_OBJECT * WINAPI IoGetDeviceAttachmentBaseRef( DEVICE_OBJECT *device )
+     EnterCriticalSection( &device_stack_cs );
+     while ((extension = device->DeviceObjectExtension) && extension->AttachedTo)
+         device = extension->AttachedTo;
+-    /* The IoGetDeviceObjectPointer placeholder has no object header. */
+     if (extension) ObReferenceObject( device );
+     else device = NULL;
+     LeaveCriticalSection( &device_stack_cs );
+@@ -2157,22 +2174,154 @@ NTSTATUS WINAPI IoGetDeviceInterfaces( const GUID *InterfaceClassGuid,
+ }
+ 
+ 
++static void wait_for_irp( KEVENT *event )
++{
++    /* The first waiter creates a host handle. If that fails, keep the
++     * caller's stack alive until completion. KeResetEvent serializes with
++     * KeSetEvent under sync_cs. */
++    if (KeWaitForSingleObject( event, Executive, KernelMode, FALSE, NULL ) != STATUS_SUCCESS)
++        while (!KeResetEvent( event )) Sleep( 1 );
++}
++
++static NTSTATUS WINAPI local_create_completion( DEVICE_OBJECT *device, IRP *irp, void *context )
++{
++    KeSetEvent( context, IO_NO_INCREMENT, FALSE );
++    return STATUS_MORE_PROCESSING_REQUIRED;  /* the opener owns the IRP */
++}
++
++static NTSTATUS create_local_file( FILE_OBJECT *file, ACCESS_MASK access, ACCESS_MASK granted )
++{
++    IO_SECURITY_CONTEXT security = {0};
++    ACCESS_STATE state = {0};
++    IO_STACK_LOCATION *stack;
++    DEVICE_OBJECT *device;
++    NTSTATUS status;
++    KEVENT event;
++    IRP *irp;
++
++    /* Volume mounting and filesystem opens need a different CREATE path. */
++    if (file->DeviceObject->Vpb) return STATUS_NOT_SUPPORTED;
++    /* Keep the selected top and its driver alive for the borrowed pointer,
++     * even if it belongs to another driver in this host. */
++    device = IoGetAttachedDeviceReference( file->DeviceObject );
++    if (device != file->DeviceObject)
++    {
++        status = reference_file_device( device );
++        ObDereferenceObject( device );
++        if (status) return status;
++        CONTAINING_RECORD( file, struct wine_file, file )->target = device;
++    }
++    else ObDereferenceObject( device );
++    if (!(irp = IoAllocateIrp( device->StackSize, FALSE ))) return STATUS_INSUFFICIENT_RESOURCES;
++
++    file->ReadAccess = !!(granted & (FILE_READ_DATA | FILE_EXECUTE));
++    file->WriteAccess = !!(granted & (FILE_WRITE_DATA | FILE_APPEND_DATA));
++    file->DeleteAccess = !!(granted & DELETE);
++    state.OriginalDesiredAccess = access;
++    state.PreviouslyGrantedAccess = granted;
++    security.AccessState = &state;
++    security.DesiredAccess = granted;
++    security.FullCreateOptions = FILE_NON_DIRECTORY_FILE;
++
++    KeInitializeEvent( &event, NotificationEvent, FALSE );
++    irp->RequestorMode = KernelMode;
++    irp->Flags = IRP_CREATE_OPERATION | IRP_SYNCHRONOUS_API;
++    IoSetCompletionRoutine( irp, local_create_completion, &event, TRUE, TRUE, TRUE );
++    irp->Tail.Overlay.Thread = (PETHREAD)KeGetCurrentThread();
++    irp->Tail.Overlay.OriginalFileObject = file;
++    stack = IoGetNextIrpStackLocation( irp );
++    stack->MajorFunction = IRP_MJ_CREATE;
++    stack->FileObject = file;
++    stack->Parameters.Create.SecurityContext = &security;
++    stack->Parameters.Create.Options = (FILE_OPEN << 24) | security.FullCreateOptions;
++
++    status = IoCallDriver( device, irp );
++    if (status == STATUS_PENDING)
++    {
++        wait_for_irp( &event );
++        status = irp->IoStatus.Status;
++    }
++    else if (KeResetEvent( &event )) status = irp->IoStatus.Status;
++    else
++    {
++        ERR( "CREATE returned %#lx without completing the IRP\n", status );
++        if (status >= 0) status = STATUS_INVALID_DEVICE_STATE;
++    }
++    IoFreeIrp( irp );
++    if (status == STATUS_REPARSE) return STATUS_REPARSE_POINT_NOT_RESOLVED;
++    if (status == STATUS_PENDING) return STATUS_INVALID_DEVICE_STATE;
++    return status;
++}
++
+ /***********************************************************************
+  *           IoGetDeviceObjectPointer   (NTOSKRNL.EXE.@)
+  */
+-NTSTATUS  WINAPI IoGetDeviceObjectPointer( UNICODE_STRING *name, ACCESS_MASK access, PFILE_OBJECT *file, PDEVICE_OBJECT *device )
++NTSTATUS WINAPI IoGetDeviceObjectPointer( UNICODE_STRING *name, ACCESS_MASK access,
++                                          FILE_OBJECT **file, DEVICE_OBJECT **device )
+ {
+-    static DEVICE_OBJECT stub_device;
+-    static DRIVER_OBJECT stub_driver;
++    struct wine_device *base;
++    obj_handle_t completion;
++    FILE_OBJECT *open = NULL;
++    DEVICE_OBJECT *target;
++    NTSTATUS status, ret;
++    ACCESS_MASK granted;
++    HANDLE handle;
+ 
+-    FIXME( "stub: %s %lx %p %p\n", debugstr_us(name), access, file, device );
++    if (file) *file = NULL;
++    if (device) *device = NULL;
++    if (!file || !device || !name || !name->Buffer || !name->Length ||
++        name->Length % sizeof(WCHAR) || name->Length > name->MaximumLength) return STATUS_INVALID_PARAMETER;
++    TRACE( "%s %#lx %p %p\n", debugstr_us(name), access, file, device );
+ 
+-    stub_device.StackSize = 0x80; /* minimum value to appease SecuROM 5.x */
+-    stub_device.DriverObject = &stub_driver;
++    /* NtOpenFile would queue CREATE back to the thread servicing this IRP.
++     * The temporary handle keeps both server objects alive during dispatch. */
++    SERVER_START_REQ( open_kernel_device )
++    {
++        req->manager = wine_server_obj_handle( get_device_manager() );
++        req->access = access;
++        wine_server_add_data( req, name->Buffer, name->Length );
++        status = wine_server_call( req );
++        base = wine_server_get_ptr( reply->device );
++        handle = wine_server_ptr_handle( reply->file );
++        completion = reply->irp;
++        granted = reply->access;
++    }
++    SERVER_END_REQ;
++    if (status) return status;
+ 
+-    *file  = NULL;
+-    *device = &stub_device;
++    if (!(status = open_device_file( base, handle, &open )))
++        status = create_local_file( open, access, granted );
++    SERVER_START_REQ( set_irp_result )
++    {
++        req->handle = completion;
++        req->status = status;
++        ret = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    if (ret) status = ret;
++    if (status < 0)
++    {
++        NtClose( handle );
++        return status;
++    }
+ 
++    /* The last handle triggers CLEANUP. Only the caller's eventual
++     * ObDereferenceObject should allow the corresponding CLOSE. */
++    ObReferenceObject( open );
++    if ((ret = NtClose( handle )))
++    {
++        ObDereferenceObject( open );
++        return ret;
++    }
++    target = CONTAINING_RECORD( open, struct wine_file, file )->target;
++    if (!target) target = &base->device_obj;
++    if (IoGetRelatedDeviceObject( open ) != target)
++    {
++        ObDereferenceObject( open );
++        return STATUS_INVALID_DEVICE_STATE;
++    }
++    *file = open;
++    *device = target;
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -2321,11 +2470,7 @@ NTSTATUS WINAPI IoQueryFileInformation( FILE_OBJECT *file, FILE_INFORMATION_CLAS
+         stack->Parameters.QueryFile.Length = length;
+         if ((status = IoCallDriver( device, irp )) == STATUS_PENDING)
+         {
+-            /* The first waiter creates a host handle. If that fails, keep
+-             * the event, iosb and caller's buffer alive until completion.
+-             * KeResetEvent serializes with KeSetEvent under sync_cs. */
+-            if (KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL ) != STATUS_SUCCESS)
+-                while (!KeResetEvent( &event )) Sleep( 1 );
++            wait_for_irp( &event );
+             status = iosb.Status;
+         }
+         ObDereferenceObject( device );
+diff --git a/server/device.c b/server/device.c
+index 30b8a93..a7e5a63 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -37,6 +37,7 @@
+ #include "handle.h"
+ #include "request.h"
+ #include "process.h"
++#include "security.h"
+ 
+ /* IRP object */
+ 
+@@ -93,6 +94,7 @@ static const struct object_ops device_manager_device_ops =
+ struct device_manager
+ {
+     struct object          obj;            /* object header */
++    struct process        *process;        /* owner of the kernel object pointers */
+     struct fd             *fd;             /* manager file descriptor */
+     struct object         *sync;           /* sync object for wait/signal */
+     struct list            devices;        /* list of devices */
+@@ -415,6 +417,8 @@ static struct object *device_manager_device_open_file( struct object *obj, unsig
+ 
+     if ((manager = alloc_object( &device_manager_ops )))
+     {
++        manager->process      = (struct process *)grab_object( current->process );
++        manager->fd           = NULL;
+         manager->sync         = NULL;
+         manager->current_call = NULL;
+         list_init( &manager->devices );
+@@ -897,7 +901,8 @@ static void device_manager_destroy( struct object *obj )
+     }
+ 
+     if (manager->sync) release_object( manager->sync );
+-    release_object( manager->fd );
++    if (manager->fd) release_object( manager->fd );
++    release_object( manager->process );
+ }
+ 
+ static int device_manager_get_poll_events( struct fd *fd )
+@@ -1000,6 +1005,56 @@ DECL_HANDLER(create_device)
+ }
+ 
+ 
++/* An open made by a driver can run on the request pump itself. Resolve the
++ * name normally, but give its own host the CREATE instead of queueing it
++ * behind the request that needs the result. Never pass a foreign pointer. */
++DECL_HANDLER(open_kernel_device)
++{
++    struct object_params params = { .ops = &device_ops, .name = get_req_unicode_str(), .attr = OBJ_CASE_INSENSITIVE };
++    union irp_params create = { .type = IRP_CALL_CREATE };
++    struct device_manager *manager;
++    struct device_file *file;
++    struct device *device;
++    struct irp_call *irp;
++    unsigned int access;
++    client_ptr_t ptr;
++
++    if (!(manager = (struct device_manager *)get_handle_obj( current->process, req->manager,
++                                                             0, &device_manager_ops ))) return;
++    if (!(device = open_named_object( &params ))) goto done;
++    if (manager->process != current->process || device->manager != manager ||
++        !(ptr = get_kernel_object_ptr( manager, &device->obj )))
++    {
++        set_error( STATUS_NOT_SUPPORTED );
++        goto done;
++    }
++    access = map_obj_access( &device->obj, req->access );
++    if (!check_object_access( NULL, &device->obj, &access )) goto done;
++    if (!(file = (struct device_file *)device_open_file( &device->obj, access, 0, FILE_NON_DIRECTORY_FILE )))
++        goto done;
++    if ((reply->file = alloc_handle( current->process, file, access, 0 )))
++    {
++        if ((irp = create_irp( file, &create, NULL )))
++        {
++            if ((reply->irp = alloc_handle_no_access_check( current->process, irp, 0, 0 )))
++            {
++                /* Transfer the initial reference to the file queue, not to
++                 * manager->current_call. Normal completion or deletion drops it. */
++                list_init( &irp->mgr_entry );
++                list_add_tail( &file->requests, &irp->dev_entry );
++                reply->device = ptr;
++                reply->access = get_handle_access( current->process, reply->file );
++            }
++            else release_object( irp );
++        }
++        if (!reply->irp) close_handle( current->process, reply->file );
++    }
++    release_object( file );
++ done:
++    if (device) release_object( device );
++    release_object( manager );
++}
++
+ /* delete a device */
+ DECL_HANDLER(delete_device)
+ {
+@@ -1128,7 +1183,11 @@ DECL_HANDLER(set_irp_result)
+ 
+     if ((irp = (struct irp_call *)get_handle_obj( current->process, req->handle, 0, &irp_call_ops )))
+     {
+-        set_irp_result( irp, req->status, get_req_data(), get_req_data_size(), req->size );
++        /* A direct CREATE has no client async to receive the deletion status. */
++        if (!irp->file && !irp->iosb && irp->params.type == IRP_CALL_CREATE)
++            set_error( STATUS_FILE_DELETED );
++        else
++            set_irp_result( irp, req->status, get_req_data(), get_req_data_size(), req->size );
+         close_handle( current->process, req->handle );  /* avoid an extra round-trip for close */
+         release_object( irp );
+     }
+diff --git a/server/protocol.def b/server/protocol.def
+index a330da7..53d3a88 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4401,3 +4401,15 @@ struct kernel_module_info
+     unsigned int count;
+     VARARG(modules,bytes);     /* array of kernel_module_info */
+ @END
++
++/* Open a device for CREATE dispatched directly inside its own driver host. */
++@REQ(open_kernel_device)
++    obj_handle_t manager;         /* requesting device manager */
++    unsigned int access;          /* requested file access */
++    VARARG(name,unicode_str);     /* absolute NT object name */
++@REPLY
++    client_ptr_t device;          /* device in this manager only */
++    obj_handle_t file;            /* temporary file handle */
++    obj_handle_t irp;             /* complete with set_irp_result */
++    unsigned int access;          /* mapped, granted file access */
++@END
+diff --git a/tools/make_requests b/tools/make_requests
+index 3646649..b76b58e 100755
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,9 +327,9 @@ sub GET_PROTOCOL_VERSION()
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    # Clean builds apply the MSync (994), driver list (995) and separate
+-    # device cleanup/close protocols together, before the first generation.
+-    return $protocol < 995 ? 995 : $protocol;
++    # Even on a clean build, distinguish direct device opens from the
++    # previous standalone cleanup/close protocol (996).
++    return $protocol < 996 ? 996 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server

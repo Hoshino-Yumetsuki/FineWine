@@ -1,0 +1,375 @@
+services: select an ARM64X winedevice host for AMD64 driver images
+
+A native ARM64 winedevice rejects AMD64 images before DriverEntry. Build
+both personalities as Wine does for msiexec. Inspect SectionImageInformation
+rather than the bitness of the caller or GetBinaryTypeW, which also rejects
+drivers marked as DLLs. Use PROC_THREAD_ATTRIBUTE_MACHINE_TYPE for the
+AMD64 case only, following the Wine MSI custom action server (a1e2ee08).
+Probe the loader's default path for drivers without ImagePath. Prefer a
+matching redirected i386 image for a WoW64 installation. Use the machine's
+system directory to separate 32-bit hosts and keep load-order groups from
+sharing hosts across incompatible machines. Roll back a reservation if the
+shared host's control mutex times out before the start message was sent.
+
+FineWine implementation for Wine 12.0-rc1. Translation still requires FEX.
+Tests: tests/runtime/driver-checks.sh with local ARM64, x64 and i386 drivers.
+
+diff --git a/programs/services/Makefile.in b/programs/services/Makefile.in
+index 743d43a..d75d433 100644
+--- a/programs/services/Makefile.in
++++ b/programs/services/Makefile.in
+@@ -1,5 +1,5 @@
+ MODULE    = services.exe
+-IMPORTS   = rpcrt4 advapi32 userenv setupapi
++IMPORTS   = rpcrt4 advapi32 userenv setupapi kernelbase
+ ENABLE_ARCHS = $(HOST_ARCH)
+ 
+ EXTRADLLFLAGS = -mwindows
+diff --git a/programs/services/services.c b/programs/services/services.c
+index 127332c..ec5f7e6 100644
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -781,8 +781,24 @@ static LPWSTR service_get_pipe_name(void)
+ 
+ static DWORD get_service_binary_path(const struct service_entry *service_entry, WCHAR **path)
+ {
+-    DWORD size = ExpandEnvironmentStringsW(service_entry->config.lpBinaryPathName, NULL, 0);
++    DWORD size;
+ 
++    if (!service_entry->config.lpBinaryPathName &&
++        (service_entry->config.dwServiceType == SERVICE_KERNEL_DRIVER ||
++         service_entry->config.dwServiceType == SERVICE_FILE_SYSTEM_DRIVER))
++    {
++        /* Match load_driver() when there is no ImagePath value. */
++        WCHAR dir[MAX_PATH];
++        UINT len = GetSystemDirectoryW(dir, ARRAY_SIZE(dir));
++
++        if (!len || len >= ARRAY_SIZE(dir)) return ERROR_PATH_NOT_FOUND;
++        size = len + wcslen(service_entry->name) + ARRAY_SIZE(L"\\drivers\\.sys");
++        if (!(*path = malloc(size * sizeof(WCHAR)))) return ERROR_NOT_ENOUGH_SERVER_MEMORY;
++        swprintf(*path, size, L"%s\\drivers\\%s.sys", dir, service_entry->name);
++        return ERROR_SUCCESS;
++    }
++
++    size = ExpandEnvironmentStringsW(service_entry->config.lpBinaryPathName, NULL, 0);
+     *path = malloc(size * sizeof(WCHAR));
+     if (!*path)
+         return ERROR_NOT_ENOUGH_SERVER_MEMORY;
+@@ -823,47 +839,105 @@ static DWORD get_service_binary_path(const struct service_entry *service_entry,
+ static WCHAR *get_windir_path( const WCHAR *path )
+ {
+     WCHAR buffer[MAX_PATH];
+-    int len = GetWindowsDirectoryW( buffer, MAX_PATH );
+-    int len2 = wcslen( path );
+-    WCHAR *ret = malloc( (len + len2 + 2) * sizeof(WCHAR) );
+-    swprintf( ret, len + len2 + 2, L"%s\\%s", buffer, path );
++    UINT len = GetWindowsDirectoryW( buffer, ARRAY_SIZE(buffer) );
++    SIZE_T size = len + wcslen( path ) + 2;
++    WCHAR *ret;
++
++    if (!len || len >= ARRAY_SIZE(buffer) || !(ret = malloc( size * sizeof(WCHAR) ))) return NULL;
++    swprintf( ret, size, L"%s\\%s", buffer, path );
+     return ret;
+ }
+ 
+-static BOOL get_binary_type(WCHAR *path, DWORD *type)
++/* GetBinaryTypeW loses the machine type and rejects drivers marked as DLLs. */
++static USHORT get_image_machine(const WCHAR *path)
+ {
+-    BOOL ret = FALSE;
+-    WCHAR *str = NULL;
++    SECTION_IMAGE_INFORMATION info;
++    HANDLE file, section;
++    NTSTATUS status;
++
++    file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                       NULL, OPEN_EXISTING, 0, NULL);
++    if (file == INVALID_HANDLE_VALUE) return IMAGE_FILE_MACHINE_UNKNOWN;
++    status = NtCreateSection(&section, SECTION_QUERY, NULL, NULL, PAGE_READONLY, SEC_IMAGE, file);
++    CloseHandle(file);
++    if (status) return IMAGE_FILE_MACHINE_UNKNOWN;
++    status = NtQuerySection(section, SectionImageInformation, &info, sizeof(info), NULL);
++    CloseHandle(section);
++    return status ? IMAGE_FILE_MACHINE_UNKNOWN : info.Machine;
++}
+ 
+-    if (!wcsnicmp( path, L"\\SystemRoot\\", 12 ))
++/* A service installed by a WoW64 process may have both a native and a
++ * redirected image. Match the directory boundaries in wow64/get_file_redirect. */
++static BOOL has_wow64_driver(const WCHAR *path, const WCHAR *system_dir)
++{
++    static const WCHAR * const exceptions[] =
+     {
+-        path = str = get_windir_path( path + 12 );
+-    }
+-    else if (RtlDetermineDosPathNameType_U( path ) == RtlPathTypeRelative)
++        L"catroot", L"catroot2", L"driversstore", L"drivers\\etc", L"logfiles", L"spool"
++    };
++    WCHAR dir[MAX_PATH], *redirected;
++    SIZE_T len = wcslen(system_dir), size;
++    unsigned int i;
++    BOOL found;
++
++    if (wcsnicmp(path, system_dir, len) || path[len] != '\\') return FALSE;
++    path += len + 1;
++    for (i = 0; i < ARRAY_SIZE(exceptions); ++i)
+     {
+-        path = str = get_windir_path( path );
++        len = wcslen(exceptions[i]);
++        if (!wcsnicmp(path, exceptions[i], len) && (!path[len] || path[len] == '\\')) return FALSE;
+     }
+-    else if (!wcsncmp( path, L"\\??\\", 4 ))
+-        path = path + 4;
++    len = GetSystemWow64DirectoryW(dir, ARRAY_SIZE(dir));
++    if (!len || len >= ARRAY_SIZE(dir)) return FALSE;
++    size = len + wcslen(path) + 2;
++    if (!(redirected = malloc(size * sizeof(WCHAR)))) return FALSE;
++    swprintf(redirected, size, L"%s\\%s", dir, path);
++    found = get_image_machine(redirected) == IMAGE_FILE_MACHINE_I386;
++    free(redirected);
++    return found;
++}
++
++static USHORT get_driver_machine(const WCHAR *path, const WCHAR *system_dir, BOOL wow64)
++{
++    USHORT machine = IMAGE_FILE_MACHINE_UNKNOWN;
++    WCHAR *str = NULL;
++
++    if (!wcsnicmp(path, L"\\SystemRoot\\", 12)) path = str = get_windir_path(path + 12);
++    else if (RtlDetermineDosPathNameType_U(path) == RtlPathTypeRelative) path = str = get_windir_path(path);
++    else if (!wcsncmp(path, L"\\??\\", 4)) path += 4;
+ 
+-    ret = GetBinaryTypeW(path, type);
++    if (path)
++    {
++        if (wow64 && has_wow64_driver(path, system_dir)) machine = IMAGE_FILE_MACHINE_I386;
++        else machine = get_image_machine(path);
++    }
+     free(str);
+-    return ret;
++    return machine;
+ }
+ 
+-static DWORD get_winedevice_binary_path(struct service_entry *service_entry, WCHAR **path, BOOL *is_wow64)
++static DWORD get_winedevice_binary_path(struct service_entry *service_entry, WCHAR **path,
++                                       BOOL *is_wow64, USHORT *host_machine)
+ {
+     WCHAR system_dir[MAX_PATH];
+-    DWORD type;
++    USHORT machine = IMAGE_FILE_MACHINE_UNKNOWN;
++    UINT len = GetSystemDirectoryW(system_dir, ARRAY_SIZE(system_dir));
+ 
+-    if (!is_win64)
+-        *is_wow64 = FALSE;
+-    else if (get_binary_type(*path, &type))
+-        *is_wow64 = (type == SCS_32BIT_BINARY);
+-    else
+-        *is_wow64 = service_entry->is_wow64;
++    if (!len || len >= ARRAY_SIZE(system_dir)) return ERROR_PATH_NOT_FOUND;
++    if (is_win64) machine = get_driver_machine(*path, system_dir, service_entry->is_wow64);
++    if (is_win64 && service_entry->is_wow64 && machine == IMAGE_FILE_MACHINE_UNKNOWN)
++        machine = IMAGE_FILE_MACHINE_I386;
++
++    *is_wow64 = machine == IMAGE_FILE_MACHINE_I386 || machine == IMAGE_FILE_MACHINE_ARMNT;
++    if (*is_wow64)
++    {
++        /* The directory also distinguishes x86 and ARM32 in the host reuse key. */
++        len = GetSystemWow64Directory2W(system_dir, ARRAY_SIZE(system_dir), machine);
++        if (!len || len >= ARRAY_SIZE(system_dir)) return ERROR_PATH_NOT_FOUND;
++    }
++    *host_machine = 0;
++#ifdef __aarch64__
++    if (machine == IMAGE_FILE_MACHINE_AMD64) *host_machine = machine;
++#endif
+ 
+-    GetSystemDirectoryW(system_dir, MAX_PATH);
+     free(*path);
+     if (!(*path = malloc(wcslen(system_dir) * sizeof(WCHAR) + sizeof(L"\\winedevice.exe"))))
+        return ERROR_NOT_ENOUGH_SERVER_MEMORY;
+@@ -873,7 +947,8 @@ static DWORD get_winedevice_binary_path(struct service_entry *service_entry, WCH
+     return ERROR_SUCCESS;
+ }
+ 
+-static struct process_entry *get_winedevice_process(struct service_entry *service_entry, WCHAR *path, BOOL is_wow64)
++static struct process_entry *get_winedevice_process(struct service_entry *service_entry, WCHAR *path,
++                                                   BOOL is_wow64, USHORT host_machine)
+ {
+     struct service_entry *winedevice_entry;
+ 
+@@ -886,7 +961,7 @@ static struct process_entry *get_winedevice_process(struct service_entry *servic
+             winedevice_entry->status.dwCurrentState != SERVICE_RUNNING) continue;
+         if (!winedevice_entry->process) continue;
+ 
+-        if (winedevice_entry->is_wow64 != is_wow64) continue;
++        if (winedevice_entry->is_wow64 != is_wow64 || winedevice_entry->host_machine != host_machine) continue;
+         if (!winedevice_entry->config.lpBinaryPathName) continue;
+         if (lstrcmpW(winedevice_entry->config.lpBinaryPathName, path)) continue;
+ 
+@@ -900,7 +975,7 @@ static struct process_entry *get_winedevice_process(struct service_entry *servic
+ }
+ 
+ static DWORD add_winedevice_service(const struct service_entry *service, WCHAR *path, BOOL is_wow64,
+-                                    struct service_entry **entry)
++                                    USHORT host_machine, struct service_entry **entry)
+ {
+     static WCHAR name[ARRAY_SIZE(L"Winedevice") + 10]; /* lstrlenW("4294967295") */
+     static DWORD current = 0;
+@@ -918,6 +993,7 @@ static DWORD add_winedevice_service(const struct service_entry *service, WCHAR *
+         return err;
+ 
+     (*entry)->is_wow64                  = is_wow64;
++    (*entry)->host_machine              = host_machine;
+     (*entry)->config.dwServiceType      = SERVICE_WIN32_OWN_PROCESS;
+     (*entry)->config.dwStartType        = SERVICE_DEMAND_START;
+     (*entry)->status.dwServiceType      = (*entry)->config.dwServiceType;
+@@ -943,17 +1019,50 @@ error:
+     return ERROR_NOT_ENOUGH_SERVER_MEMORY;
+ }
+ 
++/* An ARM64X host normally runs as ARM64. For an AMD64 driver request the
++ * ARM64EC side as Wine does for an x64 MSI custom action server. */
++static DWORD start_service_image(WCHAR *path, USHORT machine, STARTUPINFOEXW *si, PROCESS_INFORMATION *pi)
++{
++    DWORD flags = CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, err = ERROR_SUCCESS;
++    SIZE_T size = 0;
++
++    if (machine)
++    {
++        InitializeProcThreadAttributeList(NULL, 1, 0, &size);
++        if (!(si->lpAttributeList = malloc(size))) return ERROR_NOT_ENOUGH_MEMORY;
++        if (!InitializeProcThreadAttributeList(si->lpAttributeList, 1, 0, &size))
++        {
++            err = GetLastError();
++            free(si->lpAttributeList);
++            return err;
++        }
++        if (!UpdateProcThreadAttribute(si->lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_MACHINE_TYPE,
++                                       &machine, sizeof(machine), NULL, NULL))
++            err = GetLastError();
++        si->StartupInfo.cb = sizeof(*si);
++        flags |= EXTENDED_STARTUPINFO_PRESENT;
++    }
++    if (!err && !CreateProcessW(NULL, path, NULL, NULL, FALSE, flags, environment, NULL, &si->StartupInfo, pi))
++        err = GetLastError();
++    if (machine)
++    {
++        DeleteProcThreadAttributeList(si->lpAttributeList);
++        free(si->lpAttributeList);
++    }
++    return err;
++}
++
+ static DWORD service_start_process(struct service_entry *service_entry, struct process_entry **new_process,
+                                    BOOL *shared_process)
+ {
+     struct process_entry *process;
+     PROCESS_INFORMATION pi;
+-    STARTUPINFOW si;
++    STARTUPINFOEXW si = {0};
+     BOOL is_wow64 = FALSE;
++    USHORT host_machine;
+     HANDLE token;
+     WCHAR *path;
+     DWORD err;
+-    BOOL r;
+ 
+     service_lock(service_entry);
+ 
+@@ -983,20 +1092,20 @@ static DWORD service_start_process(struct service_entry *service_entry, struct p
+         struct service_entry *winedevice_entry;
+         WCHAR *group;
+ 
+-        if ((err = get_winedevice_binary_path(service_entry, &path, &is_wow64)))
++        if ((err = get_winedevice_binary_path(service_entry, &path, &is_wow64, &host_machine)))
+         {
+             service_unlock(service_entry);
+             free(path);
+             return err;
+         }
+ 
+-        if ((process = get_winedevice_process(service_entry, path, is_wow64)))
++        if ((process = get_winedevice_process(service_entry, path, is_wow64, host_machine)))
+         {
+             free(path);
+             goto found;
+         }
+ 
+-        err = add_winedevice_service(service_entry, path, is_wow64, &winedevice_entry);
++        err = add_winedevice_service(service_entry, path, is_wow64, host_machine, &winedevice_entry);
+         free(path);
+         if (err != ERROR_SUCCESS)
+         {
+@@ -1038,6 +1147,22 @@ found:
+         err = WaitForSingleObject(process->control_mutex, 30000);
+         if (err != WAIT_OBJECT_0)
+         {
++            /* No start message was sent. Drop only this driver's reservation,
++             * not the process that is still serving the rest of the group. */
++            if (err == WAIT_ABANDONED) ReleaseMutex(process->control_mutex);
++            service_lock(service_entry);
++            if (service_entry->process == process)
++            {
++                service_entry->process = NULL;
++                service_entry->shared_process = FALSE;
++                service_entry->status.dwCurrentState = SERVICE_STOPPED;
++                service_entry->status.dwWin32ExitCode = ERROR_SERVICE_REQUEST_TIMEOUT;
++                process->use_count--;
++                release_process(process);
++                SetEvent(service_entry->status_changed_event);
++                notify_service_state(service_entry);
++            }
++            service_unlock(service_entry);
+             release_process(process);
+             return ERROR_SERVICE_REQUEST_TIMEOUT;
+         }
+@@ -1055,11 +1180,10 @@ found:
+         return err;
+     }
+ 
+-    ZeroMemory(&si, sizeof(STARTUPINFOW));
+-    si.cb = sizeof(STARTUPINFOW);
++    si.StartupInfo.cb = sizeof(STARTUPINFOW);
+     if (!(service_entry->config.dwServiceType & SERVICE_INTERACTIVE_PROCESS))
+     {
+-        si.lpDesktop = (WCHAR *)L"__wineservice_winstation\\Default";
++        si.StartupInfo.lpDesktop = (WCHAR *)L"__wineservice_winstation\\Default";
+     }
+ 
+     if (!environment && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &token))
+@@ -1087,11 +1211,10 @@ found:
+     process->use_count++;
+     service_unlock(service_entry);
+ 
+-    r = CreateProcessW(NULL, path, NULL, NULL, FALSE, CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS, environment, NULL, &si, &pi);
++    err = start_service_image(path, service_entry->host_machine, &si, &pi);
+     free(path);
+-    if (!r)
++    if (err)
+     {
+-        err = GetLastError();
+         process_terminate(process);
+         release_process(process);
+         return err;
+diff --git a/programs/services/services.h b/programs/services/services.h
+index 1d9dbfd..9982e3c 100644
+--- a/programs/services/services.h
++++ b/programs/services/services.h
+@@ -63,6 +63,7 @@ struct service_entry
+     BOOL force_shutdown;
+     BOOL marked_for_delete;
+     BOOL is_wow64;
++    USHORT host_machine;  /* explicit architecture for a generated winedevice service */
+     BOOL delayed_autostart;
+     struct list handles;
+ };
+diff --git a/programs/winedevice/Makefile.in b/programs/winedevice/Makefile.in
+index 622fb1d..696fdc2 100644
+--- a/programs/winedevice/Makefile.in
++++ b/programs/winedevice/Makefile.in
+@@ -1,5 +1,6 @@
+ MODULE    = winedevice.exe
+ IMPORTS   = advapi32 ntoskrnl
++ENABLE_ARCHS = $(PE_ARCHS)
+ 
+ EXTRADLLFLAGS = -mwindows -municode
+ 

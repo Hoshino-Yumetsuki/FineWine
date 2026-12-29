@@ -1,0 +1,484 @@
+ntdll, ntoskrnl: implement generic AVL table operations
+
+A Full insertion needs the same node format and comparison rules as the
+rest of the table. Both Wine 12 and wine-dwproton 635747b5530b leave the
+ordinary operations as stubs. Compile one implementation in each module,
+keeping the Full entry points kernel-only. Use the DDK allocation callbacks
+and transplant nodes on deletion so surviving payload addresses are stable.
+The caller must serialize table access, including Full lookup/insert pairs.
+
+FineWine implementation for Wine 12.0-rc1. Tests: tests/runtime/driver-avl.c
+checks ordering, balance, height, stable addresses and allocation failure.
+
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+index fe71cab..6f0e4fe 100644
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -15,6 +15,7 @@ SOURCES = \
+ 	actctx.c \
+ 	alpc.c \
+ 	atom.c \
++	avl.c \
+ 	crypt.c \
+ 	debugbuffer.c \
+ 	env.c \
+diff --git a/dlls/ntdll/avl.c b/dlls/ntdll/avl.c
+new file mode 100644
+index 0000000..1e8503e
+--- /dev/null
++++ b/dlls/ntdll/avl.c
+@@ -0,0 +1,256 @@
++/*
++ * Generic AVL tables shared by ntdll and ntoskrnl.
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++
++#include <stdarg.h>
++#include <string.h>
++#include "ntstatus.h"
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "winioctl.h"
++#include "ddk/ntddk.h"
++
++/* BalancedRoot is a sentinel. Its right link is the root; each allocation
++ * consists of the public links followed by the caller's data. The caller
++ * synchronizes access, including between a Full lookup and insertion. */
++void WINAPI RtlInitializeGenericTableAvl( RTL_AVL_TABLE *table, PRTL_AVL_COMPARE_ROUTINE compare,
++                                          PRTL_AVL_ALLOCATE_ROUTINE allocate, PRTL_AVL_FREE_ROUTINE free_data,
++                                          void *context )
++{
++    memset( table, 0, sizeof(*table) );
++    table->BalancedRoot.Parent = &table->BalancedRoot;
++    table->CompareRoutine = compare;
++    table->AllocateRoutine = allocate;
++    table->FreeRoutine = free_data;
++    table->TableContext = context;
++}
++
++ULONG WINAPI RtlNumberGenericTableElementsAvl( RTL_AVL_TABLE *table )
++{
++    return table->NumberGenericTableElements;
++}
++
++BOOLEAN WINAPI RtlIsGenericTableEmptyAvl( RTL_AVL_TABLE *table )
++{
++    return !table->NumberGenericTableElements;
++}
++
++void * WINAPI RtlLookupElementGenericTableFullAvl( RTL_AVL_TABLE *table, void *key, void **parent,
++                                                  TABLE_SEARCH_RESULT *result )
++{
++    RTL_BALANCED_LINKS *node = table->BalancedRoot.RightChild;
++    RTL_GENERIC_COMPARE_RESULTS cmp;
++
++    *parent = NULL;
++    *result = TableEmptyTree;
++    while (node)
++    {
++        *parent = node;
++        cmp = table->CompareRoutine( table, key, node + 1 );
++        if (cmp == GenericEqual)
++        {
++            *result = TableFoundNode;
++            return node + 1;
++        }
++        *result = cmp == GenericLessThan ? TableInsertAsLeft : TableInsertAsRight;
++        node = cmp == GenericLessThan ? node->LeftChild : node->RightChild;
++    }
++    return NULL;
++}
++
++void * WINAPI RtlLookupElementGenericTableAvl( RTL_AVL_TABLE *table, void *key )
++{
++    TABLE_SEARCH_RESULT result;
++    void *parent;
++
++    return RtlLookupElementGenericTableFullAvl( table, key, &parent, &result );
++}
++
++/* Directions have the same sign as Balance (right height minus left height). */
++static RTL_BALANCED_LINKS **child_link( RTL_BALANCED_LINKS *node, int dir )
++{
++    return dir < 0 ? &node->LeftChild : &node->RightChild;
++}
++
++static int direction( RTL_BALANCED_LINKS *node )
++{
++    return node == node->Parent->LeftChild ? -1 : 1;
++}
++
++static void replace_node( RTL_BALANCED_LINKS *node, RTL_BALANCED_LINKS *replacement )
++{
++    *child_link( node->Parent, direction( node ) ) = replacement;
++    if (replacement) replacement->Parent = node->Parent;
++}
++
++static RTL_BALANCED_LINKS *rotate( RTL_BALANCED_LINKS *node, int dir )
++{
++    RTL_BALANCED_LINKS *pivot = *child_link( node, dir );
++    RTL_BALANCED_LINKS *middle = *child_link( pivot, -dir );
++
++    replace_node( node, pivot );
++    *child_link( node, dir ) = middle;
++    if (middle) middle->Parent = node;
++    *child_link( pivot, -dir ) = node;
++    node->Parent = pivot;
++    return pivot;
++}
++
++/* Propagate a one-level change in the height of the indicated child.
++ * A rotation during deletion can shorten the subtree again, unlike insertion. */
++static void rebalance( RTL_AVL_TABLE *table, RTL_BALANCED_LINKS *node, int dir, int change )
++{
++    while (node != &table->BalancedRoot)
++    {
++        int balance = (signed char)node->Balance + dir * change;
++
++        if (balance == 2 || balance == -2)
++        {
++            RTL_BALANCED_LINKS *heavy, *pivot;
++            int side = balance / 2;
++
++            heavy = *child_link( node, side );
++            if ((signed char)heavy->Balance == -side)
++            {
++                pivot = rotate( heavy, -side );
++                rotate( node, side );
++                node->Balance = (signed char)pivot->Balance == side ? -side : 0;
++                heavy->Balance = (signed char)pivot->Balance == -side ? side : 0;
++                pivot->Balance = 0;
++            }
++            else
++            {
++                pivot = rotate( node, side );
++                if (!heavy->Balance)
++                {
++                    node->Balance = side;
++                    pivot->Balance = -side;
++                    return;
++                }
++                node->Balance = pivot->Balance = 0;
++            }
++            if (change > 0) return;
++            node = pivot;
++        }
++        else
++        {
++            node->Balance = balance;
++            if (change > 0 ? !balance : balance) return;
++        }
++        dir = direction( node );
++        node = node->Parent;
++    }
++    table->DepthOfTree += change;
++}
++
++void * WINAPI RtlInsertElementGenericTableFullAvl( RTL_AVL_TABLE *table, void *buffer, CLONG size,
++                                                  BOOLEAN *inserted, void *parent, TABLE_SEARCH_RESULT result )
++{
++    RTL_BALANCED_LINKS *node, *link = parent;
++    int dir = result == TableInsertAsLeft ? -1 : 1;
++
++    if (inserted) *inserted = FALSE;
++    if (result == TableFoundNode) return link + 1;
++    if (result == TableEmptyTree) link = &table->BalancedRoot;
++    if (size > MAXLONG - sizeof(*node) || table->NumberGenericTableElements == MAXDWORD) return NULL;
++    if (!(node = table->AllocateRoutine( table, sizeof(*node) + size ))) return NULL;
++    memset( node, 0, sizeof(*node) );
++    if (size) memcpy( node + 1, buffer, size );
++    node->Parent = link;
++    *child_link( link, dir ) = node;
++    table->NumberGenericTableElements++;
++    rebalance( table, link, dir, 1 );
++    if (inserted) *inserted = TRUE;
++    return node + 1;
++}
++
++void * WINAPI RtlInsertElementGenericTableAvl( RTL_AVL_TABLE *table, void *buffer, CLONG size, BOOLEAN *inserted )
++{
++    TABLE_SEARCH_RESULT result;
++    void *parent;
++
++    RtlLookupElementGenericTableFullAvl( table, buffer, &parent, &result );
++    return RtlInsertElementGenericTableFullAvl( table, buffer, size, inserted, parent, result );
++}
++
++/* Return the in-order successor (+1) or predecessor (-1). */
++static RTL_BALANCED_LINKS *adjacent( RTL_BALANCED_LINKS *node, int dir )
++{
++    if (*child_link( node, dir ))
++    {
++        node = *child_link( node, dir );
++        while (*child_link( node, -dir )) node = *child_link( node, -dir );
++        return node;
++    }
++    while (node->Parent != node && direction( node ) == dir) node = node->Parent;
++    return node->Parent == node || node->Parent->Parent == node->Parent ? NULL : node->Parent;
++}
++
++void * WINAPI RtlEnumerateGenericTableWithoutSplayingAvl( RTL_AVL_TABLE *table, void **key )
++{
++    RTL_BALANCED_LINKS *node = *key;
++
++    if (!node) node = &table->BalancedRoot;
++    if (!(node = adjacent( node, 1 ))) return NULL;
++    *key = node;
++    return node + 1;
++}
++
++void * WINAPI RtlEnumerateGenericTableAvl( RTL_AVL_TABLE *table, BOOLEAN restart )
++{
++    void *key = restart ? NULL : table->RestartKey;
++    void *data = RtlEnumerateGenericTableWithoutSplayingAvl( table, &key );
++
++    table->RestartKey = key;
++    return data;
++}
++
++BOOLEAN WINAPI RtlDeleteElementGenericTableAvl( RTL_AVL_TABLE *table, void *key )
++{
++    RTL_BALANCED_LINKS *node, *parent, *next;
++    TABLE_SEARCH_RESULT result;
++    void *found;
++    int dir;
++
++    if (!RtlLookupElementGenericTableFullAvl( table, key, &found, &result )) return FALSE;
++    node = found;
++    if (table->RestartKey == node) table->RestartKey = adjacent( node, -1 );
++    table->OrderedPointer = NULL;
++    table->WhichOrderedElement = 0;
++    if (!node->LeftChild || !node->RightChild)
++    {
++        parent = node->Parent;
++        dir = direction( node );
++        replace_node( node, node->LeftChild ? node->LeftChild : node->RightChild );
++    }
++    else
++    {
++        /* Transplant the successor, never copy its payload: other elements
++         * can have different sizes and must keep their original addresses. */
++        next = adjacent( node, 1 );
++        if (next->Parent == node)
++        {
++            parent = next;
++            dir = 1;
++        }
++        else
++        {
++            parent = next->Parent;
++            dir = -1;
++            replace_node( next, next->RightChild );
++            next->RightChild = node->RightChild;
++            next->RightChild->Parent = next;
++        }
++        replace_node( node, next );
++        next->LeftChild = node->LeftChild;
++        next->LeftChild->Parent = next;
++        next->Balance = node->Balance;
++    }
++    table->NumberGenericTableElements--;
++    table->DeleteCount++;
++    rebalance( table, parent, dir, -1 );
++    table->FreeRoutine( table, node );
++    return TRUE;
++}
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index 1f4bdbf..159f76b 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -627,7 +627,7 @@
+ @ stdcall RtlDeleteCriticalSection(ptr)
+ @ stdcall -arch=!i386 RtlDeleteGrowableFunctionTable(ptr)
+ @ stdcall RtlDeleteElementGenericTable(ptr ptr)
+-@ stub RtlDeleteElementGenericTableAvl
++@ stdcall RtlDeleteElementGenericTableAvl(ptr ptr)
+ @ cdecl -arch=!i386 RtlDeleteFunctionTable(ptr)
+ @ stdcall RtlDeleteNoSplay(ptr ptr)
+ @ stub RtlDeleteOwnersRanges
+diff --git a/dlls/ntdll/rtl.c b/dlls/ntdll/rtl.c
+index 0423165..e47c02e 100644
+--- a/dlls/ntdll/rtl.c
++++ b/dlls/ntdll/rtl.c
+@@ -1573,53 +1573,6 @@ void WINAPI RtlRbRemoveNode( RTL_RB_TREE *tree, RTL_BALANCED_NODE *node )
+     if (tree->root) tree->root->Red = 0;
+ }
+ 
+-/***********************************************************************
+- *           RtlInitializeGenericTableAvl  (NTDLL.@)
+- */
+-void WINAPI RtlInitializeGenericTableAvl(PRTL_AVL_TABLE table, PRTL_AVL_COMPARE_ROUTINE compare,
+-                                         PRTL_AVL_ALLOCATE_ROUTINE allocate, PRTL_AVL_FREE_ROUTINE free, void *context)
+-{
+-    FIXME("%p %p %p %p %p: stub\n", table, compare, allocate, free, context);
+-}
+-
+-/******************************************************************************
+- *           RtlEnumerateGenericTableWithoutSplayingAvl  (NTDLL.@)
+- */
+-void * WINAPI RtlEnumerateGenericTableWithoutSplayingAvl(RTL_AVL_TABLE *table, PVOID *previous)
+-{
+-    static int warn_once;
+-
+-    if (!warn_once++)
+-        FIXME("(%p, %p) stub!\n", table, previous);
+-    return NULL;
+-}
+-
+-/******************************************************************************
+- *  RtlNumberGenericTableElementsAvl  (NTDLL.@)
+- */
+-ULONG WINAPI RtlNumberGenericTableElementsAvl(RTL_AVL_TABLE *table)
+-{
+-    FIXME("(%p) stub!\n", table);
+-    return 0;
+-}
+-
+-/***********************************************************************
+- *           RtlInsertElementGenericTableAvl  (NTDLL.@)
+- */
+-void WINAPI RtlInsertElementGenericTableAvl(PRTL_AVL_TABLE table, void *buffer, ULONG size, BOOL *element)
+-{
+-    FIXME("%p %p %lu %p: stub\n", table, buffer, size, element);
+-}
+-
+-/******************************************************************************
+- *           RtlLookupElementGenericTableAvl  (NTDLL.@)
+- */
+-void * WINAPI RtlLookupElementGenericTableAvl(PRTL_AVL_TABLE table, void *buffer)
+-{
+-    FIXME("(%p, %p) stub!\n", table, buffer);
+-    return NULL;
+-}
+-
+ /*********************************************************************
+  *           RtlQueryPackageIdentity [NTDLL.@]
+  */
+diff --git a/dlls/ntoskrnl.exe/Makefile.in b/dlls/ntoskrnl.exe/Makefile.in
+index cf035ac..2d82bc1 100644
+--- a/dlls/ntoskrnl.exe/Makefile.in
++++ b/dlls/ntoskrnl.exe/Makefile.in
+@@ -2,10 +2,12 @@ MODULE    = ntoskrnl.exe
+ IMPORTLIB = ntoskrnl
+ IMPORTS   = advapi32 hal msvcrt
+ DELAYIMPORTS = rpcrt4 setupapi
++PARENTSRC = ../ntdll
+ 
+ VER_PRODUCTVERSION = 6,1,7601,21863
+ 
+ SOURCES = \
++	avl.c \
+ 	instr.c \
+ 	ntoskrnl.c \
+ 	plugplay.idl \
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 0b4837f..91a086a 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -2246,12 +2246,6 @@ NTSTATUS WINAPI IoCreateFileSpecifyDeviceObjectHint( HANDLE *handle, ACCESS_MASK
+                          create_options, ea_buffer, ea_length );
+ }
+ 
+-void * WINAPI RtlInsertElementGenericTableFullAvl(void)
+-{
+-    FIXME( "stub\n" );
+-    return NULL;
+-}
+-
+ NTSTATUS WINAPI SeCaptureSecurityDescriptor(void)
+ {
+     FIXME( "stub\n" );
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index a61bae8..e2da00b 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1068,7 +1068,7 @@
+ @ stdcall RtlDeleteAce(ptr long)
+ @ stdcall RtlDeleteAtomFromAtomTable(ptr long)
+ @ stdcall RtlDeleteElementGenericTable(ptr ptr)
+-@ stub RtlDeleteElementGenericTableAvl
++@ stdcall RtlDeleteElementGenericTableAvl(ptr ptr)
+ @ stdcall RtlDeleteNoSplay(ptr ptr)
+ @ stub RtlDeleteOwnersRanges
+ @ stub RtlDeleteRange
+@@ -1084,7 +1084,7 @@
+ @ stdcall -arch=win32 RtlEnlargedUnsignedDivide(int64 long ptr)
+ @ stdcall -arch=win32 -ret64 RtlEnlargedUnsignedMultiply(long long)
+ @ stdcall RtlEnumerateGenericTable(ptr long)
+-@ stub RtlEnumerateGenericTableAvl
++@ stdcall RtlEnumerateGenericTableAvl(ptr long)
+ @ stub RtlEnumerateGenericTableLikeADirectory
+ @ stdcall RtlEnumerateGenericTableWithoutSplaying(ptr ptr)
+ @ stdcall RtlEnumerateGenericTableWithoutSplayingAvl(ptr ptr)
+@@ -1166,7 +1166,7 @@
+ @ stdcall RtlInsertElementGenericTable(ptr ptr long ptr)
+ @ stdcall RtlInsertElementGenericTableAvl(ptr ptr long ptr)
+ @ stub RtlInsertElementGenericTableFull
+-@ stdcall RtlInsertElementGenericTableFullAvl()
++@ stdcall RtlInsertElementGenericTableFullAvl(ptr ptr long ptr ptr long)
+ @ stub RtlInsertUnicodePrefix
+ @ stdcall RtlInt64ToUnicodeString(int64 long ptr)
+ @ stdcall RtlIntegerToChar(long long long ptr)
+@@ -1190,7 +1190,7 @@
+ @ stdcall RtlIpv6StringToAddressExW(wstr ptr ptr ptr)
+ @ stdcall RtlIpv6StringToAddressW(wstr ptr ptr)
+ @ stdcall RtlIsGenericTableEmpty(ptr)
+-@ stub RtlIsGenericTableEmptyAvl
++@ stdcall RtlIsGenericTableEmptyAvl(ptr)
+ @ stdcall RtlIsNameLegalDOS8Dot3(ptr ptr ptr)
+ @ stdcall RtlIsNormalizedString(long wstr long ptr)
+ @ stdcall RtlIsNtDdiVersionAvailable(long)
+@@ -1216,7 +1216,7 @@
+ @ stdcall RtlLookupElementGenericTable(ptr ptr)
+ @ stdcall RtlLookupElementGenericTableAvl(ptr ptr)
+ @ stub RtlLookupElementGenericTableFull
+-@ stub RtlLookupElementGenericTableFullAvl
++@ stdcall RtlLookupElementGenericTableFullAvl(ptr ptr ptr ptr)
+ @ stdcall -arch=!i386 RtlLookupFunctionEntry(long ptr ptr)
+ @ stdcall RtlMapGenericMask(ptr ptr)
+ @ stub RtlMapSecurityErrorToNtStatus
+diff --git a/include/ddk/ntddk.h b/include/ddk/ntddk.h
+index ae136c4..79e2081 100644
+--- a/include/ddk/ntddk.h
++++ b/include/ddk/ntddk.h
+@@ -218,6 +218,13 @@ typedef struct _RTL_GENERIC_TABLE
+ } RTL_GENERIC_TABLE;
+ typedef RTL_GENERIC_TABLE *PRTL_GENERIC_TABLE;
+ 
++typedef enum _TABLE_SEARCH_RESULT {
++    TableEmptyTree,
++    TableFoundNode,
++    TableInsertAsLeft,
++    TableInsertAsRight
++} TABLE_SEARCH_RESULT;
++
+ typedef struct _RTL_BALANCED_LINKS {
+     struct _RTL_BALANCED_LINKS *Parent;
+     struct _RTL_BALANCED_LINKS *LeftChild;
+@@ -320,8 +327,10 @@ LONG      WINAPI RtlCompareString(const STRING*,const STRING*,BOOLEAN);
+ void      WINAPI RtlCopyString(STRING*,const STRING*);
+ PRTL_SPLAY_LINKS WINAPI RtlDelete(PRTL_SPLAY_LINKS);
+ BOOLEAN   WINAPI RtlDeleteElementGenericTable(PRTL_GENERIC_TABLE,PVOID);
++BOOLEAN   WINAPI RtlDeleteElementGenericTableAvl(PRTL_AVL_TABLE,PVOID);
+ void      WINAPI RtlDeleteNoSplay(PRTL_SPLAY_LINKS,PRTL_SPLAY_LINKS *);
+ void *    WINAPI RtlEnumerateGenericTable(PRTL_GENERIC_TABLE,BOOLEAN);
++void *    WINAPI RtlEnumerateGenericTableAvl(PRTL_AVL_TABLE,BOOLEAN);
+ void *    WINAPI RtlEnumerateGenericTableWithoutSplaying(PRTL_GENERIC_TABLE,PVOID*);
+ void *    WINAPI RtlEnumerateGenericTableWithoutSplayingAvl(PRTL_AVL_TABLE,PVOID*);
+ BOOLEAN   WINAPI RtlEqualString(const STRING*,const STRING*,BOOLEAN);
+@@ -329,10 +338,13 @@ void *    WINAPI RtlGetElementGenericTable(PRTL_GENERIC_TABLE,ULONG);
+ void      WINAPI RtlInitializeGenericTable(PRTL_GENERIC_TABLE,PRTL_GENERIC_COMPARE_ROUTINE,PRTL_GENERIC_ALLOCATE_ROUTINE,PRTL_GENERIC_FREE_ROUTINE,void *);
+ void      WINAPI RtlInitializeGenericTableAvl(PRTL_AVL_TABLE,PRTL_AVL_COMPARE_ROUTINE,PRTL_AVL_ALLOCATE_ROUTINE, PRTL_AVL_FREE_ROUTINE,void *);
+ PVOID     WINAPI RtlInsertElementGenericTable(PRTL_GENERIC_TABLE,PVOID,CLONG,PBOOLEAN);
+-void      WINAPI RtlInsertElementGenericTableAvl(PRTL_AVL_TABLE,void *,ULONG,BOOL*);
++PVOID     WINAPI RtlInsertElementGenericTableAvl(PRTL_AVL_TABLE,PVOID,CLONG,PBOOLEAN);
++PVOID     WINAPI RtlInsertElementGenericTableFullAvl(PRTL_AVL_TABLE,PVOID,CLONG,PBOOLEAN,PVOID,TABLE_SEARCH_RESULT);
+ BOOLEAN   WINAPI RtlIsGenericTableEmpty(PRTL_GENERIC_TABLE);
++BOOLEAN   WINAPI RtlIsGenericTableEmptyAvl(PRTL_AVL_TABLE);
+ void *    WINAPI RtlLookupElementGenericTable(PRTL_GENERIC_TABLE,void *);
+ void *    WINAPI RtlLookupElementGenericTableAvl(PRTL_AVL_TABLE,void *);
++PVOID     WINAPI RtlLookupElementGenericTableFullAvl(PRTL_AVL_TABLE,PVOID,PVOID*,TABLE_SEARCH_RESULT*);
+ void      WINAPI RtlMapGenericMask(ACCESS_MASK*,const GENERIC_MAPPING*);
+ ULONG     WINAPI RtlNumberGenericTableElements(PRTL_GENERIC_TABLE);
+ ULONG     WINAPI RtlNumberGenericTableElementsAvl(PRTL_AVL_TABLE);

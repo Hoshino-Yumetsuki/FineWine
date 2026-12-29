@@ -1,0 +1,1301 @@
+Subject: [PATCH] server, ntoskrnl: Separate device file cleanup from final close.
+
+Closing the last handle used to send CLOSE even when a driver still held a
+file reference. With duplicate handles and an extra kernel reference the
+probe saw two creates, no cleanup and one close instead of 2/1/0.
+
+Track successful opens. Send CLEANUP at the last handle, retain the file
+while cleanup and other IRPs are pending, then transfer the local file
+reference to CLOSE instead of freeing it. Keep the base device's driver
+busy until the file is released. Identify pending IRPs by request ID so
+late cancellations cannot hit a reused pointer.
+
+Drain pending HTTP receives and HID reads at cleanup: waiting for CLOSE
+would keep the file alive indefinitely. For direct kernel callers handle
+CLOSE without CLEANUP too. Pass the major function, not the IOCTL code,
+when mouhid closes its private file.
+
+FineWine implementation. Regenerate protocol 996 and rebuild the standalone
+server and clients together. Tests: tests/runtime/driver-checks.sh with
+driver-lifetime.c, driver-unload.c, driver-http.c and driver-hid.c.
+---
+diff --git a/dlls/hidclass.sys/device.c b/dlls/hidclass.sys/device.c
+index 4a28ec0..5f24799 100644
+--- a/dlls/hidclass.sys/device.c
++++ b/dlls/hidclass.sys/device.c
+@@ -35,18 +35,12 @@ WINE_DEFAULT_DEBUG_CHANNEL(hid);
+ 
+ static void WINAPI read_cancel_routine(DEVICE_OBJECT *device, IRP *irp)
+ {
+-    struct hid_queue *queue = irp->Tail.Overlay.OriginalFileObject->FsContext;
+-    KIRQL irql;
+-
+     TRACE("cancel %p IRP on device %p\n", irp, device);
+ 
+-    IoReleaseCancelSpinLock(irp->CancelIrql);
+-
+-    KeAcquireSpinLock( &queue->lock, &irql );
+-
++    /* Unlink before releasing the cancel lock. The queue can disappear
++     * immediately after that, without the callback touching it again. */
+     RemoveEntryList(&irp->Tail.Overlay.ListEntry);
+-
+-    KeReleaseSpinLock( &queue->lock, irql );
++    IoReleaseCancelSpinLock(irp->CancelIrql);
+ 
+     irp->IoStatus.Status = STATUS_CANCELLED;
+     irp->IoStatus.Information = 0;
+@@ -93,26 +87,20 @@ static struct hid_queue *hid_queue_create( void )
+     return queue;
+ }
+ 
+-static IRP *hid_queue_pop_irp( struct hid_queue *queue )
++static IRP *hid_queue_pop_irp( struct hid_queue *queue, BOOL cancel )
+ {
+     LIST_ENTRY *entry;
+     IRP *irp = NULL;
+     KIRQL irql;
+ 
+-    KeAcquireSpinLock( &queue->lock, &irql );
+-
+-    while (!irp && (entry = RemoveHeadList( &queue->irp_queue )) != &queue->irp_queue)
++    IoAcquireCancelSpinLock( &irql );
++    if ((entry = RemoveHeadList( &queue->irp_queue )) != &queue->irp_queue)
+     {
+         irp = CONTAINING_RECORD( entry, IRP, Tail.Overlay.ListEntry );
+-        if (!IoSetCancelRoutine( irp, NULL ))
+-        {
+-            /* cancel routine is already cleared, meaning that it was called. let it handle completion. */
+-            InitializeListHead( &irp->Tail.Overlay.ListEntry );
+-            irp = NULL;
+-        }
++        IoSetCancelRoutine( irp, NULL );
++        if (cancel) irp->Cancel = TRUE;
+     }
+-
+-    KeReleaseSpinLock( &queue->lock, irql );
++    IoReleaseCancelSpinLock( irql );
+     return irp;
+ }
+ 
+@@ -120,7 +108,7 @@ void hid_queue_remove_pending_irps( struct hid_queue *queue )
+ {
+     IRP *irp;
+ 
+-    while ((irp = hid_queue_pop_irp( queue )))
++    while ((irp = hid_queue_pop_irp( queue, FALSE )))
+     {
+         irp->IoStatus.Status = STATUS_DEVICE_NOT_CONNECTED;
+         IoCompleteRequest( irp, IO_NO_INCREMENT );
+@@ -160,22 +148,17 @@ static NTSTATUS hid_queue_push_irp( struct hid_queue *queue, IRP *irp )
+ {
+     KIRQL irql;
+ 
+-    KeAcquireSpinLock( &queue->lock, &irql );
+-
+-    IoSetCancelRoutine( irp, read_cancel_routine );
+-    if (irp->Cancel && IoSetCancelRoutine( irp, NULL ))
++    IoAcquireCancelSpinLock( &irql );
++    if (irp->Cancel)
+     {
+-        /* IRP was canceled before we set cancel routine */
+-        InitializeListHead( &irp->Tail.Overlay.ListEntry );
+-        KeReleaseSpinLock( &queue->lock, irql );
++        IoReleaseCancelSpinLock( irql );
+         return STATUS_CANCELLED;
+     }
+-
++    IoSetCancelRoutine( irp, read_cancel_routine );
+     InsertTailList( &queue->irp_queue, &irp->Tail.Overlay.ListEntry );
+     irp->IoStatus.Status = STATUS_PENDING;
+     IoMarkIrpPending( irp );
+-
+-    KeReleaseSpinLock( &queue->lock, irql );
++    IoReleaseCancelSpinLock( irql );
+     return STATUS_PENDING;
+ }
+ 
+@@ -267,11 +250,12 @@ static void hid_device_queue_input( struct phys_device *pdo, HID_XFER_PACKET *pa
+     if (pdo->removed) WARN( "Device has been removed, dropping report\n" );
+     else LIST_FOR_EACH_ENTRY( queue, &pdo->queues, struct hid_queue, entry )
+     {
++        if (queue->cleaned_up) continue;
+         if (!polled) hid_queue_push_report( queue, last_report );
+ 
+         do
+         {
+-            if (!(irp = hid_queue_pop_irp( queue ))) break;
++            if (!(irp = hid_queue_pop_irp( queue, FALSE ))) break;
+             if (!(report = hid_queue_pop_report( queue ))) hid_report_incref( (report = last_report) );
+ 
+             memcpy( irp->AssociatedIrp.SystemBuffer, report->buffer, report->length );
+@@ -630,27 +614,29 @@ NTSTATUS WINAPI pdo_ioctl( DEVICE_OBJECT *device, IRP *irp )
+             break;
+         }
+         case IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS:
++        case IOCTL_GET_NUM_DEVICE_INPUT_BUFFERS:
+         {
+-            if (irpsp->Parameters.DeviceIoControl.InputBufferLength != sizeof(ULONG))
+-                status = STATUS_BUFFER_OVERFLOW;
+-            else
++            FILE_OBJECT *file = irp->Tail.Overlay.OriginalFileObject;
++            struct hid_queue *queue;
++
++            KeAcquireSpinLock( &pdo->lock, &irql );
++            if (pdo->removed) status = STATUS_DELETE_PENDING;
++            else if (!file || !(queue = file->FsContext) || queue->cleaned_up) status = STATUS_FILE_CLOSED;
++            else if (code == IOCTL_SET_NUM_DEVICE_INPUT_BUFFERS)
+             {
+-                struct hid_queue *queue = irp->Tail.Overlay.OriginalFileObject->FsContext;
+-                status = hid_queue_resize( queue, *(ULONG *)irp->AssociatedIrp.SystemBuffer );
++                if (irpsp->Parameters.DeviceIoControl.InputBufferLength != sizeof(ULONG))
++                    status = STATUS_BUFFER_OVERFLOW;
++                else status = hid_queue_resize( queue, *(ULONG *)irp->AssociatedIrp.SystemBuffer );
+             }
+-            break;
+-        }
+-        case IOCTL_GET_NUM_DEVICE_INPUT_BUFFERS:
+-        {
+-            if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(ULONG))
++            else if (irpsp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(ULONG))
+                 status = STATUS_BUFFER_TOO_SMALL;
+             else
+             {
+-                struct hid_queue *queue = irp->Tail.Overlay.OriginalFileObject->FsContext;
+                 *(ULONG *)irp->AssociatedIrp.SystemBuffer = queue->length;
+                 irp->IoStatus.Information = sizeof(ULONG);
+                 status = STATUS_SUCCESS;
+             }
++            KeReleaseSpinLock( &pdo->lock, irql );
+             break;
+         }
+         case IOCTL_HID_GET_FEATURE:
+@@ -691,46 +677,33 @@ NTSTATUS WINAPI pdo_ioctl( DEVICE_OBJECT *device, IRP *irp )
+ 
+ NTSTATUS WINAPI pdo_read( DEVICE_OBJECT *device, IRP *irp )
+ {
+-    struct hid_queue *queue = irp->Tail.Overlay.OriginalFileObject->FsContext;
++    struct hid_queue *queue;
+     struct phys_device *pdo = pdo_from_DEVICE_OBJECT( device );
+-    HIDP_COLLECTION_DESC *desc = pdo->collection_desc;
+     IO_STACK_LOCATION *irpsp = IoGetCurrentIrpStackLocation(irp);
+-    struct hid_report *report;
+-    BOOL removed;
++    struct hid_report *report = NULL;
++    NTSTATUS status;
+     KIRQL irql;
+ 
++    irp->IoStatus.Information = 0;
+     KeAcquireSpinLock( &pdo->lock, &irql );
+-    removed = pdo->removed;
++    if (pdo->removed) status = STATUS_DELETE_PENDING;
++    else if (!(queue = irp->Tail.Overlay.OriginalFileObject->FsContext) || queue->cleaned_up)
++        status = STATUS_FILE_CLOSED;
++    else if (irpsp->Parameters.Read.Length < pdo->collection_desc->InputLength) status = STATUS_INVALID_BUFFER_SIZE;
++    else if ((report = hid_queue_pop_report( queue ))) status = STATUS_SUCCESS;
++    else status = hid_queue_push_irp( queue, irp );
+     KeReleaseSpinLock( &pdo->lock, irql );
+ 
+-    if (removed)
+-    {
+-        irp->IoStatus.Status = STATUS_DELETE_PENDING;
+-        IoCompleteRequest(irp, IO_NO_INCREMENT);
+-        return STATUS_DELETE_PENDING;
+-    }
+-
+-    if (irpsp->Parameters.Read.Length < desc->InputLength)
+-    {
+-        irp->IoStatus.Status = STATUS_INVALID_BUFFER_SIZE;
+-        IoCompleteRequest( irp, IO_NO_INCREMENT );
+-        return STATUS_INVALID_BUFFER_SIZE;
+-    }
+-
+-    irp->IoStatus.Information = 0;
+-    if ((report = hid_queue_pop_report( queue )))
++    if (status == STATUS_PENDING) return status;
++    if (report)
+     {
+         memcpy( irp->AssociatedIrp.SystemBuffer, report->buffer, report->length );
+         irp->IoStatus.Information = report->length;
+-        irp->IoStatus.Status = STATUS_SUCCESS;
+         hid_report_decref( report );
+-
+-        IoCompleteRequest( irp, IO_NO_INCREMENT );
+-        return STATUS_SUCCESS;
+     }
+-
+-    return hid_queue_push_irp( queue, irp );
+-
++    irp->IoStatus.Status = status;
++    IoCompleteRequest( irp, IO_NO_INCREMENT );
++    return status;
+ }
+ 
+ NTSTATUS WINAPI pdo_write( DEVICE_OBJECT *device, IRP *irp )
+@@ -749,68 +722,71 @@ NTSTATUS WINAPI pdo_create( DEVICE_OBJECT *device, IRP *irp )
+ {
+     struct phys_device *pdo = pdo_from_DEVICE_OBJECT( device );
+     struct hid_queue *queue;
+-    BOOL removed;
++    NTSTATUS status = STATUS_NO_MEMORY;
+     KIRQL irql;
+ 
+     TRACE("Open handle on device %p\n", device);
+ 
+-    KeAcquireSpinLock( &pdo->lock, &irql );
+-    removed = pdo->removed;
+-    KeReleaseSpinLock( &pdo->lock, irql );
+-
+-    if (removed)
+-    {
+-        irp->IoStatus.Status = STATUS_DELETE_PENDING;
+-        IoCompleteRequest( irp, IO_NO_INCREMENT );
+-        return STATUS_DELETE_PENDING;
+-    }
+-
+-    if (!(queue = hid_queue_create())) irp->IoStatus.Status = STATUS_NO_MEMORY;
+-    else
++    if ((queue = hid_queue_create()))
+     {
+         KeAcquireSpinLock( &pdo->lock, &irql );
+-        list_add_tail( &pdo->queues, &queue->entry );
++        if (pdo->removed) status = STATUS_DELETE_PENDING;
++        else
++        {
++            list_add_tail( &pdo->queues, &queue->entry );
++            irp->Tail.Overlay.OriginalFileObject->FsContext = queue;
++            status = STATUS_SUCCESS;
++        }
+         KeReleaseSpinLock( &pdo->lock, irql );
+-
+-        irp->Tail.Overlay.OriginalFileObject->FsContext = queue;
+-        irp->IoStatus.Status = STATUS_SUCCESS;
++        if (status) hid_queue_destroy( queue );
+     }
+-
++    irp->IoStatus.Status = status;
+     IoCompleteRequest( irp, IO_NO_INCREMENT );
+-    return STATUS_SUCCESS;
++    return status;
+ }
+ 
+ NTSTATUS WINAPI pdo_close( DEVICE_OBJECT *device, IRP *irp )
+ {
+-    struct hid_queue *queue = irp->Tail.Overlay.OriginalFileObject->FsContext;
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation( irp );
++    FILE_OBJECT *file = irp->Tail.Overlay.OriginalFileObject;
+     struct phys_device *pdo = pdo_from_DEVICE_OBJECT( device );
+-    BOOL removed;
++    struct hid_queue *queue, *destroy = NULL;
++    LIST_ENTRY cancelled, *entry;
++    NTSTATUS status = STATUS_SUCCESS;
++    IRP *read;
+     KIRQL irql;
+ 
+-    TRACE("Close handle on device %p\n", device);
+-
++    InitializeListHead( &cancelled );
+     KeAcquireSpinLock( &pdo->lock, &irql );
+-    removed = pdo->removed;
+-    KeReleaseSpinLock( &pdo->lock, irql );
+-
+-    if (removed)
++    if (pdo->removed) status = STATUS_DELETE_PENDING;
++    else if ((queue = file->FsContext))
+     {
+-        irp->IoStatus.Status = STATUS_DELETE_PENDING;
+-        IoCompleteRequest( irp, IO_NO_INCREMENT );
+-        return STATUS_DELETE_PENDING;
++        /* Stop new reads before draining. A kernel caller may also send
++         * a direct CLOSE without a preceding CLEANUP. */
++        queue->cleaned_up = TRUE;
++        while ((read = hid_queue_pop_irp( queue, TRUE ))) InsertTailList( &cancelled, &read->Tail.Overlay.ListEntry );
++        if (stack->MajorFunction == IRP_MJ_CLOSE)
++        {
++            list_remove( &queue->entry );
++            list_init( &queue->entry );
++            file->FsContext = NULL;
++            destroy = queue;
++        }
+     }
++    KeReleaseSpinLock( &pdo->lock, irql );
+ 
+-    if (queue)
++    while ((entry = RemoveHeadList( &cancelled )) != &cancelled)
+     {
+-        KeAcquireSpinLock( &pdo->lock, &irql );
+-        list_remove( &queue->entry );
+-        KeReleaseSpinLock( &pdo->lock, irql );
+-        hid_queue_destroy( queue );
++        read = CONTAINING_RECORD( entry, IRP, Tail.Overlay.ListEntry );
++        read->IoStatus.Status = STATUS_CANCELLED;
++        read->IoStatus.Information = 0;
++        IoCompleteRequest( read, IO_NO_INCREMENT );
+     }
+-
+-    irp->IoStatus.Status = STATUS_SUCCESS;
++    if (destroy) hid_queue_destroy( destroy );
++    irp->IoStatus.Status = status;
++    irp->IoStatus.Information = 0;
+     IoCompleteRequest( irp, IO_NO_INCREMENT );
+-    return STATUS_SUCCESS;
++    return status;
+ }
+ 
+ NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
+diff --git a/dlls/hidclass.sys/hid.h b/dlls/hidclass.sys/hid.h
+index 398a7b7..0a83c5d 100644
+--- a/dlls/hidclass.sys/hid.h
++++ b/dlls/hidclass.sys/hid.h
+@@ -122,7 +122,8 @@ struct hid_queue
+     ULONG              read_idx;
+     ULONG              write_idx;
+     struct hid_report *reports[512];
+-    LIST_ENTRY         irp_queue;
++    LIST_ENTRY         irp_queue; /* protected by the cancel spin lock */
++    BOOL               cleaned_up; /* protected by the PDO lock */
+ };
+ 
+ typedef struct _minidriver
+diff --git a/dlls/hidclass.sys/pnp.c b/dlls/hidclass.sys/pnp.c
+index 20afcea..361ebd2 100644
+--- a/dlls/hidclass.sys/pnp.c
++++ b/dlls/hidclass.sys/pnp.c
+@@ -621,6 +621,7 @@ static NTSTATUS pdo_pnp( DEVICE_OBJECT *device, IRP *irp )
+             if (pdo->is_xinput) IoSetDeviceInterfaceState( &pdo->xinput_link_name, FALSE );
+ 
+             KeAcquireSpinLock( &pdo->lock, &irql );
++            pdo->removed = TRUE;
+             LIST_FOR_EACH_ENTRY_SAFE( queue, next, &pdo->queues, struct hid_queue, entry )
+                 hid_queue_destroy( queue );
+             KeReleaseSpinLock( &pdo->lock, irql );
+@@ -764,6 +765,7 @@ NTSTATUS WINAPI HidRegisterMinidriver(HID_MINIDRIVER_REGISTRATION *registration)
+     registration->DriverObject->MajorFunction[IRP_MJ_READ] = driver_read;
+     registration->DriverObject->MajorFunction[IRP_MJ_WRITE] = driver_write;
+     registration->DriverObject->MajorFunction[IRP_MJ_CREATE] = driver_create;
++    registration->DriverObject->MajorFunction[IRP_MJ_CLEANUP] = driver_close;
+     registration->DriverObject->MajorFunction[IRP_MJ_CLOSE] = driver_close;
+     registration->DriverObject->MajorFunction[IRP_MJ_QUERY_VOLUME_INFORMATION] = driver_query_volume;
+ 
+diff --git a/dlls/http.sys/http.c b/dlls/http.sys/http.c
+index c06699f..9d854a4 100644
+--- a/dlls/http.sys/http.c
++++ b/dlls/http.sys/http.c
+@@ -103,8 +103,9 @@ struct url
+ struct request_queue
+ {
+     struct list entry;
+-    LIST_ENTRY irp_queue;
++    LIST_ENTRY irp_queue; /* protected by the cancel spin lock */
+     struct list urls;
++    BOOL cleaned_up;
+ };
+ 
+ static struct list request_queues = LIST_INIT(request_queues);
+@@ -314,12 +315,24 @@ static NTSTATUS complete_irp(struct connection *conn, IRP *irp)
+ static void try_complete_irp(struct connection *conn)
+ {
+     LIST_ENTRY *entry;
+-    if (conn->queue && (entry = RemoveHeadList(&conn->queue->irp_queue)) != &conn->queue->irp_queue)
++    KIRQL irql;
++    IRP *irp;
++
++    if (!conn->queue) return;
++
++    IoAcquireCancelSpinLock(&irql);
++    if (IsListEmpty(&conn->queue->irp_queue))
+     {
+-        IRP *irp = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
+-        irp->IoStatus.Status = complete_irp(conn, irp);
+-        IoCompleteRequest(irp, IO_NO_INCREMENT);
++        IoReleaseCancelSpinLock(irql);
++        return;
+     }
++    entry = RemoveHeadList(&conn->queue->irp_queue);
++    irp = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
++    IoSetCancelRoutine(irp, NULL);
++    IoReleaseCancelSpinLock(irql);
++
++    irp->IoStatus.Status = complete_irp(conn, irp);
++    IoCompleteRequest(irp, IO_NO_INCREMENT);
+ }
+ 
+ /* Return 1 if str matches expect, 0 if str is incomplete, -1 if they don't match. */
+@@ -939,13 +952,11 @@ static void WINAPI http_receive_request_cancel(DEVICE_OBJECT *device, IRP *irp)
+ {
+     TRACE("device %p, irp %p.\n", device, irp);
+ 
+-    IoReleaseCancelSpinLock(irp->CancelIrql);
+-
+-    EnterCriticalSection(&http_cs);
+     RemoveEntryList(&irp->Tail.Overlay.ListEntry);
+-    LeaveCriticalSection(&http_cs);
++    IoReleaseCancelSpinLock(irp->CancelIrql);
+ 
+     irp->IoStatus.Status = STATUS_CANCELLED;
++    irp->IoStatus.Information = 0;
+     IoCompleteRequest(irp, IO_NO_INCREMENT);
+ }
+ 
+@@ -954,35 +965,32 @@ static NTSTATUS http_receive_request(struct request_queue *queue, IRP *irp)
+     const struct http_receive_request_params *params = irp->AssociatedIrp.SystemBuffer;
+     struct connection *conn;
+     NTSTATUS ret;
++    KIRQL irql;
+ 
+     TRACE("addr %s, id %s, flags %#lx, bits %lu.\n", wine_dbgstr_longlong(params->addr),
+             wine_dbgstr_longlong(params->id), params->flags, params->bits);
+ 
+     EnterCriticalSection(&http_cs);
+ 
+-    if ((conn = get_connection(params->id)) && conn->available && conn->queue == queue)
+-    {
++    if (queue->cleaned_up)
++        ret = STATUS_FILE_CLOSED;
++    else if ((conn = get_connection(params->id)) && conn->available && conn->queue == queue)
+         ret = complete_irp(conn, irp);
+-        LeaveCriticalSection(&http_cs);
+-        return ret;
+-    }
+-
+-    if (params->id == HTTP_NULL_ID)
++    else if (params->id == HTTP_NULL_ID)
+     {
+         TRACE("Queuing IRP %p.\n", irp);
+ 
+-        IoSetCancelRoutine(irp, http_receive_request_cancel);
+-        if (irp->Cancel && IoSetCancelRoutine(irp, NULL))
+-        {
+-            /* The IRP was canceled before we set the cancel routine. */
++        IoAcquireCancelSpinLock(&irql);
++        if (irp->Cancel)
+             ret = STATUS_CANCELLED;
+-        }
+         else
+         {
+             IoMarkIrpPending(irp);
+             InsertTailList(&queue->irp_queue, &irp->Tail.Overlay.ListEntry);
++            IoSetCancelRoutine(irp, http_receive_request_cancel);
+             ret = STATUS_PENDING;
+         }
++        IoReleaseCancelSpinLock(irql);
+     }
+     else
+         ret = STATUS_CONNECTION_INVALID;
+@@ -1083,9 +1091,16 @@ static NTSTATUS http_receive_body(struct request_queue *queue, IRP *irp)
+ static NTSTATUS WINAPI dispatch_ioctl(DEVICE_OBJECT *device, IRP *irp)
+ {
+     IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
+-    struct request_queue *queue = stack->FileObject->FsContext;
++    struct request_queue *queue = stack->FileObject ? stack->FileObject->FsContext : NULL;
+     NTSTATUS ret;
+ 
++    if (!queue)
++    {
++        irp->IoStatus.Status = STATUS_INVALID_HANDLE;
++        IoCompleteRequest(irp, IO_NO_INCREMENT);
++        return STATUS_INVALID_HANDLE;
++    }
++
+     switch (stack->Parameters.DeviceIoControl.IoControlCode)
+     {
+     case IOCTL_HTTP_ADD_URL:
+@@ -1122,7 +1137,11 @@ static NTSTATUS WINAPI dispatch_create(DEVICE_OBJECT *device, IRP *irp)
+     struct request_queue *queue;
+ 
+     if (!(queue = calloc(1, sizeof(*queue))))
++    {
++        irp->IoStatus.Status = STATUS_NO_MEMORY;
++        IoCompleteRequest(irp, IO_NO_INCREMENT);
+         return STATUS_NO_MEMORY;
++    }
+     list_init(&queue->urls);
+     stack->FileObject->FsContext = queue;
+     InitializeListHead(&queue->irp_queue);
+@@ -1142,10 +1161,16 @@ static void close_queue(struct request_queue *queue)
+ {
+     struct url *url, *url_next;
+     struct listening_socket *listening_sock, *listening_sock_next;
++    struct connection *conn, *conn_next;
+ 
+     EnterCriticalSection(&http_cs);
+     list_remove(&queue->entry);
+ 
++    LIST_FOR_EACH_ENTRY_SAFE(conn, conn_next, &connections, struct connection, entry)
++    {
++        if (conn->queue == queue) close_connection(conn);
++    }
++
+     LIST_FOR_EACH_ENTRY_SAFE(url, url_next, &queue->urls, struct url, entry)
+     {
+         free(url->url);
+@@ -1154,6 +1179,7 @@ static void close_queue(struct request_queue *queue)
+ 
+     LIST_FOR_EACH_ENTRY_SAFE(listening_sock, listening_sock_next, &listening_sockets, struct listening_socket, entry)
+     {
++        if (is_listening_socket_used(listening_sock)) continue;
+         shutdown(listening_sock->socket, SD_BOTH);
+         closesocket(listening_sock->socket);
+         list_remove(&listening_sock->entry);
+@@ -1165,27 +1191,68 @@ static void close_queue(struct request_queue *queue)
+     LeaveCriticalSection(&http_cs);
+ }
+ 
+-static NTSTATUS WINAPI dispatch_close(DEVICE_OBJECT *device, IRP *irp)
++static void cleanup_queue(struct request_queue *queue)
+ {
+-    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
+-    struct request_queue *queue = stack->FileObject->FsContext;
+-    LIST_ENTRY *entry;
+-
+-    TRACE("Closing queue %p.\n", queue);
++    LIST_ENTRY cancelled, *entry;
++    KIRQL irql;
+ 
++    InitializeListHead(&cancelled);
+     EnterCriticalSection(&http_cs);
++    if (!queue->cleaned_up)
++    {
++        queue->cleaned_up = TRUE;
++        IoAcquireCancelSpinLock(&irql);
++        while ((entry = RemoveHeadList(&queue->irp_queue)) != &queue->irp_queue)
++        {
++            IRP *irp = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
++            IoSetCancelRoutine(irp, NULL);
++            irp->Cancel = TRUE;
++            InsertTailList(&cancelled, entry);
++        }
++        IoReleaseCancelSpinLock(irql);
++    }
++    LeaveCriticalSection(&http_cs);
+ 
+-    while ((entry = queue->irp_queue.Flink) != &queue->irp_queue)
++    while ((entry = RemoveHeadList(&cancelled)) != &cancelled)
+     {
+-        IRP *queued_irp = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
+-        IoCancelIrp(queued_irp);
++        IRP *irp = CONTAINING_RECORD(entry, IRP, Tail.Overlay.ListEntry);
++        irp->IoStatus.Status = STATUS_CANCELLED;
++        irp->IoStatus.Information = 0;
++        IoCompleteRequest(irp, IO_NO_INCREMENT);
+     }
++}
+ 
+-    LeaveCriticalSection(&http_cs);
++static NTSTATUS WINAPI dispatch_cleanup(DEVICE_OBJECT *device, IRP *irp)
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
++    struct request_queue *queue = stack->FileObject ? stack->FileObject->FsContext : NULL;
++
++    TRACE("Cleaning up queue %p.\n", queue);
+ 
+-    close_queue(queue);
++    if (queue) cleanup_queue(queue);
++
++    irp->IoStatus.Status = STATUS_SUCCESS;
++    irp->IoStatus.Information = 0;
++    IoCompleteRequest(irp, IO_NO_INCREMENT);
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS WINAPI dispatch_close(DEVICE_OBJECT *device, IRP *irp)
++{
++    IO_STACK_LOCATION *stack = IoGetCurrentIrpStackLocation(irp);
++    struct request_queue *queue = stack->FileObject ? stack->FileObject->FsContext : NULL;
++
++    TRACE("Closing queue %p.\n", queue);
++
++    if (queue)
++    {
++        cleanup_queue(queue); /* Fallback for a CLOSE without CLEANUP. */
++        stack->FileObject->FsContext = NULL;
++        close_queue(queue);
++    }
+ 
+     irp->IoStatus.Status = STATUS_SUCCESS;
++    irp->IoStatus.Information = 0;
+     IoCompleteRequest(irp, IO_NO_INCREMENT);
+     return STATUS_SUCCESS;
+ }
+@@ -1208,6 +1275,7 @@ static void WINAPI unload(DRIVER_OBJECT *driver)
+ 
+     LIST_FOR_EACH_ENTRY_SAFE(queue, queue_next, &request_queues, struct request_queue, entry)
+     {
++        cleanup_queue(queue);
+         close_queue(queue);
+     }
+ 
+@@ -1239,6 +1307,7 @@ NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *path)
+     }
+ 
+     driver->MajorFunction[IRP_MJ_CREATE] = dispatch_create;
++    driver->MajorFunction[IRP_MJ_CLEANUP] = dispatch_cleanup;
+     driver->MajorFunction[IRP_MJ_CLOSE] = dispatch_close;
+     driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = dispatch_ioctl;
+     driver->DriverUnload = unload;
+diff --git a/dlls/mouhid.sys/main.c b/dlls/mouhid.sys/main.c
+index 0e325cd..0ce995a 100644
+--- a/dlls/mouhid.sys/main.c
++++ b/dlls/mouhid.sys/main.c
+@@ -279,12 +279,12 @@ static NTSTATUS call_hid_device( DEVICE_OBJECT *device, DWORD major, DWORD code,
+         irp = IoBuildDeviceIoControlRequest( code, device, in_buf, in_len, out_buf, out_len,
+                                              FALSE, &event, &io );
+     else
+-        irp = IoBuildSynchronousFsdRequest( code, device, out_buf, out_len, NULL, &event, &io );
++        irp = IoBuildSynchronousFsdRequest( major, device, out_buf, out_len, NULL, &event, &io );
+     if (!irp) return STATUS_NO_MEMORY;
+ 
+     irp->Tail.Overlay.OriginalFileObject = &impl->dummy_file;
+-    if (code == IRP_MJ_CREATE) irp->Flags |= IRP_CREATE_OPERATION;
+-    if (code == IRP_MJ_CLOSE) irp->Flags |= IRP_CLOSE_OPERATION;
++    if (major == IRP_MJ_CREATE) irp->Flags |= IRP_CREATE_OPERATION;
++    if (major == IRP_MJ_CLOSE) irp->Flags |= IRP_CLOSE_OPERATION;
+     stack = IoGetNextIrpStackLocation( irp );
+     stack->FileObject = &impl->dummy_file;
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 31a0a57..09365c7 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -106,10 +106,23 @@ static unsigned int thread_notify_routine_count;
+  * re-enter the dispatch below; a single in-flight flag breaks that recursion. */
+ static LONG notify_in_progress;
+ 
++/* The server owns one local reference until FREE or CLOSE. A dispatched
++ * IRP can outlive its server request during device removal. */
++struct wine_file
++{
++    FILE_OBJECT file;
++    DEVICE_OBJECT *device;
++    LONG refs;
++};
++
+ struct irp_data
+ {
++    struct wine_file *file;
++    struct list entry;
++    client_ptr_t id;
+     HANDLE handle;
+     IRP *irp;
++    enum irp_type type;
+     BOOL async;
+     BOOL complete;
+ };
+@@ -199,7 +212,15 @@ void *alloc_kernel_object( POBJECT_TYPE type, HANDLE handle, SIZE_T size, LONG r
+             status = wine_server_call( req );
+         }
+         SERVER_END_REQ;
+-        if (status) FIXME( "set_object_reference failed: %#lx\n", status );
++        if (status)
++        {
++            FIXME( "set_object_reference failed: %#lx\n", status );
++            if (type == IoFileObjectType)
++            {
++                HeapFree( GetProcessHeap(), 0, header );
++                return NULL;
++            }
++        }
+     }
+ 
+     header->ref = ref;
+@@ -532,14 +553,35 @@ POBJECT_TYPE IoFileObjectType = &file_type;
+ 
+ static void *create_file_object( HANDLE handle )
+ {
+-    FILE_OBJECT *file;
++    struct wine_file *file;
++
+     if (!(file = alloc_kernel_object( IoFileObjectType, handle, sizeof(*file), 0 ))) return NULL;
+-    file->Type = 5;  /* MSDN */
+-    file->Size = sizeof(*file);
++    file->file.Type = 5;  /* MSDN */
++    file->file.Size = sizeof(file->file);
++    file->refs = 1;
+     return file;
+ }
+ 
+ DECLARE_CRITICAL_SECTION(irp_completion_cs);
++static struct list pending_irps = LIST_INIT(pending_irps);
++
++static void release_file_object( struct wine_file *file )
++{
++    DEVICE_OBJECT *device = file->device;
++
++    if (InterlockedDecrement( &file->refs )) return;
++    if (device)
++    {
++        struct wine_driver *driver = CONTAINING_RECORD( device->DriverObject, struct wine_driver, driver_obj );
++
++        EnterCriticalSection( &drivers_cs );
++        --driver->open_files;
++        LeaveCriticalSection( &drivers_cs );
++        ObDereferenceObject( driver );
++        ObDereferenceObject( device );
++    }
++    free_kernel_object( file );
++}
+ 
+ static void free_dispatch_irp( struct irp_data *irp_data )
+ {
+@@ -551,6 +593,7 @@ static void free_dispatch_irp( struct irp_data *irp_data )
+         irp->UserBuffer = NULL;
+     }
+ 
++    release_file_object( irp_data->file );
+     free( irp_data );
+ }
+ 
+@@ -594,6 +637,8 @@ static NTSTATUS WINAPI dispatch_irp_completion( DEVICE_OBJECT *device, IRP *irp,
+ 
+     EnterCriticalSection( &irp_completion_cs );
+ 
++    if (irp_data->type == IRP_CALL_CLEANUP)
++        irp_data->file->file.Flags |= FO_CLEANUP_COMPLETE;
+     irp_data->complete = TRUE;
+     if (!irp_data->async)
+     {
+@@ -602,17 +647,21 @@ static NTSTATUS WINAPI dispatch_irp_completion( DEVICE_OBJECT *device, IRP *irp,
+         return STATUS_MORE_PROCESSING_REQUIRED;
+     }
+ 
+-    out_size = get_irp_output_size( irp );
+-
+-    SERVER_START_REQ( set_irp_result )
++    list_remove( &irp_data->entry );
++    status = STATUS_SUCCESS;
++    if (irp_data->handle)  /* final CLOSE has no server file or IRP handle */
+     {
+-        req->handle   = wine_server_obj_handle( irp_data->handle );
+-        req->status   = irp->IoStatus.Status;
+-        req->size     = irp->IoStatus.Information;
+-        if (out_size) wine_server_add_data( req, irp->UserBuffer, out_size );
+-        status = wine_server_call( req );
++        out_size = get_irp_output_size( irp );
++        SERVER_START_REQ( set_irp_result )
++        {
++            req->handle   = wine_server_obj_handle( irp_data->handle );
++            req->status   = irp->IoStatus.Status;
++            req->size     = irp->IoStatus.Information;
++            if (out_size) wine_server_add_data( req, irp->UserBuffer, out_size );
++            status = wine_server_call( req );
++        }
++        SERVER_END_REQ;
+     }
+-    SERVER_END_REQ;
+ 
+     free_dispatch_irp( irp_data );
+ 
+@@ -640,7 +689,17 @@ static NTSTATUS dispatch_irp( DEVICE_OBJECT *device, IRP *irp, struct dispatch_c
+     NTSTATUS status;
+ 
+     if (!(irp_data = malloc( sizeof(*irp_data) )))
++    {
++        if (irp->UserBuffer != irp->AssociatedIrp.SystemBuffer)
++            HeapFree( GetProcessHeap(), 0, irp->UserBuffer );
++        if (irp->Flags & IRP_DEALLOCATE_BUFFER)
++            HeapFree( GetProcessHeap(), 0, irp->AssociatedIrp.SystemBuffer );
++        IoFreeIrp( irp );
+         return STATUS_NO_MEMORY;
++    }
++    irp_data->file = CONTAINING_RECORD( irp->Tail.Overlay.OriginalFileObject, struct wine_file, file );
++    InterlockedIncrement( &irp_data->file->refs );
++    irp_data->type = context->params.type;
+     irp_data->handle = context->handle;
+     irp_data->irp = irp;
+     irp_data->async = FALSE;
+@@ -670,17 +729,32 @@ static NTSTATUS dispatch_create( struct dispatch_context *context )
+     IRP *irp;
+     IO_STACK_LOCATION *irpsp;
+     FILE_OBJECT *file;
+-    DEVICE_OBJECT *device = wine_server_get_ptr( context->params.create.device );
++    struct wine_file *open;
++    struct wine_driver *driver;
++    struct wine_device *base = wine_server_get_ptr( context->params.create.device );
+     HANDLE handle = wine_server_ptr_handle( context->params.create.file );
++    DEVICE_OBJECT *device;
+ 
+-    if (!(file = alloc_kernel_object( IoFileObjectType, handle, sizeof(*file), 0 )))
+-        return STATUS_NO_MEMORY;
+-
++    if (!base) return STATUS_INVALID_HANDLE;
++    device = &base->device_obj;
++    if (!(open = create_file_object( handle ))) return STATUS_NO_MEMORY;
++    file = &open->file;
+     TRACE( "device %p -> file %p\n", device, file );
+ 
+-    file->Type = 5;  /* MSDN */
+-    file->Size = sizeof(*file);
+-    file->DeviceObject = device;
++    /* Stop must not unmap the dispatch routine while a file can still
++     * receive IRPs. Do not hold drivers_cs across a driver callback. */
++    EnterCriticalSection( &drivers_cs );
++    driver = CONTAINING_RECORD( device->DriverObject, struct wine_driver, driver_obj );
++    if (base->deleted || driver->unloading)
++    {
++        LeaveCriticalSection( &drivers_cs );
++        return STATUS_DELETE_PENDING;
++    }
++    ++driver->open_files;
++    ObReferenceObject( driver );
++    ObReferenceObject( device );
++    open->device = file->DeviceObject = device;
++    LeaveCriticalSection( &drivers_cs );
+ 
+     device = IoGetAttachedDevice( device );
+ 
+@@ -707,40 +781,41 @@ static NTSTATUS dispatch_create( struct dispatch_context *context )
+     return dispatch_irp( device, irp, context );
+ }
+ 
+-/* process a close request for a given file */
++/* CLEANUP still has a server-side file. CLOSE takes over its local reference
++ * and may itself pend, in which case the IRP keeps the file alive. */
+ static NTSTATUS dispatch_close( struct dispatch_context *context )
+ {
+-    IRP *irp;
++    struct wine_file *open = wine_server_get_ptr( context->params.close.file );
++    BOOL final = context->params.type == IRP_CALL_CLOSE;
++    NTSTATUS status = STATUS_DELETE_PENDING;
++    struct wine_device *base;
+     IO_STACK_LOCATION *irpsp;
+     DEVICE_OBJECT *device;
+-    FILE_OBJECT *file = wine_server_get_ptr( context->params.close.file );
+-
+-    if (!file) return STATUS_INVALID_HANDLE;
+-
+-    device = IoGetAttachedDevice( file->DeviceObject );
+-
+-    TRACE( "device %p file %p\n", device, file );
++    IRP *irp;
+ 
++    if (!open) return STATUS_INVALID_HANDLE;
++    base = (struct wine_device *)open->device;
++    EnterCriticalSection( &drivers_cs );
++    device = base && !base->deleted ? open->device : NULL;
++    LeaveCriticalSection( &drivers_cs );
++    if (!device) goto done;
++    device = IoGetAttachedDevice( device );
+     if (!(irp = IoAllocateIrp( device->StackSize, FALSE )))
+     {
+-        ObDereferenceObject( file );
+-        return STATUS_NO_MEMORY;
++        status = STATUS_NO_MEMORY;
++        goto done;
+     }
+-
+     irpsp = IoGetNextIrpStackLocation( irp );
+-    irpsp->MajorFunction = IRP_MJ_CLOSE;
+-    irpsp->FileObject = file;
+-
+-    irp->Tail.Overlay.OriginalFileObject = file;
++    irpsp->MajorFunction = final ? IRP_MJ_CLOSE : IRP_MJ_CLEANUP;
++    irpsp->FileObject = &open->file;
++    irp->Tail.Overlay.OriginalFileObject = &open->file;
+     irp->Tail.Overlay.Thread = (PETHREAD)KeGetCurrentThread();
+-    irp->RequestorMode = UserMode;
+-    irp->AssociatedIrp.SystemBuffer = NULL;
+-    irp->UserBuffer = NULL;
+-    irp->UserIosb = NULL;
+-    irp->UserEvent = NULL;
+-
++    irp->RequestorMode = KernelMode;
+     irp->Flags |= IRP_CLOSE_OPERATION;
+-    return dispatch_irp( device, irp, context );
++    status = dispatch_irp( device, irp, context );
++done:
++    if (final) release_file_object( open );
++    return status;
+ }
+ 
+ /* process a read request for a given device */
+@@ -1023,18 +1098,24 @@ static NTSTATUS dispatch_free( struct dispatch_context *context )
+ {
+     void *obj = wine_server_get_ptr( context->params.free.obj );
+     TRACE( "freeing %p object\n", obj );
+-    free_kernel_object( obj );
++    if (ObGetObjectType( obj ) == IoFileObjectType) release_file_object( obj );
++    else free_kernel_object( obj );
+     return STATUS_SUCCESS;
+ }
+ 
+ static NTSTATUS dispatch_cancel( struct dispatch_context *context )
+ {
+-    IRP *irp = wine_server_get_ptr( context->params.cancel.irp );
+-
+-    TRACE( "%p\n", irp );
++    struct irp_data *data;
+ 
++    /* A queued cancellation may arrive after CLEANUP completed the IRP.
++     * A recycled IRP address must not cancel a different request. */
+     EnterCriticalSection( &irp_completion_cs );
+-    IoCancelIrp( irp );
++    LIST_FOR_EACH_ENTRY( data, &pending_irps, struct irp_data, entry )
++    {
++        if (data->id != context->params.cancel.irp) continue;
++        IoCancelIrp( data->irp );
++        break;
++    }
+     LeaveCriticalSection( &irp_completion_cs );
+     return STATUS_SUCCESS;
+ }
+@@ -1053,7 +1134,8 @@ static const dispatch_func dispatch_funcs[] =
+     dispatch_ioctl,    /* IRP_CALL_IOCTL */
+     dispatch_volume,   /* IRP_CALL_VOLUME */
+     dispatch_free,     /* IRP_CALL_FREE */
+-    dispatch_cancel    /* IRP_CALL_CANCEL */
++    dispatch_cancel,   /* IRP_CALL_CANCEL */
++    dispatch_close     /* IRP_CALL_CLEANUP */
+ };
+ 
+ /* helper function to update service status */
+@@ -1126,6 +1208,7 @@ PEPROCESS PsInitialSystemProcess = NULL;
+ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+ {
+     HANDLE manager = get_device_manager();
++    client_ptr_t next_id = 0;
+     struct dispatch_context context = {.in_size = 4096};
+     NTSTATUS status = STATUS_SUCCESS;
+     struct wine_driver *driver;
+@@ -1161,7 +1244,7 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+             {
+                 IRP *irp = context.irp_data->irp;
+ 
+-                req->user_ptr = wine_server_client_ptr( irp );
++                req->user_ptr = context.irp_data->id = ++next_id;
+                 req->status   = status;
+ 
+                 if (context.irp_data->complete)
+@@ -1219,6 +1302,7 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+             else
+             {
+                 context.irp_data->async = TRUE;
++                list_add_tail( &pending_irps, &context.irp_data->entry );
+             }
+         }
+         else
+@@ -1959,6 +2043,7 @@ void WINAPI IoDeleteDevice( DEVICE_OBJECT *device )
+ 
+     TRACE( "%p\n", device );
+ 
++    EnterCriticalSection( &drivers_cs );
+     SERVER_START_REQ( delete_device )
+     {
+         req->manager = wine_server_obj_handle( get_device_manager() );
+@@ -1966,6 +2051,8 @@ void WINAPI IoDeleteDevice( DEVICE_OBJECT *device )
+         status = wine_server_call( req );
+     }
+     SERVER_END_REQ;
++    if (!status) CONTAINING_RECORD( device, struct wine_device, device_obj )->deleted = TRUE;
++    LeaveCriticalSection( &drivers_cs );
+ 
+     if (status == STATUS_SUCCESS)
+     {
+@@ -5184,22 +5271,29 @@ NTSTATUS WINAPI ZwUnloadDriver( const UNICODE_STRING *service_name )
+     if (!get_drv_name( &drv_name, service_name ))
+         return STATUS_NO_MEMORY;
+ 
++    EnterCriticalSection( &drivers_cs );
+     entry = wine_rb_get( &wine_drivers, &drv_name );
+     RtlFreeUnicodeString( &drv_name );
+     if (!entry)
+     {
++        LeaveCriticalSection( &drivers_cs );
+         ERR( "failed to locate driver %s\n", debugstr_us(service_name) );
+         return STATUS_OBJECT_NAME_NOT_FOUND;
+     }
+     driver = WINE_RB_ENTRY_VALUE( entry, struct wine_driver, entry );
+ 
+-    if (!driver->service_handle || !driver->driver_obj.DriverUnload)
+-        return STATUS_INVALID_DEVICE_REQUEST;
+-    if (!list_empty( &driver->root_pnp_devices ))
++    if (!driver->service_handle || !driver->driver_obj.DriverUnload || !list_empty( &driver->root_pnp_devices ))
+     {
+-        ERR( "cannot unload driver %s which still has running PnP devices\n", debugstr_us(service_name) );
++        LeaveCriticalSection( &drivers_cs );
+         return STATUS_INVALID_DEVICE_REQUEST;
+     }
++    if (driver->unloading || driver->open_files)
++    {
++        LeaveCriticalSection( &drivers_cs );
++        return STATUS_DEVICE_BUSY;
++    }
++    driver->unloading = TRUE;
++    LeaveCriticalSection( &drivers_cs );
+ 
+     unload_driver( entry, NULL );
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 11884c6..44ed6b6 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -102,6 +102,8 @@ struct wine_driver
+     DRIVER_EXTENSION driver_extension;
+     UNICODE_STRING registry_path;
+     SERVICE_STATUS_HANDLE service_handle;
++    unsigned int open_files;
++    BOOL unloading;
+     struct wine_rb_entry entry;
+     struct list root_pnp_devices;
+ };
+@@ -124,6 +126,7 @@ struct wine_device
+     DEVOBJ_EXTENSION devobj_ext;
+     DEVICE_RELATIONS *children;
+     HKEY dyn_data_key;
++    BOOL deleted;
+ 
+     /* Combination of device_id and instance_id. Only set on PDO devices. */
+     WCHAR device_instance_id[MAX_DEVICE_ID_LEN];
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index 0809ebc..273a583 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -283,6 +283,7 @@ typedef struct _KGUARDED_MUTEX
+ } KGUARDED_MUTEX, *PKGUARDED_MUTEX;
+ 
+ #define FO_DIRECT_DEVICE_OPEN             0x00000800
++#define FO_CLEANUP_COMPLETE               0x00004000
+ #define VPB_MOUNTED                       0x0001
+ #define MAXIMUM_VOLUME_LABEL_LENGTH       (32 * sizeof(WCHAR))
+ 
+diff --git a/server/device.c b/server/device.c
+index ba5d1b0..30b8a93 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -188,7 +188,8 @@ struct device_file
+     struct device         *device;        /* device for this file */
+     struct fd             *fd;            /* file descriptor for irp */
+     struct list            kernel_object; /* list of kernel object pointers */
+-    int                    closed;        /* closed file flag */
++    int                    created;       /* CREATE completed successfully */
++    int                    closed;        /* last handle queued CLEANUP */
+     struct list            entry;         /* entry in device list */
+     struct list            requests;      /* list of pending irp requests */
+ };
+@@ -198,6 +199,7 @@ static struct fd *device_file_get_fd( struct object *obj );
+ static WCHAR *device_file_get_full_name( struct object *obj, data_size_t max, data_size_t *len );
+ static struct list *device_file_get_kernel_obj_list( struct object *obj );
+ static int device_file_close_handle( struct object *obj, struct process *process, obj_handle_t handle );
++static int queue_cleanup( struct device_file *file, struct thread *thread );
+ static void device_file_destroy( struct object *obj );
+ static enum server_fd_type device_file_get_fd_type( struct fd *fd );
+ static void device_file_create( struct fd *fd, struct async *async, unsigned int access,
+@@ -369,6 +371,15 @@ static void set_irp_result( struct irp_call *irp, unsigned int status,
+ 
+     if (!file) return;  /* already finished */
+ 
++    /* The temporary CREATE handle is also closed on a rejected open. */
++    if (irp->params.type == IRP_CALL_CREATE && (NTSTATUS)status >= 0 &&
++        status != STATUS_PENDING && status != STATUS_REPARSE)
++    {
++        file->created = 1;
++        /* The opening process may have exited while CREATE was pending. */
++        if (!file->obj.handle_count) queue_cleanup( file, irp->thread );
++    }
++
+     /* remove it from the device queue */
+     list_remove( &irp->dev_entry );
+     irp->file = NULL;
+@@ -470,7 +481,10 @@ static void add_irp_to_queue( struct device_manager *manager, struct irp_call *i
+     grab_object( irp );  /* grab reference for queued irp */
+     irp->thread = thread ? (struct thread *)grab_object( thread ) : NULL;
+     if (irp->file) list_add_tail( &irp->file->requests, &irp->dev_entry );
+-    list_add_tail( &manager->requests, &irp->mgr_entry );
++    /* A synchronous cleanup can finish while the next request is already
++     * queued. Finish that close before dispatching the next client IRP. */
++    if (irp->params.type == IRP_CALL_CLOSE) list_add_head( &manager->requests, &irp->mgr_entry );
++    else list_add_tail( &manager->requests, &irp->mgr_entry );
+     if (list_head( &manager->requests ) == &irp->mgr_entry) signal_sync( manager->sync );
+ }
+ 
+@@ -485,7 +499,7 @@ static struct object *device_open_file( struct object *obj, unsigned int access,
+     if (!(file = alloc_object( &device_file_ops ))) return NULL;
+ 
+     file->device = (struct device *)grab_object( device );
+-    file->closed = 0;
++    file->created = file->closed = 0;
+     list_init( &file->kernel_object );
+     list_init( &file->requests );
+     list_add_tail( &device->files, &file->entry );
+@@ -548,25 +562,24 @@ static struct list *device_file_get_kernel_obj_list( struct object *obj )
+     return &file->kernel_object;
+ }
+ 
+-static int device_file_close_handle( struct object *obj, struct process *process, obj_handle_t handle )
++static int queue_cleanup( struct device_file *file, struct thread *thread )
+ {
+-    struct device_file *file = (struct device_file *)obj;
++    union irp_params params = { .type = IRP_CALL_CLEANUP };
++    struct irp_call *irp;
+ 
+-    if (!file->closed && file->device->manager && obj->handle_count == 1)  /* last handle */
+-    {
+-        struct irp_call *irp;
+-        union irp_params params;
++    if (!(irp = create_irp( file, &params, NULL ))) return 0;
++    file->closed = 1;
++    add_irp_to_queue( file->device->manager, irp, thread );
++    release_object( irp );
++    return 1;
++}
+ 
+-        file->closed = 1;
+-        memset( &params, 0, sizeof(params) );
+-        params.close.type = IRP_CALL_CLOSE;
++static int device_file_close_handle( struct object *obj, struct process *process, obj_handle_t handle )
++{
++    struct device_file *file = (struct device_file *)obj;
+ 
+-        if ((irp = create_irp( file, &params, NULL )))
+-        {
+-            add_irp_to_queue( file->device->manager, irp, current );
+-            release_object( irp );
+-        }
+-    }
++    if (file->created && !file->closed && file->device->manager && obj->handle_count == 1)
++        return queue_cleanup( file, current );
+     return 1;
+ }
+ 
+@@ -590,6 +603,7 @@ static int fill_irp_params( struct device_manager *manager, struct irp_call *irp
+     switch (irp->params.type)
+     {
+     case IRP_CALL_NONE:
++    case IRP_CALL_CLOSE:
+     case IRP_CALL_FREE:
+     case IRP_CALL_CANCEL:
+         break;
+@@ -598,7 +612,7 @@ static int fill_irp_params( struct device_manager *manager, struct irp_call *irp
+                                                    irp->params.create.access, 0 );
+         if (!irp->params.create.file) return 0;
+         break;
+-    case IRP_CALL_CLOSE:
++    case IRP_CALL_CLEANUP:
+         irp->params.close.file     = get_kernel_object_ptr( manager, &irp->file->obj );
+         break;
+     case IRP_CALL_READ:
+@@ -799,7 +813,9 @@ static void delete_file( struct device_file *file )
+     /* the pending requests may be the only thing holding a reference to the file */
+     grab_object( file );
+ 
+-    /* terminate all pending requests */
++    /* Do not dispatch CLOSE back into a driver removing its device, even
++     * if terminating the last IRP below drops the last file reference. */
++    file->created = file->closed = 0;
+     LIST_FOR_EACH_ENTRY_SAFE( irp, next, &file->requests, struct irp_call, dev_entry )
+     {
+         list_remove( &irp->mgr_entry );
+@@ -925,6 +941,20 @@ void free_kernel_objects( struct object *obj )
+         params.free.type = IRP_CALL_FREE;
+         params.free.obj  = kernel_object->user_ptr;
+ 
++        /* Only the device's own manager dispatched CREATE. At zero references
++         * the server object cannot be resurrected: CLOSE replaces FREE and
++         * transfers the local FILE_OBJECT to the final completion routine. */
++        if (obj->ops == &device_file_ops)
++        {
++            struct device_file *file = (struct device_file *)obj;
++
++            if (file->closed && file->device->manager == kernel_object->manager)
++            {
++                params.close.type = IRP_CALL_CLOSE;
++                params.close.file = kernel_object->user_ptr;
++            }
++        }
++
+         if ((irp = create_irp( NULL, &params, NULL )))
+         {
+             add_irp_to_queue( kernel_object->manager, irp, NULL );
+@@ -1026,15 +1056,16 @@ DECL_HANDLER(get_next_device_request)
+                 async_wake_obj( irp->async );
+                 if (irp->canceled)
+                 {
+-                    /* if it was canceled during dispatch, we couldn't queue cancel
+-                     * call without client pointer, so we need to do it now */
++                    /* Cancellation during dispatch had to wait for the host's request ID. */
+                     cancel_irp_call( irp );
+                 }
+             }
+         }
+-        else
++        else if (req->prev)
+         {
+-            set_irp_result( irp, req->status, NULL, 0, 0 );
++            /* CLEANUP has a file and a completion handle but no client async.
++             * Keep it queued on the file until set_irp_result if it pends. */
++            set_irp_result( irp, req->iosb_status, NULL, 0, 0 );
+         }
+ 
+         if (req->prev)
+diff --git a/server/protocol.def b/server/protocol.def
+index 077ae7f..a330da7 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -779,7 +779,8 @@ enum irp_type
+     IRP_CALL_IOCTL,
+     IRP_CALL_VOLUME,
+     IRP_CALL_FREE,
+-    IRP_CALL_CANCEL
++    IRP_CALL_CANCEL,
++    IRP_CALL_CLEANUP
+ };
+ 
+ union irp_params
+@@ -796,7 +797,7 @@ union irp_params
+     } create;
+     struct
+     {
+-        enum irp_type    type;      /* IRP_CALL_CLOSE */
++        enum irp_type    type;      /* IRP_CALL_CLEANUP or IRP_CALL_CLOSE */
+         int              __pad;
+         client_ptr_t     file;      /* opaque ptr for the file object */
+     } close;
+@@ -854,7 +855,7 @@ union irp_params
+     {
+         enum irp_type    type;      /* IRP_CALL_CANCEL */
+         int              __pad;
+-        client_ptr_t     irp;       /* opaque ptr for canceled irp */
++        client_ptr_t     irp;       /* opaque cookie for canceled irp */
+     } cancel;
+ };
+ 
+@@ -3818,7 +3819,7 @@ struct handle_info
+     obj_handle_t manager;         /* handle to the device manager */
+     obj_handle_t prev;            /* handle to the previous irp */
+     unsigned int status;          /* status of the previous irp */
+-    client_ptr_t user_ptr;        /* user pointer of the previous irp */
++    client_ptr_t user_ptr;        /* cancellation cookie of the previous irp */
+     int          pending;         /* was the previous irp marked pending? */
+     unsigned int iosb_status;     /* IOSB status of the previous irp */
+     data_size_t  result;          /* IOSB result of the previous irp */
+diff --git a/server/trace.c b/server/trace.c
+index 75a08f4..c2b685a 100644
+--- a/server/trace.c
++++ b/server/trace.c
+@@ -443,8 +443,9 @@ static void dump_irp_params( const char *prefix, const union irp_params *data )
+         dump_uint64( ",device=", &data->create.device );
+         fprintf( stderr, ",file=%08x}", data->create.file );
+         break;
++    case IRP_CALL_CLEANUP:
+     case IRP_CALL_CLOSE:
+-        fprintf( stderr, "%s{CLOSE", prefix );
++        fprintf( stderr, "%s{%s", prefix, data->type == IRP_CALL_CLOSE ? "CLOSE" : "CLEANUP" );
+         dump_uint64( ",file=", &data->close.file );
+         fputc( '}', stderr );
+         break;
+diff --git a/tools/make_requests b/tools/make_requests
+index 36bf1f8..3646649 100755
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,9 +327,9 @@ sub GET_PROTOCOL_VERSION()
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    # A clean FineWine build already uses 994 for the MSync protocol. Keep
+-    # the driver list requests distinct even when generating both at once.
+-    return $protocol < 994 ? 994 : $protocol;
++    # Clean builds apply the MSync (994), driver list (995) and separate
++    # device cleanup/close protocols together, before the first generation.
++    return $protocol < 995 ? 995 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server

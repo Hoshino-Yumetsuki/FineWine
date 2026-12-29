@@ -1,0 +1,407 @@
+ntoskrnl: retain section views while locked MDLs alias them
+
+Based on the behavior introduced by DW Proton commit
+0550176c41d6d1c32e23caf4d3ac3accc7258a4a (NelloKudo), adapted to the
+standalone Wine 12.0-rc1 runtime.
+
+Wine uses the original address as the system mapping. Hold the actual
+NTDLL data-section view, not an address interval inferred from an MDL.
+Serialize view lookup, alias reference changes and the final unmap under
+virtual_mutex. This also covers an unmap by an address outside any MDL
+range, a real process handle routed through the standard unmap path, and
+multiple MDLs in the same view. A pending unmap rejects new aliases and
+completes on the last MmUnmapLockedPages, MmUnlockPages or IoFreeMdl.
+On bookkeeping allocation failure, do not publish a mapping. Callers
+must still synchronize the lifetime of the MDL object itself.
+
+This is not physical page locking or a separate system-VA mapping. It
+covers ordinary data sections only, not images, system/private views or
+placeholder-backed views. Wine continues to reserve the original VA until
+the last alias is released. No Windows API or export is added; the PE
+side uses a Wine-private class on the existing virtual memory syscall.
+
+Regression: tests/runtime/driver-checks.sh builds the native ARM64 driver
+in tests/runtime/mdl-view-lifetime.c and requires successful DriverEntry.
+The test covers disjoint aliases, repeated mapping, unmap by base/interior
+address, duplicate unmap, late map rejection, all three cleanup paths and
+an unmap/release race. It does not inject allocation failures.
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -125,7 +125,19 @@
+     void         *base;          /* base address */
+     size_t        size;          /* size in bytes */
+     unsigned int  protect;       /* protection for all pages at allocation time and SEC_* flags */
++    unsigned int  mdl_refs;       /* active MDL aliases of this view */
++    BOOL          mdl_unmap_pending;
+ };
++
++struct mdl_mapping
++{
++    struct list entry;
++    const void *key;              /* opaque MDL identity, never dereferenced */
++    struct file_view *view;
++};
++
++/* Protected by virtual_mutex, along with the view tree. */
++static struct list mdl_mappings = LIST_INIT( mdl_mappings );
+ 
+ /* per-page protection flags */
+ #define VPROT_READ       0x01
+@@ -1911,20 +1923,27 @@
+  */
+ static struct file_view *alloc_view(void)
+ {
++    struct file_view *view;
++
+     if (next_free_view)
+     {
+-        struct file_view *ret = next_free_view;
+-        next_free_view = *(struct file_view **)ret;
+-        return ret;
++        view = next_free_view;
++        next_free_view = *(struct file_view **)view;
+     }
+-    if (view_block_start == view_block_end)
++    else
+     {
+-        void *ptr = anon_mmap_alloc( view_block_size, PROT_READ | PROT_WRITE );
+-        if (ptr == MAP_FAILED) return NULL;
+-        view_block_start = ptr;
+-        view_block_end = view_block_start + view_block_size / sizeof(*view_block_start);
++        if (view_block_start == view_block_end)
++        {
++            void *ptr = anon_mmap_alloc( view_block_size, PROT_READ | PROT_WRITE );
++            if (ptr == MAP_FAILED) return NULL;
++            view_block_start = ptr;
++            view_block_end = view_block_start + view_block_size / sizeof(*view_block_start);
++        }
++        view = view_block_start++;
+     }
+-    return view_block_start++;
++    view->mdl_refs = 0;
++    view->mdl_unmap_pending = FALSE;
++    return view;
+ }
+ 
+ 
+@@ -1935,6 +1954,15 @@
+  */
+ static void free_view( struct file_view *view )
+ {
++    struct mdl_mapping *mapping, *next;
++
++    if (view->mdl_refs)
++        LIST_FOR_EACH_ENTRY_SAFE( mapping, next, &mdl_mappings, struct mdl_mapping, entry )
++        {
++            if (mapping->view != view) continue;
++            list_remove( &mapping->entry );
++            free( mapping );
++        }
+     *(struct file_view **)view = next_free_view;
+     next_free_view = view;
+ }
+@@ -7827,7 +7855,29 @@
+     }
+ }
+ 
++
++/* virtual_mutex must be held by the caller. */
++static NTSTATUS unmap_local_section_view( struct file_view *view, ULONG flags )
++{
++    NTSTATUS status;
+ 
++    SERVER_START_REQ( unmap_view )
++    {
++        req->base = wine_server_client_ptr( view->base );
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    if (!status)
++    {
++        if (memtrace_on()) memtrace_event( MT_UNMAP, view->base, view->size, 0, 0 );
++        if (view->protect & SEC_IMAGE) release_builtin_module( view->base );
++        if (flags & MEM_PRESERVE_PLACEHOLDER) free_pages_preserve_placeholder( view, view->base, view->size );
++        else delete_view( view );
++    }
++    else FIXME( "failed to unmap %p %x\n", view->base, status );
++    return status;
++}
++
+ /***********************************************************************
+  *             unmap_view_of_section
+  *
+@@ -7875,20 +7925,14 @@
+         }
+     }
+ 
+-    SERVER_START_REQ( unmap_view )
++    if (view->mdl_unmap_pending) goto done;
++    if (view->mdl_refs)
+     {
+-        req->base = wine_server_client_ptr( view->base );
+-        status = wine_server_call( req );
+-    }
+-    SERVER_END_REQ;
+-    if (!status)
+-    {
+-        if (memtrace_on()) memtrace_event( MT_UNMAP, view->base, view->size, 0, 0 );
+-        if (view->protect & SEC_IMAGE) release_builtin_module( view->base );
+-        if (flags & MEM_PRESERVE_PLACEHOLDER) free_pages_preserve_placeholder( view, view->base, view->size );
+-        else delete_view( view );
++        /* The current virtual address is also the MDLs' system address. */
++        view->mdl_unmap_pending = TRUE;
++        status = STATUS_SUCCESS;
+     }
+-    else FIXME( "failed to unmap %p %x\n", view->base, status );
++    else status = unmap_local_section_view( view, flags );
+ done:
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     return status;
+@@ -8321,7 +8365,67 @@
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     return ret;
+ }
++
++/* A nonempty range acquires a reference; an empty range releases the reference for key. */
++static NTSTATUS set_mdl_mapping( const MEMORY_RANGE_ENTRY *range, const void *key )
++{
++    struct mdl_mapping *mapping;
++    struct file_view *view;
++    NTSTATUS status = STATUS_NOT_MAPPED_VIEW;
++    sigset_t sigset;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    LIST_FOR_EACH_ENTRY( mapping, &mdl_mappings, struct mdl_mapping, entry )
++    {
++        if (mapping->key != key) continue;
++        if (range->NumberOfBytes)
++        {
++            status = STATUS_INVALID_PARAMETER;
++            goto done;
++        }
++        view = mapping->view;
++        list_remove( &mapping->entry );
++        free( mapping );
++        if (!--view->mdl_refs && view->mdl_unmap_pending)
++        {
++            /* On failure, a subsequent ordinary unmap can retry. */
++            view->mdl_unmap_pending = FALSE;
++            unmap_local_section_view( view, 0 );
++        }
++        status = STATUS_SUCCESS;
++        goto done;
++    }
+ 
++    if (!range->NumberOfBytes) goto done;
++    if (!(view = find_view( range->VirtualAddress, 0 )))
++    {
++        status = STATUS_MEMORY_NOT_ALLOCATED;
++        goto done;
++    }
++    /* Only ordinary data section views have the aliased lifetime. */
++    if (is_view_valloc( view ) || (view->protect & (SEC_IMAGE | VPROT_SYSTEM | VPROT_PLACEHOLDER))) goto done;
++    if (view->mdl_unmap_pending ||
++        range->NumberOfBytes > view->size - ((UINT_PTR)range->VirtualAddress - (UINT_PTR)view->base))
++    {
++        status = STATUS_MEMORY_NOT_ALLOCATED;
++        goto done;
++    }
++    if (!(mapping = malloc( sizeof(*mapping) )))
++    {
++        status = STATUS_NO_MEMORY;
++        goto done;
++    }
++    mapping->key = key;
++    mapping->view = view;
++    list_add_tail( &mdl_mappings, &mapping->entry );
++    ++view->mdl_refs;
++    status = STATUS_SUCCESS;
++
++done:
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return status;
++}
++
+ /***********************************************************************
+  *           NtSetInformationVirtualMemory   (NTDLL.@)
+  *           ZwSetInformationVirtualMemory   (NTDLL.@)
+@@ -8351,6 +8455,24 @@
+         if (!count) return STATUS_INVALID_PARAMETER_3;
+         return set_dirty_state_information( count, addresses );
+ 
++    case VmWineMdlMappingInformation:
++    {
++        MEMORY_RANGE_ENTRY range;
++
++        if (process != NtCurrentProcess()) return STATUS_NOT_SUPPORTED;
++        if (count != 1 || !addresses || !ptr || size) return STATUS_INVALID_PARAMETER;
++        __TRY
++        {
++            range = *addresses;
++        }
++        __EXCEPT
++        {
++            return STATUS_ACCESS_VIOLATION;
++        }
++        __ENDTRY
++        return set_mdl_mapping( &range, ptr );
++    }
++
+     default:
+         FIXME("(%p,info_class=%d,%lu,%p,%p,%u) Unknown information class\n",
+               process, info_class, count, addresses, ptr, size);
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1399,7 +1399,19 @@
+     return NULL;
+ }
+ 
++
++/* Serialize publication and release of a mapping for a live MDL. */
++DECLARE_CRITICAL_SECTION(mdl_mapping_cs);
+ 
++static BOOL release_mdl_mapping( MDL *mdl )
++{
++    const USHORT flags = MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED;
++    MEMORY_RANGE_ENTRY range = {0};
++
++    if ((mdl->MdlFlags & flags) != flags || !mdl->ByteCount) return FALSE;
++    return !NtSetInformationVirtualMemory( NtCurrentProcess(), VmWineMdlMappingInformation, 1, &range, mdl, 0 );
++}
++
+ /***********************************************************************
+  *           IoAllocateMdl  (NTOSKRNL.EXE.@)
+  */
+@@ -1443,7 +1455,10 @@
+ void WINAPI IoFreeMdl(PMDL mdl)
+ {
+     TRACE("%p\n", mdl);
++    EnterCriticalSection( &mdl_mapping_cs );
++    if (mdl) release_mdl_mapping( mdl );
+     HeapFree(GetProcessHeap(), 0, mdl);
++    LeaveCriticalSection( &mdl_mapping_cs );
+ }
+ 
+ 
+@@ -3483,11 +3498,35 @@
+  */
+ PVOID WINAPI MmMapLockedPages( MDL *mdl, KPROCESSOR_MODE mode )
+ {
++    NTSTATUS status;
++    void *addr;
++
+     TRACE( "%p %u\n", mdl, mode );
+ 
+-    mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
+-    mdl->MappedSystemVa = (char *)mdl->StartVa + mdl->ByteOffset;
+-    return mdl->MappedSystemVa;
++    EnterCriticalSection( &mdl_mapping_cs );
++    if (mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA) addr = mdl->MappedSystemVa;
++    else
++    {
++        addr = (char *)mdl->StartVa + mdl->ByteOffset;
++        if ((mdl->MdlFlags & MDL_PAGES_LOCKED) && mdl->ByteCount)
++        {
++            MEMORY_RANGE_ENTRY range = {addr, mdl->ByteCount};
++
++            status = NtSetInformationVirtualMemory( NtCurrentProcess(), VmWineMdlMappingInformation,
++                                                    1, &range, mdl, 0 );
++            if (status && status != STATUS_NOT_MAPPED_VIEW)
++            {
++                addr = NULL;
++                goto done;
++            }
++        }
++        mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
++        mdl->MappedSystemVa = addr;
++    }
++
++done:
++    LeaveCriticalSection( &mdl_mapping_cs );
++    return addr;
+ }
+ 
+ /***********************************************************************
+@@ -3511,7 +3550,10 @@
+ {
+     TRACE( "%p %p\n", base, mdl );
+ 
++    EnterCriticalSection( &mdl_mapping_cs );
++    release_mdl_mapping( mdl );
+     mdl->MdlFlags &= ~MDL_MAPPED_TO_SYSTEM_VA;
++    LeaveCriticalSection( &mdl_mapping_cs );
+ }
+ 
+ /***********************************************************************
+@@ -3539,7 +3581,9 @@
+ {
+     TRACE("(%p, %u, %u)\n", MemoryDescriptorList, AccessMode, Operation);
+ 
++    EnterCriticalSection( &mdl_mapping_cs );
+     MemoryDescriptorList->MdlFlags |= MDL_PAGES_LOCKED;
++    LeaveCriticalSection( &mdl_mapping_cs );
+ }
+ 
+ 
+@@ -3559,7 +3603,10 @@
+ {
+     TRACE("(%p)\n", MemoryDescriptorList);
+ 
++    EnterCriticalSection( &mdl_mapping_cs );
++    if (release_mdl_mapping( MemoryDescriptorList )) MemoryDescriptorList->MdlFlags &= ~MDL_MAPPED_TO_SYSTEM_VA;
+     MemoryDescriptorList->MdlFlags &= ~MDL_PAGES_LOCKED;
++    LeaveCriticalSection( &mdl_mapping_cs );
+ }
+ 
+ 
+diff --git a/dlls/wow64/virtual.c b/dlls/wow64/virtual.c
+--- a/dlls/wow64/virtual.c
++++ b/dlls/wow64/virtual.c
+@@ -28,6 +28,7 @@
+ #include "winioctl.h"
+ #include "wow64_private.h"
+ #include "wine/debug.h"
++#include "wine/exception.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wow);
+ 
+@@ -792,6 +793,24 @@
+ 
+     MEMORY_RANGE_ENTRY *addresses;
+ 
++    if (info_class == VmWineMdlMappingInformation)
++    {
++        MEMORY_RANGE_ENTRY range;
++
++        if (count != 1 || !addresses32 || !ptr || len) return STATUS_INVALID_PARAMETER;
++        __TRY
++        {
++            range.VirtualAddress = ULongToPtr( addresses32->VirtualAddress );
++            range.NumberOfBytes = addresses32->NumberOfBytes;
++        }
++        __EXCEPT_PAGE_FAULT
++        {
++            return STATUS_ACCESS_VIOLATION;
++        }
++        __ENDTRY
++        return NtSetInformationVirtualMemory( process, info_class, 1, &range, ptr, 0 );
++    }
++
+     if (!count) return STATUS_INVALID_PARAMETER_3;
+     addresses = memory_range_entry_array_32to64( addresses32, count );
+ 
+diff --git a/include/winternl.h b/include/winternl.h
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -2541,6 +2541,8 @@
+     VmPhysicalContiguityInformation,
+     VmVirtualMachinePrepopulateInformation,
+     VmRemoveFromWorkingSetInformation,
++
++    VmWineMdlMappingInformation = 1000, /* Wine extension for ntoskrnl */
+ } VIRTUAL_MEMORY_INFORMATION_CLASS, *PVIRTUAL_MEMORY_INFORMATION_CLASS;
+ 
+ typedef struct _MEMORY_RANGE_ENTRY

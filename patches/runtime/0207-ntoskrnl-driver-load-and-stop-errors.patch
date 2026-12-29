@@ -1,0 +1,96 @@
+Subject: [PATCH] ntoskrnl, services: Handle failed driver loads and refused stops.
+
+DriverEntry failure removes the module record, but a host shared with other
+services also needs to drop the loader reference. Otherwise subsequent
+attempts can see the old image and its initialized data.
+
+Follow the WDK ZwUnloadDriver contract for drivers without DriverUnload
+and active root PnP devices. Forwarded driver controls carry the unload
+result in the pipe reply. Do not override an error or treat a retry as
+a request to forcefully detach the driver from its host.
+
+FineWine implementation. Regression: tests/runtime/driver-unload.c.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 631acb8..31a0a57 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -5046,7 +5046,14 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
+     TRACE_(relay)( "\1Ret  driver init %p (obj=%p,str=%s) retval=%08lx\n",
+                    driver_object->DriverInit, driver_object, wine_dbgstr_w(keyname->Buffer), status );
+ 
+-    if (status) set_kernel_module( module, FALSE );
++    if (status)
++    {
++        /* Balance this load even when the host stays up for another
++         * service. The failed driver will never reach unload_driver(). */
++        set_kernel_module( module, FALSE );
++        FreeLibrary( module );
++        return status;
++    }
+     TRACE( "init done for %s obj %p\n", wine_dbgstr_w(driver_name), driver_object );
+     TRACE( "- DriverInit = %p\n", driver_object->DriverInit );
+     TRACE( "- DriverStartIo = %p\n", driver_object->DriverStartIo );
+@@ -5186,10 +5193,12 @@ NTSTATUS WINAPI ZwUnloadDriver( const UNICODE_STRING *service_name )
+     }
+     driver = WINE_RB_ENTRY_VALUE( entry, struct wine_driver, entry );
+ 
++    if (!driver->service_handle || !driver->driver_obj.DriverUnload)
++        return STATUS_INVALID_DEVICE_REQUEST;
+     if (!list_empty( &driver->root_pnp_devices ))
+     {
+         ERR( "cannot unload driver %s which still has running PnP devices\n", debugstr_us(service_name) );
+-        return STATUS_UNSUCCESSFUL;
++        return STATUS_INVALID_DEVICE_REQUEST;
+     }
+ 
+     unload_driver( entry, NULL );
+diff --git a/programs/services/rpc.c b/programs/services/rpc.c
+index 2f4d4a5..b1b6577 100644
+--- a/programs/services/rpc.c
++++ b/programs/services/rpc.c
+@@ -1379,9 +1379,9 @@ DWORD __cdecl svcctl_ControlService(
+         return ERROR_INVALID_SERVICE_CONTROL;
+     }
+ 
+-    /* Remember that we tried to shutdown this service. When the service is
+-     * still running on the second invocation, it will be forcefully killed. */
+-    if (dwControl == SERVICE_CONTROL_STOP)
++    /* A forwarded STOP is a synchronous attempt to unload one driver.
++     * Refusal must not detach it from the host on the next control. */
++    if (dwControl == SERVICE_CONTROL_STOP && !service->service_entry->shared_process)
+         service->service_entry->force_shutdown = TRUE;
+ 
+     /* Hold a reference to the process while sending the command. */
+@@ -1395,12 +1395,29 @@ DWORD __cdecl svcctl_ControlService(
+     result = WaitForSingleObject(process->control_mutex, 30000);
+     if (result != WAIT_OBJECT_0)
+     {
++        if (result == WAIT_ABANDONED) ReleaseMutex(process->control_mutex);
+         release_process(process);
+         return ERROR_SERVICE_REQUEST_TIMEOUT;
+     }
+ 
+-    if (process_send_control(process, shared_process, service->service_entry->name,
+-                             dwControl, NULL, 0, &result))
++    if (shared_process && dwControl == SERVICE_CONTROL_STOP)
++    {
++        /* Another control may have stopped this driver while we waited.
++         * Drop the database lock before winedevice calls SetServiceStatus. */
++        service_lock(service->service_entry);
++        if (service->service_entry->status.dwCurrentState == SERVICE_STOPPED)
++            result = ERROR_SERVICE_NOT_ACTIVE;
++        else if (service->service_entry->process != process ||
++                 service->service_entry->status.dwCurrentState != SERVICE_RUNNING)
++            result = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
++        service_unlock(service->service_entry);
++
++        /* A completed pipe exchange can carry a ZwUnloadDriver failure. */
++        if (!result) process_send_control(process, TRUE, service->service_entry->name,
++                                          dwControl, NULL, 0, &result);
++    }
++    else if (process_send_control(process, shared_process, service->service_entry->name,
++                                  dwControl, NULL, 0, &result))
+         result = ERROR_SUCCESS;
+ 
+     if (lpServiceStatus)

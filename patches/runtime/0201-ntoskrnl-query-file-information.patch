@@ -1,0 +1,120 @@
+ntoskrnl: implement IoQueryFileInformation for files and device handles
+
+The ARM import fallback returns STATUS_NOT_IMPLEMENTED even for ordinary
+files. Use the server-backed file object as FsRtlGetFileSize does. For a
+Wine device file, send IRP_MJ_QUERY_INFORMATION to the attached driver
+and wait for pending I/O. Reference the top device under the attachment
+lock from 0200. Keep the query buffers live even when the first wait
+cannot create a host handle. This does not implement mounted file-system VPBs.
+
+FineWine implementation for Wine 12.0-rc1. Tests: driver-file.c and the
+query IRP on the opened device in driver-thread.c (driver-checks.sh).
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 1722ae2..cd2ac8b 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -2159,11 +2159,75 @@ DEVICE_OBJECT * WINAPI IoGetLowerDeviceObject( DEVICE_OBJECT *device )
+     return lower;
+ }
+ 
++/***********************************************************************
++ *           IoQueryFileInformation   (NTOSKRNL.EXE.@)
++ */
+ NTSTATUS WINAPI IoQueryFileInformation( FILE_OBJECT *file, FILE_INFORMATION_CLASS class, ULONG length,
+                                         void *info, ULONG *result_length )
+ {
+-    FIXME( "%p, %u, %lu, %p, %p: stub\n", file, class, length, info, result_length );
+-    return STATUS_NOT_IMPLEMENTED;
++    IO_STATUS_BLOCK iosb = {0};
++    NTSTATUS status;
++
++    TRACE( "%p, %u, %lu, %p, %p\n", file, class, length, info, result_length );
++
++    if (!result_length) return STATUS_INVALID_PARAMETER;
++    *result_length = 0;
++    if (!file || (!info && length)) return STATUS_INVALID_PARAMETER;
++    if (class <= 0 || class >= FileMaximumInformation) return STATUS_INVALID_INFO_CLASS;
++
++    if (!file->DeviceObject)
++    {
++        HANDLE handle;
++
++        /* Regular files have a server object, but no Wine device stack. */
++        status = ObOpenObjectByPointer( file, OBJ_KERNEL_HANDLE, NULL, 0, IoFileObjectType, KernelMode, &handle );
++        if (status) return status;
++        status = NtQueryInformationFile( handle, &iosb, info, length, class );
++        NtClose( handle );
++    }
++    else
++    {
++        DEVICE_OBJECT *device;
++        IO_STACK_LOCATION *stack;
++        KEVENT event;
++        IRP *irp;
++
++        /* A device file must be queried directly, not via a server request
++         * back into the same driver host. Hold the target across completion. */
++        if (!file->DeviceObject->DeviceObjectExtension) return STATUS_INVALID_DEVICE_REQUEST;
++        device = IoGetAttachedDeviceReference( file->DeviceObject );
++        if (!(irp = IoAllocateIrp( device->StackSize, FALSE )))
++        {
++            ObDereferenceObject( device );
++            return STATUS_INSUFFICIENT_RESOURCES;
++        }
++        KeInitializeEvent( &event, NotificationEvent, FALSE );
++        irp->RequestorMode = KernelMode;
++        irp->Flags = IRP_SYNCHRONOUS_API | IRP_BUFFERED_IO | IRP_INPUT_OPERATION;
++        irp->AssociatedIrp.SystemBuffer = info;
++        irp->UserBuffer = info;
++        irp->UserEvent = &event;
++        irp->UserIosb = &iosb;
++        irp->Tail.Overlay.Thread = (PETHREAD)KeGetCurrentThread();
++        irp->Tail.Overlay.OriginalFileObject = file;
++        stack = IoGetNextIrpStackLocation( irp );
++        stack->MajorFunction = IRP_MJ_QUERY_INFORMATION;
++        stack->FileObject = file;
++        stack->Parameters.QueryFile.FileInformationClass = class;
++        stack->Parameters.QueryFile.Length = length;
++        if ((status = IoCallDriver( device, irp )) == STATUS_PENDING)
++        {
++            /* The first waiter creates a host handle. If that fails, keep
++             * the event, iosb and caller's buffer alive until completion.
++             * KeResetEvent serializes with KeSetEvent under sync_cs. */
++            if (KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL ) != STATUS_SUCCESS)
++                while (!KeResetEvent( &event )) Sleep( 1 );
++            status = iosb.Status;
++        }
++        ObDereferenceObject( device );
++    }
++    *result_length = iosb.Information;
++    return status;
+ }
+ 
+ NTSTATUS WINAPI IoCreateFileSpecifyDeviceObjectHint(void)
+@@ -3864,8 +3928,12 @@ USHORT WINAPI ObGetFilterVersion(void)
+  */
+ DEVICE_OBJECT* WINAPI IoGetAttachedDeviceReference( DEVICE_OBJECT *device )
+ {
+-    DEVICE_OBJECT *result = IoGetAttachedDevice( device );
++    DEVICE_OBJECT *result;
++
++    EnterCriticalSection( &device_stack_cs );
++    result = IoGetAttachedDevice( device );
+     ObReferenceObject( result );
++    LeaveCriticalSection( &device_stack_cs );
+     return result;
+ }
+ 
+diff --git a/include/ddk/ntifs.h b/include/ddk/ntifs.h
+index 1bba84e..8436573 100644
+--- a/include/ddk/ntifs.h
++++ b/include/ddk/ntifs.h
+@@ -225,6 +225,7 @@ BOOLEAN WINAPI FsRtlIsNameInExpression(PUNICODE_STRING, PUNICODE_STRING, BOOLEAN
+ DEVICE_OBJECT * WINAPI IoGetAttachedDevice(DEVICE_OBJECT*);
+ PEPROCESS WINAPI IoGetRequestorProcess(IRP*);
+ ULONG WINAPI IoGetRequestorProcessId(IRP*);
++NTSTATUS WINAPI IoQueryFileInformation(PFILE_OBJECT,FILE_INFORMATION_CLASS,ULONG,PVOID,PULONG);
+ PEPROCESS WINAPI IoThreadToProcess(PETHREAD);
+ void WINAPI KeStackAttachProcess(KPROCESS*,KAPC_STATE*);
+ void WINAPI KeUnstackDetachProcess(KAPC_STATE*);

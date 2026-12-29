@@ -1,0 +1,68 @@
+ntoskrnl: implement ordinary file opens with a NULL device hint
+
+Replace the zero-argument fallback from ARM 0012 with the 15-argument
+DDK signature, including the correct i386 stdcall stack size. For the
+ordinary file case pass the caller’s create arguments and I/O status
+block to NtCreateFile. Do not discard a non-NULL device hint or options
+which would require additional I/O manager or file-system stack support.
+
+FineWine implementation for Wine 12.0-rc1. Test: tests/runtime/driver-file.c.
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 739b951..0b4837f 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -2226,10 +2226,24 @@ NTSTATUS WINAPI IoQueryFileInformation( FILE_OBJECT *file, FILE_INFORMATION_CLAS
+     return status;
+ }
+ 
+-NTSTATUS WINAPI IoCreateFileSpecifyDeviceObjectHint(void)
++/***********************************************************************
++ *           IoCreateFileSpecifyDeviceObjectHint   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoCreateFileSpecifyDeviceObjectHint( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
++                                                     IO_STATUS_BLOCK *io, LARGE_INTEGER *alloc_size, ULONG attributes,
++                                                     ULONG sharing, ULONG disposition, ULONG create_options,
++                                                     void *ea_buffer, ULONG ea_length, CREATE_FILE_TYPE type,
++                                                     void *parameters, ULONG options, void *device )
+ {
+-    FIXME( "stub\n" );
+-    return STATUS_NOT_IMPLEMENTED;
++    /* A non-NULL hint selects a specific layer in the file-system stack.
++     * Never silently send that open to the top of the stack instead. */
++    if (device || type != CreateFileTypeNone || parameters || options)
++    {
++        FIXME( "unsupported device %p, type %u, parameters %p, options %#lx\n", device, type, parameters, options );
++        return STATUS_NOT_IMPLEMENTED;
++    }
++    return NtCreateFile( handle, access, attr, io, alloc_size, attributes, sharing, disposition,
++                         create_options, ea_buffer, ea_length );
+ }
+ 
+ void * WINAPI RtlInsertElementGenericTableFullAvl(void)
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 8349491..a61bae8 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -366,7 +366,7 @@
+ @ stdcall IoCreateDriver(ptr ptr)
+ @ stdcall IoCreateFileEx(ptr long ptr ptr ptr long long long long ptr long long ptr long ptr)
+ @ stdcall IoCreateFile(ptr long ptr ptr ptr long long long long ptr long long ptr long)
+-@ stdcall IoCreateFileSpecifyDeviceObjectHint()
++@ stdcall IoCreateFileSpecifyDeviceObjectHint(ptr long ptr ptr ptr long long long long ptr long long ptr long ptr)
+ @ stdcall IoCreateNotificationEvent(ptr ptr)
+ @ stub IoCreateStreamFileObject
+ @ stub IoCreateStreamFileObjectEx
+diff --git a/include/ddk/ntddk.h b/include/ddk/ntddk.h
+index e47e2a4..ae136c4 100644
+--- a/include/ddk/ntddk.h
++++ b/include/ddk/ntddk.h
+@@ -284,6 +284,8 @@ typedef GUID UUID;
+ #endif
+ 
+ NTSTATUS  WINAPI ExUuidCreate(UUID*);
++NTSTATUS  WINAPI IoCreateFileSpecifyDeviceObjectHint(PHANDLE,ACCESS_MASK,POBJECT_ATTRIBUTES,PIO_STATUS_BLOCK,
++                                  PLARGE_INTEGER,ULONG,ULONG,ULONG,ULONG,void*,ULONG,CREATE_FILE_TYPE,void*,ULONG,void*);
+ NTSTATUS  WINAPI IoQueryDeviceDescription(PINTERFACE_TYPE,PULONG,PCONFIGURATION_TYPE,PULONG,
+                                   PCONFIGURATION_TYPE,PULONG,PIO_QUERY_DEVICE_ROUTINE,PVOID);
+ void      WINAPI IoRegisterBootDriverReinitialization(DRIVER_OBJECT*,PDRIVER_REINITIALIZE,void*);

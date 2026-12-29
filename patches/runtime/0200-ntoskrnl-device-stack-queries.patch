@@ -1,0 +1,134 @@
+Subject: [PATCH] ntoskrnl: Implement referenced device stack queries.
+
+Use the existing attachment links and object manager references for
+IoGetLowerDeviceObject and IoGetDeviceAttachmentBaseRef. Serialize
+the lookup and reference acquisition with attach and detach.
+
+Leave file-object device lookup alone: this Wine baseline does not
+model mounted VPBs or direct-device opens.
+
+Test: tests/runtime/driver-stack.c attaches three devices, detaches them
+and checks that the returned references hold the objects until released.
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 69dcfe5..90f7a81 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1505,6 +1505,9 @@ void WINAPI IoQueueWorkItem( PIO_WORKITEM work_item, PIO_WORKITEM_ROUTINE worker
+     TrySubmitThreadpoolCallback( run_work_item_worker, work_item, NULL );
+ }
+ 
++/* Protect both directions of the attachment chain through reference acquisition. */
++DECLARE_CRITICAL_SECTION(device_stack_cs);
++
+ /***********************************************************************
+  *           IoGetAttachedDevice   (NTOSKRNL.EXE.@)
+  */
+@@ -1522,9 +1525,11 @@ DEVICE_OBJECT* WINAPI IoGetAttachedDevice( DEVICE_OBJECT *device )
+ 
+ void WINAPI IoDetachDevice( DEVICE_OBJECT *device )
+ {
++    EnterCriticalSection( &device_stack_cs );
+     if (device->AttachedDevice)
+         device->AttachedDevice->DeviceObjectExtension->AttachedTo = NULL;
+     device->AttachedDevice = NULL;
++    LeaveCriticalSection( &device_stack_cs );
+ }
+ 
+ /***********************************************************************
+@@ -1534,13 +1539,37 @@ PDEVICE_OBJECT WINAPI IoAttachDeviceToDeviceStack( DEVICE_OBJECT *source,
+                                                    DEVICE_OBJECT *target )
+ {
+     TRACE( "%p, %p\n", source, target );
++
++    EnterCriticalSection( &device_stack_cs );
+     target = IoGetAttachedDevice( target );
+     target->AttachedDevice = source;
+     source->DeviceObjectExtension->AttachedTo = target;
+     source->StackSize = target->StackSize + 1;
++    LeaveCriticalSection( &device_stack_cs );
+     return target;
+ }
+ 
++/***********************************************************************
++ *           IoGetDeviceAttachmentBaseRef   (NTOSKRNL.EXE.@)
++ */
++DEVICE_OBJECT * WINAPI IoGetDeviceAttachmentBaseRef( DEVICE_OBJECT *device )
++{
++    DEVOBJ_EXTENSION *extension;
++
++    TRACE( "%p\n", device );
++
++    if (!device) return NULL;
++
++    EnterCriticalSection( &device_stack_cs );
++    while ((extension = device->DeviceObjectExtension) && extension->AttachedTo)
++        device = extension->AttachedTo;
++    /* The IoGetDeviceObjectPointer placeholder has no object header. */
++    if (extension) ObReferenceObject( device );
++    else device = NULL;
++    LeaveCriticalSection( &device_stack_cs );
++    return device;
++}
++
+ /***********************************************************************
+  *           IoBuildDeviceIoControlRequest  (NTOSKRNL.EXE.@)
+  */
+@@ -2082,10 +2111,22 @@ PDEVICE_OBJECT WINAPI IoGetBaseFileSystemDeviceObject( FILE_OBJECT *file )
+     return NULL;
+ }
+ 
+-PDEVICE_OBJECT WINAPI IoGetLowerDeviceObject( DEVICE_OBJECT *device )
++/***********************************************************************
++ *           IoGetLowerDeviceObject   (NTOSKRNL.EXE.@)
++ */
++DEVICE_OBJECT * WINAPI IoGetLowerDeviceObject( DEVICE_OBJECT *device )
+ {
+-    FIXME( "%p: stub\n", device );
+-    return NULL;
++    DEVICE_OBJECT *lower = NULL;
++
++    TRACE( "%p\n", device );
++
++    EnterCriticalSection( &device_stack_cs );
++    if (device && device->DeviceObjectExtension)
++        lower = device->DeviceObjectExtension->AttachedTo;
++    if (lower && lower->DeviceObjectExtension) ObReferenceObject( lower );
++    else lower = NULL;
++    LeaveCriticalSection( &device_stack_cs );
++    return lower;
+ }
+ 
+ NTSTATUS WINAPI IoQueryFileInformation( FILE_OBJECT *file, FILE_INFORMATION_CLASS class, ULONG length,
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 0d3d21d..869754a 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -405,7 +405,7 @@
+ @ stub IoGetBootDiskInformation
+ @ stdcall IoGetConfigurationInformation()
+ @ stdcall IoGetCurrentProcess()
+-@ stub IoGetDeviceAttachmentBaseRef
++@ stdcall IoGetDeviceAttachmentBaseRef(ptr)
+ @ stub IoGetDeviceInterfaceAlias
+ @ stdcall IoGetDeviceInterfacePropertyData(ptr ptr long long long ptr ptr ptr)
+ @ stdcall IoGetDeviceInterfaces(ptr ptr long ptr)
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index 980cab9..685d8dc 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1946,12 +1946,14 @@ void      WINAPI IoDeleteDriver(DRIVER_OBJECT*);
+ NTSTATUS  WINAPI IoDeleteSymbolicLink(UNICODE_STRING*);
+ DEVICE_OBJECT * WINAPI IoGetAttachedDeviceReference(DEVICE_OBJECT*);
+ PEPROCESS WINAPI IoGetCurrentProcess(void);
++DEVICE_OBJECT * WINAPI IoGetDeviceAttachmentBaseRef(DEVICE_OBJECT*);
+ NTSTATUS  WINAPI IoGetDeviceInterfaces(const GUID*,PDEVICE_OBJECT,ULONG,PWSTR*);
+ NTSTATUS  WINAPI IoGetDeviceInterfacePropertyData(UNICODE_STRING*,const DEVPROPKEY*,LCID,ULONG,ULONG,void*,ULONG*,DEVPROPTYPE*);
+ NTSTATUS  WINAPI IoGetDeviceObjectPointer(UNICODE_STRING*,ACCESS_MASK,PFILE_OBJECT*,PDEVICE_OBJECT*);
+ NTSTATUS  WINAPI IoGetDeviceProperty(PDEVICE_OBJECT,DEVICE_REGISTRY_PROPERTY,ULONG,PVOID,PULONG);
+ NTSTATUS  WINAPI IoGetDevicePropertyData(PDEVICE_OBJECT,const DEVPROPKEY*,LCID,ULONG,ULONG,void*,ULONG*,DEVPROPTYPE*);
+ PVOID     WINAPI IoGetDriverObjectExtension(PDRIVER_OBJECT,PVOID);
++DEVICE_OBJECT * WINAPI IoGetLowerDeviceObject(DEVICE_OBJECT*);
+ PDEVICE_OBJECT WINAPI IoGetRelatedDeviceObject(PFILE_OBJECT);
+ void      WINAPI IoGetStackLimits(ULONG_PTR*,ULONG_PTR*);
+ void      WINAPI IoInitializeIrp(IRP*,USHORT,CCHAR);

@@ -1,0 +1,122 @@
+Subject: [PATCH] ntoskrnl: Implement current thread information queries.
+
+Port the current-thread accessors and TEB storage from wine-dwproton
+635747b5530baa512d47221d31184854b619faa8.
+
+Use the same thread object as KeGetCurrentThread(), which represents the
+client during request dispatch and the host thread otherwise. Get the
+owning PID from the thread client ID, even if the process object could
+not be opened. Return the client TEB address without dereferencing it,
+and do not expose a Wine TEB for an emulated system thread.
+
+Keep the existing PsGetProcessExitStatus implementation: it already
+queries the real process with limited access while the status is pending.
+Process attachment is not implemented by this Wine baseline.
+
+Test: tests/runtime/driver-thread.c in tests/runtime/driver-checks.sh checks
+main, worker and system thread contexts via a real device request.
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 69dcfe5..f7e7188 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -2968,6 +2968,7 @@ static void *create_thread_object( HANDLE handle )
+     if (!NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL ))
+     {
+         thread->id = info.ClientId;
++        thread->teb = info.TebBaseAddress;
+         if ((process = OpenProcess( PROCESS_QUERY_INFORMATION, FALSE, HandleToUlong(thread->id.UniqueProcess) )))
+         {
+             kernel_object_from_handle( process, PsProcessType, (void**)&thread->process );
+@@ -3804,6 +3805,49 @@ HANDLE WINAPI PsGetCurrentThreadId(void)
+     return KeGetCurrentThread()->id.UniqueThread;
+ }
+ 
++/***********************************************************************
++ *           PsGetCurrentThreadProcess   (NTOSKRNL.EXE.@)
++ */
++PEPROCESS WINAPI PsGetCurrentThreadProcess(void)
++{
++    PKTHREAD thread = KeGetCurrentThread();
++
++    return thread ? thread->process : NULL;
++}
++
++/***********************************************************************
++ *           PsGetCurrentThreadProcessId   (NTOSKRNL.EXE.@)
++ */
++HANDLE WINAPI PsGetCurrentThreadProcessId(void)
++{
++    PKTHREAD thread = KeGetCurrentThread();
++
++    return thread ? thread->id.UniqueProcess : NULL;
++}
++
++/***********************************************************************
++ *           PsGetCurrentThreadTeb   (NTOSKRNL.EXE.@)
++ */
++PVOID WINAPI PsGetCurrentThreadTeb(void)
++{
++    PKTHREAD thread = KeGetCurrentThread();
++    THREAD_BASIC_INFORMATION info;
++    HANDLE handle;
++    NTSTATUS status;
++
++    if (!thread) return NULL;
++    /* Emulated system threads have a Wine TEB, but no Windows user TEB. */
++    if (PsInitialSystemProcess && PsIsSystemThread( (PETHREAD)thread )) return NULL;
++    if (thread->teb) return thread->teb;
++
++    /* A driver can look up a thread before it has registered its TEB. */
++    if (ObOpenObjectByPointer( thread, OBJ_KERNEL_HANDLE, NULL, THREAD_QUERY_LIMITED_INFORMATION,
++                               PsThreadType, KernelMode, &handle )) return NULL;
++    status = NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL );
++    NtClose( handle );
++    return status ? NULL : info.TebBaseAddress;
++}
++
+ 
+ /***********************************************************************
+  *           PsIsSystemThread   (NTOSKRNL.EXE.@)
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 0d3d21d..995eb49 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -919,8 +919,11 @@
+ @ stdcall PsGetCurrentThread() KeGetCurrentThread
+ @ stdcall PsGetCurrentThreadId()
+ @ stub PsGetCurrentThreadPreviousMode
++@ stdcall PsGetCurrentThreadProcess()
++@ stdcall PsGetCurrentThreadProcessId()
+ @ stub PsGetCurrentThreadStackBase
+ @ stub PsGetCurrentThreadStackLimit
++@ stdcall PsGetCurrentThreadTeb()
+ @ stub PsGetJobLock
+ @ stub PsGetJobSessionId
+ @ stub PsGetJobUIRestrictionsClass
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 42bea21..11884c6 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -69,6 +69,7 @@ struct _KTHREAD
+     CLIENT_ID id;
+     unsigned int critical_region;
+     KAFFINITY user_affinity;
++    void *teb;
+ };
+ 
+ struct _ETHREAD
+diff --git a/include/ddk/ntddk.h b/include/ddk/ntddk.h
+index 898b0a4..e47e2a4 100644
+--- a/include/ddk/ntddk.h
++++ b/include/ddk/ntddk.h
+@@ -296,6 +296,9 @@ void      WINAPI KeSetTargetProcessorDpc(PRKDPC,CCHAR);
+ PHYSICAL_MEMORY_RANGE * WINAPI MmGetPhysicalMemoryRanges(void);
+ BOOLEAN   WINAPI MmIsAddressValid(void *);
+ NTSTATUS  WINAPI PsGetContextThread(PETHREAD,CONTEXT*,KPROCESSOR_MODE);
++PEPROCESS WINAPI PsGetCurrentThreadProcess(void);
++HANDLE    WINAPI PsGetCurrentThreadProcessId(void);
++PVOID     WINAPI PsGetCurrentThreadTeb(void);
+ LONGLONG  WINAPI PsGetProcessCreateTimeQuadPart(PEPROCESS);
+ HANDLE    WINAPI PsGetProcessId(PEPROCESS);
+ const char * WINAPI PsGetProcessImageFileName(PEPROCESS);

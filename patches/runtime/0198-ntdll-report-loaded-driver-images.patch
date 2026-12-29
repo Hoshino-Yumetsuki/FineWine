@@ -1,0 +1,459 @@
+ntoskrnl, server, ntdll: enumerate the drivers actually loaded in Wine
+
+Port the loaded-driver reporting from wine-dwproton 635747b5530b
+(shxrrydw: ac9c484c537b, 0fd1c9dd9c6d, 555f8af82b17, b1b672807d63).
+Wine 12 always lists mountmgr.sys even if it is not running, and never
+lists a running winebus.sys. Keep the existing kernel and HAL entries,
+but track actual driver images in the server's mapped-view list. A failed
+initialization, normal unload or host exit drops the entry. Report both
+SystemModuleInformation and its Ex variant from the same registry.
+Use the image's filename rather than guessing it from the service name.
+
+Append the requests and distinguish the protocol from FineWine's existing
+994. Regenerate it with tools/make_requests as in build-finewine-runtime.sh.
+Use matching wineserver and ntdll builds; not for a CrossOver module swap.
+
+For a 32-bit driver, translate the image address at the WoW64 server call
+boundary using the existing 0043 window helper. Return the guest address
+in module lists. Object cookies do not get this conversion.
+
+Test: tests/runtime/driver-checks.sh with WineBus and local test drivers.
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index d07b208..d801900 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -2092,6 +2092,13 @@ NTSTATUS wow64_wine_server_call( void *args )
+     struct __server_request_info req;
+ 
+     req.u.req = req32->u.req;
++    /* A driver image is looked up by mapped view, not by an opaque client
++     * pointer. The 32-bit host supplied its address inside the WoW64 window. */
++    if (req.u.req.request_header.req == REQ_set_kernel_module)
++    {
++        struct set_kernel_module_request *module = &req.u.req.set_kernel_module_request;
++        module->base = wine_server_client_ptr( WINE_WOW_WINDOW_PTR64( module->base ) );
++    }
+     req.data_count = req32->data_count;
+     for (i = 0; i < req.data_count; i++)
+     {
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+index 6f1517a..c4fde4f 100644
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -3477,6 +3477,86 @@ C_ASSERT( sizeof(struct process_info) <= sizeof(SYSTEM_PROCESS_INFORMATION) );
+     return ret;
+ }
+ 
++/* Keep the two Wine kernel entries, but report drivers from the same live
++ * snapshot for both information classes. The caller may be sizing a buffer
++ * while the set of loaded images is changing. */
++static NTSTATUS get_system_module_info( BOOL extended, void *info, ULONG size, ULONG *len )
++{
++    static const char * const builtin[] = { "\\SystemRoot\\system32\\ntoskrnl.exe", "\\SystemRoot\\system32\\hal.dll" };
++    static const char prefix[] = "\\SystemRoot\\system32\\drivers\\";
++    struct kernel_module_info local[8], *drivers = local;
++    RTL_PROCESS_MODULE_INFORMATION_EX *ex = info;
++    RTL_PROCESS_MODULES *modules = info;
++    ULONG capacity = ARRAY_SIZE(local), count, i;
++    NTSTATUS status;
++
++    for (;;)
++    {
++        SERVER_START_REQ( list_kernel_modules )
++        {
++            wine_server_set_reply( req, drivers, capacity * sizeof(*drivers) );
++            status = wine_server_call( req );
++            count = reply->count;
++        }
++        SERVER_END_REQ;
++        if (status && status != STATUS_INFO_LENGTH_MISMATCH) goto done;
++        *len = extended ? (count + ARRAY_SIZE(builtin)) * sizeof(*ex) + sizeof(ex->NextOffset)
++                        : offsetof( RTL_PROCESS_MODULES, Modules[count + ARRAY_SIZE(builtin)] );
++        if (*len > size)
++        {
++            status = STATUS_INFO_LENGTH_MISMATCH;
++            goto done;
++        }
++        if (!status) break;
++        if (drivers != local) free( drivers );
++        capacity = count;
++        if (!(drivers = malloc( capacity * sizeof(*drivers) ))) return STATUS_NO_MEMORY;
++    }
++
++    if (!info)
++    {
++        status = STATUS_ACCESS_VIOLATION;
++        goto done;
++    }
++    count += ARRAY_SIZE(builtin);
++    memset( info, 0, *len );
++    if (!extended) modules->ModulesCount = count;
++    for (i = 0; i < count; ++i)
++    {
++        RTL_PROCESS_MODULE_INFORMATION *sm = extended ? &ex[i].BaseInfo : &modules->Modules[i];
++
++        if (extended) ex[i].NextOffset = sizeof(*ex);
++        sm->LoadOrderIndex = i;
++        sm->LoadCount = 1;
++        if (i < ARRAY_SIZE(builtin))
++        {
++            sm->ImageBaseAddress = (char *)0x10000000 + 0x200000 * i;
++            sm->ImageSize = 0x200000;
++            strcpy( (char *)sm->Name, builtin[i] );
++            sm->NameOffset = strrchr( builtin[i], '\\' ) - builtin[i] + 1;
++        }
++        else
++        {
++            const struct kernel_module_info *driver = &drivers[i - ARRAY_SIZE(builtin)];
++            DWORD written;
++
++            sm->ImageBaseAddress = wine_server_get_ptr( driver->base );
++            sm->ImageSize = driver->size;
++            sm->LoadCount = min( driver->refs, 0xffff );
++            if (extended) ex[i].ImageCheckSum = driver->checksum;
++            memcpy( sm->Name, prefix, sizeof(prefix) - 1 );
++            sm->NameOffset = sizeof(prefix) - 1;
++            RtlUnicodeToUTF8N( (char *)sm->Name + sm->NameOffset, sizeof(sm->Name) - sizeof(prefix),
++                              &written, driver->name, wcslen( driver->name ) * sizeof(WCHAR) );
++        }
++    }
++    /* memset also supplied the terminating USHORT for the extended list. */
++done:
++    if (drivers != local) free( drivers );
++    return status;
++}
++
++
+ /******************************************************************************
+  *              NtQuerySystemInformation  (NTDLL.@)
+  */
+@@ -3695,38 +3775,9 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
+     }
+ 
+     case SystemModuleInformation:  /* 11 */
+-    {
+-        /* FIXME: return some fake info for now */
+-        static const char *fake_modules[] =
+-        {
+-            "\\SystemRoot\\system32\\ntoskrnl.exe",
+-            "\\SystemRoot\\system32\\hal.dll",
+-            "\\SystemRoot\\system32\\drivers\\mountmgr.sys"
+-        };
+-
+-        ULONG i;
+-        RTL_PROCESS_MODULES *smi = info;
+-
+-        len = offsetof( RTL_PROCESS_MODULES, Modules[ARRAY_SIZE(fake_modules)] );
+-        if (len <= size)
+-        {
+-            memset( smi, 0, len );
+-            for (i = 0; i < ARRAY_SIZE(fake_modules); i++)
+-            {
+-                RTL_PROCESS_MODULE_INFORMATION *sm = &smi->Modules[i];
+-                sm->ImageBaseAddress = (char *)0x10000000 + 0x200000 * i;
+-                sm->ImageSize = 0x200000;
+-                sm->LoadOrderIndex = i;
+-                sm->LoadCount = 1;
+-                strcpy( (char *)sm->Name, fake_modules[i] );
+-                sm->NameOffset = strrchr( fake_modules[i], '\\' ) - fake_modules[i] + 1;
+-            }
+-            smi->ModulesCount = i;
+-        }
+-        else ret = STATUS_INFO_LENGTH_MISMATCH;
+-
++    case SystemModuleInformationEx:  /* 77 */
++        ret = get_system_module_info( class == SystemModuleInformationEx, info, size, &len );
+         break;
+-    }
+ 
+     case SystemHandleInformation:  /* 16 */
+     {
+@@ -4050,41 +4101,6 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
+         break;
+     }
+ 
+-    case SystemModuleInformationEx:  /* 77 */
+-    {
+-        /* FIXME: return some fake info for now */
+-        static const char *fake_modules[] =
+-        {
+-            "\\SystemRoot\\system32\\ntoskrnl.exe",
+-            "\\SystemRoot\\system32\\hal.dll",
+-            "\\SystemRoot\\system32\\drivers\\mountmgr.sys"
+-        };
+-
+-        ULONG i;
+-        RTL_PROCESS_MODULE_INFORMATION_EX *module_info = info;
+-
+-        len = sizeof(*module_info) * ARRAY_SIZE(fake_modules) + sizeof(module_info->NextOffset);
+-        if (len <= size)
+-        {
+-            memset( info, 0, len );
+-            for (i = 0; i < ARRAY_SIZE(fake_modules); i++)
+-            {
+-                RTL_PROCESS_MODULE_INFORMATION *sm = &module_info[i].BaseInfo;
+-                sm->ImageBaseAddress = (char *)0x10000000 + 0x200000 * i;
+-                sm->ImageSize = 0x200000;
+-                sm->LoadOrderIndex = i;
+-                sm->LoadCount = 1;
+-                strcpy( (char *)sm->Name, fake_modules[i] );
+-                sm->NameOffset = strrchr( fake_modules[i], '\\' ) - fake_modules[i] + 1;
+-                module_info[i].NextOffset = sizeof(*module_info);
+-            }
+-            module_info[ARRAY_SIZE(fake_modules)].NextOffset = 0;
+-        }
+-        else ret = STATUS_INFO_LENGTH_MISMATCH;
+-
+-        break;
+-    }
+-
+     case SystemProcessorIdleCycleTimeInformation: /* 83 */
+     {
+         ULONG group_id = 0; /* FIXME: should probably be current CPU group id. */
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 69dcfe5..f60848a 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1070,6 +1070,20 @@ static void set_service_status( SERVICE_STATUS_HANDLE handle, DWORD state, DWORD
+     SetServiceStatus( handle, &status );
+ }
+ 
++static void set_kernel_module( HMODULE module, BOOL loaded )
++{
++    NTSTATUS status;
++
++    SERVER_START_REQ( set_kernel_module )
++    {
++        req->base = wine_server_client_ptr( module );
++        req->loaded = loaded;
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    if (status) WARN( "module %p loaded %d, status %#lx\n", module, loaded, status );
++}
++
+ static void unload_driver( struct wine_rb_entry *entry, void *context )
+ {
+     struct wine_driver *driver = WINE_RB_ENTRY_VALUE( entry, struct wine_driver, entry );
+@@ -1096,6 +1110,7 @@ static void unload_driver( struct wine_rb_entry *entry, void *context )
+ 
+     TRACE_(relay)( "\1Ret  driver unload %p (obj=%p)\n", driver->driver_obj.DriverUnload, &driver->driver_obj );
+ 
++    set_kernel_module( ldr->DllBase, FALSE );
+     FreeLibrary( ldr->DllBase );
+     IoDeleteDriver( &driver->driver_obj );
+ 
+@@ -4788,6 +4803,8 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
+     driver_object->DriverStart = ((LDR_DATA_TABLE_ENTRY *)driver_object->DriverSection)->DllBase;
+     driver_object->DriverSize = ((LDR_DATA_TABLE_ENTRY *)driver_object->DriverSection)->SizeOfImage;
+ 
++    /* DriverEntry may query the list before it returns. */
++    set_kernel_module( module, TRUE );
+     nt = RtlImageNtHeader( module );
+     if (!nt->OptionalHeader.AddressOfEntryPoint) return STATUS_SUCCESS;
+     driver_object->DriverInit = (PDRIVER_INITIALIZE)((char *)module + nt->OptionalHeader.AddressOfEntryPoint);
+@@ -4804,6 +4821,7 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
+     TRACE_(relay)( "\1Ret  driver init %p (obj=%p,str=%s) retval=%08lx\n",
+                    driver_object->DriverInit, driver_object, wine_dbgstr_w(keyname->Buffer), status );
+ 
++    if (status) set_kernel_module( module, FALSE );
+     TRACE( "init done for %s obj %p\n", wine_dbgstr_w(driver_name), driver_object );
+     TRACE( "- DriverInit = %p\n", driver_object->DriverInit );
+     TRACE( "- DriverStartIo = %p\n", driver_object->DriverStartIo );
+diff --git a/dlls/wow64/system.c b/dlls/wow64/system.c
+index eb57d35..15ff01b 100644
+--- a/dlls/wow64/system.c
++++ b/dlls/wow64/system.c
+@@ -401,9 +401,9 @@ NTSTATUS WINAPI wow64_NtQuerySystemInformation( UINT *args )
+         }
+         else status = NtQuerySystemInformation( class, NULL, 0, retlen );
+ 
+-        if (retlen)
++        if (retlen && (!status || status == STATUS_INFO_LENGTH_MISMATCH))
+         {
+-            ULONG count = (*retlen - offsetof(RTL_PROCESS_MODULES, Modules)) / sizeof(RTL_PROCESS_MODULE_INFORMATION32);
++            ULONG count = (*retlen - offsetof(RTL_PROCESS_MODULES, Modules)) / sizeof(RTL_PROCESS_MODULE_INFORMATION);
+             *retlen = offsetof( RTL_PROCESS_MODULES32, Modules[count] );
+         }
+         return status;
+@@ -587,7 +587,7 @@ NTSTATUS WINAPI wow64_NtQuerySystemInformation( UINT *args )
+         }
+ 
+     case SystemModuleInformationEx:   /* RTL_PROCESS_MODULE_INFORMATION_EX */
+-        if (len >= sizeof(RTL_PROCESS_MODULE_INFORMATION_EX) + sizeof(USHORT))
++        if (len >= sizeof(RTL_PROCESS_MODULE_INFORMATION_EX32) + sizeof(USHORT))
+         {
+             RTL_PROCESS_MODULE_INFORMATION_EX *info;
+             RTL_PROCESS_MODULE_INFORMATION_EX32 *info32 = ptr;
+@@ -621,7 +621,7 @@ NTSTATUS WINAPI wow64_NtQuerySystemInformation( UINT *args )
+         }
+         else status = NtQuerySystemInformation( class, NULL, 0, retlen );
+ 
+-        if (retlen)
++        if (retlen && (!status || status == STATUS_INFO_LENGTH_MISMATCH))
+         {
+             ULONG count = (*retlen - sizeof(USHORT)) / sizeof(RTL_PROCESS_MODULE_INFORMATION_EX);
+             *retlen = count * sizeof(RTL_PROCESS_MODULE_INFORMATION_EX32) + sizeof(USHORT);
+diff --git a/server/mapping.c b/server/mapping.c
+index 891d000..4f78c79 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -99,11 +99,13 @@ struct memory_view
+ {
+     struct rb_entry rb_entry;        /* entry in per-process rbtree */
+     struct list     entry;           /* entry in per-process loadorder list (for image mappings) */
++    struct list     driver_entry;    /* entry in kernel_modules (image mappings only) */
+     struct fd      *fd;              /* fd for mapped file */
+     struct ranges  *committed;       /* list of committed ranges in this mapping */
+     struct shared_map *shared;       /* temp file for shared PE mapping */
+     struct pe_image_info image;      /* image info (for PE image mapping) */
+     unsigned int    flags;           /* SEC_* flags */
++    unsigned int    driver_refs;     /* active driver objects sharing this image */
+     client_ptr_t    base;            /* view base address (in process addr space) */
+     mem_size_t      size;            /* view size */
+     file_pos_t      start;           /* start offset in mapping */
+@@ -473,6 +475,8 @@ static int add_process_view( struct thread *thread, struct memory_view *view )
+     rb_put( &process->views_tree, &view->base, &view->rb_entry );
+ 
+     if (!(view->flags & SEC_IMAGE)) return 0;
++    view->driver_refs = 0;
++    list_init( &view->driver_entry );
+ 
+     if (is_process_init_done( process ))
+     {
+@@ -499,7 +503,11 @@ static void free_memory_view( struct memory_view *view )
+     if (view->fd) release_object( view->fd );
+     if (view->committed) release_object( view->committed );
+     if (view->shared) release_object( view->shared );
+-    if (view->flags & SEC_IMAGE) list_remove( &view->entry );
++    if (view->flags & SEC_IMAGE)
++    {
++        list_remove( &view->driver_entry );
++        list_remove( &view->entry );
++    }
+     free( view );
+ }
+ 
+@@ -1813,6 +1821,75 @@ DECL_HANDLER(unmap_view)
+     free_memory_view( view );
+ }
+ 
++/* Each entry belongs to a mapped PE image. free_memory_view() also handles
++ * a driver host disappearing without calling its drivers' unload routines. */
++static struct list kernel_modules = LIST_INIT( kernel_modules );
++
++DECL_HANDLER(set_kernel_module)
++{
++    struct memory_view *view = find_mapped_view( current->process, req->base );
++
++    if (!view) return;
++    if (!(view->flags & SEC_IMAGE) || view->image.subsystem != IMAGE_SUBSYSTEM_NATIVE)
++    {
++        set_error( STATUS_INVALID_IMAGE_FORMAT );
++        return;
++    }
++    /* Multiple services in one host can load the same image. */
++    if (req->loaded)
++    {
++        if (view->driver_refs == MAXDWORD) set_error( STATUS_INTEGER_OVERFLOW );
++        else if (!view->driver_refs++) list_add_tail( &kernel_modules, &view->driver_entry );
++    }
++    else if (view->driver_refs && !--view->driver_refs)
++    {
++        list_remove( &view->driver_entry );
++        list_init( &view->driver_entry );
++    }
++}
++
++DECL_HANDLER(list_kernel_modules)
++{
++    struct memory_view *view;
++    struct kernel_module_info *info;
++    unsigned int count = 0;
++
++    LIST_FOR_EACH_ENTRY( view, &kernel_modules, struct memory_view, driver_entry ) ++count;
++    reply->count = count;
++    if (!count) return;
++    if (count > MAXDWORD / sizeof(*info))
++    {
++        set_error( STATUS_INTEGER_OVERFLOW );
++        return;
++    }
++    if (count > get_reply_max_size() / sizeof(*info))
++    {
++        set_error( STATUS_INFO_LENGTH_MISMATCH );
++        return;
++    }
++    if (!(info = set_reply_data_size( count * sizeof(*info) ))) return;
++    memset( info, 0, count * sizeof(*info) );
++    LIST_FOR_EACH_ENTRY( view, &kernel_modules, struct memory_view, driver_entry )
++    {
++        struct unicode_str name;
++        unsigned int start, end;
++
++        /* Report the driver's address, not the host's WoW64 window offset. */
++        info->base = is_machine_32bit( view->image.machine ) ? (unsigned int)view->base : view->base;
++        info->size = view->image.map_size;
++        info->checksum = view->image.checksum;
++        info->refs = view->driver_refs;
++        if (get_view_nt_name( view, &name ))
++        {
++            end = name.len / sizeof(WCHAR);
++            for (start = end; start && name.str[start - 1] != '\\'; --start) ;
++            if (start < end) memcpy( info->name, name.str + start,
++                                     min( end - start, ARRAY_SIZE(info->name) - 1 ) * sizeof(WCHAR) );
++        }
++        ++info;
++    }
++}
++
+ /* get information about a mapped image view */
+ DECL_HANDLER(get_image_view_info)
+ {
+diff --git a/server/protocol.def b/server/protocol.def
+index 64e9bc9..077ae7f 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4377,3 +4377,26 @@ struct fd_desc
+ @REPLY
+     obj_handle_t        handle;         /* handle to the ALPC port */
+ @END
++
++
++/* Mark a mapped PE image in the calling driver host. */
++@REQ(set_kernel_module)
++    client_ptr_t base;
++    int          loaded;
++@END
++
++struct kernel_module_info
++{
++    client_ptr_t base;
++    unsigned int size;
++    unsigned int checksum;
++    unsigned int refs;
++    WCHAR        name[256];    /* NUL-terminated image file name */
++};
++
++/* Snapshot the currently loaded drivers, in load order. */
++@REQ(list_kernel_modules)
++@REPLY
++    unsigned int count;
++    VARARG(modules,bytes);     /* array of kernel_module_info */
++@END
+diff --git a/tools/make_requests b/tools/make_requests
+index 27d97ee..36bf1f8 100755
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,7 +327,9 @@ sub GET_PROTOCOL_VERSION()
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    return $protocol;
++    # A clean FineWine build already uses 994 for the MSync protocol. Keep
++    # the driver list requests distinct even when generating both at once.
++    return $protocol < 994 ? 994 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server

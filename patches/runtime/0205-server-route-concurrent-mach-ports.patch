@@ -1,0 +1,167 @@
+server: route concurrent Mach port messages to their sending threads
+
+All clients share one receive queue. While processing init_process_done for
+one client, Wine discarded messages from another, then waited indefinitely
+for ports already sent. This stalled every client in the prefix, including
+unrelated SCM and driver requests, with and without MSync.
+
+Use the kernel-supplied audit trailer (macOS libbsm) to check the sender
+against the registered thread before queuing its send right. The client
+sends the ports before issuing the server request, so drain without waiting
+on an empty queue. Allow room for overlapping per-process pairs. Require
+both startup ports, retain the task PID check, and reject D3DKMT creation
+when the requested Mach right is missing. No protocol layout change.
+
+FineWine implementation for macOS, Wine 12.0-rc1. Regression:
+tests/runtime/driver-checks.sh starts independent clients in parallel.
+
+diff --git a/server/Makefile.in b/server/Makefile.in
+index 8fe7334..8f727d7 100644
+--- a/server/Makefile.in
++++ b/server/Makefile.in
+@@ -53,6 +53,6 @@ SOURCES = \
+ 	winstation.c
+ 
+ UNIX_CFLAGS = $(INOTIFY_CFLAGS)
+-UNIX_LIBS   = $(LDEXECFLAGS) $(RT_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS)
++UNIX_LIBS   = $(LDEXECFLAGS) $(RT_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS) -lbsm
+ 
+ unicode_EXTRADEFS = -DBINDIR="\"${bindir}\"" -DDATADIR="\"${datadir}\""
+diff --git a/server/d3dkmt.c b/server/d3dkmt.c
+index 845d0ca..c88f79a 100644
+--- a/server/d3dkmt.c
++++ b/server/d3dkmt.c
+@@ -615,7 +615,13 @@ DECL_HANDLER(d3dkmt_object_create)
+     mach_port_t port = 0;
+ 
+     if (req->fd_desc.type == FD_MACH_PORT)
+-        port = thread_get_inflight_mach_port( current, req->fd );
++    {
++        if (!(port = thread_get_inflight_mach_port( current, req->fd )))
++        {
++            set_error( STATUS_INVALID_HANDLE );
++            return;
++        }
++    }
+     else if (req->fd_desc.type)
+     {
+         int unix_fd;
+diff --git a/server/mach.c b/server/mach.c
+index 32de450..891193b 100644
+--- a/server/mach.c
++++ b/server/mach.c
+@@ -47,6 +47,7 @@
+ #include <mach/thread_act.h>
+ #include <mach/mach_vm.h>
+ #include <servers/bootstrap.h>
++#include <bsm/libbsm.h>
+ 
+ static mach_port_t server_mach_port;
+ 
+@@ -92,12 +93,18 @@ extern kern_return_t bootstrap_register2( mach_port_t bp, name_t service_name, m
+ /* initialize the process control mechanism */
+ void init_tracing_mechanism(void)
+ {
++    mach_port_limits_t limits = { .mpl_qlimit = MACH_PORT_QLIMIT_LARGE };
+     mach_port_t bp;
+ 
+     if (task_get_bootstrap_port( mach_task_self(), &bp ) != KERN_SUCCESS)
+         fatal_error( "Can't find bootstrap port\n" );
+     if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &server_mach_port ) != KERN_SUCCESS)
+         fatal_error( "Can't allocate port\n" );
++    /* Each new process queues two messages before init_process_done. The
++     * default five slots can fill with just the first message of each pair. */
++    if (mach_port_set_attributes( mach_task_self(), server_mach_port, MACH_PORT_LIMITS_INFO,
++                                  (mach_port_info_t)&limits, MACH_PORT_LIMITS_INFO_COUNT ) != KERN_SUCCESS)
++        fatal_error( "Can't set server port queue limit\n" );
+     if  (mach_port_insert_right( mach_task_self(),
+                                  server_mach_port,
+                                  server_mach_port,
+@@ -172,38 +179,52 @@ int send_client_mach_port( struct process *process, mach_port_t port, obj_handle
+ }
+ 
+ /* receive a mach port from a client process */
+-static int receive_mach_port( struct process *process )
++static int receive_mach_port(void)
+ {
+     struct
+     {
+         mach_msg_header_t           header;
+         obj_handle_t                handle;
+         unsigned int                tid;
+-        mach_msg_trailer_t          trailer; /* only present on receive */
++        mach_msg_audit_trailer_t    trailer; /* only present on receive */
+     } msg;
+     struct thread *thread;
+     mach_msg_return_t ret;
+     mach_port_t port;
++    unsigned int error = get_error();
+ 
+-    msg.header.msgh_bits        = 0;
+-    msg.header.msgh_size        = sizeof(msg);
+-    msg.header.msgh_remote_port = MACH_PORT_NULL;
+-    msg.header.msgh_local_port  = server_mach_port;
+-
+-    if ((ret = mach_msg_receive( &msg.header )) != MACH_MSG_SUCCESS)
++    /* Both init_wineserver_port and D3DKMT send their ports before making
++     * the server request. Never block the event loop on an empty queue. */
++    ret = mach_msg( &msg.header, MACH_RCV_MSG | MACH_RCV_TIMEOUT |
++                    MACH_RCV_TRAILER_TYPE(MACH_MSG_TRAILER_FORMAT_0) |
++                    MACH_RCV_TRAILER_ELEMENTS(MACH_RCV_TRAILER_AUDIT),
++                    0, sizeof(msg), server_mach_port, 0, MACH_PORT_NULL );
++    if (ret != MACH_MSG_SUCCESS)
+     {
+-        fprintf( stderr, "Protocol error: process %04x: ret 0x%08x", process->id, ret );
+-        kill_process( process, 1 );
++        if (ret != MACH_RCV_TIMED_OUT) fprintf( stderr, "mach_msg receive failed: %#x\n", ret );
+         return -1;
+     }
+ 
+-    /* if anything in the message is invalid, ignore it */
+-    if (msg.header.msgh_size != offsetof(typeof(msg), trailer)) return 0;
+-    if (!MACH_PORT_VALID(port = msg.header.msgh_remote_port)) return 0;
++    if (msg.header.msgh_size != offsetof(typeof(msg), trailer) ||
++        (msg.header.msgh_bits & MACH_MSGH_BITS_COMPLEX) ||
++        MACH_MSGH_BITS_REMOTE(msg.header.msgh_bits) != MACH_MSG_TYPE_PORT_SEND ||
++        !MACH_PORT_VALID(msg.header.msgh_remote_port) ||
++        msg.trailer.msgh_trailer_type != MACH_MSG_TRAILER_FORMAT_0 ||
++        msg.trailer.msgh_trailer_size < sizeof(msg.trailer))
++    {
++        mach_msg_destroy( &msg.header );
++        return 0;
++    }
+ 
+-    if (!(thread = get_thread_from_id( msg.tid )) || thread->process != process || thread->state == TERMINATED)
++    /* All processes share server_mach_port. A message for another client
++     * may precede ours. Validate the sender against the owning thread, not
++     * the process whose request happened to run first. */
++    port = msg.header.msgh_remote_port;
++    thread = get_thread_from_id( msg.tid );
++    set_error( error );  /* an exited sender must not fail the current request */
++    if (!thread || thread->state == TERMINATED || thread->unix_pid != audit_token_to_pid( msg.trailer.msgh_audit ))
+     {
+-        if (debug_level) fprintf( stderr, "%04x: *port* %d <- %d bad thread id\n", msg.tid, msg.handle, port );
++        if (debug_level) fprintf( stderr, "%04x: *port* %d <- %d bad sender\n", msg.tid, msg.handle, port );
+         mach_port_deallocate( mach_task_self(), port );
+     }
+     else
+@@ -236,7 +257,8 @@ mach_port_t thread_get_inflight_mach_port( struct thread *thread, mach_port_t cl
+             clear_inflight_port( port );
+             return ret;
+         }
+-    } while (!receive_mach_port( thread->process ));  /* in case it is still in the socket buffer */
++    } while (!receive_mach_port());
++    set_error( STATUS_INVALID_HANDLE );
+     return MACH_PORT_NULL;
+ }
+ 
+@@ -260,7 +282,8 @@ void init_process_tracing( struct process *process )
+     process->process_port = thread_get_inflight_mach_port( current, 1 );
+     process->message_port = thread_get_inflight_mach_port( current, 2 );
+ 
+-    if (pid_for_task( process->process_port, &pid ) || !(thread = get_thread_from_pid( pid )) || thread->process != process)
++    if (!MACH_PORT_VALID(process->process_port) || !MACH_PORT_VALID(process->message_port) ||
++        pid_for_task( process->process_port, &pid ) || !(thread = get_thread_from_pid( pid )) || thread->process != process)
+     {
+         fprintf( stderr, "Protocol error: process %04x: invalid process port %d", process->id, process->process_port );
+         kill_process( process, 1 );
