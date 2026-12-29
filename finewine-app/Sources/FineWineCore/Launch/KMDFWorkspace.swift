@@ -60,30 +60,44 @@ public enum KMDFWorkspace {
         }
     }
 
+    package struct RunOptions {
+        package let trace: Bool
+        package var expectedServiceCode: String?
+        package var traceDriverIO = false
+        package var traceDriverNotify = false
+        package var traceServiceAPI = false
+        package var traceDriverPath = false
+        package var serviceLayout = false
+        package var operands: [String] = []
+    }
+
     /// Parse only the option prefix. Everything after the executable belongs to the program.
-    package static func parseRunArguments(_ arguments: [String])
-        -> (trace: Bool, expectedServiceCode: String?, traceDriverIO: Bool, operands: [String])? {
-        let trace = arguments.first == "--trace"
-        var remaining = arguments.dropFirst(trace ? 1 : 0)
-        var code: String?
-        var traceDriverIO = false
+    package static func parseRunArguments(_ arguments: [String]) -> RunOptions? {
+        var options = RunOptions(trace: arguments.first == "--trace")
+        var remaining = arguments.dropFirst(options.trace ? 1 : 0)
+        var seen = Set<String>()
         while let option = remaining.first, option.hasPrefix("--") {
-            guard trace else { return nil }
+            guard options.trace, seen.insert(option).inserted else { return nil }
             remaining.removeFirst()
             switch option {
-            case "--expect-service-code" where code == nil:
+            case "--expect-service-code":
                 guard let value = remaining.popFirst(), validServiceCode(value) else { return nil }
-                code = value
-            case "--trace-driver-io" where !traceDriverIO:
-                traceDriverIO = true
+                options.expectedServiceCode = value
+            case "--trace-driver-io": options.traceDriverIO = true
+            case "--trace-driver-notify": options.traceDriverNotify = true
+            case "--trace-service-api": options.traceServiceAPI = true
+            case "--trace-driver-path": options.traceDriverPath = true
+            case "--service-layout": options.serviceLayout = true
             default:
                 return nil
             }
         }
-        guard remaining.count >= 3, !remaining.prefix(2).contains(where: { $0.isEmpty || $0.hasPrefix("--") }) else {
+        guard !options.serviceLayout || options.expectedServiceCode != nil,
+              remaining.count >= 3, !remaining.prefix(3).contains(where: { $0.isEmpty || $0.hasPrefix("--") }) else {
             return nil
         }
-        return (trace, code, traceDriverIO, Array(remaining))
+        options.operands = Array(remaining)
+        return options
     }
 
     /// Supply only the shell locale as defaults, before the runtime's manifest is applied.
@@ -96,8 +110,16 @@ public enum KMDFWorkspace {
 
     public static func launchPlan(runtime: URL, workspace: URL, executable: String,
                                   arguments: [String] = [], trace: Bool = false,
-                                  expectedServiceCode: String? = nil, traceDriverIO: Bool = false) throws -> LaunchPlan {
+                                  expectedServiceCode: String? = nil, traceDriverIO: Bool = false,
+                                  traceDriverNotify: Bool = false, traceServiceAPI: Bool = false,
+                                  traceDriverPath: Bool = false, serviceLayout: Bool = false) throws -> LaunchPlan {
         guard !traceDriverIO || trace else { throw FineWineError("Driver I/O diagnostics require tracing") }
+        guard trace || !(traceDriverNotify || traceServiceAPI || traceDriverPath) else {
+            throw FineWineError("Driver and service diagnostics require tracing")
+        }
+        guard !serviceLayout || expectedServiceCode != nil else {
+            throw FineWineError("Service layout diagnostics require an expected service code")
+        }
         if let expectedServiceCode {
             guard trace, validServiceCode(expectedServiceCode) else {
                 throw FineWineError("A service code requires tracing and three hyphen-separated groups of 1–10 ASCII digits")
@@ -173,11 +195,16 @@ public enum KMDFWorkspace {
         env.removeValue(forKey: "FINEWINE_PROCESS_STATUS")
         // Clear opt-in diagnostics even when the runtime manifest supplies them.
         env["FINEWINE_SERVICE_CODE"] = expectedServiceCode
+        // Layout replaces comparison, but the runtime still requires a valid code.
+        env["FINEWINE_SERVICE_LAYOUT"] = serviceLayout ? "1" : nil
         env["FINEWINE_DEVICE_OPEN"] = traceDriverIO ? "1" : nil
         if trace {
             var channels = "-all,+timestamp,+pid,trace+wdfldr,trace+driverinit"
             if expectedServiceCode != nil { channels += ",trace+servicenotify" }
             if traceDriverIO { channels += ",trace+driverio" }
+            if traceDriverNotify { channels += ",trace+drivernotify" }
+            if traceServiceAPI { channels += ",trace+serviceapi" }
+            if traceDriverPath { channels += ",trace+driverpath" }
             env["WINEDEBUG"] = channels
             env["FINEWINE_PROCESS_STATUS"] = "1"
         }

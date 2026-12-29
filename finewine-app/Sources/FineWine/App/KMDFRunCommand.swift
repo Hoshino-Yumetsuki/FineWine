@@ -6,9 +6,12 @@ import FineWineCore
 enum KMDFRunCommand {
     static func run(_ arguments: [String]) -> Int32 {
         guard let options = KMDFWorkspace.parseRunArguments(arguments) else {
-            let usage = "usage: FineWine --kmdf-run [--trace [--expect-service-code <code>] [--trace-driver-io]] "
+            let usage = "usage: FineWine --kmdf-run [--trace [--expect-service-code <code> [--service-layout]] "
+                + "[--trace-driver-io] [--trace-driver-notify] [--trace-service-api] [--trace-driver-path]] "
                 + "<runtime> <workspace> <C:\\program.exe> [args...]\n"
                 + "  <code>: three hyphen-separated groups of 1–10 ASCII digits each\n"
+                + "  Options after --trace may appear in any order before <runtime>.\n"
+                + "  --service-layout requires --expect-service-code and reports layout instead of comparing the code.\n"
             FileHandle.standardError.write(Data(usage.utf8))
             return 2
         }
@@ -18,7 +21,11 @@ enum KMDFRunCommand {
                                                     workspace: URL(fileURLWithPath: args[1], isDirectory: true),
                                                     executable: args[2], arguments: Array(args.dropFirst(3)),
                                                     trace: options.trace, expectedServiceCode: options.expectedServiceCode,
-                                                    traceDriverIO: options.traceDriverIO)
+                                                    traceDriverIO: options.traceDriverIO,
+                                                    traceDriverNotify: options.traceDriverNotify,
+                                                    traceServiceAPI: options.traceServiceAPI,
+                                                    traceDriverPath: options.traceDriverPath,
+                                                    serviceLayout: options.serviceLayout)
             let process = Process()
             process.executableURL = plan.executable
             process.arguments = plan.arguments

@@ -98,7 +98,8 @@ final class KMDFWorkspaceTests: XCTestCase {
     func testPlanPreservesArgumentBoundariesAndIsolatesTheWorkspace() throws {
         let f = try Fixture()
         let args = ["two words", #"a "quoted" value"#, #"C:\some folder\"#, "a/b", "",
-                    "--trace", "--trace-driver-io", "--expect-service-code", "1-2-3"]
+                    "--trace", "--trace-driver-io", "--trace-driver-notify", "--trace-service-api",
+                    "--trace-driver-path", "--service-layout", "--expect-service-code", "1-2-3"]
         let plan = try f.plan(arguments: args)
         let runtime = f.runtime.standardizedFileURL.resolvingSymlinksInPath()
         let workspace = f.workspace.standardizedFileURL.resolvingSymlinksInPath()
@@ -108,6 +109,7 @@ final class KMDFWorkspaceTests: XCTestCase {
         XCTAssertEqual(plan.workingDirectory?.path, prefix.appendingPathComponent("drive_c/Probe Tools").path)
         let env = plan.environment
         XCTAssertNil(env["FINEWINE_SERVICE_CODE"])
+        XCTAssertNil(env["FINEWINE_SERVICE_LAYOUT"])
         XCTAssertEqual(env["WINEDEBUG"], "-all")
         XCTAssertEqual(env["WINEPREFIX"], prefix.path)
         XCTAssertEqual(env["WINESERVER"], runtime.appendingPathComponent("bin/wineserver").path)
@@ -125,7 +127,8 @@ final class KMDFWorkspaceTests: XCTestCase {
         let path = "/usr/bin:/bin:/usr/sbin:/sbin"
         let shell = ["LANG": "fr_CA.UTF-8", "LC_ALL": "de_DE.UTF-8", "LC_CTYPE": "other",
                      "PATH": "other", "HOME": "other", "USER": "other", "SHELL": "other",
-                     "WINEDEBUG": "+all", "FINEWINE_SERVICE_CODE": "1-2-3", "FINEWINE_DEVICE_OPEN": "1"]
+                     "WINEDEBUG": "+all", "FINEWINE_SERVICE_CODE": "1-2-3", "FINEWINE_SERVICE_LAYOUT": "1",
+                     "FINEWINE_DEVICE_OPEN": "1"]
         XCTAssertEqual(KMDFWorkspace.baseEnvironment(from: shell),
                        ["PATH": path, "LANG": "fr_CA.UTF-8", "LC_ALL": "de_DE.UTF-8"])
         XCTAssertEqual(KMDFWorkspace.baseEnvironment(from: [:]), ["PATH": path])
@@ -159,11 +162,13 @@ final class KMDFWorkspaceTests: XCTestCase {
     }
 
     func testTraceIsOptInAndChangesOnlyDiagnostics() throws {
-        let f = try Fixture(environment: ["FINEWINE_SERVICE_CODE": "9-9-9", "FINEWINE_DEVICE_OPEN": "1"])
+        let f = try Fixture(environment: ["FINEWINE_SERVICE_CODE": "9-9-9", "FINEWINE_SERVICE_LAYOUT": "1",
+                                          "FINEWINE_DEVICE_OPEN": "1", "FINEWINE_PROCESS_STATUS": "1"])
         var expected = try f.plan()
         XCTAssertEqual(expected.environment["WINEDEBUG"], "-all")
         XCTAssertNil(expected.environment["FINEWINE_PROCESS_STATUS"])
         XCTAssertNil(expected.environment["FINEWINE_SERVICE_CODE"])
+        XCTAssertNil(expected.environment["FINEWINE_SERVICE_LAYOUT"])
         XCTAssertNil(expected.environment["FINEWINE_DEVICE_OPEN"])
         expected.environment["WINEDEBUG"] = "-all,+timestamp,+pid,trace+wdfldr,trace+driverinit"
         expected.environment["FINEWINE_PROCESS_STATUS"] = "1"
@@ -177,6 +182,37 @@ final class KMDFWorkspaceTests: XCTestCase {
                                                         executable: Fixture.program, trace: true,
                                                         expectedServiceCode: code), expected)
         }
+
+        expected.environment["FINEWINE_SERVICE_CODE"] = "1-2-3"
+        expected.environment["FINEWINE_SERVICE_LAYOUT"] = "1"
+        XCTAssertEqual(try KMDFWorkspace.launchPlan(runtime: f.runtime, workspace: f.workspace,
+                                                    executable: Fixture.program, trace: true,
+                                                    expectedServiceCode: "1-2-3", serviceLayout: true), expected)
+    }
+
+    func testIndependentTraceChannelsAndCombinedPlan() throws {
+        let f = try Fixture()
+        var expected = try KMDFWorkspace.launchPlan(runtime: f.runtime, workspace: f.workspace,
+                                                    executable: Fixture.program, trace: true)
+        let base = "-all,+timestamp,+pid,trace+wdfldr,trace+driverinit"
+        expected.environment["WINEDEBUG"] = base + ",trace+drivernotify"
+        XCTAssertEqual(try KMDFWorkspace.launchPlan(runtime: f.runtime, workspace: f.workspace,
+                                                    executable: Fixture.program, trace: true, traceDriverNotify: true), expected)
+        expected.environment["WINEDEBUG"] = base + ",trace+serviceapi"
+        XCTAssertEqual(try KMDFWorkspace.launchPlan(runtime: f.runtime, workspace: f.workspace,
+                                                    executable: Fixture.program, trace: true, traceServiceAPI: true), expected)
+        expected.environment["WINEDEBUG"] = base + ",trace+driverpath"
+        XCTAssertEqual(try KMDFWorkspace.launchPlan(runtime: f.runtime, workspace: f.workspace,
+                                                    executable: Fixture.program, trace: true, traceDriverPath: true), expected)
+
+        expected.environment["WINEDEBUG"] = base + ",trace+servicenotify,trace+driverio,trace+drivernotify,trace+serviceapi,trace+driverpath"
+        expected.environment["FINEWINE_DEVICE_OPEN"] = "1"
+        expected.environment["FINEWINE_SERVICE_CODE"] = "1-2-3"
+        expected.environment["FINEWINE_SERVICE_LAYOUT"] = "1"
+        XCTAssertEqual(try KMDFWorkspace.launchPlan(runtime: f.runtime, workspace: f.workspace,
+                                                    executable: Fixture.program, trace: true, expectedServiceCode: "1-2-3",
+                                                    traceDriverIO: true, traceDriverNotify: true, traceServiceAPI: true,
+                                                    traceDriverPath: true, serviceLayout: true), expected)
     }
 
     func testDriverIOTraceAddsOnlyDriverAndDeviceOpenDiagnostics() throws {
@@ -193,7 +229,8 @@ final class KMDFWorkspaceTests: XCTestCase {
     }
 
     func testRunOptionsStopBeforeProgramArguments() throws {
-        let programArgs = ["--trace-driver-io", "--expect-service-code", "not a code", "--trace", "", "two words"]
+        let programArgs = ["--trace-driver-io", "--trace-driver-notify", "--trace-service-api", "--trace-driver-path",
+                           "--service-layout", "--expect-service-code", "not a code", "--trace", "", "two words"]
         let operands = ["runtime", "workspace", Fixture.program] + programArgs
         let plain = try XCTUnwrap(KMDFWorkspace.parseRunArguments(operands))
         XCTAssertFalse(plain.trace)
@@ -204,6 +241,10 @@ final class KMDFWorkspaceTests: XCTestCase {
         let traced = try XCTUnwrap(KMDFWorkspace.parseRunArguments(["--trace"] + operands))
         XCTAssertTrue(traced.trace)
         XCTAssertFalse(traced.traceDriverIO)
+        XCTAssertFalse(traced.traceDriverNotify)
+        XCTAssertFalse(traced.traceServiceAPI)
+        XCTAssertFalse(traced.traceDriverPath)
+        XCTAssertFalse(traced.serviceLayout)
         XCTAssertNil(traced.expectedServiceCode)
         XCTAssertEqual(traced.operands, operands)
 
@@ -223,6 +264,55 @@ final class KMDFWorkspaceTests: XCTestCase {
             XCTAssertEqual(parsed.expectedServiceCode, flags == io ? nil : "12-345678-910")
             XCTAssertEqual(parsed.operands, operands)
         }
+    }
+
+    func testTraceOptionsAreIndependentAndOrderDoesNotMatter() throws {
+        let operands = ["runtime", "workspace", Fixture.program, "--service-layout", "--trace-driver-path", ""]
+        let service = ["--expect-service-code", "1-2-3"]
+        let flags = ["--service-layout", "--trace-driver-path", "--trace-driver-io", "--trace-service-api", "--trace-driver-notify"]
+        let singles = flags.dropFirst().map { [$0] }
+        for prefix in singles + [flags + service, service + flags.reversed(), ["--service-layout"] + service] {
+            let parsed = try XCTUnwrap(KMDFWorkspace.parseRunArguments(["--trace"] + prefix + operands))
+            XCTAssertTrue(parsed.trace)
+            XCTAssertEqual(parsed.traceDriverIO, prefix.contains("--trace-driver-io"))
+            XCTAssertEqual(parsed.traceDriverNotify, prefix.contains("--trace-driver-notify"))
+            XCTAssertEqual(parsed.traceServiceAPI, prefix.contains("--trace-service-api"))
+            XCTAssertEqual(parsed.traceDriverPath, prefix.contains("--trace-driver-path"))
+            XCTAssertEqual(parsed.serviceLayout, prefix.contains("--service-layout"))
+            XCTAssertEqual(parsed.expectedServiceCode, prefix.contains("--expect-service-code") ? "1-2-3" : nil)
+            XCTAssertEqual(parsed.operands, operands)
+        }
+    }
+
+    func testRejectsRepeatedMisplacedAndUngatedDiagnostics() throws {
+        let operands = ["runtime", "workspace", Fixture.program]
+        let service = ["--expect-service-code", "1-2-3"]
+        for flag in ["--trace-driver-notify", "--trace-service-api", "--trace-driver-path", "--service-layout"] {
+            XCTAssertNil(KMDFWorkspace.parseRunArguments([flag] + operands))
+            XCTAssertNil(KMDFWorkspace.parseRunArguments([flag, "--trace"] + service + operands))
+            XCTAssertNil(KMDFWorkspace.parseRunArguments(["--trace", flag] + service + [flag] + operands))
+            XCTAssertNil(KMDFWorkspace.parseRunArguments(["--trace", flag + "=1"] + service + operands))
+            XCTAssertNil(KMDFWorkspace.parseRunArguments(["--trace", "runtime", flag, "workspace", Fixture.program]))
+            XCTAssertNil(KMDFWorkspace.parseRunArguments(["--trace", "runtime", "workspace", flag, Fixture.program]))
+        }
+        XCTAssertNil(KMDFWorkspace.parseRunArguments(["--trace", "--service-layout"] + operands + service))
+        XCTAssertNil(KMDFWorkspace.parseRunArguments(["--trace", "--service-layout", "--expect-service-code", "bad"] + operands))
+        XCTAssertNil(KMDFWorkspace.parseRunArguments(["--trace", "--expect-service-code", "--service-layout", "1-2-3"] + operands))
+
+        let f = try Fixture(environment: ["FINEWINE_SERVICE_CODE": "1-2-3", "FINEWINE_SERVICE_LAYOUT": "1"])
+        XCTAssertThrowsError(try KMDFWorkspace.launchPlan(runtime: f.runtime, workspace: f.workspace,
+                                                         executable: Fixture.program, traceDriverNotify: true))
+        XCTAssertThrowsError(try KMDFWorkspace.launchPlan(runtime: f.runtime, workspace: f.workspace,
+                                                         executable: Fixture.program, traceServiceAPI: true))
+        XCTAssertThrowsError(try KMDFWorkspace.launchPlan(runtime: f.runtime, workspace: f.workspace,
+                                                         executable: Fixture.program, traceDriverPath: true))
+        XCTAssertThrowsError(try KMDFWorkspace.launchPlan(runtime: f.runtime, workspace: f.workspace,
+                                                         executable: Fixture.program, trace: true, serviceLayout: true))
+        XCTAssertThrowsError(try KMDFWorkspace.launchPlan(runtime: f.runtime, workspace: f.workspace,
+                                                         executable: Fixture.program, expectedServiceCode: "1-2-3", serviceLayout: true))
+        XCTAssertThrowsError(try KMDFWorkspace.launchPlan(runtime: f.runtime, workspace: f.workspace,
+                                                         executable: Fixture.program, trace: true,
+                                                         expectedServiceCode: "bad", serviceLayout: true))
     }
 
     func testDriverIORequiresTraceAndRejectsRepeatedOptions() throws {

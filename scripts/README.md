@@ -151,7 +151,7 @@ app="$(swift build --package-path finewine-app --show-bin-path)/FineWine"
 The app checks the installed files, service and mapping, then runs the C: executable directly. Arguments after the executable go to the program. A launcher can exit before its children.
 Start tracing with an idle workspace. An existing server cannot inherit new settings. Keep stderr private because traces may name services.
 
-`--trace` enables `driverinit`, `wdfldr` and process status. Put either or both extra options once after `--trace` and before `RT`:
+`--trace` enables `driverinit`, `wdfldr` and process status. Extra options may appear once each, in any order after `--trace` and before `RT`:
 
 - `--expect-service-code 12-345678-910` (`0251` or later) adds `trace+servicenotify` and sets `FINEWINE_SERVICE_CODE`. Use three groups of 1 to 10 ASCII digits. Use only a public code: it appears in `argv` and may remain in shell history.
 - `--trace-driver-io` adds `trace+driverio` and sets `FINEWINE_DEVICE_OPEN=1` for the new server.
@@ -160,6 +160,23 @@ Start tracing with an idle workspace. An existing server cannot inherit new sett
 "$app" --kmdf-run --trace --trace-driver-io --expect-service-code 12-345678-910 \
     "$RT" "$workspace" 'C:\Example Folder\Launcher.exe' 2>device-open.log
 ```
+
+With the matching developer CLI and runtime `0281` or later, you can also combine these options:
+
+| Flag | Additional information |
+| --- | --- |
+| `--trace-service-api` | `trace+serviceapi`: numeric SCM API outcomes and caller IDs, not service names |
+| `--trace-driver-notify` | `trace+drivernotify`: registration, invocation and return classes, not subject paths or callback addresses |
+| `--trace-driver-path` | `trace+driverpath`: submitted path class and delegated open result; combine with [`--trace-driver-io`](#driver-io-traces) for server stages |
+| `--service-layout` | Requires `--expect-service-code <code>`; replaces comparison with a [header-only service notification diagnostic](#service-notification-checks) |
+
+```sh
+"$app" --kmdf-run --trace --trace-service-api --trace-driver-notify \
+    --trace-driver-io --trace-driver-path --service-layout --expect-service-code 12-345678-910 \
+    "$RT" "$workspace" 'C:\Example Folder\Launcher.exe' 2>workspace.log
+```
+
+`--service-layout` sets `FINEWINE_SERVICE_LAYOUT=1`. The planner clears the variable otherwise.
 
 Keep the same runtime path and signed loaders across runs. The command disables per-program Dock names and presence, not [macOS privacy prompts](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy).
 This policy applies to the [test workspaces](../docs/project-information/65-driver-host-and-wdf.md#0259-controls-and-test-identity), not the normal app.
