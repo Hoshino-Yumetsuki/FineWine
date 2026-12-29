@@ -4,6 +4,8 @@
 # Checks, in a throwaway prefix, that the runtime:
 #   1. creates a prefix (wineboot)
 #   2. runs a Windows console program and returns its output
+#   2a. tests driver registration, WDF, processor broadcasts, guarded mutexes, host shutdown, modules, device interface notifications, pending PnP starts, opens, file lifetime, IRP metadata, completion and cancellation
+#       (tests/runtime/driver-checks.sh)
 #   3. lets a program generate code and run it (tests/runtime/jit.c)
 #   4. runs x64 programs through FEX (tests/runtime/x64-hello.c, x64-stress.c), if FEX is installed
 #   4a. creates 300 x64 threads that stay alive, quickly (tests/runtime/threads.c)
@@ -20,6 +22,7 @@
 #      (tests/runtime/code-rewrite-silent.c)
 #   4e. with FINEWINE_TEST_VCRUNTIME140=/path/to/vcruntime140.dll, loads Wine's msvcp140 with
 #      Microsoft's local x64 vcruntime140 in a separate prefix (tests/runtime/mixed-vcruntime.sh)
+#   4f. catches and rethrows x64 Microsoft C++ exceptions, including FH4 frames with BBT flags
 #   5. creates a Vulkan device and renders with Direct3D 12, both through MoltenVK, from ARM64 and
 #      x64, with and without DXMT selected (tests/runtime/vulkan-device.c, d3d12-clear.c)
 #   5a. builds acceleration structures (in command buffers and on the host), compacts, serializes
@@ -162,6 +165,25 @@ else
   fail "could not build tests/runtime/arm64-x18.c"; tail -n 3 "$WORK/x18-build.log"
 fi
 
+# Keep the driver services out of the prefix used by the application probes.
+if bash "$REPO/tests/runtime/driver-checks.sh" "$RT" "$SRC" "$OBJ" >"$WORK/drivers.log" 2>&1; then
+  pass "driver registration and object extensions, WDF binding and shutdown, modules, thread affinity, broadcasts, guarded mutexes, MDLs, device stacks, interface lists and notifications, pending PnP starts, IRP completion and owner lifetime, activity IDs, wake marks, WMI provider IDs, named opens, deferred release, HTTP/HID cancellation and AVL tables"
+else
+  fail "driver compatibility tests"; tail -n 20 "$WORK/drivers.log"
+fi
+
+if bash "$REPO/tests/runtime/multihost-checks.sh" "$RT" "$SRC" "$OBJ" >"$WORK/multihost.log" 2>&1; then
+  pass "nested driver status across independent hosts and last-host shutdown"
+else
+  fail "multi-host driver status"; tail -n 20 "$WORK/multihost.log"
+fi
+
+if bash "$REPO/tests/runtime/service-notification-checks.sh" "$RT" "$SRC" "$OBJ" >"$WORK/notification.log" 2>&1; then
+  pass "service notification comparisons are opt-in and reject inaccessible or ambiguous input"
+else
+  fail "service notification diagnostic"; tail -n 12 "$WORK/notification.log"
+fi
+
 # A fault on a thread Wine did not create (the Cocoa main thread; the threads macOS starts for
 # GCD, Metal and Core Audio) crashes the process with a crash report instead of leaving it
 # spinning at full CPU (runtime patch 0101). A library put into a console program writes to
@@ -194,6 +216,36 @@ if [ -n "${FINEWINE_TEST_VCRUNTIME140:-}" ]; then
   fi
 else
   echo "  - mixed VC++ check skipped: set FINEWINE_TEST_VCRUNTIME140 to Microsoft's local x64 vcruntime140.dll"
+fi
+
+# The Microsoft C++ ABI test uses Clang and Wine headers, not MinGW's exception runtime.
+if [ ! -f "$RT/lib/wine/aarch64-windows/xtajit64.dll.winestub" ]; then
+  echo "  - Microsoft C++ exception check skipped: FEX is not installed"
+elif ! command -v clang >/dev/null || ! command -v llvm-readobj >/dev/null ||
+     ! command -v llvm-dlltool >/dev/null || ! command -v lld-link >/dev/null; then
+  echo "  - Microsoft C++ exception check skipped: needs clang, llvm-readobj, llvm-dlltool and lld-link"
+elif ! bash "$REPO/tests/runtime/build-msvc-exceptions.sh" "$SRC" "$WORK/msvc" >"$WORK/msvc-build.log" 2>&1; then
+  fail "could not build the x64 Microsoft C++ exception tests"; tail -n 8 "$WORK/msvc-build.log"
+else
+  for probe in msvc-exceptions fh4-vcruntime fh4-ucrtbase; do
+    case "$probe" in
+      msvc-exceptions) marker='msvc-exceptions: ok'; debug=-all ;;
+      fh4-*) marker='msvc-fh4: ok'; debug=-all,trace+seh ;;
+    esac
+    out=$(WINEDEBUG="$debug" WINEDLLOVERRIDES="$WINEDLLOVERRIDES;msvcp140,vcruntime140,vcruntime140_1,ucrtbase=b" \
+      perl -e 'alarm 30; exec @ARGV or die $!' "$RT/bin/wine" "$WORK/msvc/$probe.exe" </dev/null 2>"$WORK/$probe.log")
+    st=$?
+    if [ "$st" != 0 ] || [ "$out" != "$marker" ]; then
+      fail "$probe (exit $st): '$out'"; tail -n 8 "$WORK/$probe.log"
+    # Catching alone cannot distinguish a decoded field from one skipped by length.
+    elif [ "$probe" != msvc-exceptions ] &&
+         { ! grep -aq 'basic block transformations flags: 0x1$' "$WORK/$probe.log" ||
+           ! grep -aq 'basic block transformations flags: 0x92345678$' "$WORK/$probe.log"; }; then
+      fail "$probe: incorrect or missing FH4 BBT values in the SEH trace"
+    else
+      pass "x64 Microsoft C++ exceptions on two threads: $probe"
+    fi
+  done
 fi
 
 # Unlike the architecture-paired tests below, the footprint test only needs x64 MinGW.
@@ -519,6 +571,13 @@ else
   for arch in aarch64 x86_64 i686; do
     cc="$REPO/build/llvm-mingw/bin/$arch-w64-mingw32-clang"
     if [ "$arch" = i686 ] && [ ! -x "$cc" ]; then continue; fi
+    exe="$WORK/richedit-utf8-$arch.exe"
+    if "$cc" -O1 -o "$exe" "$REPO/tests/runtime/richedit-utf8.c" -luser32 >"$WORK/richedit-utf8.log" 2>&1 \
+       && "$RT/bin/wine" "$exe" </dev/null >>"$WORK/richedit-utf8.log" 2>&1; then
+      pass "$arch: RichEdit reads UTF-8 RTF selections, escaped bytes and legacy text"
+    else
+      fail "$arch: RichEdit RTF encodings"; tail -n 6 "$WORK/richedit-utf8.log"
+    fi
     exe="$WORK/heap-lfh-$arch.exe"
     if "$cc" -O1 -o "$exe" "$REPO/tests/runtime/heap-lfh.c" >"$WORK/heap-lfh.log" 2>&1 \
        && (unset WINE_HEAP_DELAY_FREE; "$RT/bin/wine" "$exe") </dev/null >>"$WORK/heap-lfh.log" 2>&1 \
@@ -916,12 +975,12 @@ else
   else
     fail "could not build tests/runtime/cred-enumerate.c"; tail -n 3 "$WORK/cred-enumerate-build.log"
   fi
-  # Functions games and launchers ask for (runtime patch 0065), x64 and 32-bit.
+  # Functions games and launchers ask for (runtime patches 0065 and 0222), x64 and 32-bit.
   if "$MINGW" -O1 -o "$WORK/missing-functions.exe" "$REPO/tests/runtime/missing-functions.c" -lcfgmgr32 >"$WORK/missing-functions-build.log" 2>&1 \
      && "$REPO/build/llvm-mingw/bin/i686-w64-mingw32-clang" -O1 -o "$WORK/missing-functions32.exe" "$REPO/tests/runtime/missing-functions.c" -lcfgmgr32 >>"$WORK/missing-functions-build.log" 2>&1; then
     a="$("$RT/bin/wine" "$WORK/missing-functions.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
     b="$("$RT/bin/wine" "$WORK/missing-functions32.exe" </dev/null 2>/dev/null | tr -d '\r' | tail -n 1)"
-    case "$a|$b" in "missing-functions: ok "*"|missing-functions: ok "*) pass "SetThreadIdealProcessorEx, FindPackagesByPackageFamily, GetPointerDevice and CM_DRP_ENUMERATOR_NAME answer as on Windows" ;;
+    case "$a|$b" in "missing-functions: ok "*"|missing-functions: ok "*) pass "thread profiling, ideal processor, package lookup, pointer devices and device enumerator names" ;;
       *) fail "missing functions: x64: '$a'; 32-bit: '$b'" ;; esac
   else
     fail "could not build tests/runtime/missing-functions.c"; tail -n 3 "$WORK/missing-functions-build.log"
@@ -3105,7 +3164,7 @@ if "$RT/bin/wine" wineboot --init </dev/null >"$WORK/msync.log" 2>&1 && [ -f "$W
     if "$cc" -O2 -o "$WORK/threadpool-timers-$arch.exe" "$REPO/tests/runtime/threadpool-timers.c" >"$log" 2>&1 &&
        perl -e 'alarm 45; exec @ARGV' "$RT/bin/wine" "$WORK/threadpool-timers-$arch.exe" </dev/null >>"$log" 2>&1 &&
        grep -q '^threadpool-timers: ok' "$log"; then
-      pass "Threadpool timers $arch: relative rearm, absolute transitions, periodic expiry and cancellation"
+      pass "Threadpool timers $arch: rearm, absolute transitions, periodic expiry, cancellation and coalescing windows"
     else
       fail "Threadpool timers $arch"; tail -n 8 "$log"
     fi
