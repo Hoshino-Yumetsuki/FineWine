@@ -34,6 +34,43 @@ static NTSTATUS (WINAPI *create_key)(HANDLE *, ACCESS_MASK, const OBJECT_ATTRIBU
                                      const UNICODE_STRING *, ULONG, ULONG *);
 static NTSTATUS (WINAPI *set_value)(HANDLE, const UNICODE_STRING *, ULONG, ULONG, const void *, ULONG);
 
+static NTSTATUS check_hal_lookup( void )
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"KeQueryPerformanceCounter");
+    /* Wine exports this only from hal.dll, with a scalar -ret64 return. */
+    ULONGLONG (WINAPI *query_counter)(LARGE_INTEGER *);
+    LARGE_INTEGER frequency = {0}, frequency2 = {0};
+    ULONGLONG before, middle, after;
+
+    query_counter = MmGetSystemRoutineAddress( &name );
+    if (!query_counter)
+    {
+        DbgPrint( "wdf lookup: KeQueryPerformanceCounter not found\n" );
+        return STATUS_PROCEDURE_NOT_FOUND;
+    }
+    before = query_counter( &frequency );
+    middle = query_counter( NULL );
+    after = query_counter( &frequency2 );
+    if (before > middle || middle > after)
+    {
+        DbgPrint( "wdf lookup: performance counter went backwards\n" );
+        return STATUS_ASSERTION_FAILURE;
+    }
+    if (frequency.QuadPart <= 0 || frequency.QuadPart != frequency2.QuadPart)
+    {
+        DbgPrint( "wdf lookup: performance counter frequency was nonpositive or changed\n" );
+        return STATUS_ASSERTION_FAILURE;
+    }
+
+    RtlInitUnicodeString( &name, L"OrchardMissingHalRoutine" );
+    if (MmGetSystemRoutineAddress( &name ))
+    {
+        DbgPrint( "wdf lookup: unexpected address for %ls\n", name.Buffer );
+        return STATUS_ASSERTION_FAILURE;
+    }
+    return STATUS_SUCCESS;
+}
+
 static BOOL check_diagnostics( HANDLE kmdf )
 {
     UNICODE_STRING name = RTL_CONSTANT_STRING(L"Diagnostics");
@@ -174,6 +211,7 @@ NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
     RtlInitUnicodeString( &name, L"ZwSetValueKey" );
     set_value = MmGetSystemRoutineAddress( &name );
     if (!create_key || !set_value) return STATUS_PROCEDURE_NOT_FOUND;
+    if ((status = check_hal_lookup())) return status;
     if (!check_driver_keys(driver, path)) return STATUS_ASSERTION_FAILURE;
     RtlInitUnicodeString( &name, L"\\Registry\\Machine\\System\\CurrentControlSet\\Control" );
     InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL );
