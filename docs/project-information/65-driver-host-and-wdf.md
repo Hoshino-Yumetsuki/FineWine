@@ -1,9 +1,10 @@
 # 65. Driver host lifetime and WDF binding
 
 > **Status (2026-12-29):** Standalone Wine on Apple Silicon, macOS 27.2.
-> [0269](#0269-launcher-result) reached the Wuthering Waves title screen.
-> Both drivers initialized, stopped after about 30 seconds and the game
-> exited before login. Sustained protection and gameplay remain unverified.
+> [0273](#0273-launcher-result) reached shader compilation in Wuthering Waves
+> but exited before login both with and without Wine debug channels.
+> Both drivers initialized and stopped after about 30 seconds in the traced
+> run. Sustained protection and gameplay remain unverified.
 > The default runtime does not include KMDF. Self-built driver tests and the
 > [development command](#running-a-prepared-workspace) use a separate local
 > provider and runtime. The manual UI runs use their own isolated harness.
@@ -882,6 +883,47 @@ this does not show that a completion port was used, nor explain termination.
 The signed app identities and Wine files were checked after shutdown and
 both missing video resources were restored to the isolated copy only.
 
+### 0273 launcher result
+
+**Not playable in this test.** Both the traced and reduced-logging launches
+used the official launcher, installed UHD resources, DX11 unchecked, the
+same signed app identities and the same isolated ARM64 provider. Both showed
+shader compilation and returned to the launcher without a successful login.
+Neither run required another local network permission decision. The private
+server was stopped after each observed game exit. The original runtime
+files and signed app identities were verified, the two missing UHD video
+files were restored only to the private copy, and all 905 resources checked.
+
+On the traced launch, both drivers registered their devices and links,
+bound KMDF and finished entry. They unloaded by request after **30.196 and
+30.194 s** from RUNNING to STOPPED. Both hosts exited zero. The client
+requested its own termination with `0xDEADC0DE`, exiting **50.740 s** after
+image load and 16.756 s after the last driver stopped. Of the 73 completed
+CREATEs, none was handed to those two hosts. The 31 periodic DOS misses ran
+from 5.223 to 35.331 s after image load. The notification 5.139 s before
+exit again failed the capacity check, so its text was not read. This is not
+a new confirmation of the historical dialog code `13-131078-288`.
+
+In the control run, `WINEDEBUG=-all` disabled Wine channels, device-open
+tracing and message comparison were unset, and only the server's process
+status counter remained enabled. A child and its parent each requested
+and exited with `0xDEADC0DE`, 10 ms apart. With no image names, this run
+cannot identify the pair by name or measure driver lifetimes. It confirms
+that disabling the extra trace channels did not resolve the visible exit.
+
+**What would change this conclusion?** A successful entry and a running
+Wine service describe user-mode host behavior, not Windows kernel protection.
+DWProton `11.0-20` adds kernel32 exports; the release note is not evidence
+that this particular build, region and architecture are supported. The
+[ACE troubleshooting guide](https://gamesafe.qq.com/article/1178.shtml)
+has other ARM-related codes, not the historical code above. [Valve's Proton
+guidance](https://partner.steamgames.com/doc/steamhardware/proton) distinguishes
+user-space support from kernel-space anti-cheat. Neither source diagnoses
+this exit. The next useful evidence would be a vendor-supported configuration,
+an explanation of the displayed code from the publisher, or a known-good
+same-version reference with normal startup and shutdown timings. Do not use
+a forced running state as the success criterion.
+
 ## 0247 to 0250 driver controls
 
 - [0247](../../patches/runtime/0247-ntoskrnl-process-properties.patch) follows
@@ -1185,6 +1227,41 @@ private, C:-only FineWine prefix. It failed 11 of 68 checks on `0269` and
 passed all 68 on `0270`; the original multihost lifecycle test also passed.
 `QueryServiceConfigW` dependency reporting and automatic dependency ordering
 are separate issues, not tested or implemented by this patch.
+
+## 0271 to 0273 host selection and buffered requests
+
+- The SCM still checked `DriversStore` after the two file-system redirectors
+  were fixed. The [driver suite](../../tests/runtime/driver-checks.sh) now
+  uses 32-bit `sc.exe` and two pairs of same-named private drivers. The
+  `DriverStore` image failed to load on `0270` (`0xc0000142`), while
+  `DriverStoreX` worked. [0271](../../patches/runtime/0271-services-native-driver-store.patch)
+  passed both the native and redirected cases, including unload.
+- On `0271`, an exclusive open of a parent directory caused spurious
+  `STATUS_SHARING_VIOLATION` on children of `\SystemRoot` and native volumes.
+  [0272](../../patches/runtime/0272-ntdll-mapped-parent-sharing.patch) uses
+  metadata access for the intermediate directory handles. Opening the held
+  directory itself with conflicting access still fails, as does an actual
+  sharing violation on a leaf file. Child access and attribute queries pass.
+- [0273](../../patches/runtime/0273-ntoskrnl-buffered-control-requests.patch)
+  separates an IOCTL built by `IoBuildDeviceIoControlRequest` from the
+  already-buffered server path. A driver-built `METHOD_BUFFERED` request
+  snapshots the input, uses the larger of the two lengths, and copies only
+  valid output before publishing the status block and signaling the event.
+  A retaining completion callback can resume without losing the buffer.
+  The [test](../../tests/runtime/driver-buffered-ioctl.c) uses an unnamed
+  device and checks short, full, warning, error and oversized replies. With
+  `0272`, nine of ten cases failed on each of ARM64, i386 and AMD64; on
+  `0273`, all 30 passed. No external device or application is involved.
+
+The two full `0273` runs passed (315 output lines each, no generated app
+bundles). The trace check accepted 25,251 `driverio` and 1,928 `device-open`
+records; both were silent in the default run. Both framework architectures
+passed two cold named-target cycles and the 62-second queue checks. Each
+queue stopped at 244 ticks and handled nine dispatches. The multihost,
+68 service checks and service-notification suites passed. Replaying all
+284 patches against the pinned source reproduced 83 changed files since
+`0197`, all three protocol headers (1007) twice, and the source bytes after
+reverse and forward replay of `0247`–`0273`.
 
 ## Running a prepared workspace
 

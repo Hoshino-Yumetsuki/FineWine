@@ -626,6 +626,9 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0268` | ntdll: deliver completion packets after successful inline overlapped file locks | FineWine |
 | `0269` | wow64, ntdll: keep DriverStore in the native file-system view | FineWine |
 | `0270` | services: preserve dependencies on unrelated updates and reject starts of deleted services | FineWine |
+| `0271` | services: use the native DriverStore exception when selecting a driver host | FineWine |
+| `0272` | ntdll: avoid sharing conflicts on intermediate path components | FineWine |
+| `0273` | ntoskrnl: own kernel-built buffered control requests through final completion | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -2071,6 +2074,17 @@ input-method ones:
   empty dependency list, publish group and service lists together and check
   for deletion at the public SCM start entry. The SCM can still use a
   temporary driver host. Rebuild `services.exe`. See [service-configuration.c](../tests/runtime/service-configuration.c).
+- `0271-services-native-driver-store.patch`: align the SCM host selector with
+  `0269`. A WoW64 service installer tests native `DriverStore` and a similar
+  name that must still redirect. Rebuild native `services.exe`.
+- `0272-ntdll-mapped-parent-sharing.patch`: use metadata access for private
+  parent handles, without changing the caller's access on the final object.
+  See [driver-volume.c](../tests/runtime/driver-volume.c) and
+  [driver-system-root.c](../tests/runtime/driver-system-root.c).
+- `0273-ntoskrnl-buffered-control-requests.patch`: keep input, output bounds
+  and ownership separate for `METHOD_BUFFERED` calls built by a driver.
+  Return valid output only at final completion. Rebuild both native and i386
+  `ntoskrnl.exe`. See [driver-buffered-ioctl.c](../tests/runtime/driver-buffered-ioctl.c).
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:

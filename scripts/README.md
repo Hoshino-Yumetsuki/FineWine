@@ -198,7 +198,7 @@ observation through the app. The setup tool and the explicit `wineboot`
 update still use the runtime directly. The test creates its own workspace;
 it does not use the one in the launch examples.
 
-These CLI checks use self-built clients. The [separate launcher UI experiment](../docs/project-information/65-driver-host-and-wdf.md#0269-launcher-result)
+These CLI checks use self-built clients. The [separate launcher UI experiment](../docs/project-information/65-driver-host-and-wdf.md#0273-launcher-result)
 used its own harness, not `--kmdf-run` or the menu bar app. Neither login
 nor gameplay was observed in that experiment.
 
@@ -278,7 +278,7 @@ status, including the **open** for link deletion, not confirmation of removal.
 The driver checks cover [audit parameter construction](../tests/runtime/driver-audit.c)
 (`0252`) and [duplicate links and the original target](../tests/runtime/driver-pointer.c)
 (`0254`) without requiring tracing. `0258` and `0259` require protocol
-1004, `0260`–`0264` require 1005, `0265` requires 1006, and `0266`–`0270` use **1007**.
+1004, `0260`–`0264` require 1005, `0265` requires 1006, and `0266`–`0273` use **1007**.
 Regenerate with `perl tools/make_requests`
 in the patched source tree before building. Use the matching server, Unix
 `ntdll.so` and driver hosts, not a mix of earlier binaries. The new CREATE
@@ -297,7 +297,13 @@ native and WOW64 views and checks paths and attributes. The [file lock
 test](../tests/runtime/file-lock-completion.c) expects completion packets
 only on the applicable successful overlapped operations. These tests need
 neither a game nor a user prefix. For `0267` and `0269`, also update the
-native `wow64.dll` in the runtime and test prefix.
+native `wow64.dll` in the runtime and test prefix. For `0270`–`0273`, update
+native `services.exe`, Unix `ntdll.so` and both `ntoskrnl.exe` images as
+well. The [buffered request test](../tests/runtime/driver-buffered-ioctl.c)
+checks ten cases per driver architecture, including a completion routine
+that temporarily retains the request. The driver suite also requires a
+WoW64-installed driver in `DriverStore` to select the native image while
+`DriverStoreX` selects its redirected counterpart when both are present.
 
 ### Process exit status check
 
