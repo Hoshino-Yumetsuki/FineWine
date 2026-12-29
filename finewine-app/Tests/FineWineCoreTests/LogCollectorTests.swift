@@ -51,6 +51,32 @@ final class LogCollectorTests: XCTestCase {
         XCTAssertEqual(settings, #"{"note":"/Users/USER/x"}"#)
     }
 
+    func testKeepsShortDriverDiagnosticsWithoutCollectingSilentTools() throws {
+        let sandbox = Sandbox()
+        let prefix = makePrefix(in: sandbox)
+        let logs = sandbox.paths.logs.appendingPathComponent("Game-1234")
+        let loader = "2026-12-27 12.00.00 Orchard.log"
+        let driver = "2026-12-27 12.01.00 Grove.log"
+        let existingHost = "2026-12-27 12.01.30 Existing.log"
+        let failure = "0004:trace:wdfldr:WdfVersionBind Service lookup failed, status 0xc0000034.\n"
+        sandbox.write(PrefixService.driverTraceExistingHostNote + "\n", to: logs.appendingPathComponent(existingHost))
+        sandbox.write(failure, to: logs.appendingPathComponent(loader))
+        sandbox.write("0004:trace:driverinit:init_driver Service L\"Grove\": DriverEntry returned status 0xc0000002.\n",
+                      to: logs.appendingPathComponent(driver))
+        sandbox.write(failure, to: logs.appendingPathComponent("2026-12-27 12.02.00 Shut down.log"))
+        sandbox.write("ok\n", to: logs.appendingPathComponent("2026-12-27 12.03.00 cmd.log"))
+        var collector = LogCollector(paths: sandbox.paths, userName: "alice", diagnosticReports: nil, now: now)
+        collector.unifiedLog = false
+        collector.displays = { [] }
+        XCTAssertEqual(Set(collector.launchLogs(for: prefix).map(\.lastPathComponent)), [loader, driver, existingHost])
+        let folder = sandbox.root.appendingPathComponent("collection")
+        try collector.write(for: prefix, runtime: nil, appVersion: "1", to: folder)
+        let summary = try String(contentsOf: folder.appendingPathComponent("summary.txt"), encoding: .utf8)
+        XCTAssertTrue(summary.contains("[warning/driver]"))
+        XCTAssertTrue(summary.contains("WDF service lookup returned 0xc0000034"))
+        XCTAssertTrue(summary.contains("DriverEntry (Grove) returned 0xc0000002"))
+    }
+
     func testTakesTheNewestLaunchLogsTheSteamLogAndWineCrashReports() throws {
         let sandbox = Sandbox()
         var prefix = makePrefix(in: sandbox)
@@ -127,6 +153,68 @@ final class LogCollectorTests: XCTestCase {
         let short = sandbox.root.appendingPathComponent("short.log")
         sandbox.write("one\ntwo\n", to: short)
         XCTAssertEqual(collector.text(of: short, keepStart: true), "one\ntwo\n")
+    }
+
+    func testSessionLogKeepsClippedDriverTracesInOrderWithoutDuplicates() throws {
+        let sandbox = Sandbox()
+        var collector = LogCollector(paths: sandbox.paths, userName: "alice", diagnosticReports: nil, now: now)
+        collector.maximumFileSize = 8000
+        let head = "  1.000:0200:0204:trace:wdfldr:WdfVersionBind Provider bind status 0."
+        let call = #"trace:driverinit:init_driver Service L"C:\Users\alice\Device": calling DriverEntry."#
+        let middle = [
+            "2.000:0200:0204:\(call)",
+            "2.001:0200:0208:\(call)",
+            "2.002:0300:0304:trace:wdfldr:WdfVersionBind Invalid bind request, status 0xc000000d.",
+            #"2.003:0200:0208:trace:driverinit:init_driver Service L"Device": DriverEntry returned status 0xc0000022."#,
+            #"2.004:0030:0034:trace:driverinit:svcctl_ControlService Service L"Grove": SCM STOP request (driver, host 0200)."#,
+            #"2.005:0200:0208:trace:driverinit:device_handler Service L"Grove": forwarded STOP."#,
+            #"2.006:0030:0034:trace:driverinit:svcctl_ControlService Service L"Grove": SCM STOP result (reply), Win32 170."#,
+        ]
+        let tail = "  3.000:0200:0204:trace:wdfldr:WdfVersionUnbind Client unbind status 0."
+        func noise(_ range: Range<Int>) -> [String] {
+            range.map { "2.100:0200:0204:trace:launcher:tick \($0) while waiting for other processes to finish" }
+        }
+        let ordinaryExcerpt = "2.004:0400:0404:err:module:import_dll Library foo.dll not found"
+        let lines = [head] + noise(0..<40) + middle + [ordinaryExcerpt] + noise(40..<200) + [tail]
+        let file = sandbox.root.appendingPathComponent("driver-session.log")
+        sandbox.write(lines.joined(separator: "\r\n") + "\r\n", to: file)
+
+        let text = try XCTUnwrap(collector.text(of: file, keepStart: true))
+        let traces = text.split(separator: "\n").filter {
+            $0.contains(":trace:wdfldr:") || $0.contains(":trace:driverinit:")
+        }.map(String.init)
+        XCTAssertEqual(traces, ([head] + middle + [tail]).map {
+            $0.replacingOccurrences(of: #"\Users\alice\"#, with: #"\Users\USER\"#)
+        })
+        XCTAssertTrue(text.contains(ordinaryExcerpt))
+        XCTAssertFalse(text.contains("\r"))
+        XCTAssertFalse(text.contains("alice"))
+        let findings = LogDiagnostics.analyze(logs: [("driver-session.log", text)])
+        XCTAssertEqual(Set(findings.filter { $0.category == .driver }.map(\.summary)), [
+            "WDF bind request returned 0xc000000d", "DriverEntry (Device) returned 0xc0000022",
+        ])
+        XCTAssertTrue(findings.contains { $0.category == .missingDLL })
+    }
+
+    func testSessionLogBoundsClippedDriverTraceExcerpt() throws {
+        let sandbox = Sandbox()
+        var collector = LogCollector(paths: sandbox.paths, userName: "alice", diagnosticReports: nil, now: now)
+        collector.maximumFileSize = 4000
+        let head = String(repeating: "h", count: 499)
+        let traces = (100..<200).map {
+            "2.\($0):0200:0204:trace:wdfldr:WdfVersionBind Provider bind status 0."
+        }
+        let tail = (0..<100).map { "2.200:0200:0204:trace:launcher:regular tail output \($0)" }
+        let file = sandbox.root.appendingPathComponent("trace-volume.log")
+        sandbox.write(([head] + traces + tail).joined(separator: "\n") + "\n", to: file)
+
+        let text = try XCTUnwrap(collector.text(of: file, keepStart: true))
+        let kept = text.split(separator: "\n").filter { $0.contains(":trace:wdfldr:") }.map(String.init)
+        XCTAssertFalse(kept.isEmpty)
+        XCTAssertLessThan(kept.count, traces.count)
+        XCTAssertEqual(kept, Array(traces.suffix(kept.count)))
+        XCTAssertLessThanOrEqual(kept.joined(separator: "\n").utf8.count, collector.maximumFileSize / 8)
+        XCTAssertTrue(text.hasSuffix(tail.last! + "\n"))
     }
 
     func testCollectWritesAZipWithTheFolderInside() throws {

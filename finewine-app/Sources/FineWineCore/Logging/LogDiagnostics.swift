@@ -22,6 +22,7 @@ public enum LogDiagnostics {
         case memoryPressure = "memory-pressure"
         case audio
         case antiCheat = "anti-cheat"
+        case driver
         case exitCode = "exit-code"
         case unclassified
     }
@@ -229,6 +230,72 @@ public enum LogDiagnostics {
         benignMarkers.contains { lower.contains($0) }
     }
 
+    // A registration may be retried and an entry point may load another driver
+    // on the same thread. Only report the status on this line, never ascribe it
+    // to a preceding request, the launch log's program or a particular product.
+    private static let driverStages = [
+        "wdfldr:WdfVersionBind Service lookup failed, status": "WDF service lookup",
+        "wdfldr:WdfRegisterLibrary Library registration status": "WDF library registration",
+        "wdfldr:WdfVersionBind Provider bind status": "WDF provider bind",
+        "wdfldr:WdfVersionUnbind Client unbind status": "WDF explicit client unbind",
+        "driverinit:init_driver image load failed, status": "Driver image load",
+        "driverinit:init_driver entry setup failed, status": "Driver entry setup",
+        "driverinit:init_driver DriverEntry returned status": "DriverEntry",
+        "driverinit:ZwUnloadDriver unload request rejected, status": "Driver unload request",
+        "driverinit:unload_driver unload setup failed, status": "Driver unload setup",
+        "driverinit:unload_driver unload cleanup status": "Driver unload cleanup",
+        "driverinit:abandon_driver shutdown retained image, status": "Driver image retained at shutdown",
+        "driverinit:ServiceMain Host loop returned status": "Driver host loop",
+    ]
+
+    private static let driverTracePrefix = #"(?:[0-9]{1,10}\.[0-9]{3}:)?((?:[a-fA-F0-9]{4,8}:)?[a-fA-F0-9]{4,8}):trace:"#
+    private static let driverChannel = try! NSRegularExpression(pattern:
+        #"\A[ \t]*"# + driverTracePrefix + #"(?:wdfldr|driverinit):"#)
+    private static let driverStatus = try! NSRegularExpression(pattern:
+        #"\A"# + driverTracePrefix +
+        #"(?:(wdfldr:[A-Za-z]+|driverinit:ServiceMain) |(driverinit:init_driver|driverinit:ZwUnloadDriver|driverinit:unload_driver|driverinit:abandon_driver) Service L"([^"\r\n]{1,300})": )"# +
+        #"([A-Za-z, ]+) (0[xX][89a-fA-F][a-fA-F0-9]{7})\.\z"#)
+
+    private static func hasDriverTraceMarker(_ line: Substring) -> Bool {
+        var rest = line
+        while let trace = rest.range(of: "trace:", options: .literal) {
+            rest = rest[trace.upperBound...]
+            if rest.hasPrefix("wdfldr:") || rest.hasPrefix("driverinit:") { return true }
+        }
+        return false
+    }
+
+    static func isDriverTrace(_ line: Substring) -> Bool {
+        guard hasDriverTraceMarker(line) else { return false }
+        let text = String(line)
+        return driverChannel.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
+    }
+
+    private static func driverFailure(_ line: String) -> (summary: String, sample: String)? {
+        guard line.utf8.count <= 512,
+              let match = driverStatus.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) else { return nil }
+        func field(_ index: Int) -> String {
+            guard let range = Range(match.range(at: index), in: line) else { return "" }
+            return String(line[range])
+        }
+        let stage = field(2) + field(3) + " " + field(5)
+        let status = field(6).lowercased()
+        var label: String
+        if stage == "wdfldr:WdfVersionBind Invalid bind request, status", status == "0xc000000d" {
+            label = "WDF bind request"
+        } else if let knownStage = driverStages[stage] {
+            label = knownStage
+        } else {
+            return nil
+        }
+        let name = field(4)
+        if !name.isEmpty {
+            let safe = name.utf8.count <= 255 && name.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "_.-".contains($0)) }
+            label += " (\(safe ? name : "[redacted]"))"
+        }
+        return ("\(label) returned \(status)", "\(field(1)) \(label): \(status)")
+    }
+
     private static let rules: [Rule] = [
         Rule(severity: .error, category: .fexMemory,
              summary: "FEX/ARM64EC executable range fault or non-SEC_IMAGE section remap",
@@ -376,9 +443,23 @@ public enum LogDiagnostics {
             }
 
             var lineCount = 0
-            for rawLine in text.split(whereSeparator: \.isNewline) {
+            var remaining = text[...]
+            while !remaining.isEmpty {
+                let end = remaining.firstIndex(where: \.isNewline) ?? remaining.endIndex
+                let rawLine = remaining[..<end]
+                remaining = remaining[end...].dropFirst()
+                guard !rawLine.isEmpty else { continue }
                 lineCount += 1
-                if lineCount > 20_000 { break }
+                if hasDriverTraceMarker(rawLine) {
+                    if let failure = driverFailure(rawLine.trimmingCharacters(in: .whitespaces)) {
+                        record(Finding(severity: .warning, category: .driver, source: path,
+                                       summary: failure.summary, sampleLine: failure.sample,
+                                       programName: program, timestamp: stamp))
+                    }
+                    continue
+                }
+                // Only the opt-in driver signatures are scanned beyond the ordinary rules' cap.
+                guard lineCount <= 20_000 else { continue }
                 let line = rawLine.trimmingCharacters(in: .whitespaces)
                 if line.isEmpty { continue }
                 let lower = line.lowercased()
@@ -428,7 +509,9 @@ public enum LogDiagnostics {
             let rt = rhs.timestamp ?? ""
             if lt != rt { return lt > rt } // newest first within the same severity
             if lhs.category.rawValue != rhs.category.rawValue { return lhs.category.rawValue < rhs.category.rawValue }
-            return lhs.source < rhs.source
+            if lhs.source != rhs.source { return lhs.source < rhs.source }
+            // A run of WDF retries must not hide the service's own failure in a capped summary.
+            return lhs.category == .driver && !lhs.summary.hasPrefix("WDF ") && rhs.summary.hasPrefix("WDF ")
         }
         return Array(findings.prefix(limit))
     }

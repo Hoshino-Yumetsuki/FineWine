@@ -60,7 +60,7 @@ public struct LogCollector {
     public var hangSnapshotLimit = 2
     /// Files changed longer ago than this are left out (launch logs excepted).
     public var maximumAge: TimeInterval = 14 * 24 * 3600
-    /// The most that is kept of one file: its end, and for a launch log also its start.
+    /// The ordinary byte budget per file, excluding clipping notes and opt-in driver excerpts.
     public var maximumFileSize = 32 * 1024 * 1024
     /// The checks whose findings `summary.txt` lists.
     public var health = PrefixHealth()
@@ -143,7 +143,17 @@ public struct LogCollector {
         // however long it is: with Debug logging on Wine writes which DLLs it loads there too,
         // and it would take the places of the game's logs.
         Array(allLaunchLogs(for: prefix)
-            .filter { size($0) >= 256 && Self.launchName(of: $0) != Self.shutDownName }
+            .lazy.filter { log in
+                guard Self.launchName(of: log) != Self.shutDownName else { return false }
+                let bytes = self.size(log)
+                if bytes >= 256 { return true }
+                // A short trace or a warning that the existing host may not trace is useful too.
+                guard bytes > 0 else { return false }
+                let text = self.head(of: log, bytes: 256)
+                return text.split(whereSeparator: \.isNewline).contains { line in
+                    line == PrefixService.driverTraceExistingHostNote || LogDiagnostics.isDriverTrace(line)
+                }
+            }
             .prefix(launchLogLimit))
     }
 
@@ -382,19 +392,21 @@ public struct LogCollector {
         return decode(data).map(redacted)
     }
 
-    /// A session log too long to keep whole, cut so that what matters survives: its start, the
-    /// last lines of every process in it, and its end. A line that comes again and again (an
-    /// ended server leaves thousands of the same error behind) is kept once, with a count, so it
-    /// no longer pushes everything else out; a game that froze mid-session keeps its last lines
-    /// even when other processes went on logging long after. Nil for a file that is not UTF-8
-    /// text, which is then cut as any other.
+    /// Keeps the start, the last lines of every process, and the end of a long session log.
+    /// Repeated ordinary lines are counted instead of shown. Opt-in driver traces stay in
+    /// observation order without collapsing, with a separate allowance for the clipped middle.
+    /// Returns nil for a binary or UTF-16 log, which is then cut as any other.
     func sessionText(of handle: FileHandle, size: UInt64) -> String? {
         let headBudget = maximumFileSize / 8
         let processBudget = maximumFileSize / 4
+        let traceTitle = "\n[FineWine: driver traces from the middle of the file]\n"
+        let traceBudget = min(maximumFileSize / 8, 64 * 1024) - traceTitle.utf8.count
         let linesPerProcess = 30
         let processLimit = 200
         var head: [String] = [], headBytes = 0, headDone = false
-        var tail: [String] = [], tailStart = 0, tailBytes = 0
+        var tail: [String] = [], tailStart = 0, tailBytes = 0, firstTailLine = 0
+        var tailTraceLines = Set<Int>()
+        var middleTraces: [String] = [], traceStart = 0, traceBytes = 0, omittedTraces = 0
         var lastOfProcess: [String: [String]] = [:], processOrder: [String] = []
         var collapsed = 0, lineNumber = 0
         var previousKey: String?, repeats = 0
@@ -408,19 +420,41 @@ public struct LogCollector {
                   parts[1].allSatisfy(\.isHexDigit), parts[2].allSatisfy(\.isHexDigit) else { return (nil, String(line)) }
             return (String(parts[1]), parts[1] + ":" + parts[3])
         }
-        func keep(_ line: String, process: String?) {
+        // Only tail evictions can go here; the head and current tail already show their traces.
+        func retainMiddleTrace(_ line: String, bytes: Int) {
+            guard bytes <= traceBudget else { omittedTraces += 1; return }
+            while traceBytes + bytes > traceBudget {
+                traceBytes -= middleTraces[traceStart].utf8.count + 1
+                traceStart += 1
+                omittedTraces += 1
+            }
+            if traceStart > 0, traceStart >= middleTraces.count - traceStart {
+                middleTraces.removeFirst(traceStart); traceStart = 0
+            }
+            middleTraces.append(line); traceBytes += bytes
+        }
+        func keep(_ line: String, process: String?, isDriverTrace: Bool = false) {
             lineNumber += 1
+            let bytes = line.utf8.count + 1
             if !headDone {
-                if headBytes + line.utf8.count + 1 <= headBudget {
-                    head.append(line); headBytes += line.utf8.count + 1
+                if headBytes + bytes <= headBudget {
+                    head.append(line); headBytes += bytes
                     return
                 }
                 headDone = true
+                firstTailLine = lineNumber
             }
-            tail.append(line); tailBytes += line.utf8.count + 1
+            tail.append(line); tailBytes += bytes
+            if isDriverTrace { tailTraceLines.insert(lineNumber) }
             while tailBytes > maximumFileSize - headBudget - processBudget, tailStart < tail.count - 1 {
-                tailBytes -= tail[tailStart].utf8.count + 1
+                let evicted = tail[tailStart]
+                let evictedBytes = evicted.utf8.count + 1
+                if !tailTraceLines.isEmpty, tailTraceLines.remove(firstTailLine) != nil {
+                    retainMiddleTrace(evicted, bytes: evictedBytes)
+                }
+                tailBytes -= evictedBytes
                 tailStart += 1
+                firstTailLine += 1
             }
             if tailStart > 4096 { tail.removeFirst(tailStart); tailStart = 0 }
             guard let process else { return }
@@ -444,7 +478,13 @@ public struct LogCollector {
         }
         func take(_ data: Data) -> Bool {
             if data.contains(0) { return false }
-            let line = String(decoding: data, as: UTF8.self)
+            let line = String(decoding: data.last == 0x0D ? data.dropLast() : data, as: UTF8.self)
+            if LogDiagnostics.isDriverTrace(line[...]) {
+                flushRepeats()
+                previousKey = nil
+                keep(line, process: nil, isDriverTrace: true)
+                return true
+            }
             let (process, key) = split(line[...])
             if key == previousKey { repeats += 1; return true }
             flushRepeats()
@@ -469,10 +509,10 @@ public struct LogCollector {
         flushRepeats()
 
         var out = head.joined(separator: "\n") + "\n"
-        let kept = Array(tail[tailStart...])
-        let firstTailLine = lineNumber - kept.count + 1
+        let kept = tail[tailStart...]
         out += "\n[FineWine: the file is \(size) bytes. Kept: its start, the last lines of each process, and its end"
-            + (collapsed > 0 ? "; \(collapsed) repeated lines are counted instead of shown" : "") + "]\n"
+            + (collapsed > 0 ? "; \(collapsed) repeated lines are counted instead of shown" : "")
+            + (omittedTraces > 0 ? "; \(omittedTraces) middle driver traces exceeded their allowance" : "") + "]\n"
         // every process gets the same share, filled from its last line backwards, so one chatty
         // process cannot crowd out the one that stopped
         let shown = processOrder.compactMap { process -> (String, [String])? in
@@ -496,6 +536,9 @@ public struct LogCollector {
             }
         }
         out += section
+        if traceBytes > 0 {
+            out += traceTitle + middleTraces[traceStart...].joined(separator: "\n") + "\n"
+        }
         out += "\n[FineWine: the end of the file]\n" + kept.joined(separator: "\n") + "\n"
         return redacted(out)
     }

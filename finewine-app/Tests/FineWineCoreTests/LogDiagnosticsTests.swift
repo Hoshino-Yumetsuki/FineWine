@@ -170,6 +170,117 @@ final class LogDiagnosticsTests: XCTestCase {
         XCTAssertEqual(findings, [], "Benign/trace/fixme/zero-error lines must not trigger false positives")
     }
 
+    func testDriverFailuresReportOnlyTheObservedStage() {
+        let log = #"""
+        16.120:0080:0110:trace:driverinit:init_driver Service L"OrchardClient": calling DriverEntry.
+        16.121:0080:0110:trace:wdfldr:get_service_path Component L"OrchardKit", target 1.25.0, minimum minor 25, 453 functions.
+        16.122:0080:0110:trace:wdfldr:WdfRegisterLibrary Library registration status 0xc0000035.
+        16.123:0080:0110:trace:wdfldr:WdfVersionBind Provider bind status 0.
+        16.124:0080:0110:trace:driverinit:init_driver Service L"OrchardClient": DriverEntry returned status 0xc0000022.
+        0110:trace:wdfldr:WdfVersionBind Service lookup failed, status 0xc0000034.
+        0110:trace:wdfldr:WdfVersionBind Service lookup failed, status 0xc0000034.
+        0110:trace:wdfldr:WdfVersionBind Provider bind status 0xc0000142.
+        0110:trace:wdfldr:WdfVersionUnbind Client unbind status 0x80000011.
+        0110:trace:driverinit:init_driver Service L"OrchardKit": image load failed, status 0xc0000142.
+        0110:trace:driverinit:init_driver Service L"C:\Private\Orchard": entry setup failed, status 0xc0000017.
+        """#
+        let findings = LogDiagnostics.analyze(logs: [("finewine/2026-12-27 11.22.33 Orchard.log", log)])
+        XCTAssertEqual(findings.count, 7)
+        XCTAssertTrue(findings.allSatisfy { $0.category == .driver && $0.severity == .warning && $0.programName == "Orchard" })
+        let summaries = Set(findings.map(\.summary))
+        XCTAssertTrue(summaries.contains("WDF library registration returned 0xc0000035"))
+        XCTAssertTrue(summaries.contains("WDF service lookup returned 0xc0000034"))
+        XCTAssertTrue(summaries.contains("WDF provider bind returned 0xc0000142"))
+        XCTAssertTrue(summaries.contains("WDF explicit client unbind returned 0x80000011"))
+        XCTAssertTrue(summaries.contains("DriverEntry (OrchardClient) returned 0xc0000022"))
+        XCTAssertTrue(summaries.contains("Driver image load (OrchardKit) returned 0xc0000142"))
+        XCTAssertTrue(summaries.contains("Driver entry setup ([redacted]) returned 0xc0000017"))
+        XCTAssertFalse(findings.contains { $0.sampleLine.contains("Private") })
+    }
+
+    func testDriverSummaryKeepsNamedFailuresAheadOfRepeatedBindingProblems() {
+        let log = #"""
+        0004:trace:wdfldr:WdfVersionBind Service lookup failed, status 0xc0000034.
+        0004:trace:wdfldr:WdfVersionBind Provider bind status 0xc0000142.
+        0004:trace:driverinit:init_driver Service L"Kit": image load failed, status 0xc0000142.
+        0004:trace:driverinit:init_driver Service L"Client": DriverEntry returned status 0xc0000142.
+        """#
+        let findings = LogDiagnostics.analyze(logs: [("session.log", log)], limit: 2)
+        XCTAssertEqual(findings.map(\.summary), ["Driver image load (Kit) returned 0xc0000142",
+                                                "DriverEntry (Client) returned 0xc0000142"])
+    }
+
+    func testDriverStopSeparatesCallbackReturnFromCleanupAndHostExit() {
+        let log = #"""
+        0004:trace:driverinit:device_handler Service L"Grove": forwarded STOP.
+        0004:trace:driverinit:ZwUnloadDriver Service L"Grove": unload request rejected, status 0x80000011.
+        0004:trace:driverinit:unload_driver Service L"Grove": unload setup failed, status 0xc0000120.
+        0004:trace:driverinit:unload_driver Service L"Grove": calling DriverUnload (unload request).
+        0004:trace:driverinit:unload_driver Service L"Grove": DriverUnload returned.
+        0004:trace:driverinit:unload_driver Service L"Grove": unload cleanup status 0xc0000120.
+        0004:trace:driverinit:service_handler Host received STOP.
+        0004:trace:driverinit:abandon_driver Service L"C:\Private\Name": shutdown retained image, status 0x80000011.
+        0004:trace:driverinit:ServiceMain Host loop returned status 0xc00000b5.
+        0004:trace:driverinit:init_driver Service L"Wrong": unload cleanup status 0xc0000022.
+        0004:trace:driverinit:unload_driver Service L"Wrong": DriverEntry returned status 0xc0000022.
+        0004:trace:driverinit:unload_driver Service L"Other": unload cleanup status 0.
+        """#
+        let findings = LogDiagnostics.analyze(logs: [("run.log", log)])
+        XCTAssertEqual(Set(findings.map(\.summary)), [
+            "Driver unload request (Grove) returned 0x80000011", "Driver unload setup (Grove) returned 0xc0000120",
+            "Driver unload cleanup (Grove) returned 0xc0000120", "Driver image retained at shutdown ([redacted]) returned 0x80000011",
+            "Driver host loop returned 0xc00000b5",
+        ])
+        XCTAssertTrue(findings.allSatisfy { $0.category == .driver && !$0.sampleLine.contains("Private") })
+    }
+
+    func testSCMObservationsAreNotNTStatusFailures() {
+        let log = #"""
+        0030:0044:trace:driverinit:svcctl_ControlService Service L"Grove": SCM STOP request (driver, host 0100).
+        0030:0044:trace:driverinit:svcctl_ControlService Service L"Grove": SCM STOP result (reply), Win32 170.
+        0030:0050:trace:driverinit:svcctl_SetServiceStatus Service L"Orchard": reported STOPPED, host 0000, Win32 1066, specific 4294967295.
+        0030:0054:trace:driverinit:process_monitor_thread_proc Service L"Grove": host 0100 exited, SCM set STOPPED, Win32 1067.
+        """#
+        XCTAssertTrue(LogDiagnostics.analyze(logs: [("Orchard.log", log)]).isEmpty)
+    }
+
+    func testDriverSuccessAndUnrelatedTracesStayQuiet() {
+        let log = #"""
+        0004:trace:wdfldr:WdfVersionBind Provider bind status 0.
+        0004:trace:driverinit:init_driver Service L"Orchard": DriverEntry returned status 0.
+        0004:trace:driverinit:init_driver Service L"Orchard": no entry point.
+        0004:trace:wdfldr:WdfVersionBind Provider bind status 0x40000001.
+        0004:trace:wdfldr:WdfVersionBind Provider bind status 0xc0000142. extra
+        0004:trace:wdfldr:WdfVersionUnbind Provider bind status 0xc0000142.
+        0004:fixme:wdfldr:WdfVersionBind Provider bind status 0xc0000142.
+        0004:trace:module:WdfVersionBind Provider bind status 0xc0000142.
+        banner 0004:trace:wdfldr:WdfVersionBind Provider bind status 0xc0000142.
+        """#
+        XCTAssertTrue(LogDiagnostics.analyze(logs: [("Orchard.log", log)]).isEmpty)
+    }
+
+    func testDriverFailuresAfterOrdinaryScanLimitWithCRLFLines() {
+        let padding = String(repeating: "0100:trace:module: tick\r\n", count: 19_999)
+        let lines = [
+            "0100:err:module:import_dll Library foo.dll not found", // line 20,000
+            "FineWine: the program exited with status 5",
+            #"  6.120:0080:0110:trace:wdfldr:get_service_path Component L"Unrelated", target 1.25.0, minimum minor 25, 453 functions."#,
+            "  6.121:0080:0110:trace:wdfldr:WdfVersionBind Invalid bind request, status 0xc000000d.",
+            #"  6.122:0080:0110:trace:driverinit:init_driver Service L"Device": DriverEntry returned status 0xc0000022."#,
+            "  6. 123:0080:0110:trace:wdfldr:WdfVersionBind Provider bind status 0xc0000142.",
+            "  6.124:0080:0110:trace:wdfldr:WdfVersionBind Invalid bind request, status 0xc0000034.",
+            "  6.125:0080:0110:trace:wdfldr:WdfVersionBind Service lookup failed, status 0xc0000034. extra",
+        ]
+        let findings = LogDiagnostics.analyze(logs: [("session.log", padding + lines.joined(separator: "\r\n"))])
+        XCTAssertEqual(findings.filter { $0.category != .driver }.map(\.category), [.missingDLL])
+        let driver = findings.filter { $0.category == .driver }
+        XCTAssertEqual(Set(driver.map(\.summary)), [
+            "WDF bind request returned 0xc000000d", "DriverEntry (Device) returned 0xc0000022",
+        ])
+        XCTAssertEqual(driver.first { $0.summary.hasPrefix("WDF") }?.sampleLine,
+                       "0080:0110 WDF bind request: 0xc000000d")
+    }
+
     func testIssueSummaryMarkdownFormatsAndRedactsCleanly() {
         let sandbox = Sandbox()
         let dir = sandbox.paths.prefixes.appendingPathComponent("Game-7777")
