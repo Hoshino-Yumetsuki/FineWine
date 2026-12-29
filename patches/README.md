@@ -631,6 +631,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | [`0273`](runtime/0273-ntoskrnl-buffered-control-requests.patch) | ntoskrnl: own kernel-built buffered control requests through final completion | FineWine |
 | `0274` | winegstreamer: opt in to system-memory video output for Unreal Engine | winevideo, adapted for FineWine |
 | `0275` | ntdll: inspect service notification header sizes without reading text on request | FineWine |
+| `0276` | sechost: trace completed service API calls without service names or argument text | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -1676,6 +1677,10 @@ input-method ones:
   or text buffer in this mode, including when the length exceeds capacity.
   The [service notification checks](../scripts/README.md#service-notification-checks)
   also verify the original stub result and untouched response.
+- `0276-sechost-service-api-diagnostics.patch`: `trace+serviceapi` reports
+  service API results with public numeric fields. Failed operations do not
+  read the status buffer. Use `+timestamp,+pid` to identify the calling
+  process and thread, not the service. See the [SCM checks](../scripts/README.md#service-configuration-and-multihost-checks).
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:

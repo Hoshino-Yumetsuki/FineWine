@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 # Standalone ARM64 SCM regressions; never use the caller's Wine prefix.
-# Usage: bash tests/runtime/multihost-checks.sh RUNTIME PATCHED_WINE_SOURCE WINE_BUILD
+# Usage: bash tests/runtime/multihost-checks.sh RUNTIME PATCHED_WINE_SOURCE WINE_BUILD [--trace-service-api]
 set -euo pipefail
 unset CDPATH
-[ "$#" -eq 3 ] || { echo 'usage: multihost-checks.sh RT SRC OBJ' >&2; exit 2; }
+trace_api=0
+if [ "$#" -eq 4 ] && [ "$4" = --trace-service-api ]; then
+    trace_api=1
+elif [ "$#" -ne 3 ]; then
+    echo 'usage: multihost-checks.sh RT SRC OBJ [--trace-service-api]' >&2
+    exit 2
+fi
 rt=$(cd "$1" && pwd -P)
 src=$(cd "$2" && pwd -P)
 obj=$(cd "$3" && pwd -P)
@@ -78,7 +84,13 @@ cp "$work/multihost.exe" "$work/service-configuration.exe" .
 status=0
 run "$rt/bin/wine" 'C:\multihost.exe' || status=$?
 check_prefix
-run FINEWINE_TEST_PRIVATE_PREFIX="$WINEPREFIX" "$rt/bin/wine" 'C:\service-configuration.exe' || status=$?
+if [ "$trace_api" -eq 1 ]; then
+    run WINEDEBUG=-all,+timestamp,+pid,trace+serviceapi FINEWINE_TEST_PRIVATE_PREFIX="$WINEPREFIX" \
+        "$rt/bin/wine" 'C:\service-configuration.exe' 2>"$work/service.log" || status=$?
+    python3 -IB "$here/service-api-check.py" <"$work/service.log" || status=$?
+else
+    run FINEWINE_TEST_PRIVATE_PREFIX="$WINEPREFIX" "$rt/bin/wine" 'C:\service-configuration.exe' || status=$?
+fi
 server -w
 check_prefix
 exit "$status"

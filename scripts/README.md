@@ -175,6 +175,15 @@ bash tests/runtime/multihost-checks.sh "$RT" "$SRC" "$OBJ"
 
 On `0270` or later this checks last-host shutdown, dependency updates and attempts to start a deleted service through an existing handle. The suite creates a C:-only prefix.
 
+For `0276` or later append `--trace-service-api`. The configuration probe
+runs with `WINEDEBUG=-all,+timestamp,+pid,trace+serviceapi` and checks the
+completed `CreateServiceW`, `StartServiceW`, `ControlService`,
+`QueryServiceStatus` and `QueryServiceStatusEx` calls on a single calling
+thread. No service names, argument strings, pointers or handles are logged
+by this channel. A successful outer status query includes its nested `Ex`
+query, not two independent observations. The caller's PID/TID and numeric
+results alone cannot establish which service an arbitrary call targeted.
+
 ### Service notification checks
 
 ```sh

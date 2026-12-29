@@ -1,0 +1,179 @@
+Subject: [PATCH] sechost: Trace public service API results on a separate channel.
+
+Use WINEDEBUG=-all,+timestamp,+pid,trace+serviceapi to attribute completed
+calls to Wine callers without tracing arguments or service identities.
+Only report public type, start, control and state values and the Win32
+result. Do not read failed outputs or query the SCM for extra information.
+QueryServiceStatus retains its nested QueryServiceStatusEx call; the two
+records describe one observation, not two independent requests.
+
+Tests: tests/runtime/service-configuration.c and tests/runtime/service-api-check.py.
+
+FineWine.
+---
+diff --git a/dlls/sechost/service.c b/dlls/sechost/service.c
+--- a/dlls/sechost/service.c
++++ b/dlls/sechost/service.c
+@@ -37,6 +37,7 @@
+ #include "plugplay.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(service);
++WINE_DECLARE_DEBUG_CHANNEL(serviceapi);
+ 
+ struct notify_data
+ {
+@@ -371,6 +372,34 @@
+     return handle;
+ }
+ 
++/* The optional serviceapi channel uses Wine's caller prefix. Never identify
++ * the service or log private control codes. Zero denotes unknown type,
++ * control or state; SERVICE_NO_CHANGE denotes an unknown start type. */
++static DWORD service_api_type( DWORD type )
++{
++    return (type & ~SERVICE_TYPE_ALL) ? 0 : type;
++}
++
++struct service_api_status
++{
++    DWORD type, state;
++};
++
++static struct service_api_status service_api_status( const void *buffer )
++{
++    struct service_api_status status = {0};
++
++    /* Only the first two DWORDs are common public fields of interest.
++     * QueryServiceStatusEx takes a byte buffer, not necessarily aligned. */
++    if (buffer)
++    {
++        memcpy( &status, buffer, sizeof(status) );
++        status.type = service_api_type( status.type );
++        if (status.state > SERVICE_PAUSED) status.state = 0;
++    }
++    return status;
++}
++
+ /******************************************************************************
+  *     CreateServiceW   (sechost.@)
+  */
+@@ -388,8 +417,8 @@
+ 
+     if (!manager)
+     {
+-        SetLastError( ERROR_INVALID_HANDLE );
+-        return 0;
++        err = ERROR_INVALID_HANDLE;
++        goto done;
+     }
+ 
+     if (password) password_size = (wcslen(password) + 1) * sizeof(WCHAR);
+@@ -415,6 +444,14 @@
+     }
+     __ENDTRY
+ 
++done:
++    if (TRACE_ON(serviceapi))
++    {
++        DWORD saved_error = GetLastError();
++        TRACE_(serviceapi)( "type=%lu start=%lu win32=%lu\n", service_api_type( service_type ),
++                            start_type <= SERVICE_DISABLED ? start_type : (DWORD)SERVICE_NO_CHANGE, err );
++        SetLastError( saved_error );
++    }
+     if (!err) return handle;
+     SetLastError( err );
+     return NULL;
+@@ -1054,6 +1091,12 @@
+     }
+     __ENDTRY
+ 
++    if (TRACE_ON(serviceapi))
++    {
++        DWORD saved_error = GetLastError();
++        TRACE_(serviceapi)( "win32=%lu\n", err );
++        SetLastError( saved_error );
++    }
+     return set_error( err );
+ }
+ 
+@@ -1076,6 +1119,15 @@
+     }
+     __ENDTRY
+ 
++    if (TRACE_ON(serviceapi))
++    {
++        DWORD saved_error = GetLastError();
++        struct service_api_status info = service_api_status( err ? NULL : status );
++
++        TRACE_(serviceapi)( "control=%lu type=%lu state=%lu win32=%lu\n",
++                            control <= SERVICE_CONTROL_PRESHUTDOWN ? control : 0, info.type, info.state, err );
++        SetLastError( saved_error );
++    }
+     return set_error( err );
+ }
+ 
+@@ -1090,12 +1142,22 @@
+ 
+     TRACE( "%p %p\n", service, status );
+ 
+-    if (!service) return set_error( ERROR_INVALID_HANDLE );
+-    if (!status) return set_error( ERROR_INVALID_ADDRESS );
+-
+-    ret = QueryServiceStatusEx( service, SC_STATUS_PROCESS_INFO, (BYTE *)&process_status,
+-                                sizeof(SERVICE_STATUS_PROCESS), &size );
+-    if (ret) memcpy(status, &process_status, sizeof(SERVICE_STATUS) );
++    if (!service) ret = set_error( ERROR_INVALID_HANDLE );
++    else if (!status) ret = set_error( ERROR_INVALID_ADDRESS );
++    else
++    {
++        ret = QueryServiceStatusEx( service, SC_STATUS_PROCESS_INFO, (BYTE *)&process_status,
++                                    sizeof(SERVICE_STATUS_PROCESS), &size );
++        if (ret) memcpy( status, &process_status, sizeof(SERVICE_STATUS) );
++    }
++    if (TRACE_ON(serviceapi))
++    {
++        DWORD saved_error = GetLastError();
++        struct service_api_status info = service_api_status( ret ? &process_status : NULL );
++
++        TRACE_(serviceapi)( "type=%lu state=%lu win32=%lu\n", info.type, info.state, ret ? 0 : saved_error );
++        SetLastError( saved_error );
++    }
+     return ret;
+ }
+ 
+@@ -1109,12 +1171,17 @@
+ 
+     TRACE( "%p %d %p %ld %p\n", service, level, buffer, size, ret_size );
+ 
+-    if (level != SC_STATUS_PROCESS_INFO) return set_error( ERROR_INVALID_LEVEL );
++    if (level != SC_STATUS_PROCESS_INFO)
++    {
++        err = ERROR_INVALID_LEVEL;
++        goto done;
++    }
+ 
+     if (size < sizeof(SERVICE_STATUS_PROCESS))
+     {
+         *ret_size = sizeof(SERVICE_STATUS_PROCESS);
+-        return set_error( ERROR_INSUFFICIENT_BUFFER );
++        err = ERROR_INSUFFICIENT_BUFFER;
++        goto done;
+     }
+ 
+     __TRY
+@@ -1127,6 +1194,15 @@
+     }
+     __ENDTRY
+ 
++done:
++    if (TRACE_ON(serviceapi))
++    {
++        DWORD saved_error = GetLastError();
++        struct service_api_status info = service_api_status( err ? NULL : buffer );
++
++        TRACE_(serviceapi)( "type=%lu state=%lu win32=%lu\n", info.type, info.state, err );
++        SetLastError( saved_error );
++    }
+     return set_error( err );
+ }
+ 
