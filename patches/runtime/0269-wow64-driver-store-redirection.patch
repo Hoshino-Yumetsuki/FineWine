@@ -1,0 +1,47 @@
+Subject: [PATCH] wow64, ntdll: Correct the System32 DriverStore directory exception.
+
+Use the directory installed by SetupAPI, not the misspelling DriversStore.
+Keep matching whole path components in both WOW64 redirectors. Tests use
+the prefix's existing DriverStore and its FileRepository, without writing
+any files there.
+
+Reference: Microsoft Learn, File System Redirector.
+Test: tests/runtime/driver-system-root.c.
+
+FineWine.
+---
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index e326038..18a9415 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2881,7 +2881,7 @@ not_found:
+ 
+ static const WCHAR catrootW[] = {'s','y','s','t','e','m','3','2','\\','c','a','t','r','o','o','t',0};
+ static const WCHAR catroot2W[] = {'s','y','s','t','e','m','3','2','\\','c','a','t','r','o','o','t','2',0};
+-static const WCHAR driversstoreW[] = {'s','y','s','t','e','m','3','2','\\','d','r','i','v','e','r','s','s','t','o','r','e',0};
++static const WCHAR driverstoreW[] = {'s','y','s','t','e','m','3','2','\\','d','r','i','v','e','r','s','t','o','r','e',0};
+ static const WCHAR driversetcW[] = {'s','y','s','t','e','m','3','2','\\','d','r','i','v','e','r','s','\\','e','t','c',0};
+ static const WCHAR logfilesW[] = {'s','y','s','t','e','m','3','2','\\','l','o','g','f','i','l','e','s',0};
+ static const WCHAR spoolW[] = {'s','y','s','t','e','m','3','2','\\','s','p','o','o','l',0};
+@@ -2903,7 +2903,7 @@ static const WCHAR * const no_redirect[] =
+ {
+     catrootW,
+     catroot2W,
+-    driversstoreW,
++    driverstoreW,
+     driversetcW,
+     logfilesW,
+     spoolW
+diff --git a/dlls/wow64/file.c b/dlls/wow64/file.c
+index 914955f..9eceba1 100644
+--- a/dlls/wow64/file.c
++++ b/dlls/wow64/file.c
+@@ -130,7 +130,7 @@ BOOL get_file_redirect( OBJECT_ATTRIBUTES *attr )
+ {
+     static const WCHAR * const no_redirect[] =
+     {
+-        L"system32\\catroot", L"system32\\catroot2", L"system32\\driversstore",
++        L"system32\\catroot", L"system32\\catroot2", L"system32\\driverstore",
+         L"system32\\drivers\\etc", L"system32\\logfiles", L"system32\\spool"
+     };
+     static const WCHAR windirW[] = L"\\??\\C:\\windows\\";

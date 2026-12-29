@@ -1,0 +1,307 @@
+Subject: [PATCH] ntdll, wow64: Open existing files and directories under the native SystemRoot path.
+
+Use the same NT root reported in module paths and initialized by Wineboot.
+Verify the prefix drive identity, walk counted components without following
+symlinks, and keep the existing final access and sharing checks. Handle
+basic and full attribute queries against the same files. Apply the normal
+WOW64 directory selection before the checked walk. No new drive mapping,
+creation, delete-on-close, reparse or file-ID handling.
+
+Reference: DWProton Wine 635747b5530b, dlls/ntdll/unix/file.c.
+Tests: tests/runtime/driver-system-root.c and driver-volume.c.
+
+FineWine.
+---
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 772a806..5ee89f9 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -245,6 +245,7 @@ static unsigned int dir_data_cache_size;
+ static BOOL show_dot_files;
+ static mode_t start_umask;
+ 
++static const WCHAR system_rootW[] = {'\\','S','y','s','t','e','m','R','o','o','t'};
+ static const WCHAR nt_prefixW[] = {'\\','?','?','\\'};
+ static const WCHAR dos_prefixW[] = {'\\','?','?','\\','A',':','\\'};
+ static const WCHAR unc_prefixW[] = {'\\','?','?','\\','U','N','C','\\'};
+@@ -4594,7 +4595,8 @@ done:
+ /* Walk one component at a time relative to the verified directory handle.
+  * Never resolve a reparse point, cross mounts, or follow a Unix symlink. */
+ static NTSTATUS open_volume_child( HANDLE *result, HANDLE parent, dev_t dev, OBJECT_ATTRIBUTES *attr,
+-                                   ACCESS_MASK access, ULONG attributes, ULONG sharing, ULONG options )
++                                   ACCESS_MASK access, ULONG attributes, ULONG sharing, ULONG options,
++                                   BOOL allow_directory )
+ {
+     static const WCHAR invalid[] = {INVALID_NT_CHARS, '/', ':', 0};
+     const UNICODE_STRING *name = attr->ObjectName;
+@@ -4624,7 +4626,11 @@ static NTSTATUS open_volume_child( HANDLE *result, HANDLE parent, dev_t dev, OBJ
+         {
+             if (!S_ISDIR(st.st_mode)) status = STATUS_NOT_A_DIRECTORY;
+         }
+-        else if (!S_ISREG(st.st_mode)) status = S_ISDIR(st.st_mode) ? STATUS_FILE_IS_A_DIRECTORY : STATUS_ACCESS_DENIED;
++        else if (S_ISDIR(st.st_mode))
++        {
++            if (!allow_directory || (options & FILE_NON_DIRECTORY_FILE)) status = STATUS_FILE_IS_A_DIRECTORY;
++        }
++        else if (!S_ISREG(st.st_mode)) status = STATUS_ACCESS_DENIED;
+     }
+     if (needs_close) close( fd );
+     if (status) return status;
+@@ -4637,6 +4643,44 @@ static NTSTATUS open_volume_child( HANDLE *result, HANDLE parent, dev_t dev, OBJ
+     return status;
+ }
+ 
++/* Consume dir, including on failed name lookups. Intermediate directories
++ * have no inheritable handle and cannot change the final access mask. */
++static NTSTATUS walk_mapped_path( HANDLE *handle, const OBJECT_ATTRIBUTES *attr, HANDLE dir, dev_t dev,
++                                  WCHAR *path, const WCHAR *end, ACCESS_MASK access, ULONG attributes,
++                                  ULONG sharing, ULONG options, BOOL allow_directory )
++{
++    OBJECT_ATTRIBUTES part;
++    UNICODE_STRING name;
++    HANDLE next;
++    NTSTATUS status;
++
++    name.Buffer = path;
++    for (;;)
++    {
++        WCHAR *p = name.Buffer;
++        while (p < end && *p != '\\') p++;
++        name.Length = name.MaximumLength = (p - name.Buffer) * sizeof(WCHAR);
++        if (p == end)
++        {
++            part = *attr;
++            part.ObjectName = &name;
++            status = open_volume_child( handle, dir, dev, &part, access, attributes, sharing, options, allow_directory );
++            break;
++        }
++        InitializeObjectAttributes( &part, &name, attr->Attributes & OBJ_CASE_INSENSITIVE, 0, NULL );
++        status = open_volume_child( &next, dir, dev, &part, FILE_TRAVERSE | FILE_LIST_DIRECTORY, 0,
++                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE, TRUE );
++        if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_NOT_A_DIRECTORY)
++            status = STATUS_OBJECT_PATH_NOT_FOUND;
++        if (status) break;
++        NtClose( dir );
++        dir = next;
++        name.Buffer = p + 1;
++    }
++    NtClose( dir );
++    return status;
++}
++
+ /* All opens below are FILE_OPEN. The caller keeps its original access,
+  * attributes, share mode and options on the final file. */
+ static NTSTATUS open_native_volume_file( HANDLE *handle, const OBJECT_ATTRIBUTES *attr, unsigned int len,
+@@ -4647,7 +4691,7 @@ static NTSTATUS open_native_volume_file( HANDLE *handle, const OBJECT_ATTRIBUTES
+     struct native_volume_root root;
+     UNICODE_STRING drive = {sizeof(root.drive), sizeof(root.drive), root.drive};
+     OBJECT_ATTRIBUTES part;
+-    HANDLE dir, next, disk, guard;
++    HANDLE dir, disk, guard;
+     IO_STATUS_BLOCK io;
+     NTSTATUS status;
+ 
+@@ -4666,36 +4710,86 @@ static NTSTATUS open_native_volume_file( HANDLE *handle, const OBJECT_ATTRIBUTES
+         NtClose( dir );
+         goto done;
+     }
+-    name.Buffer += len + 1;
+-    for (;;)
+-    {
+-        WCHAR *p = name.Buffer;
+-        while (p < end && *p != '\\') p++;
+-        name.Length = name.MaximumLength = (p - name.Buffer) * sizeof(WCHAR);
+-        if (p == end)
+-        {
+-            part = *attr;
+-            part.ObjectName = &name;
+-            status = open_volume_child( handle, dir, root.st.st_dev, &part, access, attributes, sharing, options );
+-            break;
+-        }
+-        InitializeObjectAttributes( &part, &name, attr->Attributes & OBJ_CASE_INSENSITIVE, 0, NULL );
+-        status = open_volume_child( &next, dir, root.st.st_dev, &part, FILE_TRAVERSE | FILE_LIST_DIRECTORY, 0,
+-                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE );
+-        if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_NOT_A_DIRECTORY)
+-            status = STATUS_OBJECT_PATH_NOT_FOUND;
+-        if (status) break;
+-        NtClose( dir );
+-        dir = next;
+-        name.Buffer = p + 1;
+-    }
+-    NtClose( dir );
++    status = walk_mapped_path( handle, attr, dir, root.st.st_dev, name.Buffer + len + 1, end,
++                               access, attributes, sharing, options, FALSE );
+ done:
+     NtClose( guard );
+     return status;
+ }
+ 
+ 
++/* Wineboot sets NtSystemRoot to C:\windows. Match a complete NT root
++ * component, not a Win32 environment variable or a caller-supplied link. */
++static BOOL is_system_root_path( const OBJECT_ATTRIBUTES *attr )
++{
++    const UNICODE_STRING *name = attr->ObjectName;
++    unsigned int len = ARRAY_SIZE(system_rootW);
++
++    if (attr->RootDirectory || attr->Length != sizeof(*attr) || !name->Buffer ||
++        (attr->Attributes & ~(OBJ_CASE_INSENSITIVE | OBJ_INHERIT)) ||
++        name->Length < sizeof(system_rootW) || name->Length % sizeof(WCHAR) ||
++        name->Length > name->MaximumLength || name->Buffer[0] != '\\' ||
++        (name->Length > sizeof(system_rootW) && name->Buffer[len] != '\\')) return FALSE;
++    if (attr->Attributes & OBJ_CASE_INSENSITIVE) return !wcsnicmp( name->Buffer, system_rootW, len );
++    return !memcmp( name->Buffer, system_rootW, sizeof(system_rootW) );
++}
++
++/* Only open existing objects under the prefix's own Windows directory.
++ * Do not expand to a host path or add a DOS device. */
++static NTSTATUS open_system_root_file( HANDLE *handle, const OBJECT_ATTRIBUTES *attr, ACCESS_MASK access,
++                                       ULONG attributes, ULONG sharing, ULONG options )
++{
++    static const WCHAR windowsW[] = {'C',':','\\','w','i','n','d','o','w','s',0};
++    const ULONG share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
++    UNICODE_STRING src = *attr->ObjectName, name;
++    ULONG tail = src.Length - sizeof(system_rootW);
++    WCHAR *path, *end;
++    HANDLE dir;
++    struct stat st;
++    OBJECT_ATTRIBUTES part;
++    IO_STATUS_BLOCK io;
++    char *prefix;
++    NTSTATUS status;
++
++    if (memcmp( user_shared_data->NtSystemRoot, windowsW, sizeof(windowsW) )) return STATUS_OBJECT_PATH_NOT_FOUND;
++    /* Also bound the longest WOW64 substitution (regedit.exe) before narrowing. */
++    if (src.Length < sizeof(system_rootW) || src.Length > (32766 - 9) * sizeof(WCHAR)) return STATUS_NAME_TOO_LONG;
++    if ((options & FILE_DIRECTORY_FILE) && (options & FILE_NON_DIRECTORY_FILE)) return STATUS_INVALID_PARAMETER;
++    if (asprintf( &prefix, "%s/drive_c", config_dir ) == -1) return STATUS_NO_MEMORY;
++    status = lstat( prefix, &st ) ? errno_to_status( errno ) : STATUS_SUCCESS;
++    free( prefix );
++    if (status) return status;
++    if (!S_ISDIR(st.st_mode)) return STATUS_ACCESS_DENIED;
++
++    name.Buffer = (WCHAR *)system_dir; /* just \??\C:\ */
++    name.Length = name.MaximumLength = sizeof(dos_prefixW);
++    InitializeObjectAttributes( &part, &name, OBJ_CASE_INSENSITIVE, 0, NULL );
++    status = NtOpenFile( &dir, FILE_TRAVERSE | FILE_LIST_DIRECTORY, &part, &io, share, FILE_DIRECTORY_FILE );
++    if (status) return status;
++    if ((status = check_volume_identity( dir, &st ))) goto failed;
++    if (!(path = malloc( sizeof(windowsW) + tail )))
++    {
++        status = STATUS_NO_MEMORY;
++        goto failed;
++    }
++    end = path + ARRAY_SIZE(windowsW) - 4; /* windows, without drive or NUL */
++    memcpy( path, windowsW + 3, (end - path) * sizeof(WCHAR) );
++    memcpy( end, src.Buffer + ARRAY_SIZE(system_rootW), tail );
++    end += tail / sizeof(WCHAR);
++    if (end[-1] == '\\')
++    {
++        --end;
++        options |= FILE_DIRECTORY_FILE;
++    }
++    status = walk_mapped_path( handle, attr, dir, st.st_dev, path, end, access, attributes, sharing, options, TRUE );
++    free( path );
++    return status;
++
++failed:
++    NtClose( dir );
++    return status;
++}
++
+ /******************************************************************************
+  *              NtCreateFile   (NTDLL.@)
+  */
+@@ -4725,6 +4819,15 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+ 
+     if (alloc_size) FIXME( "alloc_size not supported\n" );
+ 
++    if (disposition == FILE_OPEN && !ea_length &&
++        !(options & (FILE_OPEN_BY_FILE_ID | FILE_OPEN_REPARSE_POINT | FILE_DELETE_ON_CLOSE)) &&
++        is_system_root_path( attr ))
++    {
++        status = open_system_root_file( handle, attr, access, attributes, sharing, options );
++        if (!status) io->Information = FILE_OPENED;
++        return io->Status = status;
++    }
++
+     if (disposition == FILE_OPEN && !ea_length &&
+         !(options & (FILE_OPEN_BY_FILE_ID | FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_DELETE_ON_CLOSE)))
+     {
+@@ -4942,6 +5045,22 @@ NTSTATUS WINAPI NtDeleteFile( OBJECT_ATTRIBUTES *attr )
+ }
+ 
+ 
++static NTSTATUS query_system_root_file( const OBJECT_ATTRIBUTES *attr, void *info, ULONG len,
++                                        FILE_INFORMATION_CLASS class )
++{
++    HANDLE file;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++
++    status = open_system_root_file( &file, attr, FILE_READ_ATTRIBUTES, 0,
++                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0 );
++    if (status) return status;
++    status = NtQueryInformationFile( file, &io, info, len, class );
++    NtClose( file );
++    return status;
++}
++
++
+ /******************************************************************************
+  *              NtQueryFullAttributesFile   (NTDLL.@)
+  */
+@@ -4954,6 +5073,9 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
+     OBJECT_ATTRIBUTES new_attr = *attr;
+     HANDLE file;
+ 
++    if (is_system_root_path( attr ))
++        return query_system_root_file( attr, info, sizeof(*info), FileNetworkOpenInformation );
++
+     status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE );
+     if (status == STATUS_BAD_DEVICE_TYPE &&
+         !(status = server_open_file_object( &file, 0, &new_attr, 0, 0, FILE_OPEN, 0, NULL, NULL )))
+@@ -4991,6 +5113,9 @@ NTSTATUS WINAPI NtQueryAttributesFile( const OBJECT_ATTRIBUTES *attr, FILE_BASIC
+     UNICODE_STRING nt_name;
+     OBJECT_ATTRIBUTES new_attr = *attr;
+ 
++    if (is_system_root_path( attr ))
++        return query_system_root_file( attr, info, sizeof(*info), FileBasicInformation );
++
+     if (!(status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE )))
+     {
+         ULONG attributes;
+diff --git a/dlls/wow64/file.c b/dlls/wow64/file.c
+index b7e5758..914955f 100644
+--- a/dlls/wow64/file.c
++++ b/dlls/wow64/file.c
+@@ -134,6 +134,7 @@ BOOL get_file_redirect( OBJECT_ATTRIBUTES *attr )
+         L"system32\\drivers\\etc", L"system32\\logfiles", L"system32\\spool"
+     };
+     static const WCHAR windirW[] = L"\\??\\C:\\windows\\";
++    static const WCHAR rootW[] = L"\\SystemRoot\\";
+     const WCHAR *name = attr->ObjectName->Buffer;
+     unsigned int i, prefix_len = 0, len = attr->ObjectName->Length / sizeof(WCHAR);
+     const WCHAR *syswow64dir;
+@@ -143,8 +144,19 @@ BOOL get_file_redirect( OBJECT_ATTRIBUTES *attr )
+ 
+     if (!attr->RootDirectory)
+     {
+-        prefix_len = wcslen( windirW );
+-        if (len < prefix_len || wcsnicmp( name, windirW, prefix_len )) return FALSE;
++        /* Preserve the native prefix for the Unix side's checked directory
++         * walk, but apply the same System32 exceptions and Sysnative rules. */
++        if (len >= ARRAY_SIZE(rootW) - 1 && name && !wcsnicmp( name, rootW, ARRAY_SIZE(rootW) - 1 ))
++        {
++            if (attr->ObjectName->Length % sizeof(WCHAR) || attr->ObjectName->Length > attr->ObjectName->MaximumLength ||
++                len > 32766 - ARRAY_SIZE(L"syswow64")) return FALSE;
++            prefix_len = ARRAY_SIZE(rootW) - 1;
++        }
++        else
++        {
++            prefix_len = wcslen( windirW );
++            if (len < prefix_len || wcsnicmp( name, windirW, prefix_len )) return FALSE;
++        }
+     }
+     else
+     {
