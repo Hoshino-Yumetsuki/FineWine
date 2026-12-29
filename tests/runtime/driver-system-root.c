@@ -211,6 +211,33 @@ static BOOL check_round(BOOL wow64)
     return !failures;
 }
 
+/* Keep the parent sharing check independent of the open handles in
+ * system32. FileRepository is installed with the test prefix. */
+static BOOL check_parent_sharing(BOOL wow64)
+{
+    const WCHAR *control = wow64 ? WINDOWS L"\\sysnative\\DriverStore\\FileRepository" :
+                                   NATIVE L"\\DriverStore\\FileRepository";
+    UNICODE_STRING name = NAME(NATIVE L"\\DriverStore");
+    OBJECT_ATTRIBUTES attr;
+    IO_STATUS_BLOCK io;
+    NTSTATUS status;
+    HANDLE parent;
+
+    InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    status = NtOpenFile(&parent, FILE_LIST_DIRECTORY, &attr, &io, 0, FILE_DIRECTORY_FILE);
+    if (status)
+    {
+        printf("driver-system-root: directory share control returned %#lx\n", status);
+        return FALSE;
+    }
+    check_attributes(NAME(SYSTEM L"\\DriverStore\\FileRepository"), control);
+    close_handle(check_path(NULL, NAME(SYSTEM L"\\DriverStore\\FileRepository"), FILE_DIRECTORY_FILE, control));
+    /* An explicit open of the held directory must still conflict. */
+    open_path(NULL, NAME(SYSTEM L"\\DriverStore"), FILE_DIRECTORY_FILE, STATUS_SHARING_VIOLATION);
+    close_handle(parent);
+    return !failures;
+}
+
 int main(void)
 {
     DWORD before, after;
@@ -223,7 +250,7 @@ int main(void)
     wow64 = sizeof(void *) == 4 && wow64;
 
     /* Warm both entry points before measuring repeated successes and failures. */
-    if (!check_round(wow64)) return 1;
+    if (!check_round(wow64) || !check_parent_sharing(wow64)) return 1;
     if (!GetProcessHandleCount(GetCurrentProcess(), &before) || !before) return 1;
     for (i = 0; i < 4; ++i) if (!check_round(wow64)) return 1;
     if (!GetProcessHandleCount(GetCurrentProcess(), &after)) return 1;

@@ -1,0 +1,58 @@
+Subject: [PATCH] ntdll: Avoid introducing parent sharing conflicts during native opens.
+
+A lookup through an intermediate directory should not conflict with an
+exclusive directory handle. Request metadata for the private path walk,
+keeping all identity, symlink, mount, final access and sharing checks.
+
+Tests: tests/runtime/driver-system-root.c and driver-volume.c.
+
+FineWine.
+---
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 18a9415..106cee1 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -4643,8 +4643,10 @@ static NTSTATUS open_volume_child( HANDLE *result, HANDLE parent, dev_t dev, OBJ
+     return status;
+ }
+ 
+-/* Consume dir, including on failed name lookups. Intermediate directories
+- * have no inheritable handle and cannot change the final access mask. */
++/* Consume dir even on failure. Open intermediate directory handles only
++ * for identity checks. FILE_LIST_DIRECTORY and FILE_TRAVERSE share bits
++ * with file read and execute and would introduce spurious share conflicts.
++ * The final component always uses the caller's own access and sharing. */
+ static NTSTATUS walk_mapped_path( HANDLE *handle, const OBJECT_ATTRIBUTES *attr, HANDLE dir, dev_t dev,
+                                   WCHAR *path, const WCHAR *end, ACCESS_MASK access, ULONG attributes,
+                                   ULONG sharing, ULONG options, BOOL allow_directory )
+@@ -4668,7 +4670,7 @@ static NTSTATUS walk_mapped_path( HANDLE *handle, const OBJECT_ATTRIBUTES *attr,
+             break;
+         }
+         InitializeObjectAttributes( &part, &name, attr->Attributes & OBJ_CASE_INSENSITIVE, 0, NULL );
+-        status = open_volume_child( &next, dir, dev, &part, FILE_TRAVERSE | FILE_LIST_DIRECTORY, 0,
++        status = open_volume_child( &next, dir, dev, &part, FILE_READ_ATTRIBUTES, 0,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE, TRUE );
+         if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_NOT_A_DIRECTORY)
+             status = STATUS_OBJECT_PATH_NOT_FOUND;
+@@ -4702,7 +4704,7 @@ static NTSTATUS open_native_volume_file( HANDLE *handle, const OBJECT_ATTRIBUTES
+     InitializeObjectAttributes( &part, &name, (attr->Attributes & OBJ_CASE_INSENSITIVE) | OBJ_OPENLINK, 0, NULL );
+     if ((status = server_open_file_object( &disk, access, &part, sharing, 0, FILE_OPEN, 0, NULL, &guard ))) return status;
+     InitializeObjectAttributes( &part, &drive, OBJ_CASE_INSENSITIVE, 0, NULL );
+-    status = NtOpenFile( &dir, FILE_TRAVERSE | FILE_LIST_DIRECTORY, &part, &io,
++    status = NtOpenFile( &dir, FILE_READ_ATTRIBUTES, &part, &io,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE );
+     if (status) goto done;
+     if ((status = check_volume_identity( dir, &root.st )))
+@@ -4761,10 +4763,10 @@ static NTSTATUS open_system_root_file( HANDLE *handle, const OBJECT_ATTRIBUTES *
+     if (status) return status;
+     if (!S_ISDIR(st.st_mode)) return STATUS_ACCESS_DENIED;
+ 
+-    name.Buffer = (WCHAR *)system_dir; /* just \??\C:\ */
++    name.Buffer = (WCHAR *)system_dir; /* drive root only */
+     name.Length = name.MaximumLength = sizeof(dos_prefixW);
+     InitializeObjectAttributes( &part, &name, OBJ_CASE_INSENSITIVE, 0, NULL );
+-    status = NtOpenFile( &dir, FILE_TRAVERSE | FILE_LIST_DIRECTORY, &part, &io, share, FILE_DIRECTORY_FILE );
++    status = NtOpenFile( &dir, FILE_READ_ATTRIBUTES, &part, &io, share, FILE_DIRECTORY_FILE );
+     if (status) return status;
+     if ((status = check_volume_identity( dir, &st ))) goto failed;
+     if (!(path = malloc( sizeof(windowsW) + tail )))

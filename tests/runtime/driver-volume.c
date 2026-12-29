@@ -128,6 +128,23 @@ static BOOL check_mapped_file(const WCHAR *volume)
     if (!check_repeated_opens(path, STATUS_SHARING_VIOLATION)) ok = FALSE;
     if (!CloseHandle(file)) ok = FALSE;
     if (!check_repeated_opens(path, STATUS_SUCCESS)) ok = FALSE;
+    /* A directory sharing conflict applies to another open of that
+     * directory, not to a child opened below it. Keep the final open real. */
+    file = CreateFileW(dir, FILE_LIST_DIRECTORY, 0, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (file == INVALID_HANDLE_VALUE) ok = FALSE;
+    else
+    {
+        HANDLE second = CreateFileW(dir, FILE_LIST_DIRECTORY, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS, NULL);
+        if (second != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(second);
+            ok = FALSE;
+        }
+        else if (GetLastError() != ERROR_SHARING_VIOLATION) ok = FALSE;
+        if (!check_read(path, STATUS_SUCCESS)) ok = FALSE;
+        if (!CloseHandle(file)) ok = FALSE;
+    }
     /* The final component may be a file, but it cannot be a parent. */
     lstrcatW(path, L"\\child");
     if (!check_open(path, STATUS_OBJECT_PATH_NOT_FOUND)) ok = FALSE;
