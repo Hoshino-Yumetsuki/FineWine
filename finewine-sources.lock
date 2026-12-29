@@ -19,6 +19,12 @@
 WINE_TAG=wine-12.0-rc1
 WINE_COMMIT=42c95e676ec8d00245af5839d39ba330dc6576d0
 
+# Optional ARM64 or AMD64 KMDF 1.33 developer build (scripts/build-finewine-kmdf.sh).
+# github.com/microsoft/Windows-Driver-Frameworks and the MIT third-party/wdf
+# files (only) of github.com/giorgiogiudice/TUR. Both are local inputs.
+KMDF_WDF_COMMIT=b6191d9543441329154da32f7ab9bdd97228dd3c
+KMDF_TUR_COMMIT=74a365c6410337aff7da4310439b94624e09af27
+
 # FEX, x64 emulation (scripts/build-fex.sh), from github.com/FEX-Emu/FEX
 # release FEX-2612 (tag FEX-2612, 2026-12-04)
 FEX_COMMIT=76adaa0f69d5534cd4d6978983d3a165ae39242c
