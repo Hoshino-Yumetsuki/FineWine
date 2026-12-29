@@ -1,0 +1,177 @@
+Subject: [PATCH] ntdll, server: Resolve child opens on object-only drive devices.
+
+A driver-published drive letter may have no prefix dosdevices symlink.
+Keep the ordinary Unix fast path. On a path miss only, verify that even
+a dangling Unix mapping is absent and let the object manager resolve an
+ordinary FILE_OPEN with a child name. Require a live managed device to
+have consumed a suffix. Use normal access checks and CREATE completion;
+do not substitute a failed volume mount or retry a driver's rejection.
+
+Regenerate protocol 1010 and rebuild wineserver and Unix ntdll together.
+Tests: tests/runtime/driver-security.c and tests/runtime/driver-volume.c.
+
+FineWine.
+---
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 106cee1..a35caea 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2035,7 +2035,7 @@ static NTSTATUS server_get_file_info( HANDLE handle, IO_STATUS_BLOCK *io, void *
+ 
+ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                                              ULONG sharing, ULONG options, ULONG disposition, ULONG file_attrs,
+-                                             ULONG_PTR *information, HANDLE *guard );
++                                             ULONG_PTR *information, HANDLE *guard, BOOL device_only );
+ 
+ 
+ /* retrieve device/inode number for all the drives */
+@@ -2164,7 +2164,7 @@ static NTSTATUS get_mountmgr_fs_info( HANDLE handle, int fd, struct mountmgr_uni
+     InitializeObjectAttributes( &attr, &string, 0, NULL, NULL );
+     status = server_open_file_object( &mountmgr, GENERIC_READ | SYNCHRONIZE, &attr,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT,
+-                                      FILE_OPEN, 0, NULL, &guard );
++                                      FILE_OPEN, 0, NULL, &guard, FALSE );
+     if (status) return status;
+ 
+     status = sync_ioctl( mountmgr, IOCTL_MOUNTMGR_QUERY_UNIX_DRIVE, drive, sizeof(*drive), drive, size );
+@@ -4531,7 +4531,7 @@ static NTSTATUS get_volume_root( const UNICODE_STRING *volume, struct native_vol
+     init_unicode_string( &name, MOUNTMGR_DEVICE_NAME );
+     InitializeObjectAttributes( &attr, &name, OBJ_OPENLINK, 0, NULL );
+     status = server_open_file_object( &mgr, GENERIC_READ | SYNCHRONIZE, &attr, FILE_SHARE_READ | FILE_SHARE_WRITE,
+-                                      FILE_SYNCHRONOUS_IO_NONALERT, FILE_OPEN, 0, NULL, &guard );
++                                      FILE_SYNCHRONOUS_IO_NONALERT, FILE_OPEN, 0, NULL, &guard, FALSE );
+     if (status == STATUS_OBJECT_NAME_NOT_FOUND) return STATUS_SUCCESS;
+     if (status) return status;
+     for (;;)
+@@ -4702,7 +4702,7 @@ static NTSTATUS open_native_volume_file( HANDLE *handle, const OBJECT_ATTRIBUTES
+      * Verify volume access before opening any directory, then recheck the
+      * identity of the mapped root after the blocking device CREATE. */
+     InitializeObjectAttributes( &part, &name, (attr->Attributes & OBJ_CASE_INSENSITIVE) | OBJ_OPENLINK, 0, NULL );
+-    if ((status = server_open_file_object( &disk, access, &part, sharing, 0, FILE_OPEN, 0, NULL, &guard ))) return status;
++    if ((status = server_open_file_object( &disk, access, &part, sharing, 0, FILE_OPEN, 0, NULL, &guard, FALSE ))) return status;
+     InitializeObjectAttributes( &part, &drive, OBJ_CASE_INSENSITIVE, 0, NULL );
+     status = NtOpenFile( &dir, FILE_READ_ATTRIBUTES, &part, &io,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE );
+@@ -4792,6 +4792,31 @@ failed:
+     return status;
+ }
+ 
++/* Drive children normally take the Unix fast path. A driver can also
++ * publish X: solely in the object namespace. Only try this on a path miss
++ * and only when there is no corresponding dosdevices entry (not even a
++ * dangling symlink). Never retry a missing file on a mounted drive. */
++static BOOL unmapped_drive_child( const OBJECT_ATTRIBUTES *attr )
++{
++    const UNICODE_STRING *name = attr->ObjectName;
++    unsigned int len = get_dos_prefix_len( name );
++    struct stat st;
++    WCHAR letter;
++    char *path;
++    BOOL ret;
++
++    if (!len || attr->RootDirectory || (attr->Attributes & OBJ_OPENLINK) ||
++        name->Length <= (len + 3) * sizeof(WCHAR) || name->Length % sizeof(WCHAR) ||
++        name->Buffer[len + 1] != ':' || name->Buffer[len + 2] != '\\') return FALSE;
++    letter = name->Buffer[len];
++    if (letter >= 'A' && letter <= 'Z') letter += 'a' - 'A';
++    if (letter < 'a' || letter > 'z') return FALSE;
++    if (asprintf( &path, "%s/dosdevices/%c:", config_dir, letter ) == -1) return FALSE;
++    ret = lstat( path, &st ) == -1 && errno == ENOENT;
++    free( path );
++    return ret;
++}
++
+ /******************************************************************************
+  *              NtCreateFile   (NTDLL.@)
+  */
+@@ -4855,10 +4880,13 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+     else status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, disposition,
+                                          options & FILE_OPEN_REPARSE_POINT );
+ 
+-    if (status == STATUS_BAD_DEVICE_TYPE)
++    if (status == STATUS_BAD_DEVICE_TYPE ||
++        (status == STATUS_OBJECT_PATH_NOT_FOUND && disposition == FILE_OPEN && !ea_length &&
++         !(options & (FILE_OPEN_BY_FILE_ID | FILE_OPEN_REPARSE_POINT | FILE_DIRECTORY_FILE | FILE_DELETE_ON_CLOSE)) &&
++         new_attr.ObjectName == attr->ObjectName && unmapped_drive_child( &new_attr )))
+     {
+         status = server_open_file_object( handle, access, &new_attr, sharing, options, disposition, attributes,
+-                                          &io->Information, NULL );
++                                          &io->Information, NULL, status != STATUS_BAD_DEVICE_TYPE );
+         goto done;
+     }
+ 
+@@ -5080,7 +5108,7 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
+ 
+     status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE );
+     if (status == STATUS_BAD_DEVICE_TYPE &&
+-        !(status = server_open_file_object( &file, 0, &new_attr, 0, 0, FILE_OPEN, 0, NULL, NULL )))
++        !(status = server_open_file_object( &file, 0, &new_attr, 0, 0, FILE_OPEN, 0, NULL, NULL, FALSE )))
+     {
+         NtClose( file );
+         status = STATUS_INVALID_INFO_CLASS;
+@@ -5954,7 +5982,7 @@ static void set_sync_iosb( IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR info,
+ 
+ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                                              ULONG sharing, ULONG options, ULONG disposition, ULONG file_attrs,
+-                                             ULONG_PTR *information, HANDLE *guard )
++                                             ULONG_PTR *information, HANDLE *guard, BOOL device_only )
+ {
+     ULONG_PTR result = FILE_OPENED; /* open_file implementations without a driver IRP */
+     unsigned int status;
+@@ -5970,6 +5998,7 @@ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK acc
+         req->options     = options;
+         req->disposition = disposition;
+         req->file_attrs  = file_attrs;
++        req->device_only = device_only;
+         wine_server_add_data( req, attr->ObjectName->Buffer, attr->ObjectName->Length );
+         status = wine_server_call( req );
+         handle = wine_server_ptr_handle( reply->handle );
+diff --git a/server/fd.c b/server/fd.c
+index a05b531..415e3ac 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3154,11 +3154,16 @@ DECL_HANDLER(open_file_object)
+     if (!obj)
+     {
+         free( filename.str );
++        if (req->device_only && get_error() == STATUS_OBJECT_NAME_NOT_FOUND) set_error( STATUS_OBJECT_PATH_NOT_FOUND );
+         trace_device_open( NULL, filename.lookup_stage ? filename.lookup_stage : "lookup", get_error() );
+         return;
+     }
+ 
+-    if (!obj->ops->open_file) set_error( STATUS_OBJECT_TYPE_MISMATCH );
++    /* Only parse_device_path on a live managed device consumes a file
++     * suffix. This fallback must not turn a missing drive into a Unix
++     * device, a pipe, a directory or a different type of object. */
++    if (req->device_only && !filename.len) set_error( STATUS_OBJECT_PATH_NOT_FOUND );
++    else if (!obj->ops->open_file) set_error( STATUS_OBJECT_TYPE_MISMATCH );
+     else if ((result = obj->ops->open_file( obj, req->access, req->sharing, req->options )))
+     {
+         struct async_data async_data = {0};
+diff --git a/server/protocol.def b/server/protocol.def
+index e43801d..99bc33b 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1695,6 +1695,7 @@ enum event_op { PULSE_EVENT, SET_EVENT, RESET_EVENT };
+     unsigned int options;       /* file options */
+     unsigned int disposition;   /* FILE_OPEN, FILE_CREATE etc. */
+     unsigned int file_attrs;    /* file attributes, not OBJ_* */
++    int          device_only;   /* require a managed device to consume a suffix */
+     VARARG(filename,unicode_str); /* file name */
+ @REPLY
+     obj_handle_t handle;        /* handle to the file */
+diff --git a/tools/make_requests b/tools/make_requests
+index 90aa302..231caaf 100755
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,8 +327,8 @@ sub GET_PROTOCOL_VERSION()
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    # Image mapping observations require protocol 1009.
+-    return $protocol < 1008 ? 1008 : $protocol;
++    # Managed drive child opens require protocol 1010.
++    return $protocol < 1009 ? 1009 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server

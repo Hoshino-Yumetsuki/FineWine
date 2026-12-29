@@ -634,6 +634,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0276` | sechost: trace completed service API calls without service names or argument text | FineWine |
 | `0277` | server, ntoskrnl: notify subscribed driver hosts of initialized process and thread lifetimes | FineWine |
 | `0278` | server, ntoskrnl: publish startup and later user image mappings to subscribed driver hosts | FineWine |
+| `0279` | ntdll, server: resolve child opens on managed object-only drive letters | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -1693,6 +1694,11 @@ input-method ones:
   synchronous local kernel image notifications, count duplicate registrations
   separately and drain concurrent calls. Regenerate protocol 1009 and rebuild
   wineserver, Unix ntdll and both ntoskrnl images. [Image checks](../docs/project-information/65-driver-host-and-wdf.md#0278-user-image-notifications).
+- `0279-ntdll-managed-drive-children.patch`: on an ordinary drive-child
+  `FILE_OPEN` path miss with no Unix mapping, permit a managed device to
+  consume the suffix. Keep ordinary access checks, rejection status and
+  completion results. Regenerate protocol 1010 and rebuild wineserver with
+  Unix ntdll. [Drive and alias controls](../docs/project-information/65-driver-host-and-wdf.md#0279-object-only-drive-children).
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:

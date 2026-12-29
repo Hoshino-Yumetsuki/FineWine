@@ -587,7 +587,15 @@ for fixture in Lifetime OpenLifetime Security Hid; do
     case "$fixture" in
         Lifetime) wine "$work/lifetime.exe" ;;
         OpenLifetime) wine "$work/open-lifetime.exe" ;;
-        Security) wine "$work/security.exe" ;;
+        Security)
+            wine "$work/security.exe"
+            # Never reuse an existing Unix mapping, even a dangling one.
+            if [ ! -e "$WINEPREFIX/dosdevices/r:" ] && [ ! -L "$WINEPREFIX/dosdevices/r:" ]; then
+                FINEWINE_TEST_PRIVATE_PREFIX="$WINEPREFIX" wine "$work/security.exe" paths
+            else
+                echo 'driver-security: skipping path variants (R: is mapped)'
+            fi
+            ;;
         Hid) wine "$work/hid.exe" ;;
     esac
     stop_driver "$service"

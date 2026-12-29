@@ -2,11 +2,13 @@
 #define TEST_GUID L"{54d9db73-90fd-482f-8eb1-1f7b6904cf86}"
 #define GUID_DEVICE L"\\Device\\" TEST_GUID
 #define GUID_GLOBAL L"\\DosDevices\\Global\\" TEST_GUID
-#define GUID_ALIAS L"\\DosDevices\\{206ea973-3e27-4b6a-9209-8d4a562a49d9}"
+#define ALIAS_LEAF L"{206ea973-3e27-4b6a-9209-8d4a562a49d9}"
+#define GUID_ALIAS L"\\DosDevices\\" ALIAS_LEAF
 #define FIXED_SUFFIX L"\\MiXeD\\\x03a9"
 #define GUID_LEAF L"\\Leaf\x4e2d"
 #define INSPECT_TAIL CTL_CODE(FILE_DEVICE_UNKNOWN, 0x820, METHOD_BUFFERED, FILE_READ_ACCESS)
 #define WRITE_TAIL CTL_CODE(FILE_DEVICE_UNKNOWN, 0x821, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define COUNT_CREATES CTL_CODE(FILE_DEVICE_UNKNOWN, 0x822, METHOD_BUFFERED, FILE_READ_ACCESS)
 enum { TAIL_ROOT = 1, TAIL_FIXED, TAIL_CHILD };
 
 #ifdef DRIVER_SECURITY_KERNEL
@@ -30,6 +32,7 @@ static const struct { const WCHAR *name, *link; } devices[] =
 static UNICODE_STRING links[ARRAYSIZE(devices) + 2]; /* Two links for the GUID device. */
 static DEVICE_OBJECT *fixed_device, *guid_device;
 static unsigned int installed;
+static LONG guid_creates;
 
 /* Identify the resolved, counted name at CREATE. CONTROL must see the same
  * file context and exact UTF-16 tail, not the spelling used to open it. */
@@ -56,12 +59,14 @@ static NTSTATUS check_tail(IRP *irp, IO_STACK_LOCATION *stack, ULONG_PTR *info)
         file->FsContext = &tails[i];
     else
     {
+        ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
         if (file->FsContext != &tails[i] || !file->ReadAccess || file->WriteAccess)
             return STATUS_ASSERTION_FAILURE;
-        if (stack->Parameters.DeviceIoControl.IoControlCode != INSPECT_TAIL) return STATUS_INVALID_DEVICE_REQUEST;
+        if (code != INSPECT_TAIL && code != COUNT_CREATES) return STATUS_INVALID_DEVICE_REQUEST;
         if (stack->Parameters.DeviceIoControl.OutputBufferLength < sizeof(ULONG)) return STATUS_BUFFER_TOO_SMALL;
         if (!irp->AssociatedIrp.SystemBuffer) return STATUS_ASSERTION_FAILURE;
-        *(ULONG *)irp->AssociatedIrp.SystemBuffer = tails[i].id;
+        *(ULONG *)irp->AssociatedIrp.SystemBuffer = code == INSPECT_TAIL ? tails[i].id :
+                                                   (ULONG)InterlockedCompareExchange(&guid_creates, 0, 0);
         *info = sizeof(ULONG);
     }
     return STATUS_SUCCESS;
@@ -73,6 +78,7 @@ static NTSTATUS WINAPI complete(DEVICE_OBJECT *dev, IRP *irp)
     NTSTATUS status = STATUS_SUCCESS;
     ULONG_PTR info = 0;
 
+    if (dev == guid_device && stack->MajorFunction == IRP_MJ_CREATE) InterlockedIncrement(&guid_creates);
     if ((dev->Flags & DO_DEVICE_INITIALIZING) || !stack->FileObject) status = STATUS_ASSERTION_FAILURE;
     else if (stack->MajorFunction == IRP_MJ_CREATE)
     {
@@ -189,6 +195,8 @@ failed:
 #include <winternl.h>
 #include <sddl.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 static BOOL configure_class(const WCHAR *path, BOOL truncated)
 {
@@ -378,6 +386,163 @@ static BOOL check_guid_paths(void)
     return TRUE;
 }
 
+/* Neither permanent nor open-if. Closing our handle removes only our own link. */
+static NTSTATUS temporary_link(const WCHAR *path, const WCHAR *target, HANDLE *link)
+{
+    UNICODE_STRING name, dest;
+    OBJECT_ATTRIBUTES attr;
+
+    RtlInitUnicodeString(&name, path);
+    RtlInitUnicodeString(&dest, target);
+    InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    return NtCreateSymbolicLinkObject(link, GENERIC_READ, &attr, &dest);
+}
+
+static BOOL read_word(HANDLE file, DWORD code, DWORD *value)
+{
+    DWORD size;
+    return DeviceIoControl(file, code, NULL, 0, value, sizeof(*value), &size, NULL) && size == sizeof(*value);
+}
+
+/* Use one already-open observer: a failed lookup and a rejected CREATE can
+ * return the same NTSTATUS. Never reconstruct a native status from LastError. */
+static BOOL probe_path(HANDLE observer, HANDLE dir, const char *label, const WCHAR *path, DWORD expected)
+{
+    DWORD before, after, tail = 0, error;
+    HANDLE file = NULL;
+    BOOL ok;
+
+    if (!read_word(observer, COUNT_CREATES, &before)) return FALSE;
+    if (path[0] == '\\' && path[1] == '\\')
+    {
+        file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        ok = file != INVALID_HANDLE_VALUE;
+        error = ok ? ERROR_SUCCESS : GetLastError();
+        printf("%s Win32=%lu", label, error);
+    }
+    else
+    {
+        IO_STATUS_BLOCK io = { .Status = STATUS_PENDING };
+        OBJECT_ATTRIBUTES attr;
+        UNICODE_STRING name;
+        NTSTATUS status;
+
+        RtlInitUnicodeString(&name, path);
+        InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, dir, NULL);
+        status = NtCreateFile(&file, GENERIC_READ | SYNCHRONIZE, &attr, &io, NULL, 0,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+        printf("%s NT=%08lx iosb=%08lx/%llu", label, status, io.Status, (unsigned long long)io.Information);
+        ok = !status && file && file != INVALID_HANDLE_VALUE && !io.Status && io.Information == FILE_OPENED;
+    }
+    if (ok) ok = read_word(file, INSPECT_TAIL, &tail) && tail == expected;
+    if (file && file != INVALID_HANDLE_VALUE && NtClose(file)) ok = FALSE;
+    if (!read_word(observer, COUNT_CREATES, &after)) { puts(" counter unavailable"); return FALSE; }
+    if (after - before != 1) ok = FALSE;
+    printf(" creates=%lu tail=%lu/%lu %s\n", after - before, tail, expected, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+static BOOL check_drive_paths(HANDLE observer)
+{
+    static const struct { const char *label; const WCHAR *path; DWORD tail; } cases[] =
+    {
+        {"driver-security: drive global root", L"\\GLOBAL??\\R:", TAIL_ROOT},
+        {"driver-security: drive short root", L"\\??\\R:", TAIL_ROOT},
+        {"driver-security: drive DOS root", L"\\DosDevices\\R:", TAIL_ROOT},
+        {"driver-security: drive global child", L"\\GLOBAL??\\R:" FIXED_SUFFIX GUID_LEAF, TAIL_CHILD},
+        {"driver-security: drive short child", L"\\??\\R:" FIXED_SUFFIX GUID_LEAF, TAIL_CHILD},
+        {"driver-security: drive DOS child", L"\\DosDevices\\R:" FIXED_SUFFIX GUID_LEAF, TAIL_CHILD},
+        {"driver-security: drive Global alias child", L"\\??\\Global\\R:" FIXED_SUFFIX GUID_LEAF, TAIL_CHILD},
+    };
+    DWORD drives = GetLogicalDrives();
+    WCHAR buf[128];
+    NTSTATUS status;
+    HANDLE link;
+    BOOL ok = TRUE;
+    unsigned int i;
+
+    if (!drives || (drives & (1u << ('R' - 'A'))) || QueryDosDeviceW(L"R:", buf, ARRAYSIZE(buf)) ||
+        GetLastError() != ERROR_FILE_NOT_FOUND)
+    {
+        puts("driver-security: drive SKIP: R: not confirmed free");
+        return TRUE;
+    }
+    status = temporary_link(L"\\GLOBAL??\\R:", GUID_DEVICE, &link);
+    if (status == STATUS_OBJECT_NAME_COLLISION) { puts("driver-security: drive SKIP: R: in use"); return TRUE; }
+    if (status) { printf("driver-security: drive link NT=%08lx\n", status); return FALSE; }
+    for (i = 0; i < ARRAYSIZE(cases); ++i)
+        if (!probe_path(observer, NULL, cases[i].label, cases[i].path, cases[i].tail)) ok = FALSE;
+    /* Refusal by the device is different from a missing drive. Neither a
+     * rejected access nor a missing link may enter the driver's CREATE. */
+    {
+        DWORD before, rejected, after;
+        if (!read_word(observer, COUNT_CREATES, &before) ||
+            !native_open(L"\\??\\R:" FIXED_SUFFIX GUID_LEAF, GENERIC_WRITE, STATUS_ACCESS_DENIED, NULL) ||
+            !read_word(observer, COUNT_CREATES, &rejected) || rejected != before ||
+            !native_open(L"\\??\\R:\\Wrong\\Tail", GENERIC_READ, STATUS_OBJECT_NAME_NOT_FOUND, NULL) ||
+            !read_word(observer, COUNT_CREATES, &after) || after != before + 1) ok = FALSE;
+        if (NtClose(link)) return FALSE;
+        if (!read_word(observer, COUNT_CREATES, &before) ||
+            !native_open(L"\\??\\R:" FIXED_SUFFIX GUID_LEAF, GENERIC_READ, STATUS_OBJECT_PATH_NOT_FOUND, NULL) ||
+            !read_word(observer, COUNT_CREATES, &after) || before != after) ok = FALSE;
+    }
+    return ok;
+}
+
+/* Opt-in only, in the runner's fresh prefix with no Unix R: mapping. */
+static int check_path_variants(void)
+{
+    static const struct { const char *label; const WCHAR *path; } cases[] =
+    {
+        {"driver-security: dot", L"\\\\.\\" ALIAS_LEAF GUID_LEAF},
+        {"driver-security: extended", L"\\\\?\\" ALIAS_LEAF GUID_LEAF},
+        {"driver-security: Global", L"\\\\.\\Global\\" ALIAS_LEAF GUID_LEAF},
+        {"driver-security: GLOBALROOT DOS", L"\\\\?\\GLOBALROOT\\GLOBAL??\\" ALIAS_LEAF GUID_LEAF},
+        {"driver-security: GLOBALROOT device", L"\\\\?\\GLOBALROOT" GUID_DEVICE FIXED_SUFFIX GUID_LEAF},
+    };
+    const char *prefix = getenv("WINEPREFIX"), *guard = getenv("FINEWINE_TEST_PRIVATE_PREFIX");
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\GLOBAL??");
+    OBJECT_ATTRIBUTES attr;
+    HANDLE observer, dir, chain;
+    NTSTATUS status;
+    unsigned int i;
+    BOOL ok = TRUE;
+
+    if (!prefix || *prefix != '/' || !prefix[1] || !guard || strcmp(prefix, guard) || !(GetLogicalDrives() & (1u << 2)))
+    {
+        puts("driver-security: private test prefix required");
+        return 2;
+    }
+    if (!native_open(GUID_DEVICE, GENERIC_READ, STATUS_SUCCESS, &observer)) return 1;
+    for (i = 0; i < ARRAYSIZE(cases); ++i)
+        if (!probe_path(observer, NULL, cases[i].label, cases[i].path, TAIL_CHILD)) ok = FALSE;
+    InitializeObjectAttributes(&attr, &name, OBJ_CASE_INSENSITIVE, NULL, NULL);
+    if ((status = NtOpenDirectoryObject(&dir, GENERIC_READ, &attr)))
+    {
+        printf("driver-security: directory NT=%08lx\n", status);
+        ok = FALSE;
+    }
+    else
+    {
+        if (!probe_path(observer, dir, "driver-security: relative", ALIAS_LEAF GUID_LEAF, TAIL_CHILD)) ok = FALSE;
+        if (NtClose(dir)) ok = FALSE;
+    }
+    /* Inner alias adds FIXED_SUFFIX; this outer alias adds GUID_LEAF. */
+    if ((status = temporary_link(L"\\GLOBAL??\\OrchardChain", GUID_ALIAS GUID_LEAF, &chain)))
+    {
+        printf("driver-security: chain link NT=%08lx\n", status);
+        ok = FALSE;
+    }
+    else
+    {
+        if (!probe_path(observer, NULL, "driver-security: chain", L"\\\\.\\OrchardChain", TAIL_CHILD)) ok = FALSE;
+        if (NtClose(chain)) ok = FALSE;
+    }
+    if (!check_drive_paths(observer)) ok = FALSE;
+    if (NtClose(observer)) ok = FALSE;
+    return !ok;
+}
+
 int main(int argc, char **argv)
 {
     const WCHAR *single = L"\\\\.\\OrchardSingle";
@@ -386,6 +551,7 @@ int main(int argc, char **argv)
     HANDLE first, reopened;
     BOOL blocked;
     unsigned int i, j;
+    if (argc == 2 && !strcmp(argv[1], "paths")) return check_path_variants();
     if (argc == 2 && !strcmp(argv[1], "configure"))
         return !configure_class(L"System\\CurrentControlSet\\Control\\Class\\{6ecfc647-9129-4f16-9039-cce1154d05b4}", FALSE) ||
                !configure_class(L"System\\CurrentControlSet\\Control\\Class\\{6ecfc648-9129-4f16-9039-cce1154d05b4}", TRUE);

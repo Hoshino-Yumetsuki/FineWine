@@ -480,6 +480,27 @@ Two registrations of the same function produced two calls for a new load,
 then one after a single removal, then none after both removals. Each reload
 required the DLL to have left memory. A third removal failed as expected.
 
+## 0279 object-only drive children
+
+The [security probe](../../tests/runtime/driver-security.c) publishes a
+temporary `R:` link in a private prefix only after checking the drive is
+unused. An already-open observer counts real CREATE dispatches. On `0278`,
+the bare drive and a `\GLOBAL??\R:\…` child reached the same device, but
+`\??\R:\…` and `\DosDevices\R:\…` failed with `STATUS_OBJECT_PATH_NOT_FOUND`
+before CREATE. Win32 extended, Global, GLOBALROOT, directory-relative and
+multi-link paths already delivered the expected UTF-16 suffix.
+
+[0279](../../patches/runtime/0279-ntdll-managed-drive-children.patch) keeps
+the Unix fast path. Only an ordinary absolute child open with a missing path
+and **no** Unix drive entry can use the additional server lookup. An existing
+or dangling Unix symlink excludes this fallback. Only a live managed device
+can consume the suffix. A mounted directory, other object, write denial or
+failed CREATE does not authorize another attempt. The two spellings now
+produce a single successful CREATE each; the test also distinguishes a
+permission failure (zero CREATEs), wrong suffix (one rejected CREATE) and
+missing link after close (zero CREATEs). The volume probe and system-root
+checks on ARM64, i386 and AMD64 passed separately.
+
 ## Collecting a startup trace
 
 Finish any runtime update and let Wine exit normally. In **Run Command**, enable logging for this run, add `+timestamp,+pid,trace+wdfldr,trace+driverinit` and run the command.
