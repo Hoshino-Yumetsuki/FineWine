@@ -5,6 +5,7 @@
 #include <winternl.h>
 #undef WIN32_NO_STATUS
 #include <ntstatus.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -85,19 +86,36 @@ int main(void)
     memcpy(title, CAPTION, sizeof(title)); /* no NUL */
     text = MESSAGE(english);
     check("english", service, 3, params);
+    params[1] = guard; /* Even the caption header is off limits. */
+    check("unreadable-caption", service, 3, params);
+    params[1] = &caption;
+    text.MaximumLength = (USHORT)(text.Length + sizeof(WCHAR)); /* spare capacity is inaccessible */
+    check("spare-capacity", service, 3, params);
     text = MESSAGE(chinese);
     check("chinese", 0x50000018, 3, params);
 
-    text = valid = MESSAGE(english);
+    /* Keep the message intact while placing the vector or header against the guard. */
+    text = before_guard(guard - sizeof(params), english, sizeof(english) - sizeof(WCHAR));
     check("wrong-status", 0x40000019, 3, params);
     check("wrong-mask", service, 1, params);
     check("null-array", service, 3, NULL);
     check("unreadable-array", service, 3, (void **)guard);
+    memcpy(guard - 3 * sizeof(*params), params, 3 * sizeof(*params));
+    check("partial-array", service, 3, (void **)(guard - 3 * sizeof(*params)));
     params[0] = NULL;
+    params[1] = &text; /* A valid second slot is not a fallback. */
     check("null-header", service, 3, params);
+    params[1] = &caption;
     params[0] = guard;
     check("unreadable-header", service, 3, params);
+    params[0] = guard - offsetof(UNICODE_STRING, Buffer);
+    memcpy(params[0], &text, offsetof(UNICODE_STRING, Buffer));
+    check("partial-header", service, 3, params);
+    params[0] = guard - sizeof(text);
+    memcpy(params[0], &text, sizeof(text));
+    check("bounded-header", service, 3, params);
     params[0] = &text;
+    text = valid = MESSAGE(english);
     text.Buffer = NULL;
     check("null-text", service, 3, params);
     text.Buffer = (WCHAR *)guard;
@@ -126,7 +144,13 @@ int main(void)
     text = MESSAGE(english);
     text.MaximumLength = 0;
     check("no-capacity", service, 3, params);
-    text.MaximumLength = text.Length;
+    text = MESSAGE(L"OK");
+    ++text.MaximumLength;
+    check("odd-capacity", service, 3, params);
+    text.Length = text.MaximumLength = 0;
+    text.Buffer = NULL;
+    check("empty-header", service, 3, params);
+    text = MESSAGE(english);
     check_count("short-count", service, 3, 3, params);
     check_count("long-count", service, 5, 3, params);
     text = MESSAGE(L"Error code: 712-345678-910.");

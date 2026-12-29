@@ -185,6 +185,15 @@ bash tests/runtime/service-notification-checks.sh "$RT" "$SRC" "$OBJ"
 It checks English and Chinese messages on ARM64 and, with MinGW, AMD64. Expected results are `match`, `different`, `none` or `ambiguous`.
 Missing or invalid expectations and disabled tracing produce no comparison. Invalid buffers must not be read. Every call must return `STATUS_NOT_IMPLEMENTED` and leave the response unchanged.
 
+With `0275`, set `FINEWINE_SERVICE_LAYOUT=1` in addition to the valid
+`FINEWINE_SERVICE_CODE` and `trace+servicenotify` settings to **replace**
+comparison with a header-only report. Only the four-slot service shape
+with mask 3 qualifies. An accessible slot-zero `UNICODE_STRING` yields
+`Length` and `MaximumLength` in bytes and whether `Buffer` is null, not its
+address. Unreadable or absent headers are reported separately. The layout
+mode does not read the title or message, so it cannot identify any text or
+establish that a specific error was displayed.
+
 ### Driver I/O traces
 
 [The driver suite](../tests/runtime/driver-checks.sh) sets its own `WINEDEBUG` and defaults to quiet. Pass `--trace-driver-io` alone or with `--trace-wdf`. Unlike the app, it needs no `--trace` prefix.

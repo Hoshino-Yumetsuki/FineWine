@@ -630,6 +630,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | [`0272`](runtime/0272-ntdll-mapped-parent-sharing.patch) | ntdll: avoid sharing conflicts on intermediate path components | FineWine |
 | [`0273`](runtime/0273-ntoskrnl-buffered-control-requests.patch) | ntoskrnl: own kernel-built buffered control requests through final completion | FineWine |
 | `0274` | winegstreamer: opt in to system-memory video output for Unreal Engine | winevideo, adapted for FineWine |
+| `0275` | ntdll: inspect service notification header sizes without reading text on request | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -1670,6 +1671,11 @@ input-method ones:
 - `0274-winegstreamer-opt-in-unreal-engine-system-memory-video.patch`: with
   `FINEWINE_UNREAL_ENGINE_VIDEOS=1`, use system-memory samples for Unreal Engine's Electra
   player. See [note 66](../docs/project-information/66-unreal-engine-videos.md).
+- `0275-ntdll-service-notification-layout.patch`: opt into the first parameter's
+  counted header instead of the `0251` code comparison. Never follow a caption
+  or text buffer in this mode, including when the length exceeds capacity.
+  The [service notification checks](../scripts/README.md#service-notification-checks)
+  also verify the original stub result and untouched response.
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:

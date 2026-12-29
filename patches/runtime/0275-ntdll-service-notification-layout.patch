@@ -1,0 +1,86 @@
+Subject: [PATCH] ntdll: Inspect the first service notification header on request.
+
+When explicitly selected, report the counted header instead of inspecting
+text. Distinguish invalid vectors, missing headers and null buffers without
+printing addresses or inspecting the caption. Neither mode implements UI
+or supplies a response. Keep the same service, shape and expected-code gates.
+
+Tests: tests/runtime/service-notification-checks.sh.
+
+FineWine.
+---
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -5000,18 +5000,26 @@
+     return !*code;
+ }
+ 
+-static const char *compare_service_notification( void **params, const char *expected )
++/* Require the complete parameter vector, but follow only slot zero. Never
++ * make up a length or a Buffer state when the counted header is missing. */
++static const char *snapshot_service_notification_header( void **params, UNICODE_STRING *message )
+ {
++    void *args[4];
++
++    if (!params) return "array=null";
++    if (!virtual_snapshot_user_buffer( params, args, sizeof(args) )) return "array=unreadable";
++    if (!args[0]) return "slot0=null";
++    if (!virtual_snapshot_user_buffer( args[0], message, sizeof(*message) )) return "slot0=non-null header=unreadable";
++    return NULL;
++}
++
++static const char *compare_service_notification( UNICODE_STRING message, const char *expected )
++{
+     unsigned int i, j, n, start, digits, fields, expected_len = strlen( expected );
+     BOOL valid;
+     const char *result = NULL;
+-    UNICODE_STRING message;
+     WCHAR text[1024];
+-    void *args[4];
+ 
+-    if (!virtual_snapshot_user_buffer( params, args, sizeof(args) ) ||
+-        !virtual_snapshot_user_buffer( args[0], &message, sizeof(message) ))
+-        return "unreadable";
+     if (message.Length % sizeof(WCHAR)) return "odd-length";
+     if (message.Length > message.MaximumLength) return message.MaximumLength ? "over-capacity" : "no-capacity";
+     if (message.Length > sizeof(text)) return "oversized";
+@@ -5061,13 +5069,36 @@
+                                   ULONG params_mask, void **params,
+                                   HARDERROR_RESPONSE_OPTION option, HARDERROR_RESPONSE *response )
+ {
+-    if (TRACE_ON(servicenotify) && count == 4 && params_mask == 3 &&
++    if (TRACE_ON(servicenotify) &&
+         (status == STATUS_SERVICE_NOTIFICATION || status == (STATUS_SERVICE_NOTIFICATION | 0x10000000)))
+     {
+         const char *expected = getenv( "FINEWINE_SERVICE_CODE" );
+ 
+         if (valid_notification_code( expected ))
+-            TRACE_(servicenotify)( "Service notification code: %s.\n", compare_service_notification( params, expected ) );
++        {
++            const char *value = getenv( "FINEWINE_SERVICE_LAYOUT" );
++            BOOL layout = value && !strcmp( value, "1" );
++
++            if (count == 4 && params_mask == 3)
++            {
++                UNICODE_STRING message;
++                const char *error = snapshot_service_notification_header( params, &message );
++
++                /* Layout replaces comparison: report byte counts verbatim, even
++                 * for malformed headers. Never inspect the caption or text. */
++                if (!layout)
++                    TRACE_(servicenotify)( "Service notification code: %s.\n",
++                                           error ? "unreadable" : compare_service_notification( message, expected ) );
++                else if (error)
++                    TRACE_(servicenotify)( "Service notification layout: %s.\n", error );
++                else
++                    TRACE_(servicenotify)( "Service notification layout: slot0=non-null length=%u maximum=%u buffer=%s.\n",
++                                           (unsigned int)message.Length, (unsigned int)message.MaximumLength,
++                                           message.Buffer ? "non-null" : "null" );
++            }
++            /* The generic stub logs addresses, even for a rejected vector. */
++            if (layout) return STATUS_NOT_IMPLEMENTED;
++        }
+     }
+ 
+     FIXME( "%#08x %u %#x %p %u %p: stub\n", status, count, params_mask, params, option, response );

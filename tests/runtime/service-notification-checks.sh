@@ -81,16 +81,40 @@ check_output() {
     /usr/bin/perl -we '
         use strict;
         my $mode = shift;
-        my $enabled = $mode eq "match" || $mode eq "different";
+        my $layout = $mode eq "layout";
+        my $enabled = $layout || $mode =~ /\A(?:match|different|layout-off|layout-invalid)\z/;
+        my $code = $mode eq "different" ? "different" : "match";
+        # Independent UTF-16 byte counts, not character counts or inferred terminators.
+        sub header {
+            my ($length, $maximum, $buffer) = @_;
+            $maximum //= $length;
+            $buffer //= "non-null";
+            return "slot0=non-null length=$length maximum=$maximum buffer=$buffer";
+        }
+        my $english = header(122);
         my @cases = (
-            ["english", $mode], ["chinese", $mode], ["wrong-status"], ["wrong-mask"],
-            (map { [$_, "unreadable"] } qw(null-array unreadable-array null-header unreadable-header
-                                            null-text unreadable-text unreadable-tail)),
-            ["odd-length", "odd-length"], ["length-over-max", "over-capacity"],
-            ["long-text", "oversized"], ["no-code", "none"], ["ambiguous", "ambiguous"],
-            ["no-capacity", "no-capacity"], ["short-count"], ["long-count"],
-            ["digit-prefix", "different"], ["digit-suffix", "different"],
-            ["embedded-nul", "none"], ["past-length", "none"]
+            ["english", $code, $english], ["unreadable-caption", $code, $english],
+            ["spare-capacity", $code, header(122, 124)], ["chinese", $code, header(64)],
+            ["wrong-status"], ["wrong-mask"],
+            ["null-array", "unreadable", "array=null"],
+            ["unreadable-array", "unreadable", "array=unreadable"],
+            ["partial-array", "unreadable", "array=unreadable"],
+            ["null-header", "unreadable", "slot0=null"],
+            ["unreadable-header", "unreadable", "slot0=non-null header=unreadable"],
+            ["partial-header", "unreadable", "slot0=non-null header=unreadable"],
+            ["bounded-header", $code, $english],
+            ["null-text", "unreadable", header(122, 122, "null")],
+            ["unreadable-text", "unreadable", $english],
+            ["unreadable-tail", "unreadable", header(124)],
+            ["odd-length", "odd-length", header(121, 122)],
+            ["length-over-max", "over-capacity", header(122, 120)],
+            ["long-text", "oversized", header(65534)],
+            ["no-code", "none", header(88)], ["ambiguous", "ambiguous", header(106)],
+            ["no-capacity", "no-capacity", header(122, 0)],
+            ["odd-capacity", "none", header(4, 5)], ["empty-header", "none", header(0, 0, "null")],
+            ["short-count"], ["long-count"],
+            ["digit-prefix", "different", header(54)], ["digit-suffix", "different", header(54)],
+            ["embedded-nul", "none", header(94)], ["past-length", "none", header(40, 122)]
         );
         sub line {
             my $s = <STDIN> // "";
@@ -99,11 +123,12 @@ check_output() {
         }
         my $n = 0;
         for my $case (@cases) {
-            my ($name, $want) = @$case;
+            my ($name, $want, $summary) = @$case;
             my $marker = sprintf "%02d %s", ++$n, $name;
             die "unexpected output or missing marker before $marker\n" unless line() eq $marker;
             next unless $enabled && defined $want;
-            my $msg = "trace:servicenotify:NtRaiseHardError Service notification code: $want.";
+            $want = $layout ? "layout: $summary" : "code: $want";
+            my $msg = "trace:servicenotify:NtRaiseHardError Service notification $want.";
             die "$marker: expected $want\n" unless line() =~ /\A *[0-9]+\.[0-9]{3}:[0-9a-f]{4,}:[0-9a-f]{4,}:\Q$msg\E\z/;
         }
         die "unexpected output or missing summary\n" unless line() eq "$n calls, 0 failures" && !defined(<STDIN>);
@@ -130,5 +155,12 @@ for arch in "${archs[@]}"; do
     probe "$arch" bad-prefix "$trace" FINEWINE_SERVICE_CODE=x12-345678-910
     probe "$arch" bad-suffix "$trace" FINEWINE_SERVICE_CODE=12-345678-910x
     probe "$arch" trace-off  -all    FINEWINE_SERVICE_CODE=12-345678-910
+    # Only an exact 1 opts into header-only output, still behind both original gates.
+    probe "$arch" layout         "$trace" FINEWINE_SERVICE_LAYOUT=1  FINEWINE_SERVICE_CODE=12-345678-910
+    probe "$arch" layout-off     "$trace" FINEWINE_SERVICE_LAYOUT=0  FINEWINE_SERVICE_CODE=12-345678-910
+    probe "$arch" layout-invalid "$trace" FINEWINE_SERVICE_LAYOUT=1x FINEWINE_SERVICE_CODE=12-345678-910
+    probe "$arch" layout-alone   "$trace" FINEWINE_SERVICE_LAYOUT=1
+    probe "$arch" layout-bad     "$trace" FINEWINE_SERVICE_LAYOUT=1  FINEWINE_SERVICE_CODE=12-34567x-910
+    probe "$arch" layout-silent  -all    FINEWINE_SERVICE_LAYOUT=1  FINEWINE_SERVICE_CODE=12-345678-910
     printf 'service-notification: %s passed\n' "$arch"
 done
