@@ -1,0 +1,292 @@
+Subject: [PATCH] ntoskrnl: Own the system buffer of kernel-built buffered IOCTLs.
+
+IoBuildDeviceIoControlRequest needs one temporary buffer large enough for
+both input and output. Keep its ownership and the original output bounds
+in private IRP metadata. Copy the result after completion routines finish,
+before publishing the IOSB and signaling the event. Free the allocation
+on final completion, explicit discard or reuse. Leave server-dispatched
+requests on their existing shared-buffer path.
+
+Test: tests/runtime/driver-buffered-ioctl.c.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 1f26bde..eb702e3 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1295,17 +1295,18 @@ static NTSTATUS dispatch_flush( struct dispatch_context *context )
+     return dispatch_irp( device, irp, context );
+ }
+ 
++static IRP *build_ioctl_irp( ULONG code, DEVICE_OBJECT *device, void *in_buff, ULONG in_len,
++                             void *out_buff, ULONG out_len, BOOLEAN internal );
++
+ /* process an ioctl request for a given device */
+ static NTSTATUS dispatch_ioctl( struct dispatch_context *context )
+ {
+     IO_STACK_LOCATION *irpsp;
+     IRP *irp;
+     void *out_buff = NULL;
+-    void *to_free = NULL;
+     DEVICE_OBJECT *device;
+     FILE_OBJECT *file = wine_server_get_ptr( context->params.ioctl.file );
+     ULONG out_size = context->params.ioctl.out_size;
+-    NTSTATUS status;
+ 
+     if (!file) return STATUS_INVALID_HANDLE;
+ 
+@@ -1327,18 +1328,20 @@ static NTSTATUS dispatch_ioctl( struct dispatch_context *context )
+         {
+             if (!(out_buff = HeapAlloc( GetProcessHeap(), 0, out_size ))) return STATUS_NO_MEMORY;
+             memcpy( out_buff, context->in_buff, context->in_size );
+-            to_free = context->in_buff;
++            HeapFree( GetProcessHeap(), 0, context->in_buff );
+             context->in_buff = out_buff;
+         }
+         else
+             out_buff = context->in_buff;
+     }
+ 
+-    irp = IoBuildDeviceIoControlRequest( context->params.ioctl.code, device, context->in_buff,
+-                                         context->in_size, out_buff, out_size, FALSE, NULL, NULL );
++    /* The server path already has a shared system buffer for METHOD_BUFFERED.
++     * Keep it owned by the pump until the IRP is successfully constructed. */
++    irp = build_ioctl_irp( context->params.ioctl.code, device, context->in_buff, context->in_size,
++                           out_buff, out_size, FALSE );
+     if (!irp)
+     {
+-        HeapFree( GetProcessHeap(), 0, out_buff );
++        if (out_buff != context->in_buff) HeapFree( GetProcessHeap(), 0, out_buff );
+         return STATUS_NO_MEMORY;
+     }
+ 
+@@ -1354,10 +1357,7 @@ static NTSTATUS dispatch_ioctl( struct dispatch_context *context )
+     context->in_buff = NULL;
+ 
+     irp->Flags |= IRP_DEALLOCATE_BUFFER;  /* deallocate in_buff */
+-    status = dispatch_irp( device, irp, context );
+-
+-    HeapFree( GetProcessHeap(), 0, to_free );
+-    return status;
++    return dispatch_irp( device, irp, context );
+ }
+ 
+ /* File and volume queries share the buffered IRP transport, not their classes. */
+@@ -2237,6 +2237,9 @@ struct irp_metadata
+     IRP *irp;
+     GUID activity;
+     BOOLEAN has_activity, wake;
++    /* Only kernel-built buffered IOCTLs own a private system buffer. */
++    void *ioctl_buffer, *ioctl_output;
++    ULONG ioctl_size;
+ };
+ 
+ C_ASSERT( !(sizeof(IRP) % __alignof__(struct irp_metadata)) );
+@@ -2278,19 +2281,22 @@ static void register_irp( IRP *irp, struct irp_metadata *data )
+     struct irp_bucket *bucket = lock_irp_bucket( irp );
+ 
+     data->irp = irp;
++    data->ioctl_buffer = NULL;
+     data->has_activity = data->wake = FALSE;
+     data->next = bucket->first;
+     bucket->first = data;
+     unlock_irp_bucket( bucket );
+ }
+ 
+-static void unregister_irp( IRP *irp )
++static struct irp_metadata *unregister_irp( IRP *irp )
+ {
+     struct irp_bucket *bucket = lock_irp_bucket( irp );
+     struct irp_metadata **slot = find_irp_metadata( bucket, irp );
++    struct irp_metadata *data = *slot;
+ 
+-    if (*slot) *slot = (*slot)->next;
++    if (data) *slot = data->next;
+     unlock_irp_bucket( bucket );
++    return data;
+ }
+ 
+ /***********************************************************************
+@@ -2393,9 +2399,16 @@ void WINAPI IoInitializeIrp( IRP *irp, USHORT size, CCHAR stack_size )
+ {
+     struct irp_bucket *bucket = lock_irp_bucket( irp );
+     struct irp_metadata *data = *find_irp_metadata( bucket, irp );
++    void *buffer = NULL;
+ 
+-    if (data) data->has_activity = data->wake = FALSE;
++    if (data)
++    {
++        data->has_activity = data->wake = FALSE;
++        buffer = data->ioctl_buffer;
++        data->ioctl_buffer = NULL;
++    }
+     unlock_irp_bucket( bucket );
++    if (buffer) HeapFree( GetProcessHeap(), 0, buffer );
+     initialize_irp( irp, size, stack_size );
+ }
+ 
+@@ -2467,15 +2480,11 @@ PIRP WINAPI IoAllocateIrp( CCHAR stack_size, BOOLEAN charge_quota )
+ }
+ 
+ 
+-/***********************************************************************
+- *           IoFreeIrp  (NTOSKRNL.EXE.@)
+- */
+-void WINAPI IoFreeIrp( IRP *irp )
++static void free_irp( IRP *irp, struct irp_metadata *data )
+ {
+     MDL *mdl;
+ 
+-    TRACE( "%p\n", irp );
+-
++    if (data && data->ioctl_buffer) HeapFree( GetProcessHeap(), 0, data->ioctl_buffer );
+     mdl = irp->MdlAddress;
+     while (mdl)
+     {
+@@ -2484,10 +2493,19 @@ void WINAPI IoFreeIrp( IRP *irp )
+         mdl = next;
+     }
+ 
+-    unregister_irp( irp );
+     ExFreePool( irp );
+ }
+ 
++/***********************************************************************
++ *           IoFreeIrp  (NTOSKRNL.EXE.@)
++ */
++void WINAPI IoFreeIrp( IRP *irp )
++{
++    TRACE( "%p\n", irp );
++
++    free_irp( irp, unregister_irp( irp ) );
++}
++
+ 
+ /***********************************************************************
+  *           IoAllocateErrorLogEntry  (NTOSKRNL.EXE.@)
+@@ -2781,22 +2799,13 @@ DEVICE_OBJECT * WINAPI IoGetDeviceAttachmentBaseRef( DEVICE_OBJECT *device )
+     return device;
+ }
+ 
+-/***********************************************************************
+- *           IoBuildDeviceIoControlRequest  (NTOSKRNL.EXE.@)
+- */
+-PIRP WINAPI IoBuildDeviceIoControlRequest( ULONG code, PDEVICE_OBJECT device,
+-                                           PVOID in_buff, ULONG in_len,
+-                                           PVOID out_buff, ULONG out_len,
+-                                           BOOLEAN internal, PKEVENT event,
+-                                           PIO_STATUS_BLOCK iosb )
++static IRP *build_ioctl_irp( ULONG code, DEVICE_OBJECT *device, void *in_buff, ULONG in_len,
++                             void *out_buff, ULONG out_len, BOOLEAN internal )
+ {
+-    PIRP irp;
+-    PIO_STACK_LOCATION irpsp;
++    IRP *irp;
++    IO_STACK_LOCATION *irpsp;
+     MDL *mdl;
+ 
+-    TRACE( "%lx, %p, %p, %lu, %p, %lu, %u, %p, %p\n",
+-           code, device, in_buff, in_len, out_buff, out_len, internal, event, iosb );
+-
+     if (device == NULL)
+         return NULL;
+ 
+@@ -2836,11 +2845,57 @@ PIRP WINAPI IoBuildDeviceIoControlRequest( ULONG code, PDEVICE_OBJECT device,
+         break;
+     }
+ 
+-    irp->RequestorMode = KernelMode;
+     irp->UserBuffer = out_buff;
++    irp->Tail.Overlay.Thread = (PETHREAD)KeGetCurrentThread();
++    return irp;
++}
++
++/***********************************************************************
++ *           IoBuildDeviceIoControlRequest  (NTOSKRNL.EXE.@)
++ */
++PIRP WINAPI IoBuildDeviceIoControlRequest( ULONG code, PDEVICE_OBJECT device,
++                                           PVOID in_buff, ULONG in_len,
++                                           PVOID out_buff, ULONG out_len,
++                                           BOOLEAN internal, PKEVENT event,
++                                           PIO_STATUS_BLOCK iosb )
++{
++    ULONG size = max( in_len, out_len );
++    struct irp_metadata *data;
++    struct irp_bucket *bucket;
++    void *buffer;
++    IRP *irp;
++
++    TRACE( "%lx, %p, %p, %lu, %p, %lu, %u, %p, %p\n",
++           code, device, in_buff, in_len, out_buff, out_len, internal, event, iosb );
++
++    if (!(irp = build_ioctl_irp( code, device, in_buff, in_len, out_buff, out_len, internal ))) return NULL;
++
++    if ((code & 3) == METHOD_BUFFERED && !size) irp->AssociatedIrp.SystemBuffer = NULL;
++    if ((code & 3) == METHOD_BUFFERED && size)
++    {
++        if ((in_len && !in_buff) || (out_len && !out_buff) ||
++            !(buffer = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, size )))
++        {
++            IoFreeIrp( irp );
++            return NULL;
++        }
++        if (in_len) memcpy( buffer, in_buff, in_len );
++        irp->AssociatedIrp.SystemBuffer = buffer;
++        irp->Flags |= IRP_BUFFERED_IO | IRP_DEALLOCATE_BUFFER;
++        if (out_len) irp->Flags |= IRP_INPUT_OPERATION;
++
++        /* Stack parameters may change during forwarding. Save the allocation
++         * and the caller's output range independently of the public IRP. */
++        bucket = lock_irp_bucket( irp );
++        data = *find_irp_metadata( bucket, irp );
++        data->ioctl_buffer = buffer;
++        data->ioctl_output = out_buff;
++        data->ioctl_size = out_len;
++        unlock_irp_bucket( bucket );
++    }
++    irp->RequestorMode = KernelMode;
+     irp->UserIosb = iosb;
+     irp->UserEvent = event;
+-    irp->Tail.Overlay.Thread = (PETHREAD)KeGetCurrentThread();
+     return irp;
+ }
+ 
+@@ -4161,6 +4216,7 @@ NTSTATUS WINAPI IoSetCompletionRoutineEx( DEVICE_OBJECT *owner, IRP *irp, PIO_CO
+  */
+ VOID WINAPI IoCompleteRequest( IRP *irp, UCHAR priority_boost )
+ {
++    struct irp_metadata *data;
+     IO_STACK_LOCATION *irpsp;
+     PIO_COMPLETION_ROUTINE routine;
+     NTSTATUS status;
+@@ -4192,12 +4248,27 @@ VOID WINAPI IoCompleteRequest( IRP *irp, UCHAR priority_boost )
+         else propagate_pending( irp );
+     }
+ 
+-    if (irp->Flags & IRP_DEALLOCATE_BUFFER)
++    /* Detach only after the last completion routine has released the IRP.
++     * A retained IRP can resume here on a different thread. */
++    data = unregister_irp( irp );
++    if (data && data->ioctl_buffer)
++    {
++        if (!NT_ERROR(irp->IoStatus.Status) && irp->IoStatus.Information)
++        {
++            if (irp->IoStatus.Information > data->ioctl_size)
++            {
++                irp->IoStatus.Status = STATUS_INVALID_BUFFER_SIZE;
++                irp->IoStatus.Information = 0;
++            }
++            else memcpy( data->ioctl_output, data->ioctl_buffer, irp->IoStatus.Information );
++        }
++    }
++    else if (irp->Flags & IRP_DEALLOCATE_BUFFER)
+         HeapFree( GetProcessHeap(), 0, irp->AssociatedIrp.SystemBuffer );
+     if (irp->UserIosb) *irp->UserIosb = irp->IoStatus;
+     if (irp->UserEvent) KeSetEvent( irp->UserEvent, IO_NO_INCREMENT, FALSE );
+ 
+-    IoFreeIrp( irp );
++    free_irp( irp, data );
+ }
+ 
+ 

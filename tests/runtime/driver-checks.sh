@@ -70,7 +70,7 @@ driver() {
 }
 install_driver() {
     local service=$1 image=$2 dir=system32; shift 2
-    case "$image" in OrchardI386|OrchardPointer32|OrchardExtension32|OrchardScheduler32|OrchardPartialMdl32|OrchardCompletion32|OrchardMetadata32|OrchardPushlock32|OrchardBugcheck32|OrchardAudit32|OrchardInterfaces32|OrchardStart32|OrchardRegister32|OrchardNested32|OrchardQuery32|OrchardProcess32|OrchardWdf*32) dir=syswow64 ;; esac
+    case "$image" in OrchardI386|OrchardPointer32|OrchardExtension32|OrchardScheduler32|OrchardPartialMdl32|OrchardCompletion32|OrchardBuffered32|OrchardMetadata32|OrchardPushlock32|OrchardBugcheck32|OrchardAudit32|OrchardInterfaces32|OrchardStart32|OrchardRegister32|OrchardNested32|OrchardQuery32|OrchardProcess32|OrchardWdf*32) dir=syswow64 ;; esac
     cp "$work/$image.sys" "$WINEPREFIX/drive_c/windows/$dir/drivers/$image.sys"
     wine sc create "$service" type= kernel start= demand binPath= "C:\\windows\\$dir\\drivers\\$image.sys" "$@"
 }
@@ -225,6 +225,9 @@ if [ -x "$x64" ] && [ -f "$rt/lib/wine/aarch64-windows/xtajit64.dll.winestub" ];
             -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardCompletion64.sys" \
             "$here/driver-completion.c" -lntoskrnl & jobs+=($!)
         "$x64" -O2 -isystem "$ddk" -nostdlib \
+            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardBuffered64.sys" \
+            "$here/driver-buffered-ioctl.c" -lntoskrnl & jobs+=($!)
+        "$x64" -O2 -isystem "$ddk" -nostdlib \
             -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardMetadata64.sys" \
             "$here/driver-metadata.c" -lntoskrnl & jobs+=($!)
         "$x64" -O2 -isystem "$ddk" -nostdlib \
@@ -276,6 +279,7 @@ for arch in "${wdf_archs[@]}"; do
     driver "$arch" "OrchardScheduler$suffix" "$here/driver-scheduler.c" -lhal & jobs+=($!)
     driver "$arch" "OrchardPartialMdl$suffix" "$here/driver-mdl.c" & jobs+=($!)
     driver "$arch" "OrchardCompletion$suffix" "$here/driver-completion.c" & jobs+=($!)
+    driver "$arch" "OrchardBuffered$suffix" "$here/driver-buffered-ioctl.c" & jobs+=($!)
     driver "$arch" "OrchardMetadata$suffix" "$here/driver-metadata.c" & jobs+=($!)
     driver "$arch" "OrchardPushlock$suffix" "$here/driver-pushlock.c" & jobs+=($!)
     driver "$arch" "OrchardBugcheck$suffix" "$here/driver-bugcheck.c" & jobs+=($!)
@@ -400,7 +404,7 @@ wine "$work/interface-nodes.exe"
 # next driver with the same name. Each extension image races eight allocators.
 for suffix in '' 32 64; do
     [ -f "$work/OrchardExtension$suffix.sys" ] || continue
-    for fixture in Extension Scheduler PartialMdl Completion Metadata Pushlock Bugcheck Audit Interfaces; do
+    for fixture in Extension Scheduler PartialMdl Completion Buffered Metadata Pushlock Bugcheck Audit Interfaces; do
         image="Orchard$fixture$suffix"
         service="FineWine$fixture"
         install_driver "$service" "$image" group= OrchardMixed
