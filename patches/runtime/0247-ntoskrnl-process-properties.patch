@@ -1,0 +1,103 @@
+Subject: [PATCH] ntoskrnl: Query the WOW64 PEB and debug port by process object.
+
+The initial handle may lack query access, the PEB may not yet be
+registered, and a debugger can attach or detach. Query the referenced
+process on demand and preserve both pointer-sized results. Leave the
+IoIs32bitProcess fast path alone.
+
+Implement the debug port stub in place. Append the native ARM64 WOW64
+export to preserve ordinals; x86_64 already covers ARM64EC.
+
+Reference: wine-dwproton 635747b5530baa512d47221d31184854b619faa8.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index f913f89..c3aac4d 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -7285,14 +7285,45 @@ NTSTATUS WINAPI DbgQueryDebugFilterState(ULONG component, ULONG level)
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
++/* Query the referenced object, not its PID. The PEB may not have been
++ * registered at object creation, and a debugger can attach or detach. */
++static void *query_process_pointer( PEPROCESS process, PROCESSINFOCLASS info_class )
++{
++    ULONG_PTR value;
++    NTSTATUS status;
++    HANDLE handle;
++
++    if (!process) return NULL;
++    status = ObOpenObjectByPointer( process, OBJ_KERNEL_HANDLE, NULL, PROCESS_QUERY_LIMITED_INFORMATION,
++                                    PsProcessType, KernelMode, &handle );
++    if (!status)
++    {
++        status = NtQueryInformationProcess( handle, info_class, &value, sizeof(value), NULL );
++        NtClose( handle );
++        if (!status) return (void *)value;
++    }
++    WARN( "Failed to query process %p, class %u, status %#lx.\n", process, info_class, status );
++    return NULL;
++}
++
++/*********************************************************************
++ *           PsGetProcessDebugPort    (NTOSKRNL.@)
++ */
++PVOID WINAPI PsGetProcessDebugPort( PEPROCESS process )
++{
++    /* Wine returns a pointer-sized indicator, not a debug object handle. */
++    return query_process_pointer( process, ProcessDebugPort );
++}
++
++#ifdef _WIN64
+ /*********************************************************************
+  *           PsGetProcessWow64Process    (NTOSKRNL.@)
+  */
+-PVOID WINAPI PsGetProcessWow64Process(PEPROCESS process)
++PVOID WINAPI PsGetProcessWow64Process( PEPROCESS process )
+ {
+-    FIXME("stub: %p\n", process);
+-    return NULL;
++    return query_process_pointer( process, ProcessWow64Information );
+ }
++#endif
+ 
+ /*********************************************************************
+  *           MmCopyMemory    (NTOSKRNL.@)
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index ea7e3a4..6ec3152 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -941,7 +941,7 @@
+ @ stub PsGetJobSessionId
+ @ stub PsGetJobUIRestrictionsClass
+ @ stdcall PsGetProcessCreateTimeQuadPart(ptr)
+-@ stub PsGetProcessDebugPort
++@ stdcall PsGetProcessDebugPort(ptr)
+ @ stub PsGetProcessExitProcessCalled
+ @ stdcall PsGetProcessExitStatus(ptr)
+ @ stub PsGetProcessExitTime
+@@ -1759,3 +1759,4 @@
+ @ stdcall PoSetSystemWake(ptr)
+ @ stdcall IoWMIDeviceObjectToProviderId(ptr)
+ @ stdcall IoUnregisterPlugPlayNotificationEx(ptr)
++@ stdcall -arch=arm64 PsGetProcessWow64Process(ptr)
+diff --git a/include/ddk/ntddk.h b/include/ddk/ntddk.h
+index 8d25dbb..016892c 100644
+--- a/include/ddk/ntddk.h
++++ b/include/ddk/ntddk.h
+@@ -321,11 +321,15 @@ PEPROCESS WINAPI PsGetCurrentThreadProcess(void);
+ HANDLE    WINAPI PsGetCurrentThreadProcessId(void);
+ PVOID     WINAPI PsGetCurrentThreadTeb(void);
+ LONGLONG  WINAPI PsGetProcessCreateTimeQuadPart(PEPROCESS);
++PVOID     WINAPI PsGetProcessDebugPort(PEPROCESS);
+ HANDLE    WINAPI PsGetProcessId(PEPROCESS);
+ const char * WINAPI PsGetProcessImageFileName(PEPROCESS);
+ PEB *     WINAPI PsGetProcessPeb(PEPROCESS);
+ void *    WINAPI PsGetProcessSectionBaseAddress(PEPROCESS);
+ ULONG     WINAPI PsGetProcessSessionId(PEPROCESS);
++#ifdef _WIN64
++PVOID     WINAPI PsGetProcessWow64Process(PEPROCESS);
++#endif
+ HANDLE    WINAPI PsGetThreadId(PETHREAD);
+ PEPROCESS WINAPI PsGetThreadProcess(PETHREAD);
+ HANDLE    WINAPI PsGetThreadProcessId(PETHREAD);

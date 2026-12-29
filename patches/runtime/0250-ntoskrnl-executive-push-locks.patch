@@ -1,0 +1,185 @@
+Subject: [PATCH] ntoskrnl: Implement ordinary executive push locks with SRW locks.
+
+Keep one in-place, zero-initializable lock per caller slot. Use ntdll's
+reader/writer waits, wakeups and try operations in the driver host. Leave
+APC state to the caller's critical region. Support the public WDM default
+flags (zero); other bits do not change locking or model priority boosts.
+This does not implement private Exf* helpers or native inline lock words.
+
+Expose the WDM type and convenience macros. Append the seven exports after
+0247 without renumbering existing entries. On i386 the six *Ex functions
+are fastcall; initialization is stdcall.
+
+Reference: Microsoft WDK wdm.h (10.0.26100.0), ExInitializePushLock and
+ExAcquirePushLockShared. Regression: tests/runtime/driver-pushlock.c.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 6ec3152..a31858b 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1760,3 +1760,10 @@
+ @ stdcall IoWMIDeviceObjectToProviderId(ptr)
+ @ stdcall IoUnregisterPlugPlayNotificationEx(ptr)
+ @ stdcall -arch=arm64 PsGetProcessWow64Process(ptr)
++@ stdcall ExInitializePushLock(ptr)
++@ stdcall -fastcall ExAcquirePushLockExclusiveEx(ptr long)
++@ stdcall -fastcall ExAcquirePushLockSharedEx(ptr long)
++@ stdcall -fastcall ExTryAcquirePushLockExclusiveEx(ptr long)
++@ stdcall -fastcall ExTryAcquirePushLockSharedEx(ptr long)
++@ stdcall -fastcall ExReleasePushLockExclusiveEx(ptr long)
++@ stdcall -fastcall ExReleasePushLockSharedEx(ptr long)
+diff --git a/dlls/ntoskrnl.exe/sync.c b/dlls/ntoskrnl.exe/sync.c
+index bac0726..8091490 100644
+--- a/dlls/ntoskrnl.exe/sync.c
++++ b/dlls/ntoskrnl.exe/sync.c
+@@ -1274,6 +1274,80 @@ void WINAPI ExReleaseFastMutex( FAST_MUTEX *mutex )
+ 
+ #endif /* __i386__ */
+ 
++/* Ordinary WDM push locks are opaque, nonrecursive and zero-initializable.
++ * Keep the SRW lock in the caller's pointer-sized slot. The caller manages
++ * its critical region; this is not the private Exf* wait-block protocol. */
++C_ASSERT( sizeof(EX_PUSH_LOCK) == sizeof(RTL_SRWLOCK) );
++
++static RTL_SRWLOCK *push_lock_srw( EX_PUSH_LOCK *lock, ULONG flags )
++{
++    /* The public WDM macros pass EX_DEFAULT_PUSH_LOCK_FLAGS (zero). */
++    if (flags) TRACE( "Ignoring flags %#lx for push lock %p.\n", flags, lock );
++    return (RTL_SRWLOCK *)lock;
++}
++
++/***********************************************************************
++ *           ExInitializePushLock   (NTOSKRNL.EXE.@)
++ */
++void WINAPI ExInitializePushLock( EX_PUSH_LOCK *lock )
++{
++    RtlInitializeSRWLock( (RTL_SRWLOCK *)lock );
++}
++
++/***********************************************************************
++ *           ExAcquirePushLockExclusiveEx   (NTOSKRNL.EXE.@)
++ */
++DEFINE_FASTCALL_WRAPPER( ExAcquirePushLockExclusiveEx, 8 )
++void FASTCALL ExAcquirePushLockExclusiveEx( EX_PUSH_LOCK *lock, ULONG flags )
++{
++    RtlAcquireSRWLockExclusive( push_lock_srw( lock, flags ) );
++}
++
++/***********************************************************************
++ *           ExAcquirePushLockSharedEx   (NTOSKRNL.EXE.@)
++ */
++DEFINE_FASTCALL_WRAPPER( ExAcquirePushLockSharedEx, 8 )
++void FASTCALL ExAcquirePushLockSharedEx( EX_PUSH_LOCK *lock, ULONG flags )
++{
++    RtlAcquireSRWLockShared( push_lock_srw( lock, flags ) );
++}
++
++/***********************************************************************
++ *           ExTryAcquirePushLockExclusiveEx   (NTOSKRNL.EXE.@)
++ */
++DEFINE_FASTCALL_WRAPPER( ExTryAcquirePushLockExclusiveEx, 8 )
++BOOLEAN FASTCALL ExTryAcquirePushLockExclusiveEx( EX_PUSH_LOCK *lock, ULONG flags )
++{
++    return RtlTryAcquireSRWLockExclusive( push_lock_srw( lock, flags ) );
++}
++
++/***********************************************************************
++ *           ExTryAcquirePushLockSharedEx   (NTOSKRNL.EXE.@)
++ */
++DEFINE_FASTCALL_WRAPPER( ExTryAcquirePushLockSharedEx, 8 )
++BOOLEAN FASTCALL ExTryAcquirePushLockSharedEx( EX_PUSH_LOCK *lock, ULONG flags )
++{
++    return RtlTryAcquireSRWLockShared( push_lock_srw( lock, flags ) );
++}
++
++/***********************************************************************
++ *           ExReleasePushLockExclusiveEx   (NTOSKRNL.EXE.@)
++ */
++DEFINE_FASTCALL_WRAPPER( ExReleasePushLockExclusiveEx, 8 )
++void FASTCALL ExReleasePushLockExclusiveEx( EX_PUSH_LOCK *lock, ULONG flags )
++{
++    RtlReleaseSRWLockExclusive( push_lock_srw( lock, flags ) );
++}
++
++/***********************************************************************
++ *           ExReleasePushLockSharedEx   (NTOSKRNL.EXE.@)
++ */
++DEFINE_FASTCALL_WRAPPER( ExReleasePushLockSharedEx, 8 )
++void FASTCALL ExReleasePushLockSharedEx( EX_PUSH_LOCK *lock, ULONG flags )
++{
++    RtlReleaseSRWLockShared( push_lock_srw( lock, flags ) );
++}
++
+ /* Use of the fields of an ERESOURCE structure seems to vary wildly between
+  * Windows versions. The below implementation uses them as follows:
+  *
+diff --git a/include/ddk/ntifs.h b/include/ddk/ntifs.h
+index 1680731..0d7a817 100644
+--- a/include/ddk/ntifs.h
++++ b/include/ddk/ntifs.h
+@@ -49,8 +49,6 @@
+ 
+ #define SYMLINK_FLAG_RELATIVE 0x00000001
+ 
+-typedef struct _EX_PUSH_LOCK EX_PUSH_LOCK, *PEX_PUSH_LOCK;
+-
+ typedef enum _FS_FILTER_SECTION_SYNC_TYPE
+ {
+     SyncTypeOther = 0,
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index 9b9a37a..b4d032c 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -48,6 +48,9 @@
+ typedef LONG KPRIORITY;
+ 
+ typedef ULONG_PTR KSPIN_LOCK, *PKSPIN_LOCK;
++typedef ULONG_PTR EX_PUSH_LOCK, *PEX_PUSH_LOCK;
++
++#define EX_DEFAULT_PUSH_LOCK_FLAGS 0
+ 
+ typedef ULONG_PTR ERESOURCE_THREAD;
+ typedef ERESOURCE_THREAD *PERESOURCE_THREAD;
+@@ -1998,6 +2001,8 @@ NTSTATUS  WINAPI EtwActivityIdControl(ULONG,GUID*);
+ 
+ void    FASTCALL ExAcquireFastMutex(FAST_MUTEX*);
+ void    FASTCALL ExAcquireFastMutexUnsafe(PFAST_MUTEX);
++void    FASTCALL ExAcquirePushLockExclusiveEx(PEX_PUSH_LOCK,ULONG);
++void    FASTCALL ExAcquirePushLockSharedEx(PEX_PUSH_LOCK,ULONG);
+ BOOLEAN   WINAPI ExAcquireResourceExclusiveLite(ERESOURCE*,BOOLEAN);
+ BOOLEAN   WINAPI ExAcquireResourceSharedLite(ERESOURCE*,BOOLEAN);
+ BOOLEAN   WINAPI ExAcquireSharedStarveExclusive(ERESOURCE*,BOOLEAN);
+@@ -2021,6 +2026,7 @@ KPROCESSOR_MODE WINAPI ExGetPreviousMode(void);
+ ULONG     WINAPI ExGetSharedWaiterCount(ERESOURCE*);
+ void      WINAPI ExInitializeNPagedLookasideList(PNPAGED_LOOKASIDE_LIST,PALLOCATE_FUNCTION,PFREE_FUNCTION,ULONG,SIZE_T,ULONG,USHORT);
+ void      WINAPI ExInitializePagedLookasideList(PPAGED_LOOKASIDE_LIST,PALLOCATE_FUNCTION,PFREE_FUNCTION,ULONG,SIZE_T,ULONG,USHORT);
++void      WINAPI ExInitializePushLock(PEX_PUSH_LOCK);
+ NTSTATUS  WINAPI ExInitializeResourceLite(ERESOURCE*);
+ PSLIST_ENTRY WINAPI ExInterlockedFlushSList(PSLIST_HEADER);
+ PSLIST_ENTRY WINAPI ExInterlockedPopEntrySList(PSLIST_HEADER,PKSPIN_LOCK);
+@@ -2032,12 +2038,23 @@ void *    WINAPI ExRegisterCallback(PCALLBACK_OBJECT,PCALLBACK_FUNCTION,void*);
+ void      WINAPI ExQueryTimerResolution(ULONG*,ULONG*,ULONG*);
+ void    FASTCALL ExReleaseFastMutex(FAST_MUTEX*);
+ void    FASTCALL ExReleaseFastMutexUnsafe(PFAST_MUTEX);
++void    FASTCALL ExReleasePushLockExclusiveEx(PEX_PUSH_LOCK,ULONG);
++void    FASTCALL ExReleasePushLockSharedEx(PEX_PUSH_LOCK,ULONG);
+ void      WINAPI ExReleaseResourceForThreadLite(ERESOURCE*,ERESOURCE_THREAD);
+ BOOLEAN   WINAPI ExSetTimer(PEX_TIMER,LONGLONG,LONGLONG,PEXT_SET_PARAMETERS);
+ ULONG     WINAPI ExSetTimerResolution(ULONG,BOOLEAN);
++BOOLEAN FASTCALL ExTryAcquirePushLockExclusiveEx(PEX_PUSH_LOCK,ULONG);
++BOOLEAN FASTCALL ExTryAcquirePushLockSharedEx(PEX_PUSH_LOCK,ULONG);
+ BOOLEAN FASTCALL ExTryToAcquireFastMutex(FAST_MUTEX*);
+ void      WINAPI ExUnregisterCallback(void*);
+ 
++#define ExAcquirePushLockExclusive(lock)    ExAcquirePushLockExclusiveEx((lock), EX_DEFAULT_PUSH_LOCK_FLAGS)
++#define ExAcquirePushLockShared(lock)       ExAcquirePushLockSharedEx((lock), EX_DEFAULT_PUSH_LOCK_FLAGS)
++#define ExTryAcquirePushLockExclusive(lock) ExTryAcquirePushLockExclusiveEx((lock), EX_DEFAULT_PUSH_LOCK_FLAGS)
++#define ExTryAcquirePushLockShared(lock)    ExTryAcquirePushLockSharedEx((lock), EX_DEFAULT_PUSH_LOCK_FLAGS)
++#define ExReleasePushLockExclusive(lock)    ExReleasePushLockExclusiveEx((lock), EX_DEFAULT_PUSH_LOCK_FLAGS)
++#define ExReleasePushLockShared(lock)       ExReleasePushLockSharedEx((lock), EX_DEFAULT_PUSH_LOCK_FLAGS)
++
+ #define PLUGPLAY_REGKEY_DEVICE            1
+ #define PLUGPLAY_REGKEY_DRIVER            2
+ #define PLUGPLAY_REGKEY_CURRENT_HWPROFILE 4

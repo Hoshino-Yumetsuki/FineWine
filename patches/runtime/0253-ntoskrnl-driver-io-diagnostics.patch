@@ -1,0 +1,115 @@
+Subject: [PATCH] ntoskrnl: Trace public request classes without logging buffers.
+
+Use trace+driverio to distinguish a failure to open a device from a request
+which made it into a host. Trace the main and nested pumps in one place;
+keep dispatch returns separate from completion, including asynchronous I/O.
+A conversion failure or locally answered query may not allocate an IRP.
+Record the lookup status for local device and driver object opens separately.
+Do not log object names, addresses, control codes, sizes or buffer contents.
+No requests or statuses are changed.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -38,6 +38,7 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
+ WINE_DECLARE_DEBUG_CHANNEL(driverinit);
++WINE_DECLARE_DEBUG_CHANNEL(driverio);
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
+ 
+ BOOLEAN KdDebuggerEnabled = FALSE;
+@@ -878,6 +879,27 @@
+     return irp->IoStatus.Information;
+ }
+ 
++/* Only public operation classes and NTSTATUS. A completion may run on a
++ * different thread, including before the dispatch routine has returned. */
++static const char *request_class( enum irp_type type )
++{
++    switch (type)
++    {
++    case IRP_CALL_CREATE:     return "create";
++    case IRP_CALL_CLEANUP:    return "cleanup";
++    case IRP_CALL_CLOSE:      return "close";
++    case IRP_CALL_READ:       return "read";
++    case IRP_CALL_WRITE:      return "write";
++    case IRP_CALL_SET_INFO:   return "set-info";
++    case IRP_CALL_FLUSH:      return "flush";
++    case IRP_CALL_IOCTL:      return "control";
++    case IRP_CALL_VOLUME:     return "volume";
++    case IRP_CALL_QUERY_INFO: return "query-info";
++    case IRP_CALL_CANCEL:     return "cancel";
++    default:                  return "other";
++    }
++}
++
+ /* transfer result of IRP back to wineserver */
+ static NTSTATUS WINAPI dispatch_irp_completion( DEVICE_OBJECT *device, IRP *irp, void *context )
+ {
+@@ -896,6 +918,7 @@
+         if (!NT_ERROR(irp->IoStatus.Status)) irp->IoStatus.Status = STATUS_INVALID_BUFFER_SIZE;
+         irp->IoStatus.Information = 0;
+     }
++    TRACE_(driverio)( "Complete %s status %#lx.\n", request_class( irp_data->type ), irp->IoStatus.Status );
+     irp_data->complete = TRUE;
+     if (!irp_data->async)
+     {
+@@ -1447,6 +1470,19 @@
+     dispatch_close,    /* IRP_CALL_CLEANUP */
+     dispatch_query     /* IRP_CALL_QUERY_INFO */
+ };
++
++static NTSTATUS dispatch_request( struct dispatch_context *context )
++{
++    enum irp_type type = context->params.type;
++    NTSTATUS status;
++
++    assert( type != IRP_CALL_NONE && type < ARRAY_SIZE(dispatch_funcs) );
++    if (type == IRP_CALL_FREE) return dispatch_funcs[type]( context );
++    TRACE_(driverio)( "Begin %s.\n", request_class( type ) );
++    status = dispatch_funcs[type]( context );
++    TRACE_(driverio)( "Return %s status %#lx.\n", request_class( type ), status );
++    return status;
++}
+ 
+ /* helper function to update service status */
+ static void set_service_status( struct wine_driver *driver, DWORD state, NTSTATUS error )
+@@ -1956,8 +1992,7 @@
+         status = exchange_request( handles[1], &context, status, DEVICE_REQUEST_NESTED );
+         if (!status)
+         {
+-            assert( context.params.type != IRP_CALL_NONE && context.params.type < ARRAY_SIZE(dispatch_funcs) );
+-            status = dispatch_funcs[context.params.type]( &context );
++            status = dispatch_request( &context );
+             if (!context.in_buff) context.in_size = 4096;
+         }
+         else if (status == STATUS_BUFFER_OVERFLOW)
+@@ -2011,8 +2046,7 @@
+         switch (status)
+         {
+         case STATUS_SUCCESS:
+-            assert( context.params.type != IRP_CALL_NONE && context.params.type < ARRAY_SIZE(dispatch_funcs) );
+-            status = dispatch_funcs[context.params.type]( &context );
++            status = dispatch_request( &context );
+             if (!context.in_buff) context.in_size = 4096;
+             break;
+         case STATUS_BUFFER_OVERFLOW:
+@@ -3602,6 +3636,7 @@
+         name_len = reply->name_len;
+     }
+     SERVER_END_REQ;
++    TRACE_(driverio)( "Local lookup status %#lx.\n", status );
+     if (status) return status;
+ 
+     if (name_len > name->Length || name_len % sizeof(WCHAR)) status = STATUS_OBJECT_NAME_INVALID;
+@@ -5596,6 +5631,7 @@
+     else if (driver->init_thread && driver->init_thread != GetCurrentThreadId()) status = STATUS_DEVICE_BUSY;
+     else ObReferenceObject( *Object = &driver->driver_obj );
+     LeaveCriticalSection( &drivers_cs );
++    TRACE_(driverio)( "Driver lookup status %#lx.\n", status );
+     return status;
+ }
+ 

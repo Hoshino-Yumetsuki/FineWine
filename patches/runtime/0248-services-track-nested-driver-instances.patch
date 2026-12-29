@@ -1,0 +1,180 @@
+Subject: [PATCH] services: Track nested driver status per reporting handle.
+
+A driver loaded by ZwLoadDriver without an SCM process association can be
+running in more than one winedevice process. Keep its SERVICE_STATUS on
+the reporting handle. Publish one complete live report, preferring RUNNING,
+then an outstanding start over a pending stop. Retain the final STOPPED
+result, including failed entry and teardown. On unexpected close or RPC
+rundown use ERROR_PROCESS_ABORTED only if no other live report remains.
+
+Keep raw driverinit reports distinct from state-change notifications. Use
+the existing handle list and database lock; do not infer an instance from
+an open handle, a service name, a PID or a module. Keep SCM-managed starts,
+controls and host accounting on their existing path. This handles nested
+loads, not identification of new loaders racing a managed start of the
+same service. No change to RPC, the driver host or the server protocol.
+
+Regression: tests/runtime/multihost-checks.sh.
+
+FineWine.
+---
+diff --git a/programs/services/rpc.c b/programs/services/rpc.c
+index de623f7..b3d6091 100644
+--- a/programs/services/rpc.c
++++ b/programs/services/rpc.c
+@@ -91,6 +91,7 @@ struct sc_service_handle       /* service handle */
+     BOOL status_notified;
+     struct service_entry *service_entry;
+     struct sc_notify_handle *notify;
++    SERVICE_STATUS instance;  /* nested driver report, zero until the first status */
+ };
+ 
+ struct sc_lock_handle
+@@ -316,6 +317,38 @@ DWORD __cdecl svcctl_OpenSCManagerW(
+     return ERROR_SUCCESS;
+ }
+ 
++/* A service loaded via ZwLoadDriver without an SCM process association can
++ * have a separate instance in each driver host. Only reporting handles count:
++ * a query or a rejected duplicate load must not extend a driver's lifetime.
++ * The caller holds service_lock() throughout selection and publication. */
++static void publish_driver_status(struct service_entry *entry, const SERVICE_STATUS *last)
++{
++    const SERVICE_STATUS *live = NULL;
++    struct sc_service_handle *handle;
++    DWORD old_state = entry->status.dwCurrentState;
++
++    LIST_FOR_EACH_ENTRY(handle, &entry->handles, struct sc_service_handle, entry)
++    {
++        const SERVICE_STATUS *instance = &handle->instance;
++
++        if (!instance->dwCurrentState || instance->dwCurrentState == SERVICE_STOPPED) continue;
++        /* Prefer a real RUNNING report, then an outstanding start over a
++         * pending stop. Never infer RUNNING just because a handle exists. */
++        if (!live || live->dwCurrentState == SERVICE_STOP_PENDING || instance->dwCurrentState == SERVICE_RUNNING)
++            live = instance;
++        if (live->dwCurrentState == SERVICE_RUNNING) break;
++    }
++
++    /* Keep controls, checkpoints and exit codes from the same instance.
++     * When none remain, retain the last STOPPED result, including errors. */
++    entry->status = live ? *live : *last;
++    if (entry->status.dwCurrentState != old_state)
++    {
++        SetEvent(entry->status_changed_event);
++        notify_service_state(entry);
++    }
++}
++
+ static void SC_RPC_HANDLE_destroy(SC_RPC_HANDLE handle)
+ {
+     struct sc_handle *hdr = handle;
+@@ -330,15 +363,30 @@ static void SC_RPC_HANDLE_destroy(SC_RPC_HANDLE handle)
+         case SC_HTYPE_SERVICE:
+         {
+             struct sc_service_handle *service = (struct sc_service_handle *)hdr;
+-            service_lock(service->service_entry);
++            struct service_entry *entry = service->service_entry;
++
++            service_lock(entry);
+             list_remove(&service->entry);
++            /* Both explicit close and RPC rundown come here. Remove this
++             * handle before selecting a survivor or notifying observers.
++             * A reported STOPPED (including failed entry) is already final. */
++            if (!entry->process && service->instance.dwCurrentState &&
++                service->instance.dwCurrentState != SERVICE_STOPPED)
++            {
++                SERVICE_STATUS stopped = {0};
++
++                stopped.dwServiceType = entry->status.dwServiceType;
++                stopped.dwCurrentState = SERVICE_STOPPED;
++                stopped.dwWin32ExitCode = ERROR_PROCESS_ABORTED;
++                publish_driver_status(entry, &stopped);
++            }
+             if (service->notify)
+             {
+                 SetEvent(service->notify->event);
+                 sc_notify_release(service->notify);
+             }
+-            service_unlock(service->service_entry);
+-            release_service(service->service_entry);
++            service_unlock(entry);
++            release_service(entry);
+             free(service);
+             break;
+         }
+@@ -444,7 +492,7 @@ static DWORD create_handle_for_service(struct service_entry *entry, DWORD dwDesi
+ {
+     struct sc_service_handle *service;
+ 
+-    if (!(service = malloc(sizeof(*service))))
++    if (!(service = calloc(1, sizeof(*service))))
+     {
+         release_service(entry);
+         return ERROR_NOT_ENOUGH_SERVER_MEMORY;
+@@ -455,8 +503,6 @@ static DWORD create_handle_for_service(struct service_entry *entry, DWORD dwDesi
+ 
+     service->hdr.type = SC_HTYPE_SERVICE;
+     service->hdr.access = dwDesiredAccess;
+-    service->notify = NULL;
+-    service->status_notified = FALSE;
+     RtlMapGenericMask(&service->hdr.access, &g_svc_generic);
+ 
+     service_lock(entry);
+@@ -928,16 +974,6 @@ DWORD __cdecl svcctl_SetServiceStatus(SC_RPC_HANDLE handle, SERVICE_STATUS *stat
+ 
+     service_lock(service->service_entry);
+ 
+-    /* FIXME: be a bit more discriminant about what parts of the status we set
+-     * and check that fields are valid */
+-    service->service_entry->status.dwCurrentState = status->dwCurrentState;
+-    service->service_entry->status.dwControlsAccepted = status->dwControlsAccepted;
+-    service->service_entry->status.dwWin32ExitCode = status->dwWin32ExitCode;
+-    service->service_entry->status.dwServiceSpecificExitCode = status->dwServiceSpecificExitCode;
+-    service->service_entry->status.dwCheckPoint = status->dwCheckPoint;
+-    service->service_entry->status.dwWaitHint = status->dwWaitHint;
+-    SetEvent(service->service_entry->status_changed_event);
+-
+     process = service->service_entry->process;
+     /* A directly loaded driver can report its status without an SCM process association. */
+     if ((service->service_entry->status.dwServiceType & SERVICE_DRIVER) &&
+@@ -947,9 +983,38 @@ DWORD __cdecl svcctl_SetServiceStatus(SC_RPC_HANDLE handle, SERVICE_STATUS *stat
+                                 debugstr_driver_service(service->service_entry->name),
+                                 status->dwCurrentState == SERVICE_RUNNING ? "RUNNING" :
+                                 status->dwCurrentState == SERVICE_STOP_PENDING ? "STOP_PENDING" : "STOPPED",
+-                                process ? process->process_id : 0, status->dwWin32ExitCode,
++                                process && !service->instance.dwCurrentState ? process->process_id : 0,
++                                status->dwWin32ExitCode,
+                                 status->dwServiceSpecificExitCode);
+ 
++    /* Only start tracking drivers with no SCM process. If the SCM later
++     * starts the same service, a previously tracked handle must not signal
++     * that startup or detach the SCM's process with its own STOPPED. */
++    if ((service->service_entry->status.dwServiceType & SERVICE_DRIVER) &&
++        (!process || service->instance.dwCurrentState))
++    {
++        if (status->dwCurrentState < SERVICE_STOPPED || status->dwCurrentState > SERVICE_PAUSED)
++        {
++            service_unlock(service->service_entry);
++            return ERROR_INVALID_DATA;
++        }
++        service->instance = *status;
++        service->instance.dwServiceType = service->service_entry->status.dwServiceType;
++        if (!process) publish_driver_status(service->service_entry, &service->instance);
++        service_unlock(service->service_entry);
++        return ERROR_SUCCESS;
++    }
++
++    /* FIXME: be a bit more discriminant about what parts of the status we set
++     * and check that fields are valid */
++    service->service_entry->status.dwCurrentState = status->dwCurrentState;
++    service->service_entry->status.dwControlsAccepted = status->dwControlsAccepted;
++    service->service_entry->status.dwWin32ExitCode = status->dwWin32ExitCode;
++    service->service_entry->status.dwServiceSpecificExitCode = status->dwServiceSpecificExitCode;
++    service->service_entry->status.dwCheckPoint = status->dwCheckPoint;
++    service->service_entry->status.dwWaitHint = status->dwWaitHint;
++    SetEvent(service->service_entry->status_changed_event);
++
+     if (process && status->dwCurrentState == SERVICE_STOPPED)
+     {
+         service->service_entry->process = NULL;

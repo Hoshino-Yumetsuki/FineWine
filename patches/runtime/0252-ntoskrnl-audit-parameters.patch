@@ -1,0 +1,201 @@
+Subject: [PATCH] ntoskrnl: Construct individual WDM audit parameters.
+
+The WDK annotates Index against SE_MAX_AUDIT_PARAMETERS, not the generic
+reporting limit or the current ParameterCount. Keep the caller's header
+intact. Build one replacement locally, including when the previous entry
+supplies the input, and never publish a partial entry on failure.
+
+Use the required Data input for fixed-width values (including the value
+of a pointer), and borrow GUIDs and validated, variable-length SIDs. The
+three explicit absence tags have no payload. Do not allocate, report an
+event or make an audit policy decision.
+
+Limit this to absolute arrays. Reject unhandled tags rather than guessing
+marshalling details: e.g. the WDK identifies a UNICODE_STRING descriptor
+for String but does not specify what to include in the entry's Length.
+The error codes distinguish invalid arguments, malformed SIDs and
+unsupported forms in Wine; the WDK does not specify exact failure codes.
+
+References: Microsoft WDK 10.0.26100.0 km/wdm.h (SeSetAuditParameter SAL
+and SE_ADT_PARAMETER_TYPE), MinGW-w64 ddk/wdm.h. Neither the Wine 0250
+baseline nor wine-dwproton 635747b5530b has an implementation. Append the
+export to preserve ordinals. Regression: tests/runtime/driver-audit.c.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 082e738..6286fa2 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -7231,6 +7231,68 @@ BOOLEAN WINAPI SePrivilegeCheck(PRIVILEGE_SET *privileges, SECURITY_SUBJECT_CONT
+     return TRUE;
+ }
+ 
++/*********************************************************************
++ *           SeSetAuditParameter    (NTOSKRNL.@)
++ */
++NTSTATUS WINAPI SeSetAuditParameter( SE_ADT_PARAMETER_ARRAY *params, SE_ADT_PARAMETER_TYPE type,
++                                     ULONG index, void *data )
++{
++    SE_ADT_PARAMETER_ARRAY_ENTRY entry = {0};
++
++    if (!params || !data || index >= SE_MAX_AUDIT_PARAMETERS || (unsigned int)type > SeAdtParmTypeLogonIdEx)
++        return STATUS_INVALID_PARAMETER;
++    if (params->Flags & SE_ADT_PARAMETERS_SELF_RELATIVE) return STATUS_NOT_SUPPORTED;
++
++    entry.Type = type;
++    switch (type)
++    {
++    case SeAdtParmTypeNone:
++    case SeAdtParmTypeNoLogonId:
++    case SeAdtParmTypeNoUac:
++        break;
++    case SeAdtParmTypeUlong:
++    case SeAdtParmTypeHexUlong:
++    case SeAdtParmTypeUlongNoConv:
++    case SeAdtParmTypeMessage:
++        entry.Length = sizeof(ULONG);
++        break;
++    case SeAdtParmTypePtr:
++        entry.Length = sizeof(void *);
++        break;
++    case SeAdtParmTypeLogonId:
++    case SeAdtParmTypeLogonIdNoSid:
++    case SeAdtParmTypeLogonIdEx:
++    case SeAdtParmTypeLuid:
++        entry.Length = sizeof(LUID);
++        break;
++    case SeAdtParmTypeTime:
++    case SeAdtParmTypeDuration:
++    case SeAdtParmTypeDateTime:
++    case SeAdtParmTypeHexInt64:
++        entry.Length = sizeof(LARGE_INTEGER);
++        break;
++    case SeAdtParmTypeGuid:
++        entry.Length = sizeof(GUID);
++        entry.Address = data;
++        break;
++    case SeAdtParmTypeSid:
++    case SeAdtParmTypeLogonIdAsSid:
++        if (!RtlValidSid( data )) return STATUS_INVALID_SID;
++        entry.Length = RtlLengthSid( data );
++        entry.Address = data;
++        break;
++    default:
++        return STATUS_NOT_SUPPORTED;
++    }
++
++    /* Only the fixed-width values are copied. The caller owns the array
++     * header and must keep referenced objects alive. Read before replacing
++     * the slot, since data can point into the old entry. */
++    if (!entry.Address && entry.Length) memcpy( entry.Data, data, entry.Length );
++    params->Parameters[index] = entry;
++    return STATUS_SUCCESS;
++}
++
+ /*********************************************************************
+  *           SeLocateProcessImageName    (NTOSKRNL.@)
+  */
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index a31858b..841be81 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1767,3 +1767,4 @@
+ @ stdcall -fastcall ExTryAcquirePushLockSharedEx(ptr long)
+ @ stdcall -fastcall ExReleasePushLockExclusiveEx(ptr long)
+ @ stdcall -fastcall ExReleasePushLockSharedEx(ptr long)
++@ stdcall SeSetAuditParameter(ptr long long ptr)
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index b4d032c..8a05771 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -886,6 +886,80 @@ typedef struct _SECURITY_SUBJECT_CONTEXT {
+   PVOID  ProcessAuditId;
+ } SECURITY_SUBJECT_CONTEXT, *PSECURITY_SUBJECT_CONTEXT;
+ 
++#ifndef _NTLSA_AUDIT_
++#define _NTLSA_AUDIT_
++
++typedef enum _SE_ADT_PARAMETER_TYPE
++{
++    SeAdtParmTypeNone = 0,
++    SeAdtParmTypeString,
++    SeAdtParmTypeFileSpec,
++    SeAdtParmTypeUlong,
++    SeAdtParmTypeSid,
++    SeAdtParmTypeLogonId,
++    SeAdtParmTypeNoLogonId,
++    SeAdtParmTypeAccessMask,
++    SeAdtParmTypePrivs,
++    SeAdtParmTypeObjectTypes,
++    SeAdtParmTypeHexUlong,
++    SeAdtParmTypePtr,
++    SeAdtParmTypeTime,
++    SeAdtParmTypeGuid,
++    SeAdtParmTypeLuid,
++    SeAdtParmTypeHexInt64,
++    SeAdtParmTypeStringList,
++    SeAdtParmTypeSidList,
++    SeAdtParmTypeDuration,
++    SeAdtParmTypeUserAccountControl,
++    SeAdtParmTypeNoUac,
++    SeAdtParmTypeMessage,
++    SeAdtParmTypeDateTime,
++    SeAdtParmTypeSockAddr,
++    SeAdtParmTypeSD,
++    SeAdtParmTypeLogonHours,
++    SeAdtParmTypeLogonIdNoSid,
++    SeAdtParmTypeUlongNoConv,
++    SeAdtParmTypeSockAddrNoPort,
++    SeAdtParmTypeAccessReason,
++    SeAdtParmTypeStagingReason,
++    SeAdtParmTypeResourceAttribute,
++    SeAdtParmTypeClaims,
++    SeAdtParmTypeLogonIdAsSid,
++    SeAdtParmTypeMultiSzString,
++    SeAdtParmTypeLogonIdEx
++} SE_ADT_PARAMETER_TYPE, *PSE_ADT_PARAMETER_TYPE;
++
++typedef struct _SE_ADT_PARAMETER_ARRAY_ENTRY
++{
++    SE_ADT_PARAMETER_TYPE Type;
++    ULONG Length;
++    ULONG_PTR Data[2];
++    PVOID Address;
++} SE_ADT_PARAMETER_ARRAY_ENTRY, *PSE_ADT_PARAMETER_ARRAY_ENTRY;
++
++#define SE_MAX_AUDIT_PARAMETERS         32
++#define SE_MAX_GENERIC_AUDIT_PARAMETERS 28
++
++typedef struct _SE_ADT_PARAMETER_ARRAY
++{
++    ULONG CategoryId;
++    ULONG AuditId;
++    ULONG ParameterCount;
++    ULONG Length;
++    USHORT FlatSubCategoryId;
++    USHORT Type;
++    ULONG Flags;
++    SE_ADT_PARAMETER_ARRAY_ENTRY Parameters[SE_MAX_AUDIT_PARAMETERS];
++} SE_ADT_PARAMETER_ARRAY, *PSE_ADT_PARAMETER_ARRAY;
++
++#define SE_ADT_PARAMETERS_SELF_RELATIVE    0x00000001
++#define SE_ADT_PARAMETERS_SEND_TO_LSA      0x00000002
++#define SE_ADT_PARAMETER_EXTENSIBLE_AUDIT  0x00000004
++#define SE_ADT_PARAMETER_GENERIC_AUDIT     0x00000008
++#define SE_ADT_PARAMETER_WRITE_SYNCHRONOUS 0x00000010
++
++#endif /* _NTLSA_AUDIT_ */
++
+ typedef struct _ACCESS_STATE {
+   LUID  OperationID;
+   BOOLEAN  SecurityEvaluated;
+@@ -2268,6 +2342,8 @@ NTSYSAPI void WINAPI RtlCopyMemoryNonTemporal(void*,const void*,SIZE_T);
+ #endif
+ BOOLEAN   WINAPI RtlIsNtDdiVersionAvailable(ULONG);
+ 
++NTSTATUS  WINAPI SeSetAuditParameter(PSE_ADT_PARAMETER_ARRAY,SE_ADT_PARAMETER_TYPE,ULONG,PVOID);
++
+ NTSTATUS  WINAPI ZwAddBootEntry(PUNICODE_STRING,PUNICODE_STRING);
+ NTSTATUS  WINAPI ZwAccessCheckAndAuditAlarm(PUNICODE_STRING,HANDLE,PUNICODE_STRING,PUNICODE_STRING,PSECURITY_DESCRIPTOR,ACCESS_MASK,PGENERIC_MAPPING,BOOLEAN,PACCESS_MASK,PBOOLEAN,PBOOLEAN);
+ NTSTATUS  WINAPI ZwAdjustPrivilegesToken(HANDLE,BOOLEAN,PTOKEN_PRIVILEGES,DWORD,PTOKEN_PRIVILEGES,PDWORD);

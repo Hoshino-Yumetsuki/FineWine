@@ -1,0 +1,155 @@
+Subject: [PATCH] ntoskrnl: Track bug check reason registrations in the caller's record.
+
+The stubs also present in wine-dwproton 635747b5530b never set the
+CallbackRoutine which KMDF checks before deregistering. Use the WDM
+record and callback types, and serialize updates at any emulated IRQL.
+A self-linked entry distinguishes the original record from a copy without
+retaining driver pointers in ntoskrnl or in other drivers' records.
+
+This covers registration and removal only, not bug check dispatch or
+dump checksums. The existing stdcall exports already match these DDIs.
+
+References: Microsoft Learn, KeRegisterBugCheckReasonCallback,
+KeDeregisterBugCheckReasonCallback and KBUGCHECK_REASON_CALLBACK_RECORD;
+MinGW-w64 14.0.0 ddk/wdm.h (state values and KeInitializeCallbackRecord);
+Microsoft WDF b6191d954344, kmdf/src/core/fxbugcheckcallback.cpp.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index f913f89..1ff2c5d 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -5175,22 +5175,63 @@ BOOLEAN WINAPI KeRegisterBugCheckCallback(void *record, void *routine,
+     return TRUE;
+ }
+ 
++/* Both operations can run at any emulated IRQL. Keep the registration in
++ * caller storage, not in a list pointing into potentially unloaded drivers. */
++static LONG bugcheck_reason_lock;
++
+ /***********************************************************************
+  *           KeRegisterBugCheckReasonCallback   (NTOSKRNL.EXE.@)
+  */
+-BOOLEAN WINAPI KeRegisterBugCheckReasonCallback(void *record, void *routine, ULONG reason, char *component)
++BOOLEAN WINAPI KeRegisterBugCheckReasonCallback( KBUGCHECK_REASON_CALLBACK_RECORD *record,
++                                                PKBUGCHECK_REASON_CALLBACK_ROUTINE routine,
++                                                KBUGCHECK_CALLBACK_REASON reason, UCHAR *component )
+ {
+-    FIXME("%p %p %lu %s stub.\n", record, routine, reason, debugstr_a(component));
+-    return TRUE;
++    BOOLEAN ret = FALSE;
++
++    if (!record || !routine || !component) return FALSE;
++    if (reason < KbCallbackSecondaryDumpData || reason > KbCallbackTriageDumpData) return FALSE;
++
++    while (InterlockedCompareExchange( &bugcheck_reason_lock, 1, 0 )) YieldProcessor();
++    if (record->State == BufferEmpty)
++    {
++        /* KeInitializeCallbackRecord only initializes State. Self-links bind
++         * this registration to the original address without a global list. */
++        InitializeListHead( &record->Entry );
++        record->CallbackRoutine = routine;
++        record->Component = component;
++        record->Checksum = 0; /* No crash dump processing. */
++        record->Reason = reason;
++        record->State = BufferInserted;
++        ret = TRUE;
++    }
++    WriteRelease( &bugcheck_reason_lock, 0 );
++    TRACE( "record %p, reason %u, registered %u.\n", record, reason, ret );
++    return ret;
+ }
+ 
+ /***********************************************************************
+  *           KeDeregisterBugCheckReasonCallback   (NTOSKRNL.EXE.@)
+  */
+-BOOLEAN WINAPI KeDeregisterBugCheckReasonCallback(void *record)
++BOOLEAN WINAPI KeDeregisterBugCheckReasonCallback( KBUGCHECK_REASON_CALLBACK_RECORD *record )
+ {
+-    FIXME("%p stub.\n", record);
+-    return TRUE;
++    BOOLEAN ret = FALSE;
++
++    if (!record) return FALSE;
++
++    while (InterlockedCompareExchange( &bugcheck_reason_lock, 1, 0 )) YieldProcessor();
++    if (record->State == BufferInserted && record->Entry.Flink == &record->Entry &&
++        record->Entry.Blink == &record->Entry)
++    {
++        record->Entry.Flink = record->Entry.Blink = NULL;
++        record->CallbackRoutine = NULL;
++        record->Component = NULL;
++        record->Reason = KbCallbackInvalid;
++        record->State = BufferEmpty;
++        ret = TRUE;
++    }
++    WriteRelease( &bugcheck_reason_lock, 0 );
++    TRACE( "record %p, removed %u.\n", record, ret );
++    return ret;
+ }
+ 
+ /***********************************************************************
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index 2e9a95f..9b9a37a 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -113,6 +113,43 @@ typedef enum _KDPC_IMPORTANCE {
+   MediumHighImportance
+ } KDPC_IMPORTANCE;
+ 
++typedef enum _KBUGCHECK_CALLBACK_REASON {
++    KbCallbackInvalid,
++    KbCallbackReserved1,
++    KbCallbackSecondaryDumpData,
++    KbCallbackDumpIo,
++    KbCallbackAddPages,
++    KbCallbackSecondaryMultiPartDumpData,
++    KbCallbackRemovePages,
++    KbCallbackTriageDumpData,
++    KbCallbackReserved2,
++    KbCallbackReserved3
++} KBUGCHECK_CALLBACK_REASON;
++
++typedef enum _KBUGCHECK_BUFFER_DUMP_STATE {
++    BufferEmpty,
++    BufferInserted,
++    BufferStarted,
++    BufferFinished,
++    BufferIncomplete
++} KBUGCHECK_BUFFER_DUMP_STATE;
++
++struct _KBUGCHECK_REASON_CALLBACK_RECORD;
++typedef VOID (NTAPI KBUGCHECK_REASON_CALLBACK_ROUTINE)(KBUGCHECK_CALLBACK_REASON,
++                                                       struct _KBUGCHECK_REASON_CALLBACK_RECORD *,PVOID,ULONG);
++typedef KBUGCHECK_REASON_CALLBACK_ROUTINE *PKBUGCHECK_REASON_CALLBACK_ROUTINE;
++
++typedef struct _KBUGCHECK_REASON_CALLBACK_RECORD {
++    LIST_ENTRY Entry;
++    PKBUGCHECK_REASON_CALLBACK_ROUTINE CallbackRoutine;
++    PUCHAR Component;
++    ULONG_PTR Checksum;
++    KBUGCHECK_CALLBACK_REASON Reason;
++    UCHAR State;
++} KBUGCHECK_REASON_CALLBACK_RECORD, *PKBUGCHECK_REASON_CALLBACK_RECORD;
++
++#define KeInitializeCallbackRecord(record) ((void)((record)->State = BufferEmpty))
++
+ typedef struct _KDEVICE_QUEUE_ENTRY {
+   LIST_ENTRY  DeviceListEntry;
+   ULONG  SortKey;
+@@ -2101,6 +2138,7 @@ void      WINAPI DECLSPEC_NORETURN KeBugCheckEx(ULONG,ULONG_PTR,ULONG_PTR,ULONG_
+ BOOLEAN   WINAPI KeCancelTimer(KTIMER*);
+ void      WINAPI KeClearEvent(PRKEVENT);
+ NTSTATUS  WINAPI KeDelayExecutionThread(KPROCESSOR_MODE,BOOLEAN,LARGE_INTEGER*);
++BOOLEAN   WINAPI KeDeregisterBugCheckReasonCallback(PKBUGCHECK_REASON_CALLBACK_RECORD);
+ void      WINAPI KeEnterCriticalRegion(void);
+ void      WINAPI KeEnterGuardedRegion(void);
+ void      WINAPI KeFlushQueuedDpcs(void);
+@@ -2135,6 +2173,8 @@ void      WINAPI KeQueryTickCount(LARGE_INTEGER*);
+ ULONG     WINAPI KeQueryTimeIncrement(void);
+ LONG      WINAPI KeReadStateEvent(PRKEVENT);
+ BOOLEAN   WINAPI KeReadStateTimer(KTIMER*);
++BOOLEAN   WINAPI KeRegisterBugCheckReasonCallback(PKBUGCHECK_REASON_CALLBACK_RECORD,PKBUGCHECK_REASON_CALLBACK_ROUTINE,
++                                                  KBUGCHECK_CALLBACK_REASON,PUCHAR);
+ void    FASTCALL KeReleaseGuardedMutex(KGUARDED_MUTEX*);
+ void    FASTCALL KeReleaseGuardedMutexUnsafe(KGUARDED_MUTEX*);
+ void    FASTCALL KeReleaseInStackQueuedSpinLockFromDpcLevel(KLOCK_QUEUE_HANDLE*);

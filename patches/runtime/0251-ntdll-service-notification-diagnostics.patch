@@ -1,0 +1,184 @@
+Subject: [PATCH] ntdll: Compare a known service notification code on request.
+
+Neither Wine nor the pinned DWProton implements the service hard-error UI.
+Let a developer distinguish a previously observed notification from a new
+one without dumping the title, message or numbers. Require both a valid
+FINEWINE_SERVICE_CODE and trace+servicenotify. Only inspect the four-field
+STATUS_SERVICE_NOTIFICATION layout (with or without override error mode),
+checking guest and host read permissions in the current process. Leave the status
+and response untouched. This is not a user response or a message box.
+
+Reference for the parameter layout: ReactOS user32/windows/messagebox.c,
+MessageBoxTimeoutIndirectW, MB_SERVICE_NOTIFICATION branch.
+
+FineWine.
+---
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+index c4fde4f..7159035 100644
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -138,6 +138,7 @@
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntdll);
++WINE_DECLARE_DEBUG_CHANNEL(servicenotify);
+ 
+ #pragma pack(push,1)
+ 
+@@ -4977,6 +4978,82 @@ NTSTATUS WINAPI NtDisplayString( UNICODE_STRING *string )
+ }
+ 
+ 
++/* The first service-notification parameter is the counted message. Compare
++ * a single, complete decimal triplet to a known diagnostic; neither the
++ * message, its caption, nor any number in it goes into the trace. */
++static BOOL notification_digit( unsigned int c )
++{
++    return c >= '0' && c <= '9';
++}
++
++static BOOL valid_notification_code( const char *code )
++{
++    unsigned int field, len;
++
++    if (!code) return FALSE;
++    for (field = 0; field < 3; ++field)
++    {
++        for (len = 0; notification_digit( *code ); ++len, ++code)
++            if (len == 10) return FALSE;
++        if (!len || (field < 2 && *code++ != '-')) return FALSE;
++    }
++    return !*code;
++}
++
++static const char *compare_service_notification( void **params, const char *expected )
++{
++    unsigned int i, j, n, start, digits, fields, expected_len = strlen( expected );
++    BOOL valid;
++    const char *result = NULL;
++    UNICODE_STRING message;
++    WCHAR text[1024];
++    void *args[4];
++
++    if (!virtual_snapshot_user_buffer( params, args, sizeof(args) ) ||
++        !virtual_snapshot_user_buffer( args[0], &message, sizeof(message) ))
++        return "unreadable";
++    if (message.Length % sizeof(WCHAR)) return "odd-length";
++    if (message.Length > message.MaximumLength) return message.MaximumLength ? "over-capacity" : "no-capacity";
++    if (message.Length > sizeof(text)) return "oversized";
++    if (!message.Length) return "none";
++    if (!virtual_snapshot_user_buffer( message.Buffer, text, message.Length ))
++        return "unreadable";
++
++    n = message.Length / sizeof(WCHAR);
++    for (i = 0; i < n && text[i]; )
++    {
++        if (!notification_digit( text[i] ) && text[i] != '-')
++        {
++            ++i;
++            continue;
++        }
++        /* Consume the entire token even if malformed: never match a prefix,
++         * suffix or substring of a larger number. Stop at the first NUL. */
++        start = i;
++        valid = TRUE;
++        fields = 1;
++        digits = 0;
++        while (i < n && (notification_digit( text[i] ) || text[i] == '-'))
++        {
++            if (text[i++] == '-')
++            {
++                if (!digits || digits > 10) valid = FALSE;
++                ++fields;
++                digits = 0;
++            }
++            else ++digits;
++        }
++        if (!valid || fields != 3 || !digits || digits > 10) continue;
++        if (result) return "ambiguous";
++        result = "different";
++        if (i - start != expected_len) continue;
++        for (j = 0; j < expected_len && text[start + j] == expected[j]; ++j) ;
++        if (j == expected_len) result = "match";
++    }
++    return result ? result : "none";
++}
++
++
+ /******************************************************************************
+  *              NtRaiseHardError  (NTDLL.@)
+  */
+@@ -4984,6 +5061,15 @@ NTSTATUS WINAPI NtRaiseHardError( NTSTATUS status, ULONG count,
+                                   ULONG params_mask, void **params,
+                                   HARDERROR_RESPONSE_OPTION option, HARDERROR_RESPONSE *response )
+ {
++    if (TRACE_ON(servicenotify) && count == 4 && params_mask == 3 &&
++        (status == STATUS_SERVICE_NOTIFICATION || status == (STATUS_SERVICE_NOTIFICATION | 0x10000000)))
++    {
++        const char *expected = getenv( "FINEWINE_SERVICE_CODE" );
++
++        if (valid_notification_code( expected ))
++            TRACE_(servicenotify)( "Service notification code: %s.\n", compare_service_notification( params, expected ) );
++    }
++
+     FIXME( "%#08x %u %#x %p %u %p: stub\n", status, count, params_mask, params, option, response );
+     return STATUS_NOT_IMPLEMENTED;
+ }
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 24988d0..4a54699 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -6249,6 +6249,41 @@ BOOL virtual_check_buffer_for_write( void *ptr, SIZE_T size )
+ }
+ 
+ 
++/* Do not infer guest read permission from the union of a host page's
++ * protections. A diagnostic snapshot may span a PAGE_NOACCESS neighbour
++ * on a 16K host. Fail closed and never touch a guard or a locked image. */
++BOOL virtual_snapshot_user_buffer( const void *addr, void *buffer, SIZE_T size )
++{
++    const char *cursor = addr;
++    struct file_view *view;
++    sigset_t sigset;
++    BOOL ret = FALSE;
++    SIZE_T left = size;
++
++    if (!addr || !size || (UINT_PTR)addr + size < (UINT_PTR)addr) return FALSE;
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (!(view = find_view( addr, size )) || (view->protect & VPROT_SYSTEM)) goto done;
++    while (left)
++    {
++        SIZE_T len = min( left, page_size - ((UINT_PTR)cursor & page_mask) );
++        BYTE vprot = get_page_vprot( cursor );
++
++        if (!(vprot & (VPROT_READ | VPROT_WRITE | VPROT_WRITECOPY)) || !(get_unix_prot( vprot ) & PROT_READ) ||
++            !(get_unix_prot( get_host_page_vprot( cursor )) & PROT_READ)) goto done;
++#if defined(__APPLE__) && defined(__aarch64__)
++        if (is_locked_host_page( cursor )) goto done;
++#endif
++        cursor += len;
++        left -= len;
++    }
++    memcpy( buffer, addr, size );
++    ret = TRUE;
++done:
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return ret;
++}
++
++
+ /***********************************************************************
+  *           virtual_uninterrupted_read_memory
+  *
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 150cd56..4dd9faf 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -396,6 +396,7 @@ extern BOOL virtual_is_valid_code_address( const void *addr, SIZE_T size );
+ extern void *virtual_setup_exception( struct thread_data *data, void *stack_ptr, size_t size, EXCEPTION_RECORD *rec );
+ extern BOOL virtual_check_buffer_for_read( const void *ptr, SIZE_T size );
+ extern BOOL virtual_check_buffer_for_write( void *ptr, SIZE_T size );
++extern BOOL virtual_snapshot_user_buffer( const void *addr, void *buffer, SIZE_T size );
+ extern SIZE_T virtual_uninterrupted_read_memory( const void *addr, void *buffer, SIZE_T size );
+ extern NTSTATUS virtual_uninterrupted_write_memory( void *addr, const void *buffer, SIZE_T size );
+ extern void virtual_set_force_exec( BOOL enable );

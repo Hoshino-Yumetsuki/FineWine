@@ -1,0 +1,114 @@
+Subject: [PATCH] server: Report the last stage of a device open on request.
+
+Opt in at wineserver startup with FINEWINE_DEVICE_OPEN=1. Separate object
+lookup failures (unknown target) from a resolved driver's file creation,
+handle allocation and asynchronous CREATE handoff. STATUS_PENDING is the
+initial server result, not a successful open. No names, access masks,
+handles, addresses or data are recorded. Do not change access checks,
+requests, or the driver-local open_kernel_device path.
+
+FineWine.
+---
+diff --git a/server/device.c b/server/device.c
+index b1ee63d..3410431 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -25,6 +25,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <stdarg.h>
++#include <string.h>
+ 
+ #include "ntstatus.h"
+ #include "windef.h"
+@@ -504,6 +505,28 @@ static void add_irp_to_queue( struct device_manager *manager, struct irp_call *i
+         signal_sync( manager->sync );
+ }
+ 
++/* Called only from open_file_object. A failed name lookup has no known
++ * target, and is not evidence that any particular device was requested. */
++void trace_device_open( const struct object *obj, const char *stage, unsigned int status )
++{
++    const struct device *device;
++    unsigned int host = 0, ticks;
++    const char *enabled;
++
++    if (obj)
++    {
++        if (obj->ops != &device_ops) return;
++        device = (const struct device *)obj;
++        if (!device->manager) return;
++        host = device->manager->process->id;
++    }
++    enabled = getenv( "FINEWINE_DEVICE_OPEN" );
++    if (!enabled || strcmp( enabled, "1" )) return;
++    ticks = get_tick_count();
++    fprintf( stderr, "%u.%03u:%04x:device-open:%s host=%04x status=%08x\n",
++             ticks / 1000, ticks % 1000, current->process->id, stage, host, status );
++}
++
+ /* Only a live driver-managed device parses its own file namespace. Other
+  * objects still require an exact match, as in open_named_object(). */
+ struct object *lookup_file_object( const struct object_params *params, struct unicode_str *filename )
+diff --git a/server/fd.c b/server/fd.c
+index 65ebdc8..f4f660d 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3145,12 +3145,17 @@ DECL_HANDLER(open_file_object)
+     struct unicode_str filename;
+     struct fd *fd;
+     struct async *async;
++    const char *stage = "open";
+ 
+     if (req->rootdir && !(params.root = get_handle_obj( current->process, req->rootdir, 0, NULL ))) return;
+ 
+     obj = lookup_file_object( &params, &filename );
+     if (params.root) release_object( params.root );
+-    if (!obj) return;
++    if (!obj)
++    {
++        trace_device_open( NULL, "lookup", get_error() );
++        return;
++    }
+ 
+     if (!obj->ops->open_file) set_error( STATUS_OBJECT_TYPE_MISMATCH );
+     else if ((result = obj->ops->open_file( obj, req->access, req->sharing, req->options )))
+@@ -3159,15 +3164,18 @@ DECL_HANDLER(open_file_object)
+ 
+         reply->handle = alloc_handle( current->process, result, req->access, req->attributes );
+         async_data.handle = reply->handle;
++        stage = reply->handle ? "fd" : "handle";
+ 
+         if (reply->handle && (fd = get_obj_fd( result )))
+         {
++            stage = "prepare";
+             if (fd->fd_ops->create &&
+                 (async = create_request_async_data( fd, &async_data, 1, filename.str, filename.len )))
+             {
+                 fd->fd_ops->create( fd, async, req->access, get_handle_access( current->process, reply->handle ),
+                                     req->sharing, req->options );
+                 reply->wait = async_handoff( async, NULL, 1 );
++                stage = "handoff";  /* initial status, not driver completion */
+                 release_object( async );
+             }
+             release_object( fd );
+@@ -3175,6 +3183,7 @@ DECL_HANDLER(open_file_object)
+ 
+         release_object( result );
+     }
++    trace_device_open( obj, stage, get_error() );
+     release_object( obj );
+ }
+ 
+diff --git a/server/file.h b/server/file.h
+index ea6a279..bcf8d15 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -212,6 +212,7 @@ extern struct obj_locator get_shared_object_locator( volatile void *object_shm )
+ 
+ extern bool query_device_file_name( struct object *obj, obj_handle_t *wait, bool object_name );
+ extern struct object *lookup_file_object( const struct object_params *params, struct unicode_str *filename );
++extern void trace_device_open( const struct object *obj, const char *stage, unsigned int status );
+ 
+ extern struct object *create_named_pipe_device( struct object *root, struct unicode_str name,
+                                                 unsigned int attr, const struct security_descriptor *sd );
