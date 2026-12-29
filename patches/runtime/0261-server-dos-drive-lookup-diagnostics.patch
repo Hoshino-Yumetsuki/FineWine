@@ -1,0 +1,68 @@
+Subject: [PATCH] server: Separate missing drive designators from other DOS names.
+
+A search for drives in a prefix with only C: can produce many ordinary
+misses. In the existing opt-in device-open trace classify exact ASCII
+letter-colon leaves under the resolved DOS directory. Do not log names,
+letters, paths or hashes, or change object lookup and its error status.
+
+Tests: tests/runtime/driver-security.c and tests/runtime/driver-io-check.py.
+
+FineWine.
+---
+diff --git a/server/device.c b/server/device.c
+index 7be75e7..8dc5d3e 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -569,7 +569,7 @@ struct object *lookup_file_object( const struct object_params *params, struct de
+     if (!(obj = lookup_object_path( params->root, params->name, params->attr, &left, filename ))) return NULL;
+     if (left.len)
+     {
+-        if (!params->ops) filename->lookup_stage = file_lookup_stage( obj );
++        if (!params->ops) filename->lookup_stage = file_lookup_stage( obj, left );
+         set_error( STATUS_OBJECT_NAME_NOT_FOUND );
+         release_object( obj );
+         return NULL;
+diff --git a/server/directory.c b/server/directory.c
+index 912f87d..a8dbbea 100644
+--- a/server/directory.c
++++ b/server/directory.c
+@@ -118,16 +118,22 @@ static struct directory *root_directory;
+ static struct directory *dir_objtype;
+ 
+ 
+-/* Classify only the parent reached by the normal lookup. Never examine
+- * the missing leaf, traverse a second time, or assume an intended target. */
+-const char *file_lookup_stage( const struct object *parent )
++/* Report only the namespace and whether a missing DOS leaf is a drive
++ * designator. Never print the actual letter or resolve a second path. */
++const char *file_lookup_stage( const struct object *parent, struct unicode_str leaf )
+ {
+     const struct object_name *name = parent->name;
+ 
+     if (is_pipe_namespace( parent )) return "lookup-pipe";
+     if (parent->ops == &directory_ops && name && name->parent == &root_directory->obj)
+     {
+-        if (name->len == sizeof(dir_globalW) && !memcmp( name->name, dir_globalW, name->len )) return "lookup-dos";
++        if (name->len == sizeof(dir_globalW) && !memcmp( name->name, dir_globalW, name->len ))
++        {
++            if (leaf.len == 2 * sizeof(WCHAR) && leaf.str[1] == ':' &&
++                ((leaf.str[0] >= 'A' && leaf.str[0] <= 'Z') || (leaf.str[0] >= 'a' && leaf.str[0] <= 'z')))
++                return "lookup-drive";
++            return "lookup-dos";
++        }
+         if (name->len == sizeof(dir_deviceW) && !memcmp( name->name, dir_deviceW, name->len )) return "lookup-device";
+     }
+     return "lookup";
+diff --git a/server/file.h b/server/file.h
+index dcf0fbc..73e7eb3 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -221,7 +221,7 @@ struct device_path
+ };
+ 
+ extern bool is_pipe_namespace( const struct object *obj );
+-extern const char *file_lookup_stage( const struct object *parent );
++extern const char *file_lookup_stage( const struct object *parent, struct unicode_str leaf );
+ extern struct object *lookup_file_object( const struct object_params *params, struct device_path *filename );
+ extern struct object *lookup_object_path( struct object *root, struct unicode_str name, unsigned int attr,
+                                           struct unicode_str *left, struct device_path *filename );

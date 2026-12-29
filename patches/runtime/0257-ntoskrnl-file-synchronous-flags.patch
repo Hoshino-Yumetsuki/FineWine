@@ -1,0 +1,68 @@
+Subject: [PATCH] ntoskrnl: Reflect synchronous open modes in FILE_OBJECT.Flags.
+
+Set FO_SYNCHRONOUS_IO for both synchronous create options and additionally
+FO_ALERTABLE_IO for alertable opens. Use the options seen by CREATE, not
+SYNCHRONIZE access or an IRP's wait policy. Driver-local opens that specify
+only FILE_NON_DIRECTORY_FILE stay asynchronous.
+
+When constructing a file object from an existing handle, use the server's
+FileModeInformation if available. A failed mode query must not fail the
+reference. No access, sharing, wait or protocol changes.
+
+References: WDK FILE_OBJECT, ZwCreateFile and FILE_MODE_INFORMATION.
+Regression: tests/runtime/driver-query.c.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 0ba0eb9..c3772eb 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -716,9 +716,25 @@ static struct wine_file *alloc_file_object( HANDLE handle, const WCHAR *name, UL
+     return file;
+ }
+ 
++static ULONG file_sync_flags( ULONG options )
++{
++    if (options & FILE_SYNCHRONOUS_IO_ALERT) return FO_SYNCHRONOUS_IO | FO_ALERTABLE_IO;
++    if (options & FILE_SYNCHRONOUS_IO_NONALERT) return FO_SYNCHRONOUS_IO;
++    return 0;
++}
++
+ static void *create_file_object( HANDLE handle )
+ {
+-    return alloc_file_object( handle, NULL, 0 );
++    struct wine_file *file = alloc_file_object( handle, NULL, 0 );
++    FILE_MODE_INFORMATION mode;
++    IO_STATUS_BLOCK io;
++
++    /* An existing handle has no CREATE stack. FileModeInformation is served
++     * directly by the server, without dispatching an IRP to this host. */
++    if (file && !NtQueryInformationFile( handle, &io, &mode, sizeof(mode), FileModeInformation ) &&
++        io.Information == sizeof(mode))
++        file->file.Flags |= file_sync_flags( mode.Mode );
++    return file;
+ }
+ 
+ DECLARE_CRITICAL_SECTION(irp_completion_cs);
+@@ -973,6 +989,7 @@ static void set_create_access( IO_STACK_LOCATION *stack, struct create_security
+ {
+     FILE_OBJECT *file = stack->FileObject;
+ 
++    file->Flags |= file_sync_flags( options );
+     file->ReadAccess = !!(granted & (FILE_READ_DATA | FILE_EXECUTE));
+     file->WriteAccess = !!(granted & (FILE_WRITE_DATA | FILE_APPEND_DATA));
+     file->DeleteAccess = !!(granted & DELETE);
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index f9e519f..18913f1 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -336,6 +336,8 @@ typedef struct _KGUARDED_MUTEX
+      };
+ } KGUARDED_MUTEX, *PKGUARDED_MUTEX;
+ 
++#define FO_SYNCHRONOUS_IO                 0x00000002
++#define FO_ALERTABLE_IO                   0x00000004
+ #define FO_DIRECT_DEVICE_OPEN             0x00000800
+ #define FO_CLEANUP_COMPLETE               0x00004000
+ #define VPB_MOUNTED                       0x0001

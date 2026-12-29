@@ -1,0 +1,368 @@
+Subject: [PATCH] server, ntoskrnl: Keep device file paths embedded in link targets.
+
+Resolve a link to a driver-managed device and its reference string through
+normal object lookup. Collect the counted suffix of each target before the
+link can disappear, then append the caller's suffix. Keep exact non-file
+lookups, ACL checks, exclusive opens and the local manager boundary intact.
+
+The suffix need not be a substring of the original request. Return its
+bytes for direct host-local opens and fail a short reply before creating
+any handles. Queued opens retain the existing asynchronous input copy.
+Regenerate protocol 1004 and rebuild wineserver, Unix ntdll and ntoskrnl.
+
+Tests: tests/runtime/driver-security.c and tests/runtime/driver-pointer.c.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index c3772eb..8370e67 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -3641,7 +3641,8 @@ static NTSTATUS open_local_file( const UNICODE_STRING *name, ACCESS_MASK access,
+     DEVICE_OBJECT *target;
+     NTSTATUS status, ret;
+     ACCESS_MASK granted;
+-    ULONG name_len;
++    WCHAR buffer[128], *filename = buffer;
++    ULONG capacity = sizeof(buffer), name_len, received;
+     HANDLE handle;
+ 
+     if (!name || !name->Buffer || !name->Length ||
+@@ -3650,27 +3651,41 @@ static NTSTATUS open_local_file( const UNICODE_STRING *name, ACCESS_MASK access,
+ 
+     /* NtOpenFile would queue CREATE back to the thread servicing this IRP.
+      * The temporary handle keeps both server objects alive during dispatch. */
+-    SERVER_START_REQ( open_kernel_device )
++    for (;;)
+     {
+-        req->manager = wine_server_obj_handle( get_device_manager() );
+-        req->access = access;
+-        req->local_close = !!owner;
+-        wine_server_add_data( req, name->Buffer, name->Length );
+-        status = wine_server_call( req );
+-        base = wine_server_get_ptr( reply->device );
+-        handle = wine_server_ptr_handle( reply->file );
+-        completion = reply->irp;
+-        granted = reply->access;
+-        name_len = reply->name_len;
++        SERVER_START_REQ( open_kernel_device )
++        {
++            req->manager = wine_server_obj_handle( get_device_manager() );
++            req->access = access;
++            req->local_close = !!owner;
++            wine_server_add_data( req, name->Buffer, name->Length );
++            wine_server_set_reply( req, filename, capacity );
++            status = wine_server_call( req );
++            base = wine_server_get_ptr( reply->device );
++            handle = wine_server_ptr_handle( reply->file );
++            completion = reply->irp;
++            granted = reply->access;
++            name_len = reply->name_len;
++            received = wine_server_reply_size( reply );
++        }
++        SERVER_END_REQ;
++        if (status != STATUS_BUFFER_OVERFLOW || filename != buffer || name_len <= capacity ||
++            name_len >= 65534 || name_len % sizeof(WCHAR)) break;
++        /* Bound the retry even if the link changes while allocating. */
++        capacity = 65532;
++        if (!(filename = malloc( capacity ))) return STATUS_NO_MEMORY;
+     }
+-    SERVER_END_REQ;
+     TRACE_(driverio)( "Local lookup status %#lx.\n", status );
+-    if (status) return status;
++    if (status)
++    {
++        if (filename != buffer) free( filename );
++        return status;
++    }
+ 
+-    if (name_len > name->Length || name_len % sizeof(WCHAR)) status = STATUS_OBJECT_NAME_INVALID;
+-    else if (!(status = open_device_file( base, handle, name->Buffer + (name->Length - name_len) / sizeof(WCHAR),
+-                                          name_len, &open )))
++    if (received != name_len || received > capacity) status = STATUS_OBJECT_NAME_INVALID;
++    else if (!(status = open_device_file( base, handle, filename, name_len, &open )))
+         status = create_local_file( open, access, granted, owner );
++    if (filename != buffer) free( filename );
+     SERVER_START_REQ( set_irp_result )
+     {
+         req->handle = completion;
+diff --git a/server/device.c b/server/device.c
+index 3410431..1ac8e41 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -527,31 +527,47 @@ void trace_device_open( const struct object *obj, const char *stage, unsigned in
+              ticks / 1000, ticks % 1000, current->process->id, stage, host, status );
+ }
+ 
+-/* Only a live driver-managed device parses its own file namespace. Other
+- * objects still require an exact match, as in open_named_object(). */
+-struct object *lookup_file_object( const struct object_params *params, struct unicode_str *filename )
++/* A directory consumes the separator, even a trailing one. Only a live
++ * managed device can consume the rest as a file name. As lookup unwinds,
++ * append the inner link's tail first, then the caller's exact UTF-16 tail. */
++void parse_device_path( struct object *obj, struct unicode_str original, struct unicode_str *left,
++                        struct device_path *filename )
++{
++    data_size_t len;
++    WCHAR *str;
++
++    if (obj->ops != &device_ops || !((struct device *)obj)->manager || !left->str ||
++        left->len >= original.len || left->str != original.str + (original.len - left->len) / sizeof(WCHAR) ||
++        left->str[-1] != '\\') return;
++    if (left->len >= 65532 - filename->len)
++    {
++        set_error( STATUS_NAME_TOO_LONG );
++        return;
++    }
++    len = left->len + sizeof(WCHAR);
++    if (!(str = realloc( filename->str, filename->len + len )))
++    {
++        set_error( STATUS_NO_MEMORY );
++        return;
++    }
++    memcpy( str + filename->len / sizeof(WCHAR), left->str - 1, len );
++    filename->str = str;
++    filename->len += len;
++    *left = empty_str;
++}
++
++struct object *lookup_file_object( const struct object_params *params, struct device_path *filename )
+ {
+     struct unicode_str left;
+     struct object *obj;
+ 
+-    *filename = empty_str;
+     if (params->name.len >= 65534 || params->name.len != get_req_data_size())
+     {
+         set_error( STATUS_OBJECT_NAME_INVALID );
+         return NULL;
+     }
+-    if (!(obj = lookup_named_object( params->root, params->name, params->attr, &left ))) return NULL;
+-
+-    /* Directory lookup consumed the separator, including a trailing one.
+-     * A link can change the device name but not this tail of the request. */
+-    if (obj->ops == &device_ops && ((struct device *)obj)->manager && left.str &&
+-        left.len < params->name.len && left.str == params->name.str + (params->name.len - left.len) / sizeof(WCHAR) &&
+-        left.str[-1] == '\\')
+-    {
+-        filename->str = left.str - 1;
+-        filename->len = left.len + sizeof(WCHAR);
+-    }
+-    else if (left.len)
++    if (!(obj = lookup_object_path( params->root, params->name, params->attr, &left, filename ))) return NULL;
++    if (left.len)
+     {
+         set_error( STATUS_OBJECT_NAME_NOT_FOUND );
+         release_object( obj );
+@@ -1150,7 +1166,7 @@ DECL_HANDLER(open_kernel_device)
+ {
+     struct object_params params = { .ops = &device_ops, .name = get_req_unicode_str(), .attr = OBJ_CASE_INSENSITIVE };
+     union irp_params create = { .type = IRP_CALL_CREATE };
+-    struct unicode_str filename;
++    struct device_path filename = {0};
+     struct device_manager *manager;
+     struct device_file *file;
+     struct device *device;
+@@ -1164,7 +1180,6 @@ DECL_HANDLER(open_kernel_device)
+      * object manager's handling of a trailing separator for that open. */
+     if (req->local_close)
+     {
+-        filename = empty_str;
+         if (!(device = open_named_object( &params ))) goto done;
+     }
+     else if (!(device = (struct device *)lookup_file_object( &params, &filename ))) goto done;
+@@ -1176,6 +1191,13 @@ DECL_HANDLER(open_kernel_device)
+     }
+     access = map_obj_access( &device->obj, req->access );
+     if (!check_object_access( NULL, &device->obj, &access )) goto done;
++    reply->name_len = filename.len;
++    if (filename.len > get_reply_max_size())
++    {
++        /* A size retry must not allocate a handle or dispatch CREATE. */
++        set_error( STATUS_BUFFER_OVERFLOW );
++        goto done;
++    }
+     if (!(file = (struct device_file *)device_open_file( &device->obj, access, 0, FILE_NON_DIRECTORY_FILE )))
+         goto done;
+     file->local_close = req->local_close;
+@@ -1191,7 +1213,11 @@ DECL_HANDLER(open_kernel_device)
+                 list_add_tail( &file->requests, &irp->dev_entry );
+                 reply->device = ptr;
+                 reply->access = get_handle_access( current->process, reply->file );
+-                reply->name_len = filename.len;
++                if (filename.len)
++                {
++                    set_reply_data_ptr( filename.str, filename.len );
++                    filename.str = NULL;
++                }
+             }
+             else release_object( irp );
+         }
+@@ -1199,6 +1225,7 @@ DECL_HANDLER(open_kernel_device)
+     }
+     release_object( file );
+  done:
++    free( filename.str );
+     if (device) release_object( device );
+     release_object( manager );
+ }
+diff --git a/server/fd.c b/server/fd.c
+index f4f660d..cf17226 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3142,7 +3142,7 @@ DECL_HANDLER(open_file_object)
+ {
+     struct object *obj, *result;
+     struct object_params params = { .name = get_req_unicode_str(), .attr = req->attributes };
+-    struct unicode_str filename;
++    struct device_path filename = {0};
+     struct fd *fd;
+     struct async *async;
+     const char *stage = "open";
+@@ -3153,6 +3153,7 @@ DECL_HANDLER(open_file_object)
+     if (params.root) release_object( params.root );
+     if (!obj)
+     {
++        free( filename.str );
+         trace_device_open( NULL, "lookup", get_error() );
+         return;
+     }
+@@ -3183,6 +3184,7 @@ DECL_HANDLER(open_file_object)
+ 
+         release_object( result );
+     }
++    free( filename.str );
+     trace_device_open( obj, stage, get_error() );
+     release_object( obj );
+ }
+diff --git a/server/file.h b/server/file.h
+index bcf8d15..46ce90c 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -211,7 +211,21 @@ extern struct obj_locator get_shared_object_locator( volatile void *object_shm )
+ /* device functions */
+ 
+ extern bool query_device_file_name( struct object *obj, obj_handle_t *wait, bool object_name );
+-extern struct object *lookup_file_object( const struct object_params *params, struct unicode_str *filename );
++/* Owned by one file open. Each recursive link resolution can add a piece
++ * of the final device-relative file name before the link is released. */
++struct device_path
++{
++    WCHAR       *str;
++    data_size_t  len;
++};
++
++extern struct object *lookup_file_object( const struct object_params *params, struct device_path *filename );
++extern struct object *lookup_object_path( struct object *root, struct unicode_str name, unsigned int attr,
++                                          struct unicode_str *left, struct device_path *filename );
++extern struct object *lookup_file_symlink( struct object *obj, struct unicode_str *name, unsigned int attr,
++                                           struct object *root, struct device_path *filename );
++extern void parse_device_path( struct object *obj, struct unicode_str original, struct unicode_str *left,
++                               struct device_path *filename );
+ extern void trace_device_open( const struct object *obj, const char *stage, unsigned int status );
+ 
+ extern struct object *create_named_pipe_device( struct object *root, struct unicode_str name,
+diff --git a/server/object.c b/server/object.c
+index d167a84..b19a4d2 100644
+--- a/server/object.c
++++ b/server/object.c
+@@ -309,8 +309,17 @@ static void free_object( struct object *obj )
+ /* if it doesn't exist, its parent is returned, and name_left contains the remaining name */
+ struct object *lookup_named_object( struct object *root, struct unicode_str name,
+                                     unsigned int attr, struct unicode_str *name_left )
++{
++    return lookup_object_path( root, name, attr, name_left, NULL );
++}
++
++/* Use the same traversal and recursion limit for file and non-file opens.
++ * Only a file open can collect a device-relative name from a link target. */
++struct object *lookup_object_path( struct object *root, struct unicode_str name, unsigned int attr,
++                                   struct unicode_str *name_left, struct device_path *filename )
+ {
+     static int recursion_count;
++    struct unicode_str original = name;
+     struct object *parent;
+     struct unicode_str *ptr = &name;
+ 
+@@ -352,7 +361,9 @@ struct object *lookup_named_object( struct object *root, struct unicode_str name
+     {
+         struct object *obj = NULL;
+ 
+-        if (parent->ops->lookup_name) obj = parent->ops->lookup_name( parent, ptr, attr, root );
++        if (filename && parent->ops->type == &symlink_type)
++            obj = lookup_file_symlink( parent, ptr, attr, root, filename );
++        else if (parent->ops->lookup_name) obj = parent->ops->lookup_name( parent, ptr, attr, root );
+         else if (!ptr) set_error( STATUS_OBJECT_TYPE_MISMATCH );
+ 
+         if (!obj) break;
+@@ -362,6 +373,7 @@ struct object *lookup_named_object( struct object *root, struct unicode_str name
+     }
+ 
+     recursion_count--;
++    if (filename && !get_error()) parse_device_path( parent, original, &name, filename );
+     if (get_error())
+     {
+         release_object( parent );
+diff --git a/server/protocol.def b/server/protocol.def
+index 5f551ba..c0d3489 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4422,7 +4422,8 @@ struct kernel_module_info
+     obj_handle_t file;            /* temporary file handle */
+     obj_handle_t irp;             /* complete with set_irp_result */
+     unsigned int access;          /* mapped, granted file access */
+-    data_size_t  name_len;        /* trailing bytes of name for FILE_OBJECT.FileName */
++    data_size_t  name_len;        /* required size after resolving link targets */
++    VARARG(filename,unicode_str); /* complete device-relative name */
+ @END
+ 
+ /* Read the completed name IRP without resolving the original file handle again. */
+diff --git a/server/symlink.c b/server/symlink.c
+index eb2156f..b43e558 100644
+--- a/server/symlink.c
++++ b/server/symlink.c
+@@ -34,6 +34,7 @@
+ #include "handle.h"
+ #include "request.h"
+ #include "object.h"
++#include "file.h"
+ #include "unicode.h"
+ 
+ static const WCHAR symlink_name[] = {'S','y','m','b','o','l','i','c','L','i','n','k'};
+@@ -100,6 +101,12 @@ static bool symlink_init( struct object *obj, const void *init_data )
+ 
+ static struct object *symlink_lookup_name( struct object *obj, struct unicode_str *name,
+                                            unsigned int attr, struct object *root )
++{
++    return lookup_file_symlink( obj, name, attr, root, NULL );
++}
++
++struct object *lookup_file_symlink( struct object *obj, struct unicode_str *name, unsigned int attr,
++                                    struct object *root, struct device_path *filename )
+ {
+     struct symlink *symlink = (struct symlink *)obj;
+     struct unicode_str target_str, name_left;
+@@ -115,7 +122,7 @@ static struct object *symlink_lookup_name( struct object *obj, struct unicode_st
+ 
+     target_str.str = symlink->target;
+     target_str.len = symlink->len;
+-    if ((target = lookup_named_object( NULL, target_str, attr, &name_left )))
++    if ((target = lookup_object_path( NULL, target_str, attr, &name_left, filename )))
+     {
+         if (name_left.len)
+         {
+diff --git a/tools/make_requests b/tools/make_requests
+index 23c455d..14ab4d6 100755
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,8 +327,8 @@ sub GET_PROTOCOL_VERSION()
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    # Nested device dispatch needs a separate previous-call slot.
+-    return $protocol < 1002 ? 1002 : $protocol;
++    # Local CREATE replies include the resolved device-relative name.
++    return $protocol < 1003 ? 1003 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server

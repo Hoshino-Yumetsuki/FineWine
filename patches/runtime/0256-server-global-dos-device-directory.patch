@@ -1,0 +1,64 @@
+Subject: [PATCH] server: Expose the shared DOS device directory as \GLOBAL??.
+
+Name the existing global directory instead of creating a second device map.
+Resolve the root component ?? to that directory, preserving the target text
+of \DosDevices and the original request tail. Traversal, link operations,
+access checks and exclusive opens all use the same objects. This does not
+implement per-logon device maps or translate native paths to Unix files.
+
+FineWine.
+---
+diff --git a/server/directory.c b/server/directory.c
+index c7159ec..791a385 100644
+--- a/server/directory.c
++++ b/server/directory.c
+@@ -109,6 +109,9 @@ static const struct object_ops directory_ops =
+     .destroy     = directory_destroy,
+ };
+ 
++static const WCHAR dir_globalW[] = {'G','L','O','B','A','L','?','?'};
++static const struct unicode_str dir_global_str = {dir_globalW, sizeof(dir_globalW)};
++
+ static struct directory *root_directory;
+ static struct directory *dir_objtype;
+ 
+@@ -186,7 +189,13 @@ static struct object *directory_lookup_name( struct object *obj, struct unicode_
+     tmp.str = name->str;
+     tmp.len = get_path_element( name->str, name->len );
+ 
+-    if ((found = find_object( dir->entries, tmp, attr )))
++    /* The prefix has one DOS device map. Resolve the special root component
++     * against that directory, consuming only the original two characters. */
++    if (dir == root_directory && tmp.len == 2 * sizeof(WCHAR) && tmp.str[0] == '?' && tmp.str[1] == '?')
++        found = find_object( dir->entries, dir_global_str, attr );
++    else
++        found = find_object( dir->entries, tmp, attr );
++    if (found)
+     {
+         /* Skip trailing \\ and move to the next element */
+         if (tmp.len < name->len)
+@@ -342,13 +351,13 @@ static void create_session( unsigned int id )
+ void init_directories( struct fd *intl_fd )
+ {
+     /* Directories */
+-    static const WCHAR dir_globalW[] = {'?','?'};
++    static const WCHAR dos_targetW[] = {'\\','?','?'};
++    static const struct unicode_str dos_target_str = {dos_targetW, sizeof(dos_targetW)};
+     static const WCHAR dir_driverW[] = {'D','r','i','v','e','r'};
+     static const WCHAR dir_deviceW[] = {'D','e','v','i','c','e'};
+     static const WCHAR dir_objtypeW[] = {'O','b','j','e','c','t','T','y','p','e','s'};
+     static const WCHAR dir_kernelW[] = {'K','e','r','n','e','l','O','b','j','e','c','t','s'};
+     static const WCHAR dir_nlsW[] = {'N','L','S'};
+-    static const struct unicode_str dir_global_str = {dir_globalW, sizeof(dir_globalW)};
+     static const struct unicode_str dir_driver_str = {dir_driverW, sizeof(dir_driverW)};
+     static const struct unicode_str dir_device_str = {dir_deviceW, sizeof(dir_deviceW)};
+     static const struct unicode_str dir_objtype_str = {dir_objtypeW, sizeof(dir_objtypeW)};
+@@ -460,7 +469,7 @@ void init_directories( struct fd *intl_fd )
+         release_object( create_object_type( &dir_objtype->obj, i, OBJ_PERMANENT ));
+ 
+     /* symlinks */
+-    release_object( create_obj_symlink( &root_directory->obj, link_dosdev_str, OBJ_PERMANENT, &dir_global->obj, NULL ));
++    release_object( create_symlink( &root_directory->obj, link_dosdev_str, OBJ_PERMANENT, dos_target_str, NULL ));
+     release_object( create_root_symlink( &dir_global->obj, link_globalroot_str, OBJ_PERMANENT, NULL ));
+     release_object( create_obj_symlink( &dir_global->obj, link_global_str, OBJ_PERMANENT, &dir_global->obj, NULL ));
+     release_object( create_obj_symlink( &dir_global->obj, link_nul_str, OBJ_PERMANENT, null_device, NULL ));

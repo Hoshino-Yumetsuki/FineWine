@@ -1,0 +1,256 @@
+Subject: [PATCH] server, ntdll, kernelbase: Commit device handles only on a successful CREATE claim.
+
+A child created while a device open is pending must not inherit the
+provisional handle. Defer inheritance to collection by the opening thread.
+Keep the driver's informational success and creation result together.
+Reserve the CLEANUP request before dispatch so the final close cannot
+lose cleanup on allocation failure, including an abandoned open which
+completes later. Do not retain a self-reference in the reservation.
+
+Tests: tests/runtime/driver-open-lifetime.c and tests/runtime/driver-query.c.
+
+FineWine.
+---
+diff --git a/dlls/kernelbase/file.c b/dlls/kernelbase/file.c
+index 7c486b7..3cf9335 100644
+--- a/dlls/kernelbase/file.c
++++ b/dlls/kernelbase/file.c
+@@ -889,7 +889,8 @@ HANDLE WINAPI DECLSPEC_HOTPATCH CreateFileW( LPCWSTR filename, DWORD access, DWO
+         }
+     }
+ 
+-    if (status)
++    /* Informational success can still carry a valid CREATE result. */
++    if (status && (!NT_SUCCESS( status ) || status == STATUS_PENDING || status == STATUS_REPARSE || !ret))
+     {
+         if (vxd_name && vxd_name[0])
+         {
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index a95f322..4f70b63 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -4535,7 +4535,7 @@ static NTSTATUS get_volume_root( const UNICODE_STRING *volume, HANDLE *root, dev
+     status = NtOpenFile( &mgr, GENERIC_READ | SYNCHRONIZE, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          FILE_SYNCHRONOUS_IO_NONALERT );
+     if (status == STATUS_OBJECT_NAME_NOT_FOUND) return STATUS_SUCCESS;
+-    if (status) return status;
++    if (status < 0 || !mgr) return status;
+     for (;;)
+     {
+         /* The ioctl reply must be writable in the Wine address space, not
+@@ -4656,7 +4656,7 @@ static NTSTATUS open_native_volume_file( HANDLE *handle, const OBJECT_ATTRIBUTES
+     if ((status = get_volume_root( &name, &dir, &dev )) || !dir) return status;
+     /* Check the volume's own DACL as well as the filesystem DACLs. */
+     InitializeObjectAttributes( &part, &name, (attr->Attributes & OBJ_CASE_INSENSITIVE) | OBJ_OPENLINK, 0, NULL );
+-    if (!(status = NtOpenFile( &disk, access, &part, &io, sharing, 0 )))
++    if ((status = NtOpenFile( &disk, access, &part, &io, sharing, 0 )) >= 0 && disk)
+     {
+         name.Buffer += len + 1;
+         for (;;)
+@@ -5858,10 +5858,11 @@ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK acc
+         }
+         NtClose( wait_handle );
+     }
+-    if (!status)
++    if (!status || (wait && handle && (NTSTATUS)status >= 0 && status != STATUS_PENDING && status != STATUS_REPARSE))
+     {
+         *ret_handle = handle;
+         if (information) *information = result;
++        else status = STATUS_SUCCESS; /* internal callers only need the handle */
+     }
+     else if (handle) NtClose( handle );
+     return status;
+diff --git a/server/async.c b/server/async.c
+index aac7a2c..d230def 100644
+--- a/server/async.c
++++ b/server/async.c
+@@ -117,6 +117,7 @@ struct async
+     unsigned int         canceled :1;     /* have we already queued cancellation for this async? */
+     unsigned int         unknown_status :1; /* initial status is not known yet */
+     unsigned int         blocking :1;     /* async is blocking */
++    unsigned int         inherit_open :1;  /* set OBJ_INHERIT only when CREATE is claimed */
+     unsigned int         server_result :1; /* no client APC; fetch the result after waiting */
+     unsigned int         is_system :1;    /* background system operation not affecting userspace visible state. */
+     struct completion   *completion;      /* completion associated with fd */
+@@ -344,6 +345,7 @@ struct async *create_async( struct fd *fd, struct thread *thread, const struct a
+     async->blocking      = !is_fd_overlapped( fd );
+     async->server_result = 0;
+     async->open_file     = NULL;
++    async->inherit_open  = 0;
+     async->is_system     = 0;
+     async->completion    = fd_get_completion( fd, &async->comp_key );
+     async->comp_flags    = 0;
+@@ -665,14 +667,24 @@ static void cancel_async( struct async *async )
+ 
+ /* CREATE and name queries wait for the final IOSB, even on overlapped
+  * handles. No client APC or caller-owned buffer outlives the opening thread. */
+-obj_handle_t async_handoff_device( struct async *async, struct object *open_file )
++obj_handle_t async_handoff_device( struct async *async, struct object *open_file, unsigned int attr )
+ {
+     obj_handle_t wait = async_handoff( async, NULL, 1 );
+ 
+     if (wait)
+     {
+         async->server_result = 1;
+-        if (open_file) async->open_file = grab_object( open_file );
++        if (open_file)
++        {
++            async->open_file = grab_object( open_file );
++            if (attr & OBJ_INHERIT)
++            {
++                /* Still in the request which allocated this handle. No
++                 * child can inherit it while CREATE is pending. */
++                set_handle_flags( current->process, async->data.handle, HANDLE_FLAG_INHERIT, 0 );
++                async->inherit_open = 1;
++            }
++        }
+         list_add_tail( &current->queries, &async->query_entry );
+     }
+     return wait;
+@@ -1006,13 +1018,19 @@ DECL_HANDLER(get_device_create_result)
+         set_error( STATUS_INVALID_DEVICE_STATE );
+     else if (async->iosb->status == STATUS_REPARSE)
+         set_error( STATUS_REPARSE_POINT_NOT_RESOLVED );
+-    else if (async->iosb->status)
+-        set_error( async->iosb->status );
+     else
+     {
+-        reply->information = async->iosb->result;
+-        reply->handle = async->data.handle;
+-        async->data.handle = 0;
++        unsigned int status = async->iosb->status;
++
++        if ((NTSTATUS)status >= 0)
++        {
++            if (async->inherit_open)
++                set_handle_flags( current->process, async->data.handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT );
++            reply->information = async->iosb->result;
++            reply->handle = async->data.handle;
++            async->data.handle = 0;
++        }
++        set_error( status );
+     }
+     release_object( async );
+ }
+diff --git a/server/device.c b/server/device.c
+index 1f8ca11..265e06b 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -200,6 +200,7 @@ struct device_file
+     int                    local_close;   /* opening manager owns CLEANUP and CLOSE */
+     int                    created;       /* CREATE completed successfully */
+     int                    closed;        /* last handle queued CLEANUP */
++    struct irp_call       *cleanup;       /* reserved before CREATE, no file reference yet */
+     struct list            entry;         /* entry in device list */
+     struct list            requests;      /* list of pending irp requests */
+ };
+@@ -601,6 +602,7 @@ static struct object *device_open_file( struct object *obj, unsigned int access,
+     file->device = (struct device *)grab_object( device );
+     file->fd = NULL;
+     file->local_cleanup = file->local_close = file->created = file->closed = 0;
++    file->cleanup = NULL;
+     list_init( &file->kernel_object );
+     list_init( &file->requests );
+     list_add_tail( &device->files, &file->entry );
+@@ -632,6 +634,17 @@ static struct object *device_open_file( struct object *obj, unsigned int access,
+         return NULL;
+     }
+ 
++    /* A last handle can disappear while CREATE is pending. Reserve its
++     * CLEANUP before committing the open; never pin the file from itself. */
++    if (device->manager)
++    {
++        union irp_params params = { .type = IRP_CALL_CLEANUP };
++        if (!(file->cleanup = create_irp( NULL, &params, NULL )))
++        {
++            release_object( file );
++            return NULL;
++        }
++    }
+     allow_fd_caching( file->fd );
+     return &file->obj;
+ }
+@@ -672,10 +685,11 @@ static struct list *device_file_get_kernel_obj_list( struct object *obj )
+ 
+ static int queue_cleanup( struct device_file *file, struct thread *thread )
+ {
+-    union irp_params params = { .type = IRP_CALL_CLEANUP };
+-    struct irp_call *irp;
++    struct irp_call *irp = file->cleanup;
+ 
+-    if (!(irp = create_irp( file, &params, NULL ))) return 0;
++    if (!irp || !file->device->manager) return 0;
++    file->cleanup = NULL;
++    irp->file = (struct device_file *)grab_object( file );
+     file->closed = 1;
+     file->local_cleanup = thread && thread->process == file->device->manager->process;
+     add_irp_to_queue( file->device->manager, irp, thread );
+@@ -702,6 +716,7 @@ static void device_file_destroy( struct object *obj )
+         list_remove( &irp->dev_entry );
+         release_object( irp );  /* no longer on the device queue */
+     }
++    if (file->cleanup) release_object( file->cleanup );
+     if (file->fd) release_object( file->fd );
+     list_remove( &file->entry );
+     release_object( file->device );
+@@ -815,7 +830,7 @@ bool query_device_file_name( struct object *obj, obj_handle_t *wait, bool object
+         release_object( iosb );
+         params.query.info_class = FileNameInformation;
+         queue_irp( file, &params, async );
+-        *wait = async_handoff_device( async, NULL );
++        *wait = async_handoff_device( async, NULL, 0 );
+         release_object( async );
+     }
+     return true;
+diff --git a/server/fd.c b/server/fd.c
+index 1d8fd4b..a05b531 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3174,7 +3174,7 @@ DECL_HANDLER(open_file_object)
+                 (async = create_request_async_data( fd, &async_data, 1, filename.str, filename.len )))
+             {
+                 fd->fd_ops->create( fd, async, req, get_handle_access( current->process, reply->handle ) );
+-                reply->wait = async_handoff_device( async, result );
++                reply->wait = async_handoff_device( async, result, req->attributes );
+                 if (reply->wait) reply->handle = 0; /* private until get_device_create_result */
+                 stage = "handoff";  /* initial status, not driver completion */
+                 release_object( async );
+diff --git a/server/file.h b/server/file.h
+index 218a12f..ed2d23a 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -272,7 +272,7 @@ extern struct async *create_async( struct fd *fd, struct thread *thread, const s
+ extern struct async *create_request_async( struct fd *fd, const struct async_data *data, int is_system );
+ extern struct async *create_request_async_data( struct fd *fd, const struct async_data *data, int is_system,
+                                                const void *input, data_size_t size );
+-extern obj_handle_t async_handoff_device( struct async *async, struct object *open_file );
++extern obj_handle_t async_handoff_device( struct async *async, struct object *open_file, unsigned int attr );
+ extern void cleanup_thread_queries( struct thread *thread );
+ extern obj_handle_t async_handoff( struct async *async, data_size_t *result, int force_blocking );
+ extern void queue_async( struct async_queue *queue, struct async *async );
+diff --git a/server/handle.c b/server/handle.c
+index 706ff1e..c7129b7 100644
+--- a/server/handle.c
++++ b/server/handle.c
+@@ -529,8 +529,7 @@ unsigned int get_obj_handle_count( struct process *process, const struct object
+ 
+ /* get/set the handle reserved flags */
+ /* return the old flags (or -1 on error) */
+-static int set_handle_flags( struct process *process, obj_handle_t handle,
+-                             unsigned int mask, unsigned int flags )
++int set_handle_flags( struct process *process, obj_handle_t handle, unsigned int mask, unsigned int flags )
+ {
+     struct handle_entry *entry;
+     unsigned int old_access;
+diff --git a/server/handle.h b/server/handle.h
+index 1d01d32..5694709 100644
+--- a/server/handle.h
++++ b/server/handle.h
+@@ -42,6 +42,7 @@ extern unsigned int close_handle( struct process *process, obj_handle_t handle )
+ extern struct object *get_handle_obj( struct process *process, obj_handle_t handle,
+                                       unsigned int access, const struct object_ops *ops );
+ extern unsigned int get_handle_access( struct process *process, obj_handle_t handle );
++extern int set_handle_flags( struct process *process, obj_handle_t handle, unsigned int mask, unsigned int flags );
+ extern obj_handle_t duplicate_handle( struct process *src, obj_handle_t src_handle, struct process *dst,
+                                       unsigned int access, unsigned int attr, unsigned int options );
+ extern obj_handle_t open_object( struct process *process, obj_handle_t parent, unsigned int access,

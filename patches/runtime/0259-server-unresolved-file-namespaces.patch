@@ -1,0 +1,119 @@
+Subject: [PATCH] server: Distinguish missing DOS links, device names and pipes.
+
+An unresolved file-object lookup is not necessarily a driver request.
+For a missing leaf, report the namespace that actually received the lookup
+instead of inferring it from the input prefix. Keep other failures generic.
+The existing FINEWINE_DEVICE_OPEN opt-in still applies. No leaf text, path,
+hash or handle is emitted, no lookup is repeated and no status is changed.
+
+Tests: tests/runtime/driver-security.c and tests/runtime/driver-io-check.py.
+
+FineWine.
+---
+diff --git a/server/device.c b/server/device.c
+index 1ac8e41..7be75e7 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -569,6 +569,7 @@ struct object *lookup_file_object( const struct object_params *params, struct de
+     if (!(obj = lookup_object_path( params->root, params->name, params->attr, &left, filename ))) return NULL;
+     if (left.len)
+     {
++        if (!params->ops) filename->lookup_stage = file_lookup_stage( obj );
+         set_error( STATUS_OBJECT_NAME_NOT_FOUND );
+         release_object( obj );
+         return NULL;
+diff --git a/server/directory.c b/server/directory.c
+index 791a385..912f87d 100644
+--- a/server/directory.c
++++ b/server/directory.c
+@@ -25,6 +25,7 @@
+ #include <stdarg.h>
+ #include <stdlib.h>
+ #include <stdio.h>
++#include <string.h>
+ #include <sys/types.h>
+ 
+ #include "ntstatus.h"
+@@ -109,6 +110,7 @@ static const struct object_ops directory_ops =
+     .destroy     = directory_destroy,
+ };
+ 
++static const WCHAR dir_deviceW[] = {'D','e','v','i','c','e'};
+ static const WCHAR dir_globalW[] = {'G','L','O','B','A','L','?','?'};
+ static const struct unicode_str dir_global_str = {dir_globalW, sizeof(dir_globalW)};
+ 
+@@ -116,6 +118,21 @@ static struct directory *root_directory;
+ static struct directory *dir_objtype;
+ 
+ 
++/* Classify only the parent reached by the normal lookup. Never examine
++ * the missing leaf, traverse a second time, or assume an intended target. */
++const char *file_lookup_stage( const struct object *parent )
++{
++    const struct object_name *name = parent->name;
++
++    if (is_pipe_namespace( parent )) return "lookup-pipe";
++    if (parent->ops == &directory_ops && name && name->parent == &root_directory->obj)
++    {
++        if (name->len == sizeof(dir_globalW) && !memcmp( name->name, dir_globalW, name->len )) return "lookup-dos";
++        if (name->len == sizeof(dir_deviceW) && !memcmp( name->name, dir_deviceW, name->len )) return "lookup-device";
++    }
++    return "lookup";
++}
++
+ static struct type_descr *types[] =
+ {
+     &objtype_type,
+@@ -354,7 +371,6 @@ void init_directories( struct fd *intl_fd )
+     static const WCHAR dos_targetW[] = {'\\','?','?'};
+     static const struct unicode_str dos_target_str = {dos_targetW, sizeof(dos_targetW)};
+     static const WCHAR dir_driverW[] = {'D','r','i','v','e','r'};
+-    static const WCHAR dir_deviceW[] = {'D','e','v','i','c','e'};
+     static const WCHAR dir_objtypeW[] = {'O','b','j','e','c','t','T','y','p','e','s'};
+     static const WCHAR dir_kernelW[] = {'K','e','r','n','e','l','O','b','j','e','c','t','s'};
+     static const WCHAR dir_nlsW[] = {'N','L','S'};
+diff --git a/server/fd.c b/server/fd.c
+index cf17226..5b2037f 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3154,7 +3154,7 @@ DECL_HANDLER(open_file_object)
+     if (!obj)
+     {
+         free( filename.str );
+-        trace_device_open( NULL, "lookup", get_error() );
++        trace_device_open( NULL, filename.lookup_stage ? filename.lookup_stage : "lookup", get_error() );
+         return;
+     }
+ 
+diff --git a/server/file.h b/server/file.h
+index 46ce90c..dcf0fbc 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -217,8 +217,11 @@ struct device_path
+ {
+     WCHAR       *str;
+     data_size_t  len;
++    const char  *lookup_stage; /* fixed diagnostic label for an unresolved leaf */
+ };
+ 
++extern bool is_pipe_namespace( const struct object *obj );
++extern const char *file_lookup_stage( const struct object *parent );
+ extern struct object *lookup_file_object( const struct object_params *params, struct device_path *filename );
+ extern struct object *lookup_object_path( struct object *root, struct unicode_str name, unsigned int attr,
+                                           struct unicode_str *left, struct device_path *filename );
+diff --git a/server/named_pipe.c b/server/named_pipe.c
+index 8096d1a..a3da6d9 100644
+--- a/server/named_pipe.c
++++ b/server/named_pipe.c
+@@ -502,6 +502,11 @@ static WCHAR *named_pipe_device_get_full_name( struct object *obj, data_size_t m
+     return ret;
+ }
+ 
++bool is_pipe_namespace( const struct object *obj )
++{
++    return obj->ops == &named_pipe_device_ops || obj->ops == &named_pipe_dir_ops;
++}
++
+ static struct object *named_pipe_device_lookup_name( struct object *obj, struct unicode_str *name,
+                                                      unsigned int attr, struct object *root )
+ {

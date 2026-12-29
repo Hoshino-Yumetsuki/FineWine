@@ -1,0 +1,374 @@
+Subject: [PATCH] ntdll, server: Scope temporary volume handles to their opening thread.
+
+Keep internal MountMgr and disk handles associated with their private
+CREATE wait until the caller closes the guard. Thread exit can then clean
+up an open even while an internal query is waiting. Resolve a mapping to
+an identity first; open its directory only after the volume access check
+and revalidate the root. A file as an intermediate component is a missing
+path, not a request to open the final file as a directory.
+
+Regenerate protocol 1006 and build wineserver and Unix ntdll together.
+Test: tests/runtime/driver-volume.c.
+
+FineWine.
+---
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 4f70b63..772a806 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2034,7 +2034,7 @@ static NTSTATUS server_get_file_info( HANDLE handle, IO_STATUS_BLOCK *io, void *
+ 
+ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                                              ULONG sharing, ULONG options, ULONG disposition, ULONG file_attrs,
+-                                             ULONG_PTR *information );
++                                             ULONG_PTR *information, HANDLE *guard );
+ 
+ 
+ /* retrieve device/inode number for all the drives */
+@@ -2139,7 +2139,7 @@ static NTSTATUS get_mountmgr_fs_info( HANDLE handle, int fd, struct mountmgr_uni
+     OBJECT_ATTRIBUTES attr;
+     UNICODE_STRING string;
+     char *unix_name;
+-    HANDLE mountmgr;
++    HANDLE mountmgr, guard;
+     unsigned int status;
+     int letter = -1;
+ 
+@@ -2163,11 +2163,11 @@ static NTSTATUS get_mountmgr_fs_info( HANDLE handle, int fd, struct mountmgr_uni
+     InitializeObjectAttributes( &attr, &string, 0, NULL, NULL );
+     status = server_open_file_object( &mountmgr, GENERIC_READ | SYNCHRONIZE, &attr,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT,
+-                                      FILE_OPEN, 0, NULL );
++                                      FILE_OPEN, 0, NULL, &guard );
+     if (status) return status;
+ 
+     status = sync_ioctl( mountmgr, IOCTL_MOUNTMGR_QUERY_UNIX_DRIVE, drive, sizeof(*drive), drive, size );
+-    NtClose( mountmgr );
++    NtClose( guard );
+     if (status == STATUS_BUFFER_OVERFLOW) status = STATUS_SUCCESS;
+     else if (status) WARN("failed to retrieve filesystem type from mountmgr, status %#x\n", status);
+     return status;
+@@ -4439,17 +4439,22 @@ static NTSTATUS check_volume_identity( HANDLE handle, const struct stat *expecte
+     return status;
+ }
+ 
++struct native_volume_root
++{
++    WCHAR drive[ARRAY_SIZE(dos_prefixW)];
++    struct stat st;
++};
++
+ /* MountMgr records the existing dosdevices link text as the unique id.
+  * Compare it, never use it as a pathname. A stale mount or a DOS alias
+  * alone is not authority to open a volume. */
+-static NTSTATUS open_volume_root( const UNICODE_STRING *volume, WCHAR letter, const char *id,
+-                                  unsigned int id_len, HANDLE *root, dev_t *dev )
++static NTSTATUS match_volume_root( const UNICODE_STRING *volume, WCHAR letter, const char *id,
++                                   unsigned int id_len, struct native_volume_root *root )
+ {
+     WCHAR drive[ARRAY_SIZE(dos_prefixW)], buffer[33];
+     UNICODE_STRING name = {sizeof(drive) - sizeof(WCHAR), sizeof(drive), drive};
+     UNICODE_STRING target = {0, sizeof(buffer), buffer};
+     OBJECT_ATTRIBUTES attr;
+-    IO_STATUS_BLOCK io;
+     struct stat st, unix_root;
+     char *path, link[4096];
+     HANDLE handle;
+@@ -4492,16 +4497,9 @@ static NTSTATUS open_volume_root( const UNICODE_STRING *volume, WCHAR letter, co
+         goto done;
+     }
+ 
+-    name.Length = sizeof(drive);  /* open the already mapped DOS drive root, not the raw disk */
+-    status = NtOpenFile( &handle, FILE_TRAVERSE | FILE_LIST_DIRECTORY, &attr, &io,
+-                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE );
+-    if (status) goto done;
+-    if ((status = check_volume_identity( handle, &st ))) NtClose( handle );
+-    else
+-    {
+-        *root = handle;
+-        *dev = st.st_dev;
+-    }
++    /* Do not acquire the directory while the volume CREATE can still block. */
++    memcpy( root->drive, drive, sizeof(drive) );
++    root->st = st;
+ done:
+     free( path );
+     return status;
+@@ -4510,7 +4508,7 @@ done:
+ /* Query by the complete DeviceName, then require a live, direct X: link.
+  * A volume GUID, a directory mount or an unregistered device is not a drive.
+  * Success with no root is the only case that resumes normal device lookup. */
+-static NTSTATUS get_volume_root( const UNICODE_STRING *volume, HANDLE *root, dev_t *dev )
++static NTSTATUS get_volume_root( const UNICODE_STRING *volume, struct native_volume_root *root )
+ {
+     struct { MOUNTMGR_MOUNT_POINT point; WCHAR name[32]; } query = {0};
+     unsigned int i, size = 1024, header = offsetof(MOUNTMGR_MOUNT_POINTS, MountPoints);
+@@ -4520,11 +4518,10 @@ static NTSTATUS get_volume_root( const UNICODE_STRING *volume, HANDLE *root, dev
+     SIZE_T alloc_size;
+     OBJECT_ATTRIBUTES attr;
+     UNICODE_STRING name;
+-    IO_STATUS_BLOCK io;
+     NTSTATUS status;
+-    HANDLE mgr;
++    HANDLE mgr, guard;
+ 
+-    *root = NULL;
++    root->drive[0] = 0;
+     if (volume->Length > sizeof(query.name)) return STATUS_SUCCESS;
+     query.point.DeviceNameOffset = sizeof(query.point);
+     query.point.DeviceNameLength = volume->Length;
+@@ -4532,10 +4529,10 @@ static NTSTATUS get_volume_root( const UNICODE_STRING *volume, HANDLE *root, dev
+ 
+     init_unicode_string( &name, MOUNTMGR_DEVICE_NAME );
+     InitializeObjectAttributes( &attr, &name, OBJ_OPENLINK, 0, NULL );
+-    status = NtOpenFile( &mgr, GENERIC_READ | SYNCHRONIZE, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE,
+-                         FILE_SYNCHRONOUS_IO_NONALERT );
++    status = server_open_file_object( &mgr, GENERIC_READ | SYNCHRONIZE, &attr, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                                      FILE_SYNCHRONOUS_IO_NONALERT, FILE_OPEN, 0, NULL, &guard );
+     if (status == STATUS_OBJECT_NAME_NOT_FOUND) return STATUS_SUCCESS;
+-    if (status < 0 || !mgr) return status;
++    if (status) return status;
+     for (;;)
+     {
+         /* The ioctl reply must be writable in the Wine address space, not
+@@ -4556,7 +4553,7 @@ static NTSTATUS get_volume_root( const UNICODE_STRING *volume, HANDLE *root, dev
+         if (status) break;
+         points = allocation;
+     }
+-    NtClose( mgr );
++    NtClose( guard );
+     if (status) goto done;
+     if (points->Size < header || points->Size > size ||
+         points->NumberOfMountPoints > (points->Size - header) / sizeof(*points->MountPoints))
+@@ -4582,8 +4579,8 @@ static NTSTATUS get_volume_root( const UNICODE_STRING *volume, HANDLE *root, dev
+         name.Length = name.MaximumLength = point->SymbolicLinkNameLength;
+         if (!MOUNTMGR_IS_DRIVE_LETTER(&name) || !point->UniqueIdLength || point->DeviceNameLength != volume->Length ||
+             wcsnicmp( (WCHAR *)((char *)points + device), volume->Buffer, volume->Length / sizeof(WCHAR) )) continue;
+-        status = open_volume_root( volume, name.Buffer[12], (char *)points + id, point->UniqueIdLength, root, dev );
+-        if (status || *root) break;
++        status = match_volume_root( volume, name.Buffer[12], (char *)points + id, point->UniqueIdLength, root );
++        if (status || root->drive[0]) break;
+     }
+ done:
+     if (allocation)
+@@ -4647,42 +4644,54 @@ static NTSTATUS open_native_volume_file( HANDLE *handle, const OBJECT_ATTRIBUTES
+ {
+     UNICODE_STRING name = {len * sizeof(WCHAR), len * sizeof(WCHAR), attr->ObjectName->Buffer};
+     const WCHAR *end = name.Buffer + attr->ObjectName->Length / sizeof(WCHAR);
++    struct native_volume_root root;
++    UNICODE_STRING drive = {sizeof(root.drive), sizeof(root.drive), root.drive};
+     OBJECT_ATTRIBUTES part;
+-    HANDLE dir, next, disk;
++    HANDLE dir, next, disk, guard;
+     IO_STATUS_BLOCK io;
+     NTSTATUS status;
+-    dev_t dev;
+ 
+-    if ((status = get_volume_root( &name, &dir, &dev )) || !dir) return status;
+-    /* Check the volume's own DACL as well as the filesystem DACLs. */
++    if ((status = get_volume_root( &name, &root )) || !root.drive[0]) return status;
++    /* The server owns the internal volume handle until guard is closed.
++     * Verify volume access before opening any directory, then recheck the
++     * identity of the mapped root after the blocking device CREATE. */
+     InitializeObjectAttributes( &part, &name, (attr->Attributes & OBJ_CASE_INSENSITIVE) | OBJ_OPENLINK, 0, NULL );
+-    if ((status = NtOpenFile( &disk, access, &part, &io, sharing, 0 )) >= 0 && disk)
++    if ((status = server_open_file_object( &disk, access, &part, sharing, 0, FILE_OPEN, 0, NULL, &guard ))) return status;
++    InitializeObjectAttributes( &part, &drive, OBJ_CASE_INSENSITIVE, 0, NULL );
++    status = NtOpenFile( &dir, FILE_TRAVERSE | FILE_LIST_DIRECTORY, &part, &io,
++                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE );
++    if (status) goto done;
++    if ((status = check_volume_identity( dir, &root.st )))
++    {
++        NtClose( dir );
++        goto done;
++    }
++    name.Buffer += len + 1;
++    for (;;)
+     {
+-        name.Buffer += len + 1;
+-        for (;;)
++        WCHAR *p = name.Buffer;
++        while (p < end && *p != '\\') p++;
++        name.Length = name.MaximumLength = (p - name.Buffer) * sizeof(WCHAR);
++        if (p == end)
+         {
+-            WCHAR *p = name.Buffer;
+-            while (p < end && *p != '\\') p++;
+-            name.Length = name.MaximumLength = (p - name.Buffer) * sizeof(WCHAR);
+-            if (p == end)
+-            {
+-                part = *attr;
+-                part.ObjectName = &name;
+-                status = open_volume_child( handle, dir, dev, &part, access, attributes, sharing, options );
+-                break;
+-            }
+-            InitializeObjectAttributes( &part, &name, attr->Attributes & OBJ_CASE_INSENSITIVE, 0, NULL );
+-            status = open_volume_child( &next, dir, dev, &part, FILE_TRAVERSE | FILE_LIST_DIRECTORY, 0,
+-                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE );
+-            if (status == STATUS_OBJECT_NAME_NOT_FOUND) status = STATUS_OBJECT_PATH_NOT_FOUND;
+-            if (status) break;
+-            NtClose( dir );
+-            dir = next;
+-            name.Buffer = p + 1;
++            part = *attr;
++            part.ObjectName = &name;
++            status = open_volume_child( handle, dir, root.st.st_dev, &part, access, attributes, sharing, options );
++            break;
+         }
+-        NtClose( disk );
++        InitializeObjectAttributes( &part, &name, attr->Attributes & OBJ_CASE_INSENSITIVE, 0, NULL );
++        status = open_volume_child( &next, dir, root.st.st_dev, &part, FILE_TRAVERSE | FILE_LIST_DIRECTORY, 0,
++                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE );
++        if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_NOT_A_DIRECTORY)
++            status = STATUS_OBJECT_PATH_NOT_FOUND;
++        if (status) break;
++        NtClose( dir );
++        dir = next;
++        name.Buffer = p + 1;
+     }
+     NtClose( dir );
++done:
++    NtClose( guard );
+     return status;
+ }
+ 
+@@ -4744,7 +4753,7 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+     if (status == STATUS_BAD_DEVICE_TYPE)
+     {
+         status = server_open_file_object( handle, access, &new_attr, sharing, options, disposition, attributes,
+-                                          &io->Information );
++                                          &io->Information, NULL );
+         goto done;
+     }
+ 
+@@ -4947,7 +4956,7 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
+ 
+     status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE );
+     if (status == STATUS_BAD_DEVICE_TYPE &&
+-        !(status = server_open_file_object( &file, 0, &new_attr, 0, 0, FILE_OPEN, 0, NULL )))
++        !(status = server_open_file_object( &file, 0, &new_attr, 0, 0, FILE_OPEN, 0, NULL, NULL )))
+     {
+         NtClose( file );
+         status = STATUS_INVALID_INFO_CLASS;
+@@ -5818,7 +5827,7 @@ static void set_sync_iosb( IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR info,
+ 
+ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                                              ULONG sharing, ULONG options, ULONG disposition, ULONG file_attrs,
+-                                             ULONG_PTR *information )
++                                             ULONG_PTR *information, HANDLE *guard )
+ {
+     ULONG_PTR result = FILE_OPENED; /* open_file implementations without a driver IRP */
+     unsigned int status;
+@@ -5850,21 +5859,29 @@ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK acc
+             SERVER_START_REQ( get_device_create_result )
+             {
+                 req->wait = wait;
++                req->temporary = !!guard;
+                 status = wine_server_call( req );
+                 handle = wine_server_ptr_handle( reply->handle );
+                 result = reply->information; /* FILE_SUPERSEDED is zero */
+             }
+             SERVER_END_REQ;
+         }
+-        NtClose( wait_handle );
+     }
+     if (!status || (wait && handle && (NTSTATUS)status >= 0 && status != STATUS_PENDING && status != STATUS_REPARSE))
+     {
++        /* Internal callers close only the guard. A driver open remains
++         * owned by this thread's private wait through the blocking ioctl. */
++        if (guard)
++        {
++            *guard = wait ? wine_server_ptr_handle( wait ) : handle;
++            wait = 0;
++        }
+         *ret_handle = handle;
+         if (information) *information = result;
+         else status = STATUS_SUCCESS; /* internal callers only need the handle */
+     }
+     else if (handle) NtClose( handle );
++    if (wait) NtClose( wine_server_ptr_handle( wait ) );
+     return status;
+ }
+ 
+diff --git a/server/async.c b/server/async.c
+index d230def..d7d855d 100644
+--- a/server/async.c
++++ b/server/async.c
+@@ -117,6 +117,7 @@ struct async
+     unsigned int         canceled :1;     /* have we already queued cancellation for this async? */
+     unsigned int         unknown_status :1; /* initial status is not known yet */
+     unsigned int         blocking :1;     /* async is blocking */
++    unsigned int         borrowed_open :1; /* temporary handle returned once, owned by the wait */
+     unsigned int         inherit_open :1;  /* set OBJ_INHERIT only when CREATE is claimed */
+     unsigned int         server_result :1; /* no client APC; fetch the result after waiting */
+     unsigned int         is_system :1;    /* background system operation not affecting userspace visible state. */
+@@ -346,6 +347,7 @@ struct async *create_async( struct fd *fd, struct thread *thread, const struct a
+     async->server_result = 0;
+     async->open_file     = NULL;
+     async->inherit_open  = 0;
++    async->borrowed_open = 0;
+     async->is_system     = 0;
+     async->completion    = fd_get_completion( fd, &async->comp_key );
+     async->comp_flags    = 0;
+@@ -715,7 +717,7 @@ static int async_close_handle( struct object *obj, struct process *process, obj_
+         list_remove( &async->query_entry );
+         async->wait_handle = 0;
+         if (!async->terminated && !async->canceled) cancel_async( async );
+-        /* A failed or abandoned CREATE never handed the file to the caller.
++        /* Failed or abandoned CREATE, or an internal temporary open.
+          * This path also runs during cleanup_thread_queries(). */
+         if (owns_open_handle( async )) close_handle( process, async->data.handle );
+     }
+@@ -1012,7 +1014,7 @@ DECL_HANDLER(get_device_create_result)
+ 
+     if (!async) return;
+     if (!async->server_result || async->thread != current || async->wait_handle != req->wait ||
+-        !async->signaled || !owns_open_handle( async ))
++        !async->signaled || async->borrowed_open || !owns_open_handle( async ))
+         set_error( STATUS_INVALID_HANDLE );
+     else if (async->iosb->status == STATUS_PENDING)
+         set_error( STATUS_INVALID_DEVICE_STATE );
+@@ -1024,11 +1026,14 @@ DECL_HANDLER(get_device_create_result)
+ 
+         if ((NTSTATUS)status >= 0)
+         {
+-            if (async->inherit_open)
++            if (!req->temporary && async->inherit_open)
+                 set_handle_flags( current->process, async->data.handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT );
+             reply->information = async->iosb->result;
+             reply->handle = async->data.handle;
+-            async->data.handle = 0;
++            /* An internal volume query may block with the file open. Leave
++             * it on the thread's cleanup list until the private wait closes. */
++            if (req->temporary) async->borrowed_open = 1;
++            else async->data.handle = 0;
+         }
+         set_error( status );
+     }
+diff --git a/server/protocol.def b/server/protocol.def
+index b0154f9..b7416c3 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4441,6 +4441,7 @@ struct kernel_module_info
+ /* Collect the completed CREATE and take ownership of its file handle. */
+ @REQ(get_device_create_result)
+     obj_handle_t wait;           /* private wait handle of the opening thread */
++    int          temporary;      /* retain ownership until the wait closes */
+ @REPLY
+     obj_handle_t handle;         /* opened file, only on success */
+     apc_param_t  information;    /* the driver's IoStatus.Information */
+diff --git a/tools/make_requests b/tools/make_requests
+index 7dfae33..5b9dfc0 100755
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,8 +327,8 @@ sub GET_PROTOCOL_VERSION()
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    # CREATE passes disposition and file attributes and has a private result request.
+-    return $protocol < 1004 ? 1004 : $protocol;
++    # Internal device opens can keep a temporary handle bound to the wait.
++    return $protocol < 1005 ? 1005 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server

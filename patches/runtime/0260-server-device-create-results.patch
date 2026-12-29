@@ -1,0 +1,536 @@
+Subject: [PATCH] server, ntoskrnl, ntdll: Preserve device CREATE inputs and completion information.
+
+Pass the caller's disposition, file attributes and full create options to
+the host. Keep the IRP union at 32 bytes and reject invalid public share
+or disposition values before narrowing them. Only driver-local opens imply
+FILE_OPEN. Do not change the granted access, DACL or share policy.
+
+Use a private synchronous result instead of a callback for the blocking
+CREATE. Deliver the file only when the original thread claims a successful
+completion. Closing an abandoned wait drops its unclaimed handle, not an
+unrelated object reusing that value. Keep IoStatus.Information separate
+from buffer sizes, including zero and pending completions.
+
+Regenerate protocol 1005 and rebuild wineserver, Unix ntdll.so and both
+ntoskrnl images together. No extended attribute or allocation-size support.
+Tests: tests/runtime/driver-query.c and tests/runtime/driver-volume.c.
+
+FineWine.
+---
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 1f25585..c4dbd32 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2033,7 +2033,8 @@ static NTSTATUS server_get_file_info( HANDLE handle, IO_STATUS_BLOCK *io, void *
+ 
+ 
+ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+-                                             ULONG sharing, ULONG options );
++                                             ULONG sharing, ULONG options, ULONG disposition, ULONG file_attrs,
++                                             ULONG_PTR *information );
+ 
+ 
+ /* retrieve device/inode number for all the drives */
+@@ -2161,7 +2162,8 @@ static NTSTATUS get_mountmgr_fs_info( HANDLE handle, int fd, struct mountmgr_uni
+     init_unicode_string( &string, MOUNTMGR_DEVICE_NAME );
+     InitializeObjectAttributes( &attr, &string, 0, NULL, NULL );
+     status = server_open_file_object( &mountmgr, GENERIC_READ | SYNCHRONIZE, &attr,
+-                                      FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT );
++                                      FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_SYNCHRONOUS_IO_NONALERT,
++                                      FILE_OPEN, 0, NULL );
+     if (status) return status;
+ 
+     status = sync_ioctl( mountmgr, IOCTL_MOUNTMGR_QUERY_UNIX_DRIVE, drive, sizeof(*drive), drive, size );
+@@ -4437,8 +4439,8 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+ 
+     if (status == STATUS_BAD_DEVICE_TYPE)
+     {
+-        status = server_open_file_object( handle, access, &new_attr, sharing, options );
+-        if (status == STATUS_SUCCESS) io->Information = FILE_OPENED;
++        status = server_open_file_object( handle, access, &new_attr, sharing, options, disposition, attributes,
++                                          &io->Information );
+         goto done;
+     }
+ 
+@@ -4641,7 +4643,7 @@ NTSTATUS WINAPI NtQueryFullAttributesFile( const OBJECT_ATTRIBUTES *attr,
+ 
+     status = get_nt_and_unix_names( &new_attr, &nt_name, &unix_name, FILE_OPEN, TRUE );
+     if (status == STATUS_BAD_DEVICE_TYPE &&
+-        !(status = server_open_file_object( &file, 0, &new_attr, 0, 0 )))
++        !(status = server_open_file_object( &file, 0, &new_attr, 0, 0, FILE_OPEN, 0, NULL )))
+     {
+         NtClose( file );
+         status = STATUS_INVALID_INFO_CLASS;
+@@ -5511,33 +5513,53 @@ static void set_sync_iosb( IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR info,
+ 
+ 
+ static unsigned int server_open_file_object( HANDLE *ret_handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+-                                             ULONG sharing, ULONG options )
++                                             ULONG sharing, ULONG options, ULONG disposition, ULONG file_attrs,
++                                             ULONG_PTR *information )
+ {
+-    HANDLE handle, wait_handle;
+-    struct async_irp *async;
++    ULONG_PTR result = FILE_OPENED; /* open_file implementations without a driver IRP */
+     unsigned int status;
+-
+-    if (!(async = (struct async_irp *)alloc_fileio( sizeof(*async), irp_completion )))
+-        return STATUS_NO_MEMORY;
++    obj_handle_t wait;
++    HANDLE handle;
+ 
+     SERVER_START_REQ( open_file_object )
+     {
+-        req->access     = access;
+-        req->attributes = attr->Attributes;
+-        req->rootdir    = wine_server_obj_handle( attr->RootDirectory );
+-        req->sharing    = sharing;
+-        req->options    = options;
+-        req->async_user = wine_server_client_ptr( &async->io );
++        req->access      = access;
++        req->attributes  = attr->Attributes;
++        req->rootdir     = wine_server_obj_handle( attr->RootDirectory );
++        req->sharing     = sharing;
++        req->options     = options;
++        req->disposition = disposition;
++        req->file_attrs  = file_attrs;
+         wine_server_add_data( req, attr->ObjectName->Buffer, attr->ObjectName->Length );
+         status = wine_server_call( req );
+         handle = wine_server_ptr_handle( reply->handle );
+-        wait_handle = wine_server_ptr_handle( reply->wait );
++        wait = reply->wait;
+     }
+     SERVER_END_REQ;
+ 
+-    if (wait_handle) status = wait_async( wait_handle, FALSE );
+-    if (status) NtClose( handle );
+-    else *ret_handle = handle;
++    if (wait)
++    {
++        HANDLE wait_handle = wine_server_ptr_handle( wait );
++
++        if (!(status = wait_async( wait_handle, FALSE )))
++        {
++            SERVER_START_REQ( get_device_create_result )
++            {
++                req->wait = wait;
++                status = wine_server_call( req );
++                handle = wine_server_ptr_handle( reply->handle );
++                result = reply->information; /* FILE_SUPERSEDED is zero */
++            }
++            SERVER_END_REQ;
++        }
++        NtClose( wait_handle );
++    }
++    if (!status)
++    {
++        *ret_handle = handle;
++        if (information) *information = result;
++    }
++    else if (handle) NtClose( handle );
+     return status;
+ }
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 8370e67..1f26bde 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -985,7 +985,7 @@ struct create_security
+ };
+ 
+ static void set_create_access( IO_STACK_LOCATION *stack, struct create_security *security,
+-                               ACCESS_MASK requested, ACCESS_MASK granted, ULONG options )
++                               ACCESS_MASK requested, ACCESS_MASK granted, ULONG options, ULONG disposition )
+ {
+     FILE_OBJECT *file = stack->FileObject;
+ 
+@@ -1000,7 +1000,7 @@ static void set_create_access( IO_STACK_LOCATION *stack, struct create_security
+     security->context.DesiredAccess = granted;
+     security->context.FullCreateOptions = options;
+     stack->Parameters.Create.SecurityContext = &security->context;
+-    stack->Parameters.Create.Options = (FILE_OPEN << 24) | options;
++    stack->Parameters.Create.Options = (disposition << 24) | (options & 0x00ffffff);
+ }
+ 
+ static NTSTATUS dispatch_irp( DEVICE_OBJECT *device, IRP *irp, struct dispatch_context *context )
+@@ -1036,7 +1036,7 @@ static NTSTATUS dispatch_irp( DEVICE_OBJECT *device, IRP *irp, struct dispatch_c
+     irp_data->complete = FALSE;
+     if (extra) set_create_access( IoGetNextIrpStackLocation( irp ), (struct create_security *)(irp_data + 1),
+                                   context->params.create.requested, context->params.create.access,
+-                                  context->params.create.options );
++                                  context->params.create.options, context->params.create.disposition );
+ 
+     IoSetCompletionRoutine( irp, dispatch_irp_completion, irp_data, TRUE, TRUE, TRUE );
+     context->irp_data = irp_data;
+@@ -1093,7 +1093,7 @@ static NTSTATUS dispatch_create( struct dispatch_context *context )
+     irpsp->MajorFunction = IRP_MJ_CREATE;
+     irpsp->FileObject = file;
+     irpsp->Parameters.Create.ShareAccess = context->params.create.sharing;
+-    irpsp->Parameters.Create.FileAttributes = 0;
++    irpsp->Parameters.Create.FileAttributes = context->params.create.file_attrs;
+     irpsp->Parameters.Create.EaLength = 0;
+ 
+     irp->Tail.Overlay.OriginalFileObject = file;
+@@ -3607,7 +3607,7 @@ static NTSTATUS create_local_file( FILE_OBJECT *file, ACCESS_MASK access, ACCESS
+ 
+     stack = IoGetNextIrpStackLocation( irp );
+     stack->FileObject = file;
+-    set_create_access( stack, &security, access, granted, FILE_NON_DIRECTORY_FILE );
++    set_create_access( stack, &security, access, granted, FILE_NON_DIRECTORY_FILE, FILE_OPEN );
+     status = call_local_file( device, file, irp, IRP_MJ_CREATE );
+     if (status == STATUS_REPARSE) status = STATUS_REPARSE_POINT_NOT_RESOLVED;
+     /* Reserve all resources for teardown before the provider can commit. */
+diff --git a/server/async.c b/server/async.c
+index 69d61b4..aac7a2c 100644
+--- a/server/async.c
++++ b/server/async.c
+@@ -107,6 +107,7 @@ struct async
+     struct async_data    data;            /* data for async I/O call */
+     struct iosb         *iosb;            /* I/O status block */
+     obj_handle_t         wait_handle;     /* pre-allocated wait handle */
++    struct object       *open_file;       /* CREATE result, retained until the private wait closes */
+     unsigned int         initial_status;  /* status returned from initial request */
+     unsigned int         signaled :1;
+     unsigned int         pending :1;      /* request successfully queued, but pending */
+@@ -213,6 +214,7 @@ static void async_destroy( struct object *obj )
+     if (async->completion) release_object( async->completion );
+     if (async->event) release_object( async->event );
+     if (async->iosb) release_object( async->iosb );
++    if (async->open_file) release_object( async->open_file );
+     release_object( async->thread );
+ }
+ 
+@@ -341,6 +343,7 @@ struct async *create_async( struct fd *fd, struct thread *thread, const struct a
+     async->unknown_status = 0;
+     async->blocking      = !is_fd_overlapped( fd );
+     async->server_result = 0;
++    async->open_file     = NULL;
+     async->is_system     = 0;
+     async->completion    = fd_get_completion( fd, &async->comp_key );
+     async->comp_flags    = 0;
+@@ -480,7 +483,7 @@ obj_handle_t async_handoff( struct async *async, data_size_t *result, int force_
+ }
+ 
+ /* complete a request-based async with a pre-allocated buffer */
+-void async_request_complete( struct async *async, unsigned int status, data_size_t result,
++void async_request_complete( struct async *async, unsigned int status, apc_param_t result,
+                              data_size_t out_size, void *out_data )
+ {
+     struct iosb *iosb = async_get_iosb( async );
+@@ -504,7 +507,7 @@ void async_request_complete( struct async *async, unsigned int status, data_size
+ }
+ 
+ /* complete a request-based async */
+-void async_request_complete_alloc( struct async *async, unsigned int status, data_size_t result,
++void async_request_complete_alloc( struct async *async, unsigned int status, apc_param_t result,
+                                    data_size_t out_size, const void *out_data )
+ {
+     void *out_data_copy = NULL;
+@@ -660,20 +663,37 @@ static void cancel_async( struct async *async )
+     fd_cancel_async( async->fd, async );
+ }
+ 
+-/* Synchronous driver queries keep the original wait handle through the
+- * result request. Unlike a callback, this cannot run on a different thread. */
+-obj_handle_t async_handoff_query( struct async *async )
++/* CREATE and name queries wait for the final IOSB, even on overlapped
++ * handles. No client APC or caller-owned buffer outlives the opening thread. */
++obj_handle_t async_handoff_device( struct async *async, struct object *open_file )
+ {
+     obj_handle_t wait = async_handoff( async, NULL, 1 );
+ 
+     if (wait)
+     {
+         async->server_result = 1;
++        if (open_file) async->open_file = grab_object( open_file );
+         list_add_tail( &current->queries, &async->query_entry );
+     }
+     return wait;
+ }
+ 
++/* The application may have closed and reused a handle value while the
++ * request was in progress. Only ever deliver or close the original file. */
++static bool owns_open_handle( struct async *async )
++{
++    struct object *file;
++    unsigned int error = get_error();
++    bool match;
++
++    if (!async->open_file || !async->data.handle) return false;
++    file = get_handle_obj( async->thread->process, async->data.handle, 0, NULL );
++    match = file == async->open_file;
++    if (file) release_object( file );
++    set_error( error );
++    return match;
++}
++
+ static int async_close_handle( struct object *obj, struct process *process, obj_handle_t handle )
+ {
+     struct async *async = (struct async *)obj;
+@@ -683,6 +703,9 @@ static int async_close_handle( struct object *obj, struct process *process, obj_
+         list_remove( &async->query_entry );
+         async->wait_handle = 0;
+         if (!async->terminated && !async->canceled) cancel_async( async );
++        /* A failed or abandoned CREATE never handed the file to the caller.
++         * This path also runs during cleanup_thread_queries(). */
++        if (owns_open_handle( async )) close_handle( process, async->data.handle );
+     }
+     return 1;
+ }
+@@ -969,6 +992,31 @@ DECL_HANDLER(cancel_async)
+     }
+ }
+ 
++/* Only the original waiting thread can collect its result, exactly once.
++ * Keep the wait handle alive until the caller closes it after this request. */
++DECL_HANDLER(get_device_create_result)
++{
++    struct async *async = (struct async *)get_handle_obj( current->process, req->wait, SYNCHRONIZE, &async_ops );
++
++    if (!async) return;
++    if (!async->server_result || async->thread != current || async->wait_handle != req->wait ||
++        !async->signaled || !owns_open_handle( async ))
++        set_error( STATUS_INVALID_HANDLE );
++    else if (async->iosb->status == STATUS_PENDING)
++        set_error( STATUS_INVALID_DEVICE_STATE );
++    else if (async->iosb->status == STATUS_REPARSE)
++        set_error( STATUS_REPARSE_POINT_NOT_RESOLVED );
++    else if (async->iosb->status)
++        set_error( async->iosb->status );
++    else
++    {
++        reply->information = async->iosb->result;
++        reply->handle = async->data.handle;
++        async->data.handle = 0;
++    }
++    release_object( async );
++}
++
+ /* A file query returns the driver's own counted structure. For an object
+  * query only return the name, leaving the caller's base name in place. */
+ DECL_HANDLER(get_device_name_result)
+@@ -980,7 +1028,8 @@ DECL_HANDLER(get_device_name_result)
+     data_size_t size;
+ 
+     if (!async) return;
+-    if (!async->server_result || async->thread != current || async->wait_handle != req->wait || !async->signaled)
++    if (!async->server_result || async->open_file || async->thread != current ||
++        async->wait_handle != req->wait || !async->signaled)
+     {
+         set_error( STATUS_INVALID_HANDLE );
+         goto done;
+diff --git a/server/device.c b/server/device.c
+index 7be75e7..7caac44 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -212,8 +212,8 @@ static int device_file_close_handle( struct object *obj, struct process *process
+ static int queue_cleanup( struct device_file *file, struct thread *thread );
+ static void device_file_destroy( struct object *obj );
+ static enum server_fd_type device_file_get_fd_type( struct fd *fd );
+-static void device_file_create( struct fd *fd, struct async *async, unsigned int access, unsigned int granted,
+-                                unsigned int sharing, unsigned int options );
++static void device_file_create( struct fd *fd, struct async *async,
++                                const struct open_file_object_request *req, unsigned int granted );
+ static void device_file_read( struct fd *fd, struct async *async, file_pos_t pos );
+ static void device_file_write( struct fd *fd, struct async *async, file_pos_t pos );
+ static void device_file_flush( struct fd *fd, struct async *async );
+@@ -376,7 +376,7 @@ static struct irp_call *create_irp( struct device_file *file, const union irp_pa
+ }
+ 
+ static void set_irp_result( struct irp_call *irp, unsigned int status,
+-                            const void *out_data, data_size_t out_size, data_size_t result )
++                            const void *out_data, data_size_t out_size, apc_param_t result )
+ {
+     struct device_file *file = irp->file;
+ 
+@@ -815,7 +815,7 @@ bool query_device_file_name( struct object *obj, obj_handle_t *wait, bool object
+         release_object( iosb );
+         params.query.info_class = FileNameInformation;
+         queue_irp( file, &params, async );
+-        *wait = async_handoff_query( async );
++        *wait = async_handoff_device( async, NULL );
+         release_object( async );
+     }
+     return true;
+@@ -851,20 +851,33 @@ static void device_file_get_volume_info( struct fd *fd, struct async *async, uns
+     queue_irp( file, &params, async );
+ }
+ 
+-static void device_file_create( struct fd *fd, struct async *async, unsigned int access, unsigned int granted,
+-                                unsigned int sharing, unsigned int options )
++static void device_file_create( struct fd *fd, struct async *async,
++                                const struct open_file_object_request *req, unsigned int granted )
+ {
+     struct device_file *file = get_fd_user( fd );
+     union irp_params params;
+ 
+-    if (!file->device->manager) return;
++    if (!file->device->manager)
++    {
++        /* The Unix device has already been opened. There is no CREATE IRP. */
++        async_request_complete( async, STATUS_SUCCESS, FILE_OPENED, 0, NULL );
++        return;
++    }
++    if (req->disposition > FILE_MAXIMUM_DISPOSITION ||
++        (req->sharing & ~(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)))
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
+ 
+     memset( &params, 0, sizeof(params) );
+     params.create.type = IRP_CALL_CREATE;
+-    params.create.requested = access;
++    params.create.requested = req->access;
+     params.create.access = granted;
+-    params.create.sharing = sharing;
+-    params.create.options = options;
++    params.create.sharing = req->sharing;
++    params.create.options = req->options;
++    params.create.disposition = req->disposition;
++    params.create.file_attrs = req->file_attrs;
+     params.create.device = get_kernel_object_ptr( file->device->manager, &file->device->obj );
+     queue_irp( file, &params, async );
+ }
+diff --git a/server/fd.c b/server/fd.c
+index 5b2037f..1d8fd4b 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3161,7 +3161,7 @@ DECL_HANDLER(open_file_object)
+     if (!obj->ops->open_file) set_error( STATUS_OBJECT_TYPE_MISMATCH );
+     else if ((result = obj->ops->open_file( obj, req->access, req->sharing, req->options )))
+     {
+-        struct async_data async_data = {.user = req->async_user};
++        struct async_data async_data = {0};
+ 
+         reply->handle = alloc_handle( current->process, result, req->access, req->attributes );
+         async_data.handle = reply->handle;
+@@ -3173,9 +3173,9 @@ DECL_HANDLER(open_file_object)
+             if (fd->fd_ops->create &&
+                 (async = create_request_async_data( fd, &async_data, 1, filename.str, filename.len )))
+             {
+-                fd->fd_ops->create( fd, async, req->access, get_handle_access( current->process, reply->handle ),
+-                                    req->sharing, req->options );
+-                reply->wait = async_handoff( async, NULL, 1 );
++                fd->fd_ops->create( fd, async, req, get_handle_access( current->process, reply->handle ) );
++                reply->wait = async_handoff_device( async, result );
++                if (reply->wait) reply->handle = 0; /* private until get_device_create_result */
+                 stage = "handoff";  /* initial status, not driver completion */
+                 release_object( async );
+             }
+diff --git a/server/file.h b/server/file.h
+index dcf0fbc..7d30ff0 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -36,7 +36,7 @@ struct iosb
+ {
+     struct object obj;          /* object header */
+     unsigned int  status;       /* resulting status (or STATUS_PENDING) */
+-    data_size_t   result;       /* size of result (input or output depending on the type) */
++    apc_param_t   result;       /* IoStatus.Information, distinct from the buffer sizes */
+     data_size_t   in_size;      /* size of input data */
+     void         *in_data;      /* input data */
+     data_size_t   out_size;     /* size of output data */
+@@ -58,8 +58,7 @@ struct fd_ops
+     /* get file information */
+     enum server_fd_type (*get_fd_type)(struct fd *fd);
+     /* perform an asynchronous create */
+-    void (*create)( struct fd *, struct async *, unsigned int access, unsigned int granted,
+-                    unsigned int sharing, unsigned int options );
++    void (*create)( struct fd *, struct async *, const struct open_file_object_request *, unsigned int granted );
+     /* perform a read on the file */
+     void (*read)(struct fd *, struct async *, file_pos_t );
+     /* perform a write on the file */
+@@ -273,7 +272,7 @@ extern struct async *create_async( struct fd *fd, struct thread *thread, const s
+ extern struct async *create_request_async( struct fd *fd, const struct async_data *data, int is_system );
+ extern struct async *create_request_async_data( struct fd *fd, const struct async_data *data, int is_system,
+                                                const void *input, data_size_t size );
+-extern obj_handle_t async_handoff_query( struct async *async );
++extern obj_handle_t async_handoff_device( struct async *async, struct object *open_file );
+ extern void cleanup_thread_queries( struct thread *thread );
+ extern obj_handle_t async_handoff( struct async *async, data_size_t *result, int force_blocking );
+ extern void queue_async( struct async_queue *queue, struct async *async );
+@@ -287,9 +286,9 @@ extern void async_wake_obj( struct async *async );
+ extern int async_waiting( struct async_queue *queue );
+ extern int async_queue_has_waiting_asyncs( struct async_queue *queue );
+ extern void async_terminate( struct async *async, unsigned int status );
+-extern void async_request_complete( struct async *async, unsigned int status, data_size_t result,
++extern void async_request_complete( struct async *async, unsigned int status, apc_param_t result,
+                                     data_size_t out_size, void *out_data );
+-extern void async_request_complete_alloc( struct async *async, unsigned int status, data_size_t result,
++extern void async_request_complete_alloc( struct async *async, unsigned int status, apc_param_t result,
+                                           data_size_t out_size, const void *out_data );
+ extern void async_wake_up( struct async_queue *queue, unsigned int status );
+ extern struct completion *fd_get_completion( struct fd *fd, apc_param_t *p_key );
+diff --git a/server/protocol.def b/server/protocol.def
+index c0d3489..b0154f9 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -791,8 +791,10 @@ union irp_params
+     {
+         enum irp_type    type;      /* IRP_CALL_CREATE */
+         unsigned int     access;    /* access rights */
+-        unsigned int     sharing;   /* sharing flags */
+-        unsigned int     options;   /* file options */
++        unsigned char    sharing;   /* FILE_SHARE_* */
++        unsigned char    disposition;
++        unsigned short   file_attrs;
++        unsigned int     options;   /* full file options, without disposition */
+         client_ptr_t     device;    /* opaque ptr for the device */
+         obj_handle_t     file;      /* file handle */
+         unsigned int     requested; /* before generic mapping and the access check */
+@@ -1670,7 +1672,8 @@ enum event_op { PULSE_EVENT, SET_EVENT, RESET_EVENT };
+     obj_handle_t rootdir;       /* root directory */
+     unsigned int sharing;       /* sharing flags */
+     unsigned int options;       /* file options */
+-    client_ptr_t async_user;    /* async user ptr, same as async_data.user */
++    unsigned int disposition;   /* FILE_OPEN, FILE_CREATE etc. */
++    unsigned int file_attrs;    /* file attributes, not OBJ_* */
+     VARARG(filename,unicode_str); /* file name */
+ @REPLY
+     obj_handle_t handle;        /* handle to the file */
+@@ -2651,7 +2654,7 @@ enum message_type
+ @REQ(set_irp_result)
+     obj_handle_t handle;          /* handle to the irp */
+     unsigned int status;          /* status of the irp */
+-    data_size_t  size;            /* result size (input or output depending on the operation) */
++    apc_param_t  size;            /* IoStatus.Information, not necessarily a size */
+     VARARG(data,bytes);           /* output data of the irp */
+ @END
+ 
+@@ -3830,7 +3833,7 @@ struct handle_info
+     client_ptr_t user_ptr;        /* cancellation cookie of the previous irp */
+     int          pending;         /* was the previous irp marked pending? */
+     unsigned int iosb_status;     /* IOSB status of the previous irp */
+-    data_size_t  result;          /* IOSB result of the previous irp */
++    apc_param_t  result;          /* IoStatus.Information of the previous irp */
+     unsigned int flags;           /* dispatch scope and retirement */
+     VARARG(data,bytes);           /* output data of the previous irp */
+ @REPLY
+@@ -4434,3 +4437,11 @@ struct kernel_module_info
+     data_size_t  total;           /* complete length of the relative name in bytes */
+     VARARG(data,bytes);           /* FILE_NAME_INFORMATION or just its name bytes */
+ @END
++
++/* Collect the completed CREATE and take ownership of its file handle. */
++@REQ(get_device_create_result)
++    obj_handle_t wait;           /* private wait handle of the opening thread */
++@REPLY
++    obj_handle_t handle;         /* opened file, only on success */
++    apc_param_t  information;    /* the driver's IoStatus.Information */
++@END
+diff --git a/tools/make_requests b/tools/make_requests
+index 14ab4d6..7dfae33 100755
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,8 +327,8 @@ sub GET_PROTOCOL_VERSION()
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    # Local CREATE replies include the resolved device-relative name.
+-    return $protocol < 1003 ? 1003 : $protocol;
++    # CREATE passes disposition and file attributes and has a private result request.
++    return $protocol < 1004 ? 1004 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server

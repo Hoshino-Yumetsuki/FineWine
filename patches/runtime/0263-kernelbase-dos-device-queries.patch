@@ -1,0 +1,99 @@
+Subject: [PATCH] kernelbase: Handle large QueryDosDeviceW buffers and long directory entries.
+
+Clamp the character count before narrowing the NT link buffer size to
+USHORT bytes. A capacity of 32769 WCHARs otherwise becomes zero. Keep
+one WCHAR for the extra null after the link target.
+
+Keep the 1 KiB stack buffer for ordinary names. On a short single-entry
+query, retry the same index with the required size and reuse that storage.
+Only STATUS_NO_MORE_ENTRIES ends a successful list, not a short buffer
+or another failure. Reserve both nulls when checking the caller's space.
+
+Wine and wine-dwproton 635747b5530b have the same two issues.
+Test: tests/runtime/dos-device-queries.c.
+
+FineWine.
+---
+diff --git a/dlls/kernelbase/volume.c b/dlls/kernelbase/volume.c
+index edfd777..f6ecd3c 100644
+--- a/dlls/kernelbase/volume.c
++++ b/dlls/kernelbase/volume.c
+@@ -78,7 +78,8 @@ static NTSTATUS read_nt_symlink( const WCHAR *name, WCHAR *target, DWORD size )
+     {
+         UNICODE_STRING targetW;
+         targetW.Buffer = target;
+-        targetW.MaximumLength = (size - 1) * sizeof(WCHAR);
++        /* Reserve the extra null before converting to a USHORT byte count. */
++        targetW.MaximumLength = min( size - 1, UNICODE_STRING_MAX_CHARS ) * sizeof(WCHAR);
+         status = NtQuerySymbolicLinkObject( handle, &targetW, NULL );
+         if (!status) target[targetW.Length / sizeof(WCHAR)] = 0;
+         NtClose( handle );
+@@ -456,35 +457,50 @@ DWORD WINAPI QueryDosDeviceW( LPCWSTR devname, LPWSTR target, DWORD bufsize )
+     else  /* return a list of all devices */
+     {
+         UNICODE_STRING nt_name = RTL_CONSTANT_STRING( L"\\DosDevices" );
++        DIRECTORY_BASIC_INFORMATION buffer[1024 / sizeof(DIRECTORY_BASIC_INFORMATION)], *info = buffer;
++        ULONG ctx = 0, size = sizeof(buffer), len;
+         OBJECT_ATTRIBUTES attr;
++        DWORD ret = 0;
+         HANDLE handle;
+-        WCHAR *p = target;
+ 
+         InitializeObjectAttributes( &attr, &nt_name, OBJ_CASE_INSENSITIVE, 0, NULL );
+-        status = NtOpenDirectoryObject( &handle, FILE_LIST_DIRECTORY, &attr );
+-        if (!status)
+-        {
+-            char data[1024];
+-            DIRECTORY_BASIC_INFORMATION *info = (DIRECTORY_BASIC_INFORMATION *)data;
+-            ULONG ctx = 0, len;
++        if (!set_ntstatus( NtOpenDirectoryObject( &handle, FILE_LIST_DIRECTORY, &attr ))) return 0;
+ 
+-            while (!NtQueryDirectoryObject( handle, info, sizeof(data), 1, 0, &ctx, &len ))
++        for (;;)
++        {
++            status = NtQueryDirectoryObject( handle, info, size, TRUE, FALSE, &ctx, &len );
++            if (status == STATUS_BUFFER_TOO_SMALL && len > size)
+             {
+-                if (p + info->ObjectName.Length/sizeof(WCHAR) + 1 >= target + bufsize)
++                /* A short single-entry query does not advance the context. */
++                DIRECTORY_BASIC_INFORMATION *tmp = HeapAlloc( GetProcessHeap(), 0, len );
++                if (!tmp)
+                 {
+-                    SetLastError( ERROR_INSUFFICIENT_BUFFER );
+-                    NtClose( handle );
+-                    return 0;
++                    status = STATUS_NO_MEMORY;
++                    break;
+                 }
+-                memcpy( p, info->ObjectName.Buffer, info->ObjectName.Length );
+-                p += info->ObjectName.Length/sizeof(WCHAR);
+-                *p++ = 0;
++                if (info != buffer) HeapFree( GetProcessHeap(), 0, info );
++                info = tmp;
++                size = len;
++                continue;
+             }
+-            NtClose( handle );
++            if (status) break;
++
++            len = info->ObjectName.Length / sizeof(WCHAR);
++            if (len + 1 >= bufsize - ret)  /* leave room for the terminating null */
++            {
++                status = STATUS_BUFFER_TOO_SMALL;
++                break;
++            }
++            memcpy( target + ret, info->ObjectName.Buffer, info->ObjectName.Length );
++            ret += len;
++            target[ret++] = 0;
+         }
++        if (info != buffer) HeapFree( GetProcessHeap(), 0, info );
++        NtClose( handle );
++        if (status != STATUS_NO_MORE_ENTRIES && !set_ntstatus( status )) return 0;
+ 
+-        *p++ = 0;  /* terminating null */
+-        return p - target;
++        target[ret++] = 0;
++        return ret;
+     }
+ }
+ 

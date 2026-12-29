@@ -1,0 +1,380 @@
+Subject: [PATCH] ntdll: Open ordinary native volume files through verified DOS drives.
+
+Handle only FILE_OPEN below an absolute \Device\HarddiskVolume<number>
+component. Unlike a prefix match on an arbitrary DOS link, require an exact
+MountMgr drive record, its live X: link and the existing local drive mapping.
+Never use the mount id as a path or fall back to the Unix root.
+
+Check access to the volume itself and walk the mapped directory one component
+at a time through ordinary server file opens. Reject dot components, alternate
+separators, symlinks and cross-device entries. Preserve filesystem failures,
+access and sharing; leave bare volumes and unrelated devices to the server.
+
+Reference: DWProton Wine 635747b5530b, dlls/ntdll/unix/file.c (nt_to_dos_device).
+Tests: tests/runtime/driver-volume.c (including the non-driver 0260 FILE_OPENED case).
+
+FineWine.
+---
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index c4dbd32..a95f322 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2747,7 +2747,7 @@ done:
+ #endif
+ 
+ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
+-                                  BOOLEAN check_case )
++                                  BOOLEAN check_case, int stat_flags )
+ {
+     WCHAR buffer[MAX_DIR_ENTRY_LEN];
+     BOOLEAN is_name_8_dot_3;
+@@ -2763,7 +2763,8 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
+     if (ret >= 0 && ret <= MAX_DIR_ENTRY_LEN)
+     {
+         unix_name[pos + ret] = 0;
+-        if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
++        if (!fstatat( root_fd, unix_name, &st, stat_flags )) return STATUS_SUCCESS;
++        if ((stat_flags & AT_SYMLINK_NOFOLLOW) && errno != ENOENT) return errno_to_status( errno );
+     }
+     if (check_case) goto not_found;  /* we want an exact match */
+ 
+@@ -3405,7 +3406,7 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
+             unix_name = *buffer = new_name;
+         }
+ 
+-        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix );
++        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix, 0 );
+ 
+         /* try to resolve it as a reparse point */
+         if (status == STATUS_OBJECT_NAME_NOT_FOUND && (reparse_name = malloc( (end - name + 1) * sizeof(WCHAR) )))
+@@ -3417,11 +3418,11 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
+ 
+             if (!name_len && open_reparse)
+             {
+-                status = find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix );
++                status = find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix, 0 );
+             }
+             else
+             {
+-                if (!find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix )
++                if (!find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix, 0 )
+                     && (reparse_fd = openat( root_fd, unix_name, O_RDONLY )) >= 0)
+                 {
+                     status = resolve_reparse_point( reparse_fd, root_fd, attr, nt_name, nt_pos, next - name, buffer,
+@@ -4399,6 +4400,293 @@ NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MASK acce
+ }
+ 
+ 
++/* Accept only an absolute, counted hard disk volume name with a child.
++ * The bare volume and its optional final separator belong to the disk driver. */
++static unsigned int native_volume_length( const OBJECT_ATTRIBUTES *attr )
++{
++    static const WCHAR prefix[] = {'\\','D','e','v','i','c','e','\\','H','a','r','d','d','i','s','k',
++                                    'V','o','l','u','m','e'};
++    const UNICODE_STRING *name = attr->ObjectName;
++    unsigned int i = ARRAY_SIZE(prefix), len = name->Length / sizeof(WCHAR);
++
++    if (attr->RootDirectory || attr->Length != sizeof(*attr) || !name->Buffer ||
++        attr->Attributes & ~(OBJ_CASE_INSENSITIVE | OBJ_INHERIT) || name->Length >= 65534 ||
++        name->Length % sizeof(WCHAR) || len < i + 3) return 0;
++    if (name->Buffer[0] != '\\' || (name->Buffer[1] != 'D' && name->Buffer[1] != 'd')) return 0;
++    if (attr->Attributes & OBJ_CASE_INSENSITIVE)
++    {
++        if (wcsnicmp( name->Buffer, prefix, i )) return 0;
++    }
++    else if (memcmp( name->Buffer, prefix, sizeof(prefix) )) return 0;
++
++    while (i < len && name->Buffer[i] >= '0' && name->Buffer[i] <= '9') i++;
++    if (i == ARRAY_SIZE(prefix) || i + 1 >= len || name->Buffer[i] != '\\') return 0;
++    return i;
++}
++
++/* Keep the server's access and share checks. A successful open must still
++ * refer to the object checked before it, not a substituted directory entry. */
++static NTSTATUS check_volume_identity( HANDLE handle, const struct stat *expected )
++{
++    int fd, needs_close;
++    struct stat st;
++    NTSTATUS status;
++
++    if ((status = server_get_unix_fd( handle, 0, &fd, &needs_close, NULL, NULL ))) return status;
++    if (fstat( fd, &st )) status = errno_to_status( errno );
++    else if (st.st_dev != expected->st_dev || st.st_ino != expected->st_ino) status = STATUS_ACCESS_DENIED;
++    if (needs_close) close( fd );
++    return status;
++}
++
++/* MountMgr records the existing dosdevices link text as the unique id.
++ * Compare it, never use it as a pathname. A stale mount or a DOS alias
++ * alone is not authority to open a volume. */
++static NTSTATUS open_volume_root( const UNICODE_STRING *volume, WCHAR letter, const char *id,
++                                  unsigned int id_len, HANDLE *root, dev_t *dev )
++{
++    WCHAR drive[ARRAY_SIZE(dos_prefixW)], buffer[33];
++    UNICODE_STRING name = {sizeof(drive) - sizeof(WCHAR), sizeof(drive), drive};
++    UNICODE_STRING target = {0, sizeof(buffer), buffer};
++    OBJECT_ATTRIBUTES attr;
++    IO_STATUS_BLOCK io;
++    struct stat st, unix_root;
++    char *path, link[4096];
++    HANDLE handle;
++    NTSTATUS status;
++    ssize_t len;
++
++    memcpy( drive, dos_prefixW, sizeof(drive) );
++    drive[4] = letter;
++    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE, 0, NULL );
++    status = NtOpenSymbolicLinkObject( &handle, SYMBOLIC_LINK_QUERY, &attr );
++    if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_TYPE_MISMATCH) return STATUS_SUCCESS;
++    if (status) return status;
++    status = NtQuerySymbolicLinkObject( handle, &target, NULL );
++    NtClose( handle );
++    if (status == STATUS_BUFFER_TOO_SMALL) return STATUS_SUCCESS;
++    if (status) return status;
++    if (target.Length != volume->Length || wcsnicmp( target.Buffer, volume->Buffer, target.Length / sizeof(WCHAR) ))
++        return STATUS_SUCCESS;
++
++    if (asprintf( &path, "%s/dosdevices/%c:", config_dir, 'a' + letter - 'A' ) == -1) return STATUS_NO_MEMORY;
++    len = readlink( path, link, sizeof(link) );
++    if (len < 0)
++    {
++        status = errno_to_status( errno );
++        goto done;
++    }
++    if (!len || (size_t)len == sizeof(link) || len >= id_len || id[len] || memcmp( link, id, len ))
++    {
++        status = STATUS_OBJECT_PATH_NOT_FOUND;
++        goto done;
++    }
++    if (stat( path, &st ) || stat( "/", &unix_root ))
++    {
++        status = errno_to_status( errno );
++        goto done;
++    }
++    if (!S_ISDIR(st.st_mode) || (st.st_dev == unix_root.st_dev && st.st_ino == unix_root.st_ino))
++    {
++        status = STATUS_ACCESS_DENIED;
++        goto done;
++    }
++
++    name.Length = sizeof(drive);  /* open the already mapped DOS drive root, not the raw disk */
++    status = NtOpenFile( &handle, FILE_TRAVERSE | FILE_LIST_DIRECTORY, &attr, &io,
++                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE );
++    if (status) goto done;
++    if ((status = check_volume_identity( handle, &st ))) NtClose( handle );
++    else
++    {
++        *root = handle;
++        *dev = st.st_dev;
++    }
++done:
++    free( path );
++    return status;
++}
++
++/* Query by the complete DeviceName, then require a live, direct X: link.
++ * A volume GUID, a directory mount or an unregistered device is not a drive.
++ * Success with no root is the only case that resumes normal device lookup. */
++static NTSTATUS get_volume_root( const UNICODE_STRING *volume, HANDLE *root, dev_t *dev )
++{
++    struct { MOUNTMGR_MOUNT_POINT point; WCHAR name[32]; } query = {0};
++    unsigned int i, size = 1024, header = offsetof(MOUNTMGR_MOUNT_POINTS, MountPoints);
++    union { MOUNTMGR_MOUNT_POINTS points; BYTE bytes[1024]; } local;
++    MOUNTMGR_MOUNT_POINTS *points = &local.points;
++    void *allocation = NULL;
++    SIZE_T alloc_size;
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING name;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++    HANDLE mgr;
++
++    *root = NULL;
++    if (volume->Length > sizeof(query.name)) return STATUS_SUCCESS;
++    query.point.DeviceNameOffset = sizeof(query.point);
++    query.point.DeviceNameLength = volume->Length;
++    memcpy( query.name, volume->Buffer, volume->Length );
++
++    init_unicode_string( &name, MOUNTMGR_DEVICE_NAME );
++    InitializeObjectAttributes( &attr, &name, OBJ_OPENLINK, 0, NULL );
++    status = NtOpenFile( &mgr, GENERIC_READ | SYNCHRONIZE, &attr, &io, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                         FILE_SYNCHRONOUS_IO_NONALERT );
++    if (status == STATUS_OBJECT_NAME_NOT_FOUND) return STATUS_SUCCESS;
++    if (status) return status;
++    for (;;)
++    {
++        /* The ioctl reply must be writable in the Wine address space, not
++         * merely in a heap owned by the Unix host. */
++        memset( points, 0, size );
++        status = sync_ioctl( mgr, IOCTL_MOUNTMGR_QUERY_POINTS, &query, sizeof(query), points, size );
++        if (status != STATUS_BUFFER_OVERFLOW || points->Size <= size || points->Size > 256 * 1024) break;
++        size = min( 256 * 1024, max( points->Size, size * 2 ) );
++        if (allocation)
++        {
++            alloc_size = 0;
++            NtFreeVirtualMemory( NtCurrentProcess(), &allocation, &alloc_size, MEM_RELEASE );
++            allocation = NULL;
++        }
++        alloc_size = size;
++        status = NtAllocateVirtualMemory( NtCurrentProcess(), &allocation, 0, &alloc_size,
++                                          MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE );
++        if (status) break;
++        points = allocation;
++    }
++    NtClose( mgr );
++    if (status) goto done;
++    if (points->Size < header || points->Size > size ||
++        points->NumberOfMountPoints > (points->Size - header) / sizeof(*points->MountPoints))
++    {
++        status = STATUS_INVALID_PARAMETER;
++        goto done;
++    }
++    header += points->NumberOfMountPoints * sizeof(*points->MountPoints);
++    for (i = 0; i < points->NumberOfMountPoints; ++i)
++    {
++        const MOUNTMGR_MOUNT_POINT *point = &points->MountPoints[i];
++        unsigned int off = point->SymbolicLinkNameOffset, id = point->UniqueIdOffset, device = point->DeviceNameOffset;
++
++        if (off < header || device < header || id < header ||
++            off % sizeof(WCHAR) || off > points->Size || point->SymbolicLinkNameLength > points->Size - off ||
++            device % sizeof(WCHAR) || device > points->Size || point->DeviceNameLength > points->Size - device ||
++            id > points->Size || point->UniqueIdLength > points->Size - id)
++        {
++            status = STATUS_INVALID_PARAMETER;
++            break;
++        }
++        name.Buffer = (WCHAR *)((char *)points + off);
++        name.Length = name.MaximumLength = point->SymbolicLinkNameLength;
++        if (!MOUNTMGR_IS_DRIVE_LETTER(&name) || !point->UniqueIdLength || point->DeviceNameLength != volume->Length ||
++            wcsnicmp( (WCHAR *)((char *)points + device), volume->Buffer, volume->Length / sizeof(WCHAR) )) continue;
++        status = open_volume_root( volume, name.Buffer[12], (char *)points + id, point->UniqueIdLength, root, dev );
++        if (status || *root) break;
++    }
++done:
++    if (allocation)
++    {
++        alloc_size = 0;
++        NtFreeVirtualMemory( NtCurrentProcess(), &allocation, &alloc_size, MEM_RELEASE );
++    }
++    return status;
++}
++
++/* Walk one component at a time relative to the verified directory handle.
++ * Never resolve a reparse point, cross mounts, or follow a Unix symlink. */
++static NTSTATUS open_volume_child( HANDLE *result, HANDLE parent, dev_t dev, OBJECT_ATTRIBUTES *attr,
++                                   ACCESS_MASK access, ULONG attributes, ULONG sharing, ULONG options )
++{
++    static const WCHAR invalid[] = {INVALID_NT_CHARS, '/', ':', 0};
++    const UNICODE_STRING *name = attr->ObjectName;
++    char path[MAX_DIR_ENTRY_LEN + 3] = ".";
++    unsigned int i, len = name->Length / sizeof(WCHAR);
++    int fd, needs_close;
++    struct stat st;
++    NTSTATUS status;
++    HANDLE handle;
++
++    if (!len || (len == 1 && name->Buffer[0] == '.') ||
++        (len == 2 && name->Buffer[0] == '.' && name->Buffer[1] == '.')) return STATUS_OBJECT_NAME_INVALID;
++    if (len > MAX_DIR_ENTRY_LEN) return STATUS_NAME_TOO_LONG;
++    for (i = 0; i < len; i++)
++        if (name->Buffer[i] < 32 || wcschr( invalid, name->Buffer[i] )) return STATUS_OBJECT_NAME_INVALID;
++
++    if ((status = server_get_unix_fd( parent, 0, &fd, &needs_close, NULL, NULL ))) return status;
++    status = find_file_in_dir( fd, path, 1, name->Buffer, len, !(attr->Attributes & OBJ_CASE_INSENSITIVE),
++                               AT_SYMLINK_NOFOLLOW );
++    if (!status)
++    {
++        if (strpbrk( path + 2, "/?:" ) || !strcmp( path + 2, ".." ) || !strcmp( path + 2, "." ))
++            status = STATUS_OBJECT_NAME_INVALID;
++        else if (fstatat( fd, path, &st, AT_SYMLINK_NOFOLLOW )) status = errno_to_status( errno );
++        else if (st.st_dev != dev || S_ISLNK(st.st_mode)) status = STATUS_ACCESS_DENIED;
++        else if (options & FILE_DIRECTORY_FILE)
++        {
++            if (!S_ISDIR(st.st_mode)) status = STATUS_NOT_A_DIRECTORY;
++        }
++        else if (!S_ISREG(st.st_mode)) status = S_ISDIR(st.st_mode) ? STATUS_FILE_IS_A_DIRECTORY : STATUS_ACCESS_DENIED;
++    }
++    if (needs_close) close( fd );
++    if (status) return status;
++
++    attr->RootDirectory = parent;
++    status = open_unix_file( &handle, path, access, attr, attributes, sharing, FILE_OPEN, options, NULL, 0 );
++    if (status) return status;
++    if ((status = check_volume_identity( handle, &st ))) NtClose( handle );
++    else *result = handle;
++    return status;
++}
++
++/* All opens below are FILE_OPEN. The caller keeps its original access,
++ * attributes, share mode and options on the final file. */
++static NTSTATUS open_native_volume_file( HANDLE *handle, const OBJECT_ATTRIBUTES *attr, unsigned int len,
++                                         ACCESS_MASK access, ULONG attributes, ULONG sharing, ULONG options )
++{
++    UNICODE_STRING name = {len * sizeof(WCHAR), len * sizeof(WCHAR), attr->ObjectName->Buffer};
++    const WCHAR *end = name.Buffer + attr->ObjectName->Length / sizeof(WCHAR);
++    OBJECT_ATTRIBUTES part;
++    HANDLE dir, next, disk;
++    IO_STATUS_BLOCK io;
++    NTSTATUS status;
++    dev_t dev;
++
++    if ((status = get_volume_root( &name, &dir, &dev )) || !dir) return status;
++    /* Check the volume's own DACL as well as the filesystem DACLs. */
++    InitializeObjectAttributes( &part, &name, (attr->Attributes & OBJ_CASE_INSENSITIVE) | OBJ_OPENLINK, 0, NULL );
++    if (!(status = NtOpenFile( &disk, access, &part, &io, sharing, 0 )))
++    {
++        name.Buffer += len + 1;
++        for (;;)
++        {
++            WCHAR *p = name.Buffer;
++            while (p < end && *p != '\\') p++;
++            name.Length = name.MaximumLength = (p - name.Buffer) * sizeof(WCHAR);
++            if (p == end)
++            {
++                part = *attr;
++                part.ObjectName = &name;
++                status = open_volume_child( handle, dir, dev, &part, access, attributes, sharing, options );
++                break;
++            }
++            InitializeObjectAttributes( &part, &name, attr->Attributes & OBJ_CASE_INSENSITIVE, 0, NULL );
++            status = open_volume_child( &next, dir, dev, &part, FILE_TRAVERSE | FILE_LIST_DIRECTORY, 0,
++                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_DIRECTORY_FILE );
++            if (status == STATUS_OBJECT_NAME_NOT_FOUND) status = STATUS_OBJECT_PATH_NOT_FOUND;
++            if (status) break;
++            NtClose( dir );
++            dir = next;
++            name.Buffer = p + 1;
++        }
++        NtClose( disk );
++    }
++    NtClose( dir );
++    return status;
++}
++
++
+ /******************************************************************************
+  *              NtCreateFile   (NTDLL.@)
+  */
+@@ -4428,6 +4716,22 @@ NTSTATUS WINAPI NtCreateFile( HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBU
+ 
+     if (alloc_size) FIXME( "alloc_size not supported\n" );
+ 
++    if (disposition == FILE_OPEN && !ea_length &&
++        !(options & (FILE_OPEN_BY_FILE_ID | FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_DELETE_ON_CLOSE)))
++    {
++        unsigned int len = native_volume_length( attr );
++
++        if (len)
++        {
++            status = open_native_volume_file( handle, attr, len, access, attributes, sharing, options );
++            if (status || *handle)
++            {
++                if (!status) io->Information = FILE_OPENED;
++                return io->Status = status;
++            }
++        }
++    }
++
+     new_attr = *attr;
+     if (options & FILE_OPEN_BY_FILE_ID)
+     {
