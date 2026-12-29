@@ -1,0 +1,708 @@
+Subject: [PATCH] server, ntoskrnl: Notify subscribed drivers of user PE mappings.
+
+Publish startup image views after successful process initialization and
+ordinary later SEC_IMAGE views when mapped. Copy the counted NT name on
+queueing, require query and memory-read access in the receiving host and
+exclude non-executable section views. Preserve synchronous local driver
+notifications and independent duplicate registrations. Drain concurrent
+callbacks and keep the opt-in diagnostic free of names and addresses.
+
+This does not promise that an asynchronously reported image is still mapped
+on delivery. Driver image notifications remain local to the loading host.
+Regenerate protocol 1009; rebuild wineserver, Unix ntdll and ntoskrnl.
+Tests: tests/runtime/multihost-checks.sh --notify-image.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index b31e604..aa35fbf 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -83,9 +83,6 @@ static HANDLE ntoskrnl_heap;
+ 
+ static void *ldr_notify_cookie;
+ 
+-static PLOAD_IMAGE_NOTIFY_ROUTINE load_image_notify_routines[8];
+-static unsigned int load_image_notify_routine_count;
+-
+ /* ObRegisterCallbacks support. ACE-CORE registers process/thread
+  * handle-operation callbacks; Wine stubbed this out entirely, so the callbacks
+  * (and any event they signal) never fired. We store the registrations and
+@@ -5983,7 +5980,13 @@ void WINAPI PsRevertToSelf(void)
+ /* One host pump serializes these observations, including notifications of
+  * the host's own activity. Never run a routine under either the registration
+  * lock or handle_map_cs. Reusing a slot cannot replay an older queued event. */
+-enum notify_kind { PROCESS_EX, PROCESS_LEGACY, THREAD_NOTIFY, NOTIFY_COUNT };
++enum notify_kind { PROCESS_EX, PROCESS_LEGACY, THREAD_NOTIFY, IMAGE_NOTIFY, NOTIFY_COUNT };
++
++struct notify_invocation
++{
++    struct list entry;
++    DWORD thread;
++};
+ 
+ struct notify_slot
+ {
+@@ -5991,12 +5994,14 @@ struct notify_slot
+     HMODULE image;
+     struct wine_driver *owner;
+     unsigned int epoch;
+-    DWORD executing;
++    ULONG_PTR flags;
++    struct list calls;
+     BOOL removing, deferred;
+ };
+ 
+-static struct notify_slot notify_slots[NOTIFY_COUNT][8];
+-static const char *const notify_names[] = { "process-ex", "process", "thread" };
++static struct notify_slot notify_slots[NOTIFY_COUNT][64];
++static const char *const notify_names[] = { "process-ex", "process", "thread", "image" };
++static unsigned int notify_epoch;
+ static BOOL notify_stopping;
+ static CONDITION_VARIABLE notify_cv = CONDITION_VARIABLE_INIT;
+ 
+@@ -6007,26 +6012,74 @@ static NTSTATUS update_subscription( unsigned int *epoch )
+     HANDLE manager;
+     NTSTATUS status;
+ 
+-    if (!ace_callbacks_enabled()) return STATUS_SUCCESS;
+     if (!(manager = get_device_manager())) return STATUS_INVALID_HANDLE;
+     for (kind = 0; kind < NOTIFY_COUNT; kind++)
+         for (i = 0; i < ARRAY_SIZE(notify_slots[kind]); i++)
+         {
+             const struct notify_slot *slot = &notify_slots[kind][i];
+-            if (slot->routine && !slot->removing)
+-                mask |= kind == THREAD_NOTIFY ? DEVICE_NOTIFY_THREAD : DEVICE_NOTIFY_PROCESS;
++            if (!slot->routine || slot->removing) continue;
++            if (kind == IMAGE_NOTIFY) mask |= DEVICE_NOTIFY_IMAGE;
++            else if (ace_callbacks_enabled()) mask |= kind == THREAD_NOTIFY ? DEVICE_NOTIFY_THREAD : DEVICE_NOTIFY_PROCESS;
+         }
+     SERVER_START_REQ( set_device_notifications )
+     {
+         req->manager = wine_server_obj_handle( manager );
+         req->mask = notify_stopping ? 0 : mask;
+         status = wine_server_call( req );
+-        if (!status && epoch) *epoch = reply->epoch;
++        if (!status)
++        {
++            notify_epoch = reply->epoch;
++            if (epoch) *epoch = notify_epoch;
++        }
+     }
+     SERVER_END_REQ;
+     return status;
+ }
+ 
++/* A user image can be reported concurrently with a synchronous driver
++ * load. The invocation belongs to the current stack, not the registration. */
++static void *begin_notification( struct notify_slot *slot, struct notify_invocation *call,
++                                 unsigned int epoch, BOOL foreign )
++{
++    void *routine = NULL;
++
++    EnterCriticalSection( &drivers_cs );
++    if (slot->routine && !slot->removing && !slot->owner->unloading && !slot->owner->teardown_error &&
++        (int)(epoch - slot->epoch) >= 0 && (!foreign || (slot->flags & PS_IMAGE_NOTIFY_CONFLICTING_ARCHITECTURE)))
++    {
++        call->thread = GetCurrentThreadId();
++        list_add_tail( &slot->calls, &call->entry );
++        routine = slot->routine;
++    }
++    LeaveCriticalSection( &drivers_cs );
++    return routine;
++}
++
++static void end_notification( struct notify_slot *slot, struct notify_invocation *call )
++{
++    HMODULE image = NULL;
++
++    EnterCriticalSection( &drivers_cs );
++    list_remove( &call->entry );
++    if (slot->deferred && list_empty( &slot->calls ))
++    {
++        image = slot->image;
++        memset( slot, 0, sizeof(*slot) );
++    }
++    WakeAllConditionVariable( &notify_cv );
++    LeaveCriticalSection( &drivers_cs );
++    if (image) FreeLibrary( image );
++}
++
++static BOOL other_notifications_running( struct notify_slot *slot )
++{
++    struct notify_invocation *call;
++
++    LIST_FOR_EACH_ENTRY( call, &slot->calls, struct notify_invocation, entry )
++        if (call->thread != GetCurrentThreadId()) return TRUE;
++    return FALSE;
++}
++
+ /* A registration holds the code image until the last invocation returns.
+  * Unregistration from a different thread waits for that invocation. */
+ static HMODULE retire_notify_slot( struct notify_slot *slot )
+@@ -6035,17 +6088,17 @@ static HMODULE retire_notify_slot( struct notify_slot *slot )
+ 
+     slot->removing = TRUE;
+     if (update_subscription( NULL )) WARN_(drivernotify)( "Could not update subscription.\n" );
+-    if (slot->executing == GetCurrentThreadId())
++    while (other_notifications_running( slot )) SleepConditionVariableCS( &notify_cv, &drivers_cs, INFINITE );
++    if (!list_empty( &slot->calls ))
+     {
+         slot->deferred = TRUE;
+         return NULL;
+     }
+-    while (slot->executing) SleepConditionVariableCS( &notify_cv, &drivers_cs, INFINITE );
+     memset( slot, 0, sizeof(*slot) );
+     return image;
+ }
+ 
+-static NTSTATUS change_notification( enum notify_kind kind, void *routine, BOOLEAN remove )
++static NTSTATUS change_notification( enum notify_kind kind, void *routine, BOOLEAN remove, ULONG_PTR flags )
+ {
+     struct notify_slot *slot, *vacant = NULL;
+     struct wine_driver *owner, *driver;
+@@ -6062,7 +6115,8 @@ static NTSTATUS change_notification( enum notify_kind kind, void *routine, BOOLE
+     {
+         slot = &notify_slots[kind][i];
+         if (!slot->routine && !vacant) vacant = slot;
+-        if (slot->routine != routine) continue;
++        /* Image registrations, unlike process registrations, may repeat. */
++        if (slot->routine != routine || (kind == IMAGE_NOTIFY && (!remove || slot->removing))) continue;
+         if (remove && !slot->removing)
+         {
+             image = retire_notify_slot( slot );
+@@ -6089,6 +6143,8 @@ static NTSTATUS change_notification( enum notify_kind kind, void *routine, BOOLE
+             status = STATUS_DELETE_PENDING;
+             goto done;
+         }
++        list_init( &vacant->calls );
++        vacant->flags = flags;
+         vacant->owner = owner;
+         vacant->routine = routine;
+         vacant->image = image;
+@@ -6115,7 +6171,7 @@ static void retire_driver_notifications( struct wine_driver *driver, BOOL remove
+             HMODULE image = NULL;
+ 
+             EnterCriticalSection( &drivers_cs );
+-            while (slot->owner == driver && slot->executing && slot->executing != GetCurrentThreadId())
++            while (slot->owner == driver && other_notifications_running( slot ))
+                 SleepConditionVariableCS( &notify_cv, &drivers_cs, INFINITE );
+             if (remove && slot->owner == driver && !slot->removing) image = retire_notify_slot( slot );
+             LeaveCriticalSection( &drivers_cs );
+@@ -6123,6 +6179,48 @@ static void retire_driver_notifications( struct wine_driver *driver, BOOL remove
+         }
+ }
+ 
++static void deliver_image( unsigned int epoch, BOOL foreign, HANDLE pid, UNICODE_STRING *name,
++                           const IMAGE_INFO *image )
++{
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(notify_slots[IMAGE_NOTIFY]); i++)
++    {
++        struct notify_slot *slot = &notify_slots[IMAGE_NOTIFY][i];
++        struct notify_invocation call;
++        PLOAD_IMAGE_NOTIFY_ROUTINE routine;
++        IMAGE_INFO info = *image;
++
++        if (!(routine = begin_notification( slot, &call, epoch, foreign ))) continue;
++        TRACE_(drivernotify)( "Invoke image %s.\n", pid ? "user" : "driver" );
++        KeEnterCriticalRegion();
++        routine( name, pid, &info );
++        KeLeaveCriticalRegion();
++        TRACE_(drivernotify)( "Return image %s.\n", pid ? "user" : "driver" );
++        end_notification( slot, &call );
++    }
++}
++
++static NTSTATUS deliver_user_image( struct dispatch_context *context )
++{
++    const union irp_params *params = &context->params;
++    UNICODE_STRING name;
++    IMAGE_INFO info = {0};
++
++    if (context->in_size > 0xfffe || context->in_size % sizeof(WCHAR)) return STATUS_INVALID_PARAMETER;
++    if ((ULONG_PTR)params->image.base != params->image.base || (SIZE_T)params->image.size != params->image.size)
++        return STATUS_INTEGER_OVERFLOW;
++    name.Buffer = context->in_buff;
++    name.Length = name.MaximumLength = context->in_size;
++    info.ImageAddressingMode = IMAGE_ADDRESSING_MODE_32BIT;
++    info.ImagePartialMap = !!(params->image.flags & DEVICE_IMAGE_PARTIAL);
++    info.ImageBase = wine_server_get_ptr( params->image.base );
++    info.ImageSize = params->image.size;
++    deliver_image( params->image.epoch, !!(params->image.flags & DEVICE_IMAGE_FOREIGN),
++                   ULongToHandle( params->image.pid ), name.Length ? &name : NULL, &info );
++    return STATUS_SUCCESS;
++}
++
+ /* The server pins the original thread and process through the next exchange.
+  * Resolve the process under normal handle access checks, not by treating the
+  * notification as a client open, and hold an ordinary reference for the call.
+@@ -6139,31 +6237,22 @@ static NTSTATUS deliver_notification( struct dispatch_context *context )
+     UNICODE_STRING *name = NULL;
+     NTSTATUS status = STATUS_SUCCESS;
+ 
++    if (params->notify.flags & DEVICE_NOTIFY_IMAGE) return deliver_user_image( context );
+     info.Size = sizeof(info);
+     info.ParentProcessId = ULongToHandle( params->notify.parent );
+     info.CreatingThreadId.UniqueProcess = ULongToHandle( params->notify.creator_pid );
+     info.CreatingThreadId.UniqueThread = ULongToHandle( params->notify.creator_tid );
+ 
+-    for (kind = 0; kind < NOTIFY_COUNT; kind++)
++    for (kind = PROCESS_EX; kind <= THREAD_NOTIFY; kind++)
+     {
+         if ((kind == THREAD_NOTIFY) != thread) continue;
+         for (i = 0; i < ARRAY_SIZE(notify_slots[kind]); i++)
+         {
+             struct notify_slot *slot = &notify_slots[kind][i];
+-            HMODULE image = NULL;
++            struct notify_invocation call;
+             void *routine;
+ 
+-            EnterCriticalSection( &drivers_cs );
+-            if (!slot->routine || slot->removing || slot->owner->unloading || slot->owner->teardown_error ||
+-                (int)(params->notify.epoch - slot->epoch) < 0)
+-            {
+-                LeaveCriticalSection( &drivers_cs );
+-                continue;
+-            }
+-            slot->executing = GetCurrentThreadId();
+-            routine = slot->routine;
+-            LeaveCriticalSection( &drivers_cs );
+-
++            if (!(routine = begin_notification( slot, &call, params->notify.epoch, FALSE ))) continue;
+             if (kind == PROCESS_EX && !process && !status)
+             {
+                 HANDLE handle = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, params->notify.pid );
+@@ -6184,25 +6273,18 @@ static NTSTATUS deliver_notification( struct dispatch_context *context )
+             else
+             {
+                 TRACE_(drivernotify)( "Invoke %s %s.\n", notify_names[kind], create ? "create" : "exit" );
++                KeEnterCriticalRegion();
+                 if (kind == PROCESS_EX)
+                     ((PCREATE_PROCESS_NOTIFY_ROUTINE_EX)routine)( process, pid, create ? &info : NULL );
+                 else if (kind == PROCESS_LEGACY)
+                     ((PCREATE_PROCESS_NOTIFY_ROUTINE)routine)( info.ParentProcessId, pid, create );
+                 else
+                     ((PCREATE_THREAD_NOTIFY_ROUTINE)routine)( pid, ULongToHandle( params->notify.tid ), create );
++                KeLeaveCriticalRegion();
+                 TRACE_(drivernotify)( "Return %s %s.\n", notify_names[kind], create ? "create" : "exit" );
+             }
+ 
+-            EnterCriticalSection( &drivers_cs );
+-            slot->executing = 0;
+-            if (slot->deferred)
+-            {
+-                image = slot->image;
+-                memset( slot, 0, sizeof(*slot) );
+-            }
+-            WakeAllConditionVariable( &notify_cv );
+-            LeaveCriticalSection( &drivers_cs );
+-            if (image) FreeLibrary( image );
++            end_notification( slot, &call );
+         }
+     }
+     if (create && info.CreationStatus)
+@@ -6285,7 +6367,7 @@ static NTSTATUS dispatch_notification( struct dispatch_context *context )
+  */
+ NTSTATUS WINAPI PsSetCreateProcessNotifyRoutine( PCREATE_PROCESS_NOTIFY_ROUTINE callback, BOOLEAN remove )
+ {
+-    return change_notification( PROCESS_LEGACY, callback, remove );
++    return change_notification( PROCESS_LEGACY, callback, remove, 0 );
+ }
+ 
+ /***********************************************************************
+@@ -6293,7 +6375,7 @@ NTSTATUS WINAPI PsSetCreateProcessNotifyRoutine( PCREATE_PROCESS_NOTIFY_ROUTINE
+  */
+ NTSTATUS WINAPI PsSetCreateProcessNotifyRoutineEx( PCREATE_PROCESS_NOTIFY_ROUTINE_EX callback, BOOLEAN remove )
+ {
+-    return change_notification( PROCESS_EX, callback, remove );
++    return change_notification( PROCESS_EX, callback, remove, 0 );
+ }
+ 
+ /***********************************************************************
+@@ -6301,7 +6383,7 @@ NTSTATUS WINAPI PsSetCreateProcessNotifyRoutineEx( PCREATE_PROCESS_NOTIFY_ROUTIN
+  */
+ NTSTATUS WINAPI PsSetCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE routine )
+ {
+-    return change_notification( THREAD_NOTIFY, routine, FALSE );
++    return change_notification( THREAD_NOTIFY, routine, FALSE, 0 );
+ }
+ 
+ /***********************************************************************
+@@ -6309,29 +6391,16 @@ NTSTATUS WINAPI PsSetCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE ro
+  */
+ NTSTATUS WINAPI PsRemoveCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE routine )
+ {
+-    return change_notification( THREAD_NOTIFY, routine, TRUE );
++    return change_notification( THREAD_NOTIFY, routine, TRUE, 0 );
+ }
+ 
+ /***********************************************************************
+  *           PsRemoveLoadImageNotifyRoutine  (NTOSKRNL.EXE.@)
+  */
+-NTSTATUS WINAPI PsRemoveLoadImageNotifyRoutine(PLOAD_IMAGE_NOTIFY_ROUTINE routine)
+- {
+-    unsigned int i;
+-
+-    TRACE("routine %p.\n", routine);
+-
+-    for (i = 0; i < load_image_notify_routine_count; ++i)
+-        if (load_image_notify_routines[i] == routine)
+-        {
+-            --load_image_notify_routine_count;
+-            memmove(&load_image_notify_routines[i], &load_image_notify_routines[i + 1],
+-                    sizeof(*load_image_notify_routines) * (load_image_notify_routine_count - i));
+-            return STATUS_SUCCESS;
+-        }
+-    return STATUS_PROCEDURE_NOT_FOUND;
+- }
+-
++NTSTATUS WINAPI PsRemoveLoadImageNotifyRoutine( PLOAD_IMAGE_NOTIFY_ROUTINE routine )
++{
++    return change_notification( IMAGE_NOTIFY, routine, TRUE, 0 );
++}
+ 
+ /***********************************************************************
+  *           PsReferenceProcessFilePointer  (NTOSKRNL.EXE.@)
+@@ -6633,16 +6702,10 @@ NTSTATUS WINAPI PsSetLoadImageNotifyRoutine(PLOAD_IMAGE_NOTIFY_ROUTINE routine)
+ /*****************************************************
+  *           PsSetLoadImageNotifyRoutineEx   (NTOSKRNL.EXE.@)
+  */
+-NTSTATUS WINAPI PsSetLoadImageNotifyRoutineEx(PLOAD_IMAGE_NOTIFY_ROUTINE routine, ULONG_PTR flags)
++NTSTATUS WINAPI PsSetLoadImageNotifyRoutineEx( PLOAD_IMAGE_NOTIFY_ROUTINE routine, ULONG_PTR flags )
+ {
+-    FIXME("routine %p, flags %Ix semi-stub.\n", routine, flags);
+-
+-    if (load_image_notify_routine_count == ARRAY_SIZE(load_image_notify_routines))
+-        return STATUS_INSUFFICIENT_RESOURCES;
+-
+-    load_image_notify_routines[load_image_notify_routine_count++] = routine;
+-
+-    return STATUS_SUCCESS;
++    if (flags & ~(ULONG_PTR)PS_IMAGE_NOTIFY_CONFLICTING_ARCHITECTURE) return STATUS_INVALID_PARAMETER;
++    return change_notification( IMAGE_NOTIFY, routine, FALSE, flags );
+ }
+ 
+ /*****************************************************
+@@ -7116,13 +7179,16 @@ static HMODULE load_driver( const WCHAR *driver_name, const UNICODE_STRING *keyn
+ 
+     module = LoadLibraryExW( str, 0, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS );
+ 
+-    if (module && load_image_notify_routine_count)
++    if (module)
+     {
+         UNICODE_STRING module_name;
+         IMAGE_NT_HEADERS *nt;
+         IMAGE_INFO info;
+-        unsigned int i;
++        unsigned int epoch;
+ 
++        EnterCriticalSection( &drivers_cs );
++        epoch = notify_epoch;
++        LeaveCriticalSection( &drivers_cs );
+         RtlInitUnicodeString(&module_name, str);
+         nt = RtlImageNtHeader(module);
+         memset(&info, 0, sizeof(info));
+@@ -7131,12 +7197,7 @@ static HMODULE load_driver( const WCHAR *driver_name, const UNICODE_STRING *keyn
+         info.ImageSize = nt->OptionalHeader.SizeOfImage;
+         info.ImageBase = module;
+ 
+-        for (i = 0; i < load_image_notify_routine_count; ++i)
+-        {
+-            TRACE("Calling image load notify %p.\n", load_image_notify_routines[i]);
+-            load_image_notify_routines[i](&module_name, NULL, &info);
+-            TRACE("Called image load notify %p.\n", load_image_notify_routines[i]);
+-        }
++        deliver_image( epoch, FALSE, NULL, &module_name, &info );
+     }
+ 
+     HeapFree( GetProcessHeap(), 0, path );
+diff --git a/include/ddk/ntddk.h b/include/ddk/ntddk.h
+index 016892c..bb30915 100644
+--- a/include/ddk/ntddk.h
++++ b/include/ddk/ntddk.h
+@@ -108,6 +108,7 @@ typedef enum _CONFIGURATION_TYPE
+ } CONFIGURATION_TYPE, *PCONFIGURATION_TYPE;
+ 
+ #define IMAGE_ADDRESSING_MODE_32BIT 3
++#define PS_IMAGE_NOTIFY_CONFLICTING_ARCHITECTURE 0x00000001
+ 
+ typedef struct _IMAGE_INFO
+ {
+diff --git a/server/async.c b/server/async.c
+index d7d855d..f43c50e 100644
+--- a/server/async.c
++++ b/server/async.c
+@@ -904,7 +904,7 @@ static void iosb_destroy( struct object *obj )
+ }
+ 
+ /* allocate iosb struct */
+-static struct iosb *create_iosb( const void *in_data, data_size_t in_size, data_size_t out_size )
++struct iosb *create_iosb( const void *in_data, data_size_t in_size, data_size_t out_size )
+ {
+     struct iosb *iosb;
+ 
+diff --git a/server/device.c b/server/device.c
+index dda81fd..b598e63 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -520,7 +520,8 @@ DECL_HANDLER(set_device_notifications)
+ 
+     if (!(manager = (struct device_manager *)get_handle_obj( current->process, req->manager,
+                                                              0, &device_manager_ops ))) return;
+-    if (manager->process != current->process || (req->mask & ~(DEVICE_NOTIFY_PROCESS | DEVICE_NOTIFY_THREAD)))
++    if (manager->process != current->process ||
++        (req->mask & ~(DEVICE_NOTIFY_PROCESS | DEVICE_NOTIFY_THREAD | DEVICE_NOTIFY_IMAGE)))
+         set_error( STATUS_INVALID_PARAMETER );
+     else
+     {
+@@ -535,11 +536,10 @@ DECL_HANDLER(set_device_notifications)
+ /* This is an observation, not a gate on startup. The queued thread reference
+  * also pins its process and both ids through dispatch or manager teardown.
+  * Never give the host a target handle or run this as nested local I/O. */
+-void notify_device_managers( struct thread *thread, unsigned int flags )
++static void queue_notification( struct thread *thread, union irp_params params, struct unicode_str name )
+ {
+-    struct process *process = thread->process;
++    unsigned int flags = params.notify.flags;
+     struct device_manager *manager;
+-    union irp_params params = { .type = IRP_CALL_NOTIFY };
+     unsigned int error = get_error();
+     struct device_manager *local[8], **wake = local;
+     unsigned int count = 0, i;
+@@ -551,16 +551,15 @@ void notify_device_managers( struct thread *thread, unsigned int flags )
+     if (!count) return;
+     if (count > ARRAY_SIZE(local) && !(wake = malloc( count * sizeof(*wake) ))) return;
+     count = 0;
+-    params.notify.flags = flags;
+-    params.notify.pid = process->id;
+-    params.notify.tid = thread->id;
+-    params.notify.parent = process->parent_id;
+-    params.notify.creator_pid = process->creator_pid;
+-    params.notify.creator_tid = process->creator_tid;
+-
+     LIST_FOR_EACH_ENTRY( manager, &subscribers, struct device_manager, subscriber )
+     {
++        unsigned int access = PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
++
+         if (!(manager->notify_mask & flags)) continue;
++        /* A mapping notification includes data about another address space.
++         * Check the receiving process, not the caller doing the mapping. */
++        if ((flags & DEVICE_NOTIFY_IMAGE) && manager->process != thread->process &&
++            !check_object_access( manager->process->token, &thread->process->obj, &access )) continue;
+         params.notify.epoch = manager->notify_epoch;
+         /* A stopped pump must not retain an unbounded number of dead objects. */
+         if (manager->notify_pending >= 4096 || !(irp = create_irp( NULL, &params, NULL )))
+@@ -568,6 +567,9 @@ void notify_device_managers( struct thread *thread, unsigned int flags )
+             if (debug_level) fprintf( stderr, "device: dropped lifecycle notification\n" );
+             continue;
+         }
++        /* Snapshot the counted name, not the view or its backing fd. A
++         * module may have disappeared by the time a host consumes it. */
++        if (name.len) irp->iosb = create_iosb( name.str, name.len, 0 );
+         /* The queue takes create_irp's reference. Signal only after the
+          * complete broadcast: waking a broken waiter may tear down its host
+          * synchronously and in turn publish another exit. */
+@@ -586,6 +588,27 @@ void notify_device_managers( struct thread *thread, unsigned int flags )
+     set_error( error );
+ }
+ 
++void notify_device_managers( struct thread *thread, unsigned int flags )
++{
++    struct process *process = thread->process;
++    union irp_params params = { .type = IRP_CALL_NOTIFY };
++
++    if (list_empty( &subscribers )) return;
++    params.notify.flags = flags;
++    params.notify.pid = process->id;
++    params.notify.tid = thread->id;
++    params.notify.parent = process->parent_id;
++    params.notify.creator_pid = process->creator_pid;
++    params.notify.creator_tid = process->creator_tid;
++    queue_notification( thread, params, empty_str );
++}
++
++void notify_image_mapping( struct thread *thread, const union irp_params *params, struct unicode_str name )
++{
++    if (name.len > 0xfffe || (name.len & 1)) name = empty_str;
++    queue_notification( thread, *params, name );
++}
++
+ /* Called only from open_file_object. A failed name lookup has no known
+  * target, and is not evidence that any particular device was requested. */
+ void trace_device_open( const struct object *obj, const char *stage, unsigned int status )
+diff --git a/server/file.h b/server/file.h
+index d0ea5d4..e717f9b 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -210,6 +210,8 @@ extern struct obj_locator get_shared_object_locator( volatile void *object_shm )
+ /* device functions */
+ 
+ extern void notify_device_managers( struct thread *thread, unsigned int flags );
++extern void notify_image_mapping( struct thread *thread, const union irp_params *params, struct unicode_str name );
++extern void notify_startup_images( struct thread *thread );
+ 
+ extern bool query_device_file_name( struct object *obj, obj_handle_t *wait, bool object_name );
+ /* Owned by one file open. Each recursive link resolution can add a piece
+@@ -295,6 +297,7 @@ extern void async_request_complete_alloc( struct async *async, unsigned int stat
+ extern void async_wake_up( struct async_queue *queue, unsigned int status );
+ extern struct completion *fd_get_completion( struct fd *fd, apc_param_t *p_key );
+ extern void fd_copy_completion( struct fd *src, struct fd *dst );
++extern struct iosb *create_iosb( const void *in_data, data_size_t in_size, data_size_t out_size );
+ extern struct iosb *async_get_iosb( struct async *async );
+ extern struct thread *async_get_thread( struct async *async );
+ extern struct async *find_pending_async( struct async_queue *queue );
+diff --git a/server/mapping.c b/server/mapping.c
+index 4f78c79..6278d3c 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -137,6 +137,7 @@ struct mapping
+     struct pe_image_info image;      /* image info (for PE image mapping) */
+     struct ranges       *committed;  /* list of committed ranges in this mapping */
+     struct shared_map   *shared;     /* temp file for shared PE mapping */
++    bool                 no_execute;       /* SEC_IMAGE_NO_EXECUTE is not a code load */
+     char                *exp_name;   /* export name (for PE image mapping) */
+     void                *ver_res;    /* version resource (for PE image mapping) */
+     data_size_t          exp_len;    /* length of export name (for PE image mapping) */
+@@ -148,6 +149,7 @@ struct mapping_init_data
+     mem_size_t   size;
+     unsigned int flags;
+     unsigned int file_access;
++    bool         no_execute;
+     struct fd   *fd;
+ };
+ 
+@@ -464,6 +466,33 @@ static int get_view_nt_name( const struct memory_view *view, struct unicode_str
+     return 1;
+ }
+ 
++/* The main image and startup DLLs precede init_process_done. Publish them
++ * only once, after successful initialization. Do not replay this list when
++ * a debugger attaches. Drivers have a separate synchronous loader callback. */
++static void notify_image_view( struct thread *thread, const struct memory_view *view )
++{
++    union irp_params params = { .type = IRP_CALL_NOTIFY };
++    struct unicode_str name = empty_str;
++
++    if (view->flags & SEC_NOCACHE || view->image.subsystem == IMAGE_SUBSYSTEM_NATIVE) return;
++    params.image.flags = DEVICE_NOTIFY_IMAGE;
++    if (view->image.machine != native_machine && !view->image.is_hybrid) params.image.flags |= DEVICE_IMAGE_FOREIGN;
++    if (view->size != view->image.map_size) params.image.flags |= DEVICE_IMAGE_PARTIAL;
++    params.image.pid = thread->process->id;
++    params.image.base = view->base;
++    params.image.size = view->size;
++    get_view_nt_name( view, &name );
++    notify_image_mapping( thread, &params, name );
++}
++
++void notify_startup_images( struct thread *thread )
++{
++    struct memory_view *view;
++
++    LIST_FOR_EACH_ENTRY( view, &thread->process->views, struct memory_view, entry )
++        notify_image_view( thread, view );
++}
++
+ /* add a view to the process list */
+ /* return 1 if this is the main exe view */
+ static int add_process_view( struct thread *thread, struct memory_view *view )
+@@ -481,6 +510,7 @@ static int add_process_view( struct thread *thread, struct memory_view *view )
+     if (is_process_init_done( process ))
+     {
+         generate_debug_event( thread, DbgLoadDllStateChange, view );
++        notify_image_view( thread, view );
+     }
+     else if (!(view->image.image_charact & IMAGE_FILE_DLL))
+     {
+@@ -1136,6 +1166,7 @@ static bool mapping_init( struct object *obj, const void *init_data )
+ 
+     mapping->size        = data->size;
+     mapping->flags       = data->flags;
++    mapping->no_execute  = data->no_execute;
+     mapping->fd          = NULL;
+     mapping->shared      = NULL;
+     mapping->committed   = NULL;
+@@ -1587,6 +1618,7 @@ DECL_HANDLER(create_mapping)
+ 
+     if (!get_req_object_attributes( &params )) return;
+ 
++    data.no_execute = (req->flags & SEC_IMAGE_NO_EXECUTE) == SEC_IMAGE_NO_EXECUTE;
+     if (!(data.flags = get_mapping_flags( req->file_handle, req->flags )))
+     {
+         if (params.root) release_object( params.root );
+@@ -1747,7 +1779,7 @@ DECL_HANDLER(map_image_view)
+     {
+         view->base      = req->base;
+         view->size      = req->size;
+-        view->flags     = mapping->flags;
++        view->flags     = mapping->flags | (mapping->no_execute ? SEC_NOCACHE : 0);
+         view->start     = 0;
+         view->namelen   = 0;
+         view->fd        = !is_fd_removable( mapping->fd ) ? (struct fd *)grab_object( mapping->fd ) : NULL;
+diff --git a/server/process.c b/server/process.c
+index 8900f76..108ffdb 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -1507,6 +1507,7 @@ DECL_HANDLER(init_process_done)
+      * finished init_thread before the first thread reached this point. */
+     current->initialized = 1;
+     notify_device_managers( current, DEVICE_NOTIFY_PROCESS | DEVICE_NOTIFY_CREATE );
++    notify_startup_images( current );
+     LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
+         if (thread->initialized && !thread->is_system)
+             notify_device_managers( thread, DEVICE_NOTIFY_THREAD | DEVICE_NOTIFY_CREATE );
+diff --git a/server/protocol.def b/server/protocol.def
+index 7dc3c59..e43801d 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -873,6 +873,15 @@ union irp_params
+         process_id_t     creator_pid;
+         thread_id_t      creator_tid;
+     } notify;
++    struct
++    {
++        enum irp_type    type;      /* IRP_CALL_NOTIFY, common header through pid */
++        unsigned int     flags;     /* DEVICE_NOTIFY_IMAGE and optional modifiers */
++        unsigned int     epoch;
++        process_id_t     pid;
++        client_ptr_t     base;      /* address in the subject, not in the driver host */
++        mem_size_t       size;
++    } image;
+ };
+ 
+ /* information about a PE image mapping, roughly equivalent to SECTION_IMAGE_INFORMATION */
+@@ -4466,13 +4475,16 @@ struct kernel_module_info
+     unsigned int count;          /* live process handles */
+ @END
+ 
+-/* Subscribe a device manager to future process and thread transitions. */
++/* Subscribe a device manager to future process, thread and image events. */
+ #define DEVICE_NOTIFY_PROCESS 0x01
+ #define DEVICE_NOTIFY_THREAD  0x02
+ #define DEVICE_NOTIFY_CREATE  0x04
++#define DEVICE_NOTIFY_IMAGE   0x08
++#define DEVICE_IMAGE_FOREIGN  0x10  /* PE machine differs from native machine */
++#define DEVICE_IMAGE_PARTIAL  0x20  /* partial PE view */
+ @REQ(set_device_notifications)
+     obj_handle_t manager;        /* caller's own device manager */
+-    unsigned int mask;           /* PROCESS and/or THREAD, zero to unsubscribe */
++    unsigned int mask;           /* PROCESS, THREAD, IMAGE or zero to unsubscribe */
+ @REPLY
+     unsigned int epoch;          /* exclude queued events from prior registrations */
+ @END
+diff --git a/tools/make_requests b/tools/make_requests
+index 6968129..90aa302 100755
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,8 +327,8 @@ sub GET_PROTOCOL_VERSION()
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    # Device manager subscriptions and lifecycle notifications require 1008.
+-    return $protocol < 1007 ? 1007 : $protocol;
++    # Image mapping observations require protocol 1009.
++    return $protocol < 1008 ? 1008 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server

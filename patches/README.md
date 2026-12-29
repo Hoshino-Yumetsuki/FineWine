@@ -633,6 +633,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0275` | ntdll: inspect service notification header sizes without reading text on request | FineWine |
 | `0276` | sechost: trace completed service API calls without service names or argument text | FineWine |
 | `0277` | server, ntoskrnl: notify subscribed driver hosts of initialized process and thread lifetimes | FineWine |
+| `0278` | server, ntoskrnl: publish startup and later user image mappings to subscribed driver hosts | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -1687,6 +1688,11 @@ input-method ones:
   per-host worker permits nested device I/O; callbacks drain per service.
   Regenerate protocol 1008 and rebuild wineserver, Unix ntdll and both
   ntoskrnl images. See [scope and checks](../docs/project-information/65-driver-host-and-wdf.md#0277-driver-lifecycle-notifications).
+- `0278-ntoskrnl-image-mapping-notifications.patch`: include ordinary user
+  PE views in the notification queue, not `SEC_IMAGE_NO_EXECUTE`. Retain
+  synchronous local kernel image notifications, count duplicate registrations
+  separately and drain concurrent calls. Regenerate protocol 1009 and rebuild
+  wineserver, Unix ntdll and both ntoskrnl images. [Image checks](../docs/project-information/65-driver-host-and-wdf.md#0278-user-image-notifications).
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:

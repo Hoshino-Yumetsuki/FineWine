@@ -200,6 +200,13 @@ callback address, observed process identity, filename or command line is
 included. Events are asynchronous observations; they cannot veto creation
 or reproduce the original thread context. See the [lifetime checks](../docs/project-information/65-driver-host-and-wdf.md#0277-driver-lifecycle-notifications).
 
+For `0278` or later, `--notify-image` adds a controlled ARM64 child and
+DLL to the same disposable suite. One load of a non-executable image
+must generate no callbacks. Repeated ordinary loads with two, one and zero
+registrations must add two, one and zero callbacks respectively. The test
+compares the subject, basename, base and image size without printing
+addresses. See [image observations](../docs/project-information/65-driver-host-and-wdf.md#0278-user-image-notifications).
+
 ### Process snapshots
 
 ```sh

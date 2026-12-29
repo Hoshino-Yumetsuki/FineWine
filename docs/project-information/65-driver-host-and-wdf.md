@@ -458,6 +458,28 @@ is partial: the image name is queried when available, not a guarantee of
 an exact open name, file object or command line. None of these tests
 establishes the health or compatibility of a third-party driver.
 
+## 0278 user image notifications
+
+The earlier host only called image callbacks from its own driver loader.
+[0278](../../patches/runtime/0278-ntoskrnl-image-mapping-notifications.patch)
+queues the live image views at successful startup, then each later mapped
+user PE. The server checks the receiving host's process query and memory-read
+access before sending cross-process image metadata. The name is counted and
+copied at enqueue time when available. A debugger attach does not replay
+startup. The host preserves synchronous local driver loads and tracks
+concurrent invocations, including while unregistering. User notifications
+are asynchronous: an address is in the subject process, may no longer be
+mapped when observed, and is never dereferenced by the receiving test driver.
+This does not model signature policy or cross-host kernel image delivery.
+
+On `0277` the [ARM64 probe](../../tests/runtime/driver-image-notify.c)
+received neither the child EXE nor the [test DLL](../../tests/runtime/driver-image-library.c).
+On `0278` the EXE arrived once, with matching identity, base, size and mode.
+A held `SEC_IMAGE_NO_EXECUTE` view of the DLL generated no notification.
+Two registrations of the same function produced two calls for a new load,
+then one after a single removal, then none after both removals. Each reload
+required the DLL to have left memory. A third removal failed as expected.
+
 ## Collecting a startup trace
 
 Finish any runtime update and let Wine exit normally. In **Run Command**, enable logging for this run, add `+timestamp,+pid,trace+wdfldr,trace+driverinit` and run the command.

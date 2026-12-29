@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # Standalone ARM64 SCM regressions; never use the caller's Wine prefix.
-# Usage: bash tests/runtime/multihost-checks.sh RUNTIME PATCHED_WINE_SOURCE WINE_BUILD [--trace-service-api] [--notify-lifecycle]
+# Usage: bash tests/runtime/multihost-checks.sh RUNTIME PATCHED_WINE_SOURCE WINE_BUILD [--trace-service-api] [--notify-lifecycle] [--notify-image]
 set -euo pipefail
 unset CDPATH
-usage() { echo 'usage: multihost-checks.sh RT SRC OBJ [--trace-service-api] [--notify-lifecycle]' >&2; exit 2; }
+usage() { echo 'usage: multihost-checks.sh RT SRC OBJ [--trace-service-api] [--notify-lifecycle] [--notify-image]' >&2; exit 2; }
 [ "$#" -ge 3 ] || usage
 trace_api=0
 lifecycle=0
+image=0
 for opt in "${@:4}"; do
     case $opt in
         --trace-service-api) trace_api=1 ;;
         --notify-lifecycle) lifecycle=1 ;;
+        --notify-image) image=1 ;;
         *) usage ;;
     esac
 done
@@ -78,6 +80,12 @@ if [ "$lifecycle" -eq 1 ]; then
     "${cc[@]}" -mconsole -o notify-lifecycle.exe "$here/driver-notify-lifecycle.c" -ladvapi32
 fi
 
+if [ "$image" -eq 1 ]; then
+    driver OrchardImage DRIVER_IMAGE_NOTIFY_KERNEL driver-image-notify
+    "${cc[@]}" -shared -o OrchardImageTest.dll "$here/driver-image-library.c"
+    "${cc[@]}" -mconsole -o image-notify.exe "$here/driver-image-notify.c" -ladvapi32
+fi
+
 # Pre-create dosdevices before the first Wine call to prevent a host-root Z: link.
 mkdir "$WINEPREFIX" "$WINEPREFIX/drive_c" "$WINEPREFIX/dosdevices"
 prefix_id=$(stat -f '%d:%i' "$WINEPREFIX")
@@ -113,6 +121,12 @@ if [ "$lifecycle" -eq 1 ]; then
     run FINEWINE_TEST_PRIVATE_PREFIX="$WINEPREFIX" "$rt/bin/wine" 'C:\notify-lifecycle.exe' || status=$?
     check_prefix
     run FINEWINE_TEST_PRIVATE_PREFIX="$WINEPREFIX" "$rt/bin/wine" 'C:\driver-notify-reentry.exe' || status=$?
+fi
+if [ "$image" -eq 1 ]; then
+    check_prefix
+    cp "$work/OrchardImage.dll" windows/system32/drivers/OrchardImage.sys
+    cp "$work/OrchardImageTest.dll" "$work/image-notify.exe" .
+    run FINEWINE_TEST_PRIVATE_PREFIX="$WINEPREFIX" "$rt/bin/wine" 'C:\image-notify.exe' || status=$?
 fi
 server -w
 check_prefix
