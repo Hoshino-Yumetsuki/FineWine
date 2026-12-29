@@ -1,0 +1,1065 @@
+Subject: [PATCH] ntoskrnl: Deliver and drain local device interface notifications.
+
+Replace the inert registration pair with class subscriptions, active
+interface replay and ordered, owned event payloads in the driver host.
+Keep the owner mapped through cancellation and initialization failure.
+Append the Ex export to preserve ordinals. Reject unsupported categories.
+
+Pass the completion event for asynchronous PnP requests and defer link
+publication until START_DEVICE succeeds. Withdraw links on deletion and
+keep a late registration from reviving a removed PDO. Use counted reference
+strings for the matching Control key, sharing one NT link until the last
+active reference is disabled.
+
+This does not forward live events between driver hosts or implement
+file-target notifications. Rebuild the kernels and their import libraries.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -151,6 +151,7 @@
+ 
+ DECLARE_CRITICAL_SECTION(drivers_cs);
+ static CONDITION_VARIABLE drivers_cv = CONDITION_VARIABLE_INIT;
++static CONDITION_VARIABLE notifications_cv = CONDITION_VARIABLE_INIT;
+ static BOOL drivers_stopping;
+ 
+ /* Caller holds drivers_cs. A reserved name does not imply a ready driver. */
+@@ -206,7 +207,7 @@
+         }
+     }
+     else if (find_driver( &driver->driver_obj.DriverName ) == driver &&
+-             (loader || (!driver->service_handle && !driver_busy( driver ))))
++             (loader || (!driver->service_handle && !driver->notification_users && !driver_busy( driver ))))
+     {
+         wine_rb_remove( &wine_drivers, &driver->entry );
+         removed = TRUE;
+@@ -701,7 +702,65 @@
+ 
+ DECLARE_CRITICAL_SECTION(irp_completion_cs);
+ static struct list pending_irps = LIST_INIT(pending_irps);
++
++/* Registration owns the image through the end of its last callback, even
++ * after a legacy unregister or cancellation by the callback itself. */
++NTSTATUS reference_notification_driver( DRIVER_OBJECT *object )
++{
++    struct wine_driver *driver;
++    NTSTATUS status = STATUS_DELETE_PENDING;
+ 
++    EnterCriticalSection( &drivers_cs );
++    driver = find_driver( &object->DriverName );
++    if (!drivers_stopping && driver && &driver->driver_obj == object &&
++        !driver->unloading && !driver->teardown_error)
++    {
++        ++driver->notification_users;
++        ObReferenceObject( object );
++        status = STATUS_SUCCESS;
++    }
++    LeaveCriticalSection( &drivers_cs );
++    return status;
++}
++
++void dereference_notification_driver( DRIVER_OBJECT *object )
++{
++    struct wine_driver *driver = CONTAINING_RECORD( object, struct wine_driver, driver_obj );
++
++    EnterCriticalSection( &drivers_cs );
++    if (!--driver->notification_users) WakeAllConditionVariable( &notifications_cv );
++    LeaveCriticalSection( &drivers_cs );
++    ObDereferenceObject( object );
++}
++
++static BOOL abort_driver_notifications( struct wine_driver *driver )
++{
++    DWORD start = NtGetTickCount(), elapsed;
++    BOOL drained;
++
++    EnterCriticalSection( &drivers_cs );
++    driver->unloading = TRUE;
++    LeaveCriticalSection( &drivers_cs );
++    cancel_driver_notifications( &driver->driver_obj );
++    EnterCriticalSection( &drivers_cs );
++    while (driver->notification_users)
++    {
++        /* Only the loader owns a module reference it can retain on timeout.
++         * IoCreateDriver must drain before returning to its caller. */
++        elapsed = NtGetTickCount() - start;
++        if (driver->service_handle && elapsed >= 5000)
++        {
++            driver->teardown_error = STATUS_IO_TIMEOUT;
++            break;
++        }
++        SleepConditionVariableCS( &notifications_cv, &drivers_cs, driver->service_handle ? 5000 - elapsed : INFINITE );
++    }
++    drained = !driver->notification_users;
++    LeaveCriticalSection( &drivers_cs );
++    if (!drained) WARN( "Notification still running after failed initialization; retaining driver image.\n" );
++    return drained;
++}
++
+ /* A device reference alone does not prevent ZwUnloadDriver from unmapping
+  * its dispatch routines. Serialize admission with unload and deletion. */
+ static NTSTATUS reference_driver_device( DEVICE_OBJECT *device )
+@@ -1589,7 +1648,7 @@
+     const struct driver_library *library = driver->library;
+     BOOL busy;
+ 
+-    if (library && library->clients) return TRUE;
++    if (driver->notification_users || (library && library->clients)) return TRUE;
+     if (!library || !library->file) return !!driver->device_users;
+     if (driver->device_users != 1) return TRUE;
+     EnterCriticalSection( &obref_cs );
+@@ -2741,6 +2800,7 @@
+     status = init( &driver->driver_obj, &driver->registry_path );
+     if (status)
+     {
++        if (!service) abort_driver_notifications( driver );
+         if (service)
+         {
+             WARN( "Failed to initialize %s, status %#lx.\n", debugstr_us(name), status );
+@@ -3062,6 +3122,7 @@
+         DEVICE_RELATIONS *children;
+         unsigned int i;
+ 
++        remove_device_interfaces( device );
+         while (*prev && *prev != device) prev = &(*prev)->NextDevice;
+         if (*prev) *prev = (*prev)->NextDevice;
+         if ((children = wine_device->children))
+@@ -6003,26 +6064,6 @@
+ }
+ 
+ /*****************************************************
+- *           IoRegisterPlugPlayNotification  (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI IoRegisterPlugPlayNotification(IO_NOTIFICATION_EVENT_CATEGORY category, ULONG flags, PVOID data,
+-                                               PDRIVER_OBJECT driver, PDRIVER_NOTIFICATION_CALLBACK_ROUTINE callback,
+-                                               PVOID context, PVOID *notification)
+-{
+-    FIXME("(%u %lu %p %p %p %p %p) stub\n", category, flags, data, driver, callback, context, notification);
+-    return STATUS_SUCCESS;
+-}
+-
+-/*****************************************************
+- *           IoUnregisterPlugPlayNotification    (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI IoUnregisterPlugPlayNotification(PVOID notification)
+-{
+-    FIXME("stub: %p\n", notification);
+-    return STATUS_SUCCESS;
+-}
+-
+-/*****************************************************
+  *           IoCsqInitialize  (NTOSKRNL.EXE.@)
+  */
+ NTSTATUS WINAPI IoCsqInitialize(PIO_CSQ csq, PIO_CSQ_INSERT_IRP insert_irp, PIO_CSQ_REMOVE_IRP remove_irp,
+@@ -6530,7 +6571,7 @@
+     {
+         /* Balance this load even when the host stays up for another
+          * service. The failed driver will never reach unload_driver(). */
+-        if (!cleanup_framework( driver ))
++        if (abort_driver_notifications( driver ) && !cleanup_framework( driver ))
+         {
+             set_kernel_module( module, FALSE );
+             FreeLibrary( module );
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1758,3 +1758,4 @@
+ @ stdcall PoGetSystemWake(ptr)
+ @ stdcall PoSetSystemWake(ptr)
+ @ stdcall IoWMIDeviceObjectToProviderId(ptr)
++@ stdcall IoUnregisterPlugPlayNotificationEx(ptr)
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -108,6 +108,7 @@
+     SERVICE_STATUS_HANDLE service_handle;
+     DWORD service_type;
+     unsigned int device_users; /* File references and extended IRP completions. */
++    unsigned int notification_users; /* Includes callbacks returning after cancellation. */
+     DWORD init_thread;
+     struct driver_library *library;
+     struct driver_client *client;
+@@ -123,6 +124,10 @@
+ 
+ BOOL prepare_dpc_queue(void);
+ 
++NTSTATUS reference_notification_driver( DRIVER_OBJECT *driver );
++void dereference_notification_driver( DRIVER_OBJECT *driver );
++void cancel_driver_notifications( DRIVER_OBJECT *driver );
++void remove_device_interfaces( DEVICE_OBJECT *device );
+ void pnp_manager_start(void);
+ void pnp_manager_stop_driver( struct wine_driver *driver );
+ void pnp_manager_stop(void);
+@@ -140,6 +145,7 @@
+     DEVICE_RELATIONS *children;
+     HKEY dyn_data_key;
+     BOOL deleted;
++    BOOL interfaces_starting, interfaces_removed; /* Protected by interfaces_cs. */
+ #ifdef _WIN64
+     LONG wmi_provider_id;
+ #endif
+diff --git a/dlls/ntoskrnl.exe/pnp.c b/dlls/ntoskrnl.exe/pnp.c
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -59,7 +59,7 @@
+     UNICODE_STRING symbolic_link;
+     DEVICE_OBJECT *device;
+     GUID interface_class;
+-    BOOL enabled;
++    BOOL enabled, pending;
+ };
+ 
+ static int interface_rb_compare( const void *key, const struct wine_rb_entry *entry)
+@@ -72,6 +72,8 @@
+ }
+ 
+ static struct wine_rb_tree device_interfaces = { interface_rb_compare };
++DECLARE_CRITICAL_SECTION(interfaces_cs);
++static void finish_interface_start( DEVICE_OBJECT *device, NTSTATUS status );
+ 
+ static NTSTATUS get_device_id( DEVICE_OBJECT *device, BUS_QUERY_ID_TYPE type, WCHAR **id )
+ {
+@@ -134,7 +136,7 @@
+     device = IoGetAttachedDevice( device );
+ 
+     KeInitializeEvent( &event, NotificationEvent, FALSE );
+-    if (!(irp = IoBuildSynchronousFsdRequest( IRP_MJ_PNP, device, NULL, 0, NULL, NULL, &irp_status )))
++    if (!(irp = IoBuildSynchronousFsdRequest( IRP_MJ_PNP, device, NULL, 0, NULL, &event, &irp_status )))
+         return STATUS_NO_MEMORY;
+ 
+     irpsp = IoGetNextIrpStackLocation( irp );
+@@ -218,7 +220,7 @@
+     device = IoGetAttachedDevice( device );
+ 
+     KeInitializeEvent( &event, NotificationEvent, FALSE );
+-    if (!(irp = IoBuildSynchronousFsdRequest( IRP_MJ_PNP, device, NULL, 0, NULL, NULL, &irp_status )))
++    if (!(irp = IoBuildSynchronousFsdRequest( IRP_MJ_PNP, device, NULL, 0, NULL, &event, &irp_status )))
+         return STATUS_NO_MEMORY;
+ 
+     irpsp = IoGetNextIrpStackLocation( irp );
+@@ -409,11 +411,16 @@
+             ERR( "Failed to set install date, error %#lx.\n", GetLastError() );
+     }
+ 
++    ObReferenceObject( device );
++    EnterCriticalSection( &interfaces_cs );
++    CONTAINING_RECORD( device, struct wine_device, device_obj )->interfaces_starting = TRUE;
++    LeaveCriticalSection( &interfaces_cs );
+     load_function_driver( device, set, sp_device );
+-    if (device->DriverObject)
+-        send_pnp_irp( device, IRP_MN_START_DEVICE );
++    finish_interface_start( device, device->DriverObject ? send_pnp_irp( device, IRP_MN_START_DEVICE )
++                                                        : STATUS_NO_SUCH_DEVICE );
+ 
+     create_dyn_data_key( device );
++    ObDereferenceObject( device );
+ }
+ 
+ static unsigned int hash_wchar_path( const WCHAR *id_path )
+@@ -712,7 +719,12 @@
+             send_remove_device_irp( wine_device->children->Objects[i], code );
+     }
+ 
++    /* The bus may delete its PDO in the dispatch routine. A root PDO may
++     * instead outlive REMOVE_DEVICE without a call to IoDeleteDevice. */
++    ObReferenceObject( device );
+     send_pnp_irp( device, code );
++    if (code == IRP_MN_REMOVE_DEVICE) remove_device_interfaces( device );
++    ObDereferenceObject( device );
+ }
+ 
+ static void remove_device( DEVICE_OBJECT *device )
+@@ -1131,7 +1143,7 @@
+     if (ret != STATUS_BUFFER_TOO_SMALL)
+         return ret;
+ 
+-    device_name = malloc( len );
++    if (!(device_name = malloc( len ))) return STATUS_NO_MEMORY;
+     ret = IoGetDeviceProperty( device, DevicePropertyPhysicalDeviceObjectName, len, device_name, &len );
+     if (ret)
+     {
+@@ -1245,10 +1257,252 @@
+     default:
+         WARN( "Failed to enumerate device interfaces, ConfigMgr error %#lx.\n", cr );
+         return STATUS_UNSUCCESSFUL;
++    }
++}
++
++/* State changes and replay are serialized by interfaces_cs. Only the worker
++ * invokes driver code; an event owns its name, never the producer's PDO. */
++struct interface_subscription
++{
++    struct list entry;
++    GUID class;
++    DRIVER_OBJECT *driver;
++    PDRIVER_NOTIFICATION_CALLBACK_ROUTINE callback;
++    void *context;
++    DWORD running;
++    BOOL deferred_free;
++};
++
++struct interface_event
++{
++    struct list entry;
++    struct interface_subscription *subscription;
++    DEVICE_INTERFACE_CHANGE_NOTIFICATION info;
++    UNICODE_STRING name;
++    WCHAR buffer[];
++};
++
++static struct list subscriptions = LIST_INIT(subscriptions);
++static struct list interface_events = LIST_INIT(interface_events);
++static CONDITION_VARIABLE interfaces_cv = CONDITION_VARIABLE_INIT;
++static TP_WORK *interface_work;
++static BOOL work_scheduled;
++
++static void release_subscription( struct interface_subscription *sub )
++{
++    dereference_notification_driver( sub->driver );
++    free( sub );
++}
++
++static void CALLBACK deliver_interfaces( TP_CALLBACK_INSTANCE *instance, void *context, TP_WORK *work )
++{
++    struct interface_subscription *sub;
++    struct interface_event *event;
++    struct list *entry;
++
++    EnterCriticalSection( &interfaces_cs );
++    while ((entry = list_head( &interface_events )))
++    {
++        list_remove( entry );
++        event = LIST_ENTRY( entry, struct interface_event, entry );
++        sub = event->subscription;
++        sub->running = GetCurrentThreadId();
++        LeaveCriticalSection( &interfaces_cs );
++        sub->callback( &event->info, sub->context );
++        free( event );
++        EnterCriticalSection( &interfaces_cs );
++        sub->running = 0;
++        if (sub->deferred_free) release_subscription( sub );
++        WakeAllConditionVariable( &interfaces_cv );
+     }
++    work_scheduled = FALSE;
++    LeaveCriticalSection( &interfaces_cs );
+ }
+ 
++static NTSTATUS append_interface_event( struct list *events, struct interface_subscription *sub,
++                                        const UNICODE_STRING *name, BOOL enabled )
++{
++    static const GUID arrival = {0xcb3a4004,0x46f0,0x11d0,{0xb0,0x8f,0,0x60,0x97,0x13,5,0x3f}};
++    static const GUID removal = {0xcb3a4005,0x46f0,0x11d0,{0xb0,0x8f,0,0x60,0x97,0x13,5,0x3f}};
++    struct interface_event *event;
++
++    if (!(event = malloc( sizeof(*event) + name->Length + sizeof(WCHAR) ))) return STATUS_NO_MEMORY;
++    event->subscription = sub;
++    event->info.Version = 1;
++    event->info.Size = sizeof(event->info);
++    event->info.Event = enabled ? arrival : removal;
++    event->info.InterfaceClassGuid = sub->class;
++    event->info.SymbolicLinkName = &event->name;
++    memcpy( event->buffer, name->Buffer, name->Length );
++    event->buffer[name->Length / sizeof(WCHAR)] = 0;
++    RtlInitUnicodeString( &event->name, event->buffer );
++    list_add_tail( events, &event->entry );
++    return STATUS_SUCCESS;
++}
++
++static void discard_events( struct list *events, struct interface_subscription *sub )
++{
++    struct interface_event *event, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( event, next, events, struct interface_event, entry )
++    {
++        if (sub && event->subscription != sub) continue;
++        list_remove( &event->entry );
++        free( event );
++    }
++}
++
++static void publish_events( struct list *events )
++{
++    if (list_empty( events )) return;
++    list_move_tail( &interface_events, events );
++    if (!work_scheduled)
++    {
++        work_scheduled = TRUE;
++        SubmitThreadpoolWork( interface_work );
++    }
++}
++
++static NTSTATUS prepare_events( struct list *events, const struct device_interface *iface, BOOL enable )
++{
++    struct interface_subscription *sub;
++    NTSTATUS status;
++
++    LIST_FOR_EACH_ENTRY( sub, &subscriptions, struct interface_subscription, entry )
++    {
++        if (!IsEqualGUID( &sub->class, &iface->interface_class )) continue;
++        if ((status = append_interface_event( events, sub, &iface->symbolic_link, enable )))
++            return status;
++    }
++    return STATUS_SUCCESS;
++}
++
+ /***********************************************************************
++ *           IoRegisterPlugPlayNotification   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoRegisterPlugPlayNotification( IO_NOTIFICATION_EVENT_CATEGORY category, ULONG flags, void *data,
++                                               DRIVER_OBJECT *driver, PDRIVER_NOTIFICATION_CALLBACK_ROUTINE callback,
++                                               void *context, void **notification )
++{
++    struct list events = LIST_INIT(events);
++    struct interface_subscription *sub;
++    NTSTATUS status = STATUS_SUCCESS;
++    WCHAR *names = NULL, *path;
++
++    if (!notification) return STATUS_INVALID_PARAMETER;
++    *notification = NULL;
++    if (!driver || !callback || (flags & ~PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES))
++        return STATUS_INVALID_PARAMETER;
++    if (category != EventCategoryDeviceInterfaceChange)
++    {
++        if (flags || (category != EventCategoryHardwareProfileChange && category != EventCategoryTargetDeviceChange))
++            return STATUS_INVALID_PARAMETER;
++        return STATUS_NOT_SUPPORTED;
++    }
++    if (!data) return STATUS_INVALID_PARAMETER;
++    if (!(sub = calloc( 1, sizeof(*sub) ))) return STATUS_NO_MEMORY;
++    sub->class = *(GUID *)data;
++    sub->driver = driver;
++    sub->callback = callback;
++    sub->context = context;
++
++    EnterCriticalSection( &interfaces_cs );
++    if (flags)
++    {
++        if ((status = IoGetDeviceInterfaces( &sub->class, NULL, 0, &names ))) goto done;
++        for (path = names; *path; path += wcslen( path ) + 1)
++        {
++            UNICODE_STRING name;
++
++            RtlInitUnicodeString( &name, path );
++            if ((status = append_interface_event( &events, sub, &name, TRUE ))) goto done;
++        }
++    }
++    if (!interface_work && !(interface_work = CreateThreadpoolWork( deliver_interfaces, NULL, NULL )))
++    {
++        status = STATUS_NO_MEMORY;
++        goto done;
++    }
++    if ((status = reference_notification_driver( driver ))) goto done;
++    list_add_tail( &subscriptions, &sub->entry );
++    *notification = sub;
++    publish_events( &events );
++
++done:
++    LeaveCriticalSection( &interfaces_cs );
++    if (names) ExFreePool( names );
++    if (status)
++    {
++        discard_events( &events, NULL );
++        free( sub );
++    }
++    return status;
++}
++
++/* Once unlinked, only a callback already admitted by the worker can still
++ * use this subscription. Self-cancellation must not wait for that frame. */
++static void cancel_subscription( struct interface_subscription *sub, BOOL wait )
++{
++    list_remove( &sub->entry );
++    discard_events( &interface_events, sub );
++    if (sub->running && (!wait || sub->running == GetCurrentThreadId()))
++    {
++        sub->deferred_free = TRUE;
++        return;
++    }
++    while (sub->running) SleepConditionVariableCS( &interfaces_cv, &interfaces_cs, INFINITE );
++    release_subscription( sub );
++}
++
++static NTSTATUS unregister_notification( void *notification, BOOL wait )
++{
++    struct interface_subscription *sub;
++    NTSTATUS status = STATUS_INVALID_PARAMETER;
++
++    EnterCriticalSection( &interfaces_cs );
++    LIST_FOR_EACH_ENTRY( sub, &subscriptions, struct interface_subscription, entry )
++    {
++        if (sub != notification) continue;
++        cancel_subscription( sub, wait );
++        status = STATUS_SUCCESS;
++        break;
++    }
++    LeaveCriticalSection( &interfaces_cs );
++    return status;
++}
++
++NTSTATUS WINAPI IoUnregisterPlugPlayNotification( void *notification )
++{
++    return unregister_notification( notification, FALSE );
++}
++
++NTSTATUS WINAPI IoUnregisterPlugPlayNotificationEx( void *notification )
++{
++    return unregister_notification( notification, TRUE );
++}
++
++/* Failed initialization never reaches the driver's normal removal path. */
++void cancel_driver_notifications( DRIVER_OBJECT *driver )
++{
++    struct interface_subscription *sub, *next;
++
++    EnterCriticalSection( &interfaces_cs );
++    LIST_FOR_EACH_ENTRY_SAFE( sub, next, &subscriptions, struct interface_subscription, entry )
++        if (sub->driver == driver) cancel_subscription( sub, FALSE );
++    LeaveCriticalSection( &interfaces_cs );
++}
++
++static BOOL interface_exists( const UNICODE_STRING *name )
++{
++    BOOL found;
++
++    EnterCriticalSection( &interfaces_cs );
++    found = !!wine_rb_get( &device_interfaces, name );
++    LeaveCriticalSection( &interfaces_cs );
++    return found;
++}
++
++/***********************************************************************
+  *           IoSetDeviceInterfacePropertyData   (NTOSKRNL.EXE.@)
+  */
+ NTSTATUS WINAPI IoSetDeviceInterfacePropertyData( UNICODE_STRING *name, const DEVPROPKEY *key, LCID lcid, ULONG flags,
+@@ -1256,7 +1510,6 @@
+ {
+     SP_DEVICE_INTERFACE_DATA iface_data = {0};
+     WCHAR device_path[MAX_PATH];
+-    struct wine_rb_entry *entry;
+     DWORD err = ERROR_SUCCESS;
+     HDEVINFO set;
+ 
+@@ -1265,7 +1518,7 @@
+ 
+     if (lcid != LOCALE_NEUTRAL) FIXME( "only LOCALE_NEUTRAL is supported\n" );
+ 
+-    if (!(entry = wine_rb_get( &device_interfaces, name )))
++    if (!interface_exists( name ))
+         return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
+     swprintf( device_path, ARRAY_SIZE( device_path ), L"\\\\%s", &name->Buffer[2] );
+@@ -1322,14 +1575,13 @@
+ {
+     SP_DEVICE_INTERFACE_DATA iface_data = {0};
+     WCHAR device_path[MAX_PATH];
+-    struct wine_rb_entry *entry;
+     DWORD err = ERROR_SUCCESS;
+     HDEVINFO set;
+ 
+     TRACE( "name %s, key %s, lcid %#lx, flags %#lx, size %lu, buf %p, required %p, type %p\n",
+            debugstr_us( name ), debugstr_propkey( key ), lcid, flags, size, buf, required, type );
+ 
+-    if (!(entry = wine_rb_get( &device_interfaces, name )))
++    if (!interface_exists( name ))
+         return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
+     swprintf( device_path, ARRAY_SIZE( device_path ), L"\\\\%s", &name->Buffer[2] );
+@@ -1375,19 +1627,35 @@
+     }
+ }
+ 
+-/***********************************************************************
+- *           IoSetDeviceInterfaceState   (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI IoSetDeviceInterfaceState( UNICODE_STRING *name, BOOLEAN enable )
++/* Reference strings are suffixes passed to the device, not child objects
++ * in the NT namespace. Only the first enable and last disable touch the
++ * shared PDO/class link. Each reference keeps its own Linked value. */
++static NTSTATUS update_interface_link( const struct device_interface *iface, WCHAR *refstr, BOOL enable )
+ {
++    UNICODE_STRING link = iface->symbolic_link;
++    struct device_interface *other;
++    NTSTATUS status;
++
++    WINE_RB_FOR_EACH_ENTRY( other, &device_interfaces, struct device_interface, entry )
++        if (other != iface && other->enabled && other->device == iface->device &&
++            IsEqualGUID( &other->interface_class, &iface->interface_class )) return STATUS_SUCCESS;
++
++    link.Length = (refstr - link.Buffer) * sizeof(WCHAR);
++    if (enable) return create_device_symlink( iface->device, &link );
++    status = IoDeleteSymbolicLink( &link );
++    if (status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND) return STATUS_SUCCESS;
++    return status;
++}
++
++/* Caller holds interfaces_cs. No RPC or driver callback under this lock. */
++static NTSTATUS set_interface_state( struct device_interface *iface, BOOL enable )
++{
+     static const WCHAR DeviceClassesW[] = L"\\REGISTRY\\Machine\\System\\CurrentControlSet\\Control\\DeviceClasses\\";
+ 
++    const UNICODE_STRING *name = &iface->symbolic_link;
+     size_t namelen = name->Length / sizeof(WCHAR);
+-    DEV_BROADCAST_DEVICEINTERFACE_W *broadcast;
+-    struct device_interface *iface;
+     HANDLE iface_key, control_key;
+     OBJECT_ATTRIBUTES attr = {0};
+-    struct wine_rb_entry *entry;
+     UNICODE_STRING control = RTL_CONSTANT_STRING( L"Control" );
+     UNICODE_STRING linked = RTL_CONSTANT_STRING( L"Linked" );
+     WCHAR *path, *refstr, *p;
+@@ -1396,20 +1664,6 @@
+     NTSTATUS ret;
+     ULONG len;
+ 
+-    TRACE("device %s, enable %u.\n", debugstr_us(name), enable);
+-
+-    entry = wine_rb_get( &device_interfaces, name );
+-    if (!entry)
+-        return STATUS_OBJECT_NAME_NOT_FOUND;
+-
+-    iface = WINE_RB_ENTRY_VALUE( entry, struct device_interface, entry );
+-
+-    if (!enable && !iface->enabled)
+-        return STATUS_OBJECT_NAME_NOT_FOUND;
+-
+-    if (enable && iface->enabled)
+-        return STATUS_OBJECT_NAME_EXISTS;
+-
+     for (p = name->Buffer + 4, refstr = NULL; p < name->Buffer + namelen; p++)
+         if (*p == '\\') refstr = p;
+     if (!refstr) refstr = p;
+@@ -1427,7 +1681,7 @@
+     p[0] = p[1] = p[3] = '#';
+     lstrcatW( path, L"\\#" );
+     if (refstr < name->Buffer + namelen)
+-        lstrcpynW( path + lstrlenW( path ), refstr, name->Buffer + namelen - refstr + 1 );
++        lstrcatW( path, refstr + 1 );
+ 
+     attr.Length = sizeof(attr);
+     attr.ObjectName = &string;
+@@ -1435,7 +1689,15 @@
+     ret = NtOpenKey( &iface_key, KEY_CREATE_SUB_KEY, &attr );
+     free(path);
+     if (ret)
++    {
++        /* SetupAPI may already have removed the registry node. */
++        if (!enable && (ret == STATUS_OBJECT_NAME_NOT_FOUND || ret == STATUS_OBJECT_PATH_NOT_FOUND))
++        {
++            ret = update_interface_link( iface, refstr, FALSE );
++            if (!ret) iface->enabled = FALSE;
++        }
+         return ret;
++    }
+ 
+     attr.RootDirectory = iface_key;
+     attr.ObjectName = &control;
+@@ -1452,36 +1714,156 @@
+         return ret;
+     }
+ 
+-    if (enable)
+-        ret = create_device_symlink( iface->device, name );
+-    else
+-        ret = IoDeleteSymbolicLink( name );
+-    if (ret)
++    ret = update_interface_link( iface, refstr, enable );
++    if (ret && (enable || !CONTAINING_RECORD( iface->device, struct wine_device, device_obj )->interfaces_removed))
+     {
+-        NtDeleteValueKey( control_key, &linked );
+-        NtClose( control_key );
+-        return ret;
++        data = iface->enabled;
++        NtSetValueKey( control_key, &linked, 0, REG_DWORD, &data, sizeof(data) );
+     }
++    else iface->enabled = enable;
++    NtClose( control_key );
++    return ret;
++}
+ 
+-    iface->enabled = enable;
++/* Keep the existing synchronous Win32 broadcast outside interfaces_cs. The
++ * PDO, its tree entry and the caller's buffer need not survive dispatch. */
++struct interface_broadcast
++{
++    struct list entry;
++    DEV_BROADCAST_DEVICEINTERFACE_W data;
++};
+ 
+-    len = offsetof(DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_name[namelen + 1]);
++static void append_broadcast( struct list *list, const struct device_interface *iface )
++{
++    const UNICODE_STRING *name = &iface->symbolic_link;
++    struct interface_broadcast *broadcast;
++    DEV_BROADCAST_DEVICEINTERFACE_W *data;
++    ULONG len = offsetof( DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_name[name->Length / sizeof(WCHAR) + 1] );
+ 
+-    if ((broadcast = malloc( len )))
++    if (!(broadcast = malloc( offsetof( struct interface_broadcast, data ) + len ))) return;
++    data = &broadcast->data;
++    data->dbcc_size = len;
++    data->dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
++    data->dbcc_reserved = 0;
++    data->dbcc_classguid = iface->interface_class;
++    memcpy( data->dbcc_name, name->Buffer, name->Length );
++    data->dbcc_name[name->Length / sizeof(WCHAR)] = 0;
++    data->dbcc_name[1] = '\\';
++    list_add_tail( list, &broadcast->entry );
++}
++
++static void send_broadcasts( struct list *list, BOOL enable )
++{
++    struct interface_broadcast *broadcast, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( broadcast, next, list, struct interface_broadcast, entry )
+     {
+-        broadcast->dbcc_size       = len;
+-        broadcast->dbcc_devicetype = DBT_DEVTYP_DEVICEINTERFACE;
+-        broadcast->dbcc_reserved   = 0;
+-        broadcast->dbcc_classguid  = iface->interface_class;
+-        lstrcpynW( broadcast->dbcc_name, name->Buffer, namelen + 1 );
+-        if (namelen > 1) broadcast->dbcc_name[1] = '\\';
+-        send_devicechange( L"", enable ? DBT_DEVICEARRIVAL : DBT_DEVICEREMOVECOMPLETE, broadcast, len );
++        list_remove( &broadcast->entry );
++        send_devicechange( L"", enable ? DBT_DEVICEARRIVAL : DBT_DEVICEREMOVECOMPLETE,
++                           &broadcast->data, broadcast->data.dbcc_size );
+         free( broadcast );
+     }
+-    return ret;
+ }
+ 
++static NTSTATUS change_interface( struct device_interface *iface, BOOL enable, struct list *broadcasts )
++{
++    struct list events = LIST_INIT(events);
++    NTSTATUS status;
++
++    status = prepare_events( &events, iface, enable );
++    if (status && !enable && CONTAINING_RECORD( iface->device, struct wine_device, device_obj )->interfaces_removed)
++    {
++        /* A missing event must never prevent physical withdrawal. */
++        discard_events( &events, NULL );
++        status = STATUS_SUCCESS;
++    }
++    if (!status) status = set_interface_state( iface, enable );
++    if (status) discard_events( &events, NULL );
++    else
++    {
++        append_broadcast( broadcasts, iface );
++        publish_events( &events );
++    }
++    return status;
++}
++
+ /***********************************************************************
++ *           IoSetDeviceInterfaceState   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoSetDeviceInterfaceState( UNICODE_STRING *name, BOOLEAN enable )
++{
++    struct list broadcasts = LIST_INIT(broadcasts);
++    struct device_interface *iface;
++    struct wine_rb_entry *entry;
++    NTSTATUS status = STATUS_OBJECT_NAME_NOT_FOUND;
++
++    TRACE( "device %s, enable %u.\n", debugstr_us(name), enable );
++
++    EnterCriticalSection( &interfaces_cs );
++    if ((entry = wine_rb_get( &device_interfaces, name )))
++    {
++        iface = WINE_RB_ENTRY_VALUE( entry, struct device_interface, entry );
++        if (!!(iface->enabled || iface->pending) == !!enable)
++            status = enable ? STATUS_OBJECT_NAME_EXISTS : STATUS_OBJECT_NAME_NOT_FOUND;
++        else if (iface->pending || (enable && CONTAINING_RECORD( iface->device, struct wine_device, device_obj )->interfaces_starting))
++        {
++            iface->pending = !!enable;
++            status = STATUS_SUCCESS;
++        }
++        else status = change_interface( iface, !!enable, &broadcasts );
++    }
++    LeaveCriticalSection( &interfaces_cs );
++    send_broadcasts( &broadcasts, enable );
++    return status;
++}
++
++/* Do not expose a link, its Linked value, or either type of arrival until
++ * START_DEVICE completes. Failed starts drop their pending enables. */
++static void finish_interface_start( DEVICE_OBJECT *device, NTSTATUS status )
++{
++    struct list broadcasts = LIST_INIT(broadcasts);
++    struct device_interface *iface;
++    NTSTATUS ret;
++
++    EnterCriticalSection( &interfaces_cs );
++    CONTAINING_RECORD( device, struct wine_device, device_obj )->interfaces_starting = FALSE;
++    WINE_RB_FOR_EACH_ENTRY( iface, &device_interfaces, struct device_interface, entry )
++    {
++        if (iface->device != device || !iface->pending) continue;
++        iface->pending = FALSE;
++        if (NT_SUCCESS(status) && (ret = change_interface( iface, TRUE, &broadcasts )))
++            WARN( "Failed to publish device interface, status %#lx.\n", ret );
++    }
++    LeaveCriticalSection( &interfaces_cs );
++    send_broadcasts( &broadcasts, TRUE );
++}
++
++/* The registry registration can survive a PDO, the host pointer cannot. */
++void remove_device_interfaces( DEVICE_OBJECT *device )
++{
++    struct list broadcasts = LIST_INIT(broadcasts);
++    struct wine_rb_entry *entry, *next;
++    NTSTATUS status;
++
++    EnterCriticalSection( &interfaces_cs );
++    CONTAINING_RECORD( device, struct wine_device, device_obj )->interfaces_removed = TRUE;
++    for (entry = rb_head( device_interfaces.root ); entry; entry = next)
++    {
++        struct device_interface *iface = WINE_RB_ENTRY_VALUE( entry, struct device_interface, entry );
++
++        next = rb_next( entry );
++        if (iface->device != device) continue;
++        if (iface->enabled && (status = change_interface( iface, FALSE, &broadcasts )))
++            WARN( "Failed to withdraw device interface, status %#lx.\n", status );
++        wine_rb_remove( &device_interfaces, entry );
++        RtlFreeUnicodeString( &iface->symbolic_link );
++        free( iface );
++    }
++    LeaveCriticalSection( &interfaces_cs );
++    send_broadcasts( &broadcasts, FALSE );
++}
++
++/***********************************************************************
+  *           IoSetDevicePropertyData (NTOSKRNL.EXE.@)
+  */
+ NTSTATUS WINAPI IoSetDevicePropertyData( DEVICE_OBJECT *device, const DEVPROPKEY *property_key, LCID lcid,
+@@ -1529,89 +1911,103 @@
+     return STATUS_SUCCESS;
+ }
+ 
+-/***********************************************************************
+- *           IoRegisterDeviceInterface (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI IoRegisterDeviceInterface(DEVICE_OBJECT *device, const GUID *class_guid,
+-        UNICODE_STRING *refstr, UNICODE_STRING *symbolic_link)
++/* The caller owns a reference to the PDO across the ID queries and SetupAPI
++ * call. Do not hold interfaces_cs across a dispatch into a bus driver. */
++static NTSTATUS register_device_interface( DEVICE_OBJECT *device, const GUID *class_guid,
++                                           const UNICODE_STRING *refstr, UNICODE_STRING *symbolic_link )
+ {
+-    SP_DEVICE_INTERFACE_DATA sp_iface = {sizeof(sp_iface)};
++    struct wine_device *pdo = CONTAINING_RECORD( device, struct wine_device, device_obj );
+     SP_DEVINFO_DATA sp_device = {sizeof(sp_device)};
+     WCHAR device_instance_id[MAX_DEVICE_ID_LEN];
+-    NTSTATUS status = STATUS_SUCCESS;
+-    UNICODE_STRING device_path;
+     struct device_interface *iface;
+     struct wine_rb_entry *entry;
++    UNICODE_STRING device_path;
++    NTSTATUS status;
+     HDEVINFO set;
++    size_t len;
+     WCHAR *p;
+ 
+-    TRACE("device %p, class_guid %s, refstr %s, symbolic_link %p.\n",
+-            device, debugstr_guid(class_guid), debugstr_us(refstr), symbolic_link);
++    EnterCriticalSection( &interfaces_cs );
++    status = pdo->interfaces_removed ? STATUS_DELETE_PENDING : STATUS_SUCCESS;
++    LeaveCriticalSection( &interfaces_cs );
++    if (status || (status = get_device_instance_id( device, device_instance_id ))) return status;
+ 
+-    if ((status = get_device_instance_id( device, device_instance_id )))
+-        return status;
+-
+-    set = SetupDiGetClassDevsW( class_guid, NULL, NULL, DIGCF_DEVICEINTERFACE );
+-    if (set == INVALID_HANDLE_VALUE) return STATUS_UNSUCCESSFUL;
+-
+-    if (!SetupDiCreateDeviceInfoW( set, device_instance_id, class_guid, NULL, NULL, 0, &sp_device )
+-            && !SetupDiOpenDeviceInfoW( set, device_instance_id, NULL, 0, &sp_device ))
+-    {
+-        ERR("Failed to create device %s, error %#lx.\n", debugstr_w(device_instance_id), GetLastError());
+-        return GetLastError();
+-    }
+-
+-    if (!SetupDiCreateDeviceInterfaceW( set, &sp_device, class_guid, refstr ? refstr->Buffer : NULL, 0, &sp_iface ))
+-        return STATUS_UNSUCCESSFUL;
+-
+-    /* setupapi mangles the case; construct the interface path manually. */
+-
+-    device_path.Length = (4 + wcslen( device_instance_id ) + 1 + 38) * sizeof(WCHAR);
+-    if (refstr)
+-        device_path.Length += sizeof(WCHAR) + refstr->Length;
++    /* SetupAPI takes a terminated reference string, not a counted string. */
++    len = 4 + wcslen( device_instance_id ) + 1 + 38;
++    if (refstr && refstr->Length) len += 1 + refstr->Length / sizeof(WCHAR);
++    if (len >= USHRT_MAX / sizeof(WCHAR)) return STATUS_NAME_TOO_LONG;
++    device_path.Length = len * sizeof(WCHAR);
+     device_path.MaximumLength = device_path.Length + sizeof(WCHAR);
+-
+-    device_path.Buffer = RtlAllocateHeap( GetProcessHeap(), 0, device_path.MaximumLength );
+-    swprintf( device_path.Buffer, device_path.MaximumLength / sizeof(WCHAR),
++    if (!(device_path.Buffer = RtlAllocateHeap( GetProcessHeap(), 0, device_path.MaximumLength )))
++        return STATUS_NO_MEMORY;
++    swprintf( device_path.Buffer, len + 1,
+             L"\\??\\%s#{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+             device_instance_id, class_guid->Data1, class_guid->Data2, class_guid->Data3,
+             class_guid->Data4[0], class_guid->Data4[1], class_guid->Data4[2], class_guid->Data4[3],
+             class_guid->Data4[4], class_guid->Data4[5], class_guid->Data4[6], class_guid->Data4[7] );
+     for (p = device_path.Buffer + 4; *p; p++)
++        if (*p == '\\') *p = '#';
++    if (refstr && refstr->Length)
+     {
+-        if (*p == '\\')
+-            *p = '#';
+-    }
+-    if (refstr)
+-    {
+         *p++ = '\\';
+-        wcscpy( p, refstr->Buffer );
++        memcpy( p, refstr->Buffer, refstr->Length );
++        device_path.Buffer[len] = 0;
++        if (wcspbrk( p, L"/\\" ) || wcslen( p ) != refstr->Length / sizeof(WCHAR))
++        {
++            RtlFreeUnicodeString( &device_path );
++            return STATUS_INVALID_PARAMETER;
++        }
+     }
++    else p = NULL;
+ 
+-    TRACE("Returning path %s.\n", debugstr_us(&device_path));
++    status = STATUS_UNSUCCESSFUL;
++    if ((set = SetupDiCreateDeviceInfoList( NULL, NULL )) == INVALID_HANDLE_VALUE) goto done;
++    if (SetupDiOpenDeviceInfoW( set, device_instance_id, NULL, 0, &sp_device ) &&
++        SetupDiCreateDeviceInterfaceW( set, &sp_device, class_guid, p, 0, NULL )) status = STATUS_SUCCESS;
++    SetupDiDestroyDeviceInfoList( set );
++    if (status) goto done;
+ 
+-    entry = wine_rb_get( &device_interfaces, &device_path );
+-    if (entry)
++    /* IoDeleteDevice can race SetupAPI. Once the deletion sweep has started,
++     * this PDO must never be reinserted, even if it is still referenced. */
++    EnterCriticalSection( &interfaces_cs );
++    if (pdo->interfaces_removed) status = STATUS_DELETE_PENDING;
++    else if ((entry = wine_rb_get( &device_interfaces, &device_path )))
+     {
+         iface = WINE_RB_ENTRY_VALUE( entry, struct device_interface, entry );
+-        if (iface->enabled)
+-            ERR("Device interface %s is still enabled.\n", debugstr_us(&iface->symbolic_link));
++        if (iface->device != device) status = STATUS_OBJECT_NAME_COLLISION;
+     }
++    else if (!(iface = calloc( 1, sizeof(*iface) ))) status = STATUS_NO_MEMORY;
++    else if ((status = RtlDuplicateUnicodeString( 1, &device_path, &iface->symbolic_link ))) free( iface );
+     else
+     {
+-        iface = calloc( 1, sizeof(struct device_interface) );
+-        RtlDuplicateUnicodeString( 1, &device_path, &iface->symbolic_link );
+-        if (wine_rb_put( &device_interfaces, &iface->symbolic_link, &iface->entry ))
+-            ERR("Failed to insert interface %s into tree.\n", debugstr_us(&iface->symbolic_link));
++        iface->device = device;
++        iface->interface_class = *class_guid;
++        wine_rb_put( &device_interfaces, &iface->symbolic_link, &iface->entry );
+     }
++    LeaveCriticalSection( &interfaces_cs );
+ 
+-    iface->device = device;
+-    iface->interface_class = *class_guid;
+-    if (symbolic_link)
+-        RtlDuplicateUnicodeString( 1, &device_path, symbolic_link );
++done:
++    if (!status && symbolic_link) *symbolic_link = device_path;
++    else RtlFreeUnicodeString( &device_path );
++    return status;
++}
+ 
+-    RtlFreeUnicodeString( &device_path );
++/***********************************************************************
++ *           IoRegisterDeviceInterface (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoRegisterDeviceInterface( DEVICE_OBJECT *device, const GUID *class_guid,
++                                           UNICODE_STRING *refstr, UNICODE_STRING *symbolic_link )
++{
++    NTSTATUS status;
+ 
++    TRACE( "device %p, class_guid %s, refstr %s, symbolic_link %p.\n",
++           device, debugstr_guid(class_guid), debugstr_us(refstr), symbolic_link );
++
++    if (!class_guid || (refstr && refstr->Length && (!refstr->Buffer || refstr->Length % sizeof(WCHAR))))
++        return STATUS_INVALID_PARAMETER;
++    if (!(device = IoGetDeviceAttachmentBaseRef( device ))) return STATUS_INVALID_PARAMETER;
++    status = register_device_interface( device, class_guid, refstr, symbolic_link );
++    ObDereferenceObject( device );
+     return status;
+ }
+ 
+@@ -1907,6 +2303,13 @@
+ 
+ void pnp_manager_stop(void)
+ {
++    EnterCriticalSection( &interfaces_cs );
++    if (interface_work && !work_scheduled && list_empty( &subscriptions ))
++    {
++        CloseThreadpoolWork( interface_work );
++        interface_work = NULL;
++    }
++    LeaveCriticalSection( &interfaces_cs );
+     if (pnp_manager) IoDeleteDriver( pnp_manager );
+     RpcBindingFree( &plugplay_binding_handle );
+ }
+diff --git a/include/ddk/ntddk.h b/include/ddk/ntddk.h
+--- a/include/ddk/ntddk.h
++++ b/include/ddk/ntddk.h
+@@ -133,14 +133,6 @@
+     ULONG  ImageSectionNumber;
+ } IMAGE_INFO, *PIMAGE_INFO;
+ 
+-typedef enum _IO_NOTIFICATION_EVENT_CATEGORY
+-{
+-    EventCategoryReserved,
+-    EventCategoryHardwareProfileChange,
+-    EventCategoryDeviceInterfaceChange,
+-    EventCategoryTargetDeviceChange
+-} IO_NOTIFICATION_EVENT_CATEGORY;
+-
+ typedef struct _FILE_VALID_DATA_LENGTH_INFORMATION
+ {
+   LARGE_INTEGER ValidDataLength;
+@@ -277,7 +269,6 @@
+ typedef void (WINAPI *PCREATE_PROCESS_NOTIFY_ROUTINE)(HANDLE,HANDLE,BOOLEAN);
+ typedef void (WINAPI *PCREATE_PROCESS_NOTIFY_ROUTINE_EX)(PEPROCESS,HANDLE,PS_CREATE_NOTIFY_INFO*);
+ typedef void (WINAPI *PCREATE_THREAD_NOTIFY_ROUTINE)(HANDLE,HANDLE,BOOLEAN);
+-typedef VOID (WINAPI *PDRIVER_NOTIFICATION_CALLBACK_ROUTINE)(PVOID,PVOID);
+ typedef VOID (WINAPI *PDRIVER_REINITIALIZE)(PDRIVER_OBJECT,PVOID,ULONG);
+ typedef VOID (WINAPI *PLOAD_IMAGE_NOTIFY_ROUTINE)(PUNICODE_STRING,HANDLE,PIMAGE_INFO);
+ typedef NTSTATUS (WINAPI *PIO_QUERY_DEVICE_ROUTINE)(PVOID,PUNICODE_STRING,INTERFACE_TYPE,ULONG,
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -912,7 +912,20 @@
+   ULONG  D2Latency;
+   ULONG  D3Latency;
+ } DEVICE_CAPABILITIES, *PDEVICE_CAPABILITIES;
++
++typedef enum _IO_NOTIFICATION_EVENT_CATEGORY
++{
++    EventCategoryReserved,
++    EventCategoryHardwareProfileChange,
++    EventCategoryDeviceInterfaceChange,
++    EventCategoryTargetDeviceChange
++} IO_NOTIFICATION_EVENT_CATEGORY;
+ 
++#define PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES 0x00000001
++
++typedef NTSTATUS (WINAPI DRIVER_NOTIFICATION_CALLBACK_ROUTINE)(PVOID,PVOID);
++typedef DRIVER_NOTIFICATION_CALLBACK_ROUTINE *PDRIVER_NOTIFICATION_CALLBACK_ROUTINE;
++
+ typedef struct _DEVICE_INTERFACE_CHANGE_NOTIFICATION {
+   USHORT Version;
+   USHORT Size;
+@@ -2040,6 +2053,10 @@
+ NTSTATUS  WINAPI IoQueryFullDriverPath(DRIVER_OBJECT*,UNICODE_STRING*);
+ void      WINAPI IoQueueWorkItem(PIO_WORKITEM,PIO_WORKITEM_ROUTINE,WORK_QUEUE_TYPE,void*);
+ NTSTATUS  WINAPI IoRegisterDeviceInterface(PDEVICE_OBJECT,const GUID*,PUNICODE_STRING,PUNICODE_STRING);
++NTSTATUS  WINAPI IoRegisterPlugPlayNotification(IO_NOTIFICATION_EVENT_CATEGORY,ULONG,PVOID,PDRIVER_OBJECT,
++                                                PDRIVER_NOTIFICATION_CALLBACK_ROUTINE,PVOID,PVOID*);
++NTSTATUS  WINAPI IoUnregisterPlugPlayNotification(PVOID);
++NTSTATUS  WINAPI IoUnregisterPlugPlayNotificationEx(PVOID);
+ void      WINAPI IoReleaseCancelSpinLock(KIRQL);
+ void      WINAPI IoReleaseRemoveLockAndWaitEx(IO_REMOVE_LOCK*,void*,ULONG);
+ void      WINAPI IoReleaseRemoveLockEx(IO_REMOVE_LOCK*,void*,ULONG);

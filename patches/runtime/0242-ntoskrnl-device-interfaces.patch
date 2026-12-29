@@ -1,0 +1,204 @@
+Subject: [PATCH] ntoskrnl: Enumerate registered device interfaces through ConfigMgr.
+
+Use the existing SetupAPI delay import, filter by PDO and activity,
+and return a caller-owned paged-pool MULTI_SZ of NT paths. Bound retries
+when registrations change. Match interface keys case-insensitively so a
+returned path can be used to change state. Check the combined PDO ID
+before caching it. No notification registration or driver policy changes.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -3144,19 +3144,6 @@
+     }
+     return status;
+ }
+-
+-/***********************************************************************
+- *           IoGetDeviceInterfaces   (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI IoGetDeviceInterfaces( const GUID *InterfaceClassGuid,
+-                                       PDEVICE_OBJECT PhysicalDeviceObject,
+-                                       ULONG Flags, PWSTR *SymbolicLinkList )
+-{
+-    FIXME( "stub: %s %p %lx %p\n", debugstr_guid(InterfaceClassGuid),
+-           PhysicalDeviceObject, Flags, SymbolicLinkList );
+-    return STATUS_NOT_IMPLEMENTED;
+-}
+-
+ 
+ static void wait_for_irp( KEVENT *event )
+ {
+diff --git a/dlls/ntoskrnl.exe/pnp.c b/dlls/ntoskrnl.exe/pnp.c
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -20,6 +20,8 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+ 
++#include <limits.h>
++
+ #include "ntoskrnl_private.h"
+ #include "winreg.h"
+ #include "winuser.h"
+@@ -65,7 +67,8 @@
+     const struct device_interface *iface = WINE_RB_ENTRY_VALUE( entry, const struct device_interface, entry );
+     const UNICODE_STRING *k = key;
+ 
+-    return RtlCompareUnicodeString( k, &iface->symbolic_link, FALSE );
++    /* ConfigMgr normalizes the instance ID, unlike IoRegisterDeviceInterface. */
++    return RtlCompareUnicodeString( k, &iface->symbolic_link, TRUE );
+ }
+ 
+ static struct wine_rb_tree device_interfaces = { interface_rb_compare };
+@@ -151,7 +154,8 @@
+ {
+     struct wine_device *pdo_dev;
+     NTSTATUS status;
+-    WCHAR *id;
++    WCHAR *id, *instance;
++    SIZE_T len;
+ 
+     while (device->DeviceObjectExtension->AttachedTo)
+         device = device->DeviceObjectExtension->AttachedTo;
+@@ -163,7 +167,7 @@
+     }
+ 
+     pdo_dev = CONTAINING_RECORD(device, struct wine_device, device_obj);
+-    if (!wcslen( pdo_dev->device_instance_id ))
++    if (!pdo_dev->device_instance_id[0])
+     {
+         if ((status = get_device_id( device, BusQueryDeviceID, &id )))
+         {
+@@ -171,18 +175,25 @@
+             return status;
+         }
+ 
+-        wcscpy( pdo_dev->device_instance_id, id );
+-        wcscat( pdo_dev->device_instance_id, L"\\" );
++        if (!id) return STATUS_INVALID_PARAMETER;
++        status = get_device_id( device, BusQueryInstanceID, &instance );
++        if (!status)
++        {
++            len = wcslen( id );
++            if (!instance) status = STATUS_INVALID_PARAMETER;
++            else if (len > MAX_DEVICE_ID_LEN - 2 || wcslen( instance ) > MAX_DEVICE_ID_LEN - len - 2)
++                status = STATUS_NAME_TOO_LONG;
++            else
++            {
++                memcpy( buffer, id, len * sizeof(*buffer) );
++                buffer[len] = '\\';
++                wcscpy( buffer + len + 1, instance );
++                wcscpy( pdo_dev->device_instance_id, buffer );
++            }
++            if (instance) ExFreePool( instance );
++        }
+         ExFreePool( id );
+-
+-        if ((status = get_device_id( device, BusQueryInstanceID, &id )))
+-        {
+-            ERR("Failed to get instance ID, status %#lx.\n", status);
+-            pdo_dev->device_instance_id[0] = 0;
+-            return status;
+-        }
+-        wcscat( pdo_dev->device_instance_id, id );
+-        ExFreePool( id );
++        if (status) return status;
+     }
+ 
+     wcscpy( buffer, pdo_dev->device_instance_id );
+@@ -1163,6 +1174,81 @@
+ }
+ 
+ /***********************************************************************
++ *           IoGetDeviceInterfaces   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoGetDeviceInterfaces( const GUID *class_guid, DEVICE_OBJECT *pdo, ULONG flags, WCHAR **symlinks )
++{
++    WCHAR instance_id[MAX_DEVICE_ID_LEN], *instance = NULL, *list, *path;
++    const ULONG max_len = ULONG_MAX / sizeof(WCHAR);
++    ULONG len, min_len = 1, cm_flags;
++    GUID class;
++    CONFIGRET cr;
++    NTSTATUS status;
++
++    TRACE( "class %s, pdo %p, flags %#lx, symlinks %p.\n", debugstr_guid( class_guid ), pdo, flags, symlinks );
++
++    if (!symlinks) return STATUS_INVALID_PARAMETER;
++    *symlinks = NULL;
++    if (!class_guid || (flags & ~DEVICE_INTERFACE_INCLUDE_NONACTIVE)) return STATUS_INVALID_PARAMETER;
++
++    if (pdo)
++    {
++        if (!(pdo->Flags & DO_BUS_ENUMERATED_DEVICE)) return STATUS_INVALID_PARAMETER;
++        if ((status = get_device_instance_id( pdo, instance_id ))) return status;
++        instance = instance_id;
++    }
++
++    class = *class_guid;
++    cm_flags = flags ? CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES : CM_GET_DEVICE_INTERFACE_LIST_PRESENT;
++
++    /* ConfigMgr returns a MULTI_SZ through the existing SetupAPI delay import.
++     * Retry if registration changes, including a missing list terminator on older builds. */
++    for (unsigned int i = 0; i < 8; ++i)
++    {
++        cr = CM_Get_Device_Interface_List_SizeW( &len, &class, instance, cm_flags );
++        if (cr) break;
++        len = max( len, min_len );
++        if (len > max_len) return STATUS_INSUFFICIENT_RESOURCES;
++        if (!(list = ExAllocatePool( PagedPool, len * sizeof(*list) ))) return STATUS_INSUFFICIENT_RESOURCES;
++
++        cr = CM_Get_Device_Interface_ListW( &class, instance, list, len, cm_flags );
++        if (!cr && *list && (len < 2 || list[len - 1] || list[len - 2])) cr = CR_BUFFER_SMALL;
++        if (!cr)
++        {
++            /* Change only the Win32 prefix, leaving the rest of each path opaque. */
++            for (path = list; *path; path += wcslen( path ) + 1)
++                if (!wcsncmp( path, L"\\\\?\\", 4 )) path[1] = '?';
++            *symlinks = list;
++            return STATUS_SUCCESS;
++        }
++        ExFreePool( list );
++        if (cr != CR_BUFFER_SMALL || len == max_len) break;
++
++        /* Registration can change between the size and list queries. */
++        min_len = len > max_len / 2 ? max_len : 2 * len;
++    }
++
++    switch (cr)
++    {
++    case CR_NO_SUCH_REGISTRY_KEY:
++        /* ConfigMgr reports a missing class key rather than an empty list. */
++        if (!(list = ExAllocatePool( PagedPool, sizeof(*list) ))) return STATUS_INSUFFICIENT_RESOURCES;
++        *list = 0;
++        *symlinks = list;
++        return STATUS_SUCCESS;
++    case CR_OUT_OF_MEMORY:
++        return STATUS_INSUFFICIENT_RESOURCES;
++    case CR_ACCESS_DENIED:
++        return STATUS_ACCESS_DENIED;
++    case CR_BUFFER_SMALL:
++        return STATUS_BUFFER_TOO_SMALL;
++    default:
++        WARN( "Failed to enumerate device interfaces, ConfigMgr error %#lx.\n", cr );
++        return STATUS_UNSUCCESSFUL;
++    }
++}
++
++/***********************************************************************
+  *           IoSetDeviceInterfacePropertyData   (NTOSKRNL.EXE.@)
+  */
+ NTSTATUS WINAPI IoSetDeviceInterfacePropertyData( UNICODE_STRING *name, const DEVPROPKEY *key, LCID lcid, ULONG flags,
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1985,6 +1985,7 @@
+ #define PLUGPLAY_REGKEY_CURRENT_HWPROFILE 4
+ 
+ #define PLUGPLAY_PROPERTY_PERSISTENT 0x0001
++#define DEVICE_INTERFACE_INCLUDE_NONACTIVE 0x00000001
+ 
+ void      WINAPI IoFreeErrorLogEntry(void*);
+ void      WINAPI IoFreeIrp(IRP*);

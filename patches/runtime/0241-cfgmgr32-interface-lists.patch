@@ -1,0 +1,205 @@
+Subject: [PATCH] cfgmgr32: Size and terminate device interface lists in the caller's encoding.
+
+Use UTF-16 lengths for W, ACP byte counts for A and count the final
+empty string in both cases. Convert only the strings being appended,
+not the unused capacity. Return CR_BUFFER_SMALL when the last NUL does
+not fit. Read the instance ID using a byte size and bound path formatting.
+
+FineWine.
+---
+diff --git a/dlls/cfgmgr32/cfgmgr32.c b/dlls/cfgmgr32/cfgmgr32.c
+--- a/dlls/cfgmgr32/cfgmgr32.c
++++ b/dlls/cfgmgr32/cfgmgr32.c
+@@ -106,11 +106,6 @@
+     return err;
+ }
+ 
+-static LSTATUS query_value( HKEY hkey, const WCHAR *value, WCHAR *buffer, DWORD len )
+-{
+-    return RegQueryValueExW( hkey, value, NULL, NULL, (BYTE *)buffer, &len );
+-}
+-
+ static LSTATUS open_enum_key( HKEY root, const WCHAR *key, REGSAM access, BOOL open, HKEY *hkey )
+ {
+     WCHAR path[MAX_PATH];
+@@ -226,8 +221,12 @@
+ 
+ static LSTATUS enum_objects_size( HKEY hkey, const void *object, const WCHAR *path, UINT path_len, void *context )
+ {
+-    UINT *total = context;
+-    *total += WideCharToMultiByte( CP_ACP, 0, path, path_len, NULL, 0, 0, 0 );
++    ULONG *total = context;
++    int bytes = WideCharToMultiByte( CP_ACP, 0, path, path_len, NULL, 0, NULL, NULL );
++
++    if (!bytes) return ERROR_INVALID_DATA;
++    if ((ULONG)bytes > MAXDWORD - *total) return ERROR_OUTOFMEMORY;
++    *total += bytes;
+     return ERROR_SUCCESS;
+ }
+ 
+@@ -390,7 +389,7 @@
+ static DEVPROP_BOOLEAN device_interface_enabled( HKEY hkey, const struct device_interface *iface )
+ {
+     DWORD linked, linked_size = sizeof(linked);
+-    WCHAR control[MAX_PATH];
++    WCHAR control[ARRAY_SIZE(iface->refstr) + ARRAY_SIZE(L"\\Control")];
+ 
+     swprintf( control, ARRAY_SIZE(control), L"%s\\Control", iface->refstr );
+     if (RegGetValueW( hkey, control, L"Linked", RRF_RT_DWORD, NULL, &linked, &linked_size )) return DEVPROP_FALSE;
+@@ -405,19 +404,32 @@
+ 
+     for (UINT i = 0; !err && !(err = RegEnumKeyW( root, i, iface->name, ARRAY_SIZE(iface->name) )); i++)
+     {
+-        WCHAR *tmp, instance[MAX_PATH], path[MAX_PATH];
++        WCHAR *tmp, instance[MAX_DEVICE_ID_LEN], path[MAX_PATH];
++        DWORD size = sizeof(instance);
+ 
+         if ((err = open_key( root, iface->name, KEY_ENUMERATE_SUB_KEYS | KEY_QUERY_VALUE, TRUE, &iface_key ))) continue;
+ 
+-        if (!(err = query_value( iface_key, L"DeviceInstance", instance, ARRAY_SIZE(instance) )) &&
+-            (!instance_id || !wcsicmp( instance_id, instance )))
++        err = RegGetValueW( iface_key, NULL, L"DeviceInstance", RRF_RT_REG_SZ, NULL, instance, &size );
++        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_MORE_DATA)
++        {
++            /* Incomplete or oversized device IDs are not a short caller buffer. */
++            RegCloseKey( iface_key );
++            err = ERROR_SUCCESS;
++            continue;
++        }
++        if (!err && (!instance_id || !wcsicmp( instance_id, instance )))
+         {
+             for (tmp = wcschr( instance, '\\' ); tmp; tmp = wcschr( tmp, '\\' )) *tmp = '#';
+             for (UINT j = 0; !err && !(err = RegEnumKeyW( iface_key, j, iface->refstr, ARRAY_SIZE(iface->refstr) )); j++)
+             {
+-                ULONG len = swprintf( path, ARRAY_SIZE(path), L"\\\\?\\%s#%s", instance, iface->class );
+-
+-                if (iface->refstr[1]) len += swprintf( path + len, ARRAY_SIZE(path) - len, L"\\%s", iface->refstr + 1 );
++                int len = swprintf( path, ARRAY_SIZE(path), L"\\\\?\\%s#%s%s%s", instance, iface->class,
++                                    iface->refstr[1] ? L"\\" : L"", iface->refstr[1] ? iface->refstr + 1 : L"" );
++
++                if (len < 0 || (UINT)len >= ARRAY_SIZE(path))
++                {
++                    err = ERROR_INVALID_DATA;
++                    break;
++                }
+                 if (all || device_interface_enabled( iface_key, iface )) err = callback( iface_key, iface, path, len + 1, context );
+             }
+             if (err == ERROR_NO_MORE_ITEMS) err = ERROR_SUCCESS;
+@@ -450,6 +462,35 @@
+     return err;
+ }
+ 
++struct interface_list_ansi
++{
++    char *buffer;
++    ULONG remaining;
++};
++
++/* Convert each string including its NUL, not the unused UTF-16 buffer capacity. */
++static LSTATUS interface_list_append_a( HKEY key, const void *object, const WCHAR *path, UINT path_len, void *context )
++{
++    struct interface_list_ansi *params = context;
++    int bytes;
++
++    if (!params->remaining) return ERROR_MORE_DATA;
++    bytes = WideCharToMultiByte( CP_ACP, 0, path, path_len, params->buffer, min( params->remaining, MAXLONG ), NULL, NULL );
++    if (!bytes) return GetLastError() == ERROR_INSUFFICIENT_BUFFER ? ERROR_MORE_DATA : ERROR_INVALID_DATA;
++    params->buffer += bytes;
++    params->remaining -= bytes;
++    return ERROR_SUCCESS;
++}
++
++static LSTATUS interface_list_size_w( HKEY key, const void *object, const WCHAR *path, UINT path_len, void *context )
++{
++    ULONG *total = context;
++
++    if (path_len > MAXDWORD - *total) return ERROR_OUTOFMEMORY;
++    *total += path_len;
++    return ERROR_SUCCESS;
++}
++
+ static LSTATUS enum_device_interface_list( GUID *class, DEVINSTID_W instance_id, BOOL all, enum_objects_cb callback, void *context )
+ {
+     struct device_interface iface;
+@@ -463,8 +504,7 @@
+     err = enum_class_device_interfaces( class_key, &iface, instance_id, all, callback, context );
+     RegCloseKey( class_key );
+ 
+-    if (!err) callback( NULL, NULL, L"", 1, context );
+-    return err;
++    return err ? err : callback( NULL, NULL, L"", 1, context );
+ }
+ 
+ static const struct property_desc device_interface_properties[] =
+@@ -990,6 +1030,8 @@
+ {
+     switch (err)
+     {
++    case ERROR_ACCESS_DENIED:                     return CR_ACCESS_DENIED;
++    case ERROR_OUTOFMEMORY:                       return CR_OUT_OF_MEMORY;
+     case ERROR_INVALID_PARAMETER:                 return CR_FAILURE;
+     case ERROR_INVALID_USER_BUFFER:               return CR_INVALID_POINTER;
+     case ERROR_FILE_NOT_FOUND:                    return CR_NO_SUCH_REGISTRY_KEY;
+@@ -1393,7 +1435,7 @@
+     if (flags & ~CM_GET_DEVICE_INTERFACE_LIST_BITS) return CR_INVALID_FLAG;
+ 
+     *len = 0;
+-    return map_error( enum_device_interface_list( class, instance_id, all, enum_objects_size, len ) );
++    return map_error( enum_device_interface_list( class, instance_id, all, interface_list_size_w, len ) );
+ }
+ 
+ /***********************************************************************
+@@ -1403,8 +1445,16 @@
+ {
+     WCHAR instance_idW[MAX_PATH];
+ 
+-    if (instance_idA) MultiByteToWideChar( CP_ACP, 0, instance_idA, -1, instance_idW, ARRAY_SIZE(instance_idW) );
+-    return CM_Get_Device_Interface_List_Size_ExW( len, class, instance_idA ? instance_idW : NULL, flags, machine );
++    if (!class) return CR_FAILURE;
++    if (!len) return CR_INVALID_POINTER;
++    if (flags & ~CM_GET_DEVICE_INTERFACE_LIST_BITS) return CR_INVALID_FLAG;
++    if (machine) FIXME( "machine %p not implemented!\n", machine );
++    if (instance_idA && !MultiByteToWideChar( CP_ACP, 0, instance_idA, -1, instance_idW, ARRAY_SIZE(instance_idW) ))
++        return CR_INVALID_DEVNODE;
++
++    *len = 0;
++    return map_error( enum_device_interface_list( class, instance_idA ? instance_idW : NULL,
++                      flags == CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES, enum_objects_size, len ) );
+ }
+ 
+ /***********************************************************************
+@@ -1448,20 +1498,20 @@
+  */
+ CONFIGRET WINAPI CM_Get_Device_Interface_List_ExA( GUID *class, DEVINSTID_A instance_idA, char *bufferA, ULONG len, ULONG flags, HMACHINE machine )
+ {
+-    WCHAR instance_idW[MAX_PATH], *bufferW;
+-    CONFIGRET ret;
+-
+-    bufferW = bufferA ? malloc( len * sizeof(WCHAR) ) : NULL;
+-    if (instance_idA) MultiByteToWideChar( CP_ACP, 0, instance_idA, -1, instance_idW, ARRAY_SIZE(instance_idW) );
+-    ret = CM_Get_Device_Interface_List_ExW( class, instance_idA ? instance_idW : NULL, bufferA ? bufferW : NULL, len, flags, machine );
+-    if (!ret && bufferA && !WideCharToMultiByte( CP_ACP, 0, bufferW, len, bufferA, len, 0, 0 ))
+-    {
+-        if (GetLastError() == ERROR_INSUFFICIENT_BUFFER) ret = CR_BUFFER_SMALL;
+-        else ret = CR_FAILURE;
+-    }
+-    free( bufferW );
+-
+-    return ret;
++    struct interface_list_ansi params = {bufferA, len};
++    WCHAR instance_idW[MAX_PATH];
++
++    if (!class) return CR_FAILURE;
++    if (!bufferA) return CR_INVALID_POINTER;
++    if (!len) return CR_BUFFER_SMALL;
++    if (flags & ~CM_GET_DEVICE_INTERFACE_LIST_BITS) return CR_INVALID_FLAG;
++    if (machine) FIXME( "machine %p not implemented!\n", machine );
++    if (instance_idA && !MultiByteToWideChar( CP_ACP, 0, instance_idA, -1, instance_idW, ARRAY_SIZE(instance_idW) ))
++        return CR_INVALID_DEVNODE;
++
++    memset( bufferA, 0, len );
++    return map_error( enum_device_interface_list( class, instance_idA ? instance_idW : NULL,
++                      flags == CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES, interface_list_append_a, &params ) );
+ }
+ 
+ /***********************************************************************

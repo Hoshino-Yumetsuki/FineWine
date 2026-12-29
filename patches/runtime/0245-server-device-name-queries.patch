@@ -1,0 +1,801 @@
+Subject: [PATCH] server, ntoskrnl: query managed file names through the driver
+
+Issue IRP_MJ_QUERY_INFORMATION on the open file instead of inferring a
+name from CREATE. Keep the result in the server until the original thread
+collects it, including pending and short-buffer completions. Compose the
+object namespace and driver reply from the same resolved file. Preserve
+failure statuses, except for unsupported object suffixes, and translate
+partial UNICODE_STRING data for 32-bit callers.
+
+Keep the device name for same-host object queries without calling back
+into the request pump. Kernel-local file queries use IoQueryFileInformation.
+Regenerate protocol 1002 and rebuild wineserver, Unix ntdll, the native
+wow64 DLL and both ntoskrnl images. Test: tests/runtime/driver-query.c.
+---
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -1977,24 +1977,58 @@
+ 
+     return STATUS_SUCCESS;
+ }
++
+ 
++/* These two APIs are synchronous even for an overlapped file. The server
++ * owns the result until we collect it; no APC can write to the caller after
++ * a failed wait. A non-NULL total requests just the object name suffix. */
++static NTSTATUS get_device_name_result( obj_handle_t wait, void *buffer, ULONG size,
++                                        ULONG *copied, ULONG *total )
++{
++    HANDLE handle = wine_server_ptr_handle( wait );
++    NTSTATUS status;
++
++    *copied = 0;
++    if (!(status = wait_async( handle, FALSE )))
++    {
++        SERVER_START_REQ( get_device_name_result )
++        {
++            req->wait = wait;
++            req->object_name = !!total;
++            if (size) wine_server_set_reply( req, buffer, size );
++            status = virtual_locked_server_call( req );
++            *copied = wine_server_reply_size( reply );
++            if (total) *total = reply->total;
++        }
++        SERVER_END_REQ;
++    }
++    NtClose( handle );
++    return status;
++}
+ 
+ static NTSTATUS server_get_file_info( HANDLE handle, IO_STATUS_BLOCK *io, void *buffer,
+                                       ULONG length, FILE_INFORMATION_CLASS info_class )
+ {
++    NTSTATUS status;
++    obj_handle_t wait;
++    ULONG copied;
++
+     SERVER_START_REQ( get_file_info )
+     {
+         req->handle = wine_server_obj_handle( handle );
+         req->info_class = info_class;
+         wine_server_set_reply( req, buffer, length );
+-        io->Status = wine_server_call( req );
+-        io->Information = wine_server_reply_size( reply );
++        status = wine_server_call( req );
++        copied = wine_server_reply_size( reply );
++        wait = reply->wait;
+     }
+     SERVER_END_REQ;
+-    if (io->Status == STATUS_NOT_IMPLEMENTED)
++    if (wait) status = get_device_name_result( wait, buffer, min( length, 0xfffe + sizeof(FILE_NAME_INFORMATION) ),
++                                              &copied, NULL );
++    else if (status == STATUS_NOT_IMPLEMENTED)
+         FIXME( "Unsupported info class %x\n", info_class );
+-    return io->Status;
+-
++    io->Information = copied;
++    return io->Status = status;
+ }
+ 
+ 
+@@ -7665,6 +7699,47 @@
+     return (char *)(p + 1) + ((p->TypeName.MaximumLength + align) & ~align);
+ }
+ 
++/* Compose the device namespace and the driver-provided canonical name. The
++ * namespace bytes are already in the output buffer, possibly truncated. */
++static NTSTATUS device_object_name( obj_handle_t wait, OBJECT_NAME_INFORMATION *info, ULONG len,
++                                    ULONG base, ULONG copied, ULONG *used )
++{
++    const ULONG overhead = sizeof(*info) + sizeof(WCHAR);
++    ULONG capacity = len >= overhead ? min( (len - overhead) & ~1u, 0xfffc ) : 0;
++    ULONG prefix = min( base, capacity ), suffix = 0, received;
++    WCHAR *name = capacity ? (WCHAR *)(info + 1) : NULL;
++    NTSTATUS status;
++
++    status = get_device_name_result( wait, capacity > prefix ? name + prefix / sizeof(WCHAR) : NULL,
++                                     capacity - prefix, &received, &suffix );
++    switch (status)
++    {
++    case STATUS_INVALID_DEVICE_REQUEST:
++    case STATUS_NOT_IMPLEMENTED:
++    case STATUS_INVALID_PARAMETER:
++        /* Drivers without a file namespace still have a device name. */
++        suffix = 0;
++        break;
++    case STATUS_SUCCESS:
++    case STATUS_BUFFER_OVERFLOW:
++        break;
++    default:
++        return status;
++    }
++    if (base > 0xfffc || suffix > 0xfffc - base) return STATUS_NAME_TOO_LONG;
++    if (copied < prefix || received != min( capacity - prefix, suffix )) return STATUS_INVALID_BUFFER_SIZE;
++    if (used) *used = overhead + base + suffix;
++    if (len < sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
++    if (len >= overhead)
++    {
++        info->Name.Buffer = (WCHAR *)(info + 1);
++        info->Name.Length = prefix + received;
++        info->Name.MaximumLength = info->Name.Length + sizeof(WCHAR);
++        info->Name.Buffer[info->Name.Length / sizeof(WCHAR)] = 0;
++    }
++    return len < overhead + base + suffix || status == STATUS_BUFFER_OVERFLOW ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
++}
++
+ /**************************************************************************
+  *           NtQueryObject   (NTDLL.@)
+  */
+@@ -7712,7 +7787,9 @@
+             if (len > sizeof(*p) + sizeof(WCHAR))
+                 wine_server_set_reply( req, p + 1, len - sizeof(*p) - sizeof(WCHAR) );
+             status = wine_server_call( req );
+-            if (status == STATUS_SUCCESS)
++            if (reply->wait)
++                status = device_object_name( reply->wait, p, len, reply->total, wine_server_reply_size( reply ), used_len );
++            else if (status == STATUS_SUCCESS)
+             {
+                 if (!reply->total)  /* no name */
+                 {
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -135,6 +135,8 @@
+     HANDLE handle;
+     IRP *irp;
+     enum irp_type type;
++    ULONG query_size;
++    DEVICE_OBJECT *query_target;
+     BOOL async;
+     BOOL complete;
+ };
+@@ -835,6 +837,7 @@
+         irp->UserBuffer = NULL;
+     }
+ 
++    if (irp_data->query_target) dereference_driver_device( irp_data->query_target );
+     release_file_object( irp_data->file );
+     free( irp_data );
+ }
+@@ -881,6 +884,13 @@
+ 
+     if (irp_data->type == IRP_CALL_CLEANUP)
+         irp_data->file->file.Flags |= FO_CLEANUP_COMPLETE;
++    /* Check against the original allocation, not mutable stack parameters.
++     * This runs for both inline and deferred completions, before either send. */
++    if (irp_data->type == IRP_CALL_QUERY_INFO && irp->IoStatus.Information > irp_data->query_size)
++    {
++        if (!NT_ERROR(irp->IoStatus.Status)) irp->IoStatus.Status = STATUS_INVALID_BUFFER_SIZE;
++        irp->IoStatus.Information = 0;
++    }
+     irp_data->complete = TRUE;
+     if (!irp_data->async)
+     {
+@@ -968,6 +978,12 @@
+     irp_data->file = CONTAINING_RECORD( irp->Tail.Overlay.OriginalFileObject, struct wine_file, file );
+     InterlockedIncrement( &irp_data->file->refs );
+     irp_data->type = context->params.type;
++    irp_data->query_target = NULL;
++    if (irp_data->type == IRP_CALL_QUERY_INFO)
++    {
++        irp_data->query_target = device;
++        irp_data->query_size = context->params.query.out_size;
++    }
+     irp_data->handle = context->handle;
+     irp_data->irp = irp;
+     irp_data->async = FALSE;
+@@ -1298,56 +1314,76 @@
+     return status;
+ }
+ 
+-/* process a volume information request for a given device */
+-static NTSTATUS dispatch_volume( struct dispatch_context *context )
++/* File and volume queries share the buffered IRP transport, not their classes. */
++static NTSTATUS dispatch_query( struct dispatch_context *context )
+ {
+     IO_STACK_LOCATION *irpsp;
+     IRP *irp;
+     void *out_buff = NULL;
+     DEVICE_OBJECT *device;
+-    FILE_OBJECT *file = wine_server_get_ptr( context->params.volume.file );
+-    ULONG out_size = context->params.volume.out_size;
++    FILE_OBJECT *file = wine_server_get_ptr( context->params.query.file );
++    ULONG out_size = context->params.query.out_size;
++    BOOL name_query = context->params.type == IRP_CALL_QUERY_INFO;
++    NTSTATUS status;
+ 
+     if (!file) return STATUS_INVALID_HANDLE;
+ 
+-    device = IoGetAttachedDevice( file->DeviceObject );
+-
+-    TRACE( "class 0x%x device %p file %p in_size %lu out_size %lu\n",
+-           context->params.volume.info_class, device, file, context->in_size, out_size );
+-
+-    if (!(out_buff = HeapAlloc( GetProcessHeap(), 0, out_size ))) return STATUS_NO_MEMORY;
+-
+-    if (context->params.volume.info_class == FileFsDeviceInformation)
++    if (context->params.type == IRP_CALL_VOLUME && context->params.query.info_class == FileFsDeviceInformation)
+     {
+         /* Handled by ntoskrnl; never passed to the driver. */
+-        FILE_FS_DEVICE_INFORMATION *info = out_buff;
++        FILE_FS_DEVICE_INFORMATION *info;
+ 
+-        if (out_size < sizeof(FILE_FS_DEVICE_INFORMATION))
+-            return STATUS_INFO_LENGTH_MISMATCH;
++        if (out_size < sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
++        if (!(info = malloc( sizeof(*info) ))) return STATUS_NO_MEMORY;
+ 
+         info->DeviceType = file->DeviceObject->DeviceType;
+         info->Characteristics = file->DeviceObject->Characteristics;
+-        context->out_buff = out_buff;
+-        context->out_size = sizeof(FILE_FS_DEVICE_INFORMATION);
++        context->out_buff = info;
++        context->out_size = sizeof(*info);
+         return STATUS_SUCCESS;
+     }
+ 
+-    irp = IoAllocateIrp( device->StackSize, FALSE );
+-    if (!irp)
++    if (!(out_buff = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, out_size ))) return STATUS_NO_MEMORY;
++    if (name_query)
+     {
++        /* The open file pins the base but not a later attached filter. */
++        device = IoGetAttachedDeviceReference( file->DeviceObject );
++        status = reference_driver_device( device );
++        ObDereferenceObject( device );
++        if (status)
++        {
++            HeapFree( GetProcessHeap(), 0, out_buff );
++            return status;
++        }
++    }
++    else device = IoGetAttachedDevice( file->DeviceObject );
++    TRACE( "class 0x%x device %p file %p in_size %lu out_size %lu\n",
++           context->params.query.info_class, device, file, context->in_size, out_size );
++    if (!(irp = IoAllocateIrp( device->StackSize, FALSE )))
++    {
++        if (name_query) dereference_driver_device( device );
+         HeapFree( GetProcessHeap(), 0, out_buff );
+         return STATUS_NO_MEMORY;
+     }
+ 
+     irpsp = IoGetNextIrpStackLocation( irp );
+-    irpsp->MajorFunction = IRP_MJ_QUERY_VOLUME_INFORMATION;
+-    irpsp->Parameters.QueryVolume.FsInformationClass = context->params.volume.info_class;
+-    irpsp->Parameters.QueryVolume.Length = out_size;
++    if (name_query)
++    {
++        irpsp->MajorFunction = IRP_MJ_QUERY_INFORMATION;
++        irpsp->Parameters.QueryFile.FileInformationClass = context->params.query.info_class;
++        irpsp->Parameters.QueryFile.Length = out_size;
++        irp->Flags |= IRP_SYNCHRONOUS_API | IRP_BUFFERED_IO | IRP_INPUT_OPERATION;
++    }
++    else
++    {
++        irpsp->MajorFunction = IRP_MJ_QUERY_VOLUME_INFORMATION;
++        irpsp->Parameters.QueryVolume.FsInformationClass = context->params.query.info_class;
++        irpsp->Parameters.QueryVolume.Length = out_size;
++    }
+     irpsp->DeviceObject = NULL;
+     irpsp->CompletionRoutine = NULL;
+     irpsp->FileObject = file;
+     irp->AssociatedIrp.SystemBuffer = out_buff;
+-    irp->RequestorMode = KernelMode;
+     irp->UserBuffer = out_buff;
+     irp->UserIosb = NULL;
+     irp->UserEvent = NULL;
+@@ -1356,7 +1392,9 @@
+     irp->RequestorMode = UserMode;
+ 
+     irp->Flags |= IRP_DEALLOCATE_BUFFER;  /* deallocate out_buff */
+-    return dispatch_irp( device, irp, context );
++    status = dispatch_irp( device, irp, context );
++    if (name_query && !context->irp_data) dereference_driver_device( device );
++    return status;
+ }
+ 
+ static NTSTATUS dispatch_free( struct dispatch_context *context )
+@@ -1397,10 +1435,11 @@
+     dispatch_set_info, /* IRP_CALL_SET_INFO */
+     dispatch_flush,    /* IRP_CALL_FLUSH */
+     dispatch_ioctl,    /* IRP_CALL_IOCTL */
+-    dispatch_volume,   /* IRP_CALL_VOLUME */
++    dispatch_query,    /* IRP_CALL_VOLUME */
+     dispatch_free,     /* IRP_CALL_FREE */
+     dispatch_cancel,   /* IRP_CALL_CANCEL */
+-    dispatch_close     /* IRP_CALL_CLEANUP */
++    dispatch_close,    /* IRP_CALL_CLEANUP */
++    dispatch_query     /* IRP_CALL_QUERY_INFO */
+ };
+ 
+ /* helper function to update service status */
+diff --git a/dlls/wow64/sync.c b/dlls/wow64/sync.c
+--- a/dlls/wow64/sync.c
++++ b/dlls/wow64/sync.c
+@@ -1034,30 +1034,32 @@
+ 
+     case ObjectNameInformation:   /* OBJECT_NAME_INFORMATION */
+     {
+-        ULONG size = len + sizeof(OBJECT_NAME_INFORMATION) - sizeof(OBJECT_NAME_INFORMATION32);
+         OBJECT_NAME_INFORMATION32 *info32 = ptr;
+-        OBJECT_NAME_INFORMATION *info = Wow64AllocateTemp( size );
++        OBJECT_NAME_INFORMATION *info;
++        ULONG size = min( len, sizeof(*info32) + 0x10000 ) + sizeof(*info) - sizeof(*info32);
+ 
+-        if (!(status = NtQueryObject( handle, class, info, size, &ret_size )))
++        if (!(info = Wow64AllocateTemp( size ))) return STATUS_NO_MEMORY;
++        /* Only device name overflow fills in a partial UNICODE_STRING. */
++        if (size >= sizeof(*info)) memset( info, 0, sizeof(*info) );
++        status = NtQueryObject( handle, class, info, size, &ret_size );
++        if (status == STATUS_SUCCESS || status == STATUS_BUFFER_OVERFLOW || status == STATUS_INFO_LENGTH_MISMATCH)
+         {
+-            if (len >= sizeof(*info32) + info->Name.MaximumLength)
++            if (retlen) *retlen = ret_size >= sizeof(*info) ? ret_size - sizeof(*info) + sizeof(*info32) : 0;
++            if (size >= sizeof(*info) && (!status || (status == STATUS_BUFFER_OVERFLOW && info->Name.Buffer)))
+             {
+-                if (info->Name.Length)
+-                {
+-                    memcpy( info32 + 1, info->Name.Buffer, info->Name.Length + sizeof(WCHAR) );
++                if (!info->Name.Buffer) memset( &info32->Name, 0, sizeof(info32->Name) );
++                else
++                {
++                    ULONG bytes = info->Name.Length + sizeof(WCHAR);
++                    if (info->Name.Buffer != (WCHAR *)(info + 1) || bytes > size - sizeof(*info))
++                        return STATUS_INFO_LENGTH_MISMATCH;
++                    memcpy( info32 + 1, info->Name.Buffer, bytes );
+                     info32->Name.Length = info->Name.Length;
+-                    info32->Name.MaximumLength = info->Name.Length + sizeof(WCHAR);
++                    info32->Name.MaximumLength = bytes;
+                     info32->Name.Buffer = PtrToUlong( info32 + 1 );
+                 }
+-                else memset( &info32->Name, 0, sizeof(info32->Name) );
+             }
+-            else status = STATUS_INFO_LENGTH_MISMATCH;
+-            if (retlen) *retlen = sizeof(*info32) + info->Name.MaximumLength;
+         }
+-        else if (status == STATUS_INFO_LENGTH_MISMATCH || status == STATUS_BUFFER_OVERFLOW)
+-        {
+-            if (retlen) *retlen = ret_size - sizeof(*info) + sizeof(*info32);
+-        }
+         return status;
+     }
+ 
+diff --git a/server/async.c b/server/async.c
+--- a/server/async.c
++++ b/server/async.c
+@@ -97,6 +97,7 @@
+     struct object        obj;             /* object header */
+     struct thread       *thread;          /* owning thread */
+     struct list          queue_entry;     /* entry in async queue list */
++    struct list          query_entry;     /* outstanding result, linked until the private handle closes */
+     struct list          process_entry;   /* entry in process list */
+     struct async_queue  *queue;           /* queue containing this async */
+     struct fd           *fd;              /* fd associated with an unqueued async */
+@@ -115,6 +116,7 @@
+     unsigned int         canceled :1;     /* have we already queued cancellation for this async? */
+     unsigned int         unknown_status :1; /* initial status is not known yet */
+     unsigned int         blocking :1;     /* async is blocking */
++    unsigned int         server_result :1; /* no client APC; fetch the result after waiting */
+     unsigned int         is_system :1;    /* background system operation not affecting userspace visible state. */
+     struct completion   *completion;      /* completion associated with fd */
+     apc_param_t          comp_key;        /* completion key associated with fd */
+@@ -128,6 +130,7 @@
+ static int async_signaled( struct object *obj, struct wait_queue_entry *entry );
+ static void async_satisfied( struct object * obj, struct wait_queue_entry *entry );
+ static void async_destroy( struct object *obj );
++static int async_close_handle( struct object *obj, struct process *process, obj_handle_t handle );
+ 
+ static const struct object_ops async_ops =
+ {
+@@ -138,6 +141,7 @@
+     .remove_queue = remove_queue,
+     .signaled     = async_signaled,
+     .satisfied    = async_satisfied,
++    .close_handle = async_close_handle,
+     .destroy      = async_destroy,
+ };
+ 
+@@ -168,6 +172,9 @@
+     /* we only return an async handle for asyncs created via create_request_async() */
+     assert( async->iosb );
+ 
++    /* The wait itself succeeds; the result request reports the IRP status. */
++    if (async->server_result) return;
++
+     if (async->direct_result)
+     {
+         async_set_result( &async->obj, async->iosb->status, async->iosb->result );
+@@ -226,7 +233,14 @@
+      * last reference to the async, so grab a temporary reference here */
+     grab_object( async );
+ 
+-    if (!async->direct_result)
++    if (async->server_result)
++    {
++        /* No stack pointers or client callback survive a failed wait or a
++         * dying thread. free_async_queue owns the queue ref if fd is gone. */
++        if (!async->fd) async->queue = NULL;
++        async_set_result( &async->obj, status, iosb->result );
++    }
++    else if (!async->direct_result)
+     {
+         union apc_call data;
+ 
+@@ -326,6 +340,7 @@
+     async->canceled      = 0;
+     async->unknown_status = 0;
+     async->blocking      = !is_fd_overlapped( fd );
++    async->server_result = 0;
+     async->is_system     = 0;
+     async->completion    = fd_get_completion( fd, &async->comp_key );
+     async->comp_flags    = 0;
+@@ -643,14 +658,53 @@
+ {
+     async->canceled = 1;
+     fd_cancel_async( async->fd, async );
++}
++
++/* Synchronous driver queries keep the original wait handle through the
++ * result request. Unlike a callback, this cannot run on a different thread. */
++obj_handle_t async_handoff_query( struct async *async )
++{
++    obj_handle_t wait = async_handoff( async, NULL, 1 );
++
++    if (wait)
++    {
++        async->server_result = 1;
++        list_add_tail( &current->queries, &async->query_entry );
++    }
++    return wait;
+ }
+ 
++static int async_close_handle( struct object *obj, struct process *process, obj_handle_t handle )
++{
++    struct async *async = (struct async *)obj;
++
++    if (async->server_result && process == async->thread->process && handle == async->wait_handle)
++    {
++        list_remove( &async->query_entry );
++        async->wait_handle = 0;
++        if (!async->terminated && !async->canceled) cancel_async( async );
++    }
++    return 1;
++}
++
++void cleanup_thread_queries( struct thread *thread )
++{
++    struct async *async, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( async, next, &thread->queries, struct async, query_entry )
++    {
++        list_remove( &async->query_entry );
++        list_init( &async->query_entry );
++        close_handle( thread->process, async->wait_handle );
++    }
++}
++
+ static struct async *find_async_from_user( struct process *process, client_ptr_t user )
+ {
+     struct async *async;
+ 
+     LIST_FOR_EACH_ENTRY( async, &process->asyncs, struct async, process_entry )
+-        if (async->data.user == user) return async;
++        if (!async->server_result && async->data.user == user) return async;
+ 
+     return NULL;
+ }
+@@ -912,7 +966,54 @@
+         if (!count && !thread) set_error( STATUS_NOT_FOUND );
+         else reply->cancel_handle = wait_handle;
+         release_object( obj );
++    }
++}
++
++/* A file query returns the driver's own counted structure. For an object
++ * query only return the name, leaving the caller's base name in place. */
++DECL_HANDLER(get_device_name_result)
++{
++    const data_size_t header = offsetof(FILE_NAME_INFORMATION, FileName);
++    struct async *async = (struct async *)get_handle_obj( current->process, req->wait, SYNCHRONIZE, &async_ops );
++    const FILE_NAME_INFORMATION *info;
++    struct iosb *iosb;
++    data_size_t size;
++
++    if (!async) return;
++    if (!async->server_result || async->thread != current || async->wait_handle != req->wait || !async->signaled)
++    {
++        set_error( STATUS_INVALID_HANDLE );
++        goto done;
++    }
++    iosb = async->iosb;
++    set_error( iosb->status );
++    if (iosb->status != STATUS_SUCCESS && iosb->status != STATUS_BUFFER_OVERFLOW) goto done;
++    info = iosb->out_data;
++    if (!info || iosb->result != iosb->out_size || iosb->out_size < header)
++    {
++        set_error( STATUS_INVALID_BUFFER_SIZE );
++        goto done;
+     }
++    if (req->object_name)
++    {
++        size = min( get_reply_max_size(), info->FileNameLength );
++        if ((info->FileNameLength & 1) || size > iosb->out_size - header ||
++            (!iosb->status && info->FileNameLength > iosb->out_size - header))
++        {
++            set_error( STATUS_INVALID_BUFFER_SIZE );
++            goto done;
++        }
++        reply->total = info->FileNameLength;
++        if (size) set_reply_data( info->FileName, size );
++    }
++    else if (iosb->out_size <= get_reply_max_size())
++    {
++        set_reply_data_ptr( iosb->out_data, iosb->out_size );
++        iosb->out_data = NULL;
++    }
++    else set_error( STATUS_INVALID_BUFFER_SIZE );
++done:
++    release_object( async );
+ }
+ 
+ /* get async result from associated iosb */
+diff --git a/server/device.c b/server/device.c
+--- a/server/device.c
++++ b/server/device.c
+@@ -692,9 +692,10 @@
+         irp->params.ioctl.file     = get_kernel_object_ptr( manager, &irp->file->obj );
+         irp->params.ioctl.out_size = irp->iosb->out_size;
+         break;
++    case IRP_CALL_QUERY_INFO:
+     case IRP_CALL_VOLUME:
+-        irp->params.volume.file     = get_kernel_object_ptr( manager, &irp->file->obj );
+-        irp->params.volume.out_size = irp->iosb->out_size;
++        irp->params.query.file     = get_kernel_object_ptr( manager, &irp->file->obj );
++        irp->params.query.out_size = irp->iosb->out_size;
+         break;
+     }
+ 
+@@ -726,7 +727,51 @@
+     release_object( irp );
+     async_set_unknown_status( async );
+ }
++
++/* Resolve the object and queue against that same file, even if another
++ * thread closes or reuses the caller's handle while the IRP is pending. */
++bool query_device_file_name( struct object *obj, obj_handle_t *wait, bool object_name )
++{
++    struct device_file *file = (struct device_file *)obj;
++    union irp_params params = { .type = IRP_CALL_QUERY_INFO };
++    struct async_data data = {0};
++    struct async *async;
++    struct iosb *iosb;
+ 
++    if (!obj || obj->ops != &device_file_ops || file->device->unix_path || file->local_close) return false;
++    if (!file->device->manager)
++    {
++        set_error( STATUS_FILE_DELETED );
++        return true;
++    }
++    if (!file->created || file->closed) return false;
++    /* The single pump can itself be waiting for a worker in its host.
++     * Keep the existing device name (and length status) for ObQueryNameString.
++     * Kernel file queries use the local IoQueryFileInformation path instead. */
++    if (file->device->manager->process == current->process)
++    {
++        if (object_name) return false;
++        set_error( STATUS_NOT_SUPPORTED );
++        return true;
++    }
++
++    clear_error();  /* a short base name still needs the driver's required length */
++    if ((async = create_request_async( file->fd, &data, 1 )))
++    {
++        iosb = async_get_iosb( async );
++        /* Leave room for the driver header even on a size-only object query.
++         * A counted Unicode name cannot use more than 0xfffe bytes. */
++        if (object_name) iosb->out_size = sizeof(FILE_NAME_INFORMATION) + min( iosb->out_size, 0xfffe );
++        else iosb->out_size = min( iosb->out_size, sizeof(FILE_NAME_INFORMATION) + 0xfffe );
++        release_object( iosb );
++        params.query.info_class = FileNameInformation;
++        queue_irp( file, &params, async );
++        *wait = async_handoff_query( async );
++        release_object( async );
++    }
++    return true;
++}
++
+ static enum server_fd_type device_file_get_fd_type( struct fd *fd )
+ {
+     return FD_TYPE_DEVICE;
+@@ -752,8 +797,8 @@
+     union irp_params params;
+ 
+     memset( &params, 0, sizeof(params) );
+-    params.volume.type = IRP_CALL_VOLUME;
+-    params.volume.info_class = info_class;
++    params.query.type = IRP_CALL_VOLUME;
++    params.query.info_class = info_class;
+     queue_irp( file, &params, async );
+ }
+ 
+diff --git a/server/fd.c b/server/fd.c
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3082,8 +3082,12 @@
+ 
+     if (fd)
+     {
+-        if (fd->fd_ops->get_file_info) fd->fd_ops->get_file_info( fd, req->handle, req->info_class );
+-        else set_error( STATUS_OBJECT_TYPE_MISMATCH );
++        if (req->info_class != FileNameInformation ||
++            !query_device_file_name( fd->user, &reply->wait, false ))
++        {
++            if (fd->fd_ops->get_file_info) fd->fd_ops->get_file_info( fd, req->handle, req->info_class );
++            else set_error( STATUS_OBJECT_TYPE_MISMATCH );
++        }
+         release_object( fd );
+     }
+ }
+diff --git a/server/file.h b/server/file.h
+--- a/server/file.h
++++ b/server/file.h
+@@ -210,6 +210,7 @@
+ 
+ /* device functions */
+ 
++extern bool query_device_file_name( struct object *obj, obj_handle_t *wait, bool object_name );
+ extern struct object *lookup_file_object( const struct object_params *params, struct unicode_str *filename );
+ 
+ extern struct object *create_named_pipe_device( struct object *root, struct unicode_str name,
+@@ -254,6 +255,8 @@
+ extern struct async *create_request_async( struct fd *fd, const struct async_data *data, int is_system );
+ extern struct async *create_request_async_data( struct fd *fd, const struct async_data *data, int is_system,
+                                                const void *input, data_size_t size );
++extern obj_handle_t async_handoff_query( struct async *async );
++extern void cleanup_thread_queries( struct thread *thread );
+ extern obj_handle_t async_handoff( struct async *async, data_size_t *result, int force_blocking );
+ extern void queue_async( struct async_queue *queue, struct async *async );
+ extern void async_set_timeout( struct async *async, timeout_t timeout, unsigned int status );
+diff --git a/server/handle.c b/server/handle.c
+--- a/server/handle.c
++++ b/server/handle.c
+@@ -33,6 +33,7 @@
+ #include "winternl.h"
+ 
+ #include "handle.h"
++#include "file.h"
+ #include "process.h"
+ #include "thread.h"
+ #include "security.h"
+@@ -709,6 +710,8 @@
+         name = default_get_full_name( obj, get_reply_max_size(), &reply->total );
+ 
+     if (name) set_reply_data_ptr( name, min( reply->total, get_reply_max_size() ));
++    if (!get_error() || get_error() == STATUS_BUFFER_OVERFLOW)
++        query_device_file_name( obj, &reply->wait, true );
+     release_object( obj );
+ }
+ 
+diff --git a/server/protocol.def b/server/protocol.def
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -780,7 +780,8 @@
+     IRP_CALL_VOLUME,
+     IRP_CALL_FREE,
+     IRP_CALL_CANCEL,
+-    IRP_CALL_CLEANUP
++    IRP_CALL_CLEANUP,
++    IRP_CALL_QUERY_INFO
+ };
+ 
+ union irp_params
+@@ -840,12 +841,12 @@
+     } ioctl;
+     struct
+     {
+-        enum irp_type    type;      /* IRP_CALL_VOLUME */
++        enum irp_type    type;      /* IRP_CALL_VOLUME or IRP_CALL_QUERY_INFO */
+         unsigned int     info_class;/* information class */
+         data_size_t      out_size;  /* needed output size */
+         int              __pad;
+         client_ptr_t     file;      /* opaque ptr for the file object */
+-    } volume;
++    } query;
+     struct
+     {
+         enum irp_type    type;      /* IRP_CALL_FREE */
+@@ -1747,6 +1748,7 @@
+     obj_handle_t handle;        /* handle to the file */
+     unsigned int info_class;    /* queried information class */
+ @REPLY
++    obj_handle_t wait;          /* wait for driver completion */
+     VARARG(data,bytes);         /* file info data */
+ @END
+ 
+@@ -3772,7 +3774,8 @@
+ @REQ(get_object_name)
+     obj_handle_t   handle;        /* handle to the object */
+ @REPLY
+-    data_size_t    total;         /* total needed size for name */
++    data_size_t    total;         /* object namespace bytes, excluding driver name */
++    obj_handle_t   wait;          /* wait for the driver-relative name */
+     VARARG(name,unicode_str);     /* object name */
+ @END
+ 
+@@ -4417,3 +4420,12 @@
+     unsigned int access;          /* mapped, granted file access */
+     data_size_t  name_len;        /* trailing bytes of name for FILE_OBJECT.FileName */
+ @END
++
++/* Read the completed name IRP without resolving the original file handle again. */
++@REQ(get_device_name_result)
++    obj_handle_t wait;            /* waiting thread's query handle */
++    int          object_name;     /* return just the relative name for composition */
++@REPLY
++    data_size_t  total;           /* complete length of the relative name in bytes */
++    VARARG(data,bytes);           /* FILE_NAME_INFORMATION or just its name bytes */
++@END
+diff --git a/server/thread.c b/server/thread.c
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -383,6 +383,7 @@
+ 
+     list_init( &thread->mutex_list );
+     list_init( &thread->d3dkmt_mutexes );
++    list_init( &thread->queries );
+     list_init( &thread->system_apc );
+     list_init( &thread->user_apc );
+     list_init( &thread->kernel_object );
+@@ -561,6 +562,7 @@
+ {
+     int i;
+ 
++    cleanup_thread_queries( thread );
+     cleanup_thread_completion( thread );
+     if (thread->context)
+     {
+diff --git a/server/thread.h b/server/thread.h
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -71,6 +71,7 @@
+     unsigned int           system_regs;   /* which system regs have been set */
+     struct msg_queue      *queue;         /* message queue */
+     struct thread_wait    *wait;          /* current wait condition if sleeping */
++    struct list            queries;       /* blocking IRPs with server-owned results */
+     struct list            system_apc;    /* queue of system async procedure calls */
+     struct list            user_apc;      /* queue of user async procedure calls */
+     struct inflight_fd     inflight[MAX_INFLIGHT_FDS];  /* fds currently in flight */
+diff --git a/server/trace.c b/server/trace.c
+--- a/server/trace.c
++++ b/server/trace.c
+@@ -479,10 +479,12 @@
+         dump_uint64( ",file=", &data->ioctl.file );
+         fputc( '}', stderr );
+         break;
++    case IRP_CALL_QUERY_INFO:
+     case IRP_CALL_VOLUME:
+-        fprintf( stderr, "%s{VOLUME,class=%u,out_size=%u", prefix,
+-                 data->volume.info_class, data->volume.out_size );
+-        dump_uint64( ",file=", &data->volume.file );
++        fprintf( stderr, "%s{%s,class=%u,out_size=%u", prefix,
++                 data->type == IRP_CALL_VOLUME ? "VOLUME" : "QUERY_INFO",
++                 data->query.info_class, data->query.out_size );
++        dump_uint64( ",file=", &data->query.file );
+         fputc( '}', stderr );
+         break;
+     case IRP_CALL_FREE:
+diff --git a/tools/make_requests b/tools/make_requests
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,8 +327,8 @@
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    # A 1000 server sends a full object path instead of the device-relative CREATE name.
+-    return $protocol < 1000 ? 1000 : $protocol;
++    # Driver file name queries need the new request and completion layouts.
++    return $protocol < 1001 ? 1001 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server

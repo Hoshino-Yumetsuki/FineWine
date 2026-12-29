@@ -1,0 +1,317 @@
+Subject: [PATCH] server, ntoskrnl: pass device-relative names to CREATE
+
+Resolve the object directory and symbolic links as usual, but let a live
+managed device interpret its own remaining file name. Preserve the separator,
+case and counted UTF-16 data without changing arbitrary named object lookups,
+Unix devices, provider control opens or access and exclusive checks.
+
+Use the existing async payload for queued opens and report the suffix length
+for a direct IoGetDeviceObjectPointer open. Own the copy in the wine_file
+allocation, not in the request pump or the caller. Regenerate protocol 1001
+and rebuild wineserver, Unix ntdll, ntoskrnl and mountmgr. Reject unresolved
+children on the mount manager and disk endpoints instead of handing out
+raw device handles. Preserve bare and trailing-separator opens.
+
+Tests: tests/runtime/driver-pnp-start.c, driver-pointer.c,
+       driver-security.c, driver-volume.c and driver-wdf-split.c.
+---
+diff --git a/dlls/mountmgr.sys/device.c b/dlls/mountmgr.sys/device.c
+--- a/dlls/mountmgr.sys/device.c
++++ b/dlls/mountmgr.sys/device.c
+@@ -2053,7 +2053,11 @@
+     struct disk_device *dev = device->DeviceExtension;
+     NTSTATUS status;
+ 
+-    if (dev->type == DEVICE_CDROM || dev->type == DEVICE_DVD)
++    /* A path that the filesystem did not resolve must not open the raw
++     * disk instead. Keep accepting the optional trailing separator. */
++    if (stack->FileObject->FileName.Length > sizeof(WCHAR))
++        status = STATUS_OBJECT_NAME_NOT_FOUND;
++    else if (dev->type == DEVICE_CDROM || dev->type == DEVICE_DVD)
+     {
+         struct cdrom_open_params params = {.unix_device = dev->unix_device};
+         if (!(status = MOUNTMGR_CALL( cdrom_open, &params )))
+diff --git a/dlls/mountmgr.sys/mountmgr.c b/dlls/mountmgr.sys/mountmgr.c
+--- a/dlls/mountmgr.sys/mountmgr.c
++++ b/dlls/mountmgr.sys/mountmgr.c
+@@ -566,9 +566,12 @@
+ 
+ static NTSTATUS WINAPI mountmgr_create( DEVICE_OBJECT *device, IRP *irp )
+ {
+-    irp->IoStatus.Status = STATUS_SUCCESS;
++    FILE_OBJECT *file = IoGetCurrentIrpStackLocation( irp )->FileObject;
++    NTSTATUS status = file->FileName.Length > sizeof(WCHAR) ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_SUCCESS;
++
++    irp->IoStatus.Status = status;
+     IoCompleteRequest( irp, IO_NO_INCREMENT );
+-    return STATUS_SUCCESS;
++    return status;
+ }
+ 
+ /* main entry point for the mount point manager driver */
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -689,17 +689,33 @@
+ 
+ POBJECT_TYPE IoFileObjectType = &file_type;
+ 
+-static void *create_file_object( HANDLE handle )
++static struct wine_file *alloc_file_object( HANDLE handle, const WCHAR *name, ULONG len )
+ {
+     struct wine_file *file;
++    ULONG size = len ? len + sizeof(WCHAR) : 0;
+ 
+-    if (!(file = alloc_kernel_object( IoFileObjectType, handle, sizeof(*file), 0 ))) return NULL;
++    if (!(file = alloc_kernel_object( IoFileObjectType, handle, sizeof(*file) + size, 0 ))) return NULL;
+     file->file.Type = 5;  /* MSDN */
+     file->file.Size = sizeof(file->file);
+     file->refs = 1;
++    /* Neither the request pump buffer nor a local caller's string belongs
++     * to the file. Keep an independent copy through pending IRPs and CLOSE. */
++    if (len)
++    {
++        file->file.FileName.Buffer = (WCHAR *)(file + 1);
++        file->file.FileName.Length = len;
++        file->file.FileName.MaximumLength = size;
++        memcpy( file->file.FileName.Buffer, name, len );
++        file->file.FileName.Buffer[len / sizeof(WCHAR)] = 0;
++    }
+     return file;
+ }
+ 
++static void *create_file_object( HANDLE handle )
++{
++    return alloc_file_object( handle, NULL, 0 );
++}
++
+ DECLARE_CRITICAL_SECTION(irp_completion_cs);
+ static struct list pending_irps = LIST_INIT(pending_irps);
+ 
+@@ -979,13 +995,16 @@
+ }
+ 
+ /* Both queued and local CREATEs retain the base device through final CLOSE. */
+-static NTSTATUS open_device_file( struct wine_device *base, HANDLE handle, FILE_OBJECT **ret )
++static NTSTATUS open_device_file( struct wine_device *base, HANDLE handle, const WCHAR *name,
++                                  ULONG len, FILE_OBJECT **ret )
+ {
+     struct wine_file *open;
+     NTSTATUS status;
+ 
+     if (!base) return STATUS_INVALID_HANDLE;
+-    if (!(open = create_file_object( handle ))) return STATUS_NO_MEMORY;
++    if (len >= 65534 || len % sizeof(WCHAR) || (len && (!name || *name != '\\')))
++        return STATUS_OBJECT_NAME_INVALID;
++    if (!(open = alloc_file_object( handle, name, len ))) return STATUS_NO_MEMORY;
+     if ((status = reference_driver_device( &base->device_obj ))) return status;
+     open->device = open->file.DeviceObject = &base->device_obj;
+     TRACE( "device %p -> file %p\n", base, open );
+@@ -1004,7 +1023,7 @@
+     NTSTATUS status;
+     IRP *irp;
+ 
+-    if ((status = open_device_file( base, handle, &file ))) return status;
++    if ((status = open_device_file( base, handle, context->in_buff, context->in_size, &file ))) return status;
+     device = IoGetAttachedDevice( file->DeviceObject );
+     if (!(irp = IoAllocateIrp( device->StackSize, FALSE ))) return STATUS_NO_MEMORY;
+ 
+@@ -3311,6 +3330,7 @@
+     DEVICE_OBJECT *target;
+     NTSTATUS status, ret;
+     ACCESS_MASK granted;
++    ULONG name_len;
+     HANDLE handle;
+ 
+     if (!name || !name->Buffer || !name->Length ||
+@@ -3330,11 +3350,14 @@
+         handle = wine_server_ptr_handle( reply->file );
+         completion = reply->irp;
+         granted = reply->access;
++        name_len = reply->name_len;
+     }
+     SERVER_END_REQ;
+     if (status) return status;
+ 
+-    if (!(status = open_device_file( base, handle, &open )))
++    if (name_len > name->Length || name_len % sizeof(WCHAR)) status = STATUS_OBJECT_NAME_INVALID;
++    else if (!(status = open_device_file( base, handle, name->Buffer + (name->Length - name_len) / sizeof(WCHAR),
++                                          name_len, &open )))
+         status = create_local_file( open, access, granted, owner );
+     SERVER_START_REQ( set_irp_result )
+     {
+diff --git a/server/async.c b/server/async.c
+--- a/server/async.c
++++ b/server/async.c
+@@ -839,11 +839,16 @@
+  * returned async must be passed to async_handoff */
+ struct async *create_request_async( struct fd *fd, const struct async_data *data, int is_system )
+ {
++    return create_request_async_data( fd, data, is_system, get_req_data(), get_req_data_size() );
++}
++
++struct async *create_request_async_data( struct fd *fd, const struct async_data *data, int is_system,
++                                         const void *input, data_size_t size )
++{
+     struct async *async;
+     struct iosb *iosb;
+ 
+-    if (!(iosb = create_iosb( get_req_data(), get_req_data_size(), get_reply_max_size() )))
+-        return NULL;
++    if (!(iosb = create_iosb( input, size, get_reply_max_size() ))) return NULL;
+ 
+     async = create_async( fd, current, data, iosb );
+     release_object( iosb );
+diff --git a/server/device.c b/server/device.c
+--- a/server/device.c
++++ b/server/device.c
+@@ -494,6 +494,45 @@
+     if (irp->params.type == IRP_CALL_CLOSE) list_add_head( &manager->requests, &irp->mgr_entry );
+     else list_add_tail( &manager->requests, &irp->mgr_entry );
+     if (list_head( &manager->requests ) == &irp->mgr_entry) signal_sync( manager->sync );
++}
++
++/* Only a live driver-managed device parses its own file namespace. Other
++ * objects still require an exact match, as in open_named_object(). */
++struct object *lookup_file_object( const struct object_params *params, struct unicode_str *filename )
++{
++    struct unicode_str left;
++    struct object *obj;
++
++    *filename = empty_str;
++    if (params->name.len >= 65534 || params->name.len != get_req_data_size())
++    {
++        set_error( STATUS_OBJECT_NAME_INVALID );
++        return NULL;
++    }
++    if (!(obj = lookup_named_object( params->root, params->name, params->attr, &left ))) return NULL;
++
++    /* Directory lookup consumed the separator, including a trailing one.
++     * A link can change the device name but not this tail of the request. */
++    if (obj->ops == &device_ops && ((struct device *)obj)->manager && left.str &&
++        left.len < params->name.len && left.str == params->name.str + (params->name.len - left.len) / sizeof(WCHAR) &&
++        left.str[-1] == '\\')
++    {
++        filename->str = left.str - 1;
++        filename->len = left.len + sizeof(WCHAR);
++    }
++    else if (left.len)
++    {
++        set_error( STATUS_OBJECT_NAME_NOT_FOUND );
++        release_object( obj );
++        return NULL;
++    }
++    if (params->ops && params->ops != obj->ops)
++    {
++        set_error( STATUS_OBJECT_TYPE_MISMATCH );
++        release_object( obj );
++        return NULL;
++    }
++    return obj;
+ }
+ 
+ static struct object *device_open_file( struct object *obj, unsigned int access,
+@@ -1030,6 +1069,7 @@
+ {
+     struct object_params params = { .ops = &device_ops, .name = get_req_unicode_str(), .attr = OBJ_CASE_INSENSITIVE };
+     union irp_params create = { .type = IRP_CALL_CREATE };
++    struct unicode_str filename;
+     struct device_manager *manager;
+     struct device_file *file;
+     struct device *device;
+@@ -1039,7 +1079,14 @@
+ 
+     if (!(manager = (struct device_manager *)get_handle_obj( current->process, req->manager,
+                                                              0, &device_manager_ops ))) return;
+-    if (!(device = open_named_object( &params ))) goto done;
++    /* The provider's control device has no file namespace. Preserve the
++     * object manager's handling of a trailing separator for that open. */
++    if (req->local_close)
++    {
++        filename = empty_str;
++        if (!(device = open_named_object( &params ))) goto done;
++    }
++    else if (!(device = (struct device *)lookup_file_object( &params, &filename ))) goto done;
+     if (manager->process != current->process || device->manager != manager ||
+         !(ptr = get_kernel_object_ptr( manager, &device->obj )))
+     {
+@@ -1063,6 +1110,7 @@
+                 list_add_tail( &file->requests, &irp->dev_entry );
+                 reply->device = ptr;
+                 reply->access = get_handle_access( current->process, reply->file );
++                reply->name_len = filename.len;
+             }
+             else release_object( irp );
+         }
+diff --git a/server/fd.c b/server/fd.c
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3138,12 +3138,13 @@
+ {
+     struct object *obj, *result;
+     struct object_params params = { .name = get_req_unicode_str(), .attr = req->attributes };
++    struct unicode_str filename;
+     struct fd *fd;
+     struct async *async;
+ 
+     if (req->rootdir && !(params.root = get_handle_obj( current->process, req->rootdir, 0, NULL ))) return;
+ 
+-    obj = open_named_object( &params );
++    obj = lookup_file_object( &params, &filename );
+     if (params.root) release_object( params.root );
+     if (!obj) return;
+ 
+@@ -3157,7 +3158,8 @@
+ 
+         if (reply->handle && (fd = get_obj_fd( result )))
+         {
+-            if (fd->fd_ops->create && (async = create_request_async( fd, &async_data, 1 )))
++            if (fd->fd_ops->create &&
++                (async = create_request_async_data( fd, &async_data, 1, filename.str, filename.len )))
+             {
+                 fd->fd_ops->create( fd, async, req->access, get_handle_access( current->process, reply->handle ),
+                                     req->sharing, req->options );
+diff --git a/server/file.h b/server/file.h
+--- a/server/file.h
++++ b/server/file.h
+@@ -209,6 +209,8 @@
+     } while(0)
+ 
+ /* device functions */
++
++extern struct object *lookup_file_object( const struct object_params *params, struct unicode_str *filename );
+ 
+ extern struct object *create_named_pipe_device( struct object *root, struct unicode_str name,
+                                                 unsigned int attr, const struct security_descriptor *sd );
+@@ -250,6 +252,8 @@
+ extern void free_async_queue( struct async_queue *queue );
+ extern struct async *create_async( struct fd *fd, struct thread *thread, const struct async_data *data, struct iosb *iosb );
+ extern struct async *create_request_async( struct fd *fd, const struct async_data *data, int is_system );
++extern struct async *create_request_async_data( struct fd *fd, const struct async_data *data, int is_system,
++                                               const void *input, data_size_t size );
+ extern obj_handle_t async_handoff( struct async *async, data_size_t *result, int force_blocking );
+ extern void queue_async( struct async_queue *queue, struct async *async );
+ extern void async_set_timeout( struct async *async, timeout_t timeout, unsigned int status );
+diff --git a/server/protocol.def b/server/protocol.def
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -4415,4 +4415,5 @@
+     obj_handle_t file;            /* temporary file handle */
+     obj_handle_t irp;             /* complete with set_irp_result */
+     unsigned int access;          /* mapped, granted file access */
++    data_size_t  name_len;        /* trailing bytes of name for FILE_OBJECT.FileName */
+ @END
+diff --git a/tools/make_requests b/tools/make_requests
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,8 +327,8 @@
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    # A 999 server would misinterpret device security attributes as a name.
+-    return $protocol < 999 ? 999 : $protocol;
++    # A 1000 server sends a full object path instead of the device-relative CREATE name.
++    return $protocol < 1000 ? 1000 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server

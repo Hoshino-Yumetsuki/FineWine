@@ -1,0 +1,1885 @@
+Subject: [PATCH] ntoskrnl, server: deliver host-local target device notifications
+
+Query the controlling PDO through the open file's stack. Pin the driver
+and PDO, not the file identifier. Serialize copied custom reports per PDO
+and drain pending surprise reports before the terminal notification. Reserve
+one reusable IRP before taking a tree and keep failed reservations retryable.
+Keep servicing requests during driver host shutdown.
+
+Park the outer dispatch while the request thread waits for a target
+relation or synchronous report. Give same-host I/O one nested dispatch
+slot; leave other clients queued and restore the caller on resume.
+This does not implement cross-host notifications or query-remove vetoes.
+
+Regenerate protocol 1003 and rebuild wineserver, Unix ntdll and both
+ntoskrnl images together. Tests: tests/runtime/driver-pnp-start.c and
+optional tests/runtime/kmdf-checks.sh --named-target.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -182,6 +182,8 @@
+ /* WdfRegisterLibrary receives a path, not a driver object. Keep the actual
+  * service on the calling thread, including across nested ZwLoadDriver. */
+ static DWORD driver_tls = TLS_OUT_OF_INDEXES;
++static HMODULE kernel_base;
++static ULONG kernel_size;
+ 
+ static BOOL driver_busy( const struct wine_driver *driver )
+ {
+@@ -723,6 +725,15 @@
+ 
+ /* Registration owns the image through the end of its last callback, even
+  * after a legacy unregister or cancellation by the callback itself. */
++static NTSTATUS pin_notification_driver( struct wine_driver *driver, BOOL surprise )
++{
++    if ((drivers_stopping && !surprise) || driver->unloading || driver->teardown_error)
++        return STATUS_DELETE_PENDING;
++    ++driver->notification_users;
++    ObReferenceObject( &driver->driver_obj );
++    return STATUS_SUCCESS;
++}
++
+ NTSTATUS reference_notification_driver( DRIVER_OBJECT *object )
+ {
+     struct wine_driver *driver;
+@@ -730,13 +741,7 @@
+ 
+     EnterCriticalSection( &drivers_cs );
+     driver = find_driver( &object->DriverName );
+-    if (!drivers_stopping && driver && &driver->driver_obj == object &&
+-        !driver->unloading && !driver->teardown_error)
+-    {
+-        ++driver->notification_users;
+-        ObReferenceObject( object );
+-        status = STATUS_SUCCESS;
+-    }
++    if (driver && &driver->driver_obj == object) status = pin_notification_driver( driver, FALSE );
+     LeaveCriticalSection( &drivers_cs );
+     return status;
+ }
+@@ -961,6 +966,7 @@
+ static NTSTATUS dispatch_irp( DEVICE_OBJECT *device, IRP *irp, struct dispatch_context *context )
+ {
+     struct irp_data *irp_data;
++    IRP *previous = device->CurrentIrp;
+     LARGE_INTEGER count;
+     NTSTATUS status;
+ 
+@@ -1002,7 +1008,7 @@
+     KeEnterCriticalRegion();
+     status = IoCallDriver( device, irp );
+     KeLeaveCriticalRegion();
+-    device->CurrentIrp = NULL;
++    device->CurrentIrp = previous;
+ 
+     if (status != STATUS_PENDING && !irp_data->complete)
+         ERR( "dispatch routine returned %#lx but didn't complete the IRP\n", status );
+@@ -1476,6 +1482,32 @@
+ static BOOL library_callback( DRIVER_OBJECT *driver, const void *func )
+ {
+     return (ULONG_PTR)func - (ULONG_PTR)driver->DriverStart < driver->DriverSize;
++}
++
++/* An asynchronous report may come from above the PDO. Pin the image that
++ * actually supplies the completion routine, not the bus driver's image. */
++NTSTATUS reference_notification_callback( PDEVICE_CHANGE_COMPLETE_CALLBACK callback, BOOL surprise,
++                                          DRIVER_OBJECT **owner )
++{
++    struct wine_driver *driver;
++    NTSTATUS status = STATUS_NOT_SUPPORTED;
++
++    *owner = NULL;
++    EnterCriticalSection( &drivers_cs );
++    if (drivers_stopping && !surprise) status = STATUS_SHUTDOWN_IN_PROGRESS;
++    else if (!callback || (ULONG_PTR)callback - (ULONG_PTR)kernel_base < kernel_size)
++        status = STATUS_SUCCESS;  /* The kernel itself remains resident. */
++    else WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
++    {
++        if (!library_callback( &driver->driver_obj, callback )) continue;
++        if (!(status = pin_notification_driver( driver, surprise )))
++        {
++            *owner = &driver->driver_obj;
++            break;
++        }
++    }
++    LeaveCriticalSection( &drivers_cs );
++    return status;
+ }
+ 
+ static NTSTATUS open_local_file( const UNICODE_STRING *name, ACCESS_MASK access, FILE_OBJECT **file,
+@@ -1715,17 +1747,23 @@
+     return busy;
+ }
+ 
+-static NTSTATUS stop_drivers(void)
++/* No stack storage is shared with the worker: on timeout the host leaves
++ * the registrations and images intact for process teardown. Only the
++ * request thread can proceed to DriverUnload, after the worker exits. */
++static struct list shutdown_services = LIST_INIT(shutdown_services);
++static NTSTATUS removal_status = STATUS_UNSUCCESSFUL;
++
++static DWORD CALLBACK remove_driver_devices( void *arg )
+ {
+-    struct list services = LIST_INIT(services), libraries = LIST_INIT(libraries);
+-    struct wine_driver *driver, *next;
+-    DWORD start = NtGetTickCount(), elapsed;
++    struct list libraries = LIST_INIT(libraries);
++    struct wine_driver *driver;
+ 
+-    /* This is the last operation of the request thread. A callback may be
+-     * waiting for that thread, so never wait indefinitely or unload code
+-     * underneath a callback on timeout. Leave it to process teardown. */
+     EnterCriticalSection( &drivers_cs );
+     drivers_stopping = TRUE;
++    LeaveCriticalSection( &drivers_cs );
++    if ((removal_status = pnp_manager_quiesce())) return 0;
++
++    EnterCriticalSection( &drivers_cs );
+     for (;;)
+     {
+         BOOL busy = FALSE;
+@@ -1737,49 +1775,205 @@
+                 break;
+             }
+         if (!busy) break;
+-        elapsed = NtGetTickCount() - start;
+-        if (elapsed >= 5000 || !SleepConditionVariableCS( &drivers_cv, &drivers_cs, 5000 - elapsed ))
+-        {
+-            LeaveCriticalSection( &drivers_cs );
+-            WARN( "Timed out waiting for driver callbacks during shutdown.\n" );
+-            return STATUS_IO_TIMEOUT;
+-        }
++        SleepConditionVariableCS( &drivers_cv, &drivers_cs, INFINITE );
+     }
+ 
+-    /* Claim all service registrations before dropping the lock. Unloading
+-     * removes and rebalances tree entries, so traverse a separate list. */
++    /* drivers_stopping excludes new loads, unloads and root enumeration.
++     * Do not mark drivers unloading yet: remove callbacks may need I/O. */
+     WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
+     {
+         if (!driver->service_handle) continue;
+-        driver->unloading = TRUE;
+-        list_add_tail( driver->library ? &libraries : &services, &driver->shutdown_entry );
++        list_add_tail( driver->library ? &libraries : &shutdown_services, &driver->shutdown_entry );
+     }
+     LeaveCriticalSection( &drivers_cs );
++    list_move_tail( &shutdown_services, &libraries );
++    LIST_FOR_EACH_ENTRY( driver, &shutdown_services, struct wine_driver, shutdown_entry )
++        if ((removal_status = pnp_manager_stop_driver( driver ))) return 0;
++    return 0;
++}
+ 
+-    /* This loader permits only one role per driver. Clients release their
+-     * dependencies during unload; a busy client keeps its library alive. */
+-    list_move_tail( &services, &libraries );
++static void stop_drivers(void)
++{
++    struct wine_driver *driver, *next;
+ 
+-    /* Remove all PnP devices before unloading any lower driver. */
+-    LIST_FOR_EACH_ENTRY( driver, &services, struct wine_driver, shutdown_entry )
+-        pnp_manager_stop_driver( driver );
+-    LIST_FOR_EACH_ENTRY_SAFE( driver, next, &services, struct wine_driver, shutdown_entry )
++    EnterCriticalSection( &drivers_cs );
++    LIST_FOR_EACH_ENTRY( driver, &shutdown_services, struct wine_driver, shutdown_entry )
++        driver->unloading = TRUE;
++    LeaveCriticalSection( &drivers_cs );
++
++    /* Clients release dependencies during unload. A busy client keeps its
++     * library alive, including a client still inside an unbind callback. */
++    LIST_FOR_EACH_ENTRY_SAFE( driver, next, &shutdown_services, struct wine_driver, shutdown_entry )
+     {
+         BOOL busy;
+ 
+         list_remove( &driver->shutdown_entry );
+         EnterCriticalSection( &drivers_cs );
+-        busy = driver_in_use( driver ) || !list_empty( &driver->root_pnp_devices );
++        busy = driver_in_use( driver ) || !list_empty( &driver->root_pnp_devices ) ||
++               (driver->client && driver->client->busy);
+         LeaveCriticalSection( &drivers_cs );
+         if (!busy && driver->driver_obj.DriverUnload) unload_driver( driver, TRUE );
+         else if (driver->library || driver->client)
+             abandon_driver( driver, busy ? STATUS_DEVICE_BUSY : STATUS_INVALID_DEVICE_REQUEST );
+     }
+     pnp_manager_stop();
+-    return STATUS_SUCCESS;
+ }
+ 
+ PEPROCESS PsInitialSystemProcess = NULL;
++
++/* The request thread alone owns both dispatch frames. A cancellation
++ * cookie must remain unique across the two, including after resume. */
++static client_ptr_t next_request_id;
++static BOOL nested_dispatch;
++
++static NTSTATUS exchange_request( HANDLE manager, struct dispatch_context *context, NTSTATUS status, ULONG flags )
++{
++    EnterCriticalSection( &irp_completion_cs );
++
++    SERVER_START_REQ( get_next_device_request )
++    {
++        req->flags    = flags;
++        req->manager  = wine_server_obj_handle( manager );
++        req->prev     = wine_server_obj_handle( context->handle );
++
++        if (context->irp_data)
++        {
++            IRP *irp = context->irp_data->irp;
++
++            req->user_ptr = context->irp_data->id = ++next_request_id;
++            req->status   = status;
++
++            if (context->irp_data->complete)
++            {
++                /* IRP completed even before we got here; we can report completion now */
++                unsigned int out_size = get_irp_output_size( irp );
++
++                req->prev        = wine_server_obj_handle( context->irp_data->handle );
++                req->pending     = irp->PendingReturned;
++                req->iosb_status = irp->IoStatus.Status;
++                req->result      = irp->IoStatus.Information;
++                if (out_size) wine_server_add_data( req, irp->UserBuffer, out_size );
++            }
++            else
++            {
++                req->pending     = 1;
++            }
++        }
++        else
++        {
++            req->user_ptr    = 0;
++            req->status      = status;
++            req->pending     = 0;
++            req->iosb_status = status;
++            req->result      = context->out_size;
++            if (context->out_size) wine_server_add_data( req, context->out_buff, context->out_size );
++        }
++
++        if (!(flags & DEVICE_REQUEST_RESUME)) wine_server_set_reply( req, context->in_buff, context->in_size );
++        status = wine_server_call( req );
++        if (!status && !(flags & DEVICE_REQUEST_RESUME))
++        {
++            context->handle  = wine_server_ptr_handle( reply->next );
++            context->params  = reply->params;
++            context->in_size = reply->in_size;
++            client_tid = reply->client_tid;
++            NtCurrentTeb()->Instrumentation[1] = wine_server_get_ptr( reply->client_thread );
++        }
++        else
++        {
++            context->handle = 0; /* no previous irp */
++            if (status == STATUS_BUFFER_OVERFLOW)
++                context->in_size = reply->in_size;
++        }
++    }
++    SERVER_END_REQ;
++
++    if (context->irp_data)
++    {
++        if (context->irp_data->complete)
++        {
++            IRP *irp = context->irp_data->irp;
++            free_dispatch_irp( context->irp_data );
++            IoCompleteRequest( irp, IO_NO_INCREMENT );
++        }
++        else
++        {
++            context->irp_data->async = TRUE;
++            list_add_tail( &pending_irps, &context->irp_data->entry );
++        }
++    }
++    else
++    {
++        free( context->out_buff );
++        context->out_buff = NULL;
++        context->out_size = 0;
++    }
++
++    LeaveCriticalSection( &irp_completion_cs );
++
++    context->irp_data = NULL;
++    return status;
++}
++
++/* A relation or notification worker can open another local device. Only a
++ * synchronous caller on the request thread has to pump while it waits.
++ * Do not start a second nested wait or dispatch under the completion lock. */
++NTSTATUS prepare_target_wait( HANDLE *event )
++{
++    *event = NULL;
++    if (GetCurrentThreadId() != request_thread) return STATUS_SUCCESS;
++    if (nested_dispatch || irp_completion_cs.OwningThread == ULongToHandle( request_thread ))
++        return STATUS_INVALID_DEVICE_STATE;
++    if (!(*event = CreateEventW( NULL, TRUE, FALSE, NULL ))) return STATUS_INSUFFICIENT_RESOURCES;
++    return STATUS_SUCCESS;
++}
++
++/* Preserve the caller's unreported IRP and identity. The server only
++ * exposes local requests until RESUME, including local CLEANUP and CLOSE.
++ * RESUME reports the last result without fetching a new request, so a busy
++ * queue cannot starve the outer dispatch after completion. */
++void wait_for_target( HANDLE event )
++{
++    HANDLE handles[2] = {event, get_device_manager()};
++    struct dispatch_context context = {.in_size = 4096};
++    void *thread = NtCurrentTeb()->Instrumentation[1];
++    DWORD tid = client_tid;
++    NTSTATUS status = STATUS_SUCCESS;
++    LARGE_INTEGER zero = {0};
++
++    nested_dispatch = TRUE;
++    for (;;)
++    {
++        NtCurrentTeb()->Instrumentation[1] = NULL;
++        if (!NtWaitForSingleObject( event, FALSE, &zero )) break;
++        if (!context.in_buff && !(context.in_buff = HeapAlloc( GetProcessHeap(), 0, context.in_size )))
++        {
++            /* The worker still owns the IRP or report. Do not retire
++             * its storage or drop the previous IRP on allocation failure. */
++            Sleep( 1 );
++            continue;
++        }
++        status = exchange_request( handles[1], &context, status, DEVICE_REQUEST_NESTED );
++        if (!status)
++        {
++            assert( context.params.type != IRP_CALL_NONE && context.params.type < ARRAY_SIZE(dispatch_funcs) );
++            status = dispatch_funcs[context.params.type]( &context );
++            if (!context.in_buff) context.in_size = 4096;
++        }
++        else if (status == STATUS_BUFFER_OVERFLOW)
++        {
++            HeapFree( GetProcessHeap(), 0, context.in_buff );
++            context.in_buff = NULL;
++        }
++        else if (status != STATUS_PENDING || WaitForMultipleObjectsEx( 2, handles, FALSE, INFINITE, FALSE ) == WAIT_FAILED)
++            Sleep( 1 );
++    }
++    exchange_request( handles[1], &context, status, DEVICE_REQUEST_NESTED | DEVICE_REQUEST_RESUME );
++    HeapFree( GetProcessHeap(), 0, context.in_buff );
++    client_tid = tid;
++    NtCurrentTeb()->Instrumentation[1] = thread;
++    nested_dispatch = FALSE;
++}
+ 
+ /***********************************************************************
+  *           wine_ntoskrnl_main_loop   (Not a Windows API)
+@@ -1787,10 +1981,10 @@
+ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+ {
+     HANDLE manager = get_device_manager();
+-    client_ptr_t next_id = 0;
+     struct dispatch_context context = {.in_size = 4096};
+-    NTSTATUS status = STATUS_SUCCESS, stop_status;
+-    HANDLE handles[2];
++    NTSTATUS status = STATUS_SUCCESS;
++    HANDLE handles[2], drain = NULL;
++    DWORD drain_start = 0;
+ 
+     /* Set the system process global before setting up the request thread trickery  */
+     PsInitialSystemProcess = IoGetCurrentProcess();
+@@ -1804,96 +1998,16 @@
+     for (;;)
+     {
+         NtCurrentTeb()->Instrumentation[1] = NULL;
++        if (drain && NtGetTickCount() - drain_start >= 5000) goto timeout;
+         if (!context.in_buff && !(context.in_buff = HeapAlloc( GetProcessHeap(), 0, context.in_size )))
+         {
+-            ERR( "failed to allocate buffer\n" );
+-            status = STATUS_NO_MEMORY;
+-            goto done;
++            ERR( "failed to allocate buffer, retaining drivers\n" );
++            if (drain) NtClose( drain );
++            return STATUS_NO_MEMORY;
+         }
+ 
+-        EnterCriticalSection( &irp_completion_cs );
++        status = exchange_request( manager, &context, status, 0 );
+ 
+-        SERVER_START_REQ( get_next_device_request )
+-        {
+-            req->manager  = wine_server_obj_handle( manager );
+-            req->prev     = wine_server_obj_handle( context.handle );
+-
+-            if (context.irp_data)
+-            {
+-                IRP *irp = context.irp_data->irp;
+-
+-                req->user_ptr = context.irp_data->id = ++next_id;
+-                req->status   = status;
+-
+-                if (context.irp_data->complete)
+-                {
+-                    /* IRP completed even before we got here; we can report completion now */
+-                    unsigned int out_size = get_irp_output_size( irp );
+-
+-                    req->prev        = wine_server_obj_handle( context.irp_data->handle );
+-                    req->pending     = irp->PendingReturned;
+-                    req->iosb_status = irp->IoStatus.Status;
+-                    req->result      = irp->IoStatus.Information;
+-                    if (out_size) wine_server_add_data( req, irp->UserBuffer, out_size );
+-                }
+-                else
+-                {
+-                    req->pending     = 1;
+-                }
+-            }
+-            else
+-            {
+-                req->user_ptr    = 0;
+-                req->status      = status;
+-                req->pending     = 0;
+-                req->iosb_status = status;
+-                req->result      = context.out_size;
+-                if (context.out_size) wine_server_add_data( req, context.out_buff, context.out_size );
+-            }
+-
+-            wine_server_set_reply( req, context.in_buff, context.in_size );
+-            if (!(status = wine_server_call( req )))
+-            {
+-                context.handle  = wine_server_ptr_handle( reply->next );
+-                context.params  = reply->params;
+-                context.in_size = reply->in_size;
+-                client_tid = reply->client_tid;
+-                NtCurrentTeb()->Instrumentation[1] = wine_server_get_ptr( reply->client_thread );
+-            }
+-            else
+-            {
+-                context.handle = 0; /* no previous irp */
+-                if (status == STATUS_BUFFER_OVERFLOW)
+-                    context.in_size = reply->in_size;
+-            }
+-        }
+-        SERVER_END_REQ;
+-
+-        if (context.irp_data)
+-        {
+-            if (context.irp_data->complete)
+-            {
+-                IRP *irp = context.irp_data->irp;
+-                free_dispatch_irp( context.irp_data );
+-                IoCompleteRequest( irp, IO_NO_INCREMENT );
+-            }
+-            else
+-            {
+-                context.irp_data->async = TRUE;
+-                list_add_tail( &pending_irps, &context.irp_data->entry );
+-            }
+-        }
+-        else
+-        {
+-            free( context.out_buff );
+-            context.out_buff = NULL;
+-            context.out_size = 0;
+-        }
+-
+-        LeaveCriticalSection( &irp_completion_cs );
+-
+-        context.irp_data = NULL;
+-
+         switch (status)
+         {
+         case STATUS_SUCCESS:
+@@ -1909,23 +2023,45 @@
+         case STATUS_PENDING:
+             for (;;)
+             {
+-                DWORD ret = WaitForMultipleObjectsEx( 2, handles, FALSE, INFINITE, TRUE );
++                DWORD elapsed = drain ? NtGetTickCount() - drain_start : 0;
++                DWORD timeout = drain ? 5000 - min( elapsed, 5000 ) : INFINITE;
++                DWORD ret = WaitForMultipleObjectsEx( 2, handles, FALSE, timeout, TRUE );
++
+                 if (ret == WAIT_OBJECT_0)
+                 {
+-                    HeapFree( GetProcessHeap(), 0, context.in_buff );
+-                    status = STATUS_SUCCESS;
+-                    goto done;
++                    if (!drain)
++                    {
++                        /* Removal callbacks may issue synchronous I/O to this
++                         * host. Service those requests until the sweep ends. */
++                        drain_start = NtGetTickCount();
++                        drain = CreateThread( NULL, 0, remove_driver_devices, NULL, 0, NULL );
++                        if (!drain)
++                        {
++                            HeapFree( GetProcessHeap(), 0, context.in_buff );
++                            return STATUS_NO_MEMORY;
++                        }
++                        handles[0] = drain;
++                        continue;
++                    }
++                    NtClose( drain );
++                    HeapFree( GetProcessHeap(), 0, context.in_buff );
++                    if (removal_status) return removal_status;
++                    stop_drivers();
++                    if (release_work) WaitForThreadpoolWorkCallbacks( release_work, FALSE );
++                    return STATUS_SUCCESS;
+                 }
++                if (drain && (ret == WAIT_FAILED || ret == WAIT_TIMEOUT || elapsed >= 5000)) goto timeout;
+                 if (ret != WAIT_IO_COMPLETION) break;
+             }
+             break;
+         }
+     }
+ 
+-done:
+-    stop_status = stop_drivers();
+-    if (release_work) WaitForThreadpoolWorkCallbacks( release_work, FALSE );
+-    return status ? status : stop_status;
++timeout:
++    WARN( "Timed out draining PnP callbacks at shutdown, retaining drivers.\n" );
++    NtClose( drain );
++    HeapFree( GetProcessHeap(), 0, context.in_buff );
++    return STATUS_IO_TIMEOUT;
+ }
+ 
+ struct driver_extension
+@@ -2562,6 +2698,11 @@
+ 
+     EnterCriticalSection( &device_stack_cs );
+     target = IoGetAttachedDevice( target );
++    if (!target->StackSize || (UCHAR)target->StackSize >= MAX_IRP_STACK_DEPTH)
++    {
++        LeaveCriticalSection( &device_stack_cs );
++        return NULL;
++    }
+     target->AttachedDevice = source;
+     source->DeviceObjectExtension->AttachedTo = target;
+     source->StackSize = target->StackSize + 1;
+@@ -2935,6 +3076,7 @@
+     if (!(wine_device = alloc_kernel_object( IoDeviceObjectType, NULL, sizeof(struct wine_device) + ext_size, 1 )))
+         return STATUS_NO_MEMORY;
+     device = &wine_device->device_obj;
++    list_init( &wine_device->target_reports );
+ 
+     device->DriverObject    = driver;
+     device->Characteristics = characteristics;
+@@ -3175,20 +3317,11 @@
+ 
+     if (status == STATUS_SUCCESS)
+     {
+-        struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
+         DEVICE_OBJECT **prev = &device->DriverObject->DeviceObject;
+-        DEVICE_RELATIONS *children;
+-        unsigned int i;
+ 
+         remove_device_interfaces( device );
+         while (*prev && *prev != device) prev = &(*prev)->NextDevice;
+         if (*prev) *prev = (*prev)->NextDevice;
+-        if ((children = wine_device->children))
+-        {
+-            for (i = 0; i < children->Count; ++i)
+-                ObDereferenceObject( children->Objects[i] );
+-            ExFreePool( children );
+-        }
+         ObDereferenceObject( device );
+     }
+ }
+@@ -3264,7 +3397,7 @@
+     return status;
+ }
+ 
+-static void wait_for_irp( KEVENT *event )
++void wait_for_irp( KEVENT *event )
+ {
+     /* The first waiter creates a host handle. If that fails, keep the
+      * caller's stack alive until completion. KeResetEvent serializes with
+@@ -3279,30 +3412,107 @@
+     return STATUS_MORE_PROCESSING_REQUIRED;  /* the opener owns the IRP */
+ }
+ 
++static NTSTATUS WINAPI relation_completion( DEVICE_OBJECT *device, IRP *irp, void *context )
++{
++    NtSetEvent( context, NULL );
++    return STATUS_MORE_PROCESSING_REQUIRED;
++}
++
+ static NTSTATUS call_local_file( DEVICE_OBJECT *device, FILE_OBJECT *file, IRP *irp, UCHAR major )
+ {
+     IO_STACK_LOCATION *stack = IoGetNextIrpStackLocation( irp );
++    HANDLE pump_event = NULL;
+     KEVENT event;
++    BOOL completed;
+     NTSTATUS status;
+ 
+-    KeInitializeEvent( &event, NotificationEvent, FALSE );
++    /* Admission must precede dispatch: once a relation query pends we
++     * cannot abandon its IRP, file or completion storage on failure. */
++    if (major == IRP_MJ_PNP && (status = prepare_target_wait( &pump_event ))) return status;
++    if (pump_event) IoSetCompletionRoutine( irp, relation_completion, pump_event, TRUE, TRUE, TRUE );
++    else
++    {
++        KeInitializeEvent( &event, NotificationEvent, FALSE );
++        IoSetCompletionRoutine( irp, local_file_completion, &event, TRUE, TRUE, TRUE );
++    }
+     irp->RequestorMode = KernelMode;
+-    irp->Flags = IRP_SYNCHRONOUS_API | (major == IRP_MJ_CREATE ? IRP_CREATE_OPERATION : IRP_CLOSE_OPERATION);
+-    IoSetCompletionRoutine( irp, local_file_completion, &event, TRUE, TRUE, TRUE );
++    irp->Flags = IRP_SYNCHRONOUS_API;
++    if (major == IRP_MJ_CREATE) irp->Flags |= IRP_CREATE_OPERATION;
++    else if (major == IRP_MJ_CLEANUP || major == IRP_MJ_CLOSE) irp->Flags |= IRP_CLOSE_OPERATION;
+     irp->Tail.Overlay.Thread = (PETHREAD)KeGetCurrentThread();
+     irp->Tail.Overlay.OriginalFileObject = file;
+     stack->MajorFunction = major;
+     stack->FileObject = file;
+     status = IoCallDriver( device, irp );
+-    if (status == STATUS_PENDING) wait_for_irp( &event );
+-    else if (!KeResetEvent( &event ))
++    if (pump_event)
+     {
++        LARGE_INTEGER zero = {0};
++
++        if (status == STATUS_PENDING) wait_for_target( pump_event );
++        completed = !NtWaitForSingleObject( pump_event, FALSE, &zero );
++        NtClose( pump_event );
++    }
++    else if (status == STATUS_PENDING)
++    {
++        wait_for_irp( &event );
++        completed = TRUE;
++    }
++    else completed = KeResetEvent( &event );
++    if (!completed)
++    {
+         ERR( "IRP %u returned %#lx without completing\n", major, status );
+         return status < 0 ? status : STATUS_INVALID_DEVICE_STATE;
+     }
+     return irp->IoStatus.Status == STATUS_PENDING ? STATUS_INVALID_DEVICE_STATE : irp->IoStatus.Status;
+ }
+ 
++/* The open file selects a stack, not necessarily the PDO that controls it.
++ * A successful bus reply transfers exactly one device reference to PnP. */
++NTSTATUS query_target_device( FILE_OBJECT *file, DEVICE_OBJECT **target )
++{
++    DEVICE_RELATIONS *relations;
++    IO_STACK_LOCATION *stack;
++    DEVICE_OBJECT *device;
++    NTSTATUS status;
++    IRP *irp;
++
++    if (!file || file->Type != IO_TYPE_FILE || ObGetObjectType( file ) != IoFileObjectType)
++        return STATUS_INVALID_PARAMETER;
++    if (!(device = IoGetBaseFileSystemDeviceObject( file )) || !device->DeviceObjectExtension)
++        return STATUS_INVALID_DEVICE_REQUEST;
++    device = IoGetAttachedDeviceReference( device );
++    status = reference_driver_device( device );
++    ObDereferenceObject( device );
++    if (status) return status;
++    if (!(irp = IoAllocateIrp( device->StackSize, FALSE )))
++    {
++        dereference_driver_device( device );
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++    stack = IoGetNextIrpStackLocation( irp );
++    stack->MinorFunction = IRP_MN_QUERY_DEVICE_RELATIONS;
++    stack->Parameters.QueryDeviceRelations.Type = TargetDeviceRelation;
++    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
++    status = call_local_file( device, file, irp, IRP_MJ_PNP );
++    relations = (DEVICE_RELATIONS *)irp->IoStatus.Information;
++    IoFreeIrp( irp );
++    dereference_driver_device( device );
++    if (status) return status;
++    if (!relations) return STATUS_INVALID_DEVICE_STATE;
++    if (relations->Count == 1 && relations->Objects[0] &&
++        ObGetObjectType( relations->Objects[0] ) == IoDeviceObjectType &&
++        relations->Objects[0]->DeviceObjectExtension && (relations->Objects[0]->Flags & DO_BUS_ENUMERATED_DEVICE))
++        *target = relations->Objects[0];
++    else
++    {
++        for (ULONG i = 0; i < relations->Count; ++i)
++            if (relations->Objects[i]) ObDereferenceObject( relations->Objects[i] );
++        status = STATUS_INVALID_DEVICE_STATE;
++    }
++    ExFreePool( relations );
++    return status;
++}
++
+ static NTSTATUS create_local_file( FILE_OBJECT *file, ACCESS_MASK access, ACCESS_MASK granted,
+                                    struct wine_driver *owner )
+ {
+@@ -7606,6 +7816,8 @@
+     {
+     case DLL_PROCESS_ATTACH:
+         DisableThreadLibraryCalls( inst );
++        kernel_base = inst;
++        kernel_size = RtlImageNtHeader( inst )->OptionalHeader.SizeOfImage;
+         if ((irql_tls = TlsAlloc()) == TLS_OUT_OF_INDEXES) return FALSE;
+ #if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
+         handler = RtlAddVectoredExceptionHandler( TRUE, vectored_handler );
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -124,12 +124,22 @@
+ 
+ BOOL prepare_dpc_queue(void);
+ 
++/* CurrentLocation starts one past the last signed stack index. */
++#define MAX_IRP_STACK_DEPTH (MAXCHAR - 1)
++
++NTSTATUS query_target_device( FILE_OBJECT *file, DEVICE_OBJECT **target );
++NTSTATUS prepare_target_wait( HANDLE *event );
++void wait_for_target( HANDLE event );
++void wait_for_irp( KEVENT *event );
+ NTSTATUS reference_notification_driver( DRIVER_OBJECT *driver );
++NTSTATUS reference_notification_callback( PDEVICE_CHANGE_COMPLETE_CALLBACK callback, BOOL surprise,
++                                          DRIVER_OBJECT **owner );
+ void dereference_notification_driver( DRIVER_OBJECT *driver );
+ void cancel_driver_notifications( DRIVER_OBJECT *driver );
+ void remove_device_interfaces( DEVICE_OBJECT *device );
+ void pnp_manager_start(void);
+-void pnp_manager_stop_driver( struct wine_driver *driver );
++NTSTATUS pnp_manager_quiesce(void);
++NTSTATUS pnp_manager_stop_driver( struct wine_driver *driver );
+ void pnp_manager_stop(void);
+ 
+ void CDECL wine_enumerate_root_devices( const WCHAR *driver_name );
+@@ -142,10 +152,16 @@
+ {
+     DEVICE_OBJECT device_obj;
+     DEVOBJ_EXTENSION devobj_ext;
+-    DEVICE_RELATIONS *children;
+     HKEY dyn_data_key;
+     BOOL deleted;
+-    BOOL interfaces_starting, interfaces_removed; /* Protected by interfaces_cs. */
++    /* Protected by interfaces_cs. One FIFO per target, not per open file.
++     * A bus update owns children until it publishes the new relations.
++     * Removal takes the whole subtree before dispatching the first IRP. */
++    DEVICE_RELATIONS *children, *removal_children;
++    BOOL interfaces_starting, interfaces_removed, bus_busy, target_active;
++    enum { TARGET_LIVE, TARGET_CLOSING, TARGET_REMOVING, TARGET_SURPRISE, TARGET_REMOVED } removal;
++    DWORD target_thread;
++    struct list target_reports;
+ #ifdef _WIN64
+     LONG wmi_provider_id;
+ #endif
+diff --git a/dlls/ntoskrnl.exe/pnp.c b/dlls/ntoskrnl.exe/pnp.c
+--- a/dlls/ntoskrnl.exe/pnp.c
++++ b/dlls/ntoskrnl.exe/pnp.c
+@@ -43,6 +43,8 @@
+ 
+ static DEVICE_OBJECT **invalidated_devices;
+ static size_t invalidated_devices_count;
++static BOOL enum_stopping;
++static HANDLE enum_thread;
+ 
+ static inline const char *debugstr_propkey( const DEVPROPKEY *id )
+ {
+@@ -73,7 +75,10 @@
+ 
+ static struct wine_rb_tree device_interfaces = { interface_rb_compare };
+ DECLARE_CRITICAL_SECTION(interfaces_cs);
++static CONDITION_VARIABLE interfaces_cv = CONDITION_VARIABLE_INIT;
+ static void finish_interface_start( DEVICE_OBJECT *device, NTSTATUS status );
++static BOOL prepare_target_removal( struct wine_device *pdo );
++static void send_target_removal_irp( struct wine_device *pdo, UCHAR code, IRP *irp );
+ 
+ static NTSTATUS get_device_id( DEVICE_OBJECT *device, BUS_QUERY_ID_TYPE type, WCHAR **id )
+ {
+@@ -126,7 +131,7 @@
+     return irp_status.Status;
+ }
+ 
+-static NTSTATUS send_pnp_irp( DEVICE_OBJECT *device, UCHAR minor )
++static NTSTATUS send_start_irp( DEVICE_OBJECT *device )
+ {
+     IO_STACK_LOCATION *irpsp;
+     IO_STATUS_BLOCK irp_status;
+@@ -140,14 +145,13 @@
+         return STATUS_NO_MEMORY;
+ 
+     irpsp = IoGetNextIrpStackLocation( irp );
+-    irpsp->MinorFunction = minor;
++    irpsp->MinorFunction = IRP_MN_START_DEVICE;
+ 
+     irpsp->Parameters.StartDevice.AllocatedResources = NULL;
+     irpsp->Parameters.StartDevice.AllocatedResourcesTranslated = NULL;
+ 
+     irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+-    if (IoCallDriver( device, irp ) == STATUS_PENDING)
+-        KeWaitForSingleObject( &event, Executive, KernelMode, FALSE, NULL );
++    if (IoCallDriver( device, irp ) == STATUS_PENDING) wait_for_irp( &event );
+ 
+     return irp_status.Status;
+ }
+@@ -416,7 +420,7 @@
+     CONTAINING_RECORD( device, struct wine_device, device_obj )->interfaces_starting = TRUE;
+     LeaveCriticalSection( &interfaces_cs );
+     load_function_driver( device, set, sp_device );
+-    finish_interface_start( device, device->DriverObject ? send_pnp_irp( device, IRP_MN_START_DEVICE )
++    finish_interface_start( device, device->DriverObject ? send_start_irp( device )
+                                                         : STATUS_NO_SUCH_DEVICE );
+ 
+     create_dyn_data_key( device );
+@@ -706,31 +710,58 @@
+     start_device( device, set, &sp_device );
+ }
+ 
+-static void send_remove_device_irp( DEVICE_OBJECT *device, UCHAR code )
++static void free_children( DEVICE_RELATIONS *children )
++{
++    ULONG i;
++
++    if (!children) return;
++    for (i = 0; i < children->Count; ++i) ObDereferenceObject( children->Objects[i] );
++    ExFreePool( children );
++}
++
++/* Both traversals are serial. Reserve one IRP for the largest legal stack
++ * before claiming any nodes, including children still being enumerated.
++ * A later attachment cannot make the second pass need another allocation. */
++static IRP *reserve_removal_irp(void)
+ {
++    C_ASSERT( sizeof(IRP) + MAX_IRP_STACK_DEPTH * sizeof(IO_STACK_LOCATION) <= USHRT_MAX );
++    return IoAllocateIrp( MAX_IRP_STACK_DEPTH, FALSE );
++}
++
++static void send_remove_device_irp( DEVICE_OBJECT *device, UCHAR code, IRP *irp )
++{
+     struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
++    DEVICE_RELATIONS *children = wine_device->removal_children;
++    ULONG i;
+ 
+     TRACE( "Removing device %p, code %x.\n", device, code );
+ 
+-    if (wine_device->children)
+-    {
+-        ULONG i;
+-        for (i = 0; i < wine_device->children->Count; ++i)
+-            send_remove_device_irp( wine_device->children->Objects[i], code );
+-    }
++    if (children)
++        for (i = 0; i < children->Count; ++i)
++            send_remove_device_irp( children->Objects[i], code, irp );
+ 
+     /* The bus may delete its PDO in the dispatch routine. A root PDO may
+      * instead outlive REMOVE_DEVICE without a call to IoDeleteDevice. */
+     ObReferenceObject( device );
+-    send_pnp_irp( device, code );
+-    if (code == IRP_MN_REMOVE_DEVICE) remove_device_interfaces( device );
++    send_target_removal_irp( wine_device, code, irp );
++    if (code == IRP_MN_REMOVE_DEVICE)
++    {
++        remove_device_interfaces( device );
++        free_children( children );
++        EnterCriticalSection( &interfaces_cs );
++        wine_device->removal_children = NULL;
++        wine_device->removal = TARGET_REMOVED;
++        WakeAllConditionVariable( &interfaces_cv );
++        LeaveCriticalSection( &interfaces_cs );
++    }
+     ObDereferenceObject( device );
+ }
+ 
+-static void remove_device( DEVICE_OBJECT *device )
++static void remove_device( DEVICE_OBJECT *device, IRP *irp )
+ {
+     struct wine_device *wine_device = CONTAINING_RECORD(device, struct wine_device, device_obj);
+ 
++    if (!prepare_target_removal( wine_device )) return;
+     if (wine_device->dyn_data_key)
+     {
+         RegDeleteKeyW( wine_device->dyn_data_key, L"" );
+@@ -738,8 +769,8 @@
+         wine_device->dyn_data_key = 0;
+     }
+ 
+-    send_remove_device_irp( device, IRP_MN_SURPRISE_REMOVAL );
+-    send_remove_device_irp( device, IRP_MN_REMOVE_DEVICE );
++    send_remove_device_irp( device, IRP_MN_SURPRISE_REMOVAL, irp );
++    send_remove_device_irp( device, IRP_MN_REMOVE_DEVICE, irp );
+ }
+ 
+ static BOOL device_in_list( const DEVICE_RELATIONS *list, const DEVICE_OBJECT *device )
+@@ -765,7 +796,7 @@
+     IO_STACK_LOCATION *irpsp;
+     HDEVINFO set;
+     KEVENT event;
+-    IRP *irp;
++    IRP *irp, *removal = NULL;
+     DWORD count = 0;
+     ULONG i;
+ 
+@@ -798,8 +829,31 @@
+         return;
+     }
+ 
++    if (!relations)
++    {
++        SetupDiDestroyDeviceInfoList( set );
++        return;
++    }
+     TRACE("Got %lu devices.\n", relations->Count);
+ 
++    /* Do not start additions or drop the bus's old references if a
++     * missing child cannot be removed. The next update can retry. */
++    if (wine_parent->children)
++    {
++        for (i = 0; i < wine_parent->children->Count; ++i)
++        {
++            if (device_in_list( relations, wine_parent->children->Objects[i] )) continue;
++            if (!(removal = reserve_removal_irp()))
++            {
++                WARN( "Could not reserve bus removal IRP for %p.\n", parent );
++                free_children( relations );
++                SetupDiDestroyDeviceInfoList( set );
++                return;
++            }
++            break;
++        }
++    }
++
+     for (i = 0; i < relations->Count; ++i)
+     {
+         DEVICE_OBJECT *child = relations->Objects[i];
+@@ -820,12 +874,13 @@
+             if (!device_in_list( relations, child ))
+             {
+                 TRACE("Removing device %p.\n", child);
+-                remove_device( child );
++                remove_device( child, removal );
+             }
+             ObDereferenceObject( child );
+         }
+     }
+ 
++    if (removal) IoFreeIrp( removal );
+     ExFreePool( wine_parent->children );
+     wine_parent->children = relations;
+ 
+@@ -901,13 +956,22 @@
+     switch (type)
+     {
+         case BusRelations:
+-            EnterCriticalSection( &invalidated_devices_cs );
+-            invalidated_devices = realloc( invalidated_devices,
+-                    (invalidated_devices_count + 1) * sizeof(*invalidated_devices) );
+-            invalidated_devices[invalidated_devices_count++] = device_object;
+-            LeaveCriticalSection( &invalidated_devices_cs );
+-            WakeConditionVariable( &invalidated_devices_cv );
++        {
++            DEVICE_OBJECT **queue;
++
++            EnterCriticalSection( &invalidated_devices_cs );
++            if (!enum_stopping && (queue = realloc( invalidated_devices,
++                    (invalidated_devices_count + 1) * sizeof(*queue) )))
++            {
++                /* A queued invalidation may outlive the bus's last reference. */
++                ObReferenceObject( device_object );
++                invalidated_devices = queue;
++                invalidated_devices[invalidated_devices_count++] = device_object;
++                WakeConditionVariable( &invalidated_devices_cv );
++            }
++            LeaveCriticalSection( &invalidated_devices_cs );
+             break;
++        }
+ 
+         default:
+             FIXME("Unhandled relation %#x.\n", type);
+@@ -1260,12 +1324,15 @@
+     }
+ }
+ 
+-/* State changes and replay are serialized by interfaces_cs. Only the worker
+- * invokes driver code; an event owns its name, never the producer's PDO. */
++/* Class subscriptions own a GUID; file subscriptions own the relation's PDO
++ * reference, not the file. After CLOSE the file value is only a cookie. */
+ struct interface_subscription
+ {
+     struct list entry;
+     GUID class;
++    DEVICE_OBJECT *target;
++    FILE_OBJECT *file;
++    ULONGLONG serial;
+     DRIVER_OBJECT *driver;
+     PDRIVER_NOTIFICATION_CALLBACK_ROUTINE callback;
+     void *context;
+@@ -1284,19 +1351,34 @@
+ 
+ static struct list subscriptions = LIST_INIT(subscriptions);
+ static struct list interface_events = LIST_INIT(interface_events);
+-static CONDITION_VARIABLE interfaces_cv = CONDITION_VARIABLE_INIT;
+ static TP_WORK *interface_work;
+ static BOOL work_scheduled;
++static ULONGLONG target_serial;
++static unsigned int target_workers;
++static BOOL targets_stopping;
+ 
+ static void release_subscription( struct interface_subscription *sub )
+ {
++    if (sub->target) ObDereferenceObject( sub->target );
+     dereference_notification_driver( sub->driver );
+     free( sub );
+ }
+ 
++/* Admit one callback at a time for this subscription. The caller holds
++ * interfaces_cs and must not touch sub after this call (self-unregister). */
++static void call_subscription( struct interface_subscription *sub, void *info )
++{
++    sub->running = GetCurrentThreadId();
++    LeaveCriticalSection( &interfaces_cs );
++    sub->callback( info, sub->context );
++    EnterCriticalSection( &interfaces_cs );
++    sub->running = 0;
++    if (sub->deferred_free) release_subscription( sub );
++    WakeAllConditionVariable( &interfaces_cv );
++}
++
+ static void CALLBACK deliver_interfaces( TP_CALLBACK_INSTANCE *instance, void *context, TP_WORK *work )
+ {
+-    struct interface_subscription *sub;
+     struct interface_event *event;
+     struct list *entry;
+ 
+@@ -1305,15 +1387,8 @@
+     {
+         list_remove( entry );
+         event = LIST_ENTRY( entry, struct interface_event, entry );
+-        sub = event->subscription;
+-        sub->running = GetCurrentThreadId();
+-        LeaveCriticalSection( &interfaces_cs );
+-        sub->callback( &event->info, sub->context );
++        call_subscription( event->subscription, &event->info );
+         free( event );
+-        EnterCriticalSection( &interfaces_cs );
+-        sub->running = 0;
+-        if (sub->deferred_free) release_subscription( sub );
+-        WakeAllConditionVariable( &interfaces_cv );
+     }
+     work_scheduled = FALSE;
+     LeaveCriticalSection( &interfaces_cs );
+@@ -1370,7 +1445,7 @@
+ 
+     LIST_FOR_EACH_ENTRY( sub, &subscriptions, struct interface_subscription, entry )
+     {
+-        if (!IsEqualGUID( &sub->class, &iface->interface_class )) continue;
++        if (sub->target || !IsEqualGUID( &sub->class, &iface->interface_class )) continue;
+         if ((status = append_interface_event( events, sub, &iface->symbolic_link, enable )))
+             return status;
+     }
+@@ -1393,20 +1468,38 @@
+     *notification = NULL;
+     if (!driver || !callback || (flags & ~PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES))
+         return STATUS_INVALID_PARAMETER;
+-    if (category != EventCategoryDeviceInterfaceChange)
+-    {
+-        if (flags || (category != EventCategoryHardwareProfileChange && category != EventCategoryTargetDeviceChange))
+-            return STATUS_INVALID_PARAMETER;
+-        return STATUS_NOT_SUPPORTED;
+-    }
+-    if (!data) return STATUS_INVALID_PARAMETER;
++    if (flags && category != EventCategoryDeviceInterfaceChange) return STATUS_INVALID_PARAMETER;
++    if (category == EventCategoryHardwareProfileChange) return STATUS_NOT_SUPPORTED;
++    if (!data || (category != EventCategoryDeviceInterfaceChange && category != EventCategoryTargetDeviceChange))
++        return STATUS_INVALID_PARAMETER;
+     if (!(sub = calloc( 1, sizeof(*sub) ))) return STATUS_NO_MEMORY;
+-    sub->class = *(GUID *)data;
+     sub->driver = driver;
+     sub->callback = callback;
+     sub->context = context;
++    if (category == EventCategoryTargetDeviceChange)
++    {
++        /* The relation query can pend or call back into PnP. */
++        if ((status = query_target_device( data, &sub->target )))
++        {
++            free( sub );
++            return status;
++        }
++        sub->file = data;
++    }
++    else sub->class = *(GUID *)data;
+ 
+     EnterCriticalSection( &interfaces_cs );
++    if (sub->target)
++    {
++        struct wine_device *pdo = CONTAINING_RECORD( sub->target, struct wine_device, device_obj );
++
++        if (targets_stopping || pdo->removal != TARGET_LIVE || pdo->interfaces_removed)
++        {
++            status = targets_stopping ? STATUS_SHUTDOWN_IN_PROGRESS : STATUS_DELETE_PENDING;
++            goto done;
++        }
++        sub->serial = ++target_serial;
++    }
+     if (flags)
+     {
+         if ((status = IoGetDeviceInterfaces( &sub->class, NULL, 0, &names ))) goto done;
+@@ -1418,7 +1511,7 @@
+             if ((status = append_interface_event( &events, sub, &name, TRUE ))) goto done;
+         }
+     }
+-    if (!interface_work && !(interface_work = CreateThreadpoolWork( deliver_interfaces, NULL, NULL )))
++    if (!sub->target && !interface_work && !(interface_work = CreateThreadpoolWork( deliver_interfaces, NULL, NULL )))
+     {
+         status = STATUS_NO_MEMORY;
+         goto done;
+@@ -1434,6 +1527,7 @@
+     if (status)
+     {
+         discard_events( &events, NULL );
++        if (sub->target) ObDereferenceObject( sub->target );
+         free( sub );
+     }
+     return status;
+@@ -1842,11 +1936,18 @@
+ void remove_device_interfaces( DEVICE_OBJECT *device )
+ {
+     struct list broadcasts = LIST_INIT(broadcasts);
++    struct wine_device *pdo = CONTAINING_RECORD( device, struct wine_device, device_obj );
+     struct wine_rb_entry *entry, *next;
++    DEVICE_RELATIONS *children = NULL;
+     NTSTATUS status;
+ 
+     EnterCriticalSection( &interfaces_cs );
+-    CONTAINING_RECORD( device, struct wine_device, device_obj )->interfaces_removed = TRUE;
++    pdo->interfaces_removed = TRUE;
++    if (!pdo->bus_busy && pdo->removal == TARGET_LIVE)
++    {
++        children = pdo->children;
++        pdo->children = NULL;
++    }
+     for (entry = rb_head( device_interfaces.root ); entry; entry = next)
+     {
+         struct device_interface *iface = WINE_RB_ENTRY_VALUE( entry, struct device_interface, entry );
+@@ -1860,6 +1961,7 @@
+         free( iface );
+     }
+     LeaveCriticalSection( &interfaces_cs );
++    free_children( children );
+     send_broadcasts( &broadcasts, FALSE );
+ }
+ 
+@@ -2011,26 +2113,23 @@
+     return status;
+ }
+ 
+-/***********************************************************************
+- *           IoReportTargetDeviceChange   (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI IoReportTargetDeviceChange( DEVICE_OBJECT *device, void *data )
++/* Keep the Win32 broadcast independent of kernel registrations. */
++static NTSTATUS broadcast_target( DEVICE_OBJECT *device, const TARGET_DEVICE_CUSTOM_NOTIFICATION *notification )
+ {
+-    TARGET_DEVICE_CUSTOM_NOTIFICATION *notification = data;
+     OBJECT_NAME_INFORMATION *name_info;
+     DEV_BROADCAST_HANDLE *event_handle;
+     DWORD size, data_size;
+     NTSTATUS ret;
+ 
+-    TRACE( "(%p, %p)\n", device, data );
+-
+-    if (notification->Version != 1) return STATUS_INVALID_PARAMETER;
+-
+     ret = ObQueryNameString( device, NULL, 0, &size );
+     if (ret != STATUS_INFO_LENGTH_MISMATCH) return ret;
+     if (!(name_info = malloc( size ))) return STATUS_NO_MEMORY;
+     ret = ObQueryNameString( device, name_info, size, &size );
+-    if (ret != STATUS_SUCCESS) return ret;
++    if (ret || !name_info->Name.Length)
++    {
++        free( name_info );
++        return ret;
++    }
+ 
+     data_size = notification->Size - offsetof( TARGET_DEVICE_CUSTOM_NOTIFICATION, CustomDataBuffer );
+     size = offsetof( DEV_BROADCAST_HANDLE, dbch_data[data_size + 2 * sizeof(WCHAR)] );
+@@ -2052,20 +2151,302 @@
+     return STATUS_SUCCESS;
+ }
+ 
+-/***********************************************************************
+- *           IoReportTargetDeviceChangeAsynchronous   (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI IoReportTargetDeviceChangeAsynchronous( DEVICE_OBJECT *device, void *data, PDEVICE_CHANGE_COMPLETE_CALLBACK callback,
+-                                                        void *context )
++static const GUID target_complete = {0xcb3a4008,0x46f0,0x11d0,{0xb0,0x8f,0,0x60,0x97,0x13,5,0x3f}};
++
++struct target_report
++{
++    struct list entry;
++    ULONGLONG limit;
++    DRIVER_OBJECT *owner;
++    PDEVICE_CHANGE_COMPLETE_CALLBACK callback;
++    void *context;
++    BOOL synchronous, done;
++    HANDLE event;
++    NTSTATUS status;
++    TARGET_DEVICE_CUSTOM_NOTIFICATION data;
++};
++
++/* The request thread bounds this worker's lifetime and keeps pumping I/O.
++ * Stop accepting bus work before joining an in-flight enumeration. */
++NTSTATUS pnp_manager_quiesce(void)
+ {
+     NTSTATUS status;
+ 
+-    TRACE( "(%p, %p, %p, %p) semi-stub!\n", device, data, callback, context );
++    EnterCriticalSection( &invalidated_devices_cs );
++    enum_stopping = TRUE;
++    WakeConditionVariable( &invalidated_devices_cv );
++    LeaveCriticalSection( &invalidated_devices_cs );
+ 
+-    if (!(status = IoReportTargetDeviceChange( device, data ))) callback( context );
++    EnterCriticalSection( &interfaces_cs );
++    targets_stopping = TRUE;
++    while (target_workers) SleepConditionVariableCS( &interfaces_cv, &interfaces_cs, INFINITE );
++    LeaveCriticalSection( &interfaces_cs );
++
++    if (enum_thread)
++    {
++        if ((status = NtWaitForSingleObject( enum_thread, FALSE, NULL ))) return status;
++        NtClose( enum_thread );
++    }
++    while (invalidated_devices_count) ObDereferenceObject( invalidated_devices[--invalidated_devices_count] );
++    free( invalidated_devices );
++    invalidated_devices = NULL;
++    return STATUS_SUCCESS;
++}
++
++/* Registrations may disappear during any callback. Use admission serials,
++ * not a saved next pointer. A new subscriber cannot inherit a queued report.
++ * Caller holds interfaces_cs; delivery is serialized per PDO. */
++static void deliver_target( DEVICE_OBJECT *device, ULONGLONG limit, TARGET_DEVICE_CUSTOM_NOTIFICATION *custom )
++{
++    TARGET_DEVICE_REMOVAL_NOTIFICATION removal = {1, sizeof(removal), target_complete};
++    struct interface_subscription *sub;
++    ULONGLONG last = 0;
++
++    for (;;)
++    {
++        LIST_FOR_EACH_ENTRY( sub, &subscriptions, struct interface_subscription, entry )
++            if (sub->target == device && sub->serial > last && sub->serial <= limit) break;
++        if (&sub->entry == &subscriptions) break;
++        last = sub->serial;
++        if (custom) custom->FileObject = sub->file;
++        else removal.FileObject = sub->file;
++        call_subscription( sub, custom ? (void *)custom : &removal );
++    }
++}
++
++/* Called with interfaces_cs held. Reports from a removal dispatch use the
++ * same queue, but are processed by the removing thread after IRP unwind. */
++static void drain_target_reports( struct wine_device *pdo )
++{
++    DEVICE_OBJECT *device = &pdo->device_obj;
++    struct target_report *report;
++    struct list *entry;
++
++    pdo->target_thread = GetCurrentThreadId();
++    while ((entry = list_head( &pdo->target_reports )))
++    {
++        list_remove( entry );
++        report = LIST_ENTRY( entry, struct target_report, entry );
++        LeaveCriticalSection( &interfaces_cs );
++        report->status = broadcast_target( device, &report->data );
++        EnterCriticalSection( &interfaces_cs );
++        deliver_target( device, report->limit, &report->data );
++        if (report->synchronous)
++        {
++            report->done = TRUE;
++            if (report->event) SetEvent( report->event );
++            else WakeAllConditionVariable( &interfaces_cv );
++        }
++        else
++        {
++            LeaveCriticalSection( &interfaces_cs );
++            if (report->callback) report->callback( report->context );
++            if (report->owner) dereference_notification_driver( report->owner );
++            free( report );
++            EnterCriticalSection( &interfaces_cs );
++        }
++    }
++    pdo->target_thread = 0;
++}
++
++static void CALLBACK run_target_reports( TP_CALLBACK_INSTANCE *instance, void *context )
++{
++    struct wine_device *pdo = context;
++
++    EnterCriticalSection( &interfaces_cs );
++    drain_target_reports( pdo );
++    pdo->target_active = FALSE;
++    --target_workers;
++    WakeAllConditionVariable( &interfaces_cv );
++    LeaveCriticalSection( &interfaces_cs );
++    ObDereferenceObject( &pdo->device_obj );
++}
++
++/* A running bus update owns its old and new lists, including any missing
++ * child it is removing. Wait for it to publish before taking the list for
++ * both removal passes. New invalidations only queue; no lock spans an IRP. */
++static BOOL claim_target_tree( struct wine_device *pdo )
++{
++    DEVICE_RELATIONS *children;
++    ULONG i, count = 0;
++
++    if (pdo->removal != TARGET_LIVE || pdo->interfaces_removed) return FALSE;
++    pdo->removal = TARGET_CLOSING;
++    while (pdo->bus_busy || pdo->target_active)
++        SleepConditionVariableCS( &interfaces_cv, &interfaces_cs, INFINITE );
++    children = pdo->removal_children = pdo->children;
++    pdo->children = NULL;
++    if (children)
++    {
++        for (i = 0; i < children->Count; ++i)
++        {
++            DEVICE_OBJECT *child = children->Objects[i];
++            if (claim_target_tree( CONTAINING_RECORD( child, struct wine_device, device_obj ) ))
++                children->Objects[count++] = child;
++            else ObDereferenceObject( child );
++        }
++        children->Count = count;
++    }
++    pdo->removal = TARGET_REMOVING;
++    return TRUE;
++}
++
++static BOOL prepare_target_removal( struct wine_device *pdo )
++{
++    BOOL remove;
++
++    EnterCriticalSection( &interfaces_cs );
++    remove = claim_target_tree( pdo );
++    LeaveCriticalSection( &interfaces_cs );
++    return remove;
++}
++
++/* Close admission on the completing thread, before waking the sender.
++ * The sender owns the IRP across both passes, including pending returns. */
++static NTSTATUS WINAPI complete_removal( DEVICE_OBJECT *device, IRP *irp, void *context )
++{
++    struct wine_device *pdo = context;
++
++    if (pdo)
++    {
++        EnterCriticalSection( &interfaces_cs );
++        pdo->removal = TARGET_REMOVING;
++        LeaveCriticalSection( &interfaces_cs );
++    }
++    *irp->UserIosb = irp->IoStatus;
++    KeSetEvent( irp->UserEvent, IO_NO_INCREMENT, FALSE );
++    return STATUS_MORE_PROCESSING_REQUIRED;
++}
++
++static void send_target_removal_irp( struct wine_device *pdo, UCHAR code, IRP *irp )
++{
++    BOOL surprise = code == IRP_MN_SURPRISE_REMOVAL;
++    DEVICE_OBJECT *top;
++    IO_STACK_LOCATION *stack;
++    IO_STATUS_BLOCK iosb;
++    KEVENT event;
++
++    IoReuseIrp( irp, STATUS_NOT_SUPPORTED );
++    KeInitializeEvent( &event, NotificationEvent, FALSE );
++    irp->UserEvent = &event;
++    irp->UserIosb = &iosb;
++    irp->RequestorMode = KernelMode;
++    irp->Tail.Overlay.Thread = (PETHREAD)KeGetCurrentThread();
++    stack = IoGetNextIrpStackLocation( irp );
++    stack->MajorFunction = IRP_MJ_PNP;
++    stack->MinorFunction = code;
++    IoSetCompletionRoutine( irp, complete_removal, surprise ? pdo : NULL, TRUE, TRUE, TRUE );
++
++    /* Only asynchronous reports during the outstanding surprise IRP
++     * join the FIFO. REMOVE_COMPLETE is terminal, even inside REMOVE. */
++    EnterCriticalSection( &interfaces_cs );
++    if (surprise) pdo->removal = TARGET_SURPRISE;
++    else deliver_target( &pdo->device_obj, target_serial, NULL );
++    LeaveCriticalSection( &interfaces_cs );
++
++    top = IoGetAttachedDeviceReference( &pdo->device_obj );
++    IoCallDriver( top, irp );
++    if (!KeResetEvent( &event )) wait_for_irp( &event );
++    ObDereferenceObject( top );
++    if (iosb.Status) WARN( "Removal IRP %u on %p completed with %#lx.\n", code, pdo, iosb.Status );
++
++    /* We stopped completion before the I/O manager's normal cleanup. */
++    if (irp->Flags & IRP_DEALLOCATE_BUFFER) HeapFree( GetProcessHeap(), 0, irp->AssociatedIrp.SystemBuffer );
++    while (irp->MdlAddress)
++    {
++        MDL *mdl = irp->MdlAddress;
++        irp->MdlAddress = mdl->Next;
++        IoFreeMdl( mdl );
++    }
++    if (surprise)
++    {
++        EnterCriticalSection( &interfaces_cs );
++        drain_target_reports( pdo );
++        LeaveCriticalSection( &interfaces_cs );
++    }
++}
++
++static NTSTATUS report_target( DEVICE_OBJECT *device, const TARGET_DEVICE_CUSTOM_NOTIFICATION *event,
++                               BOOL synchronous, PDEVICE_CHANGE_COMPLETE_CALLBACK callback, void *context )
++{
++    const unsigned int header = offsetof( TARGET_DEVICE_CUSTOM_NOTIFICATION, CustomDataBuffer );
++    struct wine_device *pdo;
++    struct target_report *report;
++    NTSTATUS status;
++    GUID id;
++
++    if (!device || !event || event->Version != 1 || event->Size < header || event->FileObject)
++        return STATUS_INVALID_PARAMETER;
++    /* The eight hardware profile, interface and target GUIDs in wdmguid.h
++     * share a tail. Only the PnP manager can originate these events. */
++    id = event->Event;
++    if (id.Data1 >= 0xcb3a4001 && id.Data1 <= target_complete.Data1)
++    {
++        id.Data1 = target_complete.Data1;
++        if (IsEqualGUID( &id, &target_complete )) return STATUS_INVALID_DEVICE_REQUEST;
++    }
++    if (synchronous && KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
++    if (!(report = calloc( 1, sizeof(*report) + event->Size - header ))) return STATUS_NO_MEMORY;
++    report->callback = callback;
++    report->context = context;
++    report->synchronous = synchronous;
++    memcpy( &report->data, event, event->Size );
++    pdo = CONTAINING_RECORD( device, struct wine_device, device_obj );
++    EnterCriticalSection( &interfaces_cs );
++    /* Serialize the exception and the image pin with complete_removal().
++     * No new worker is started for a device already owned by removal. */
++    if (pdo->interfaces_removed || (pdo->removal != TARGET_LIVE &&
++            (synchronous || pdo->removal != TARGET_SURPRISE))) status = STATUS_DELETE_PENDING;
++    else if (targets_stopping && pdo->removal == TARGET_LIVE) status = STATUS_SHUTDOWN_IN_PROGRESS;
++    else if ((status = reference_notification_callback( callback, pdo->removal == TARGET_SURPRISE,
++                                                        &report->owner ))) goto failed;
++    else if (synchronous && pdo->target_thread == GetCurrentThreadId()) status = STATUS_INVALID_DEVICE_STATE;
++    else if (synchronous && (status = prepare_target_wait( &report->event ))) goto failed;
++    else if (pdo->removal == TARGET_LIVE && !pdo->target_active &&
++             !TrySubmitThreadpoolCallback( run_target_reports, pdo, NULL )) status = STATUS_INSUFFICIENT_RESOURCES;
++    else
++    {
++        if (pdo->removal == TARGET_LIVE && !pdo->target_active)
++        {
++            ObReferenceObject( device );
++            pdo->target_active = TRUE;
++            ++target_workers;
++        }
++        report->limit = target_serial;
++        list_add_tail( &pdo->target_reports, &report->entry );
++        if (!synchronous)
++        {
++            LeaveCriticalSection( &interfaces_cs );
++            return STATUS_SUCCESS;
++        }
++        if (report->event)
++        {
++            LeaveCriticalSection( &interfaces_cs );
++            wait_for_target( report->event );
++            EnterCriticalSection( &interfaces_cs );
++        }
++        else while (!report->done) SleepConditionVariableCS( &interfaces_cv, &interfaces_cs, INFINITE );
++        status = report->status;
++    }
++failed:
++    LeaveCriticalSection( &interfaces_cs );
++    if (report->event) NtClose( report->event );
++    if (report->owner) dereference_notification_driver( report->owner );
++    free( report );
+     return status;
+ }
+ 
++NTSTATUS WINAPI IoReportTargetDeviceChange( DEVICE_OBJECT *device, void *data )
++{
++    return report_target( device, data, TRUE, NULL, NULL );
++}
++
++NTSTATUS WINAPI IoReportTargetDeviceChangeAsynchronous( DEVICE_OBJECT *device, void *data,
++                                                        PDEVICE_CHANGE_COMPLETE_CALLBACK callback, void *context )
++{
++    return report_target( device, data, FALSE, callback, context );
++}
++
+ /***********************************************************************
+  *           IoOpenDeviceRegistryKey   (NTOSKRNL.EXE.@)
+  */
+@@ -2171,7 +2552,21 @@
+     switch (stack->MinorFunction)
+     {
+     case IRP_MN_QUERY_DEVICE_RELATIONS:
+-        /* The FDO above already handled this, so return the same status. */
++        /* The bus owns TargetDeviceRelation. Preserve the FDO's result for
++         * other relation types, including BusRelations. */
++        if (stack->Parameters.QueryDeviceRelations.Type == TargetDeviceRelation)
++        {
++            DEVICE_RELATIONS *relations = ExAllocatePool( PagedPool, sizeof(*relations) );
++
++            if (relations)
++            {
++                relations->Count = 1;
++                ObReferenceObject( device );
++                relations->Objects[0] = device;
++            }
++            irp->IoStatus.Information = (ULONG_PTR)relations;
++            irp->IoStatus.Status = relations ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
++        }
+         break;
+     case IRP_MN_START_DEVICE:
+     case IRP_MN_SURPRISE_REMOVAL:
+@@ -2248,24 +2643,44 @@
+ {
+     for (;;)
+     {
++        DEVICE_RELATIONS *children = NULL;
++        struct wine_device *pdo;
+         DEVICE_OBJECT *device;
++        BOOL update;
+ 
+         EnterCriticalSection( &invalidated_devices_cs );
+-
+-        while (!invalidated_devices_count)
++        while (!enum_stopping && !invalidated_devices_count)
+             SleepConditionVariableCS( &invalidated_devices_cv, &invalidated_devices_cs, INFINITE );
+-
++        if (enum_stopping)
++        {
++            LeaveCriticalSection( &invalidated_devices_cs );
++            return 0;
++        }
+         device = invalidated_devices[--invalidated_devices_count];
+-
+-        /* Don't hold the CS while enumerating the device. Tests show that
+-         * calling IoInvalidateDeviceRelations() from another thread shouldn't
+-         * block, even if this thread is blocked in an IRP handler. */
+         LeaveCriticalSection( &invalidated_devices_cs );
+ 
+-        handle_bus_relations( device );
++        /* IoInvalidateDeviceRelations must not block behind a bus IRP. */
++        pdo = CONTAINING_RECORD( device, struct wine_device, device_obj );
++        EnterCriticalSection( &interfaces_cs );
++        update = pdo->removal == TARGET_LIVE && !pdo->interfaces_removed;
++        if (update) pdo->bus_busy = TRUE;
++        LeaveCriticalSection( &interfaces_cs );
++        if (update)
++        {
++            handle_bus_relations( device );
++            EnterCriticalSection( &interfaces_cs );
++            pdo->bus_busy = FALSE;
++            if (pdo->interfaces_removed && pdo->removal == TARGET_LIVE)
++            {
++                children = pdo->children;
++                pdo->children = NULL;
++            }
++            WakeAllConditionVariable( &interfaces_cv );
++            LeaveCriticalSection( &interfaces_cs );
++            free_children( children );
++        }
++        ObDereferenceObject( device );
+     }
+-
+-    return 0;
+ }
+ 
+ void pnp_manager_start(void)
+@@ -2290,17 +2705,28 @@
+     if (err)
+         ERR("RpcBindingFromStringBinding() failed, error %#lx\n", err);
+ 
+-    CreateThread( NULL, 0, device_enum_thread_proc, NULL, 0, NULL );
++    enum_thread = CreateThread( NULL, 0, device_enum_thread_proc, NULL, 0, NULL );
+ }
+ 
+-void pnp_manager_stop_driver( struct wine_driver *driver )
++static NTSTATUS remove_roots( struct wine_driver *driver )
+ {
+     struct root_pnp_device *device, *next;
++    IRP *irp;
+ 
++    if (list_empty( &driver->root_pnp_devices )) return STATUS_SUCCESS;
++    if (!(irp = reserve_removal_irp())) return STATUS_INSUFFICIENT_RESOURCES;
+     LIST_FOR_EACH_ENTRY_SAFE( device, next, &driver->root_pnp_devices, struct root_pnp_device, entry )
+-        remove_device( device->device );
++        remove_device( device->device, irp );
++    IoFreeIrp( irp );
++    /* Only the bus's actual REMOVE handler unlinks a root. */
++    return list_empty( &driver->root_pnp_devices ) ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+ }
+ 
++NTSTATUS pnp_manager_stop_driver( struct wine_driver *driver )
++{
++    return remove_roots( driver );
++}
++
+ void pnp_manager_stop(void)
+ {
+     EnterCriticalSection( &interfaces_cs );
+@@ -2321,7 +2747,7 @@
+     WCHAR buffer[MAX_SERVICE_NAME + ARRAY_SIZE(L"\\Driver\\")], id[MAX_DEVICE_ID_LEN];
+     SP_DEVINFO_DATA sp_device = {sizeof(sp_device)};
+     struct list new_list = LIST_INIT(new_list);
+-    struct root_pnp_device *pnp_device, *next;
++    struct root_pnp_device *pnp_device;
+     DEVICE_OBJECT *device;
+     NTSTATUS status;
+     unsigned int i;
+@@ -2377,11 +2803,9 @@
+         start_device( device, set, &sp_device );
+     }
+ 
+-    LIST_FOR_EACH_ENTRY_SAFE( pnp_device, next, &driver->root_pnp_devices, struct root_pnp_device, entry )
+-    {
+-        TRACE("Removing device %s.\n", debugstr_w(pnp_device->id));
+-        remove_device( pnp_device->device );
+-    }
++    /* Unremoved roots stay linked for a later enumeration. */
++    if ((status = remove_roots( driver )))
++        WARN( "Could not remove roots for %s, status %#lx.\n", debugstr_w(driver_name), status );
+ 
+     list_move_head( &driver->root_pnp_devices, &new_list );
+ 
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1847,6 +1847,14 @@
+     DirectoryNotifyInformation = 1,
+     DirectoryNotifyExtendedInformation
+ } DIRECTORY_NOTIFY_INFORMATION_CLASS, *PDIRECTORY_NOTIFY_INFORMATION_CLASS;
++
++typedef struct _TARGET_DEVICE_REMOVAL_NOTIFICATION
++{
++    USHORT Version;
++    USHORT Size;
++    GUID Event;
++    FILE_OBJECT *FileObject;
++} TARGET_DEVICE_REMOVAL_NOTIFICATION, *PTARGET_DEVICE_REMOVAL_NOTIFICATION;
+ 
+ typedef struct _TARGET_DEVICE_CUSTOM_NOTIFICATION
+ {
+diff --git a/server/device.c b/server/device.c
+--- a/server/device.c
++++ b/server/device.c
+@@ -51,6 +51,7 @@
+     struct async          *async;         /* pending async op */
+     union irp_params       params;        /* irp parameters */
+     struct iosb           *iosb;          /* I/O status block */
++    int                    local;         /* request originated in the owning host */
+     int                    canceled;      /* the call was canceled */
+     client_ptr_t           user_ptr;      /* client side pointer */
+ };
+@@ -99,7 +100,9 @@
+     struct object         *sync;           /* sync object for wait/signal */
+     struct list            devices;        /* list of devices */
+     struct list            requests;       /* list of pending irps across all devices */
+-    struct irp_call       *current_call;   /* call currently executed on client side */
++    struct irp_call       *current_call;   /* ordinary dispatch, possibly suspended */
++    struct irp_call       *nested_call;    /* local I/O during a synchronous notification */
++    int                    nested;         /* manager sync currently filters external I/O */
+     struct wine_rb_tree    kernel_objects; /* map of objects that have client side pointer associated */
+ };
+ 
+@@ -192,6 +195,7 @@
+     struct device         *device;        /* device for this file */
+     struct fd             *fd;            /* file descriptor for irp */
+     struct list            kernel_object; /* list of kernel object pointers */
++    int                    local_cleanup; /* final CLOSE follows the origin of CLEANUP */
+     int                    local_close;   /* opening manager owns CLEANUP and CLOSE */
+     int                    created;       /* CREATE completed successfully */
+     int                    closed;        /* last handle queued CLEANUP */
+@@ -361,6 +365,7 @@
+         irp->async    = NULL;
+         irp->params   = *params;
+         irp->iosb     = NULL;
++        irp->local    = 0;
+         irp->canceled = 0;
+         irp->user_ptr = 0;
+ 
+@@ -423,7 +428,8 @@
+         manager->process      = (struct process *)grab_object( current->process );
+         manager->fd           = NULL;
+         manager->sync         = NULL;
+-        manager->current_call = NULL;
++        manager->current_call = manager->nested_call = NULL;
++        manager->nested = 0;
+         list_init( &manager->devices );
+         list_init( &manager->requests );
+         wine_rb_init( &manager->kernel_objects, compare_kernel_object );
+@@ -488,12 +494,14 @@
+ {
+     grab_object( irp );  /* grab reference for queued irp */
+     irp->thread = thread ? (struct thread *)grab_object( thread ) : NULL;
++    if (thread) irp->local = thread->process == manager->process;
+     if (irp->file) list_add_tail( &irp->file->requests, &irp->dev_entry );
+     /* A synchronous cleanup can finish while the next request is already
+      * queued. Finish that close before dispatching the next client IRP. */
+     if (irp->params.type == IRP_CALL_CLOSE) list_add_head( &manager->requests, &irp->mgr_entry );
+     else list_add_tail( &manager->requests, &irp->mgr_entry );
+-    if (list_head( &manager->requests ) == &irp->mgr_entry) signal_sync( manager->sync );
++    if (manager->nested ? irp->local : list_head( &manager->requests ) == &irp->mgr_entry)
++        signal_sync( manager->sync );
+ }
+ 
+ /* Only a live driver-managed device parses its own file namespace. Other
+@@ -552,7 +560,7 @@
+ 
+     file->device = (struct device *)grab_object( device );
+     file->fd = NULL;
+-    file->local_close = file->created = file->closed = 0;
++    file->local_cleanup = file->local_close = file->created = file->closed = 0;
+     list_init( &file->kernel_object );
+     list_init( &file->requests );
+     list_add_tail( &device->files, &file->entry );
+@@ -629,6 +637,7 @@
+ 
+     if (!(irp = create_irp( file, &params, NULL ))) return 0;
+     file->closed = 1;
++    file->local_cleanup = thread && thread->process == file->device->manager->process;
+     add_irp_to_queue( file->device->manager, irp, thread );
+     release_object( irp );
+     return 1;
+@@ -879,6 +888,7 @@
+ 
+     if ((cancel_irp = create_irp( NULL, &params, NULL )))
+     {
++        cancel_irp->local = irp->local;
+         add_irp_to_queue( irp->file->device->manager, cancel_irp, NULL );
+         release_object( cancel_irp );
+     }
+@@ -979,6 +989,8 @@
+         manager->current_call = NULL;
+     }
+ 
++    if (manager->nested_call) release_object( manager->nested_call );
++
+     while (manager->kernel_objects.root)
+     {
+         kernel_object = WINE_RB_ENTRY_VALUE( manager->kernel_objects.root, struct kernel_object, rb_entry );
+@@ -1064,6 +1076,7 @@
+ 
+         if ((irp = create_irp( NULL, &params, NULL )))
+         {
++            if (params.type == IRP_CALL_CLOSE) irp->local = ((struct device_file *)obj)->local_cleanup;
+             add_irp_to_queue( kernel_object->manager, irp, NULL );
+             release_object( irp );
+         }
+@@ -1190,10 +1203,23 @@
+ }
+ 
+ 
++/* A synchronous target report may call back into the same device host.
++ * Keep the outer call intact: it has not returned a dispatch status yet.
++ * Skip unrelated clients and object frees until the outer pump resumes. */
++static struct list *next_device_request( struct device_manager *manager )
++{
++    struct irp_call *irp;
++
++    if (!manager->nested) return list_head( &manager->requests );
++    LIST_FOR_EACH_ENTRY( irp, &manager->requests, struct irp_call, mgr_entry )
++        if (irp->local) return &irp->mgr_entry;
++    return NULL;
++}
++
+ /* retrieve the next pending device irp request */
+ DECL_HANDLER(get_next_device_request)
+ {
+-    struct irp_call *irp;
++    struct irp_call *irp, **slot;
+     struct device_manager *manager;
+     struct list *ptr;
+     struct iosb *iosb;
+@@ -1202,10 +1228,20 @@
+                                                              0, &device_manager_ops )))
+         return;
+ 
++    if (manager->process != current->process || (req->flags & ~(DEVICE_REQUEST_NESTED | DEVICE_REQUEST_RESUME)) ||
++        ((req->flags & DEVICE_REQUEST_RESUME) && !(req->flags & DEVICE_REQUEST_NESTED)) ||
++        (manager->nested && !(req->flags & DEVICE_REQUEST_NESTED)))
++    {
++        release_object( manager );
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
++    manager->nested = !!(req->flags & DEVICE_REQUEST_NESTED);
++    slot = manager->nested ? &manager->nested_call : &manager->current_call;
++
+     /* process result of previous call */
+-    if (manager->current_call)
++    if ((irp = *slot))
+     {
+-        irp = manager->current_call;
+         irp->user_ptr = req->user_ptr;
+ 
+         if (irp->async)
+@@ -1240,13 +1276,21 @@
+ 
+         free_irp_params( irp );
+         release_object( irp );
+-        manager->current_call = NULL;
++        *slot = NULL;
+     }
+ 
+     clear_error();
+ 
+-    if ((ptr = list_head( &manager->requests )))
++    if (req->flags & DEVICE_REQUEST_RESUME)
+     {
++        manager->nested = 0;
++        if (!list_empty( &manager->requests )) signal_sync( manager->sync );
++        else reset_sync( manager->sync );
++        release_object( manager );
++        return;
++    }
++    if ((ptr = next_device_request( manager )))
++    {
+         struct thread *thread;
+ 
+         irp = LIST_ENTRY( ptr, struct irp_call, mgr_entry );
+@@ -1273,16 +1317,20 @@
+                 }
+                 list_remove( &irp->mgr_entry );
+                 list_init( &irp->mgr_entry );
+-                if (list_empty( &manager->requests )) reset_sync( manager->sync );
++                if (!next_device_request( manager )) reset_sync( manager->sync );
+ 
+                 /* we already own the object if it's only on manager queue */
+                 if (irp->file) grab_object( irp );
+-                manager->current_call = irp;
++                *slot = irp;
+             }
+             else close_handle( current->process, reply->next );
+         }
+     }
+-    else set_error( STATUS_PENDING );
++    else
++    {
++        if (manager->nested) reset_sync( manager->sync );
++        set_error( STATUS_PENDING );
++    }
+ 
+     release_object( manager );
+ }
+diff --git a/server/protocol.def b/server/protocol.def
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -3817,7 +3817,10 @@
+     obj_handle_t manager;         /* handle to the device manager */
+     client_ptr_t device;          /* pointer to the device */
+ @END
++
+ 
++#define DEVICE_REQUEST_NESTED 0x01  /* service only requests from this host */
++#define DEVICE_REQUEST_RESUME 0x02  /* retire nested dispatch without fetching another */
+ 
+ /* Retrieve the next pending device irp request */
+ @REQ(get_next_device_request)
+@@ -3828,6 +3831,7 @@
+     int          pending;         /* was the previous irp marked pending? */
+     unsigned int iosb_status;     /* IOSB status of the previous irp */
+     data_size_t  result;          /* IOSB result of the previous irp */
++    unsigned int flags;           /* dispatch scope and retirement */
+     VARARG(data,bytes);           /* output data of the previous irp */
+ @REPLY
+     union irp_params params;      /* irp parameters */
+diff --git a/tools/make_requests b/tools/make_requests
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,8 +327,8 @@
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    # Driver file name queries need the new request and completion layouts.
+-    return $protocol < 1001 ? 1001 : $protocol;
++    # Nested device dispatch needs a separate previous-call slot.
++    return $protocol < 1002 ? 1002 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server

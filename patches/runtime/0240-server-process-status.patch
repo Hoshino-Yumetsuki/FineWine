@@ -1,0 +1,48 @@
+Subject: [PATCH] server: Trace process exit status separately from termination requests.
+
+Opt in with FINEWINE_PROCESS_STATUS=1 when starting the server. Report
+only tick count, Windows PID and parent PID, stage and the full 32-bit
+status. A request can repeat or differ from the final result. Emit the
+exit record only once the last thread has supplied the process exit code.
+No change to server requests, exit policy, or client behavior.
+
+FineWine.
+---
+diff --git a/server/process.c b/server/process.c
+index 564a6e1..d13b390 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -963,11 +963,24 @@ void kill_console_processes( struct thread *renderer, int exit_code )
+     }
+ }
+ 
++/* Opt in when starting the server. Never dump process parameters or handles. */
++static void trace_process_status( const struct process *process, const char *event, unsigned int status )
++{
++    const char *enabled = getenv( "FINEWINE_PROCESS_STATUS" );
++    unsigned int ticks;
++
++    if (!enabled || strcmp( enabled, "1" )) return;
++    ticks = get_tick_count();
++    fprintf( stderr, "%u.%03u:%04x:process-status:%s parent=%04x status=%08x\n",
++             ticks / 1000, ticks % 1000, process->id, event, process->parent_id, status );
++}
++
+ /* a process has been killed (i.e. its last thread died) */
+ static void process_killed( struct process *process )
+ {
+     assert( list_empty( &process->thread_list ));
+     process->end_time = current_time;
++    trace_process_status( process, "exit", process->exit_code );
+     close_process_desktop( process );
+     process->winstation = 0;
+     process->desktop = 0;
+@@ -1516,6 +1529,8 @@ DECL_HANDLER(terminate_process)
+         if (process->is_terminating) exit_code = 0; /* use stored exit code */
+     }
+ 
++    trace_process_status( process, current->process == process ? "self-request" : "external-request",
++                          req->exit_code );
+     terminate_process( process, current, exit_code );
+     reply->self = (current->process == process);
+     if (reply->self) reply->exit_code = current->exit_code;
