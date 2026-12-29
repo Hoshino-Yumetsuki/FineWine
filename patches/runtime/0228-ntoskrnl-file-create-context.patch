@@ -1,0 +1,157 @@
+Subject: [PATCH] ntoskrnl: validate driver create requests before opening files
+
+FineWine standalone Wine. IoCreateFile and IoCreateFileEx used to discard
+all I/O manager flags, special file types and driver contexts. Share one
+ordinary-file path with IoCreateFileSpecifyDeviceObjectHint. Accept both
+sizes of the initialized context. Do not open a file in the wrong volume
+stack, transaction or silo, ignore EAs, or weaken share or access checks.
+Driver-local buffers (IO_NO_PARAMETER_CHECKING) use the same access and
+sharing checks. Other I/O manager options remain unsupported.
+
+Test: tests/runtime/driver-file.c. Rejected creates leave the name free for
+FILE_CREATE. Ordinary opens still enforce file sharing.
+https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/nf-ntddk-iocreatefileex
+https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_io_driver_create_context
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -3251,15 +3251,12 @@
+                                                      void *ea_buffer, ULONG ea_length, CREATE_FILE_TYPE type,
+                                                      void *parameters, ULONG options, void *device )
+ {
+-    /* A non-NULL hint selects a specific layer in the file-system stack.
+-     * Never silently send that open to the top of the stack instead. */
+-    if (device || type != CreateFileTypeNone || parameters || options)
+-    {
+-        FIXME( "unsupported device %p, type %u, parameters %p, options %#lx\n", device, type, parameters, options );
+-        return STATUS_NOT_IMPLEMENTED;
+-    }
+-    return NtCreateFile( handle, access, attr, io, alloc_size, attributes, sharing, disposition,
+-                         create_options, ea_buffer, ea_length );
++    IO_DRIVER_CREATE_CONTEXT context;
++
++    IoInitializeDriverCreateContext( &context );
++    context.DeviceObjectHint = device;
++    return IoCreateFileEx( handle, access, attr, io, alloc_size, attributes, sharing, disposition,
++                           create_options, ea_buffer, ea_length, type, parameters, options, &context );
+ }
+ 
+ NTSTATUS WINAPI SeCaptureSecurityDescriptor(void)
+@@ -6395,17 +6392,52 @@
+     return status ? status : unload_driver( driver, FALSE );
+ }
+ 
++static NTSTATUS validate_file_create( CREATE_FILE_TYPE type, const void *parameters, ULONG options,
++                                      const IO_DRIVER_CREATE_CONTEXT *context )
++{
++    if (type != CreateFileTypeNone || parameters) return STATUS_INVALID_PARAMETER;
++    /* The driver's buffers are already local to this host. No user/kernel
++     * pointer translation is needed. Keep NtCreateFile's access and sharing
++     * checks, including when the caller supplies IO_NO_PARAMETER_CHECKING. */
++    if (options & ~IO_NO_PARAMETER_CHECKING) return STATUS_NOT_SUPPORTED;
++    if (!context) return STATUS_SUCCESS;
++
++    /* The silo field was added in Windows 10 version 1607. */
++    if (context->Size != offsetof(IO_DRIVER_CREATE_CONTEXT, SiloContext) && context->Size != sizeof(*context))
++        return STATUS_INVALID_PARAMETER;
++    if (context->DeviceObjectHint) return STATUS_INVALID_DEVICE_OBJECT_PARAMETER;
++    if (context->ExtraCreateParameter || context->TxnParameters ||
++        (context->Size == sizeof(*context) && context->SiloContext))
++        return STATUS_NOT_SUPPORTED;
++    return STATUS_SUCCESS;
++}
++
+ /***********************************************************************
+  *           IoCreateFileEx (NTOSKRNL.EXE.@)
+  */
+ NTSTATUS WINAPI IoCreateFileEx(HANDLE *handle, ACCESS_MASK access, OBJECT_ATTRIBUTES *attr,
+                               IO_STATUS_BLOCK *io, LARGE_INTEGER *alloc_size, ULONG attributes, ULONG sharing,
+                               ULONG disposition, ULONG create_options, VOID *ea_buffer, ULONG ea_length,
+-                              CREATE_FILE_TYPE file_type, VOID *parameters, ULONG options, void *driverctx)
++                              CREATE_FILE_TYPE file_type, VOID *parameters, ULONG options, IO_DRIVER_CREATE_CONTEXT *context)
+ {
+-    FIXME(": semi-stub\n");
+-    return NtCreateFile(handle, access, attr, io, alloc_size, attributes, sharing, disposition,
+-                        create_options, ea_buffer, ea_length);
++    NTSTATUS status;
++
++    *handle = NULL;
++    io->Information = 0;
++    status = validate_file_create( file_type, parameters, options, context );
++    /* Wine cannot apply EAs or reserve space during create. Initial allocation
++     * does not apply to FILE_OPEN, which can only open an existing file. */
++    if (!status && (ea_buffer || ea_length || (disposition != FILE_OPEN && alloc_size && alloc_size->QuadPart)))
++        status = STATUS_NOT_SUPPORTED;
++    if (!status)
++        status = NtCreateFile( handle, access, attr, io, NULL, attributes, sharing, disposition, create_options, NULL, 0 );
++    if (!NT_SUCCESS(status))
++    {
++        /* Early NtCreateFile failures may not have filled in the status block. */
++        io->Status = status;
++        WARN( "Driver file create failed, options %#lx, status %#lx.\n", options, status );
++    }
++    return status;
+ }
+ 
+ /***********************************************************************
+@@ -6416,7 +6448,6 @@
+                               ULONG disposition, ULONG create_options, VOID *ea_buffer, ULONG ea_length,
+                               CREATE_FILE_TYPE file_type, VOID *parameters, ULONG options )
+ {
+-    FIXME(": semi-stub\n");
+     return IoCreateFileEx(handle, access, attr, io, alloc_size, attributes, sharing, disposition,
+                           create_options, ea_buffer, ea_length, file_type, parameters, options, NULL);
+ }
+diff --git a/include/ddk/ntddk.h b/include/ddk/ntddk.h
+--- a/include/ddk/ntddk.h
++++ b/include/ddk/ntddk.h
+@@ -289,8 +289,27 @@
+ #define UUID_DEFINED
+ typedef GUID UUID;
+ #endif
++
++#define IO_IGNORE_SHARE_ACCESS_CHECK 0x0800
+ 
++typedef struct _IO_DRIVER_CREATE_CONTEXT {
++    CSHORT Size;
++    struct _ECP_LIST *ExtraCreateParameter;
++    void *DeviceObjectHint;
++    struct _TXN_PARAMETER_BLOCK *TxnParameters;
++    struct _EJOB *SiloContext;
++} IO_DRIVER_CREATE_CONTEXT, *PIO_DRIVER_CREATE_CONTEXT;
++
++static inline void IoInitializeDriverCreateContext(IO_DRIVER_CREATE_CONTEXT *context)
++{
++    RtlZeroMemory(context, sizeof(*context));
++    context->Size = sizeof(*context);
++}
++
+ NTSTATUS  WINAPI ExUuidCreate(UUID*);
++NTSTATUS  WINAPI IoCreateFileEx(PHANDLE,ACCESS_MASK,POBJECT_ATTRIBUTES,PIO_STATUS_BLOCK,
++                                PLARGE_INTEGER,ULONG,ULONG,ULONG,ULONG,void*,ULONG,CREATE_FILE_TYPE,void*,ULONG,
++                                PIO_DRIVER_CREATE_CONTEXT);
+ NTSTATUS  WINAPI IoCreateFileSpecifyDeviceObjectHint(PHANDLE,ACCESS_MASK,POBJECT_ATTRIBUTES,PIO_STATUS_BLOCK,
+                                   PLARGE_INTEGER,ULONG,ULONG,ULONG,ULONG,void*,ULONG,CREATE_FILE_TYPE,void*,ULONG,void*);
+ NTSTATUS  WINAPI IoQueryDeviceDescription(PINTERFACE_TYPE,PULONG,PCONFIGURATION_TYPE,PULONG,
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1039,6 +1039,8 @@
+   BusQueryDeviceSerialNumber,
+   BusQueryContainerID,
+ } BUS_QUERY_ID_TYPE, *PBUS_QUERY_ID_TYPE;
++
++#define IO_NO_PARAMETER_CHECKING 0x0100
+ 
+ typedef enum _CREATE_FILE_TYPE {
+   CreateFileTypeNone,
+@@ -1958,6 +1960,8 @@
+ NTSTATUS  WINAPI IoCreateDevice(DRIVER_OBJECT*,ULONG,UNICODE_STRING*,DEVICE_TYPE,ULONG,BOOLEAN,DEVICE_OBJECT**);
+ NTSTATUS  WINAPI IoCreateDeviceSecure(DRIVER_OBJECT*,ULONG,UNICODE_STRING*,DEVICE_TYPE,ULONG,BOOLEAN,PCUNICODE_STRING,LPCGUID,DEVICE_OBJECT**);
+ NTSTATUS  WINAPI IoCreateDriver(UNICODE_STRING*,PDRIVER_INITIALIZE);
++NTSTATUS  WINAPI IoCreateFile(PHANDLE,ACCESS_MASK,POBJECT_ATTRIBUTES,PIO_STATUS_BLOCK,
++                              PLARGE_INTEGER,ULONG,ULONG,ULONG,ULONG,void*,ULONG,CREATE_FILE_TYPE,void*,ULONG);
+ NTSTATUS  WINAPI IoCreateSymbolicLink(UNICODE_STRING*,UNICODE_STRING*);
+ PKEVENT   WINAPI IoCreateSynchronizationEvent(UNICODE_STRING*,HANDLE*);
+ void      WINAPI IoDeleteDevice(DEVICE_OBJECT*);

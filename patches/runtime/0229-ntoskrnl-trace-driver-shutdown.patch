@@ -1,0 +1,114 @@
+Subject: [PATCH] ntoskrnl, winedevice: Trace driver shutdown separately from host control.
+
+A stopped service does not say whether the host received a forwarded
+STOP, a driver requested an unload or the entire host shut down. Trace
+these paths on the opt-in driverinit channel without changing policy or
+identifying the caller. On rejection use the copied name, not a driver
+registration that another thread can already have removed.
+
+DriverUnload returns void. Log its invocation and return independently
+of setup, framework cleanup and images retained during shutdown. The
+host loop status is not the process exit code.
+
+FineWine. See tests/runtime/driver-checks.sh --trace-wdf, the optional
+KMDF lifecycle check and tests/test-triage-bundle.py.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index c1c6a3a..07303ff 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1527,6 +1527,8 @@ static void abandon_driver( struct wine_driver *driver, NTSTATUS status )
+     EnterCriticalSection( &drivers_cs );
+     driver->teardown_error = status;
+     LeaveCriticalSection( &drivers_cs );
++    TRACE_(driverinit)( "Service %s: shutdown retained image, status %#lx.\n",
++                        debugstr_us(&driver->driver_extension.ServiceKeyName), status );
+     finish_driver_stop( driver );
+ }
+ 
+@@ -1544,6 +1546,8 @@ static NTSTATUS unload_driver( struct wine_driver *driver, BOOL shutdown )
+     else if ((status = decommission_library( driver ))) TlsSetValue( driver_tls, prev );
+     if (status)
+     {
++        TRACE_(driverinit)( "Service %s: unload setup failed, status %#lx.\n",
++                            debugstr_us(&driver->driver_extension.ServiceKeyName), status );
+         if (shutdown) abandon_driver( driver, status );
+         else
+         {
+@@ -1558,8 +1562,11 @@ static NTSTATUS unload_driver( struct wine_driver *driver, BOOL shutdown )
+ 
+     TRACE_(relay)( "\1Call driver unload %p (obj=%p)\n", driver->driver_obj.DriverUnload, &driver->driver_obj );
+ 
++    TRACE_(driverinit)( "Service %s: calling DriverUnload (%s).\n",
++                        debugstr_us(&driver->driver_extension.ServiceKeyName), shutdown ? "host shutdown" : "unload request" );
+     driver->driver_obj.DriverUnload( &driver->driver_obj );
+     TlsSetValue( driver_tls, prev );
++    TRACE_(driverinit)( "Service %s: DriverUnload returned.\n", debugstr_us(&driver->driver_extension.ServiceKeyName) );
+ 
+     TRACE_(relay)( "\1Ret  driver unload %p (obj=%p)\n", driver->driver_obj.DriverUnload, &driver->driver_obj );
+ 
+@@ -1568,6 +1575,8 @@ static NTSTATUS unload_driver( struct wine_driver *driver, BOOL shutdown )
+         set_kernel_module( ldr->DllBase, FALSE );
+         FreeLibrary( ldr->DllBase );
+     }
++    TRACE_(driverinit)( "Service %s: unload cleanup status %#lx.\n",
++                        debugstr_us(&driver->driver_extension.ServiceKeyName), status );
+     finish_driver_stop( driver );
+     return status;
+ }
+@@ -6387,6 +6396,9 @@ NTSTATUS WINAPI ZwUnloadDriver( const UNICODE_STRING *service_name )
+     else if (driver_in_use( driver )) status = STATUS_DEVICE_BUSY;
+     else driver->unloading = TRUE;
+     LeaveCriticalSection( &drivers_cs );
++    /* A rejected request owns only the copied name, not the registration. */
++    if (status) TRACE_(driverinit)( "Service %s: unload request rejected, status %#lx.\n",
++                                   debugstr_w(wcsrchr(drv_name.Buffer, '\\') + 1), status );
+     RtlFreeUnicodeString( &drv_name );
+ 
+     return status ? status : unload_driver( driver, FALSE );
+diff --git a/programs/winedevice/device.c b/programs/winedevice/device.c
+index 0830069..3d844bf 100644
+--- a/programs/winedevice/device.c
++++ b/programs/winedevice/device.c
+@@ -29,6 +29,7 @@
+ #include "wine/debug.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
++WINE_DECLARE_DEBUG_CHANNEL(driverinit);
+ 
+ static const WCHAR servicesW[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
+ 
+@@ -76,6 +77,7 @@ static DWORD device_handler( DWORD ctrl, const WCHAR *driver_name )
+         break;
+ 
+     case SERVICE_CONTROL_STOP:
++        TRACE_(driverinit)( "Service %s: forwarded STOP.\n", wine_dbgstr_w(driver_name) );
+         result = RtlNtStatusToDosError(ZwUnloadDriver( &service_name ));
+         break;
+ 
+@@ -106,6 +108,7 @@ static DWORD WINAPI service_handler( DWORD ctrl, DWORD event_type, LPVOID event_
+     {
+     case SERVICE_CONTROL_STOP:
+     case SERVICE_CONTROL_SHUTDOWN:
++        TRACE_(driverinit)( "Host received %s.\n", ctrl == SERVICE_CONTROL_STOP ? "STOP" : "SHUTDOWN" );
+         TRACE( "shutting down %s\n", wine_dbgstr_w(service_group) );
+         set_service_status( service_handle, SERVICE_STOP_PENDING, 0 );
+         SetEvent( stop_event );
+@@ -122,6 +125,7 @@ static void WINAPI ServiceMain( DWORD argc, LPWSTR *argv )
+ {
+     WCHAR driver_dir[MAX_PATH];
+     const WCHAR *service_group = (argc >= 2) ? argv[1] : argv[0];
++    NTSTATUS status;
+ 
+     if (!(stop_event = CreateEventW( NULL, TRUE, FALSE, NULL )))
+         return;
+@@ -138,7 +142,8 @@ static void WINAPI ServiceMain( DWORD argc, LPWSTR *argv )
+     set_service_status( service_handle, SERVICE_RUNNING,
+                         SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN );
+ 
+-    wine_ntoskrnl_main_loop( stop_event );
++    status = wine_ntoskrnl_main_loop( stop_event );
++    TRACE_(driverinit)( "Host loop returned status %#lx.\n", status );
+ 
+     TRACE( "service group %s stopped\n", wine_dbgstr_w(service_group) );
+     set_service_status( service_handle, SERVICE_STOPPED, 0 );

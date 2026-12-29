@@ -1,0 +1,408 @@
+Subject: [PATCH] ntoskrnl: Implement ordinary executive timers.
+
+The open-source KMDF uses ExAllocateTimer for 1.13 and later clients
+even without high resolution or a wake tolerance. Implement allocation,
+setting, cancellation and deletion, keeping old export ordinals intact.
+
+Use a persistent event for waits, including mixed waits. Publish each
+expiration with its callback on the host DPC queue, so a flush after
+stopping a timer also covers already queued callbacks. A rearm must not
+reuse a still-queued DPC. Drain callback references before destruction,
+including asynchronous self-deletion. Skip missed periodic ticks rather
+than building a backlog on a busy queue.
+
+This does not implement high-resolution or no-wake timers, or change
+legacy KTIMER handling. See tests/runtime/driver-scheduler.c and the
+optional open-source framework test in tests/runtime/kmdf-checks.sh.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 8a0442d..ecf5890 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1745,3 +1745,9 @@
+ @ stdcall __wine_wdf_unbind(ptr ptr ptr)
+ @ cdecl wine_ntoskrnl_main_loop(long)
+ @ cdecl wine_enumerate_root_devices(wstr)
++
++# Additional kernel exports. Append to preserve the existing ordinal assignments.
++@ stdcall ExAllocateTimer(ptr ptr long)
++@ stdcall ExCancelTimer(ptr ptr)
++@ stdcall ExDeleteTimer(ptr long long ptr)
++@ stdcall ExSetTimer(ptr int64 int64 ptr)
+diff --git a/dlls/ntoskrnl.exe/sync.c b/dlls/ntoskrnl.exe/sync.c
+index 887e044..f7e3f29 100644
+--- a/dlls/ntoskrnl.exe/sync.c
++++ b/dlls/ntoskrnl.exe/sync.c
+@@ -35,6 +35,7 @@ enum object_type
+     TYPE_SEMAPHORE = 5,
+     TYPE_MANUAL_TIMER = 8,
+     TYPE_AUTO_TIMER = 9,
++    TYPE_EX_TIMER = 0xff, /* internal: persistent native event, not a KTIMER */
+ };
+ 
+ DECLARE_CRITICAL_SECTION(sync_cs);
+@@ -48,9 +49,12 @@ NTSTATUS WINAPI KeWaitForMultipleObjects(ULONG count, void *pobjs[],
+ {
+     DISPATCHER_HEADER **objs = (DISPATCHER_HEADER **)pobjs;
+     HANDLE handles[MAXIMUM_WAIT_OBJECTS];
++    BOOL copied[MAXIMUM_WAIT_OBJECTS] = {0};
+     NTSTATUS ret;
+     ULONG i;
+ 
++    if (count > MAXIMUM_WAIT_OBJECTS) return STATUS_INVALID_PARAMETER;
++
+     TRACE("count %lu, objs %p, wait_type %u, reason %u, mode %d, alertable %u, timeout %p, wait_blocks %p.\n",
+         count, objs, wait_type, reason, mode, alertable, timeout, wait_blocks);
+ 
+@@ -61,6 +65,19 @@ NTSTATUS WINAPI KeWaitForMultipleObjects(ULONG count, void *pobjs[],
+     EnterCriticalSection( &sync_cs );
+     for (i = 0; i < count; i++)
+     {
++        if (objs[i]->Type == TYPE_EX_TIMER)
++        {
++            /* ExDeleteTimer may release the opaque timer while we wait. Keep
++             * the event alive and never touch the object on the way out. */
++            if ((ret = NtDuplicateObject( NtCurrentProcess(), objs[i]->WaitListHead.Blink,
++                                          NtCurrentProcess(), &handles[i], SYNCHRONIZE, 0, 0 )))
++            {
++                count = i;
++                goto done;
++            }
++            copied[i] = TRUE;
++            continue;
++        }
+         if (objs[i]->WaitListHead.Blink == INVALID_HANDLE_VALUE)
+         {
+             ObOpenObjectByPointer( objs[i], OBJ_KERNEL_HANDLE, NULL, SYNCHRONIZE, NULL, KernelMode, &handles[i] );
+@@ -100,8 +117,14 @@ NTSTATUS WINAPI KeWaitForMultipleObjects(ULONG count, void *pobjs[],
+     ret = NtWaitForMultipleObjects( count, handles, wait_type, alertable, timeout );
+ 
+     EnterCriticalSection( &sync_cs );
++done:
+     for (i = 0; i < count; i++)
+     {
++        if (copied[i])
++        {
++            NtClose( handles[i] );
++            continue;
++        }
+         if (ret == i || (!ret && wait_type == WaitAll))
+         {
+             switch (objs[i]->Type)
+@@ -484,6 +507,245 @@ void FASTCALL KeReleaseGuardedMutex(PKGUARDED_MUTEX mutex)
+     KeLeaveGuardedRegion();
+ }
+ 
++/* Executive timers are opaque, waitable objects. The pool only publishes
++ * expirations; driver code runs on the same queue as KeFlushQueuedDpcs.
++ * sync_cs serializes publication, cancellation, rearming and deletion. */
++struct _EX_TIMER
++{
++    DISPATCHER_HEADER header;
++    struct wine_rb_entry entry;
++    TP_TIMER *pool;
++    KDPC dpc, *pending;
++    PEXT_CALLBACK callback;
++    void *context;
++    EXT_DELETE_PARAMETERS cleanup;
++    CONDITION_VARIABLE drained;
++    ULONGLONG deadline;
++    LONG period;
++    unsigned int callbacks;
++    BOOL absolute, armed, deleted, waiting;
++};
++
++static int compare_timer( const void *key, const struct wine_rb_entry *entry )
++{
++    const struct _EX_TIMER *timer = WINE_RB_ENTRY_VALUE( entry, struct _EX_TIMER, entry );
++    return (ULONG_PTR)key < (ULONG_PTR)timer ? -1 : (ULONG_PTR)key > (ULONG_PTR)timer;
++}
++
++static struct wine_rb_tree ex_timers = { compare_timer };
++
++/* A pool callback may already be queued when its timer is closed. Check the
++ * address before dereferencing it, and the pool identity in case of reuse. */
++static BOOL detach_timer( PEX_TIMER timer )
++{
++    if (!timer->deleted || timer->armed || timer->callbacks || timer->waiting) return FALSE;
++    wine_rb_remove( &ex_timers, &timer->entry );
++    return TRUE;
++}
++
++static void destroy_timer( PEX_TIMER timer )
++{
++    EXT_DELETE_PARAMETERS cleanup = timer->cleanup;
++
++    CloseThreadpoolTimer( timer->pool );
++    CloseHandle( timer->header.WaitListHead.Blink );
++    HeapFree( GetProcessHeap(), 0, timer );
++    if (cleanup.DeleteCallback)
++    {
++        KIRQL old = KfRaiseIrql( DISPATCH_LEVEL );
++        cleanup.DeleteCallback( cleanup.DeleteContext );
++        KeLowerIrql( old );
++    }
++}
++
++static void WINAPI ex_timer_dpc( KDPC *dpc, void *context, void *arg1, void *arg2 )
++{
++    PEX_TIMER timer = context;
++    BOOL destroy;
++
++    /* Wait for the signal and the callback reference to be published. A
++     * rearm may already have queued another DPC on behalf of this timer. */
++    EnterCriticalSection( &sync_cs );
++    if (timer->pending == dpc) timer->pending = NULL;
++    LeaveCriticalSection( &sync_cs );
++    if (dpc != &timer->dpc) HeapFree( GetProcessHeap(), 0, dpc );
++    timer->callback( timer, timer->context );
++    EnterCriticalSection( &sync_cs );
++    if (!--timer->callbacks && timer->waiting) WakeConditionVariable( &timer->drained );
++    destroy = detach_timer( timer );
++    LeaveCriticalSection( &sync_cs );
++    if (destroy) destroy_timer( timer );
++}
++
++/* Reuse the embedded DPC in the common case. A new ExSetTimer must not
++ * lose its callback or jump over an intervening DPC if an earlier set's
++ * callback is still queued. Each such expiration needs its own queue slot. */
++static BOOL queue_ex_timer_dpc( PEX_TIMER timer )
++{
++    KDPC *dpc = &timer->dpc;
++
++    if (timer->callbacks)
++    {
++        if (!(dpc = HeapAlloc( GetProcessHeap(), 0, sizeof(*dpc) ))) return FALSE;
++        KeInitializeDpc( dpc, ex_timer_dpc, timer );
++    }
++    if (!KeInsertQueueDpc( dpc, NULL, NULL ))
++    {
++        if (dpc != &timer->dpc) HeapFree( GetProcessHeap(), 0, dpc );
++        return FALSE;
++    }
++    timer->pending = dpc;
++    ++timer->callbacks;
++    return TRUE;
++}
++
++static void CALLBACK expire_ex_timer( TP_CALLBACK_INSTANCE *instance, void *context, TP_TIMER *pool )
++{
++    PEX_TIMER timer = context;
++    LARGE_INTEGER now, due;
++    BOOL publish, destroy = FALSE;
++
++    EnterCriticalSection( &sync_cs );
++    if (!wine_rb_get( &ex_timers, timer ) || timer->pool != pool || !timer->armed) goto done;
++
++    /* A stale callback from an earlier set cannot consume a later deadline.
++     * Wine's performance counter, like relative NT times, uses 100 ns units. */
++    if (timer->absolute) NtQuerySystemTime( &now );
++    else NtQueryPerformanceCounter( &now, NULL );
++    if ((ULONGLONG)now.QuadPart < timer->deadline) goto done;
++
++    /* Do not publish a signal without its promised callback. Skip missed
++     * periods while a tick of this same setting is queued, but never drop a
++     * new one-shot or the last expiration requested by a non-cancelling delete. */
++    publish = !timer->pending || timer->deleted;
++    if (publish && timer->callback && !queue_ex_timer_dpc( timer ))
++    {
++        due.QuadPart = -(LONGLONG)KeQueryTimeIncrement();
++        SetThreadpoolTimer( pool, (FILETIME *)&due, 0, 0 );
++        goto done;
++    }
++    if ((timer->armed = timer->period && !timer->deleted))
++    {
++        /* Use relative one-shots: the pool's period is in whole milliseconds.
++         * Skip missed ticks rather than delivering a burst after a stall. */
++        if (timer->absolute)
++        {
++            timer->absolute = FALSE;
++            NtQueryPerformanceCounter( &now, NULL );
++            timer->deadline = now.QuadPart;
++        }
++        timer->deadline += timer->period;
++        if (timer->deadline <= (ULONGLONG)now.QuadPart) timer->deadline = now.QuadPart + timer->period;
++        due.QuadPart = now.QuadPart - timer->deadline;
++        SetThreadpoolTimer( pool, (FILETIME *)&due, 0, 0 );
++    }
++    if (publish) SetEvent( timer->header.WaitListHead.Blink );
++    destroy = detach_timer( timer );
++done:
++    LeaveCriticalSection( &sync_cs );
++    if (destroy) destroy_timer( timer );
++}
++
++PEX_TIMER WINAPI ExAllocateTimer( PEXT_CALLBACK callback, void *context, ULONG attributes )
++{
++    PEX_TIMER timer;
++    HANDLE event;
++
++    /* No power-management or high-resolution guarantees in a Wine host. */
++    if (attributes & ~EX_TIMER_NOTIFICATION) return NULL;
++    if (!(timer = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*timer) ))) return NULL;
++    if (!(event = CreateEventW( NULL, !!(attributes & EX_TIMER_NOTIFICATION), FALSE, NULL )) ||
++        !(timer->pool = CreateThreadpoolTimer( expire_ex_timer, timer, NULL )))
++    {
++        if (event) CloseHandle( event );
++        HeapFree( GetProcessHeap(), 0, timer );
++        return NULL;
++    }
++    timer->header.Type = TYPE_EX_TIMER;
++    timer->header.WaitListHead.Blink = event;
++    timer->callback = callback;
++    timer->context = context;
++    KeInitializeDpc( &timer->dpc, ex_timer_dpc, timer );
++    EnterCriticalSection( &sync_cs );
++    wine_rb_put( &ex_timers, timer, &timer->entry );
++    LeaveCriticalSection( &sync_cs );
++    return timer;
++}
++
++BOOLEAN WINAPI ExSetTimer( PEX_TIMER timer, LONGLONG due, LONGLONG period, PEXT_SET_PARAMETERS params )
++{
++    BOOLEAN pending = FALSE;
++    LARGE_INTEGER now;
++
++    if (period < 0 || period > MAXLONG || (params && (params->Version || params->Reserved || params->NoWakeTolerance)))
++        return FALSE;
++    EnterCriticalSection( &sync_cs );
++    if (wine_rb_get( &ex_timers, timer ) && !timer->deleted)
++    {
++        pending = timer->armed;
++        timer->pending = NULL; /* queued callbacks from earlier settings remain live */
++        timer->armed = TRUE;
++        timer->period = period ? max( period, KeQueryTimeIncrement() ) : 0;
++        timer->absolute = due >= 0;
++        if (timer->absolute) timer->deadline = due;
++        else
++        {
++            NtQueryPerformanceCounter( &now, NULL );
++            timer->deadline = (ULONGLONG)now.QuadPart - due;
++        }
++        ResetEvent( timer->header.WaitListHead.Blink );
++        SetThreadpoolTimer( timer->pool, (FILETIME *)&due, 0, 0 );
++    }
++    LeaveCriticalSection( &sync_cs );
++    return pending;
++}
++
++static BOOLEAN cancel_ex_timer( PEX_TIMER timer )
++{
++    if (!timer->armed) return FALSE;
++    timer->armed = FALSE;
++    SetThreadpoolTimer( timer->pool, NULL, 0, 0 );
++    return TRUE;
++}
++
++BOOLEAN WINAPI ExCancelTimer( PEX_TIMER timer, PEXT_CANCEL_PARAMETERS params )
++{
++    BOOLEAN cancelled = FALSE;
++
++    EnterCriticalSection( &sync_cs );
++    if (!params && wine_rb_get( &ex_timers, timer ) && !timer->deleted) cancelled = cancel_ex_timer( timer );
++    LeaveCriticalSection( &sync_cs );
++    return cancelled;
++}
++
++BOOLEAN WINAPI ExDeleteTimer( PEX_TIMER timer, BOOLEAN cancel, BOOLEAN wait, PEXT_DELETE_PARAMETERS params )
++{
++    BOOLEAN cancelled = FALSE;
++    BOOL destroy = FALSE;
++
++    if ((wait && (!cancel || KeGetCurrentIrql() > APC_LEVEL)) || (params && (params->Version || params->Reserved)))
++        return FALSE;
++    EnterCriticalSection( &sync_cs );
++    if (wine_rb_get( &ex_timers, timer ) && !timer->deleted)
++    {
++        timer->deleted = TRUE;
++        if (params) timer->cleanup = *params;
++        if (cancel) cancelled = cancel_ex_timer( timer );
++        /* With no cancellation, allow one last expiration, even if periodic.
++         * A synchronous deleter owns destruction until the last DPC returns. */
++        if (wait)
++        {
++            timer->waiting = TRUE;
++            while (timer->callbacks) SleepConditionVariableCS( &timer->drained, &sync_cs, INFINITE );
++            timer->waiting = FALSE;
++        }
++        destroy = detach_timer( timer );
++    }
++    LeaveCriticalSection( &sync_cs );
++    if (destroy) destroy_timer( timer );
++    return cancelled;
++}
++
+ static void CALLBACK ke_timer_complete_proc(PTP_CALLBACK_INSTANCE instance, void *timer_, PTP_TIMER tp_timer)
+ {
+     KTIMER *timer = timer_;
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index 06df527..dcbe141 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1379,6 +1379,43 @@ typedef struct _KTIMER {
+     LONG Period;
+ } KTIMER, *PKTIMER;
+ 
++#define EX_TIMER_HIGH_RESOLUTION 0x00000004
++#define EX_TIMER_NO_WAKE         0x00000008
++#define EX_TIMER_NOTIFICATION    0x80000000
++#define EX_TIMER_UNLIMITED_TOLERANCE ((LONGLONG)-1)
++
++typedef struct _EX_TIMER *PEX_TIMER;
++typedef void (NTAPI EXT_CALLBACK)(PEX_TIMER,void *);
++typedef EXT_CALLBACK *PEXT_CALLBACK;
++typedef void (NTAPI EXT_DELETE_CALLBACK)(void *);
++typedef EXT_DELETE_CALLBACK *PEXT_DELETE_CALLBACK;
++typedef void *PEXT_CANCEL_PARAMETERS;
++
++typedef struct _EXT_SET_PARAMETERS_V0
++{
++    ULONG Version;
++    ULONG Reserved;
++    LONGLONG NoWakeTolerance;
++} EXT_SET_PARAMETERS, *PEXT_SET_PARAMETERS;
++
++typedef struct _EXT_DELETE_PARAMETERS
++{
++    ULONG Version;
++    ULONG Reserved;
++    PEXT_DELETE_CALLBACK DeleteCallback;
++    void *DeleteContext;
++} EXT_DELETE_PARAMETERS, *PEXT_DELETE_PARAMETERS;
++
++static inline void ExInitializeSetTimerParameters( EXT_SET_PARAMETERS *params )
++{
++    RtlZeroMemory( params, sizeof(*params) );
++}
++
++static inline void ExInitializeDeleteTimerParameters( EXT_DELETE_PARAMETERS *params )
++{
++    RtlZeroMemory( params, sizeof(*params) );
++}
++
+ typedef struct _KSYSTEM_TIME {
+     ULONG LowPart;
+     LONG High1Time;
+@@ -1908,9 +1945,12 @@ void      WINAPI ExFreePoolWithTag(PVOID,ULONG);
+ PVOID     WINAPI ExAllocatePoolWithTag(POOL_TYPE,SIZE_T,ULONG) __WINE_ALLOC_SIZE(2) __WINE_DEALLOC(ExFreePoolWithTag) __WINE_MALLOC;
+ PVOID     WINAPI ExAllocatePoolWithTagPriority(POOL_TYPE,SIZE_T,ULONG,EX_POOL_PRIORITY) __WINE_ALLOC_SIZE(2) __WINE_DEALLOC(ExFreePoolWithTag) __WINE_MALLOC;
+ PVOID     WINAPI ExAllocatePoolWithQuotaTag(POOL_TYPE,SIZE_T,ULONG) __WINE_ALLOC_SIZE(2) __WINE_DEALLOC(ExFreePoolWithTag) __WINE_MALLOC;
++PEX_TIMER WINAPI ExAllocateTimer(PEXT_CALLBACK,void*,ULONG);
++BOOLEAN   WINAPI ExCancelTimer(PEX_TIMER,PEXT_CANCEL_PARAMETERS);
+ void      WINAPI ExDeleteNPagedLookasideList(PNPAGED_LOOKASIDE_LIST);
+ void      WINAPI ExDeletePagedLookasideList(PPAGED_LOOKASIDE_LIST);
+ NTSTATUS  WINAPI ExDeleteResourceLite(ERESOURCE*);
++BOOLEAN   WINAPI ExDeleteTimer(PEX_TIMER,BOOLEAN,BOOLEAN,PEXT_DELETE_PARAMETERS);
+ ULONG     WINAPI ExGetExclusiveWaiterCount(ERESOURCE*);
+ KPROCESSOR_MODE WINAPI ExGetPreviousMode(void);
+ ULONG     WINAPI ExGetSharedWaiterCount(ERESOURCE*);
+@@ -1928,6 +1968,7 @@ void      WINAPI ExQueryTimerResolution(ULONG*,ULONG*,ULONG*);
+ void    FASTCALL ExReleaseFastMutex(FAST_MUTEX*);
+ void    FASTCALL ExReleaseFastMutexUnsafe(PFAST_MUTEX);
+ void      WINAPI ExReleaseResourceForThreadLite(ERESOURCE*,ERESOURCE_THREAD);
++BOOLEAN   WINAPI ExSetTimer(PEX_TIMER,LONGLONG,LONGLONG,PEXT_SET_PARAMETERS);
+ ULONG     WINAPI ExSetTimerResolution(ULONG,BOOLEAN);
+ BOOLEAN FASTCALL ExTryToAcquireFastMutex(FAST_MUTEX*);
+ void      WINAPI ExUnregisterCallback(void*);

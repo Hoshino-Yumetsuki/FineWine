@@ -1,0 +1,206 @@
+Subject: [PATCH] ntoskrnl, ntdll, server: keep elapsed and awake clocks distinct
+
+FineWine standalone Wine. KeQueryInterruptTime used the low 32 bits of
+millisecond ticks as a 100 ns result. Read the 64-bit interrupt clock and
+expose Wine's actual timer intervals. On macOS compare the existing Mach
+continuous sample with awake uptime, publishing the sleep bias with the
+clock. Read a consistent pair in RtlQueryUnbiasedInterruptTime, shared
+by driver and user callers. Rebuild the server and both PE libraries.
+
+Test: tests/runtime/driver-scheduler.c, Wine kernel32 and ntdll time tests.
+https://learn.microsoft.com/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryinterrupttime
+https://learn.microsoft.com/windows-hardware/drivers/ddi/wdm/nf-wdm-kequeryunbiasedinterrupttime
+https://learn.microsoft.com/windows-hardware/drivers/ddi/wdm/nf-wdm-exquerytimerresolution
+https://developer.apple.com/documentation/kernel/1646199-mach_continuous_time
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -4375,12 +4375,23 @@
+  */
+ ULONGLONG WINAPI KeQueryInterruptTime( void )
+ {
+-    LARGE_INTEGER totaltime;
++    ULONGLONG time;
++    QueryInterruptTime( &time );
++    return time;
++}
+ 
+-    KeQueryTickCount(&totaltime);
+-    return totaltime.QuadPart;
++ULONGLONG WINAPI KeQueryUnbiasedInterruptTime(void)
++{
++    ULONGLONG time;
++    RtlQueryUnbiasedInterruptTime( &time );
++    return time;
+ }
+ 
++void WINAPI ExQueryTimerResolution( ULONG *maximum, ULONG *minimum, ULONG *current )
++{
++    NtQueryTimerResolution( maximum, minimum, current );
++}
++
+ /***********************************************************************
+  *           KeQueryPriorityThread   (NTOSKRNL.EXE.@)
+  */
+@@ -4405,11 +4416,20 @@
+  */
+ void WINAPI KeQueryTickCount( LARGE_INTEGER *count )
+ {
+-    count->QuadPart = NtGetTickCount();
+-    /* update the global variable too */
+-    KeTickCount.LowPart   = count->u.LowPart;
+-    KeTickCount.High1Time = count->u.HighPart;
+-    KeTickCount.High2Time = count->u.HighPart;
++    static LONG publishing;
++
++    /* Only one thread may publish the split export. A concurrent reader
++     * still gets a fresh count without waiting for that writer. */
++    if (InterlockedCompareExchange( &publishing, 1, 0 ))
++    {
++        count->QuadPart = GetTickCount64();
++        return;
++    }
++    count->QuadPart = GetTickCount64();
++    WriteRelease( &KeTickCount.High2Time, count->u.HighPart );
++    WriteRelease( (LONG *)&KeTickCount.LowPart, count->u.LowPart );
++    WriteRelease( &KeTickCount.High1Time, count->u.HighPart );
++    WriteRelease( &publishing, 0 );
+ }
+ 
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -186,6 +186,7 @@
+ @ stdcall ExLocalTimeToSystemTime(ptr ptr) RtlLocalTimeToSystemTime
+ @ stdcall ExNotifyCallback(ptr ptr ptr)
+ @ stub ExQueryPoolBlockSize
++@ stdcall ExQueryTimerResolution(ptr ptr ptr)
+ @ stub ExQueueWorkItem
+ @ stub ExRaiseAccessViolation
+ @ stub ExRaiseDatatypeMisalignment
+@@ -622,13 +623,14 @@
+ @ stdcall KeQueryActiveProcessorCount(ptr)
+ @ stdcall KeQueryActiveGroupCount() GetActiveProcessorGroupCount
+ @ stdcall KeQueryGroupAffinity(long)
+-@ stdcall KeQueryInterruptTime()
++@ stdcall -ret64 KeQueryInterruptTime()
+ @ stdcall KeQueryPriorityThread(ptr)
+ @ stub KeQueryRuntimeThread
+ @ stdcall KeQuerySystemTime(ptr)
+ @ stdcall KeQuerySystemTimePrecise(ptr) KeQuerySystemTime
+ @ stdcall KeQueryTickCount(ptr)
+ @ stdcall KeQueryTimeIncrement()
++@ stdcall -ret64 KeQueryUnbiasedInterruptTime()
+ @ stdcall KeQueryMaximumGroupCount() GetMaximumProcessorGroupCount
+ @ stdcall KeQueryMaximumProcessorCountEx(long)
+ @ stdcall KeQueryMaximumProcessorCount()
+diff --git a/dlls/ntoskrnl.exe/Makefile.in b/dlls/ntoskrnl.exe/Makefile.in
+--- a/dlls/ntoskrnl.exe/Makefile.in
++++ b/dlls/ntoskrnl.exe/Makefile.in
+@@ -1,6 +1,6 @@
+ MODULE    = ntoskrnl.exe
+ IMPORTLIB = ntoskrnl
+-IMPORTS   = advapi32 hal msvcrt
++IMPORTS   = advapi32 hal msvcrt kernelbase
+ DELAYIMPORTS = rpcrt4 setupapi
+ PARENTSRC = ../ntdll
+ 
+diff --git a/dlls/ntdll/time.c b/dlls/ntdll/time.c
+--- a/dlls/ntdll/time.c
++++ b/dlls/ntdll/time.c
+@@ -461,7 +461,10 @@
+  */
+ BOOL WINAPI RtlQueryUnbiasedInterruptTime(ULONGLONG *time)
+ {
++    const volatile LONG *sequence = (const volatile LONG *)&user_shared_data->TimeUpdateLock;
++    ULONGLONG bias;
+     ULONG high, low;
++    LONG before;
+ 
+     if (!time)
+     {
+@@ -469,13 +472,17 @@
+         return FALSE;
+     }
+ 
+-    do
++    for (;;)
+     {
+-        high = user_shared_data->InterruptTime.High1Time;
+-        low = user_shared_data->InterruptTime.LowPart;
++        before = ReadAcquire( sequence );
++        if (before & 1) continue;
++        high = ReadAcquire( &user_shared_data->InterruptTime.High1Time );
++        low = ReadAcquire( (const volatile LONG *)&user_shared_data->InterruptTime.LowPart );
++        if (high != user_shared_data->InterruptTime.High2Time) continue;
++        bias = user_shared_data->InterruptTimeBias;
++        MemoryBarrier();
++        if (before == ReadNoFence( sequence )) break;
+     }
+-    while (high != user_shared_data->InterruptTime.High2Time);
+-    /* FIXME: should probably subtract InterruptTimeBias */
+-    *time = (ULONGLONG)high << 32 | low;
++    *time = (((ULONGLONG)high << 32) | low) - bias;
+     return TRUE;
+ }
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1922,6 +1922,7 @@
+ BOOLEAN   WINAPI ExIsResourceAcquiredExclusiveLite(ERESOURCE*);
+ ULONG     WINAPI ExIsResourceAcquiredSharedLite(ERESOURCE*);
+ void *    WINAPI ExRegisterCallback(PCALLBACK_OBJECT,PCALLBACK_FUNCTION,void*);
++void      WINAPI ExQueryTimerResolution(ULONG*,ULONG*,ULONG*);
+ void    FASTCALL ExReleaseFastMutex(FAST_MUTEX*);
+ void    FASTCALL ExReleaseFastMutexUnsafe(PFAST_MUTEX);
+ void      WINAPI ExReleaseResourceForThreadLite(ERESOURCE*,ERESOURCE_THREAD);
+@@ -2046,6 +2047,8 @@
+ KAFFINITY WINAPI KeQueryActiveProcessors(void);
+ KAFFINITY WINAPI KeQueryGroupAffinity(USHORT);
+ void      WINAPI KeQuerySystemTime(LARGE_INTEGER*);
++ULONGLONG WINAPI KeQueryInterruptTime(void);
++ULONGLONG WINAPI KeQueryUnbiasedInterruptTime(void);
+ void      WINAPI KeQuerySystemTimePrecise(LARGE_INTEGER*);
+ void      WINAPI KeQueryTickCount(LARGE_INTEGER*);
+ ULONG     WINAPI KeQueryTimeIncrement(void);
+diff --git a/server/fd.c b/server/fd.c
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -313,6 +313,14 @@
+ static void set_user_shared_data_time(void)
+ {
+     timeout_t tick_count = monotonic_time / 10000;
++#ifdef __APPLE__
++    /* monotonic_time comes from mach_continuous_time (includes sleep).
++     * Sampling uptime second gives a lower bound on total sleep. Keep the
++     * largest observed bound, not the scheduling delay between samples. */
++    timeout_t awake = clock_gettime_nsec_np( CLOCK_UPTIME_RAW ) / 100;
++    timeout_t bias = monotonic_time - awake;
++    int update_bias = bias > (timeout_t)user_shared_data->InterruptTimeBias;
++#endif
+     static timeout_t last_timezone_update, last_timezone_bias = 65535, adjusted_timezone_bias;
+     static int current_year = -1;
+     timeout_t timezone_bias;
+@@ -351,9 +359,20 @@
+     atomic_store_ulong(&user_shared_data->SystemTime.LowPart, current_time);
+     atomic_store_long(&user_shared_data->SystemTime.High1Time, current_time >> 32);
+ 
++#ifdef __APPLE__
++    /* Don't let readers combine pre-sleep time with post-sleep bias. */
++    if (update_bias)
++    {
++        __atomic_add_fetch( &user_shared_data->TimeUpdateLock, 1, __ATOMIC_SEQ_CST );
++        user_shared_data->InterruptTimeBias = bias;
++    }
++#endif
+     atomic_store_long(&user_shared_data->InterruptTime.High2Time, monotonic_time >> 32);
+     atomic_store_ulong(&user_shared_data->InterruptTime.LowPart, monotonic_time);
+     atomic_store_long(&user_shared_data->InterruptTime.High1Time, monotonic_time >> 32);
++#ifdef __APPLE__
++    if (update_bias) __atomic_add_fetch( &user_shared_data->TimeUpdateLock, 1, __ATOMIC_RELEASE );
++#endif
+ 
+     atomic_store_long(&user_shared_data->TickCount.High2Time, tick_count >> 32);
+     atomic_store_ulong(&user_shared_data->TickCount.LowPart, tick_count);

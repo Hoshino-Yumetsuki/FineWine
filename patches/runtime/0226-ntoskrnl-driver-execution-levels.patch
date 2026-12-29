@@ -1,0 +1,444 @@
+Subject: [PATCH] ntoskrnl, hal: preserve per-thread driver execution levels
+
+FineWine standalone Wine. Use the servicing thread for logical IRQL, not
+an IRP's originating KTHREAD. HAL and kernel callers share one state.
+Raise around fast mutexes, spin locks, queued and timer DPCs and processor
+broadcasts, restoring the original level even on a reused pool thread.
+These are driver execution semantics, not hardware interrupt masking or
+privileged CPU register access. Rebuild hal and ntoskrnl together.
+
+The WDK documents KfRaiseIrql as returning the previous level. See
+https://learn.microsoft.com/windows-hardware/drivers/kernel/managing-hardware-priorities
+https://learn.microsoft.com/windows-hardware/drivers/ddi/wdm/nf-wdm-keareallapcsdisabled
+https://github.com/microsoft/wdkmetadata/blob/main/generation/WDK/RecompiledIdlHeaders/km/wdm.h
+
+Test: tests/runtime/driver-scheduler.c via driver-checks.sh (nested levels,
+APC state, thread-local restoration, DPCs, timers, single/group broadcasts).
+---
+diff --git a/dlls/hal/hal.c b/dlls/hal/hal.c
+--- a/dlls/hal/hal.c
++++ b/dlls/hal/hal.c
+@@ -62,13 +62,17 @@
+ DEFINE_FASTCALL1_WRAPPER( ExAcquireFastMutex )
+ void FASTCALL ExAcquireFastMutex( FAST_MUTEX *mutex )
+ {
++    KIRQL old = KfRaiseIrql( APC_LEVEL );
+     call_fastcall_func1( ExAcquireFastMutexUnsafe, mutex );
++    mutex->OldIrql = old;
+ }
+ 
+ DEFINE_FASTCALL1_WRAPPER( ExReleaseFastMutex )
+ void FASTCALL ExReleaseFastMutex( FAST_MUTEX *mutex )
+ {
++    KIRQL old = mutex->OldIrql;
+     call_fastcall_func1( ExReleaseFastMutexUnsafe, mutex );
++    KeLowerIrql( old );
+ }
+ 
+ DEFINE_FASTCALL1_WRAPPER( ExTryToAcquireFastMutex )
+@@ -76,7 +80,9 @@
+ {
+     TRACE("mutex %p.\n", mutex);
+ 
+-    return (InterlockedCompareExchange( &mutex->Count, 0, 1 ) == 1);
++    if (InterlockedCompareExchange( &mutex->Count, 0, FM_LOCK_BIT ) != FM_LOCK_BIT) return FALSE;
++    mutex->OldIrql = KfRaiseIrql( APC_LEVEL );
++    return TRUE;
+ }
+ 
+ DEFINE_FASTCALL1_WRAPPER( KfAcquireSpinLock )
+@@ -90,8 +96,8 @@
+ void WINAPI KeAcquireSpinLock( KSPIN_LOCK *lock, KIRQL *irql )
+ {
+     TRACE("lock %p, irql %p.\n", lock, irql);
++    *irql = KfRaiseIrql( DISPATCH_LEVEL );
+     KeAcquireSpinLockAtDpcLevel( lock );
+-    *irql = 0;
+ }
+ 
+ DEFINE_FASTCALL_WRAPPER( KfReleaseSpinLock, 8 )
+@@ -104,11 +110,13 @@
+ {
+     TRACE("lock %p, irql %u.\n", lock, irql);
+     KeReleaseSpinLockFromDpcLevel( lock );
++    KeLowerIrql( irql );
+ }
+ 
+ DEFINE_FASTCALL_WRAPPER( KeAcquireInStackQueuedSpinLock, 8 )
+ void FASTCALL KeAcquireInStackQueuedSpinLock( KSPIN_LOCK *lock, KLOCK_QUEUE_HANDLE *queue )
+ {
++    queue->OldIrql = KfRaiseIrql( DISPATCH_LEVEL );
+     call_fastcall_func2( KeAcquireInStackQueuedSpinLockAtDpcLevel, lock, queue );
+ }
+ 
+@@ -116,6 +124,7 @@
+ void FASTCALL KeReleaseInStackQueuedSpinLock( KLOCK_QUEUE_HANDLE *queue )
+ {
+     call_fastcall_func1( KeReleaseInStackQueuedSpinLockFromDpcLevel, queue );
++    KeLowerIrql( queue->OldIrql );
+ }
+ #endif /* __i386__ */
+ 
+@@ -124,23 +133,9 @@
+ DEFINE_FASTCALL1_WRAPPER( KfLowerIrql )
+ VOID FASTCALL KfLowerIrql(KIRQL NewIrql)
+ {
+-    FIXME( "(%u) stub!\n", NewIrql );
++    KeLowerIrql( NewIrql );
+ }
+ 
+-DEFINE_FASTCALL1_WRAPPER( KfRaiseIrql )
+-KIRQL FASTCALL KfRaiseIrql(KIRQL NewIrql)
+-{
+-    FIXME( "(%u) stub!\n", NewIrql );
+-
+-    return 0;
+-}
+-
+-KIRQL WINAPI KeGetCurrentIrql(VOID)
+-{
+-    FIXME( " stub!\n");
+-    return 0;
+-}
+-
+ UCHAR WINAPI READ_PORT_UCHAR(UCHAR *port)
+ {
+     FIXME("(%p) stub!\n", port);
+diff --git a/dlls/hal/hal.spec b/dlls/hal/hal.spec
+--- a/dlls/hal/hal.spec
++++ b/dlls/hal/hal.spec
+@@ -15,7 +15,7 @@
+ @ stub KeTryToAcquireQueuedSpinLockRaiseToSynch
+ @ stdcall -fastcall -arch=i386 KfAcquireSpinLock(ptr)
+ @ stdcall -fastcall -arch=arm,arm64,i386 KfLowerIrql(long)
+-@ stdcall -fastcall -arch=arm,arm64,i386 KfRaiseIrql(long)
++@ stdcall -fastcall -arch=arm,arm64,i386 KfRaiseIrql(long) ntoskrnl.exe.KfRaiseIrql
+ @ stdcall -fastcall -arch=i386 KfReleaseSpinLock(ptr long)
+ @ stub HalAcquireDisplayOwnership
+ @ stub HalAdjustResourceList
+@@ -70,7 +70,7 @@
+ @ stub KdComPortInUse
+ @ stdcall -arch=i386 KeAcquireSpinLock(ptr ptr)
+ @ stub KeFlushWriteBuffer
+-@ stdcall -arch=arm,arm64,i386 KeGetCurrentIrql()
++@ stdcall -arch=arm,arm64,i386 KeGetCurrentIrql() ntoskrnl.exe.KeGetCurrentIrql
+ @ stdcall -arch=x86_64 KeLowerIrql(long) ntoskrnl.exe.KeLowerIrql
+ @ stdcall -ret64 KeQueryPerformanceCounter(ptr)
+ @ stub KeRaiseIrql
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -65,6 +65,7 @@
+ static TP_CALLBACK_ENVIRON dpc_call_tpe;
+ DECLARE_CRITICAL_SECTION(dpc_call_cs);
+ static DWORD dpc_call_tls_index;
++static DWORD irql_tls;
+ 
+ static TP_POOL *ipi_pool;
+ static DWORD ipi_tls;
+@@ -4278,6 +4279,7 @@
+     {
+         KDPC *dpc = CONTAINING_RECORD( dpc_head.Next, KDPC, DpcListEntry );
+         PKDEFERRED_ROUTINE routine = dpc->DeferredRoutine;
++        KIRQL old;
+         void *ctx = dpc->DeferredContext, *arg1 = dpc->SystemArgument1, *arg2 = dpc->SystemArgument2;
+ 
+         remove_dpc( &dpc_head, dpc );
+@@ -4287,7 +4289,9 @@
+             continue;
+         }
+         LeaveCriticalSection( &dpc_queue_cs );
++        old = KfRaiseIrql( DISPATCH_LEVEL );
+         routine( dpc, ctx, arg1, arg2 );
++        KeLowerIrql( old );
+         EnterCriticalSection( &dpc_queue_cs );
+     }
+     dpc_worker_id = 0;
+@@ -5702,7 +5706,7 @@
+  */
+ BOOLEAN WINAPI KeAreAllApcsDisabled(void)
+ {
+-    return !!KeGetCurrentThread()->guarded_region;
++    return KeGetCurrentIrql() >= APC_LEVEL || KeGetCurrentThread()->guarded_region;
+ }
+ 
+ /***********************************************************************
+@@ -6720,16 +6724,18 @@
+     ULONG_PTR context;
+     ULONG source;
+     LONG next;
+-    RTL_BARRIER barrier;
++    RTL_BARRIER *barrier;
+ };
+ 
+ static ULONG_PTR run_ipi( struct ipi_call *call, ULONG cpu )
+ {
+     ULONG_PTR result;
++    KIRQL old = KfRaiseIrql( IPI_LEVEL );
+ 
+     TlsSetValue( ipi_tls, UlongToPtr( cpu + 1 ) );
+-    RtlBarrier( &call->barrier, 0 );
++    if (call->barrier) RtlBarrier( call->barrier, 0 );
+     result = call->routine( call->context );
++    KeLowerIrql( old );
+     TlsSetValue( ipi_tls, NULL );
+     return result;
+ }
+@@ -6747,6 +6753,7 @@
+ {
+     ULONG count = KeQueryActiveProcessorCountEx( 0 ), i;
+     struct ipi_call call = { routine, context, KeGetCurrentProcessorNumber() };
++    RTL_BARRIER barrier;
+     TP_CALLBACK_ENVIRON env = {0};
+     ULONG_PTR result;
+     TP_WORK *work;
+@@ -6756,19 +6763,20 @@
+         ERR( "Cannot initiate processor broadcast.\n" );
+         return 0;
+     }
+-    if (count == 1) return routine( context );
++    if (count == 1) return run_ipi( &call, call.source );
+     EnterCriticalSection( &ipi_cs );
+     if (!ipi_pool && !(ipi_pool = CreateThreadpool( NULL ))) goto failed;
+     if (!SetThreadpoolThreadMinimum( ipi_pool, count - 1 )) goto failed;
+     env.Version = 1;
+     env.Pool = ipi_pool;
+     if (!(work = CreateThreadpoolWork( ipi_worker, &call, &env ))) goto failed;
+-    RtlInitBarrier( &call.barrier, count, -1 );
++    call.barrier = &barrier;
++    RtlInitBarrier( &barrier, count, -1 );
+     for (i = 1; i < count; ++i) SubmitThreadpoolWork( work );
+     result = run_ipi( &call, call.source );
+     WaitForThreadpoolWorkCallbacks( work, FALSE );
+     CloseThreadpoolWork( work );
+-    RtlDeleteBarrier( &call.barrier );
++    RtlDeleteBarrier( &barrier );
+     LeaveCriticalSection( &ipi_cs );
+     return result;
+ 
+@@ -6793,6 +6801,8 @@
+ {
+     struct generic_call_dpc_context *c = context;
+     GROUP_AFFINITY old, new;
++    KDPC dpc = {0};
++    KIRQL irql;
+ 
+     TRACE("instance %p, context %p.\n", instance, context);
+ 
+@@ -6802,7 +6812,10 @@
+     KeSetSystemGroupAffinityThread( &new, &old );
+ 
+     TlsSetValue(dpc_call_tls_index, context);
+-    c->routine((PKDPC)0xdeadbeef, c->context, c->cpu_count_barrier, c->reverse_barrier);
++    KeInitializeDpc( &dpc, c->routine, c->context );
++    irql = KfRaiseIrql( DISPATCH_LEVEL );
++    c->routine( &dpc, c->context, c->cpu_count_barrier, c->reverse_barrier );
++    KeLowerIrql( irql );
+     TlsSetValue(dpc_call_tls_index, NULL);
+     KeRevertToUserGroupAffinityThread( &old );
+ }
+@@ -6992,26 +7005,29 @@
+     return PsIsSystemThread((PETHREAD)KeGetCurrentThread()) ? KernelMode : UserMode;
+ }
+ 
+-#ifdef __x86_64__
+-
+-void WINAPI KfRaiseIrql(KIRQL new, KIRQL *old)
++/* The servicing thread may be impersonating an IRP's requestor. Its
++ * execution level belongs to the host thread, not that requestor. */
++KIRQL WINAPI KeGetCurrentIrql(void)
+ {
+-    FIXME("new %u old %p: stub.\n", new, old);
++    return PtrToUlong( TlsGetValue( irql_tls ) );
+ }
+ 
+-void WINAPI KeLowerIrql(KIRQL new)
++DEFINE_FASTCALL1_WRAPPER( KfRaiseIrql )
++KIRQL FASTCALL KfRaiseIrql( KIRQL level )
+ {
+-    FIXME("new %u: stub.\n", new);
++    KIRQL old = KeGetCurrentIrql();
++    if (level < old) ERR( "Cannot raise IRQL from %u to %u.\n", old, level );
++    else if (level != old) TlsSetValue( irql_tls, UlongToPtr( level ) );
++    return old;
+ }
+ 
+-KIRQL WINAPI KeGetCurrentIrql(void)
++void WINAPI KeLowerIrql( KIRQL level )
+ {
+-    FIXME("stub.\n");
+-    return 0;
++    KIRQL old = KeGetCurrentIrql();
++    if (level > old) ERR( "Cannot lower IRQL from %u to %u.\n", old, level );
++    else if (level != old) TlsSetValue( irql_tls, UlongToPtr( level ) );
+ }
+ 
+-#endif
+-
+ typedef void (WINAPI *PETW_CLASSIC_CALLBACK)(
+     const GUID *guid, UCHAR control_code, void *enable_context, void *callback_context);
+ 
+@@ -7053,6 +7069,7 @@
+     {
+     case DLL_PROCESS_ATTACH:
+         DisableThreadLibraryCalls( inst );
++        if ((irql_tls = TlsAlloc()) == TLS_OUT_OF_INDEXES) return FALSE;
+ #if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
+         handler = RtlAddVectoredExceptionHandler( TRUE, vectored_handler );
+ #endif
+@@ -7080,6 +7097,7 @@
+         if (release_work) CloseThreadpoolWork( release_work );
+         if (ipi_pool) CloseThreadpool( ipi_pool );
+         if (ipi_tls != TLS_OUT_OF_INDEXES) TlsFree( ipi_tls );
++        TlsFree( irql_tls );
+         if (driver_tls != TLS_OUT_OF_INDEXES) TlsFree( driver_tls );
+         HeapDestroy( ntoskrnl_heap );
+         RtlRemoveVectoredExceptionHandler( handler );
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -569,7 +569,7 @@
+ @ stub KeFindConfigurationNextEntry
+ @ stub KeFlushEntireTb
+ @ stdcall KeFlushQueuedDpcs()
+-@ stdcall -arch=x86_64 KeGetCurrentIrql()
++@ stdcall KeGetCurrentIrql()
+ @ stdcall KeGetCurrentProcessorNumber()
+ @ stdcall KeGetCurrentProcessorNumberEx(ptr)
+ @ stdcall KeGetCurrentThread()
+@@ -612,7 +612,7 @@
+ @ stub KeIsExecutingDpc
+ @ stdcall KeLeaveCriticalRegion()
+ @ stub KeLoaderBlock
+-@ stdcall -arch=x86_64 KeLowerIrql(long)
++@ stdcall KeLowerIrql(long)
+ @ stub KeNumberProcessors
+ @ stub KeProfileInterrupt
+ @ stub KeProfileInterruptWithSource
+@@ -693,7 +693,7 @@
+ @ stdcall KeWaitForMultipleObjects(long ptr long long long long ptr ptr)
+ @ stdcall KeWaitForMutexObject(ptr long long long ptr)
+ @ stdcall KeWaitForSingleObject(ptr long long long ptr)
+-@ stdcall -arch=x86_64 KfRaiseIrql(long ptr)
++@ stdcall -fastcall KfRaiseIrql(long)
+ @ stub KiBugCheckData
+ @ stub KiCoprocessorError
+ @ stub KiDeliverApc
+diff --git a/dlls/ntoskrnl.exe/sync.c b/dlls/ntoskrnl.exe/sync.c
+--- a/dlls/ntoskrnl.exe/sync.c
++++ b/dlls/ntoskrnl.exe/sync.c
+@@ -493,8 +493,10 @@
+ 
+     if (dpc && dpc->DeferredRoutine)
+     {
++        KIRQL old = KfRaiseIrql( DISPATCH_LEVEL );
+         TRACE("Calling dpc->DeferredRoutine %p, dpc->DeferredContext %p.\n", dpc->DeferredRoutine, dpc->DeferredContext);
+         dpc->DeferredRoutine(dpc, dpc->DeferredContext, dpc->SystemArgument1, dpc->SystemArgument2);
++        KeLowerIrql( old );
+     }
+     EnterCriticalSection( &sync_cs );
+     timer->Header.SignalState = TRUE;
+@@ -696,6 +698,7 @@
+ {
+     TRACE("lock %p, irql %u.\n", lock, irql);
+     KeReleaseSpinLockFromDpcLevel( lock );
++    KeLowerIrql( irql );
+ }
+ 
+ /***********************************************************************
+@@ -703,9 +706,10 @@
+  */
+ KIRQL WINAPI KeAcquireSpinLockRaiseToDpc( KSPIN_LOCK *lock )
+ {
++    KIRQL old = KfRaiseIrql( DISPATCH_LEVEL );
+     TRACE("lock %p.\n", lock);
+     KeAcquireSpinLockAtDpcLevel( lock );
+-    return 0;
++    return old;
+ }
+ 
+ /***********************************************************************
+@@ -714,6 +718,7 @@
+ void WINAPI KeAcquireInStackQueuedSpinLock( KSPIN_LOCK *lock, KLOCK_QUEUE_HANDLE *queue )
+ {
+     TRACE("lock %p, queue %p.\n", lock, queue);
++    queue->OldIrql = KfRaiseIrql( DISPATCH_LEVEL );
+     KeAcquireInStackQueuedSpinLockAtDpcLevel( lock, queue );
+ }
+ 
+@@ -724,6 +729,7 @@
+ {
+     TRACE("queue %p.\n", queue);
+     KeReleaseInStackQueuedSpinLockFromDpcLevel( queue );
++    KeLowerIrql( queue->OldIrql );
+ }
+ #endif
+ 
+@@ -911,13 +917,16 @@
+  */
+ void WINAPI ExAcquireFastMutex( FAST_MUTEX *mutex )
+ {
+-    /* FIXME: lower IRQL */
++    KIRQL old = KfRaiseIrql( APC_LEVEL );
+     ExAcquireFastMutexUnsafe( mutex );
++    mutex->OldIrql = old;
+ }
+ 
+ BOOLEAN WINAPI ExTryToAcquireFastMutex( FAST_MUTEX *mutex )
+ {
+-    return InterlockedCompareExchange( &mutex->Count, 0, FM_LOCK_BIT ) == FM_LOCK_BIT;
++    if (InterlockedCompareExchange( &mutex->Count, 0, FM_LOCK_BIT ) != FM_LOCK_BIT) return FALSE;
++    mutex->OldIrql = KfRaiseIrql( APC_LEVEL );
++    return TRUE;
+ }
+ 
+ /***********************************************************************
+@@ -925,8 +934,9 @@
+  */
+ void WINAPI ExReleaseFastMutex( FAST_MUTEX *mutex )
+ {
++    KIRQL old = mutex->OldIrql;
+     ExReleaseFastMutexUnsafe( mutex );
+-    /* FIXME: restore IRQL */
++    KeLowerIrql( old );
+ }
+ 
+ #endif /* __i386__ */
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -256,6 +256,15 @@
+ 
+ #define INVALID_PROCESSOR_INDEX 0xffffffff
+ 
++#define PASSIVE_LEVEL 0
++#define APC_LEVEL 1
++#define DISPATCH_LEVEL 2
++#ifdef __i386__
++#define IPI_LEVEL 29
++#else
++#define IPI_LEVEL 14
++#endif
++
+ typedef ULONG_PTR (WINAPI KIPI_BROADCAST_WORKER)(ULONG_PTR);
+ typedef KIPI_BROADCAST_WORKER *PKIPI_BROADCAST_WORKER;
+ 
+@@ -1989,10 +1998,18 @@
+ 
+ void    FASTCALL KeAcquireGuardedMutex(KGUARDED_MUTEX*);
+ void    FASTCALL KeAcquireGuardedMutexUnsafe(KGUARDED_MUTEX*);
++KIRQL     WINAPI KeGetCurrentIrql(void);
++KIRQL   FASTCALL KfRaiseIrql(KIRQL);
++void      WINAPI KeLowerIrql(KIRQL);
++void    FASTCALL KfLowerIrql(KIRQL);
+ void    FASTCALL KeAcquireInStackQueuedSpinLockAtDpcLevel(KSPIN_LOCK*,KLOCK_QUEUE_HANDLE*);
+ #ifdef __i386__
++void    FASTCALL KeAcquireInStackQueuedSpinLock(KSPIN_LOCK*,KLOCK_QUEUE_HANDLE*);
++void    FASTCALL KeReleaseInStackQueuedSpinLock(KLOCK_QUEUE_HANDLE*);
+ void      WINAPI KeAcquireSpinLock(KSPIN_LOCK*,KIRQL*);
+ #else
++void      WINAPI KeAcquireInStackQueuedSpinLock(KSPIN_LOCK*,KLOCK_QUEUE_HANDLE*);
++void      WINAPI KeReleaseInStackQueuedSpinLock(KLOCK_QUEUE_HANDLE*);
+ #define KeAcquireSpinLock( lock, irql ) *(irql) = KeAcquireSpinLockRaiseToDpc( lock )
+ KIRQL     WINAPI KeAcquireSpinLockRaiseToDpc(KSPIN_LOCK*);
+ #endif

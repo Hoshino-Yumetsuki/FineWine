@@ -1,0 +1,28 @@
+Subject: [PATCH] ntoskrnl: Set DO_DEVICE_INITIALIZING when creating devices.
+
+The I/O manager sets this bit on a new DEVICE_OBJECT. Without it, KMDF
+sees a control device as already initialized and rejects creation of its
+default I/O queue with STATUS_INVALID_DEVICE_STATE, even before the client
+calls WdfControlFinishInitializing.
+
+Set it before publishing the device in the common path for IoCreateDevice
+and IoCreateDeviceSecure. Keep the independent DO_EXCLUSIVE flag, security
+descriptor and open policy unchanged. No new DriverEntry or PnP sweep.
+
+Test with driver-pointer.c, driver-security.c and the optional public
+KMDF 1.15 client in tests/runtime/kmdf-checks.sh --queue-soak.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 07303ff..ca9b245 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -2575,6 +2575,7 @@ static NTSTATUS create_device( DRIVER_OBJECT *driver, ULONG ext_size, UNICODE_ST
+     device->Characteristics = characteristics;
+     device->DeviceExtension = wine_device + 1;
+     device->DeviceType      = type;
++    device->Flags           = DO_DEVICE_INITIALIZING;
+     device->StackSize       = 1;
+     device->DeviceObjectExtension = &wine_device->devobj_ext;
+     device->DeviceObjectExtension->DeviceObject = device;

@@ -1,0 +1,256 @@
+Subject: [PATCH] ntoskrnl: Size MDLs and describe partial I/O buffers.
+
+Implement MmSizeOfMdl and IoBuildPartialMdl in their existing export
+slots. Use pointer-sized PFNs on 64-bit targets. Account for the source
+byte offset, a zero length denoting the remainder, and the full capacity
+of large IoAllocateMdl descriptors despite the 16-bit MDL.Size field.
+
+Borrow a parent's existing mapping. A separately mapped partial MDL
+holds its own data-section reference until reuse, unmap or IoFreeMdl.
+As in 0199, Wine aliases virtual addresses; it does not pin physical
+pages or fabricate page frame numbers.
+
+Rebuild ntoskrnl.exe and its import libraries. Test with driver-mdl.c
+and mdl-view-lifetime.c via tests/runtime/driver-checks.sh.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index ca9b245..8c0eaf8 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -2044,15 +2044,52 @@ PVOID WINAPI IoAllocateErrorLogEntry( PVOID IoObject, UCHAR EntrySize )
+ /* Serialize publication and release of a mapping for a live MDL. */
+ DECLARE_CRITICAL_SECTION(mdl_mapping_cs);
+ 
++/* MDL.Size is only 16 bits. Keep the full capacity of larger IoAllocateMdl
++ * allocations after their PFN arrays, even when reused for a shorter range. */
++struct large_mdl
++{
++    struct list entry;
++    MDL *mdl;
++    SIZE_T size;
++};
++
++static struct list large_mdls = LIST_INIT( large_mdls );
++
++static struct large_mdl *find_large_mdl( MDL *mdl )
++{
++    struct large_mdl *large;
++
++    LIST_FOR_EACH_ENTRY( large, &large_mdls, struct large_mdl, entry )
++        if (large->mdl == mdl) return large;
++    return NULL;
++}
++
++static SIZE_T mdl_capacity( MDL *mdl )
++{
++    struct large_mdl *large = find_large_mdl( mdl );
++    return large ? large->size : (USHORT)mdl->Size;
++}
++
+ static BOOL release_mdl_mapping( MDL *mdl )
+ {
+-    const USHORT flags = MDL_MAPPED_TO_SYSTEM_VA | MDL_PAGES_LOCKED;
+     MEMORY_RANGE_ENTRY range = {0};
+ 
+-    if ((mdl->MdlFlags & flags) != flags || !mdl->ByteCount) return FALSE;
++    if (!(mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA) || !mdl->ByteCount) return FALSE;
++    if (!(mdl->MdlFlags & (MDL_PAGES_LOCKED | MDL_PARTIAL_HAS_BEEN_MAPPED))) return FALSE;
++    if (mdl->MdlFlags & MDL_PARENT_MAPPED_SYSTEM_VA) return FALSE;
+     return !NtSetInformationVirtualMemory( NtCurrentProcess(), VmWineMdlMappingInformation, 1, &range, mdl, 0 );
+ }
+ 
++/***********************************************************************
++ *           MmSizeOfMdl  (NTOSKRNL.EXE.@)
++ */
++SIZE_T WINAPI MmSizeOfMdl( void *base, SIZE_T length )
++{
++    /* Split off whole pages before rounding so a large length cannot wrap. */
++    SIZE_T pages = (length >> PAGE_SHIFT) + ADDRESS_AND_SIZE_TO_SPAN_PAGES( base, length & (PAGE_SIZE - 1) );
++    return sizeof(MDL) + pages * sizeof(PFN_NUMBER);
++}
++
+ /***********************************************************************
+  *           IoAllocateMdl  (NTOSKRNL.EXE.@)
+  */
+@@ -2066,12 +2103,21 @@ PMDL WINAPI IoAllocateMdl( PVOID va, ULONG length, BOOLEAN secondary, BOOLEAN ch
+     if (charge_quota)
+         FIXME("Charge quota is not yet supported\n");
+ 
+-    mdl_size = sizeof(MDL) + sizeof(PFN_NUMBER) * ADDRESS_AND_SIZE_TO_SPAN_PAGES(va, length);
+-    mdl = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, mdl_size );
+-    if (!mdl)
+-        return NULL;
++    mdl_size = MmSizeOfMdl( va, length );
++    mdl = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, mdl_size + (mdl_size > USHRT_MAX ? sizeof(struct large_mdl) : 0) );
++    if (!mdl) return NULL;
+ 
+     MmInitializeMdl( mdl, va, length );
++    if (mdl_size > USHRT_MAX)
++    {
++        struct large_mdl *large = (struct large_mdl *)((char *)mdl + mdl_size);
++
++        large->mdl = mdl;
++        large->size = mdl_size;
++        EnterCriticalSection( &mdl_mapping_cs );
++        list_add_tail( &large_mdls, &large->entry );
++        LeaveCriticalSection( &mdl_mapping_cs );
++    }
+ 
+     if (!irp) return mdl;
+ 
+@@ -2090,13 +2136,60 @@ PMDL WINAPI IoAllocateMdl( PVOID va, ULONG length, BOOLEAN secondary, BOOLEAN ch
+ }
+ 
+ 
++/***********************************************************************
++ *           IoBuildPartialMdl  (NTOSKRNL.EXE.@)
++ */
++void WINAPI IoBuildPartialMdl( MDL *source, MDL *target, void *va, ULONG length )
++{
++    ULONG_PTR start, offset;
++    SIZE_T skip, bytes;
++    USHORT flags;
++
++    EnterCriticalSection( &mdl_mapping_cs );
++    if (source == target || !(source->MdlFlags & (MDL_PAGES_LOCKED | MDL_PARTIAL |
++        MDL_SOURCE_IS_NONPAGED_POOL | MDL_MAPPED_TO_SYSTEM_VA))) goto invalid;
++    if (target->MdlFlags & MDL_PARTIAL_HAS_BEEN_MAPPED) goto invalid;
++
++    start = (ULONG_PTR)source->StartVa + source->ByteOffset;
++    if ((ULONG_PTR)va < start || (offset = (ULONG_PTR)va - start) >= source->ByteCount) goto invalid;
++    if (!length) length = source->ByteCount - offset;
++    if (length > source->ByteCount - offset || (ULONG_PTR)va + length - 1 < (ULONG_PTR)va) goto invalid;
++
++    skip = (((ULONG_PTR)PAGE_ALIGN( va ) - (ULONG_PTR)source->StartVa) >> PAGE_SHIFT) * sizeof(PFN_NUMBER);
++    bytes = MmSizeOfMdl( va, length );
++    if (bytes > mdl_capacity( target ) || skip + bytes > mdl_capacity( source )) goto invalid;
++
++    /* The partial MDL borrows the locked pages. Only a mapping made later
++     * by the partial MDL itself needs a separate section-view reference. */
++    flags = target->MdlFlags & (MDL_ALLOCATED_FIXED_SIZE | MDL_ALLOCATED_MUST_SUCCEED);
++    flags |= MDL_PARTIAL | (source->MdlFlags & (MDL_SOURCE_IS_NONPAGED_POOL | MDL_IO_SPACE | MDL_MAPPED_TO_SYSTEM_VA));
++    if (flags & MDL_MAPPED_TO_SYSTEM_VA) flags |= MDL_PARENT_MAPPED_SYSTEM_VA;
++    target->MdlFlags = flags;
++    target->Process = source->Process;
++    target->StartVa = PAGE_ALIGN( va );
++    target->ByteOffset = BYTE_OFFSET( va );
++    target->ByteCount = length;
++    target->MappedSystemVa = flags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL)
++                             ? (char *)source->MappedSystemVa + offset : NULL;
++    memcpy( target + 1, (char *)(source + 1) + skip, bytes - sizeof(MDL) );
++    LeaveCriticalSection( &mdl_mapping_cs );
++    return;
++
++invalid:
++    WARN( "Invalid partial MDL range or descriptor.\n" );
++    LeaveCriticalSection( &mdl_mapping_cs );
++}
++
+ /***********************************************************************
+  *           IoFreeMdl  (NTOSKRNL.EXE.@)
+  */
+ void WINAPI IoFreeMdl(PMDL mdl)
+ {
++    struct large_mdl *large;
++
+     TRACE("%p\n", mdl);
+     EnterCriticalSection( &mdl_mapping_cs );
++    if ((large = find_large_mdl( mdl ))) list_remove( &large->entry );
+     if (mdl) release_mdl_mapping( mdl );
+     HeapFree(GetProcessHeap(), 0, mdl);
+     LeaveCriticalSection( &mdl_mapping_cs );
+@@ -4762,7 +4855,7 @@ PVOID WINAPI MmMapLockedPages( MDL *mdl, KPROCESSOR_MODE mode )
+     else
+     {
+         addr = (char *)mdl->StartVa + mdl->ByteOffset;
+-        if ((mdl->MdlFlags & MDL_PAGES_LOCKED) && mdl->ByteCount)
++        if ((mdl->MdlFlags & (MDL_PAGES_LOCKED | MDL_PARTIAL)) && mdl->ByteCount)
+         {
+             MEMORY_RANGE_ENTRY range = {addr, mdl->ByteCount};
+ 
+@@ -4775,6 +4868,7 @@ PVOID WINAPI MmMapLockedPages( MDL *mdl, KPROCESSOR_MODE mode )
+             }
+         }
+         mdl->MdlFlags |= MDL_MAPPED_TO_SYSTEM_VA;
++        if (mdl->MdlFlags & MDL_PARTIAL) mdl->MdlFlags |= MDL_PARTIAL_HAS_BEEN_MAPPED;
+         mdl->MappedSystemVa = addr;
+     }
+ 
+@@ -4806,7 +4900,8 @@ void WINAPI MmUnmapLockedPages( void *base, MDL *mdl )
+ 
+     EnterCriticalSection( &mdl_mapping_cs );
+     release_mdl_mapping( mdl );
+-    mdl->MdlFlags &= ~MDL_MAPPED_TO_SYSTEM_VA;
++    mdl->MdlFlags &= ~(MDL_MAPPED_TO_SYSTEM_VA | MDL_PARTIAL_HAS_BEEN_MAPPED | MDL_PARENT_MAPPED_SYSTEM_VA);
++    if (mdl->MdlFlags & MDL_PARTIAL) mdl->MappedSystemVa = NULL;
+     LeaveCriticalSection( &mdl_mapping_cs );
+ }
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index ecf5890..27190a8 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -348,7 +348,7 @@
+ @ stub IoAttachDeviceToDeviceStackSafe
+ @ stdcall IoBuildAsynchronousFsdRequest(long ptr ptr long ptr ptr)
+ @ stdcall IoBuildDeviceIoControlRequest(long ptr ptr long ptr long long ptr ptr)
+-@ stub IoBuildPartialMdl
++@ stdcall IoBuildPartialMdl(ptr ptr ptr long)
+ @ stdcall IoBuildSynchronousFsdRequest(long ptr ptr long ptr ptr ptr)
+ @ stdcall IoCallDriver(ptr ptr)
+ @ stub IoCancelFileOpen
+@@ -781,7 +781,7 @@
+ @ stub MmSecureVirtualMemory
+ @ stub MmSetAddressRangeModified
+ @ stub MmSetBankedSection
+-@ stub MmSizeOfMdl
++@ stdcall MmSizeOfMdl(ptr long)
+ @ stub MmSystemRangeStart
+ @ stub MmTrimAllSystemPagableMemory
+ @ stdcall MmUnlockPagableImageSection(ptr)
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index dcbe141..ed85749 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1359,7 +1359,9 @@ typedef struct _MDL {
+ } MDL, *PMDL;
+ 
+ typedef MDL *PMDLX;
+-typedef ULONG PFN_NUMBER, *PPFN_NUMBER;
++typedef ULONG_PTR PFN_NUMBER, *PPFN_NUMBER;
++
++#define MmGetMdlPfnArray(mdl) ((PPFN_NUMBER)((mdl) + 1))
+ 
+ static inline void MmInitializeMdl(MDL *mdl, void *va, SIZE_T length)
+ {
+@@ -1994,6 +1996,7 @@ void      WINAPI IoDetachDevice(PDEVICE_OBJECT);
+ PDEVICE_OBJECT WINAPI IoAttachDeviceToDeviceStack(PDEVICE_OBJECT,PDEVICE_OBJECT);
+ PIRP      WINAPI IoBuildAsynchronousFsdRequest(ULONG,DEVICE_OBJECT*,void*,ULONG,LARGE_INTEGER*,IO_STATUS_BLOCK*);
+ PIRP      WINAPI IoBuildDeviceIoControlRequest(ULONG,DEVICE_OBJECT*,PVOID,ULONG,PVOID,ULONG,BOOLEAN,PKEVENT,IO_STATUS_BLOCK*);
++void      WINAPI IoBuildPartialMdl(MDL*,MDL*,void*,ULONG);
+ PIRP      WINAPI IoBuildSynchronousFsdRequest(ULONG,DEVICE_OBJECT*,PVOID,ULONG,PLARGE_INTEGER,PKEVENT,IO_STATUS_BLOCK*);
+ NTSTATUS  WINAPI IoCallDriver(DEVICE_OBJECT*,IRP*);
+ BOOLEAN   WINAPI IoCancelIrp(IRP*);
+@@ -2136,6 +2139,7 @@ PVOID     WINAPI MmMapLockedPages(MDL*,KPROCESSOR_MODE);
+ PVOID     WINAPI MmMapLockedPagesSpecifyCache(PMDLX,KPROCESSOR_MODE,MEMORY_CACHING_TYPE,PVOID,ULONG,MM_PAGE_PRIORITY);
+ MM_SYSTEMSIZE WINAPI MmQuerySystemSize(void);
+ void      WINAPI MmProbeAndLockPages(PMDLX, KPROCESSOR_MODE, LOCK_OPERATION);
++SIZE_T    WINAPI MmSizeOfMdl(void*,SIZE_T);
+ void      WINAPI MmUnmapLockedPages(void*, PMDL);
+ void      WINAPI MmUnlockPages(PMDLX);
+ 
+@@ -2302,6 +2306,12 @@ static FORCEINLINE void WINAPI KeInitializeSpinLock( KSPIN_LOCK *lock )
+   *lock = 0;
+ }
+ 
++static inline void MmPrepareMdlForReuse(MDL *mdl)
++{
++    if (mdl->MdlFlags & MDL_PARTIAL_HAS_BEEN_MAPPED)
++        MmUnmapLockedPages(mdl->MappedSystemVa, mdl);
++}
++
+ static inline void *MmGetSystemAddressForMdlSafe(MDL *mdl, ULONG priority)
+ {
+     if (mdl->MdlFlags & (MDL_MAPPED_TO_SYSTEM_VA | MDL_SOURCE_IS_NONPAGED_POOL))

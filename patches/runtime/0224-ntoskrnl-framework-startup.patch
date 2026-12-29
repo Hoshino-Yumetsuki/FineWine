@@ -1,0 +1,425 @@
+Subject: [PATCH] ntoskrnl: Supply framework startup queries and run queued DPCs.
+
+Use the full service path, not the short service name, to read the
+provisioned Parameters key and keep mutable state separate. Allocate the
+image path from the pool used by ExFreePool. Use Wine's system information
+for debugger state, alignment and time. No kernel verifier or kernel trace
+session runs here; allow the framework to handle that absence.
+
+Use one work item per pending queue, not a permanent thread. Clear the
+queue marker before calling the driver and flush up to a barrier so a later
+requeue cannot keep an unload waiting indefinitely.
+
+FineWine. Informed by TUR's LGPL-2.1-or-later Wine patches 0001, 0004-0006,
+0010 and 0011 (giorgiogiudice/TUR 74a365c6410337aff7da4310439b94624e09af27).
+Tests: driver-scheduler.c, driver-wdf-lookup.c and kmdf-checks.sh.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -22,6 +22,7 @@
+  */
+ 
+ #include <assert.h>
++#include <limits.h>
+ 
+ #include "ntoskrnl_private.h"
+ #include "excpt.h"
+@@ -38,6 +39,7 @@
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
+ 
+ BOOLEAN KdDebuggerEnabled = FALSE;
++BOOLEAN KdDebuggerNotPresent;
+ ULONG InitSafeBootMode = 0;
+ USHORT NtBuildNumber = 0;
+ 
+@@ -1833,6 +1835,55 @@
+ }
+ 
+ 
++NTSTATUS WINAPI IoOpenDriverRegistryKey( DRIVER_OBJECT *object, DRIVER_REGKEY_TYPE type,
++                                         ACCESS_MASK access, ULONG flags, HANDLE *key )
++{
++    struct wine_driver *driver = CONTAINING_RECORD( object, struct wine_driver, driver_obj );
++    UNICODE_STRING name;
++    OBJECT_ATTRIBUTES attr;
++    HANDLE service;
++    NTSTATUS status;
++
++    if (flags || !key) return STATUS_INVALID_PARAMETER;
++    switch (type)
++    {
++    case DriverRegKeyParameters:
++        if (access & (KEY_SET_VALUE | KEY_CREATE_SUB_KEY | KEY_CREATE_LINK | DELETE | WRITE_DAC |
++                      WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL | MAXIMUM_ALLOWED)) return STATUS_ACCESS_DENIED;
++        RtlInitUnicodeString( &name, L"Parameters" );
++        break;
++    case DriverRegKeyPersistentState:
++        RtlInitUnicodeString( &name, L"State" );
++        break;
++    default:
++        return STATUS_INVALID_PARAMETER;
++    }
++
++    /* ServiceKeyName is only the last component, not a registry path. */
++    InitializeObjectAttributes( &attr, &driver->registry_path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL );
++    if ((status = NtOpenKey( &service, type == DriverRegKeyParameters ? KEY_READ : KEY_CREATE_SUB_KEY, &attr )))
++        return status;
++    InitializeObjectAttributes( &attr, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, service, NULL );
++    if (type == DriverRegKeyParameters) status = NtOpenKey( key, access, &attr );
++    else status = NtCreateKey( key, access, &attr, 0, NULL, REG_OPTION_NON_VOLATILE, NULL );
++    NtClose( service );
++    return status;
++}
++
++NTSTATUS WINAPI IoQueryFullDriverPath( DRIVER_OBJECT *object, UNICODE_STRING *path )
++{
++    const LDR_DATA_TABLE_ENTRY *module = object->DriverSection;
++    ULONG size;
++
++    if (!module) return STATUS_NOT_FOUND;
++    size = module->FullDllName.Length + sizeof(WCHAR);
++    if (size > USHRT_MAX || !(path->Buffer = ExAllocatePool( PagedPool, size )))
++        return STATUS_INSUFFICIENT_RESOURCES;
++    path->MaximumLength = size;
++    RtlCopyUnicodeString( path, &module->FullDllName );
++    return STATUS_SUCCESS;
++}
++
+ /***********************************************************************
+  *           IoInitializeIrp  (NTOSKRNL.EXE.@)
+  */
+@@ -4025,13 +4076,88 @@
+     return 0;
+ }
+ 
+-/***********************************************************************
+- *           KeInsertQueueDpc   (NTOSKRNL.EXE.@)
+- */
+-BOOLEAN WINAPI KeInsertQueueDpc(PRKDPC Dpc, PVOID SystemArgument1, PVOID SystemArgument2)
++/* Serialize one logical DPC queue per host. DpcData tracks membership only:
++ * callbacks may requeue the same KDPC or free it before returning. */
++DECLARE_CRITICAL_SECTION(dpc_queue_cs);
++static CONDITION_VARIABLE flushed = CONDITION_VARIABLE_INIT;
++static SINGLE_LIST_ENTRY dpc_head, *dpc_tail = &dpc_head;
++static BOOL dpc_scheduled;
++static DWORD dpc_worker_id;
++
++static void queue_dpc( KDPC *dpc )
+ {
+-    FIXME( "stub: (%p %p %p)\n", Dpc, SystemArgument1, SystemArgument2 );
+-    return TRUE;
++    SINGLE_LIST_ENTRY *prev = dpc->Importance == HighImportance ? &dpc_head : dpc_tail;
++
++    dpc->DpcData = &dpc_head;
++    dpc->DpcListEntry.Next = prev->Next;
++    prev->Next = &dpc->DpcListEntry;
++    if (dpc_tail == prev) dpc_tail = prev->Next;
++}
++
++static void remove_dpc( SINGLE_LIST_ENTRY *prev, KDPC *dpc )
++{
++    if (dpc_tail == &dpc->DpcListEntry) dpc_tail = prev;
++    prev->Next = dpc->DpcListEntry.Next;
++    dpc->DpcListEntry.Next = NULL;
++    dpc->DpcData = NULL;
++}
++
++static void CALLBACK drain_dpcs( TP_CALLBACK_INSTANCE *instance, void *arg )
++{
++    EnterCriticalSection( &dpc_queue_cs );
++    dpc_worker_id = GetCurrentThreadId();
++    while (dpc_head.Next)
++    {
++        KDPC *dpc = CONTAINING_RECORD( dpc_head.Next, KDPC, DpcListEntry );
++        PKDEFERRED_ROUTINE routine = dpc->DeferredRoutine;
++        void *ctx = dpc->DeferredContext, *arg1 = dpc->SystemArgument1, *arg2 = dpc->SystemArgument2;
++
++        remove_dpc( &dpc_head, dpc );
++        if (!routine) /* KeFlushQueuedDpcs barrier */
++        {
++            WakeAllConditionVariable( &flushed );
++            continue;
++        }
++        LeaveCriticalSection( &dpc_queue_cs );
++        routine( dpc, ctx, arg1, arg2 );
++        EnterCriticalSection( &dpc_queue_cs );
++    }
++    dpc_worker_id = 0;
++    dpc_scheduled = FALSE;
++    LeaveCriticalSection( &dpc_queue_cs );
++}
++
++BOOLEAN WINAPI KeInsertQueueDpc( KDPC *dpc, void *arg1, void *arg2 )
++{
++    BOOLEAN queued = FALSE;
++
++    EnterCriticalSection( &dpc_queue_cs );
++    if (!dpc->DpcData && (dpc_scheduled || TrySubmitThreadpoolCallback( drain_dpcs, NULL, NULL )))
++    {
++        dpc_scheduled = TRUE;
++        dpc->SystemArgument1 = arg1;
++        dpc->SystemArgument2 = arg2;
++        queue_dpc( dpc );
++        queued = TRUE;
++    }
++    LeaveCriticalSection( &dpc_queue_cs );
++    return queued;
++}
++
++BOOLEAN WINAPI KeRemoveQueueDpc( KDPC *dpc )
++{
++    SINGLE_LIST_ENTRY *prev;
++    BOOLEAN removed = FALSE;
++
++    EnterCriticalSection( &dpc_queue_cs );
++    if (dpc->DpcData == &dpc_head)
++    {
++        for (prev = &dpc_head; prev->Next != &dpc->DpcListEntry; prev = prev->Next) ;
++        remove_dpc( prev, dpc );
++        removed = TRUE;
++    }
++    LeaveCriticalSection( &dpc_queue_cs );
++    return removed;
+ }
+ 
+ /**********************************************************************
+@@ -5137,11 +5263,12 @@
+  */
+ void WINAPI KeInitializeDpc(KDPC *dpc, PKDEFERRED_ROUTINE deferred_routine, void *deferred_context)
+ {
+-    FIXME("dpc %p, deferred_routine %p, deferred_context %p semi-stub.\n",
+-            dpc, deferred_routine, deferred_context);
+-
++    dpc->TargetInfoAsUlong = 0;
++    dpc->Importance = MediumImportance;
++    dpc->DpcListEntry.Next = NULL;
+     dpc->DeferredRoutine = deferred_routine;
+     dpc->DeferredContext = deferred_context;
++    dpc->DpcData = NULL;
+ }
+ 
+ /***********************************************************************
+@@ -5149,7 +5276,7 @@
+  */
+ VOID WINAPI KeSetImportanceDpc(PRKDPC dpc, KDPC_IMPORTANCE importance)
+ {
+-    FIXME("%p, %d stub\n", dpc, importance);
++    dpc->Importance = importance;
+ }
+ 
+ /***********************************************************************
+@@ -6233,9 +6360,40 @@
+  */
+ void WINAPI KeFlushQueuedDpcs(void)
+ {
+-    FIXME("stub!\n");
++    KDPC barrier = {0};
++
++    EnterCriticalSection( &dpc_queue_cs );
++    if (dpc_scheduled && GetCurrentThreadId() != dpc_worker_id)
++    {
++        /* Wait for earlier callbacks, not an unbounded chain of requeues. */
++        queue_dpc( &barrier );
++        while (barrier.DpcData) SleepConditionVariableCS( &flushed, &dpc_queue_cs, INFINITE );
++    }
++    LeaveCriticalSection( &dpc_queue_cs );
+ }
+ 
++ULONG WINAPI KeGetRecommendedSharedDataAlignment(void)
++{
++    ULONG alignment;
++    NtQuerySystemInformation( SystemRecommendedSharedDataAlignment, &alignment, sizeof(alignment), NULL );
++    return alignment;
++}
++
++/* Wine does not install a Driver Verifier on any loaded image. */
++ULONG WINAPI MmIsDriverVerifying( DRIVER_OBJECT *driver )
++{
++    TRACE( "%p\n", driver );
++    return FALSE;
++}
++
++NTSTATUS WINAPI WmiQueryTraceInformation( ULONG info_class, void *info, ULONG length, ULONG *required, void *buffer )
++{
++    /* No kernel WMI trace session supplies a notification table. */
++    TRACE( "unsupported trace class %lu\n", info_class );
++    if (required) *required = 0;
++    return STATUS_NOT_SUPPORTED;
++}
++
+ /*********************************************************************
+  *           DbgQueryDebugFilterState    (NTOSKRNL.@)
+  */
+@@ -6720,6 +6878,7 @@
+ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
+ {
+     static void *handler;
++    SYSTEM_KERNEL_DEBUGGER_INFORMATION debugger;
+     LARGE_INTEGER count;
+ 
+     switch(reason)
+@@ -6731,6 +6890,11 @@
+ #endif
+         KeQueryTickCount( &count );  /* initialize the global KeTickCount */
+         NtBuildNumber = NtCurrentTeb()->Peb->OSBuildNumber;
++        if (!NtQuerySystemInformation( SystemKernelDebuggerInformation, &debugger, sizeof(debugger), NULL ))
++        {
++            KdDebuggerEnabled = debugger.DebuggerEnabled;
++            KdDebuggerNotPresent = debugger.DebuggerNotPresent;
++        }
+         ntoskrnl_heap = HeapCreate( HEAP_CREATE_ENABLE_EXECUTE, 0, 0 );
+         dpc_call_tls_index = TlsAlloc();
+         ipi_tls = TlsAlloc();
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -17,6 +17,7 @@
+ @ stub ExReleaseRundownProtection
+ @ stub ExReleaseRundownProtectionEx
+ @ stub ExRundownCompleted
++@ stdcall -arch=!i386 ExTryToAcquireFastMutex(ptr)
+ @ stub ExWaitForRundownProtectionRelease
+ @ stub ExfAcquirePushLockExclusive
+ @ stub ExfAcquirePushLockShared
+@@ -440,11 +441,13 @@
+ @ stub IoMakeAssociatedIrp
+ @ stub IoOpenDeviceInterfaceRegistryKey
+ @ stdcall IoOpenDeviceRegistryKey(ptr long long ptr)
++@ stdcall IoOpenDriverRegistryKey(ptr long long long ptr)
+ @ stub IoPageRead
+ @ stub IoPnPDeliverServicePowerNotification
+ @ stdcall IoQueryDeviceDescription(ptr ptr ptr ptr ptr ptr ptr ptr)
+ @ stub IoQueryFileDosDeviceName
+ @ stdcall IoQueryFileInformation(ptr long long ptr ptr)
++@ stdcall IoQueryFullDriverPath(ptr ptr)
+ @ stub IoQueryVolumeInformation
+ @ stub IoQueueThreadIrp
+ @ stdcall IoQueueWorkItem(ptr ptr long ptr)
+@@ -529,7 +532,7 @@
+ @ stub IoWriteTransferCount
+ @ stdcall KdChangeOption(long long ptr long ptr ptr)
+ @ extern KdDebuggerEnabled
+-@ stub KdDebuggerNotPresent
++@ extern KdDebuggerNotPresent
+ @ stdcall KdDisableDebugger()
+ @ stdcall KdEnableDebugger()
+ @ stub KdEnteredDebugger
+@@ -573,7 +576,7 @@
+ @ stdcall KeGetProcessorIndexFromNumber(ptr)
+ @ stdcall KeGetProcessorNumberFromIndex(long ptr)
+ @ stub KeGetPreviousMode
+-@ stub KeGetRecommendedSharedDataAlignment
++@ stdcall KeGetRecommendedSharedDataAlignment()
+ @ stub KeI386AbiosCall
+ @ stub KeI386AllocateGdtSelectors
+ @ stub KeI386Call16BitCStyleFunction
+@@ -623,6 +626,7 @@
+ @ stdcall KeQueryPriorityThread(ptr)
+ @ stub KeQueryRuntimeThread
+ @ stdcall KeQuerySystemTime(ptr)
++@ stdcall KeQuerySystemTimePrecise(ptr) KeQuerySystemTime
+ @ stdcall KeQueryTickCount(ptr)
+ @ stdcall KeQueryTimeIncrement()
+ @ stdcall KeQueryMaximumGroupCount() GetMaximumProcessorGroupCount
+@@ -648,7 +652,7 @@
+ @ stdcall KeRemoveDeviceQueue(ptr)
+ @ stub KeRemoveEntryDeviceQueue
+ @ stub KeRemoveQueue
+-@ stub KeRemoveQueueDpc
++@ stdcall KeRemoveQueueDpc(ptr)
+ @ stub KeRemoveSystemServiceTable
+ @ stdcall KeResetEvent(ptr)
+ @ stub KeRestoreFloatingPointState
+@@ -742,7 +746,7 @@
+ @ stub MmGrowKernelStack
+ @ stub MmHighestUserAddress
+ @ stdcall MmIsAddressValid(ptr)
+-@ stub MmIsDriverVerifying
++@ stdcall MmIsDriverVerifying(ptr)
+ @ stub MmIsNonPagedSystemAddressValid
+ @ stub MmIsRecursiveIoFault
+ @ stdcall MmIsThisAnNtAsSystem()
+@@ -1412,7 +1416,7 @@
+ @ stub WRITE_REGISTER_USHORT
+ @ stub WmiFlushTrace
+ @ stub WmiQueryTrace
+-@ stub WmiQueryTraceInformation
++@ stdcall WmiQueryTraceInformation(long ptr long ptr ptr)
+ @ stub WmiStartTrace
+ @ stub WmiStopTrace
+ @ stub WmiTraceMessage
+diff --git a/dlls/ntoskrnl.exe/sync.c b/dlls/ntoskrnl.exe/sync.c
+--- a/dlls/ntoskrnl.exe/sync.c
++++ b/dlls/ntoskrnl.exe/sync.c
+@@ -915,6 +915,11 @@
+     ExAcquireFastMutexUnsafe( mutex );
+ }
+ 
++BOOLEAN WINAPI ExTryToAcquireFastMutex( FAST_MUTEX *mutex )
++{
++    return InterlockedCompareExchange( &mutex->Count, 0, FM_LOCK_BIT ) == FM_LOCK_BIT;
++}
++
+ /***********************************************************************
+  *           ExReleaseFastMutex    (NTOSKRNL.@)
+  */
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1917,6 +1917,7 @@
+ void    FASTCALL ExReleaseFastMutexUnsafe(PFAST_MUTEX);
+ void      WINAPI ExReleaseResourceForThreadLite(ERESOURCE*,ERESOURCE_THREAD);
+ ULONG     WINAPI ExSetTimerResolution(ULONG,BOOLEAN);
++BOOLEAN FASTCALL ExTryToAcquireFastMutex(FAST_MUTEX*);
+ void      WINAPI ExUnregisterCallback(void*);
+ 
+ #define PLUGPLAY_REGKEY_DEVICE            1
+@@ -1971,6 +1972,8 @@
+ BOOLEAN   WINAPI IoIs32bitProcess(IRP*);
+ #endif
+ NTSTATUS  WINAPI IoOpenDeviceRegistryKey(DEVICE_OBJECT*,ULONG,ACCESS_MASK,HANDLE*);
++NTSTATUS  WINAPI IoOpenDriverRegistryKey(DRIVER_OBJECT*,DRIVER_REGKEY_TYPE,ACCESS_MASK,ULONG,HANDLE*);
++NTSTATUS  WINAPI IoQueryFullDriverPath(DRIVER_OBJECT*,UNICODE_STRING*);
+ void      WINAPI IoQueueWorkItem(PIO_WORKITEM,PIO_WORKITEM_ROUTINE,WORK_QUEUE_TYPE,void*);
+ NTSTATUS  WINAPI IoRegisterDeviceInterface(PDEVICE_OBJECT,const GUID*,PUNICODE_STRING,PUNICODE_STRING);
+ void      WINAPI IoReleaseCancelSpinLock(KIRQL);
+@@ -2001,12 +2004,14 @@
+ NTSTATUS  WINAPI KeDelayExecutionThread(KPROCESSOR_MODE,BOOLEAN,LARGE_INTEGER*);
+ void      WINAPI KeEnterCriticalRegion(void);
+ void      WINAPI KeEnterGuardedRegion(void);
++void      WINAPI KeFlushQueuedDpcs(void);
+ void      WINAPI KeGenericCallDpc(PKDEFERRED_ROUTINE,PVOID);
+ ULONG     WINAPI KeGetCurrentProcessorNumber(void);
+ ULONG     WINAPI KeGetCurrentProcessorNumberEx(PROCESSOR_NUMBER*);
+ PKTHREAD  WINAPI KeGetCurrentThread(void);
+ ULONG     WINAPI KeGetProcessorIndexFromNumber(PROCESSOR_NUMBER*);
+ NTSTATUS  WINAPI KeGetProcessorNumberFromIndex(ULONG,PROCESSOR_NUMBER*);
++ULONG     WINAPI KeGetRecommendedSharedDataAlignment(void);
+ void      WINAPI KeInitializeDeviceQueue(KDEVICE_QUEUE*);
+ void      WINAPI KeInitializeDpc(KDPC*,PKDEFERRED_ROUTINE,void*);
+ void      WINAPI KeInitializeEvent(PRKEVENT,EVENT_TYPE,BOOLEAN);
+@@ -2016,6 +2021,7 @@
+ void      WINAPI KeInitializeTimerEx(PKTIMER,TIMER_TYPE);
+ void      WINAPI KeInitializeTimer(KTIMER*);
+ BOOLEAN   WINAPI KeInsertDeviceQueue(KDEVICE_QUEUE*,KDEVICE_QUEUE_ENTRY*);
++BOOLEAN   WINAPI KeInsertQueueDpc(KDPC*,void*,void*);
+ ULONG_PTR WINAPI KeIpiGenericCall(PKIPI_BROADCAST_WORKER,ULONG_PTR);
+ void      WINAPI KeLeaveCriticalRegion(void);
+ void      WINAPI KeLeaveGuardedRegion(void);
+@@ -2023,6 +2029,7 @@
+ KAFFINITY WINAPI KeQueryActiveProcessors(void);
+ KAFFINITY WINAPI KeQueryGroupAffinity(USHORT);
+ void      WINAPI KeQuerySystemTime(LARGE_INTEGER*);
++void      WINAPI KeQuerySystemTimePrecise(LARGE_INTEGER*);
+ void      WINAPI KeQueryTickCount(LARGE_INTEGER*);
+ ULONG     WINAPI KeQueryTimeIncrement(void);
+ LONG      WINAPI KeReadStateEvent(PRKEVENT);
+@@ -2034,6 +2041,7 @@
+ void      WINAPI KeReleaseSpinLock(KSPIN_LOCK*,KIRQL);
+ void      WINAPI KeReleaseSpinLockFromDpcLevel(KSPIN_LOCK*);
+ KDEVICE_QUEUE_ENTRY * WINAPI KeRemoveDeviceQueue(KDEVICE_QUEUE*);
++BOOLEAN   WINAPI KeRemoveQueueDpc(KDPC*);
+ LONG      WINAPI KeResetEvent(PRKEVENT);
+ void      WINAPI KeRevertToUserAffinityThread(void);
+ void      WINAPI KeRevertToUserAffinityThreadEx(KAFFINITY affinity);

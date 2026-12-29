@@ -1,0 +1,244 @@
+Subject: [PATCH] services: Trace driver STOP requests and service state reports.
+
+A clean STOPPED sample alone cannot distinguish a controller request from
+a direct driver unload. The host trace also misses controls rejected by
+the SCM before dispatch. Record validated STOP requests for drivers and
+generated hosts, whether a reply was received and the Win32 RPC result.
+Trace driver status reports before detaching the process, shared shutdown
+and the two process cleanup paths separately. Do not infer the caller.
+
+Use the existing opt-in trace+driverinit channel, short service keys and
+Wine host IDs only. No changes to control policy, timeouts or protocol.
+Test with tests/runtime/driver-checks.sh --trace-wdf (including refusal,
+busy, retry and inactive STOP) and the optional KMDF client checks.
+
+FineWine.
+---
+diff --git a/programs/services/rpc.c b/programs/services/rpc.c
+index b1b6577..de623f7 100644
+--- a/programs/services/rpc.c
++++ b/programs/services/rpc.c
+@@ -36,6 +36,7 @@
+ #include "svcctl.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(service);
++WINE_DECLARE_DEBUG_CHANNEL(driverinit);
+ 
+ static const GENERIC_MAPPING g_scm_generic =
+ {
+@@ -168,6 +169,7 @@ static void CALLBACK shutdown_callback(TP_CALLBACK_INSTANCE *instance, void *con
+     result = WaitForSingleObject(process->control_mutex, 30000);
+     if (result == WAIT_OBJECT_0)
+     {
++        WINE_TRACE_(driverinit)("Shared host %04lx: sending STOP.\n", process->process_id);
+         process_send_control(process, FALSE, L"", SERVICE_CONTROL_STOP, NULL, 0, &result);
+         ReleaseMutex(process->control_mutex);
+     }
+@@ -936,14 +938,29 @@ DWORD __cdecl svcctl_SetServiceStatus(SC_RPC_HANDLE handle, SERVICE_STATUS *stat
+     service->service_entry->status.dwWaitHint = status->dwWaitHint;
+     SetEvent(service->service_entry->status_changed_event);
+ 
+-    if ((process = service->service_entry->process) &&
+-        status->dwCurrentState == SERVICE_STOPPED)
++    process = service->service_entry->process;
++    /* A directly loaded driver can report its status without an SCM process association. */
++    if ((service->service_entry->status.dwServiceType & SERVICE_DRIVER) &&
++        (status->dwCurrentState == SERVICE_RUNNING || status->dwCurrentState == SERVICE_STOP_PENDING ||
++         status->dwCurrentState == SERVICE_STOPPED))
++        WINE_TRACE_(driverinit)("Service %s: reported %s, host %04lx, Win32 %lu, specific %lu.\n",
++                                debugstr_driver_service(service->service_entry->name),
++                                status->dwCurrentState == SERVICE_RUNNING ? "RUNNING" :
++                                status->dwCurrentState == SERVICE_STOP_PENDING ? "STOP_PENDING" : "STOPPED",
++                                process ? process->process_id : 0, status->dwWin32ExitCode,
++                                status->dwServiceSpecificExitCode);
++
++    if (process && status->dwCurrentState == SERVICE_STOPPED)
+     {
+         service->service_entry->process = NULL;
+         if (!--process->use_count)
+             terminate_after_timeout(process, service_kill_timeout);
+         if (service->service_entry->shared_process && process->use_count <= 1)
++        {
++            WINE_TRACE_(driverinit)("Service %s: shared shutdown requested, host %04lx.\n",
++                                    debugstr_driver_service(service->service_entry->name), process->process_id);
+             shutdown_shared_process(process);
++        }
+         release_process(process);
+     }
+ 
+@@ -1306,7 +1323,9 @@ DWORD __cdecl svcctl_ControlService(
+     DWORD access_required;
+     struct sc_service_handle *service;
+     struct process_entry *process;
+-    BOOL shared_process;
++    const WCHAR *stop_name = NULL;
++    const char *exchange = "not sent";
++    BOOL shared_process, replied;
+     DWORD result;
+ 
+     WINE_TRACE("(%p, %ld, %p)\n", hService, dwControl, lpServiceStatus);
+@@ -1340,6 +1359,18 @@ DWORD __cdecl svcctl_ControlService(
+ 
+     service_lock(service->service_entry);
+ 
++    /* Record a validated request, not the identity or intent of the RPC client.
++     * The service handle keeps the immutable name alive across the pipe exchange. */
++    if (dwControl == SERVICE_CONTROL_STOP && WINE_TRACE_ON(driverinit) &&
++        ((service->service_entry->status.dwServiceType & SERVICE_DRIVER) || service->service_entry->driver_host))
++    {
++        stop_name = service->service_entry->name;
++        process = service->service_entry->process;
++        WINE_TRACE_(driverinit)("Service %s: SCM STOP request (%s, host %04lx).\n",
++                                debugstr_driver_service(stop_name), service->service_entry->driver_host ? "host" : "driver",
++                                process ? process->process_id : 0);
++    }
++
+     result = ERROR_SUCCESS;
+     switch (service->service_entry->status.dwCurrentState)
+     {
+@@ -1370,13 +1401,14 @@ DWORD __cdecl svcctl_ControlService(
+     {
+         if (lpServiceStatus) *lpServiceStatus = service->service_entry->status;
+         service_unlock(service->service_entry);
+-        return result;
++        goto done;
+     }
+ 
+     if (!service_accepts_control(service->service_entry, dwControl))
+     {
+         service_unlock(service->service_entry);
+-        return ERROR_INVALID_SERVICE_CONTROL;
++        result = ERROR_INVALID_SERVICE_CONTROL;
++        goto done;
+     }
+ 
+     /* A forwarded STOP is a synchronous attempt to unload one driver.
+@@ -1390,14 +1422,18 @@ DWORD __cdecl svcctl_ControlService(
+     service_unlock(service->service_entry);
+ 
+     if (!process)
+-        return ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
++    {
++        result = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
++        goto done;
++    }
+ 
+     result = WaitForSingleObject(process->control_mutex, 30000);
+     if (result != WAIT_OBJECT_0)
+     {
+         if (result == WAIT_ABANDONED) ReleaseMutex(process->control_mutex);
+         release_process(process);
+-        return ERROR_SERVICE_REQUEST_TIMEOUT;
++        result = ERROR_SERVICE_REQUEST_TIMEOUT;
++        goto done;
+     }
+ 
+     if (shared_process && dwControl == SERVICE_CONTROL_STOP)
+@@ -1411,14 +1447,16 @@ DWORD __cdecl svcctl_ControlService(
+                  service->service_entry->status.dwCurrentState != SERVICE_RUNNING)
+             result = ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+         service_unlock(service->service_entry);
++    }
+ 
++    if (!result)
++    {
++        replied = process_send_control(process, shared_process, service->service_entry->name,
++                                       dwControl, NULL, 0, &result);
++        exchange = replied ? "reply" : "exchange failed";
+         /* A completed pipe exchange can carry a ZwUnloadDriver failure. */
+-        if (!result) process_send_control(process, TRUE, service->service_entry->name,
+-                                          dwControl, NULL, 0, &result);
++        if (replied && !(shared_process && dwControl == SERVICE_CONTROL_STOP)) result = ERROR_SUCCESS;
+     }
+-    else if (process_send_control(process, shared_process, service->service_entry->name,
+-                                  dwControl, NULL, 0, &result))
+-        result = ERROR_SUCCESS;
+ 
+     if (lpServiceStatus)
+     {
+@@ -1429,6 +1467,10 @@ DWORD __cdecl svcctl_ControlService(
+ 
+     ReleaseMutex(process->control_mutex);
+     release_process(process);
++done:
++    if (stop_name)
++        WINE_TRACE_(driverinit)("Service %s: SCM STOP result (%s), Win32 %lu.\n",
++                                debugstr_driver_service(stop_name), exchange, result);
+     return result;
+ }
+ 
+diff --git a/programs/services/services.c b/programs/services/services.c
+index ec5f7e6..9906bc8 100644
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -38,6 +38,22 @@
+ #define MAX_SERVICE_NAME 260
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(service);
++WINE_DECLARE_DEBUG_CHANNEL(driverinit);
++
++/* The narrow trace only needs a short service key, never a display name or path. */
++const char *debugstr_driver_service(const WCHAR *name)
++{
++    unsigned int i;
++
++    for (i = 0; name[i]; ++i)
++    {
++        WCHAR c = name[i];
++        if (i >= 255 || !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                          (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
++            return "L\"[redacted]\"";
++    }
++    return wine_dbgstr_w(name);
++}
+ 
+ struct scmdatabase *active_database;
+ 
+@@ -992,6 +1008,7 @@ static DWORD add_winedevice_service(const struct service_entry *service, WCHAR *
+     if (err != ERROR_SUCCESS)
+         return err;
+ 
++    (*entry)->driver_host               = TRUE;
+     (*entry)->is_wow64                  = is_wow64;
+     (*entry)->host_machine              = host_machine;
+     (*entry)->config.dwServiceType      = SERVICE_WIN32_OWN_PROCESS;
+@@ -1354,6 +1371,9 @@ void process_terminate(struct process_entry *process)
+     {
+         if (service->process != process) continue;
+         service->status.dwCurrentState = SERVICE_STOPPED;
++        if (service->status.dwServiceType & SERVICE_DRIVER)
++            WINE_TRACE_(driverinit)("Service %s: SCM termination set STOPPED, host %04lx.\n",
++                                    debugstr_driver_service(service->name), process->process_id);
+         service->process = NULL;
+         process->use_count--;
+         release_process(process);
+@@ -1413,6 +1433,9 @@ static DWORD WINAPI process_monitor_thread_proc( void *arg )
+             service->status.dwCurrentState = SERVICE_STOPPED;
+             service->status.dwControlsAccepted = 0;
+             service->status.dwWin32ExitCode = ERROR_PROCESS_ABORTED;
++            if (service->status.dwServiceType & SERVICE_DRIVER)
++                WINE_TRACE_(driverinit)("Service %s: host %04lx exited, SCM set STOPPED, Win32 %lu.\n",
++                                        debugstr_driver_service(service->name), pid, service->status.dwWin32ExitCode);
+             service->status.dwServiceSpecificExitCode = 0;
+             service->status.dwCheckPoint = 0;
+             service->status.dwWaitHint = 0;
+diff --git a/programs/services/services.h b/programs/services/services.h
+index 9982e3c..84659de 100644
+--- a/programs/services/services.h
++++ b/programs/services/services.h
+@@ -60,6 +60,7 @@ struct service_entry
+     LPWSTR dependOnGroups;
+     struct process_entry *process;
+     BOOL shared_process;
++    BOOL driver_host;  /* generated winedevice service, not a name match */
+     BOOL force_shutdown;
+     BOOL marked_for_delete;
+     BOOL is_wow64;
+@@ -83,6 +84,7 @@ void scmdatabase_lock(struct scmdatabase *db);
+ void scmdatabase_unlock(struct scmdatabase *db);
+ 
+ /* Service functions */
++const char *debugstr_driver_service(const WCHAR *name);
+ 
+ DWORD service_create(LPCWSTR name, struct service_entry **entry);
+ BOOL validate_service_name(LPCWSTR name);
