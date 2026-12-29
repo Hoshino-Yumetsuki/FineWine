@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # Standalone ARM64 SCM regressions; never use the caller's Wine prefix.
-# Usage: bash tests/runtime/multihost-checks.sh RUNTIME PATCHED_WINE_SOURCE WINE_BUILD [--trace-service-api]
+# Usage: bash tests/runtime/multihost-checks.sh RUNTIME PATCHED_WINE_SOURCE WINE_BUILD [--trace-service-api] [--notify-lifecycle]
 set -euo pipefail
 unset CDPATH
+usage() { echo 'usage: multihost-checks.sh RT SRC OBJ [--trace-service-api] [--notify-lifecycle]' >&2; exit 2; }
+[ "$#" -ge 3 ] || usage
 trace_api=0
-if [ "$#" -eq 4 ] && [ "$4" = --trace-service-api ]; then
-    trace_api=1
-elif [ "$#" -ne 3 ]; then
-    echo 'usage: multihost-checks.sh RT SRC OBJ [--trace-service-api]' >&2
-    exit 2
-fi
+lifecycle=0
+for opt in "${@:4}"; do
+    case $opt in
+        --trace-service-api) trace_api=1 ;;
+        --notify-lifecycle) lifecycle=1 ;;
+        *) usage ;;
+    esac
+done
 rt=$(cd "$1" && pwd -P)
 src=$(cd "$2" && pwd -P)
 obj=$(cd "$3" && pwd -P)
@@ -66,6 +70,14 @@ driver OrchardConfig SERVICE_CONFIGURATION_KERNEL service-configuration
 "${cc[@]}" -mconsole -o multihost.exe "$here/driver-multihost.c" -ladvapi32
 "${cc[@]}" -mconsole -o service-configuration.exe "$here/service-configuration.c" -ladvapi32
 
+if [ "$lifecycle" -eq 1 ]; then
+    driver OrchardNotify DRIVER_NOTIFY_LIFECYCLE_KERNEL driver-notify-lifecycle
+    driver Reentry DRIVER_NOTIFY_REENTRY_DRIVER driver-notify-reentry
+    "${cc[@]}" -mconsole -o driver-notify-reentry.exe -DDRIVER_NOTIFY_REENTRY_CONTROLLER \
+        "$here/driver-notify-reentry.c" -ladvapi32
+    "${cc[@]}" -mconsole -o notify-lifecycle.exe "$here/driver-notify-lifecycle.c" -ladvapi32
+fi
+
 # Pre-create dosdevices before the first Wine call to prevent a host-root Z: link.
 mkdir "$WINEPREFIX" "$WINEPREFIX/drive_c" "$WINEPREFIX/dosdevices"
 prefix_id=$(stat -f '%d:%i' "$WINEPREFIX")
@@ -90,6 +102,17 @@ if [ "$trace_api" -eq 1 ]; then
     python3 -IB "$here/service-api-check.py" <"$work/service.log" || status=$?
 else
     run FINEWINE_TEST_PRIVATE_PREFIX="$WINEPREFIX" "$rt/bin/wine" 'C:\service-configuration.exe' || status=$?
+fi
+if [ "$lifecycle" -eq 1 ]; then
+    check_prefix
+    for suffix in A B; do
+        cp "$work/OrchardNotify.dll" "windows/system32/drivers/OrchardNotify$suffix.sys"
+    done
+    cp "$work/Reentry.dll" windows/system32/drivers/driver-notify-reentry.sys
+    cp "$work/notify-lifecycle.exe" "$work/driver-notify-reentry.exe" .
+    run FINEWINE_TEST_PRIVATE_PREFIX="$WINEPREFIX" "$rt/bin/wine" 'C:\notify-lifecycle.exe' || status=$?
+    check_prefix
+    run FINEWINE_TEST_PRIVATE_PREFIX="$WINEPREFIX" "$rt/bin/wine" 'C:\driver-notify-reentry.exe' || status=$?
 fi
 server -w
 check_prefix

@@ -1,0 +1,1023 @@
+Subject: [PATCH] server, ntoskrnl: Publish initialized process and thread lifetimes to driver hosts.
+
+Use the device manager queue instead of manufacturing process and thread
+creation notifications when a kernel object is first looked up. Pin the
+thread (and thus its process and IDs) until retirement, exclude nested
+I/O and skip old events after a new registration. Deliver callbacks outside
+the object map lock on a serial worker. Pump nested local I/O while
+waiting for that worker; drain per service before releasing its image.
+
+These are asynchronous observations on the host pump, not synchronous
+creation vetoes or callbacks in the creating or terminating thread. No
+process handle is transferred. A blocked host has a finite queue.
+
+Regenerate protocol 1008; rebuild wineserver, Unix ntdll and ntoskrnl.
+Tests: tests/runtime/multihost-checks.sh --notify-lifecycle.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index eb702e3..b31e604 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -39,6 +39,7 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
+ WINE_DECLARE_DEBUG_CHANNEL(driverinit);
+ WINE_DECLARE_DEBUG_CHANNEL(driverio);
++WINE_DECLARE_DEBUG_CHANNEL(drivernotify);
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
+ 
+ BOOLEAN KdDebuggerEnabled = FALSE;
+@@ -105,18 +106,8 @@ static ULONG_PTR ob_last_group;
+ DECLARE_CRITICAL_SECTION(ob_callback_cs);
+ static LONG ob_callback_in_progress;
+ 
+-#define MAX_PROCESS_NOTIFY_ROUTINES 8
+-#define MAX_THREAD_NOTIFY_ROUTINES 8
+-
+-static PCREATE_PROCESS_NOTIFY_ROUTINE process_notify_routines[MAX_PROCESS_NOTIFY_ROUTINES];
+-static unsigned int process_notify_routine_count;
+-static PCREATE_PROCESS_NOTIFY_ROUTINE_EX process_notify_routines_ex[MAX_PROCESS_NOTIFY_ROUTINES];
+-static unsigned int process_notify_routine_ex_count;
+-static PCREATE_THREAD_NOTIFY_ROUTINE thread_notify_routines[MAX_THREAD_NOTIFY_ROUTINES];
+-static unsigned int thread_notify_routine_count;
+-/* A notify callback may itself reference/create kernel objects, which would
+- * re-enter the dispatch below; a single in-flight flag breaks that recursion. */
+-static LONG notify_in_progress;
++static void retire_driver_notifications( struct wine_driver *driver, BOOL remove );
++static void stop_lifecycle_notifications(void);
+ 
+ /* The server owns one local reference until FREE or CLOSE. A dispatched
+  * IRP can outlive its server request during device removal. */
+@@ -781,6 +772,7 @@ static BOOL abort_driver_notifications( struct wine_driver *driver )
+     EnterCriticalSection( &drivers_cs );
+     driver->unloading = TRUE;
+     LeaveCriticalSection( &drivers_cs );
++    retire_driver_notifications( driver, TRUE );
+     cancel_driver_notifications( &driver->driver_obj );
+     EnterCriticalSection( &drivers_cs );
+     while (driver->notification_users)
+@@ -1469,6 +1461,7 @@ static NTSTATUS dispatch_cancel( struct dispatch_context *context )
+     return STATUS_SUCCESS;
+ }
+ 
++static NTSTATUS dispatch_notification( struct dispatch_context *context );
+ typedef NTSTATUS (*dispatch_func)( struct dispatch_context *context );
+ 
+ static const dispatch_func dispatch_funcs[] =
+@@ -1485,7 +1478,8 @@ static const dispatch_func dispatch_funcs[] =
+     dispatch_free,     /* IRP_CALL_FREE */
+     dispatch_cancel,   /* IRP_CALL_CANCEL */
+     dispatch_close,    /* IRP_CALL_CLEANUP */
+-    dispatch_query     /* IRP_CALL_QUERY_INFO */
++    dispatch_query,    /* IRP_CALL_QUERY_INFO */
++    dispatch_notification /* IRP_CALL_NOTIFY */
+ };
+ 
+ static NTSTATUS dispatch_request( struct dispatch_context *context )
+@@ -1494,7 +1488,7 @@ static NTSTATUS dispatch_request( struct dispatch_context *context )
+     NTSTATUS status;
+ 
+     assert( type != IRP_CALL_NONE && type < ARRAY_SIZE(dispatch_funcs) );
+-    if (type == IRP_CALL_FREE) return dispatch_funcs[type]( context );
++    if (type == IRP_CALL_FREE || type == IRP_CALL_NOTIFY) return dispatch_funcs[type]( context );
+     TRACE_(driverio)( "Begin %s.\n", request_class( type ) );
+     status = dispatch_funcs[type]( context );
+     TRACE_(driverio)( "Return %s status %#lx.\n", request_class( type ), status );
+@@ -1743,6 +1737,9 @@ static NTSTATUS unload_driver( struct wine_driver *driver, BOOL shutdown )
+ 
+     TRACE("%s\n", debugstr_us(&driver->driver_obj.DriverName));
+ 
++    /* Unloading excludes new lifecycle calls; drain before tearing down the
++     * service. Leave the slots registered for the driver's own removals. */
++    retire_driver_notifications( driver, FALSE );
+     /* Decommission while the library's driver and device still exist. */
+     if (!TlsSetValue( driver_tls, driver )) status = STATUS_NO_MEMORY;
+     else if ((status = decommission_library( driver ))) TlsSetValue( driver_tls, prev );
+@@ -1767,6 +1764,7 @@ static NTSTATUS unload_driver( struct wine_driver *driver, BOOL shutdown )
+     TRACE_(driverinit)( "Service %s: calling DriverUnload (%s).\n",
+                         debugstr_us(&driver->driver_extension.ServiceKeyName), shutdown ? "host shutdown" : "unload request" );
+     driver->driver_obj.DriverUnload( &driver->driver_obj );
++    retire_driver_notifications( driver, TRUE );
+     TlsSetValue( driver_tls, prev );
+     TRACE_(driverinit)( "Service %s: DriverUnload returned.\n", debugstr_us(&driver->driver_extension.ServiceKeyName) );
+ 
+@@ -2053,6 +2051,7 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+         if (drain && NtGetTickCount() - drain_start >= 5000) goto timeout;
+         if (!context.in_buff && !(context.in_buff = HeapAlloc( GetProcessHeap(), 0, context.in_size )))
+         {
++            stop_lifecycle_notifications();
+             ERR( "failed to allocate buffer, retaining drivers\n" );
+             if (drain) NtClose( drain );
+             return STATUS_NO_MEMORY;
+@@ -2063,6 +2062,10 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+         switch (status)
+         {
+         case STATUS_SUCCESS:
++            /* The manual-reset stop event must not starve behind a host's
++             * own notification stream. Leave device cleanup dispatch live. */
++            if (context.params.type == IRP_CALL_NOTIFY && !WaitForSingleObject( stop_event, 0 ))
++                stop_lifecycle_notifications();
+             status = dispatch_request( &context );
+             if (!context.in_buff) context.in_size = 4096;
+             break;
+@@ -2084,6 +2087,7 @@ NTSTATUS CDECL wine_ntoskrnl_main_loop( HANDLE stop_event )
+                     {
+                         /* Removal callbacks may issue synchronous I/O to this
+                          * host. Service those requests until the sweep ends. */
++                        stop_lifecycle_notifications();
+                         drain_start = NtGetTickCount();
+                         drain = CreateThread( NULL, 0, remove_driver_devices, NULL, 0, NULL );
+                         if (!drain)
+@@ -4598,66 +4602,6 @@ void WINAPI ExDeleteNPagedLookasideList( PNPAGED_LOOKASIDE_LIST lookaside )
+ }
+ 
+ 
+-/* Call the registered process-creation notification routines. Wine builds a
+- * kernel process object lazily (when a process handle is first referenced), so
+- * this is the closest available "process seen by the kernel" hook; it can fire
+- * more than once for the same process. */
+-static void call_process_notify_routines( PEPROCESS process )
+-{
+-    UNICODE_STRING name, command_line;
+-    PS_CREATE_NOTIFY_INFO info;
+-    WCHAR name_buf[64];
+-    const WCHAR empty[] = L"";
+-    HANDLE parent = (HANDLE)process->info.InheritedFromUniqueProcessId;
+-    HANDLE pid = (HANDLE)process->info.UniqueProcessId;
+-    unsigned int i;
+-    ULONG len;
+-
+-    if (!ace_callbacks_enabled()) return;
+-    if (InterlockedCompareExchange( &notify_in_progress, 1, 0 )) return;
+-
+-    TRACE( "process %p (%s): %u Ex + %u legacy routines\n", process, process->image_name,
+-           process_notify_routine_ex_count, process_notify_routine_count );
+-
+-    for (len = 0; len < ARRAY_SIZE(name_buf) - 1 && process->image_name[len]; len++)
+-        name_buf[len] = process->image_name[len];
+-    name_buf[len] = 0;
+-    RtlInitUnicodeString( &name, name_buf );
+-    RtlInitUnicodeString( &command_line, empty );
+-
+-    memset( &info, 0, sizeof(info) );
+-    info.Size = sizeof(info);
+-    info.ParentProcessId = parent;
+-    info.ImageFileName = &name;
+-    info.CommandLine = &command_line;
+-    info.CreationStatus = STATUS_SUCCESS;
+-
+-    for (i = 0; i < process_notify_routine_ex_count; i++)
+-        process_notify_routines_ex[i]( process, pid, &info );
+-
+-    for (i = 0; i < process_notify_routine_count; i++)
+-        process_notify_routines[i]( parent, pid, TRUE );
+-
+-    InterlockedExchange( &notify_in_progress, 0 );
+-}
+-
+-/* Call the registered thread-creation notification routines. */
+-static void call_thread_notify_routines( struct _KTHREAD *thread )
+-{
+-    CLIENT_ID id = thread->id;
+-    unsigned int i;
+-
+-    if (!ace_callbacks_enabled()) return;
+-    if (InterlockedCompareExchange( &notify_in_progress, 1, 0 )) return;
+-
+-    TRACE( "thread %p: %u routines\n", thread, thread_notify_routine_count );
+-
+-    for (i = 0; i < thread_notify_routine_count; i++)
+-        thread_notify_routines[i]( id.UniqueProcess, id.UniqueThread, TRUE );
+-
+-    InterlockedExchange( &notify_in_progress, 0 );
+-}
+-
+ /***********************************************************************
+  *           ExDeletePagedLookasideList  (NTOSKRNL.EXE.@)
+  */
+@@ -4724,31 +4668,30 @@ NTSTATUS WINAPI FsRtlRegisterUncProvider(PHANDLE MupHandle, PUNICODE_STRING Redi
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
+-static void get_process_image_file_name( HANDLE handle, PEPROCESS process )
++static UNICODE_STRING *query_process_image_name( HANDLE handle )
+ {
+     UNICODE_STRING *image;
+-    WCHAR *p, *end;
+     ULONG len;
+ 
+     if (NtQueryInformationProcess( handle, ProcessImageFileName, NULL, 0, &len ) != STATUS_INFO_LENGTH_MISMATCH)
+-        return;
+-
+-    len += sizeof(WCHAR) + sizeof(UNICODE_STRING);
+-
+-    if (!(image = malloc( len )))
+-        return;
+-
+-    if (!NtQueryInformationProcess( handle, ProcessImageFileName, image, len, NULL ))
+-    {
+-        end = image->Buffer + image->Length / sizeof(WCHAR);
+-        p = end;
++        return NULL;
++    if (!(image = malloc( len ))) return NULL;
++    if (!NtQueryInformationProcess( handle, ProcessImageFileName, image, len, NULL )) return image;
++    free( image );
++    return NULL;
++}
+ 
+-        while (p > image->Buffer && p[-1] != '\\')
+-            p--;
++static void get_process_image_file_name( HANDLE handle, PEPROCESS process )
++{
++    UNICODE_STRING *image = query_process_image_name( handle );
++    WCHAR *p, *end;
++    ULONG len;
+ 
+-        RtlUnicodeToMultiByteN( process->image_name, sizeof(process->image_name) - 1, &len, p, (end - p) * sizeof(WCHAR) );
+-        process->image_name[len] = 0;
+-    }
++    if (!image) return;
++    end = image->Buffer + image->Length / sizeof(WCHAR);
++    for (p = end; p > image->Buffer && p[-1] != '\\'; p--) ;
++    RtlUnicodeToMultiByteN( process->image_name, sizeof(process->image_name) - 1, &len, p, (end - p) * sizeof(WCHAR) );
++    process->image_name[len] = 0;
+     free( image );
+ }
+ 
+@@ -4766,8 +4709,6 @@ static void *create_process_object( HANDLE handle )
+     get_process_image_file_name( handle, process );
+     IsWow64Process( handle, &process->wow64 );
+ 
+-    call_process_notify_routines( process );
+-
+     return process;
+ }
+ 
+@@ -4910,8 +4851,6 @@ static void *create_thread_object( HANDLE handle )
+         }
+     }
+ 
+-    call_thread_notify_routines( thread );
+-
+     return thread;
+ }
+ 
+@@ -6041,95 +5980,337 @@ void WINAPI PsRevertToSelf(void)
+ }
+ 
+ 
+-/***********************************************************************
+- *           PsSetCreateProcessNotifyRoutine   (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI PsSetCreateProcessNotifyRoutine( PCREATE_PROCESS_NOTIFY_ROUTINE callback, BOOLEAN remove )
++/* One host pump serializes these observations, including notifications of
++ * the host's own activity. Never run a routine under either the registration
++ * lock or handle_map_cs. Reusing a slot cannot replay an older queued event. */
++enum notify_kind { PROCESS_EX, PROCESS_LEGACY, THREAD_NOTIFY, NOTIFY_COUNT };
++
++struct notify_slot
+ {
+-    unsigned int i;
++    void *routine;
++    HMODULE image;
++    struct wine_driver *owner;
++    unsigned int epoch;
++    DWORD executing;
++    BOOL removing, deferred;
++};
++
++static struct notify_slot notify_slots[NOTIFY_COUNT][8];
++static const char *const notify_names[] = { "process-ex", "process", "thread" };
++static BOOL notify_stopping;
++static CONDITION_VARIABLE notify_cv = CONDITION_VARIABLE_INIT;
+ 
+-    TRACE( "(%p, %d)\n", callback, remove );
++/* Called with drivers_cs held. The server owns the subscription boundary. */
++static NTSTATUS update_subscription( unsigned int *epoch )
++{
++    unsigned int i, kind, mask = 0;
++    HANDLE manager;
++    NTSTATUS status;
+ 
+-    if (remove)
++    if (!ace_callbacks_enabled()) return STATUS_SUCCESS;
++    if (!(manager = get_device_manager())) return STATUS_INVALID_HANDLE;
++    for (kind = 0; kind < NOTIFY_COUNT; kind++)
++        for (i = 0; i < ARRAY_SIZE(notify_slots[kind]); i++)
++        {
++            const struct notify_slot *slot = &notify_slots[kind][i];
++            if (slot->routine && !slot->removing)
++                mask |= kind == THREAD_NOTIFY ? DEVICE_NOTIFY_THREAD : DEVICE_NOTIFY_PROCESS;
++        }
++    SERVER_START_REQ( set_device_notifications )
+     {
+-        for (i = 0; i < process_notify_routine_count; i++)
+-            if (process_notify_routines[i] == callback)
+-            {
+-                process_notify_routines[i] = process_notify_routines[--process_notify_routine_count];
+-                return STATUS_SUCCESS;
+-            }
+-        return STATUS_PROCEDURE_NOT_FOUND;
++        req->manager = wine_server_obj_handle( manager );
++        req->mask = notify_stopping ? 0 : mask;
++        status = wine_server_call( req );
++        if (!status && epoch) *epoch = reply->epoch;
+     }
++    SERVER_END_REQ;
++    return status;
++}
+ 
+-    if (process_notify_routine_count == MAX_PROCESS_NOTIFY_ROUTINES)
+-        return STATUS_INSUFFICIENT_RESOURCES;
++/* A registration holds the code image until the last invocation returns.
++ * Unregistration from a different thread waits for that invocation. */
++static HMODULE retire_notify_slot( struct notify_slot *slot )
++{
++    HMODULE image = slot->image;
+ 
+-    process_notify_routines[process_notify_routine_count++] = callback;
+-    return STATUS_SUCCESS;
++    slot->removing = TRUE;
++    if (update_subscription( NULL )) WARN_(drivernotify)( "Could not update subscription.\n" );
++    if (slot->executing == GetCurrentThreadId())
++    {
++        slot->deferred = TRUE;
++        return NULL;
++    }
++    while (slot->executing) SleepConditionVariableCS( &notify_cv, &drivers_cs, INFINITE );
++    memset( slot, 0, sizeof(*slot) );
++    return image;
+ }
+ 
+-
+-/***********************************************************************
+- *           PsSetCreateProcessNotifyRoutineEx   (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI PsSetCreateProcessNotifyRoutineEx( PCREATE_PROCESS_NOTIFY_ROUTINE_EX callback, BOOLEAN remove )
++static NTSTATUS change_notification( enum notify_kind kind, void *routine, BOOLEAN remove )
+ {
++    struct notify_slot *slot, *vacant = NULL;
++    struct wine_driver *owner, *driver;
++    NTSTATUS status = STATUS_INVALID_PARAMETER;
++    HMODULE image = NULL;
+     unsigned int i;
+ 
+-    TRACE( "(%p, %d)\n", callback, remove );
++    if (!routine) return STATUS_INVALID_PARAMETER;
++    if (!remove && !GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, routine, &image ))
++        return STATUS_INVALID_PARAMETER;
+ 
+-    if (remove)
++    EnterCriticalSection( &drivers_cs );
++    for (i = 0; i < ARRAY_SIZE(notify_slots[kind]); i++)
++    {
++        slot = &notify_slots[kind][i];
++        if (!slot->routine && !vacant) vacant = slot;
++        if (slot->routine != routine) continue;
++        if (remove && !slot->removing)
++        {
++            image = retire_notify_slot( slot );
++            status = STATUS_SUCCESS;
++        }
++        goto done;
++    }
++    if (remove) status = STATUS_PROCEDURE_NOT_FOUND;
++    else if (!vacant) status = STATUS_INSUFFICIENT_RESOURCES;
++    else
+     {
+-        for (i = 0; i < process_notify_routine_ex_count; i++)
+-            if (process_notify_routines_ex[i] == callback)
++        /* DriverEntry supplies the precise owner even for a shared image.
++         * Outside initialization only an unambiguous module is sufficient. */
++        owner = TlsGetValue( driver_tls );
++        if (!owner) WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
++        {
++            if (driver->driver_obj.DriverStart != image) continue;
++            if (owner) goto done;
++            owner = driver;
++        }
++        if (!owner) goto done;
++        if (notify_stopping || drivers_stopping || owner->unloading || owner->teardown_error)
++        {
++            status = STATUS_DELETE_PENDING;
++            goto done;
++        }
++        vacant->owner = owner;
++        vacant->routine = routine;
++        vacant->image = image;
++        if (!(status = update_subscription( &vacant->epoch ))) image = NULL;
++        else memset( vacant, 0, sizeof(*vacant) );
++    }
++done:
++    LeaveCriticalSection( &drivers_cs );
++    if (image) FreeLibrary( image );
++    TRACE_(drivernotify)( "%s %s status %#lx.\n", remove ? "Remove" : "Register", notify_names[kind], status );
++    return status;
++}
++
++/* A module can host multiple services. Only the instance being torn down
++ * loses its registrations, including on a failed DriverEntry. */
++static void retire_driver_notifications( struct wine_driver *driver, BOOL remove )
++{
++    unsigned int kind, i;
++
++    for (kind = 0; kind < NOTIFY_COUNT; kind++)
++        for (i = 0; i < ARRAY_SIZE(notify_slots[kind]); i++)
++        {
++            struct notify_slot *slot = &notify_slots[kind][i];
++            HMODULE image = NULL;
++
++            EnterCriticalSection( &drivers_cs );
++            while (slot->owner == driver && slot->executing && slot->executing != GetCurrentThreadId())
++                SleepConditionVariableCS( &notify_cv, &drivers_cs, INFINITE );
++            if (remove && slot->owner == driver && !slot->removing) image = retire_notify_slot( slot );
++            LeaveCriticalSection( &drivers_cs );
++            if (image) FreeLibrary( image );
++        }
++}
++
++/* The server pins the original thread and process through the next exchange.
++ * Resolve the process under normal handle access checks, not by treating the
++ * notification as a client open, and hold an ordinary reference for the call.
++ * These are asynchronous observations, not a synchronous process-create veto. */
++static NTSTATUS deliver_notification( struct dispatch_context *context )
++{
++    const union irp_params *params = &context->params;
++    BOOLEAN create = !!(params->notify.flags & DEVICE_NOTIFY_CREATE);
++    BOOL thread = !!(params->notify.flags & DEVICE_NOTIFY_THREAD);
++    HANDLE pid = ULongToHandle( params->notify.pid );
++    unsigned int kind, i;
++    PS_CREATE_NOTIFY_INFO info = {0};
++    PEPROCESS process = NULL;
++    UNICODE_STRING *name = NULL;
++    NTSTATUS status = STATUS_SUCCESS;
++
++    info.Size = sizeof(info);
++    info.ParentProcessId = ULongToHandle( params->notify.parent );
++    info.CreatingThreadId.UniqueProcess = ULongToHandle( params->notify.creator_pid );
++    info.CreatingThreadId.UniqueThread = ULongToHandle( params->notify.creator_tid );
++
++    for (kind = 0; kind < NOTIFY_COUNT; kind++)
++    {
++        if ((kind == THREAD_NOTIFY) != thread) continue;
++        for (i = 0; i < ARRAY_SIZE(notify_slots[kind]); i++)
++        {
++            struct notify_slot *slot = &notify_slots[kind][i];
++            HMODULE image = NULL;
++            void *routine;
++
++            EnterCriticalSection( &drivers_cs );
++            if (!slot->routine || slot->removing || slot->owner->unloading || slot->owner->teardown_error ||
++                (int)(params->notify.epoch - slot->epoch) < 0)
+             {
+-                process_notify_routines_ex[i] = process_notify_routines_ex[--process_notify_routine_ex_count];
+-                return STATUS_SUCCESS;
++                LeaveCriticalSection( &drivers_cs );
++                continue;
+             }
+-        return STATUS_PROCEDURE_NOT_FOUND;
+-    }
++            slot->executing = GetCurrentThreadId();
++            routine = slot->routine;
++            LeaveCriticalSection( &drivers_cs );
+ 
+-    if (process_notify_routine_ex_count == MAX_PROCESS_NOTIFY_ROUTINES)
+-        return STATUS_INSUFFICIENT_RESOURCES;
++            if (kind == PROCESS_EX && !process && !status)
++            {
++                HANDLE handle = OpenProcess( PROCESS_QUERY_LIMITED_INFORMATION, FALSE, params->notify.pid );
++                if (!handle) status = RtlGetLastNtStatus();
++                else
++                {
++                    status = kernel_object_from_handle( handle, PsProcessType, (void **)&process );
++                    if (!status)
++                    {
++                        ObReferenceObject( process );
++                        if (create) info.ImageFileName = name = query_process_image_name( handle );
++                    }
++                    NtClose( handle );
++                }
++            }
++            if (kind == PROCESS_EX && !process)
++                WARN_(drivernotify)( "Cannot reference process, status %#lx.\n", status );
++            else
++            {
++                TRACE_(drivernotify)( "Invoke %s %s.\n", notify_names[kind], create ? "create" : "exit" );
++                if (kind == PROCESS_EX)
++                    ((PCREATE_PROCESS_NOTIFY_ROUTINE_EX)routine)( process, pid, create ? &info : NULL );
++                else if (kind == PROCESS_LEGACY)
++                    ((PCREATE_PROCESS_NOTIFY_ROUTINE)routine)( info.ParentProcessId, pid, create );
++                else
++                    ((PCREATE_THREAD_NOTIFY_ROUTINE)routine)( pid, ULongToHandle( params->notify.tid ), create );
++                TRACE_(drivernotify)( "Return %s %s.\n", notify_names[kind], create ? "create" : "exit" );
++            }
+ 
+-    process_notify_routines_ex[process_notify_routine_ex_count++] = callback;
+-    return STATUS_SUCCESS;
++            EnterCriticalSection( &drivers_cs );
++            slot->executing = 0;
++            if (slot->deferred)
++            {
++                image = slot->image;
++                memset( slot, 0, sizeof(*slot) );
++            }
++            WakeAllConditionVariable( &notify_cv );
++            LeaveCriticalSection( &drivers_cs );
++            if (image) FreeLibrary( image );
++        }
++    }
++    if (create && info.CreationStatus)
++        WARN_(drivernotify)( "Asynchronous creation status %#lx cannot veto startup.\n", info.CreationStatus );
++    free( name );
++    if (process) ObDereferenceObject( process );
++    return status;
+ }
+ 
++/* One persistent worker per subscribing pump. Creating a new thread for
++ * every event would itself generate unbounded thread notifications. The
++ * request pump services only local device I/O until the worker returns. */
++static struct
++{
++    HANDLE thread, ready, done;
++    struct dispatch_context *context;
++    NTSTATUS status;
++} notify_worker;
+ 
+-/***********************************************************************
+- *           PsSetCreateThreadNotifyRoutine   (NTOSKRNL.EXE.@)
+- */
+-NTSTATUS WINAPI PsSetCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE NotifyRoutine )
++static DWORD WINAPI notification_worker( void *arg )
+ {
+-    TRACE( "(%p)\n", NotifyRoutine );
++    for (;;)
++    {
++        WaitForSingleObject( notify_worker.ready, INFINITE );
++        if (!notify_worker.context) return 0;
++        notify_worker.status = deliver_notification( notify_worker.context );
++        SetEvent( notify_worker.done );
++    }
++}
+ 
+-    if (thread_notify_routine_count == MAX_THREAD_NOTIFY_ROUTINES)
+-        return STATUS_INSUFFICIENT_RESOURCES;
++static void close_notification_worker(void)
++{
++    if (notify_worker.thread)
++    {
++        notify_worker.context = NULL;
++        SetEvent( notify_worker.ready );
++        WaitForSingleObject( notify_worker.thread, INFINITE );
++        NtClose( notify_worker.thread );
++    }
++    if (notify_worker.ready) NtClose( notify_worker.ready );
++    if (notify_worker.done) NtClose( notify_worker.done );
++    memset( &notify_worker, 0, sizeof(notify_worker) );
++}
+ 
+-    thread_notify_routines[thread_notify_routine_count++] = NotifyRoutine;
+-    return STATUS_SUCCESS;
++static void stop_lifecycle_notifications(void)
++{
++    EnterCriticalSection( &drivers_cs );
++    if (!notify_stopping)
++    {
++        notify_stopping = TRUE;
++        if (update_subscription( NULL )) WARN_(drivernotify)( "Could not close subscription.\n" );
++    }
++    LeaveCriticalSection( &drivers_cs );
++    close_notification_worker();
+ }
+ 
++static NTSTATUS dispatch_notification( struct dispatch_context *context )
++{
++    if (notify_stopping) return STATUS_SUCCESS;
++    if (!notify_worker.thread)
++    {
++        if (!(notify_worker.ready = CreateEventW( NULL, FALSE, FALSE, NULL )) ||
++            !(notify_worker.done = CreateEventW( NULL, TRUE, FALSE, NULL )) ||
++            !(notify_worker.thread = CreateThread( NULL, 0, notification_worker, NULL, 0, NULL )))
++        {
++            close_notification_worker();
++            WARN_(drivernotify)( "Cannot start notification worker.\n" );
++            return STATUS_INSUFFICIENT_RESOURCES;
++        }
++    }
++    notify_worker.context = context;
++    ResetEvent( notify_worker.done );
++    SetEvent( notify_worker.ready );
++    wait_for_target( notify_worker.done );
++    return notify_worker.status;
++}
+ 
+ /***********************************************************************
+- *           PsRemoveCreateThreadNotifyRoutine  (NTOSKRNL.EXE.@)
++ *           PsSetCreateProcessNotifyRoutine   (NTOSKRNL.EXE.@)
+  */
+-NTSTATUS WINAPI PsRemoveCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE NotifyRoutine )
++NTSTATUS WINAPI PsSetCreateProcessNotifyRoutine( PCREATE_PROCESS_NOTIFY_ROUTINE callback, BOOLEAN remove )
+ {
+-    unsigned int i;
++    return change_notification( PROCESS_LEGACY, callback, remove );
++}
+ 
+-    TRACE( "(%p)\n", NotifyRoutine );
++/***********************************************************************
++ *           PsSetCreateProcessNotifyRoutineEx   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI PsSetCreateProcessNotifyRoutineEx( PCREATE_PROCESS_NOTIFY_ROUTINE_EX callback, BOOLEAN remove )
++{
++    return change_notification( PROCESS_EX, callback, remove );
++}
+ 
+-    for (i = 0; i < thread_notify_routine_count; i++)
+-        if (thread_notify_routines[i] == NotifyRoutine)
+-        {
+-            thread_notify_routines[i] = thread_notify_routines[--thread_notify_routine_count];
+-            return STATUS_SUCCESS;
+-        }
+-    return STATUS_PROCEDURE_NOT_FOUND;
++/***********************************************************************
++ *           PsSetCreateThreadNotifyRoutine   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI PsSetCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE routine )
++{
++    return change_notification( THREAD_NOTIFY, routine, FALSE );
+ }
+ 
++/***********************************************************************
++ *           PsRemoveCreateThreadNotifyRoutine  (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI PsRemoveCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE routine )
++{
++    return change_notification( THREAD_NOTIFY, routine, TRUE );
++}
+ 
+ /***********************************************************************
+  *           PsRemoveLoadImageNotifyRoutine  (NTOSKRNL.EXE.@)
+diff --git a/server/device.c b/server/device.c
+index 265e06b..dda81fd 100644
+--- a/server/device.c
++++ b/server/device.c
+@@ -101,12 +101,18 @@ struct device_manager
+     struct object         *sync;           /* sync object for wait/signal */
+     struct list            devices;        /* list of devices */
+     struct list            requests;       /* list of pending irps across all devices */
++    struct list            subscriber;     /* subscribed to process or thread events */
++    unsigned int           notify_mask;
++    unsigned int           notify_epoch;
++    unsigned int           notify_pending;
+     struct irp_call       *current_call;   /* ordinary dispatch, possibly suspended */
+     struct irp_call       *nested_call;    /* local I/O during a synchronous notification */
+     int                    nested;         /* manager sync currently filters external I/O */
+     struct wine_rb_tree    kernel_objects; /* map of objects that have client side pointer associated */
+ };
+ 
++static struct list subscribers = LIST_INIT(subscribers);
++
+ static void device_manager_dump( struct object *obj, int verbose );
+ static struct fd *device_manager_get_fd( struct object *obj );
+ static struct object *device_manager_get_sync( struct object *obj );
+@@ -432,6 +438,8 @@ static struct object *device_manager_device_open_file( struct object *obj, unsig
+         manager->sync         = NULL;
+         manager->current_call = manager->nested_call = NULL;
+         manager->nested = 0;
++        manager->notify_mask = manager->notify_epoch = manager->notify_pending = 0;
++        list_init( &manager->subscriber );
+         list_init( &manager->devices );
+         list_init( &manager->requests );
+         wine_rb_init( &manager->kernel_objects, compare_kernel_object );
+@@ -506,6 +514,78 @@ static void add_irp_to_queue( struct device_manager *manager, struct irp_call *i
+         signal_sync( manager->sync );
+ }
+ 
++DECL_HANDLER(set_device_notifications)
++{
++    struct device_manager *manager;
++
++    if (!(manager = (struct device_manager *)get_handle_obj( current->process, req->manager,
++                                                             0, &device_manager_ops ))) return;
++    if (manager->process != current->process || (req->mask & ~(DEVICE_NOTIFY_PROCESS | DEVICE_NOTIFY_THREAD)))
++        set_error( STATUS_INVALID_PARAMETER );
++    else
++    {
++        if (manager->notify_mask) list_remove( &manager->subscriber );
++        manager->notify_mask = req->mask;
++        if (req->mask) list_add_tail( &subscribers, &manager->subscriber );
++        reply->epoch = ++manager->notify_epoch;
++    }
++    release_object( manager );
++}
++
++/* This is an observation, not a gate on startup. The queued thread reference
++ * also pins its process and both ids through dispatch or manager teardown.
++ * Never give the host a target handle or run this as nested local I/O. */
++void notify_device_managers( struct thread *thread, unsigned int flags )
++{
++    struct process *process = thread->process;
++    struct device_manager *manager;
++    union irp_params params = { .type = IRP_CALL_NOTIFY };
++    unsigned int error = get_error();
++    struct device_manager *local[8], **wake = local;
++    unsigned int count = 0, i;
++    struct irp_call *irp;
++
++    if (list_empty( &subscribers )) return;
++    LIST_FOR_EACH_ENTRY( manager, &subscribers, struct device_manager, subscriber )
++        if (manager->notify_mask & flags) ++count;
++    if (!count) return;
++    if (count > ARRAY_SIZE(local) && !(wake = malloc( count * sizeof(*wake) ))) return;
++    count = 0;
++    params.notify.flags = flags;
++    params.notify.pid = process->id;
++    params.notify.tid = thread->id;
++    params.notify.parent = process->parent_id;
++    params.notify.creator_pid = process->creator_pid;
++    params.notify.creator_tid = process->creator_tid;
++
++    LIST_FOR_EACH_ENTRY( manager, &subscribers, struct device_manager, subscriber )
++    {
++        if (!(manager->notify_mask & flags)) continue;
++        params.notify.epoch = manager->notify_epoch;
++        /* A stopped pump must not retain an unbounded number of dead objects. */
++        if (manager->notify_pending >= 4096 || !(irp = create_irp( NULL, &params, NULL )))
++        {
++            if (debug_level) fprintf( stderr, "device: dropped lifecycle notification\n" );
++            continue;
++        }
++        /* The queue takes create_irp's reference. Signal only after the
++         * complete broadcast: waking a broken waiter may tear down its host
++         * synchronously and in turn publish another exit. */
++        manager->notify_pending++;
++        irp->thread = (struct thread *)grab_object( thread );
++        if (!manager->nested && list_empty( &manager->requests ))
++            wake[count++] = (struct device_manager *)grab_object( manager );
++        list_add_tail( &manager->requests, &irp->mgr_entry );
++    }
++    for (i = 0; i < count; i++)
++    {
++        signal_sync( wake[i]->sync );
++        release_object( wake[i] );
++    }
++    if (wake != local) free( wake );
++    set_error( error );
++}
++
+ /* Called only from open_file_object. A failed name lookup has no known
+  * target, and is not evidence that any particular device was requested. */
+ void trace_device_open( const struct object *obj, const char *stage, unsigned int status )
+@@ -727,6 +807,7 @@ static int fill_irp_params( struct device_manager *manager, struct irp_call *irp
+     switch (irp->params.type)
+     {
+     case IRP_CALL_NONE:
++    case IRP_CALL_NOTIFY:
+     case IRP_CALL_CLOSE:
+     case IRP_CALL_FREE:
+     case IRP_CALL_CANCEL:
+@@ -1051,6 +1132,7 @@ static void device_manager_destroy( struct object *obj )
+     struct kernel_object *kernel_object;
+     struct list *ptr;
+ 
++    if (manager->notify_mask) list_remove( &manager->subscriber );
+     if (manager->current_call)
+     {
+         release_object( manager->current_call );
+@@ -1374,7 +1456,8 @@ DECL_HANDLER(get_next_device_request)
+ 
+         irp = LIST_ENTRY( ptr, struct irp_call, mgr_entry );
+ 
+-        thread = irp->thread ? irp->thread : current;
++        /* An observed thread is not an I/O caller. */
++        thread = irp->thread && irp->params.type != IRP_CALL_NOTIFY ? irp->thread : current;
+         reply->client_thread = get_kernel_object_ptr( manager, &thread->obj );
+         reply->client_tid    = get_thread_id( thread );
+ 
+@@ -1394,6 +1477,7 @@ DECL_HANDLER(get_next_device_request)
+                     iosb->in_data = NULL;
+                     iosb->in_size = 0;
+                 }
++                if (irp->params.type == IRP_CALL_NOTIFY) manager->notify_pending--;
+                 list_remove( &irp->mgr_entry );
+                 list_init( &irp->mgr_entry );
+                 if (!next_device_request( manager )) reset_sync( manager->sync );
+diff --git a/server/file.h b/server/file.h
+index ed2d23a..d0ea5d4 100644
+--- a/server/file.h
++++ b/server/file.h
+@@ -209,6 +209,8 @@ extern struct obj_locator get_shared_object_locator( volatile void *object_shm )
+ 
+ /* device functions */
+ 
++extern void notify_device_managers( struct thread *thread, unsigned int flags );
++
+ extern bool query_device_file_name( struct object *obj, obj_handle_t *wait, bool object_name );
+ /* Owned by one file open. Each recursive link resolution can add a piece
+  * of the final device-relative file name before the link is released. */
+diff --git a/server/process.c b/server/process.c
+index 004fa4e..8900f76 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -646,6 +646,8 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
+     }
+     process->sync            = NULL;
+     process->parent_id       = 0;
++    process->creator_pid     = 0;
++    process->creator_tid     = 0;
+     process->debug_obj       = NULL;
+     process->debug_event     = NULL;
+     process->handles         = NULL;
+@@ -1028,6 +1030,8 @@ void remove_process_thread( struct process *process, struct thread *thread )
+     assert( process->running_threads > 0 );
+     assert( !list_empty( &process->thread_list ));
+ 
++    if (thread->initialized && !thread->is_system && is_process_init_done( process ))
++        notify_device_managers( thread, DEVICE_NOTIFY_THREAD );
+     list_remove( &thread->proc_entry );
+     if (!thread->is_system) process->user_threads--;
+ 
+@@ -1035,6 +1039,7 @@ void remove_process_thread( struct process *process, struct thread *thread )
+     {
+         /* we have removed the last running thread, exit the process */
+         process->exit_code = thread->exit_code;
++        if (is_process_init_done( process )) notify_device_managers( thread, DEVICE_NOTIFY_PROCESS );
+         generate_debug_event( thread, DbgExitProcessStateChange, process );
+         list_remove( &process->entry );
+         process_killed( process );
+@@ -1326,6 +1331,8 @@ DECL_HANDLER(new_process)
+                                     handles, req->handles_size / sizeof(*handles), token )))
+         goto done;
+ 
++    process->creator_pid = current->process->id;
++    process->creator_tid = current->id;
+     process->machine = req->machine;
+     process->startup_info = (struct startup_info *)grab_object( info );
+ 
+@@ -1478,6 +1485,7 @@ DECL_HANDLER(get_startup_info)
+ DECL_HANDLER(init_process_done)
+ {
+     struct process *process = current->process;
++    struct thread *thread;
+ 
+     if (is_process_init_done(process))
+     {
+@@ -1491,9 +1499,18 @@ DECL_HANDLER(init_process_done)
+     process->start_time = current_time;
+ 
+     init_process_tracing( process );
++    if (!current) return;  /* tracing setup can terminate the process */
+     generate_startup_debug_events( process );
+     set_process_startup_state( process, STARTUP_DONE );
+ 
++    /* Do not publish an aborted startup. Include any user thread which
++     * finished init_thread before the first thread reached this point. */
++    current->initialized = 1;
++    notify_device_managers( current, DEVICE_NOTIFY_PROCESS | DEVICE_NOTIFY_CREATE );
++    LIST_FOR_EACH_ENTRY( thread, &process->thread_list, struct thread, proc_entry )
++        if (thread->initialized && !thread->is_system)
++            notify_device_managers( thread, DEVICE_NOTIFY_THREAD | DEVICE_NOTIFY_CREATE );
++
+     if (process->image_info.subsystem != IMAGE_SUBSYSTEM_WINDOWS_CUI)
+         process->idle_event = create_event( NULL, empty_str, 0, 1, 0, NULL );
+     if (process->debug_obj) set_process_debug_flag( process, 1 );
+diff --git a/server/process.h b/server/process.h
+index f5f2fab..4538bed 100644
+--- a/server/process.h
++++ b/server/process.h
+@@ -40,6 +40,8 @@ struct process
+     struct object       *sync;            /* sync object for wait/signal */
+     struct list          entry;           /* entry in system-wide process list */
+     process_id_t         parent_id;       /* parent process id (at the time of creation) */
++    process_id_t         creator_pid;     /* creating process, not necessarily the parent */
++    thread_id_t          creator_tid;     /* creating thread, if known */
+     struct list          thread_list;     /* thread list */
+     struct debug_obj    *debug_obj;       /* debug object debugging this process */
+     struct debug_event  *debug_event;     /* debug event being sent to debugger */
+diff --git a/server/protocol.def b/server/protocol.def
+index 05c6012..7dc3c59 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -781,7 +781,8 @@ enum irp_type
+     IRP_CALL_FREE,
+     IRP_CALL_CANCEL,
+     IRP_CALL_CLEANUP,
+-    IRP_CALL_QUERY_INFO
++    IRP_CALL_QUERY_INFO,
++    IRP_CALL_NOTIFY
+ };
+ 
+ union irp_params
+@@ -861,6 +862,17 @@ union irp_params
+         int              __pad;
+         client_ptr_t     irp;       /* opaque cookie for canceled irp */
+     } cancel;
++    struct
++    {
++        enum irp_type    type;      /* IRP_CALL_NOTIFY */
++        unsigned int     flags;     /* DEVICE_NOTIFY_* */
++        unsigned int     epoch;     /* subscription at enqueue time */
++        process_id_t     pid;
++        thread_id_t      tid;
++        process_id_t     parent;
++        process_id_t     creator_pid;
++        thread_id_t      creator_tid;
++    } notify;
+ };
+ 
+ /* information about a PE image mapping, roughly equivalent to SECTION_IMAGE_INFORMATION */
+@@ -4453,3 +4465,14 @@ struct kernel_module_info
+ @REPLY
+     unsigned int count;          /* live process handles */
+ @END
++
++/* Subscribe a device manager to future process and thread transitions. */
++#define DEVICE_NOTIFY_PROCESS 0x01
++#define DEVICE_NOTIFY_THREAD  0x02
++#define DEVICE_NOTIFY_CREATE  0x04
++@REQ(set_device_notifications)
++    obj_handle_t manager;        /* caller's own device manager */
++    unsigned int mask;           /* PROCESS and/or THREAD, zero to unsubscribe */
++@REPLY
++    unsigned int epoch;          /* exclude queued events from prior registrations */
++@END
+diff --git a/server/thread.c b/server/thread.c
+index df16c8c..d966371 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -371,6 +371,7 @@ static inline void init_thread_structure( struct thread *thread )
+     thread->suspend         = 0;
+     thread->dbg_hidden      = 0;
+     thread->bypass_proc_suspend = 0;
++    thread->initialized     = 0;
+     thread->is_system       = 0;
+     thread->desktop_users   = 0;
+     thread->token           = NULL;
+@@ -724,7 +725,7 @@ struct thread *get_thread_from_tid( int tid )
+ 
+     LIST_FOR_EACH_ENTRY( thread, &thread_list, struct thread, entry )
+     {
+-        if (thread->unix_tid == tid) return thread;
++        if (thread->state != TERMINATED && thread->unix_tid == tid) return thread;
+     }
+     return NULL;
+ }
+@@ -736,7 +737,7 @@ struct thread *get_thread_from_pid( int pid )
+ 
+     LIST_FOR_EACH_ENTRY( thread, &thread_list, struct thread, entry )
+     {
+-        if (thread->unix_pid == pid) return thread;
++        if (thread->state != TERMINATED && thread->unix_pid == pid) return thread;
+     }
+     return NULL;
+ }
+@@ -1807,6 +1808,9 @@ DECL_HANDLER(init_thread)
+     set_thread_base_priority( current, current->base_priority );
+     set_thread_affinity( current, current->affinity );
+ 
++    current->initialized = 1;
++    if (!current->is_system && is_process_init_done( current->process ))
++        notify_device_managers( current, DEVICE_NOTIFY_THREAD | DEVICE_NOTIFY_CREATE );
+     reply->suspend = (is_thread_suspended( current ) || current->context != NULL);
+ }
+ 
+diff --git a/server/thread.h b/server/thread.h
+index 5332c71..adc037f 100644
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -100,6 +100,7 @@ struct thread
+     int                    base_priority; /* base priority level (relative to process base priority class) */
+     int                    disable_boost; /* disable thread priority boost */
+     int                    suspend;       /* suspend count */
++    bool                   initialized;   /* completed client initialization */
+     bool                   is_system;     /* system thread (kernel mode only) */
+     bool                   dbg_hidden;    /* hidden from debugger */
+     bool                   bypass_proc_suspend; /* will still run if the process is suspended */
+diff --git a/server/trace.c b/server/trace.c
+index adc4e44..bb11b98 100644
+--- a/server/trace.c
++++ b/server/trace.c
+@@ -487,6 +487,9 @@ static void dump_irp_params( const char *prefix, const union irp_params *data )
+         dump_uint64( ",file=", &data->query.file );
+         fputc( '}', stderr );
+         break;
++    case IRP_CALL_NOTIFY:
++        fprintf( stderr, "%s{NOTIFY,flags=%x}", prefix, data->notify.flags );
++        break;
+     case IRP_CALL_FREE:
+         fprintf( stderr, "%s{FREE", prefix );
+         dump_uint64( ",obj=", &data->free.obj );
+diff --git a/tools/make_requests b/tools/make_requests
+index 84930fa..6968129 100755
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,8 +327,8 @@ sub GET_PROTOCOL_VERSION()
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    # A separate process handle count request keeps get_process_info within 64 bytes.
+-    return $protocol < 1006 ? 1006 : $protocol;
++    # Device manager subscriptions and lifecycle notifications require 1008.
++    return $protocol < 1007 ? 1007 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server

@@ -174,8 +174,8 @@ else
   fail "driver compatibility tests"; tail -n 20 "$WORK/drivers.log"
 fi
 
-if bash "$REPO/tests/runtime/multihost-checks.sh" "$RT" "$SRC" "$OBJ" >"$WORK/multihost.log" 2>&1; then
-  pass "nested driver status across independent hosts and last-host shutdown"
+if bash "$REPO/tests/runtime/multihost-checks.sh" "$RT" "$SRC" "$OBJ" --trace-service-api --notify-lifecycle >"$WORK/multihost.log" 2>&1; then
+  pass "SCM API results, inter-host process and thread callbacks, reentrant I/O and last-host shutdown"
 else
   fail "multi-host driver status"; tail -n 20 "$WORK/multihost.log"
 fi

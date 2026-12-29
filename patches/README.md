@@ -632,6 +632,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0274` | winegstreamer: opt in to system-memory video output for Unreal Engine | winevideo, adapted for FineWine |
 | `0275` | ntdll: inspect service notification header sizes without reading text on request | FineWine |
 | `0276` | sechost: trace completed service API calls without service names or argument text | FineWine |
+| `0277` | server, ntoskrnl: notify subscribed driver hosts of initialized process and thread lifetimes | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -1681,6 +1682,11 @@ input-method ones:
   service API results with public numeric fields. Failed operations do not
   read the status buffer. Use `+timestamp,+pid` to identify the calling
   process and thread, not the service. See the [SCM checks](../scripts/README.md#service-configuration-and-multihost-checks).
+- `0277-ntoskrnl-driver-lifecycle-notifications.patch`: publish actual startup
+  and exit observations instead of firing callbacks on object lookup. The
+  per-host worker permits nested device I/O; callbacks drain per service.
+  Regenerate protocol 1008 and rebuild wineserver, Unix ntdll and both
+  ntoskrnl images. See [scope and checks](../docs/project-information/65-driver-host-and-wdf.md#0277-driver-lifecycle-notifications).
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:

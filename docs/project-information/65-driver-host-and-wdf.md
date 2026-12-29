@@ -421,6 +421,43 @@ The probe does not interrupt an active MountMgr query.
 The [buffered IOCTL test](../../tests/runtime/driver-buffered-ioctl.c) failed nine of ten cases per architecture on `0272`. All 30 passed on `0273`.
 The traced suite accepted 25,251 `driverio` and 1,928 `device-open` records. Neither appeared in the default run. Both named-target and queue architectures, multihost, service configuration and notification checks passed.
 
+## 0277 driver lifecycle notifications
+
+In the [two-host test](../../tests/runtime/driver-notify-lifecycle.c), a
+controller and child synchronize with events. Neither the child nor its
+worker opens a device. On `0276` both hosts missed all three creations
+and exits in the passive round. Explicit lookup in the next round produced
+only creation callbacks. The referenced process's exit status already went
+from `0x103` to `0x59`; status alone did not establish event delivery.
+
+[0277](../../patches/runtime/0277-ntoskrnl-driver-lifecycle-notifications.patch)
+uses successful server initialization and actual thread removal. A manager
+subscribes only for the registered classes. Its FIFO holds a thread and hence
+its process, not a recycled numeric ID, until the next exchange or teardown.
+A registration epoch excludes older queued events. The driver host uses its
+own checked query handle for the Ex object. An unqueryable process is not
+replaced by another object. An unresponsive host can lose observations at
+4,096 queued notifications or on allocation failure; delivery does not gate
+process startup or termination.
+
+Both hosts observed one creation and exit per subject with Ex, legacy and
+thread callbacks. Repeated lookups produced no additional events. The Ex
+creation record identified the creator, and the exit record was null.
+Original thread references retained their IDs and process association after
+exit. After the controller closed the original handles, each host could
+reopen the same process object and read its final status, including after
+the other host stopped. The separate [reentry probe](../../tests/runtime/driver-notify-reentry.c)
+requires CREATE, CLEANUP and CLOSE on a second device during the callback.
+The host pump services local requests while a serial worker executes the
+callback. Unregister waits for outstanding calls, and the driver loader
+retires registrations by service instance rather than by shared image.
+
+These callbacks are asynchronous, not a synchronous creation veto or a
+switch into the creator's or terminating thread's context. The Ex payload
+is partial: the image name is queried when available, not a guarantee of
+an exact open name, file object or command line. None of these tests
+establishes the health or compatibility of a third-party driver.
+
 ## Collecting a startup trace
 
 Finish any runtime update and let Wine exit normally. In **Run Command**, enable logging for this run, add `+timestamp,+pid,trace+wdfldr,trace+driverinit` and run the command.

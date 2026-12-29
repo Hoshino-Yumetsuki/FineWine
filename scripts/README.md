@@ -184,6 +184,22 @@ by this channel. A successful outer status query includes its nested `Ex`
 query, not two independent observations. The caller's PID/TID and numeric
 results alone cannot establish which service an arbitrary call targeted.
 
+For `0277` or later append `--notify-lifecycle` to test process and thread
+notifications in two independent ARM64 hosts. Each host observes the same
+child with and without a kernel lookup. The test also retains references
+across exit, checks a real final status and exercises synchronous same-host
+I/O from inside a callback. Combine both options to check SCM tracing too:
+
+```sh
+bash tests/runtime/multihost-checks.sh "$RT" "$SRC" "$OBJ" --trace-service-api --notify-lifecycle
+```
+
+For a separate diagnostic run, `trace+drivernotify` on the host reports
+registration and removal results, callback class and entry/return. No
+callback address, observed process identity, filename or command line is
+included. Events are asynchronous observations; they cannot veto creation
+or reproduce the original thread context. See the [lifetime checks](../docs/project-information/65-driver-host-and-wdf.md#0277-driver-lifecycle-notifications).
+
 ### Process snapshots
 
 ```sh
