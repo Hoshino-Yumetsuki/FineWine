@@ -184,6 +184,19 @@ by this channel. A successful outer status query includes its nested `Ex`
 query, not two independent observations. The caller's PID/TID and numeric
 results alone cannot establish which service an arbitrary call targeted.
 
+### Process snapshots
+
+```sh
+bash tests/runtime/process-snapshot-checks.sh "$RT" "$SRC" "$OBJ"
+```
+
+An ARM64 controller uses `NtQuerySystemInformation(SystemProcessInformation)`
+to follow its own child and worker thread. The test compares IDs, session
+and image basename, then verifies that each exited object disappears from
+fresh snapshots while its original handle remains open. A separate
+`GetProcessInformation(ProcessMachineTypeInfo)` query checks the machine;
+the snapshot is not an architecture oracle. This test does not use a driver.
+
 ### Service notification checks
 
 ```sh

@@ -180,6 +180,12 @@ else
   fail "multi-host driver status"; tail -n 20 "$WORK/multihost.log"
 fi
 
+if bash "$REPO/tests/runtime/process-snapshot-checks.sh" "$RT" "$SRC" "$OBJ" >"$WORK/process-snapshot.log" 2>&1; then
+  pass "process snapshot identity and thread lifetime across child exit; separate process machine query"
+else
+  fail "process snapshot"; tail -n 10 "$WORK/process-snapshot.log"
+fi
+
 if bash "$REPO/tests/runtime/service-notification-checks.sh" "$RT" "$SRC" "$OBJ" >"$WORK/notification.log" 2>&1; then
   pass "service notification comparisons are opt-in and reject inaccessible or ambiguous input"
 else
