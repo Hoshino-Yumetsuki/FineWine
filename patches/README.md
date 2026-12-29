@@ -45,11 +45,11 @@ directory. Details and authorship: [Licence and provenance](#licence-and-provena
 
 | Folder | Patches | Applied to | Applied by | Used by |
 |---|---|---|---|---|
-| `x64/stage1-macos` | 13 | CrossOver 26.3 Wine source (Wine 11.0) | `scripts/build-wine.sh apply` | Patcher, x64 |
+| `x64/stage1-macos` | 15 | CrossOver 26.3 Wine source (Wine 11.0) | `scripts/build-wine.sh apply` | Patcher, x64 |
 | `x64/stage2-dwproton` | 41 (`misc` 4, `em-backports` 17, `ace-core` 20) | same | same | Patcher, x64 |
 | `x64/moltenvk` | 7 + 1 SPIRV-Cross | MoltenVK v1.4.2 | `scripts/build-moltenvk.sh` | Patcher (x64 and ARM payloads) and FineWine |
 | `ARM` | 17 (`stage1-macos` 7, `stage2-dwproton/ace-core` 6, `misc` 4) + `winemac-shim/fwalpha.m` | Wine 11.21 | `scripts/build-wine-arm.sh apply` | Patcher, ARM; also the base of FineWine's runtime |
-| `runtime` | 182 | Wine 12.0-rc1, after `ARM` | `scripts/build-finewine-runtime.sh apply` | FineWine |
+| `runtime` | 262 | Wine 12.0-rc1, after `ARM` | `scripts/build-finewine-runtime.sh apply` | FineWine |
 | `fex` | 23 | FEX-2612 | `scripts/build-fex.sh` | FineWine |
 | `dxmt` | 25 + meson cross file | DXMT (`DXMT_COMMIT`) | `scripts/build-dxmt.sh` | FineWine |
 | `dxvk` | 3 | DXVK 1.10.3 from CrossOver's source archive | `scripts/build-dxvk.sh` | FineWine |
@@ -552,6 +552,79 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0193` | win32u: expose Mac system fonts to programs that read the Windows Fonts folder directly | FineWine |
 | `0195` | winemac: a display attached after Wine started gets its original mode recorded, so Retina mode reports it in pixels (it was reported in points, and windows on it were half size) | FineWine |
 | `0196` | ntdll: reclaim private copies of zero pages on `MEM_RESET` on Apple silicon | FineWine |
+| `0197` | ntoskrnl: report the current thread's owning process, PID and user TEB | DWProton port |
+| `0198` | ntoskrnl, server, ntdll, wow64: enumerate loaded driver images in both system module lists | DWProton port, reworked for Wine 12 |
+| `0199` | ntoskrnl, ntdll, wow64: keep data section views alive while locked MDLs alias them | DWProton behavior, reworked for Wine 12 |
+| `0200` | ntoskrnl: return referenced lower and base devices from an attachment stack | FineWine |
+| `0201` | ntoskrnl: query file information using a file object or a device request | FineWine |
+| `0202` | services, winedevice: select the driver host from the PE machine type on ARM64 | FineWine |
+| `0203` | ntoskrnl: open ordinary files with `IoCreateFileSpecifyDeviceObjectHint` and a NULL hint | FineWine |
+| `0204` | ntdll, ntoskrnl: share generic AVL table operations, including kernel Full lookup and insertion | FineWine |
+| `0205` | server: route concurrent Mach port messages to the sending thread without blocking other clients | FineWine |
+| `0206` | ntoskrnl: select the file's base device and the top of its associated stack | FineWine |
+| `0207` | ntoskrnl, services: release failed driver loads and report refused driver stops | FineWine |
+| `0208` | server, ntoskrnl, HTTP and HID drivers: separate last-handle cleanup from final device file close | FineWine |
+| `0209` | ntoskrnl, server: open named devices in the calling driver host with `IoGetDeviceObjectPointer` | FineWine |
+| `0210` | ntoskrnl, sechost: reserve driver names through startup and unload, and separate driver stops from Win32 dispatcher exit | FineWine |
+| `0211` | wdfldr, ntoskrnl: load a registered framework in the driver host and bind clients to its callbacks | FineWine, registry layout from DWProton |
+| `0212` | wdfldr: trace framework lookup separately from provider binding | FineWine |
+| `0213` | ntoskrnl: report driver startup failures in the stopped service status | FineWine |
+| `0214` | ntoskrnl: allocate and look up client extensions on the driver object | FineWine |
+| `0215` | ntoskrnl: trace image load failures and actual DriverEntry calls and returns | FineWine |
+| `0216` | wdfldr: distinguish invalid client requests from registry lookup failures | FineWine |
+| `0217` | ntoskrnl: map processor numbers, restore nested group affinities and synchronize processor broadcasts | FineWine |
+| `0218` | ntoskrnl: support nonblocking guarded mutex acquisition and track guarded regions per thread | FineWine |
+| `0219` | ntoskrnl: transfer a final deferred object reference to a worker | FineWine |
+| `0220` | wdfldr: expose the standard loader and diagnostic query interfaces | FineWine |
+| `0221` | wdfldr, ntoskrnl, server: open the registering provider's control device and close it before unload | FineWine |
+| `0222` | kernel32: support thread profiling queries and hardware counter profiles | FineWine |
+| `0223` | riched20: read explicit UTF-8 RTF and show saved field results | FineWine |
+| `0224` | ntoskrnl: driver-specific keys, image paths, framework startup queries, fast mutexes and deferred calls | FineWine, informed by TUR |
+| `0225` | ntoskrnl, server: enforce device DACLs, class settings and exclusive opens before dispatch | FineWine |
+| `0226` | ntoskrnl, hal: track logical IRQL across locks, DPCs and processor broadcasts | FineWine |
+| `0227` | server, ntdll, ntoskrnl: measure sleep bias and report interrupt times in 100 ns units | FineWine |
+| `0228` | ntoskrnl: honor driver file creation context or fail before touching the file | FineWine |
+| `0229` | ntoskrnl, winedevice: trace service STOP, driver unload and host shutdown separately | FineWine |
+| `0230` | ntoskrnl: waitable executive timers, queued callbacks and deletion after callback completion | FineWine |
+| `0231` | services: distinguish driver and host STOP requests, status reports and process exit cleanup | FineWine |
+| `0232` | ntoskrnl: set DO_DEVICE_INITIALIZING on new device objects so KMDF can create the default queue | FineWine |
+| `0233` | ntoskrnl, ddk: size MDLs with pointer-sized page entries and support partial I/O buffers | FineWine |
+| `0234` | msvcrt: read FH4 exception descriptors with basic block transformation flags and full-width compact integers | FineWine |
+| `0235` | ntoskrnl, ddk: implement coalescable WDM timers, read signal state and queue timer DPCs | FineWine |
+| `0236` | ntdll: honor a strict deadline inserted inside a threadpool timer window | FineWine |
+| `0237` | ntoskrnl, ddk: implement IoSetCompletionRoutineEx, propagate pending and select callbacks by current IRP status | FineWine |
+| `0238` | ntoskrnl, ddk: track thread activity IDs, IRP activity IDs and per-request wake marks | FineWine |
+| `0239` | ntoskrnl, ddk: map a device object to a stable 32-bit WMI provider ID | FineWine |
+| `0240` | server: optionally trace termination requests separately from final process exit codes | FineWine |
+| `0241` | cfgmgr32: size and terminate ANSI and Unicode device interface lists in the caller's encoding | FineWine |
+| `0242` | ntoskrnl, ddk: enumerate registered device interfaces by class, PDO and enabled state | FineWine |
+| `0243` | ntoskrnl, ddk: deliver and drain local device interface notifications, defer activation until PnP start succeeds | FineWine |
+| `0244` | server, ntoskrnl, mountmgr: forward device-relative names at CREATE and reject unresolved raw-volume children | FineWine |
+| `0245` | server, ntoskrnl, ntdll, wow64: query the driver for the name of an open device file | FineWine |
+| `0246` | ntoskrnl, server, ddk: deliver file-target notifications and service nested I/O within a driver host | FineWine |
+| `0247` | ntoskrnl: query WOW64 and debug-port state for the referenced process, including native ARM64 | FineWine, after DWProton |
+| `0248` | services: track independently reported nested driver instances across host shutdown | FineWine |
+| `0249` | ntoskrnl, ddk: track bug-check reason callback registration and removal in the supplied record | FineWine |
+| `0250` | ntoskrnl, ddk: implement shared and exclusive executive push locks, including try-acquire | FineWine |
+| `0251` | ntdll: compare a known service notification code on request without logging the message or code | FineWine |
+| `0252` | ntoskrnl, ddk: set one parameter in an absolute audit array without reporting an event | FineWine |
+| `0253` | ntoskrnl: trace device and driver lookups, request dispatch and I/O completion separately | FineWine |
+| `0254` | ntoskrnl, ddk: reject duplicate device links and trace device registration and link publication | FineWine |
+| `0255` | server: trace unresolved file-object names and the last open stage for driver devices on request | FineWine |
+| `0256` | server: resolve `\GLOBAL??` and `\??` to the same DOS device directory | FineWine |
+| `0257` | ntoskrnl, ddk: set synchronous and alertable file flags from the open mode | FineWine |
+| `0258` | server, ntoskrnl: preserve device-relative paths in link targets and local CREATE replies | FineWine |
+| `0259` | server: distinguish missing DOS links, device names and pipe names in opt-in traces | FineWine |
+| `0260` | server, ntdll, ntoskrnl: deliver CREATE disposition, file attributes and the actual completion result | FineWine |
+| `0261` | server: report unresolved DOS drive letters separately from other DOS names | FineWine |
+| `0262` | ntdll: resolve ordinary native volume file opens through an existing, verified DOS mapping | FineWine |
+| `0263` | kernelbase: handle large DOS-device query buffers and long directory entries | FineWine |
+| `0264` | server, ntdll, kernelbase: defer CREATE handle inheritance, preserve informational success and reserve cleanup | FineWine |
+| `0265` | server, ntdll: scope temporary volume handles to the opening thread and distinguish missing paths | FineWine |
+| `0266` | server, ntdll: count live process handles and enforce query access | FineWine |
+| `0267` | ntdll, wow64: open existing files under `\SystemRoot` and query their attributes | FineWine |
+| `0268` | ntdll: deliver completion packets after successful inline overlapped file locks | FineWine |
+| `0269` | wow64, ntdll: keep DriverStore in the native file-system view | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -1544,6 +1617,455 @@ input-method ones:
   memory log's `reset-remapped` counts MiB replaced, not unique pages or physical savings.
   `tests/runtime/mem-reset.c` measures the Wine process before and after each reset and
   checks page protections, write tracking and shared mappings.
+
+- `0197-ntoskrnl-thread-information.patch`: port the current thread process, process ID and
+  TEB queries from `wine-dwproton` `635747b5530b`. During an I/O request they refer to the
+  client thread, not the thread dispatching the request. A system thread has no user TEB.
+  The existing ARM `ace-core/0006` already refreshes pending process exit status.
+- `0198-ntdll-report-loaded-driver-images.patch`: replace Wine's fixed `mountmgr.sys` entry
+  with records tied to mapped driver images. Keep Wine's two kernel and HAL entries.
+  Both system information classes (11 and 77) use the same list, including through WoW64.
+  The server drops entries on failed initialization, final unload or host exit. Regenerate
+  the protocol with `tools/make_requests` and rebuild the server and clients together
+  (standalone protocol 995 here, 996 with `0208`, 997 with `0209`; not a CrossOver module replacement).
+  `tests/runtime/driver-checks.sh` uses a temporary prefix, WineBus and test drivers
+  to check enumeration, shared image counts and thread identity. WoW64 translates
+  the 32-bit driver's base for the server
+  lookup only. A native caller gets the driver's address without the window offset;
+  Wine's WoW64 conversion still clears the image base in both layouts.
+  These tests don't establish the continued operation of any third-party driver.
+- `0199-ntoskrnl-mdl-view-lifetime.patch`: Wine aliases the original address for an MDL
+  mapping. Defer unmapping the underlying data section until the last such mapping is
+  released. The bookkeeping is serialized with Wine's view tree. This does not pin
+  physical pages or create a second address. `tests/runtime/mdl-view-lifetime.c` checks
+  two disjoint MDLs, repeated mapping and concurrent release.
+- `0200-ntoskrnl-device-stack-queries.patch`: `IoGetLowerDeviceObject` and
+  `IoGetDeviceAttachmentBaseRef` traverse the real attachment chain and take references
+  before releasing the stack lock. `tests/runtime/driver-stack.c` checks the links on
+  three devices, detachment and reference ownership. File-system VPBs aren't modeled.
+- `0201-ntoskrnl-query-file-information.patch`: use `NtQueryInformationFile` on a temporary
+  handle for ordinary files and send `IRP_MJ_QUERY_INFORMATION` to a device stack directly.
+  `tests/runtime/driver-file.c` queries a file after closing its original handle and checks
+  short buffers and invalid classes. `driver-thread.c` checks pending requests completed
+  inline and from a separate system thread.
+- `0202-services-select-the-driver-host-architecture.patch`: build `winedevice.exe` as
+  ARM64X. On ARM64, use Wine's MSI custom action server mechanism to start its ARM64EC
+  side for AMD64 driver images. Don't share a host across incompatible machines in the
+  same service group. Probe the default `System32\drivers\<service>.sys` if `ImagePath`
+  is absent. A WoW64 installation with both a native and a redirected x86 image keeps
+  the x86 route. Select 32-bit host directories by machine, without changing general
+  file redirection. Undo the pending driver association if the control lock times out
+  before dispatch. `tests/runtime/driver-checks.sh` uses local drivers in a disposable
+  prefix: ARM64, x64 with the MinGW DDK and FEX, and i386 with 32-bit translation.
+  This Runtime doesn't build an ARM32 host.
+- `0203-ntoskrnl-open-files-without-device-hint.patch`: declare the full 15-argument
+  `IoCreateFileSpecifyDeviceObjectHint` interface. For ordinary files with no hint or
+  special I/O manager options, pass the open to `NtCreateFile`. Explicit hints remain
+  unsupported rather than silently routing to the wrong device. `driver-file.c` checks
+  that a rejected hint does not create the file and a subsequent ordinary create works.
+- `0204-rtl-generic-avl-tables.patch`: share one AVL implementation between `ntdll`
+  and `ntoskrnl`. The kernel Full lookup and insert operations use the same nodes as
+  ordinary lookup, insertion, enumeration and deletion. The caller supplies comparison,
+  allocation, deallocation and locking. `tests/runtime/driver-avl.c` checks ordering,
+  parent links, height, balance and stable addresses after each insert and delete, plus
+  duplicate keys and allocation failure. `tests/runtime/ntdll-avl.c` runs 50,000 mixed
+  inserts and deletes with variable-sized records through the separate user-mode exports.
+  Indexed lookup (`RtlGetElementGenericTableAvl`) remains unimplemented.
+- `0205-server-route-concurrent-mach-ports.patch`: multiple processes can send their
+  startup port pairs before the server handles any one `init_process_done`. Save each
+  send right on its actual thread, checking the Mach audit trailer's sender PID against
+  the registered thread, and never block the server waiting on an empty queue. Both
+  startup ports are required; D3DKMT also rejects a missing right. Uses macOS `libbsm`
+  without another protocol change. `driver-checks.sh` concurrently launches two device
+  clients and a module enumerator while a driver is running.
+- `0206-ntoskrnl-file-device-queries.patch`: `IoGetBaseFileSystemDeviceObject` selects
+  the file's own volume, the underlying device's volume for non-direct opens, or the
+  storage device. `IoGetRelatedDeviceObject` returns the top of that stack. Both
+  return borrowed pointers. Information requests take a reference before calling the
+  stack. `driver-stack.c` supplies volume parameter blocks on real test devices;
+  this doesn't mount file systems or add device stacks to ordinary Unix files.
+- `0207-ntoskrnl-driver-load-and-stop-errors.patch`: balance the image load when
+  `DriverEntry` fails in a surviving host. Reject an unsupported `ZwUnloadDriver`
+  and return its error to the caller of a forwarded STOP. A second control must not
+  detach the driver from the host. `driver-unload.c` tests fresh image state after
+  failure, two refused stops, device I/O, and a successful stop on retry.
+- `0208-server-device-file-lifetime.patch`: after a successful device open, send
+  `IRP_MJ_CLEANUP` at the last handle and `IRP_MJ_CLOSE` only after outstanding
+  requests and kernel references have drained. A rejected open gets neither.
+  Keep the local file alive through a pending close and reject unloading its base
+  driver as busy. This does not cover arbitrary filter or worker teardown.
+  Match late cancellations against pending request IDs, not recycled IRP addresses.
+  HTTP and HID cancel pending receives and reads at cleanup, before those requests
+  can block close. `mouhid` sends the actual close operation rather than treating
+  a zero IOCTL code as another create. This step introduced standalone protocol 996.
+  `driver-lifetime.c` gates cleanup and close; `driver-unload.c` checks `ERROR_BUSY`
+  and continued I/O. `driver-http.c` submits through a duplicate and checks for
+  premature cleanup after another receive has been dispatched. It needs no listener.
+  `driver-hid.c` uses a synthetic device, not physical hardware.
+- `0209-ntoskrnl-open-local-device-objects.patch`: replace the static device and
+  NULL file returned by `IoGetDeviceObjectPointer` with a referenced file and a
+  borrowed device at the top of its stack. The server checks the name, access and
+  owning host. The caller dispatches CREATE directly so an IOCTL on the request
+  thread cannot queue work to itself and deadlock. Closing the temporary handle
+  queues cleanup; releasing the file allows final close. `driver-pointer.c` checks
+  synchronous and pending opens, a case-insensitive symbolic link, failed opens,
+  deletion during CREATE and rejection of another host's device. This does not
+  mount volumes, follow filesystem reparses or proxy pointers across processes.
+  Regenerate standalone protocol **997** with `tools/make_requests` and rebuild
+  the server and clients together.
+- `0210-ntoskrnl-reserve-driver-names.patch`: reserve a case-insensitive driver
+  name before running its initializer. A losing `IoCreateDriver` must not run
+  its callback or remove the original registration. Take references under the
+  lookup lock; keep recursive PnP startup on the initializing thread working
+  without exposing a partial driver to another thread. Keep the name through
+  the final service status update. Report the configured driver service type:
+  a worker reporting `STOPPED` still sends the SCM update, but must not take
+  the Win32 dispatcher lock while the dispatcher is waiting for that worker.
+  At host exit, stop accepting registrations and wait up to five seconds for
+  initialization, root enumeration and explicit unload. Remove PnP devices
+  before unloading services from a separate list, not the changing name tree.
+  On timeout leave teardown to process exit. `driver-register.c` checks name
+  collisions, rollback and reuse; `driver-nested.c` gates startup and unload
+  on system threads; `driver-shutdown.c` verifies the unload callbacks of nine
+  directly loaded children. This does not track arbitrary driver workers or
+  dependencies. For the specific case of WDF clients, see `0211`.
+- `0211-wdfldr-bind-registered-driver-libraries.patch`: replace the standalone
+  loader's shared dummy table and globals. Look up `Service` under
+  `Control\Wdf\Kmdf\<component>\Versions`, from major/minor/build down to the
+  base key. Only missing keys and values allow fallback. The selected driver
+  must register its library in the same host. Pass the client driver and path
+  to the provider; it supplies the function table and per-client globals. Hold
+  the provider through registration, use and unregistration. Unload clients
+  before providers at host exit. A refused decommission can be retried; a
+  failed final release after `DriverUnload` reserves the name, dependency and
+  code until process exit and reports the failure to the SCM. The tests cover
+  malformed values, two table layouts, version negotiation between separate
+  images, failure rollback and exit ordering. This **does not install KMDF**:
+  without an appropriate mapping and working provider, binding now fails.
+  One role per service; class extensions and cross-host binding are unsupported.
+  See [driver host and WDF tests](../docs/project-information/65-driver-host-and-wdf.md).
+- `0212-wdfldr-trace-framework-binding.patch`: use `WINEDEBUG=-all,trace+wdfldr`
+  to see the requested version and function count before negotiation, then
+  either a lookup error or the selected service and version depth. Separate
+  status lines cover library registration, provider binding and explicit
+  unbind. These diagnostics do not change the result or install a provider.
+- `0213-ntoskrnl-report-driver-start-errors.patch`: when driver initialization
+  fails, send the translated error with `STOPPED`. Previously both status
+  query APIs could report exit code zero even though `StartServiceW` failed.
+  Report the error without retaining the registration, so an ordinary failure
+  can be retried. An irreversible framework cleanup failure still takes
+  precedence in the service record. The tests check both query APIs, an
+  ordinary failed `DriverEntry`, a missing mapping, a missing provider image,
+  a successful retry and the case where entry and cleanup both fail.
+- `0214-ntoskrnl-driver-object-extensions.patch`: implement
+  `IoAllocateDriverObjectExtension` and `IoGetDriverObjectExtension` for
+  driver objects owned by the host. A client identifier, including `NULL`,
+  selects one zeroed allocation per object. Concurrent losers get a collision
+  and a null result. Old references keep their extensions after deregistration
+  or failed initialization, even when another object takes the name. The
+  framework uses this facility to associate its driver with a WDM object;
+  it does not by itself supply a framework. See `driver-extension.c`.
+- `0215-ntoskrnl-trace-driver-initialization.patch`: `trace+driverinit` shows
+  the service name, whether the host reached the PE entry point and its
+  return status before cleanup. A separate record covers an image that
+  could not be loaded. Use with `trace+wdfldr` to distinguish a successful
+  framework bind from a successful driver start, without enabling `relay`.
+- `0216-wdfldr-trace-invalid-bind-requests.patch`: `trace+wdfldr` reports an
+  invalid binding structure or component before lookup. A malformed registry
+  value still reports a lookup error. Neither path logs the rejected input.
+- `0217-ntoskrnl-processor-groups-and-broadcasts.patch`: implement processor
+  number/index conversion, group masks, nested affinity save/restore and
+  `KeIpiGenericCall` in Wine's single processor group. The source callback
+  runs on the calling thread. Other logical processors join it at a barrier;
+  the call returns the source result only after all workers have returned.
+  These are Windows-visible processor assignments, not hardware interrupts
+  or physical core pinning on macOS.
+  The server keeps the user's current mask while an override is active.
+  This step introduced protocol **998**; a 997 server cannot apply the override.
+- `0218-ntoskrnl-guarded-mutex-try-acquire.patch`: implement the nonblocking
+  acquire with the same fastcall ABI as the other guarded mutex operations.
+  Keep critical and guarded nesting separate in the APC state queries.
+  This does not implement delivery of kernel APCs. `driver-scheduler.c`
+  checks affinity, broadcasts, lock contention and the two kinds of region.
+- `0219-ntoskrnl-defer-final-object-release.patch`: drop ordinary references
+  immediately and queue the last one for release on a worker. A retained
+  file must still get exactly one final CLOSE. See `driver-lifetime.c` and
+  `driver-extension.c`.
+- `0220-wdfldr-query-loader-interfaces.patch`: support `WdfLdrQueryInterface`
+  for the standard and diagnostic interfaces and read DWORDs from the KMDF
+  `Diagnostics` key. Never create the key as a side effect of a query.
+- `0221-wdfldr-open-provider-device.patch`: when a library supplies a device
+  name, open its control device in kernel mode before commissioning it.
+  Finish CLOSE before unmapping the provider, including on rollback. Rebuild
+  the server and clients together after regenerating protocol **999** with
+  `tools/make_requests`. `driver-wdf-split.c` tests registration through the
+  interface, denied opens, pending closes, refused stops and reloads.
+- `0222-kernel32-thread-profiling.patch`: Wuthering Waves 4.0 reported a
+  damaged `kernel32.dll` (error 39) with four thread profiling exports
+  missing. Track the owner and lifetime of each profile. Unconfigured
+  counters read zero at the selected indices. Dispatch accounting is not
+  available and returns `ERROR_NOT_SUPPORTED`. See `missing-functions.c`.
+- `0223-riched20-respect-utf8-rtf-input.patch`: preserve UTF-8 literal text
+  in `EM_SETTEXTEX` and `EM_STREAMIN` without changing how hexadecimal
+  escapes are decoded. Show the saved result of an RTF field, not its
+  instruction. `richedit-utf8.c` checks selection, links and legacy text.
+- `0224-ntoskrnl-framework-startup.patch`: open each driver's own keys,
+  return the loaded path in pool memory, query system time and alignment,
+  and report unavailable kernel tracing rather than aborting the host.
+  Queue, cancel and flush deferred callbacks on a serial worker. See
+  `driver-wdf-lookup.c`, `driver-scheduler.c` and [note 65](../docs/project-information/65-driver-host-and-wdf.md).
+- `0225-ntoskrnl-secure-devices.patch`: create the named device with its
+  DACL, check opens using the caller's Wine token, and pass the granted
+  rights through CREATE completion. Honor class DWORDs and binary DACL-only
+  descriptors. Unsupported class policy fails creation. Regenerate protocol
+  **1000** and rebuild both sides. See `driver-security.c`.
+- `0226-ntoskrnl-driver-execution-levels.patch`: HAL and kernel calls share
+  the servicing thread's logical interrupt level. Save and restore it around
+  fast mutexes, spin locks, DPCs and processor broadcasts. This does not
+  mask host interrupts or confer kernel privileges. See `driver-scheduler.c`.
+- `0227-ntoskrnl-interrupt-clocks.patch`: distinguish elapsed and awake time
+  using macOS continuous and uptime clocks. Publish sleep bias with the shared
+  interrupt time. Use 64-bit ticks and return timer intervals in 100 ns units.
+  Rebuild the server, PE ntdll and ntoskrnl together. See `driver-scheduler.c`.
+- `0228-ntoskrnl-file-create-context.patch`: route all three `IoCreateFile`
+  variants through the same checks. Driver-local buffers (`IO_NO_PARAMETER_CHECKING`)
+  use ordinary `NtCreateFile` access and sharing checks. Reject unrelated device hints,
+  malformed contexts and unsupported extended attributes, initial allocation requests,
+  other I/O manager options, ECPs, transactions and silos before creating a file.
+  `driver-file.c` checks rejection, status propagation, creation and conflicting opens.
+- `0229-ntoskrnl-trace-driver-shutdown.patch`: `trace+driverinit` distinguishes
+  a forwarded service STOP from a host STOP or SHUTDOWN. Trace refused unloads,
+  setup failures, the void `DriverUnload` callback, cleanup status, retained
+  images and the host loop's return. This does not identify the caller or
+  change unload policy. Rebuild `winedevice.exe` and `ntoskrnl.exe` together.
+  See `tests/runtime/driver-checks.sh --trace-wdf` and [note 65](../docs/project-information/65-driver-host-and-wdf.md#reading-a-shutdown-trace).
+- `0230-ntoskrnl-executive-timers.patch`: implement `ExAllocateTimer`,
+  `ExSetTimer`, `ExCancelTimer` and `ExDeleteTimer` for ordinary synchronization
+  and notification timers. A rearm cannot discard a callback already in the
+  DPC queue. Deletion waits for outstanding callbacks or defers destruction.
+  High-resolution and no-wake attributes are unsupported; the legacy `Ke*`
+  timers are unchanged. Rebuild `ntoskrnl.exe` and its import libraries. See
+  `driver-scheduler.c` and the [optional KMDF check](../docs/project-information/65-driver-host-and-wdf.md#ordinary-executive-timers).
+- `0231-services-trace-driver-controls.patch`: rebuild `services.exe` to add
+  SCM observations to `trace+driverinit`. Distinguish a validated driver or
+  host STOP request, its Win32 result, a service reporting its own state,
+  shared-host shutdown, and SCM cleanup after process exit. The associated
+  host ID is not the RPC caller. No new timeout or change to STOP policy.
+  See `driver-unload.c` and [note 65](../docs/project-information/65-driver-host-and-wdf.md#reading-the-service-managers-side).
+- `0232-ntoskrnl-device-initialization.patch`: set `DO_DEVICE_INITIALIZING`
+  before publishing ordinary and secure device objects. KMDF checks this
+  flag when creating a default control-device queue and clears it during
+  `WdfControlFinishInitializing`. Rebuild `ntoskrnl.exe`. No changes to
+  device access, exclusivity, WDF checks or server protocol. See
+  `driver-pointer.c`, `driver-security.c` and the optional [KMDF queue
+  test](../docs/project-information/65-driver-host-and-wdf.md#control-device-initialization-and-io-queues).
+- `0233-ntoskrnl-partial-mdls.patch`: implement `MmSizeOfMdl` and
+  `IoBuildPartialMdl` in their existing export slots. Use pointer-sized page
+  frame entries. Distinguish an alias borrowed from a parent MDL from one
+  acquired by the partial MDL itself; only the latter holds its own `0199`
+  section reference. Rebuild both `ntoskrnl.exe` images and their import
+  libraries. See `driver-mdl.c`, `mdl-view-lifetime.c` and [note 65](../docs/project-information/65-driver-host-and-wdf.md#partial-io-buffers).
+- `0234-msvcrt-fh4-bbt.patch`: let `__CxxFrameHandler4` read the optional
+  basic block transformation (BBT) field before looking up a catch. Decode
+  the five-byte form as a tag followed by a little-endian 32-bit value.
+  The reserved header bit still rejects the descriptor. Rebuild both
+  `vcruntime140_1.dll` and `ucrtbase.dll`. See the [x64 FH4 comparison](../docs/project-information/65-driver-host-and-wdf.md#0234-x64-fh4-exception-handling).
+- `0235-ntoskrnl-coalescable-timers.patch`: implement `KeSetCoalescableTimer`
+  and `KeReadStateTimer`, fix the 64-bit `KTIMER` layout and use the host DPC
+  queue instead of calling driver code from the timer worker. Cancellation
+  leaves already queued DPCs for the driver to drain. Rebuild `ntoskrnl.exe`
+  and its import libraries for both targets. See `driver-scheduler.c`.
+- `0236-ntdll-threadpool-timer-windows.patch`: recompute a coalesced wakeup
+  when an insertion behind the first timer falls inside its tolerance window.
+  Keep the `0179` idle timer optimization. Rebuild both Windows `ntdll.dll`
+  images. See `threadpool-timers.c` and the [timer comparisons](../docs/project-information/65-driver-host-and-wdf.md#wdm-timers-and-coalescing-windows).
+- `0237-ntoskrnl-irp-completion.patch`: select each callback using the current
+  IRP status and cancel flag. Propagate pending across missing or filtered
+  callbacks. `IoSetCompletionRoutineEx` holds the owning driver and device
+  until the callback returns or is filtered out. Rebuild both `ntoskrnl.exe`
+  images and their import libraries. See `driver-completion.c`, `driver-nested.c`
+  and the [lifetime checks](../docs/project-information/65-driver-host-and-wdf.md#completion-selection-and-driver-lifetime).
+- `0238-ntoskrnl-request-metadata.patch`: keep activity IDs on logical kernel
+  threads. Store a copied activity ID and a wake mark per allocated IRP,
+  clear them on reuse and remove the private entry before freeing the IRP.
+  Neither operation changes the public IRP layout or driver context.
+- `0239-ntoskrnl-wmi-provider-id.patch`: return a host-local 32-bit provider ID
+  for a 64-bit device or its pointer value on i386. This does not register a
+  provider or deliver WMI events. For `0238` and `0239`, rebuild both kernel
+  images and import libraries. See [driver-metadata.c](../tests/runtime/driver-metadata.c)
+  and the [three-architecture checks](../docs/project-information/65-driver-host-and-wdf.md#request-metadata-and-wmi-provider-ids).
+- `0240-server-process-status.patch`: set `FINEWINE_PROCESS_STATUS=1` before
+  starting the server to distinguish termination requests from the last
+  thread's final 32-bit process status. Rebuild `wineserver` only. No request
+  or protocol changes. See the [process exit status check](../scripts/README.md#process-exit-status-check).
+- `0241-cfgmgr32-interface-lists.patch`: count UTF-16 code units for the W
+  API and encoded bytes for A. Return `CR_BUFFER_SMALL` if the final list NUL
+  does not fit. [interface-nodes.c](../tests/runtime/interface-nodes.c) checks
+  both encodings and registers two fictional devices in the test prefix.
+- `0242-ntoskrnl-device-interfaces.patch`: implement `IoGetDeviceInterfaces`
+  using ConfigMgr via SetupAPI. Return an allocated list of NT paths, optionally
+  filtered by physical device or including inactive interfaces. Rebuild both
+  `cfgmgr32.dll` and `ntoskrnl.exe` for ARM64X and i386. See the
+  [driver checks](../tests/runtime/driver-interfaces.c).
+- `0243-ntoskrnl-interface-notifications.patch`: implement device interface
+  subscriptions within one driver host. Defer links and arrival events until
+  a pending START succeeds, share the NT link across reference strings and
+  drain callbacks on `IoUnregisterPlugPlayNotificationEx`. At `0243`, file-target
+  and hardware-profile subscriptions are unsupported. Rebuild ARM64X and i386
+  `ntoskrnl.exe` and both import libraries. See the [pending START test](../tests/runtime/driver-pnp-start.c)
+  and [notification checks](../docs/project-information/65-driver-host-and-wdf.md#device-interface-notifications).
+- `0244-server-device-file-names.patch`: pass the remaining path after device
+  lookup in `FILE_OBJECT.FileName`, including a reference string when present.
+  Keep a per-open copy through pending CREATE, CLEANUP and CLOSE. Preserve
+  object-only provider controls and reject unresolved child names on the
+  mount manager and raw disks. Regenerate protocol **1001** and rebuild
+  `wineserver`, Unix `ntdll.so`, and ARM64X and i386 builds of `ntoskrnl.exe`
+  and `mountmgr.sys`. See the [name and access checks](../docs/project-information/65-driver-host-and-wdf.md#device-file-names-at-create).
+- `0245-server-device-name-queries.patch`: send `FileNameInformation` to the
+  driver of the open file. Combine its reply with the device name for
+  `ObjectNameInformation`, preserving partial results for WoW64 callers.
+  Within the owning host, keep the base object name without queuing back
+  to the same pump. Regenerate protocol **1002** and rebuild `wineserver`,
+  Unix `ntdll.so`, native ARM64 `wow64.dll` and both ARM64X and i386
+  `ntoskrnl.exe` images. See the [query checks](../docs/project-information/65-driver-host-and-wdf.md#querying-an-open-device-file-name).
+- `0246-ntoskrnl-target-notifications.patch`: query the open file's stack
+  for the controlling physical device. Deliver copied custom reports in
+  order, including those queued during surprise removal, before the final
+  notification. While waiting for a pending relation or synchronous report,
+  service one nested level of same-host I/O without retiring the outer call.
+  Regenerate protocol **1003** and rebuild `wineserver`, Unix `ntdll.so`
+  and both ARM64X and i386 `ntoskrnl.exe` images together. See the
+  [file-target checks and limits](../docs/project-information/65-driver-host-and-wdf.md#file-target-notifications).
+- `0247-ntoskrnl-process-properties.patch`: query the referenced object on
+  demand rather than holding a creation-time debug-port snapshot. The WOW64
+  pointer is available from 64-bit hosts. Keep the existing ordinal assignments.
+- `0248-services-track-nested-driver-instances.patch`: keep each nested driver's
+  status with its reporting handle. A second instance still running in another
+  host must not disappear from SCM queries when the first one unloads. A plain
+  open handle is not a report. This does not keep a process or module alive.
+- `0249-ntoskrnl-bugcheck-reason-records.patch`: register and remove reason
+  callbacks, reject duplicate registrations and allow record reuse. No crash
+  dump processing or callback dispatch is implemented.
+- `0250-ntoskrnl-executive-push-locks.patch`: use a pointer-sized SRW lock for
+  ordinary shared/exclusive acquisition, try and release. The caller controls
+  its critical region. Nonzero flags do not model priority boosts. See the
+  [driver controls](../docs/project-information/65-driver-host-and-wdf.md#0247-to-0250-driver-controls).
+- `0251-ntdll-service-notification-diagnostics.patch`: in `NtRaiseHardError`,
+  require both `trace+servicenotify` and a valid `FINEWINE_SERVICE_CODE`.
+  Only inspect `STATUS_SERVICE_NOTIFICATION` (with or without the error-mode
+  override) with four parameters and mask 3. Check guest and host read access
+  before each copy. Do not read the text if its byte count is odd, exceeds
+  `MaximumLength` or covers more than 1,024 UTF-16 code units. Compare one
+  complete decimal triplet up to the first NUL or the counted end. Log only
+  the result, never the caption, message or numbers. No dialog or simulated
+  reply: the call still returns `STATUS_NOT_IMPLEMENTED` and leaves the
+  response untouched. See the [notification checks](../scripts/README.md#service-notification-checks).
+- `0252-ntoskrnl-audit-parameters.patch`: `SeSetAuditParameter` replaces one
+  of 32 slots in an absolute `SE_ADT_PARAMETER_ARRAY`, independent of
+  `ParameterCount` and the 28-parameter generic audit limit. Copy fixed-width
+  values, including pointer values, but borrow GUIDs and validated SIDs from
+  the caller. Leave the header alone and the old slot intact on failure.
+  Self-relative arrays and unhandled types are unsupported. No audit policy
+  decision or event submission. See [driver-audit.c](../tests/runtime/driver-audit.c).
+- `0253-ntoskrnl-driver-io-diagnostics.patch`: `trace+driverio` reports local
+  device and driver object lookups separately from requests in the main and
+  nested host loops. Trace `Begin`, dispatch `Return` and IRP `Complete` by
+  operation class. Completion can precede the return or run on another thread;
+  a conversion failure or a locally answered query may have no IRP. The trace
+  changes no requests or statuses and omits names, addresses, control codes,
+  sizes and buffer contents. See [driver I/O traces](../scripts/README.md#driver-io-traces).
+- `0254-ntoskrnl-device-publication.patch`: remove `OBJ_OPENIF` from both
+  `IoCreateSymbolicLink` and `IoCreateUnprotectedSymbolicLink`. A duplicate
+  returns `STATUS_OBJECT_NAME_COLLISION` without taking over the original
+  link or changing access checks. `trace+driverio` adds device registration
+  (named, unnamed or generated), device deletion and link publication status.
+  For `IoDeleteSymbolicLink` it reports only the open for deletion, not proof
+  of removal. [driver-pointer.c](../tests/runtime/driver-pointer.c) checks both
+  collisions and opens the original target through the same link.
+- `0255-server-device-open-diagnostics.patch`: opt in with
+  `FINEWINE_DEVICE_OPEN=1` at server startup. Report the last stage and
+  initial status of each managed open, not its IRP completion. Ordinary
+  object lookup failures have no known host. No names, handles, access
+  masks or payloads. See the [trace checks](../scripts/README.md#driver-io-traces).
+- `0256-server-global-dos-device-directory.patch`: name the existing global
+  directory `\GLOBAL??` and resolve the root `??` component to it. Keep
+  `\DosDevices` pointing to `\??`. This is still one map per prefix, not
+  per-logon mappings or new Unix drive mappings. [driver-security.c](../tests/runtime/driver-security.c)
+  compares directory identities, reads the same link, opens relative to each
+  directory and checks access denials and exclusivity across aliases.
+- `0257-ntoskrnl-file-synchronous-flags.patch`: derive `FO_SYNCHRONOUS_IO`
+  and `FO_ALERTABLE_IO` from the CREATE options, not the requested access. For
+  an existing handle, use the server's mode information if available. The
+  [query fixture](../tests/runtime/driver-query.c) checks the flags at CREATE
+  and on a later request, against the client's `FileModeInformation`.
+- `0258-server-resolve-device-link-suffixes.patch`: collect the device-relative
+  name from the innermost link out to the caller's suffix. Only live driver
+  devices can consume a tail. Direct host-local opens now return the actual
+  UTF-16 name, which can be longer than the caller's input. Retry a short
+  reply before allocating handles or dispatching CREATE. Regenerate protocol
+  **1004** and rebuild `wineserver`, Unix `ntdll.so` and both `ntoskrnl.exe`
+  images as a set. See [driver-pointer.c](../tests/runtime/driver-pointer.c)
+  and [driver-security.c](../tests/runtime/driver-security.c).
+- `0259-server-unresolved-file-namespaces.patch`: classify a missing leaf by
+  the actual parent reached by the file lookup. `lookup-dos`, `lookup-device`
+  and `lookup-pipe` disclose no leaf text or target identifier. Other failures
+  stay `lookup`. The [trace verifier](../tests/runtime/driver-io-check.py)
+  requires all three controls and rejects unexpected fields.
+- `0260-server-device-create-results.patch`: forward the caller's creation
+  disposition and file attributes separately from object attributes and
+  create options. A device open collects its handle and final status block
+  from a thread-bound server result, not a client callback. Keep the full
+  pointer-sized result, including zero, distinct from buffer lengths. Do not
+  synthesize extended attributes or allocation size. Regenerate protocol
+  **1005** and rebuild `wineserver`, Unix `ntdll.so` and both `ntoskrnl.exe`
+  images together. See [driver-query.c](../tests/runtime/driver-query.c).
+- `0261-server-dos-drive-lookup-diagnostics.patch`: under `FINEWINE_DEVICE_OPEN=1`,
+  distinguish a missing letter-colon leaf in the DOS directory from other
+  missing names. Report `lookup-drive`, never the letter. No changes to drive
+  mappings or to lookup results. See [driver-security.c](../tests/runtime/driver-security.c).
+- `0262-ntdll-native-volume-paths.patch`: for ordinary `FILE_OPEN` requests
+  below a native hard disk volume, require an exact MountMgr record, matching
+  DOS link and existing local mapping. Check the volume and each component,
+  preserve sharing failures, and reject dot components, symlinks and mount
+  crossings. This is not a new drive mapping or general reparse support.
+  See [driver-volume.c](../tests/runtime/driver-volume.c).
+- `0263-kernelbase-dos-device-queries.patch`: bound the NT character count
+  before converting a Win32 buffer size to 16-bit bytes. Retry a short
+  directory entry without advancing the enumeration; return an error rather
+  than a partial list. [dos-device-queries.c](../tests/runtime/dos-device-queries.c)
+  checks temporary links, large buffers and exact termination.
+- `0264-server-claim-device-open-handles.patch`: keep a provisional CREATE
+  handle non-inheritable until the opening thread claims it. Preserve a
+  valid handle and completion information for informational success. Reserve
+  the cleanup IRP before the driver can accept an open. The [lifetime
+  fixture](../tests/runtime/driver-open-lifetime.c) keeps a child alive
+  across an abandoned CREATE and checks exclusive reopen and handle flags.
+- `0265-ntdll-temporary-volume-handles.patch`: a temporary MountMgr or disk
+  handle stays attached to its private CREATE wait. Closing that wait or
+  cleaning up the thread releases the handle. Verify volume access before
+  opening the mapped directory, then check its identity. Return a missing
+  path for a file used as an intermediate directory. Regenerate protocol
+  **1006** and rebuild the matching `wineserver` and Unix `ntdll.so`.
+  See [driver-volume.c](../tests/runtime/driver-volume.c).
+- `0266-server-process-handle-count.patch`: return the number of live slots,
+  not table capacity or a fixed zero. Normal allocation, handle inheritance
+  and successful close update one counter per table. A limited-query process
+  handle is required. Regenerate protocol **1007** and rebuild `wineserver`
+  and Unix `ntdll.so`. The [self-query test](../tests/runtime/process-handle-count.c)
+  uses anonymous events; the [volume test](../tests/runtime/driver-volume.c)
+  also checks repeated opens for leaked handles.
+- `0267-ntdll-system-root-opens.patch`: match a complete native `\SystemRoot`
+  component and walk from the verified Windows drive. This supports opening
+  existing files and directories and querying basic and full attributes, not
+  creating files, opening reparse points or deleting on close. Rebuild Unix
+  `ntdll.so` and native `wow64.dll`. See [driver-system-root.c](../tests/runtime/driver-system-root.c).
+- `0268-ntdll-immediate-lock-completion.patch`: after Wine grants an overlapped
+  file lock inline, use the existing completion port association. Do not post
+  on a failed lock, a suppressed event or skip-on-success. Does not implement
+  queued lock waits. See [file-lock-completion.c](../tests/runtime/file-lock-completion.c).
+- `0269-wow64-driver-store-redirection.patch`: match the actual `DriverStore`
+  directory in both redirectors and exercise the native directory and
+  `FileRepository` from i386. Keep normal `System32` redirection elsewhere.
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:
