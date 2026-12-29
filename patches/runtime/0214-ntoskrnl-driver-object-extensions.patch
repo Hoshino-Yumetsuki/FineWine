@@ -1,0 +1,146 @@
+Subject: [PATCH] ntoskrnl: Keep client extensions on the driver object.
+
+KMDF stores a framework object pointer in an extension of the WDM driver
+object. Both the allocation and lookup exports were stubs. Key the storage
+by driver object and opaque client id (including NULL), and publish a
+zeroed allocation only once even when callers race. A service name may be
+reused while its old driver object is still referenced. Release extensions
+on the last object reference rather than at name removal.
+
+Remove the corresponding todo_wine markers in the kernel tests.
+FineWine. See tests/runtime/driver-extension.c for the additional lifetime,
+concurrency and 32-bit allocation overflow checks.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 3fa30a3..ac2c122 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1681,28 +1681,66 @@ done:
+     return status ? status : stop_status;
+ }
+ 
++struct driver_extension
++{
++    struct driver_extension *next;
++    void *id;
++    /* Aligned client storage follows. */
++};
++
++/* Caller holds drivers_cs. The identifier is an opaque value, including NULL. */
++static void *find_driver_extension( struct wine_driver *driver, void *id )
++{
++    struct driver_extension *extension;
++
++    for (extension = driver->extensions; extension; extension = extension->next)
++        if (extension->id == id) return extension + 1;
++    return NULL;
++}
++
+ /***********************************************************************
+  *           IoAllocateDriverObjectExtension  (NTOSKRNL.EXE.@)
+  */
+-NTSTATUS WINAPI IoAllocateDriverObjectExtension( PDRIVER_OBJECT DriverObject,
+-                                                 PVOID ClientIdentificationAddress,
+-                                                 ULONG DriverObjectExtensionSize,
+-                                                 PVOID *DriverObjectExtension )
++NTSTATUS WINAPI IoAllocateDriverObjectExtension( DRIVER_OBJECT *object, void *id, ULONG size, void **out )
+ {
+-    FIXME( "stub: %p, %p, %lu, %p\n", DriverObject, ClientIdentificationAddress,
+-            DriverObjectExtensionSize, DriverObjectExtension );
+-    return STATUS_NOT_IMPLEMENTED;
++    struct driver_extension *extension;
++    SIZE_T total = sizeof(*extension) + size;
++    struct wine_driver *driver;
++
++    if (!out) return STATUS_INVALID_PARAMETER;
++    *out = NULL;
++    if (!object) return STATUS_INVALID_PARAMETER;
++    driver = CONTAINING_RECORD( object, struct wine_driver, driver_obj );
++    if (total < size || !(extension = calloc( 1, total ))) return STATUS_INSUFFICIENT_RESOURCES;
++    extension->id = id;
++
++    EnterCriticalSection( &drivers_cs );
++    if (find_driver_extension( driver, id ))
++    {
++        LeaveCriticalSection( &drivers_cs );
++        free( extension );
++        return STATUS_OBJECT_NAME_COLLISION;
++    }
++    extension->next = driver->extensions;
++    driver->extensions = extension;
++    *out = extension + 1;
++    LeaveCriticalSection( &drivers_cs );
++    return STATUS_SUCCESS;
+ }
+ 
+ 
+ /***********************************************************************
+  *           IoGetDriverObjectExtension  (NTOSKRNL.EXE.@)
+  */
+-PVOID WINAPI IoGetDriverObjectExtension( PDRIVER_OBJECT DriverObject,
+-                                         PVOID ClientIdentificationAddress )
++void * WINAPI IoGetDriverObjectExtension( DRIVER_OBJECT *object, void *id )
+ {
+-    FIXME( "stub: %p, %p\n", DriverObject, ClientIdentificationAddress );
+-    return NULL;
++    void *ret;
++
++    if (!object) return NULL;
++    EnterCriticalSection( &drivers_cs );
++    ret = find_driver_extension( CONTAINING_RECORD( object, struct wine_driver, driver_obj ), id );
++    LeaveCriticalSection( &drivers_cs );
++    return ret;
+ }
+ 
+ 
+@@ -2180,6 +2218,15 @@ static NTSTATUS WINAPI unhandled_irp( DEVICE_OBJECT *device, IRP *irp )
+ static void free_driver_object( void *obj )
+ {
+     struct wine_driver *driver = obj;
++    struct driver_extension *extension;
++
++    /* Deregistration does not invalidate an extension held through a
++     * reference to the driver object. No such references remain here. */
++    while ((extension = driver->extensions))
++    {
++        driver->extensions = extension->next;
++        free( extension );
++    }
+     RtlFreeUnicodeString( &driver->driver_obj.DriverName );
+     RtlFreeUnicodeString( &driver->driver_obj.DriverExtension->ServiceKeyName );
+     RtlFreeUnicodeString( &driver->registry_path );
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index d6a0d12..e7b1de4 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -100,6 +100,7 @@ struct wine_driver
+ {
+     DRIVER_OBJECT driver_obj;
+     DRIVER_EXTENSION driver_extension;
++    struct driver_extension *extensions;
+     UNICODE_STRING registry_path;
+     SERVICE_STATUS_HANDLE service_handle;
+     DWORD service_type;
+diff --git a/dlls/ntoskrnl.exe/tests/driver.c b/dlls/ntoskrnl.exe/tests/driver.c
+index 357dcaf..7e3f062 100644
+--- a/dlls/ntoskrnl.exe/tests/driver.c
++++ b/dlls/ntoskrnl.exe/tests/driver.c
+@@ -2728,14 +2728,14 @@ static void test_driver_object_extension(void)
+     }
+ 
+     status = pIoAllocateDriverObjectExtension(driver_obj, NULL, 100, &driver_obj_ext);
+-    todo_wine ok(status == STATUS_SUCCESS, "got %#lx\n", status);
+-    todo_wine ok(driver_obj_ext != NULL, "got NULL\n");
++    ok(status == STATUS_SUCCESS, "got %#lx\n", status);
++    ok(driver_obj_ext != NULL, "got NULL\n");
+ 
+     get_obj_ext = pIoGetDriverObjectExtension(driver_obj, NULL);
+-    todo_wine ok(get_obj_ext == driver_obj_ext && get_obj_ext != NULL, "got %p != %p\n", get_obj_ext, driver_obj_ext);
++    ok(get_obj_ext == driver_obj_ext && get_obj_ext != NULL, "got %p != %p\n", get_obj_ext, driver_obj_ext);
+ 
+     status = pIoAllocateDriverObjectExtension(driver_obj, NULL, 100, &driver_obj_ext);
+-    todo_wine ok(status == STATUS_OBJECT_NAME_COLLISION, "got %#lx\n", status);
++    ok(status == STATUS_OBJECT_NAME_COLLISION, "got %#lx\n", status);
+     ok(driver_obj_ext == NULL, "got %p\n", driver_obj_ext);
+ 
+     get_obj_ext = pIoGetDriverObjectExtension(driver_obj, (void *)0xdead);

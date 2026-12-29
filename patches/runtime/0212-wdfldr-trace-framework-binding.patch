@@ -1,0 +1,76 @@
+Subject: [PATCH] wdfldr: Trace framework lookup separately from provider binding.
+
+A client image can be present and still fail to start with error 2 if the
+framework mapping is missing. Log the validated component and requested
+version, minimum and function count before negotiation. Report the service
+and match depth, or the lookup failure, separately from the result of
+loading and binding the provider. Trace library registration and explicit
+unbind by status rather than logging pointers.
+
+FineWine diagnostics for 0211. Opt in with WINEDEBUG=-all,trace+wdfldr.
+No changes to service selection, callback ownership or returned status.
+Test with the self-built WDF drivers in tests/runtime/driver-checks.sh.
+---
+diff --git a/dlls/wdfldr.sys/main.c b/dlls/wdfldr.sys/main.c
+index f32d83b..2544e46 100644
+--- a/dlls/wdfldr.sys/main.c
++++ b/dlls/wdfldr.sys/main.c
+@@ -38,8 +38,10 @@ NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
+ 
+ NTSTATUS WINAPI WdfRegisterLibrary( WDF_LIBRARY_INFO *info, UNICODE_STRING *path, const UNICODE_STRING *device )
+ {
+-    TRACE( "info %p, path %p, device %p.\n", info, path, device );
+-    return __wine_wdf_register_library( info, path );
++    NTSTATUS status = __wine_wdf_register_library( info, path );
++
++    TRACE( "Library registration status %#lx.\n", status );
++    return status;
+ }
+ 
+ /* Look up the most specific mapping, not an arbitrary installed framework.
+@@ -72,6 +74,11 @@ static NTSTATUS get_service_path( const WDF_BIND_INFO *info, UNICODE_STRING *pat
+     for (i = 0; component[i]; ++i)
+         if (i == max_name || component[i] == '\\' || component[i] == '/') return STATUS_INVALID_PARAMETER;
+ 
++    /* Record the request before the library can negotiate a smaller table. */
++    TRACE( "Component %s, target %lu.%lu.%lu, minimum minor %lu, %lu functions.\n",
++           debugstr_w(component), info->Version.Major, info->Version.Minor, info->Version.Build,
++           info->Size == sizeof(WDF_BIND_INFO2) ? *((const WDF_BIND_INFO2 *)info)->MinimumVersionRequired :
++                                                 info->Version.Minor, info->FuncCount );
+     written = _snwprintf( key_path, ARRAY_SIZE(key_path), key_format, component,
+                          info->Version.Major, info->Version.Minor, info->Version.Build );
+     if (written < 0 || (unsigned int)written >= ARRAY_SIZE(key_path)) return STATUS_INVALID_PARAMETER;
+@@ -105,6 +112,7 @@ static NTSTATUS get_service_path( const WDF_BIND_INFO *info, UNICODE_STRING *pat
+     for (i = 0; i < len; ++i)
+         if (!service[i] || service[i] == '\\' || service[i] == '/') return STATUS_INVALID_PARAMETER;
+ 
++    TRACE( "Selected service %s at version depth %u.\n", debugstr_w(service), depth );
+     memcpy( service_path, services, sizeof(services) - sizeof(WCHAR) );
+     return RtlCreateUnicodeString( path, service_path ) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
+ }
+@@ -127,15 +135,23 @@ NTSTATUS WINAPI WdfVersionBind( DRIVER_OBJECT *driver, UNICODE_STRING *path, WDF
+             !v2->FuncCountPtr || !v2->StructCountPtr || !v2->StructTable ||
+             *v2->MinimumVersionRequired > info->Version.Minor) return STATUS_INVALID_PARAMETER;
+     }
+-    if ((status = get_service_path( info, &service ))) return status;
++    if ((status = get_service_path( info, &service )))
++    {
++        TRACE( "Service lookup failed, status %#lx.\n", status );
++        return status;
++    }
+     status = __wine_wdf_bind( driver, path, info, globals, &service );
++    TRACE( "Provider bind status %#lx.\n", status );
+     RtlFreeUnicodeString( &service );
+     return status;
+ }
+ 
+ NTSTATUS WINAPI WdfVersionUnbind( UNICODE_STRING *path, WDF_BIND_INFO *info, void *globals )
+ {
+-    return __wine_wdf_unbind( path, info, globals );
++    NTSTATUS status = __wine_wdf_unbind( path, info, globals );
++
++    TRACE( "Client unbind status %#lx.\n", status );
++    return status;
+ }
+ 
+ NTSTATUS WINAPI WdfVersionBindClass( void *a, void *b, void *c )

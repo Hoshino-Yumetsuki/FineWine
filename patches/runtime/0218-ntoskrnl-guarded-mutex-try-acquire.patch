@@ -1,0 +1,174 @@
+Subject: [PATCH] ntoskrnl: Try a guarded mutex without registering a waiter.
+
+The standalone module lacked KeTryToAcquireGuardedMutex. Use the same
+atomic free-to-owned transition as the x64 patcher's ace-core/0001 but
+follow Wine 12's fastcall ABI. Track per-thread guarded nesting for
+blocking and nonblocking acquisitions. Distinguish it from a critical
+region in APC queries; leave the unsafe variants to their caller.
+This tracks state, not kernel APC delivery.
+
+FineWine. Test contention with a second system thread and nested region
+queries in tests/runtime/driver-scheduler.c.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -5268,9 +5268,8 @@
+  */
+ BOOLEAN WINAPI KeAreApcsDisabled(void)
+ {
+-    unsigned int critical_region = KeGetCurrentThread()->critical_region;
+-    TRACE( "%u\n", critical_region );
+-    return !!critical_region;
++    PKTHREAD thread = KeGetCurrentThread();
++    return thread->critical_region || thread->guarded_region;
+ }
+ 
+ /***********************************************************************
+@@ -5278,7 +5277,7 @@
+  */
+ BOOLEAN WINAPI KeAreAllApcsDisabled(void)
+ {
+-    return KeAreApcsDisabled();
++    return !!KeGetCurrentThread()->guarded_region;
+ }
+ 
+ /***********************************************************************
+@@ -6156,7 +6155,7 @@
+  */
+ void WINAPI KeEnterGuardedRegion(void)
+ {
+-    FIXME("\n");
++    ++KeGetCurrentThread()->guarded_region;
+ }
+ 
+ /*********************************************************************
+@@ -6164,7 +6163,7 @@
+  */
+ void WINAPI KeLeaveGuardedRegion(void)
+ {
+-    FIXME("\n");
++    --KeGetCurrentThread()->guarded_region;
+ }
+ 
+ static struct _OBJECT_TYPE token_type = { L"Token" };
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -62,6 +62,7 @@
+ @ stdcall -fastcall KeReleaseInStackQueuedSpinLockFromDpcLevel(ptr)
+ @ stdcall -fastcall KeReleaseGuardedMutexUnsafe(ptr)
+ @ stdcall -fastcall KeReleaseGuardedMutex(ptr)
++@ stdcall -fastcall KeTryToAcquireGuardedMutex(ptr)
+ @ stub KeSetTimeUpdateNotifyRoutine
+ @ stub KefAcquireSpinLockAtDpcLevel
+ @ stub KefReleaseSpinLockFromDpcLevel
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1984,6 +1984,8 @@
+ NTSTATUS  WINAPI IoSetDevicePropertyData(DEVICE_OBJECT*,const DEVPROPKEY*,LCID,ULONG,DEVPROPTYPE,ULONG,void*);
+ NTSTATUS  WINAPI IoWMIRegistrationControl(PDEVICE_OBJECT,ULONG);
+ 
++void    FASTCALL KeAcquireGuardedMutex(KGUARDED_MUTEX*);
++void    FASTCALL KeAcquireGuardedMutexUnsafe(KGUARDED_MUTEX*);
+ void    FASTCALL KeAcquireInStackQueuedSpinLockAtDpcLevel(KSPIN_LOCK*,KLOCK_QUEUE_HANDLE*);
+ #ifdef __i386__
+ void      WINAPI KeAcquireSpinLock(KSPIN_LOCK*,KIRQL*);
+@@ -1992,11 +1994,13 @@
+ KIRQL     WINAPI KeAcquireSpinLockRaiseToDpc(KSPIN_LOCK*);
+ #endif
+ void      WINAPI KeAcquireSpinLockAtDpcLevel(KSPIN_LOCK*);
++BOOLEAN   WINAPI KeAreAllApcsDisabled(void);
+ void      WINAPI DECLSPEC_NORETURN KeBugCheckEx(ULONG,ULONG_PTR,ULONG_PTR,ULONG_PTR,ULONG_PTR);
+ BOOLEAN   WINAPI KeCancelTimer(KTIMER*);
+ void      WINAPI KeClearEvent(PRKEVENT);
+ NTSTATUS  WINAPI KeDelayExecutionThread(KPROCESSOR_MODE,BOOLEAN,LARGE_INTEGER*);
+ void      WINAPI KeEnterCriticalRegion(void);
++void      WINAPI KeEnterGuardedRegion(void);
+ void      WINAPI KeGenericCallDpc(PKDEFERRED_ROUTINE,PVOID);
+ ULONG     WINAPI KeGetCurrentProcessorNumber(void);
+ ULONG     WINAPI KeGetCurrentProcessorNumberEx(PROCESSOR_NUMBER*);
+@@ -2006,6 +2010,7 @@
+ void      WINAPI KeInitializeDeviceQueue(KDEVICE_QUEUE*);
+ void      WINAPI KeInitializeDpc(KDPC*,PKDEFERRED_ROUTINE,void*);
+ void      WINAPI KeInitializeEvent(PRKEVENT,EVENT_TYPE,BOOLEAN);
++void    FASTCALL KeInitializeGuardedMutex(KGUARDED_MUTEX*);
+ void      WINAPI KeInitializeMutex(PRKMUTEX,ULONG);
+ void      WINAPI KeInitializeSemaphore(PRKSEMAPHORE,LONG,LONG);
+ void      WINAPI KeInitializeTimerEx(PKTIMER,TIMER_TYPE);
+@@ -2013,6 +2018,7 @@
+ BOOLEAN   WINAPI KeInsertDeviceQueue(KDEVICE_QUEUE*,KDEVICE_QUEUE_ENTRY*);
+ ULONG_PTR WINAPI KeIpiGenericCall(PKIPI_BROADCAST_WORKER,ULONG_PTR);
+ void      WINAPI KeLeaveCriticalRegion(void);
++void      WINAPI KeLeaveGuardedRegion(void);
+ ULONG     WINAPI KeQueryActiveProcessorCountEx(USHORT);
+ KAFFINITY WINAPI KeQueryActiveProcessors(void);
+ KAFFINITY WINAPI KeQueryGroupAffinity(USHORT);
+@@ -2020,6 +2026,8 @@
+ void      WINAPI KeQueryTickCount(LARGE_INTEGER*);
+ ULONG     WINAPI KeQueryTimeIncrement(void);
+ LONG      WINAPI KeReadStateEvent(PRKEVENT);
++void    FASTCALL KeReleaseGuardedMutex(KGUARDED_MUTEX*);
++void    FASTCALL KeReleaseGuardedMutexUnsafe(KGUARDED_MUTEX*);
+ void    FASTCALL KeReleaseInStackQueuedSpinLockFromDpcLevel(KLOCK_QUEUE_HANDLE*);
+ LONG      WINAPI KeReleaseMutex(PRKMUTEX,BOOLEAN);
+ LONG      WINAPI KeReleaseSemaphore(PRKSEMAPHORE,KPRIORITY,LONG,BOOLEAN);
+@@ -2039,6 +2047,7 @@
+ BOOLEAN   WINAPI KeSetTimerEx(KTIMER*,LARGE_INTEGER,LONG,KDPC*);
+ void      WINAPI KeSignalCallDpcDone(void*);
+ BOOLEAN   WINAPI KeSignalCallDpcSynchronize(void*);
++BOOLEAN FASTCALL KeTryToAcquireGuardedMutex(KGUARDED_MUTEX*);
+ NTSTATUS  WINAPI KeWaitForMultipleObjects(ULONG,void*[],WAIT_TYPE,KWAIT_REASON,KPROCESSOR_MODE,BOOLEAN,LARGE_INTEGER*,KWAIT_BLOCK*);
+ NTSTATUS  WINAPI KeWaitForSingleObject(void*,KWAIT_REASON,KPROCESSOR_MODE,BOOLEAN,LARGE_INTEGER*);
+ 
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -68,6 +68,7 @@
+     PEPROCESS process;
+     CLIENT_ID id;
+     unsigned int critical_region;
++    unsigned int guarded_region;
+     KAFFINITY system_affinity;
+     void *teb;
+ };
+diff --git a/dlls/ntoskrnl.exe/sync.c b/dlls/ntoskrnl.exe/sync.c
+--- a/dlls/ntoskrnl.exe/sync.c
++++ b/dlls/ntoskrnl.exe/sync.c
+@@ -447,11 +447,25 @@
+ DEFINE_FASTCALL1_WRAPPER(KeAcquireGuardedMutex)
+ void FASTCALL KeAcquireGuardedMutex(PKGUARDED_MUTEX mutex)
+ {
+-    /* FIXME: Enter Guarded Region */
++    KeEnterGuardedRegion();
+     KeAcquireGuardedMutexUnsafe(mutex);
+ }
+ 
+ /***********************************************************************
++ *           KeTryToAcquireGuardedMutex   (NTOSKRNL.EXE.@)
++ */
++DEFINE_FASTCALL1_WRAPPER(KeTryToAcquireGuardedMutex)
++BOOLEAN FASTCALL KeTryToAcquireGuardedMutex( KGUARDED_MUTEX *mutex )
++{
++    /* A failed try must never count as a waiter: a racing release would
++     * otherwise signal the synchronization event without a consumer. */
++    KeEnterGuardedRegion();
++    if (InterlockedCompareExchange( &mutex->Count, 0, FM_LOCK_BIT ) == FM_LOCK_BIT) return TRUE;
++    KeLeaveGuardedRegion();
++    return FALSE;
++}
++
++/***********************************************************************
+  *           KeReleaseGuardedMutexUnsafe   (NTOSKRNL.EXE.@)
+  */
+ DEFINE_FASTCALL1_WRAPPER(KeReleaseGuardedMutexUnsafe)
+@@ -467,7 +481,7 @@
+ void FASTCALL KeReleaseGuardedMutex(PKGUARDED_MUTEX mutex)
+ {
+     KeReleaseGuardedMutexUnsafe(mutex);
+-    /* FIXME: Leave Guarded Region */
++    KeLeaveGuardedRegion();
+ }
+ 
+ static void CALLBACK ke_timer_complete_proc(PTP_CALLBACK_INSTANCE instance, void *timer_, PTP_TIMER tp_timer)

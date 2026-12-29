@@ -1,0 +1,68 @@
+Subject: [PATCH] ntoskrnl: Trace driver initialization separately from WDF binding.
+
+A successful WdfVersionBind says nothing about the rest of DriverEntry.
+The host can also return STATUS_DLL_INIT_FAILED before calling an entry
+point at all. Add trace+driverinit to record the short service name and
+the actual call and return separately, before failed-entry cleanup. Keep
+the channel independent of relay, registry paths and pointer arguments.
+
+FineWine. See tests/runtime/driver-checks.sh --trace-wdf and the driver
+diagnostic cases in tests/test-triage-bundle.py.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index ac2c122..fc6385d 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -34,6 +34,7 @@
+ #include "wine/wdf.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
++WINE_DECLARE_DEBUG_CHANNEL(driverinit);
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
+ 
+ BOOLEAN KdDebuggerEnabled = FALSE;
+@@ -5663,7 +5664,10 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
+ 
+     module = load_driver( driver_name, keyname );
+     if (!module)
++    {
++        TRACE_(driverinit)( "Service %s: image load failed, status %#lx.\n", debugstr_w(driver_name), STATUS_DLL_INIT_FAILED );
+         return STATUS_DLL_INIT_FAILED;
++    }
+ 
+     driver_object->DriverSection = find_ldr_module( module );
+     driver_object->DriverStart = ((LDR_DATA_TABLE_ENTRY *)driver_object->DriverSection)->DllBase;
+@@ -5672,21 +5676,31 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
+     /* DriverEntry may query the list before it returns. */
+     set_kernel_module( module, TRUE );
+     nt = RtlImageNtHeader( module );
+-    if (!nt->OptionalHeader.AddressOfEntryPoint) return STATUS_SUCCESS;
++    if (!nt->OptionalHeader.AddressOfEntryPoint)
++    {
++        TRACE_(driverinit)( "Service %s: no entry point.\n", debugstr_w(driver_name) );
++        return STATUS_SUCCESS;
++    }
+     driver_object->DriverInit = (PDRIVER_INITIALIZE)((char *)module + nt->OptionalHeader.AddressOfEntryPoint);
+ 
+     TRACE_(relay)( "\1Call driver init %p (obj=%p,str=%s)\n",
+                    driver_object->DriverInit, driver_object, wine_dbgstr_w(keyname->Buffer) );
+ 
+-    if (!TlsSetValue( driver_tls, driver )) status = STATUS_NO_MEMORY;
++    if (!TlsSetValue( driver_tls, driver ))
++    {
++        status = STATUS_NO_MEMORY;
++        TRACE_(driverinit)( "Service %s: entry setup failed, status %#lx.\n", debugstr_w(driver_name), status );
++    }
+     else
+     {
++        TRACE_(driverinit)( "Service %s: calling DriverEntry.\n", debugstr_w(driver_name) );
+ #if defined(__x86_64__) && !defined(__arm64ec__)
+         status = call_driver_init( driver_object, keyname, driver_object->DriverInit );
+ #else
+         status = driver_object->DriverInit( driver_object, keyname );
+ #endif
+         TlsSetValue( driver_tls, prev );
++        TRACE_(driverinit)( "Service %s: DriverEntry returned status %#lx.\n", debugstr_w(driver_name), status );
+     }
+ 
+     TRACE_(relay)( "\1Ret  driver init %p (obj=%p,str=%s) retval=%08lx\n",

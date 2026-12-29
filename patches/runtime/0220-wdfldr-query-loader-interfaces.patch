@@ -1,0 +1,110 @@
+Subject: [PATCH] wdfldr: Provide loader interfaces and read KMDF diagnostics.
+
+Microsoft's KMDF entry routine queries DbgPrintOn before registering its
+library. Neither that export nor the standard loader interface was available.
+Return the real loader entry points and query the optional Diagnostics key
+without changing it. Reject unknown interfaces and malformed values.
+
+FineWine. See Windows-Driver-Frameworks fxldr.h and version.cpp, Microsoft
+Learn's Registry Values for Debugging WDF Drivers, and the diagnostic ABI
+in ReactOS wdfldr.h. Tested by driver-wdf-lookup.c and driver-wdf-split.c.
+---
+diff --git a/dlls/wdfldr.sys/main.c b/dlls/wdfldr.sys/main.c
+--- a/dlls/wdfldr.sys/main.c
++++ b/dlls/wdfldr.sys/main.c
+@@ -161,6 +161,86 @@
+     return status;
+ }
+ 
++NTSTATUS WINAPI WdfLdrDiagnosticsValueByNameAsULONG( UNICODE_STRING *name, ULONG *value )
++{
++    static UNICODE_STRING diagnostics = RTL_CONSTANT_STRING(
++        L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Wdf\\Kmdf\\Diagnostics" );
++    enum { offset = FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) };
++    union
++    {
++        KEY_VALUE_PARTIAL_INFORMATION info;
++        BYTE bytes[offset + sizeof(ULONG)];
++    } data;
++    OBJECT_ATTRIBUTES attr;
++    NTSTATUS status;
++    HANDLE key;
++    ULONG len;
++
++    if (!value) return STATUS_INVALID_PARAMETER;
++    *value = 0;
++    if (!name || !name->Buffer || !name->Length || name->Length % sizeof(WCHAR) ||
++        name->Length > name->MaximumLength) return STATUS_INVALID_PARAMETER;
++
++    InitializeObjectAttributes( &attr, &diagnostics, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL );
++    if ((status = ZwOpenKey( &key, KEY_QUERY_VALUE, &attr ))) return status;
++    status = ZwQueryValueKey( key, name, KeyValuePartialInformation, data.bytes, sizeof(data.bytes), &len );
++    ZwClose( key );
++    if (status) return status;
++    if (data.info.Type != REG_DWORD) return STATUS_OBJECT_TYPE_MISMATCH;
++    if (data.info.DataLength != sizeof(*value)) return STATUS_INFO_LENGTH_MISMATCH;
++    memcpy( value, data.bytes + offset, sizeof(*value) );
++    return STATUS_SUCCESS;
++}
++
++struct wdf_interface_header
++{
++    const GUID *type;
++    ULONG size;
++};
++
++struct wdf_loader_interface
++{
++    struct wdf_interface_header header;
++    NTSTATUS (WINAPI *register_library)(WDF_LIBRARY_INFO *, UNICODE_STRING *, const UNICODE_STRING *);
++    NTSTATUS (WINAPI *bind)(DRIVER_OBJECT *, UNICODE_STRING *, WDF_BIND_INFO *, void **);
++    NTSTATUS (WINAPI *unbind)(UNICODE_STRING *, WDF_BIND_INFO *, void *);
++    NTSTATUS (WINAPI *query)(UNICODE_STRING *, ULONG *);
++};
++
++struct wdf_diagnostic_interface
++{
++    struct wdf_interface_header header;
++    NTSTATUS (WINAPI *query)(UNICODE_STRING *, ULONG *);
++};
++
++NTSTATUS WINAPI WdfLdrQueryInterface( struct wdf_interface_header *header )
++{
++    static const GUID standard = {0x49215dff,0xf5ac,0x4901,{0x85,0x88,0xab,0x3d,0x54,0x0f,0x60,0x21}};
++    static const GUID diagnostic = {0x55905ba4,0x1dd2,0x45d3,{0xab,0xea,0xf7,0xa8,0x70,0x11,0xd6,0x9f}};
++
++    if (!header || !header->type) return STATUS_INVALID_PARAMETER;
++    if (IsEqualGUID( header->type, &standard ))
++    {
++        struct wdf_loader_interface *loader = (struct wdf_loader_interface *)header;
++
++        if (header->size < sizeof(*loader)) return STATUS_INVALID_PARAMETER;
++        loader->register_library = WdfRegisterLibrary;
++        loader->bind = WdfVersionBind;
++        loader->unbind = WdfVersionUnbind;
++        loader->query = WdfLdrDiagnosticsValueByNameAsULONG;
++        return STATUS_SUCCESS;
++    }
++    if (IsEqualGUID( header->type, &diagnostic ))
++    {
++        struct wdf_diagnostic_interface *diag = (struct wdf_diagnostic_interface *)header;
++
++        if (header->size < sizeof(*diag)) return STATUS_INVALID_PARAMETER;
++        diag->query = WdfLdrDiagnosticsValueByNameAsULONG;
++        return STATUS_SUCCESS;
++    }
++    return STATUS_NOINTERFACE;
++}
++
+ NTSTATUS WINAPI WdfVersionBindClass( void *a, void *b, void *c )
+ {
+     FIXME( "(%p, %p, %p): stub\n", a, b, c );
+diff --git a/dlls/wdfldr.sys/wdfldr.sys.spec b/dlls/wdfldr.sys/wdfldr.sys.spec
+--- a/dlls/wdfldr.sys/wdfldr.sys.spec
++++ b/dlls/wdfldr.sys/wdfldr.sys.spec
+@@ -1,3 +1,5 @@
++@ stdcall WdfLdrDiagnosticsValueByNameAsULONG(ptr ptr)
++@ stdcall WdfLdrQueryInterface(ptr)
+ @ stdcall WdfRegisterLibrary(ptr ptr ptr)
+ @ stdcall WdfVersionBind(ptr ptr ptr ptr)
+ @ stdcall WdfVersionBindClass(ptr ptr ptr)

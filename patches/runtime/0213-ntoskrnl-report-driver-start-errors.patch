@@ -1,0 +1,63 @@
+Subject: [PATCH] ntoskrnl: Report driver startup errors in the stopped service status.
+
+StartServiceW could fail with error 2 or 1114 but both status query APIs
+then reported STOPPED with exit code zero. The same happened with Wine's
+driver3 test on an ordinary failed DriverEntry.
+
+Pass the failure to SetServiceStatus without saving it as a permanent
+teardown error: ordinary startup failures must release the registration
+for retry. Keep reporting an irreversible framework cleanup failure if
+there was one. Only running drivers accept stop and shutdown controls.
+
+FineWine. Tests: tests/runtime/driver-checks.sh and driver-wdf-host.c.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 70425f1..3fa30a3 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -1232,13 +1232,13 @@ static const dispatch_func dispatch_funcs[] =
+ };
+ 
+ /* helper function to update service status */
+-static void set_service_status( struct wine_driver *driver, DWORD state, DWORD accepted )
++static void set_service_status( struct wine_driver *driver, DWORD state, NTSTATUS error )
+ {
+     SERVICE_STATUS status;
+     status.dwServiceType             = driver->service_type;
+     status.dwCurrentState            = state;
+-    status.dwControlsAccepted        = accepted;
+-    status.dwWin32ExitCode           = driver->teardown_error ? RtlNtStatusToDosError( driver->teardown_error ) : 0;
++    status.dwControlsAccepted        = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0;
++    status.dwWin32ExitCode           = error ? RtlNtStatusToDosError( error ) : 0;
+     status.dwServiceSpecificExitCode = 0;
+     status.dwCheckPoint              = 0;
+     status.dwWaitHint                = (state == SERVICE_START_PENDING) ? 10000 : 0;
+@@ -1410,7 +1410,7 @@ static void finish_driver_stop( struct wine_driver *driver )
+     SERVICE_STATUS_HANDLE service_handle = driver->service_handle;
+ 
+     /* Keep the name reserved until the last status update has reached the SCM. */
+-    set_service_status( driver, SERVICE_STOPPED, 0 );
++    set_service_status( driver, SERVICE_STOPPED, driver->teardown_error );
+     unregister_driver( driver, TRUE );
+     CloseServiceHandle( (void *)service_handle );
+ }
+@@ -2271,7 +2271,9 @@ static NTSTATUS create_driver( UNICODE_STRING *name, PDRIVER_INITIALIZE init,
+         if (service)
+         {
+             WARN( "Failed to initialize %s, status %#lx.\n", debugstr_us(name), status );
+-            set_service_status( driver, SERVICE_STOPPED, 0 );
++            /* Report an ordinary start failure without reserving the name.
++             * A failed final cleanup still takes precedence for the SCM. */
++            set_service_status( driver, SERVICE_STOPPED, driver->teardown_error ? driver->teardown_error : status );
+         }
+         unregister_driver( driver, TRUE );
+         return status;
+@@ -2287,7 +2289,7 @@ static NTSTATUS create_driver( UNICODE_STRING *name, PDRIVER_INITIALIZE init,
+     {
+         /* PnP may request this driver again on the initializing thread. */
+         enumerate_root_devices( driver );
+-        set_service_status( driver, SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN );
++        set_service_status( driver, SERVICE_RUNNING, STATUS_SUCCESS );
+     }
+     EnterCriticalSection( &drivers_cs );
+     driver->init_thread = 0;

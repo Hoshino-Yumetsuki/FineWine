@@ -1,0 +1,834 @@
+Subject: [PATCH] wdfldr, ntoskrnl: Bind registered driver libraries in the local host.
+
+The standalone placeholder returned success even for missing components
+and malformed service values (eight cases on ARM64 and i386). Replace its
+shared table with component lookup and provider calls. Follow the version
+registry layout in DWProton Wine
+cd7d160 and 7242bc1 by Ziia Shi (source credits: bluechxin, mkrsym1;
+Wine tree 635747b5530b). ABI reference:
+microsoft/Windows-Driver-Frameworks b6191d954344, fxldr.h and
+kmdf/src/dynamic/version/version.cpp. FineWine implementation, not a port
+of the dummy wdf01000.sys or its shared globals.
+
+Tie registration to the initializing service, copy its callback descriptor,
+and keep the provider busy from before registration through client release.
+Pass the driver and registry path through CLIENT_INFO. Let the provider fill
+its own table and globals. Handle failed entry and unload before dropping
+image references, and run client unloads before library decommissioning.
+A failed final teardown reserves its name and image until the host exits.
+
+This supports a single client or provider role per service in one host.
+There is no bundled framework, class extension or cross-host binding.
+Tests: tests/runtime/driver-checks.sh, driver-wdf{,-host,-lookup,-split}.c.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 6a19072..70425f1 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -31,6 +31,7 @@
+ #include "ddk/csq.h"
+ #include "wine/server.h"
+ #include "wine/svcctl.h"
++#include "wine/wdf.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(ntoskrnl);
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
+@@ -149,9 +150,28 @@ static struct wine_driver *find_driver( const UNICODE_STRING *name )
+     return entry ? WINE_RB_ENTRY_VALUE( entry, struct wine_driver, entry ) : NULL;
+ }
+ 
++struct driver_library
++{
++    WDF_LIBRARY_INFO info;
++    unsigned int clients;
++};
++
++struct driver_client
++{
++    struct driver_library *library;
++    WDF_BIND_INFO *info;
++    void *globals;
++    BOOL busy;
++};
++
++/* WdfRegisterLibrary receives a path, not a driver object. Keep the actual
++ * service on the calling thread, including across nested ZwLoadDriver. */
++static DWORD driver_tls = TLS_OUT_OF_INDEXES;
++
+ static BOOL driver_busy( const struct wine_driver *driver )
+ {
+-    return driver->init_thread || driver->enumerating || driver->unloading;
++    return driver->init_thread || driver->enumerating || driver->unloading ||
++           (driver->client && driver->client->busy);
+ }
+ 
+ /* Drop the registration reference only for the object that owns the name.
+@@ -161,8 +181,20 @@ static void unregister_driver( struct wine_driver *driver, BOOL loader )
+     BOOL removed = FALSE;
+ 
+     EnterCriticalSection( &drivers_cs );
+-    if (find_driver( &driver->driver_obj.DriverName ) == driver &&
+-        (loader || (!driver->service_handle && !driver_busy( driver ))))
++    if (driver->teardown_error)
++    {
++        /* A failed final teardown cannot be retried after DriverUnload.
++         * Retain the image, dependency and name until process exit. */
++        if (loader)
++        {
++            driver->service_handle = 0;
++            driver->init_thread = 0;
++            driver->unloading = FALSE;
++            if (drivers_stopping) WakeConditionVariable( &drivers_cv );
++        }
++    }
++    else if (find_driver( &driver->driver_obj.DriverName ) == driver &&
++             (loader || (!driver->service_handle && !driver_busy( driver ))))
+     {
+         wine_rb_remove( &wine_drivers, &driver->entry );
+         removed = TRUE;
+@@ -620,7 +652,7 @@ static NTSTATUS reference_file_device( DEVICE_OBJECT *device )
+     if (!CONTAINING_RECORD( device, struct wine_device, device_obj )->deleted)
+     {
+         driver = CONTAINING_RECORD( device->DriverObject, struct wine_driver, driver_obj );
+-        if (!driver->unloading)
++        if (!driver->unloading && !driver->teardown_error)
+         {
+             ++driver->open_files;
+             ObReferenceObject( driver );
+@@ -1206,7 +1238,7 @@ static void set_service_status( struct wine_driver *driver, DWORD state, DWORD a
+     status.dwServiceType             = driver->service_type;
+     status.dwCurrentState            = state;
+     status.dwControlsAccepted        = accepted;
+-    status.dwWin32ExitCode           = 0;
++    status.dwWin32ExitCode           = driver->teardown_error ? RtlNtStatusToDosError( driver->teardown_error ) : 0;
+     status.dwServiceSpecificExitCode = 0;
+     status.dwCheckPoint              = 0;
+     status.dwWaitHint                = (state == SERVICE_START_PENDING) ? 10000 : 0;
+@@ -1227,33 +1259,218 @@ static void set_kernel_module( HMODULE module, BOOL loaded )
+     if (status) WARN( "module %p loaded %d, status %#lx\n", module, loaded, status );
+ }
+ 
+-/* The caller has claimed the service registration under drivers_cs. */
+-static void unload_driver( struct wine_driver *driver )
++/* Library and client state belong to the service, not to the image (which
++ * can be shared) or to the caller's temporary WDF_LIBRARY_INFO.  Only admit
++ * one role per service. No framework callback runs under drivers_cs. */
++static BOOL library_callback( DRIVER_OBJECT *driver, const void *func )
++{
++    return (ULONG_PTR)func - (ULONG_PTR)driver->DriverStart < driver->DriverSize;
++}
++
++NTSTATUS WINAPI __wine_wdf_register_library( const WDF_LIBRARY_INFO *info, const UNICODE_STRING *path )
++{
++    struct wine_driver *driver = TlsGetValue( driver_tls );
++    struct driver_library *library;
++    NTSTATUS status = STATUS_SUCCESS;
++
++    if (!info || info->Size != sizeof(*info) || !path || !path->Buffer || !path->Length ||
++        path->Length % sizeof(WCHAR) || !info->Version.Major) return STATUS_INVALID_PARAMETER;
++    if (!driver || !driver->init_thread || !RtlEqualUnicodeString( path, &driver->registry_path, TRUE ))
++        return STATUS_INVALID_DEVICE_STATE;
++    if (!library_callback( &driver->driver_obj, info->LibraryCommission ) ||
++        !library_callback( &driver->driver_obj, info->LibraryDecommission ) ||
++        !library_callback( &driver->driver_obj, info->LibraryRegisterClient ) ||
++        !library_callback( &driver->driver_obj, info->LibraryUnregisterClient )) return STATUS_INVALID_PARAMETER;
++
++    if (!(library = calloc( 1, sizeof(*library) ))) return STATUS_NO_MEMORY;
++    library->info = *info;
++    EnterCriticalSection( &drivers_cs );
++    if (drivers_stopping) status = STATUS_SHUTDOWN_IN_PROGRESS;
++    else if (driver->library || driver->client) status = STATUS_OBJECT_NAME_COLLISION;
++    else driver->library = library;
++    LeaveCriticalSection( &drivers_cs );
++    if (status)
++    {
++        free( library );
++        return status;
++    }
++
++    /* Lookup cannot acquire the library until init_thread is cleared. */
++    if ((status = library->info.LibraryCommission()))
++    {
++        EnterCriticalSection( &drivers_cs );
++        driver->library = NULL;
++        LeaveCriticalSection( &drivers_cs );
++        free( library );
++    }
++    return status;
++}
++
++/* The client count includes registration and unregistration callbacks. A
++ * service with an outstanding client cannot be decommissioned or unmapped. */
++static void release_client( struct wine_driver *driver )
++{
++    struct driver_client *client = driver->client;
++
++    EnterCriticalSection( &drivers_cs );
++    client->info->Module = NULL;
++    --client->library->clients;
++    driver->client = NULL;
++    if (drivers_stopping) WakeConditionVariable( &drivers_cv );
++    LeaveCriticalSection( &drivers_cs );
++    free( client );
++}
++
++static NTSTATUS unregister_client( struct wine_driver *driver )
++{
++    struct driver_client *client = driver->client;
++    NTSTATUS status;
++
++    status = client->library->info.LibraryUnregisterClient( client->info, client->globals );
++    if (!status) release_client( driver );
++    else
++    {
++        EnterCriticalSection( &drivers_cs );
++        client->busy = FALSE;
++        if (drivers_stopping) WakeConditionVariable( &drivers_cv );
++        LeaveCriticalSection( &drivers_cs );
++    }
++    return status;
++}
++
++NTSTATUS WINAPI __wine_wdf_unbind( const UNICODE_STRING *path, WDF_BIND_INFO *info, void *globals )
++{
++    struct wine_driver *driver;
++    NTSTATUS status = STATUS_NOT_FOUND;
++
++    if (!path || !path->Buffer || !path->Length || path->Length % sizeof(WCHAR) || !info || !globals)
++        return STATUS_INVALID_PARAMETER;
++    EnterCriticalSection( &drivers_cs );
++    WINE_RB_FOR_EACH_ENTRY( driver, &wine_drivers, struct wine_driver, entry )
++    {
++        if (!driver->client || driver->client->info != info ||
++            !RtlEqualUnicodeString( path, &driver->registry_path, TRUE )) continue;
++        if (driver->teardown_error) status = STATUS_DRIVER_FAILED_PRIOR_UNLOAD;
++        else if (driver->client->busy || ((driver->init_thread || driver->unloading) &&
++                                         TlsGetValue( driver_tls ) != driver))
++            status = STATUS_DEVICE_BUSY;
++        else if (driver->client->globals == globals)
++        {
++            driver->client->busy = TRUE;
++            status = STATUS_SUCCESS;
++        }
++        break;
++    }
++    LeaveCriticalSection( &drivers_cs );
++    if (status) return status;
++    return unregister_client( driver );
++}
++
++static NTSTATUS decommission_library( struct wine_driver *driver )
++{
++    struct driver_library *library = driver->library;
++    NTSTATUS status;
++
++    if (!library) return STATUS_SUCCESS;
++    if ((status = library->info.LibraryDecommission())) return status;
++    EnterCriticalSection( &drivers_cs );
++    driver->library = NULL;
++    LeaveCriticalSection( &drivers_cs );
++    free( library );
++    return STATUS_SUCCESS;
++}
++
++/* DriverEntry failed, or DriverUnload did not unbind the client. Both
++ * images must still be present when we call the framework. */
++static NTSTATUS cleanup_framework( struct wine_driver *driver )
++{
++    NTSTATUS status;
++
++    if (driver->client)
++    {
++        EnterCriticalSection( &drivers_cs );
++        driver->client->busy = TRUE;
++        LeaveCriticalSection( &drivers_cs );
++        status = unregister_client( driver );
++    }
++    else status = decommission_library( driver );
++    if (status)
++    {
++        ERR( "Framework teardown for %s failed %#lx; retaining image until process exit.\n",
++             debugstr_us(&driver->registry_path), status );
++        EnterCriticalSection( &drivers_cs );
++        driver->teardown_error = status;
++        LeaveCriticalSection( &drivers_cs );
++    }
++    return status;
++}
++
++static void finish_driver_stop( struct wine_driver *driver )
+ {
+     SERVICE_STATUS_HANDLE service_handle = driver->service_handle;
++
++    /* Keep the name reserved until the last status update has reached the SCM. */
++    set_service_status( driver, SERVICE_STOPPED, 0 );
++    unregister_driver( driver, TRUE );
++    CloseServiceHandle( (void *)service_handle );
++}
++
++/* Directly loaded dependencies have no SCM process association. The SCM
++ * cannot correct their RUNNING state on host exit. Report why the driver
++ * could not be unloaded, without releasing its code or calling into it. */
++static void abandon_driver( struct wine_driver *driver, NTSTATUS status )
++{
++    EnterCriticalSection( &drivers_cs );
++    driver->teardown_error = status;
++    LeaveCriticalSection( &drivers_cs );
++    finish_driver_stop( driver );
++}
++
++/* The caller has claimed the service registration under drivers_cs. */
++static NTSTATUS unload_driver( struct wine_driver *driver, BOOL shutdown )
++{
++    struct wine_driver *prev = TlsGetValue( driver_tls );
+     LDR_DATA_TABLE_ENTRY *ldr = driver->driver_obj.DriverSection;
++    NTSTATUS status;
+ 
+     TRACE("%s\n", debugstr_us(&driver->driver_obj.DriverName));
+ 
++    /* Decommission while the library's driver and device still exist. */
++    if (!TlsSetValue( driver_tls, driver )) status = STATUS_NO_MEMORY;
++    else if ((status = decommission_library( driver ))) TlsSetValue( driver_tls, prev );
++    if (status)
++    {
++        if (shutdown) abandon_driver( driver, status );
++        else
++        {
++            EnterCriticalSection( &drivers_cs );
++            driver->unloading = FALSE;
++            if (drivers_stopping) WakeConditionVariable( &drivers_cv );
++            LeaveCriticalSection( &drivers_cs );
++        }
++        return status;
++    }
+     set_service_status( driver, SERVICE_STOP_PENDING, 0 );
+ 
+     TRACE_(relay)( "\1Call driver unload %p (obj=%p)\n", driver->driver_obj.DriverUnload, &driver->driver_obj );
+ 
+     driver->driver_obj.DriverUnload( &driver->driver_obj );
++    TlsSetValue( driver_tls, prev );
+ 
+     TRACE_(relay)( "\1Ret  driver unload %p (obj=%p)\n", driver->driver_obj.DriverUnload, &driver->driver_obj );
+ 
+-    set_kernel_module( ldr->DllBase, FALSE );
+-    FreeLibrary( ldr->DllBase );
+-    /* Keep the name reserved until the last status update has reached the SCM. */
+-    set_service_status( driver, SERVICE_STOPPED, 0 );
+-    unregister_driver( driver, TRUE );
+-    CloseServiceHandle( (void *)service_handle );
++    if (!(status = cleanup_framework( driver )))
++    {
++        set_kernel_module( ldr->DllBase, FALSE );
++        FreeLibrary( ldr->DllBase );
++    }
++    finish_driver_stop( driver );
++    return status;
+ }
+ 
+ static NTSTATUS stop_drivers(void)
+ {
+-    struct list services = LIST_INIT(services);
++    struct list services = LIST_INIT(services), libraries = LIST_INIT(libraries);
+     struct wine_driver *driver, *next;
+     DWORD start = NtGetTickCount(), elapsed;
+ 
+@@ -1288,10 +1505,14 @@ static NTSTATUS stop_drivers(void)
+     {
+         if (!driver->service_handle) continue;
+         driver->unloading = TRUE;
+-        list_add_tail( &services, &driver->shutdown_entry );
++        list_add_tail( driver->library ? &libraries : &services, &driver->shutdown_entry );
+     }
+     LeaveCriticalSection( &drivers_cs );
+ 
++    /* This loader permits only one role per driver. Clients release their
++     * dependencies during unload; a busy client keeps its library alive. */
++    list_move_tail( &services, &libraries );
++
+     /* Remove all PnP devices before unloading any lower driver. */
+     LIST_FOR_EACH_ENTRY( driver, &services, struct wine_driver, shutdown_entry )
+         pnp_manager_stop_driver( driver );
+@@ -1301,9 +1522,12 @@ static NTSTATUS stop_drivers(void)
+ 
+         list_remove( &driver->shutdown_entry );
+         EnterCriticalSection( &drivers_cs );
+-        busy = driver->open_files || !list_empty( &driver->root_pnp_devices );
++        busy = driver->open_files || !list_empty( &driver->root_pnp_devices ) ||
++               (driver->library && driver->library->clients);
+         LeaveCriticalSection( &drivers_cs );
+-        if (!busy && driver->driver_obj.DriverUnload) unload_driver( driver );
++        if (!busy && driver->driver_obj.DriverUnload) unload_driver( driver, TRUE );
++        else if (driver->library || driver->client)
++            abandon_driver( driver, busy ? STATUS_DEVICE_BUSY : STATUS_INVALID_DEVICE_REQUEST );
+     }
+     pnp_manager_stop();
+     return STATUS_SUCCESS;
+@@ -2026,7 +2250,8 @@ static NTSTATUS create_driver( UNICODE_STRING *name, PDRIVER_INITIALIZE init,
+         if (service)
+         {
+             existing = find_driver( &driver->driver_obj.DriverName );
+-            if (existing->unloading || (existing->init_thread && existing->init_thread != driver->init_thread))
++            if (existing->teardown_error) status = STATUS_DRIVER_FAILED_PRIOR_UNLOAD;
++            else if (existing->unloading || (existing->init_thread && existing->init_thread != driver->init_thread))
+                 status = STATUS_DEVICE_BUSY;
+             else if (existing->service_handle)
+                 status = STATUS_IMAGE_ALREADY_LOADED;
+@@ -4166,7 +4391,7 @@ NTSTATUS WINAPI ObReferenceObjectByName( UNICODE_STRING *ObjectName,
+     if (!ObjectName || !ObjectName->Buffer || ObjectName->Length % sizeof(WCHAR)) return STATUS_INVALID_PARAMETER;
+     EnterCriticalSection( &drivers_cs );
+     if (!(driver = find_driver( ObjectName ))) status = STATUS_NOT_IMPLEMENTED;
+-    else if (driver->unloading) status = STATUS_DELETE_PENDING;
++    else if (driver->unloading || driver->teardown_error) status = STATUS_DELETE_PENDING;
+     else if (driver->init_thread && driver->init_thread != GetCurrentThreadId()) status = STATUS_DEVICE_BUSY;
+     else ObReferenceObject( *Object = &driver->driver_obj );
+     LeaveCriticalSection( &drivers_cs );
+@@ -5380,6 +5605,8 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
+     const IMAGE_NT_HEADERS *nt;
+     const WCHAR *driver_name;
+     HMODULE module;
++    struct wine_driver *driver = CONTAINING_RECORD( driver_object, struct wine_driver, driver_obj );
++    struct wine_driver *prev = TlsGetValue( driver_tls );
+ 
+     /* Retrieve driver name from the keyname */
+     driver_name = wcsrchr( keyname->Buffer, '\\' );
+@@ -5402,11 +5629,16 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
+     TRACE_(relay)( "\1Call driver init %p (obj=%p,str=%s)\n",
+                    driver_object->DriverInit, driver_object, wine_dbgstr_w(keyname->Buffer) );
+ 
++    if (!TlsSetValue( driver_tls, driver )) status = STATUS_NO_MEMORY;
++    else
++    {
+ #if defined(__x86_64__) && !defined(__arm64ec__)
+-    status = call_driver_init( driver_object, keyname, driver_object->DriverInit );
++        status = call_driver_init( driver_object, keyname, driver_object->DriverInit );
+ #else
+-    status = driver_object->DriverInit( driver_object, keyname );
++        status = driver_object->DriverInit( driver_object, keyname );
+ #endif
++        TlsSetValue( driver_tls, prev );
++    }
+ 
+     TRACE_(relay)( "\1Ret  driver init %p (obj=%p,str=%s) retval=%08lx\n",
+                    driver_object->DriverInit, driver_object, wine_dbgstr_w(keyname->Buffer), status );
+@@ -5415,8 +5647,11 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
+     {
+         /* Balance this load even when the host stays up for another
+          * service. The failed driver will never reach unload_driver(). */
+-        set_kernel_module( module, FALSE );
+-        FreeLibrary( module );
++        if (!cleanup_framework( driver ))
++        {
++            set_kernel_module( module, FALSE );
++            FreeLibrary( module );
++        }
+         return status;
+     }
+     TRACE( "init done for %s obj %p\n", wine_dbgstr_w(driver_name), driver_object );
+@@ -5444,6 +5679,90 @@ static BOOLEAN get_drv_name( UNICODE_STRING *drv_name, const UNICODE_STRING *ser
+     return TRUE;
+ }
+ 
++/* WdfVersionBind is called from the client's DriverEntry.  Acquire the
++ * selected service after loading it, not a borrowed pointer saved before
++ * ZwLoadDriver. A recursive load alone does not make a provider ready. */
++NTSTATUS WINAPI __wine_wdf_bind( DRIVER_OBJECT *object, UNICODE_STRING *path, WDF_BIND_INFO *info,
++                                 void **globals, const UNICODE_STRING *service )
++{
++    struct wine_driver *driver = TlsGetValue( driver_tls ), *provider;
++    struct
++    {
++        ULONG size;
++        UNICODE_STRING *registry_path;
++        DRIVER_OBJECT *driver_object;
++    } context_info = { sizeof(context_info), path, object };
++    void *context = &context_info;
++    struct driver_client *client;
++    UNICODE_STRING name;
++    NTSTATUS status;
++
++    if (!info || !globals || !service || !service->Buffer || !path || !path->Buffer ||
++        service->Length <= sizeof(servicesW) - sizeof(WCHAR) || service->Length % sizeof(WCHAR) ||
++        wcsncmp( service->Buffer, servicesW, ARRAY_SIZE(servicesW) - 1 )) return STATUS_INVALID_PARAMETER;
++    if (!driver || object != &driver->driver_obj || !driver->init_thread ||
++        !RtlEqualUnicodeString( path, &driver->registry_path, TRUE )) return STATUS_INVALID_DEVICE_STATE;
++    if (driver->library || driver->client) return STATUS_OBJECT_NAME_COLLISION;
++    if (!(client = calloc( 1, sizeof(*client) ))) return STATUS_NO_MEMORY;
++    client->info = info;
++    client->busy = TRUE;
++
++    status = ZwLoadDriver( service );
++    if (status && status != STATUS_IMAGE_ALREADY_LOADED) goto failed;
++    if (!get_drv_name( &name, service ))
++    {
++        status = STATUS_NO_MEMORY;
++        goto failed;
++    }
++
++    EnterCriticalSection( &drivers_cs );
++    if (drivers_stopping) status = STATUS_SHUTDOWN_IN_PROGRESS;
++    else if (!(provider = find_driver( &name ))) status = STATUS_OBJECT_NAME_NOT_FOUND;
++    else if (provider->teardown_error) status = STATUS_DRIVER_FAILED_PRIOR_UNLOAD;
++    else if (provider->init_thread || provider->unloading) status = STATUS_DEVICE_BUSY;
++    else if (!provider->library) status = STATUS_INVALID_DEVICE_STATE;
++    else if (driver->client || driver->library || info->Module) status = STATUS_OBJECT_NAME_COLLISION;
++    else if (provider->library->info.Version.Major != info->Version.Major ||
++             provider->library->info.Version.Minor < (info->Size == sizeof(WDF_BIND_INFO2) ?
++                 *((WDF_BIND_INFO2 *)info)->MinimumVersionRequired : info->Version.Minor))
++        status = STATUS_REVISION_MISMATCH;
++    else
++    {
++        /* Version negotiation and the inline (through 1.13) versus indirect
++         * table layout are the library's responsibility. Pass the original
++         * structure, including any v2 fields, to both callbacks. */
++        client->library = provider->library;
++        ++client->library->clients;
++        driver->client = client;
++        info->Module = client->library;
++        status = STATUS_SUCCESS;
++    }
++    LeaveCriticalSection( &drivers_cs );
++    RtlFreeUnicodeString( &name );
++    if (status) goto failed;
++
++    status = client->library->info.LibraryRegisterClient( info, &client->globals, &context );
++    if (status || !client->globals)
++    {
++        release_client( driver );
++        return status ? status : STATUS_INVALID_DEVICE_STATE;
++    }
++    if (!info->FuncTable || !*info->FuncTable)
++    {
++        unregister_client( driver );
++        return STATUS_INVALID_DEVICE_STATE;
++    }
++    EnterCriticalSection( &drivers_cs );
++    *globals = client->globals;
++    client->busy = FALSE;
++    LeaveCriticalSection( &drivers_cs );
++    return STATUS_SUCCESS;
++
++failed:
++    free( client );
++    return status;
++}
++
+ /* Windows ignores trailing nulls in a value name. ACE-CORE's ARM64 drivers rely on that. */
+ static UNICODE_STRING trim_value_name( const UNICODE_STRING *name )
+ {
+@@ -5521,16 +5840,16 @@ NTSTATUS WINAPI ZwUnloadDriver( const UNICODE_STRING *service_name )
+     EnterCriticalSection( &drivers_cs );
+     if (drivers_stopping) status = STATUS_SHUTDOWN_IN_PROGRESS;
+     else if (!(driver = find_driver( &drv_name ))) status = STATUS_OBJECT_NAME_NOT_FOUND;
++    else if (driver->teardown_error) status = STATUS_DRIVER_FAILED_PRIOR_UNLOAD;
+     else if (driver_busy( driver )) status = STATUS_DEVICE_BUSY;
+     else if (!driver->service_handle || !driver->driver_obj.DriverUnload || !list_empty( &driver->root_pnp_devices ))
+         status = STATUS_INVALID_DEVICE_REQUEST;
+-    else if (driver->open_files) status = STATUS_DEVICE_BUSY;
++    else if (driver->open_files || (driver->library && driver->library->clients)) status = STATUS_DEVICE_BUSY;
+     else driver->unloading = TRUE;
+     LeaveCriticalSection( &drivers_cs );
+     RtlFreeUnicodeString( &drv_name );
+ 
+-    if (!status) unload_driver( driver );
+-    return status;
++    return status ? status : unload_driver( driver, FALSE );
+ }
+ 
+ /***********************************************************************
+@@ -6127,6 +6446,7 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
+         NtBuildNumber = NtCurrentTeb()->Peb->OSBuildNumber;
+         ntoskrnl_heap = HeapCreate( HEAP_CREATE_ENABLE_EXECUTE, 0, 0 );
+         dpc_call_tls_index = TlsAlloc();
++        driver_tls = TlsAlloc();
+         LdrRegisterDllNotification( 0, ldr_notify_callback, NULL, &ldr_notify_cookie );
+         break;
+     case DLL_PROCESS_DETACH:
+@@ -6137,6 +6457,7 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
+         if (dpc_call_tp)
+             CloseThreadpool(dpc_call_tp);
+ 
++        if (driver_tls != TLS_OUT_OF_INDEXES) TlsFree( driver_tls );
+         HeapDestroy( ntoskrnl_heap );
+         RtlRemoveVectoredExceptionHandler( handler );
+         break;
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index e2da00b..b967063 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1727,5 +1727,8 @@
+ # All functions must be prefixed with '__wine_' (for internal functions)
+ # or 'wine_' (for user-visible functions) to avoid namespace conflicts.
+ 
++@ stdcall __wine_wdf_register_library(ptr ptr)
++@ stdcall __wine_wdf_bind(ptr ptr ptr ptr ptr)
++@ stdcall __wine_wdf_unbind(ptr ptr ptr)
+ @ cdecl wine_ntoskrnl_main_loop(long)
+ @ cdecl wine_enumerate_root_devices(wstr)
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+index 5d38ac1..d6a0d12 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -105,8 +105,11 @@ struct wine_driver
+     DWORD service_type;
+     unsigned int open_files;
+     DWORD init_thread;
++    struct driver_library *library;
++    struct driver_client *client;
+     BOOL enumerating;
+     BOOL unloading;
++    NTSTATUS teardown_error;
+     struct wine_rb_entry entry;
+     struct list shutdown_entry;
+     struct list root_pnp_devices;
+diff --git a/dlls/wdfldr.sys/Makefile.in b/dlls/wdfldr.sys/Makefile.in
+index 378d95f..2df4c31 100644
+--- a/dlls/wdfldr.sys/Makefile.in
++++ b/dlls/wdfldr.sys/Makefile.in
+@@ -1,4 +1,5 @@
+ MODULE    = wdfldr.sys
++IMPORTLIB = wdfldr
+ EXTRADLLFLAGS = -Wl,--subsystem,native
+ IMPORTS = ntoskrnl
+ 
+diff --git a/dlls/wdfldr.sys/main.c b/dlls/wdfldr.sys/main.c
+index 42cc123..f32d83b 100644
+--- a/dlls/wdfldr.sys/main.c
++++ b/dlls/wdfldr.sys/main.c
+@@ -25,63 +25,117 @@
+ #include "winternl.h"
+ #include "ddk/wdm.h"
+ 
++#include "winreg.h"
+ #include "wine/debug.h"
++#include "wine/wdf.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(wdfldr);
+ 
+-typedef void (WINAPI *WDFFUNC)(void);
+-
+-typedef struct
+-{
+-    ULONG Major;
+-    ULONG Minor;
+-    ULONG Build;
+-} WDF_VERSION;
+-
+-typedef struct
+-{
+-    ULONG        Size;
+-    WCHAR       *Component;
+-    WDF_VERSION  Version;
+-    ULONG        FuncCount;
+-    WDFFUNC     *FuncTable;
+-    void        *Module;
+-} WDF_BIND_INFO;
+-
+-/* WDF_DRIVER_GLOBALS. A client stub only reads DisplaceDriverUnload, which stays FALSE. */
+-static BYTE driver_globals[256];
+-static WDFFUNC wdf_functions[1024];
+-
+ NTSTATUS WINAPI DriverEntry( DRIVER_OBJECT *driver, UNICODE_STRING *path )
+ {
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS WINAPI wdf_function_stub(void)
++NTSTATUS WINAPI WdfRegisterLibrary( WDF_LIBRARY_INFO *info, UNICODE_STRING *path, const UNICODE_STRING *device )
+ {
+-    FIXME( "unimplemented WDF function called from %p\n", __builtin_return_address(0) );
+-    return STATUS_NOT_IMPLEMENTED;
++    TRACE( "info %p, path %p, device %p.\n", info, path, device );
++    return __wine_wdf_register_library( info, path );
+ }
+ 
+-NTSTATUS WINAPI WdfVersionBind( DRIVER_OBJECT *driver, UNICODE_STRING *path, WDF_BIND_INFO *info, void **globals )
++/* Look up the most specific mapping, not an arbitrary installed framework.
++ * Only missing keys or values permit fallback to a less specific version. */
++static NTSTATUS get_service_path( const WDF_BIND_INFO *info, UNICODE_STRING *path )
+ {
+-    ULONG i;
+-
+-    if (info->FuncCount > ARRAY_SIZE(wdf_functions)) return STATUS_NOT_SUPPORTED;
+-
+-    FIXME( "(%p, %s, %p, %p): %s %lu.%lu, %lu functions\n", driver, debugstr_wn(path->Buffer, path->Length / sizeof(WCHAR)), info, globals,
+-           debugstr_w(info->Component), info->Version.Major, info->Version.Minor, info->FuncCount );
++    enum { max_name = 255, value_header = FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) };
++    static const WCHAR key_format[] =
++        L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Wdf\\Kmdf\\%ls\\Versions\\%lu\\%lu\\%lu";
++    static const WCHAR services[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
++    static const UNICODE_STRING service_value = RTL_CONSTANT_STRING(L"Service");
++    WCHAR key_path[ARRAY_SIZE(key_format) + max_name + 3 * 10]; /* Three decimal ULONGs. */
++    WCHAR service_path[ARRAY_SIZE(services) + max_name];
++    WCHAR *service = service_path + ARRAY_SIZE(services) - 1;
++    union
++    {
++        KEY_VALUE_PARTIAL_INFORMATION info;
++        BYTE bytes[value_header + (max_name + 1) * sizeof(WCHAR)];
++    } value;
++    const WCHAR *component;
++    OBJECT_ATTRIBUTES attr;
++    UNICODE_STRING key_name;
++    unsigned int i, depth, len;
++    NTSTATUS status;
++    ULONG size;
++    HANDLE key;
++    int written;
++
++    if (!(component = info->Component) || !*component) return STATUS_INVALID_PARAMETER;
++    for (i = 0; component[i]; ++i)
++        if (i == max_name || component[i] == '\\' || component[i] == '/') return STATUS_INVALID_PARAMETER;
++
++    written = _snwprintf( key_path, ARRAY_SIZE(key_path), key_format, component,
++                         info->Version.Major, info->Version.Minor, info->Version.Build );
++    if (written < 0 || (unsigned int)written >= ARRAY_SIZE(key_path)) return STATUS_INVALID_PARAMETER;
++
++    InitializeObjectAttributes( &attr, &key_name, OBJ_CASE_INSENSITIVE, NULL, NULL );
++    for (depth = 3; ; --depth)
++    {
++        RtlInitUnicodeString( &key_name, key_path );
++        if (!(status = NtOpenKey( &key, KEY_QUERY_VALUE, &attr )))
++        {
++            status = NtQueryValueKey( key, &service_value, KeyValuePartialInformation,
++                                      value.bytes, sizeof(value.bytes), &size );
++            NtClose( key );
++            if (status == STATUS_BUFFER_OVERFLOW || status == STATUS_BUFFER_TOO_SMALL)
++                return STATUS_INVALID_PARAMETER;
++        }
++        if (!status) break;
++        if (!depth || (status != STATUS_OBJECT_NAME_NOT_FOUND && status != STATUS_OBJECT_PATH_NOT_FOUND))
++            return status;
++        *wcsrchr( key_path, '\\' ) = 0;
++    }
++
++    if (size < value_header || size > sizeof(value.bytes) || value.info.Type != REG_SZ ||
++        value.info.DataLength < 2 * sizeof(WCHAR) || value.info.DataLength % sizeof(WCHAR) ||
++        value.info.DataLength != size - value_header)
++        return STATUS_INVALID_PARAMETER;
++
++    memcpy( service, value.bytes + value_header, value.info.DataLength );
++    len = value.info.DataLength / sizeof(WCHAR) - 1;
++    if (service[len]) return STATUS_INVALID_PARAMETER;
++    for (i = 0; i < len; ++i)
++        if (!service[i] || service[i] == '\\' || service[i] == '/') return STATUS_INVALID_PARAMETER;
++
++    memcpy( service_path, services, sizeof(services) - sizeof(WCHAR) );
++    return RtlCreateUnicodeString( path, service_path ) ? STATUS_SUCCESS : STATUS_NO_MEMORY;
++}
+ 
+-    for (i = 0; i < info->FuncCount; ++i) wdf_functions[i] = (WDFFUNC)wdf_function_stub;
+-    *(WDFFUNC **)info->FuncTable = wdf_functions;
+-    *globals = driver_globals;
+-    return STATUS_SUCCESS;
++NTSTATUS WINAPI WdfVersionBind( DRIVER_OBJECT *driver, UNICODE_STRING *path, WDF_BIND_INFO *info, void **globals )
++{
++    UNICODE_STRING service;
++    NTSTATUS status;
++
++    if (!globals) return STATUS_INVALID_PARAMETER;
++    *globals = NULL;
++    if (!driver || !path || !path->Buffer || !path->Length || path->Length % sizeof(WCHAR) ||
++        !info || (info->Size != sizeof(*info) && info->Size != sizeof(WDF_BIND_INFO2)) ||
++        !info->FuncTable || !info->FuncCount) return STATUS_INVALID_PARAMETER;
++    if (info->Size == sizeof(WDF_BIND_INFO2))
++    {
++        WDF_BIND_INFO2 *v2 = (WDF_BIND_INFO2 *)info;
++
++        if (!v2->MinimumVersionRequired || !v2->ClientVersionHigherThanFramework ||
++            !v2->FuncCountPtr || !v2->StructCountPtr || !v2->StructTable ||
++            *v2->MinimumVersionRequired > info->Version.Minor) return STATUS_INVALID_PARAMETER;
++    }
++    if ((status = get_service_path( info, &service ))) return status;
++    status = __wine_wdf_bind( driver, path, info, globals, &service );
++    RtlFreeUnicodeString( &service );
++    return status;
+ }
+ 
+ NTSTATUS WINAPI WdfVersionUnbind( UNICODE_STRING *path, WDF_BIND_INFO *info, void *globals )
+ {
+-    TRACE( "(%s, %p, %p)\n", debugstr_wn(path->Buffer, path->Length / sizeof(WCHAR)), info, globals );
+-    return STATUS_SUCCESS;
++    return __wine_wdf_unbind( path, info, globals );
+ }
+ 
+ NTSTATUS WINAPI WdfVersionBindClass( void *a, void *b, void *c )
+@@ -93,5 +147,5 @@ NTSTATUS WINAPI WdfVersionBindClass( void *a, void *b, void *c )
+ NTSTATUS WINAPI WdfVersionUnbindClass( void *a, void *b, void *c )
+ {
+     FIXME( "(%p, %p, %p): stub\n", a, b, c );
+-    return STATUS_SUCCESS;
++    return STATUS_NOT_IMPLEMENTED;
+ }
+diff --git a/dlls/wdfldr.sys/wdfldr.sys.spec b/dlls/wdfldr.sys/wdfldr.sys.spec
+index 0210a70..5c8a37e 100644
+--- a/dlls/wdfldr.sys/wdfldr.sys.spec
++++ b/dlls/wdfldr.sys/wdfldr.sys.spec
+@@ -1,3 +1,4 @@
++@ stdcall WdfRegisterLibrary(ptr ptr ptr)
+ @ stdcall WdfVersionBind(ptr ptr ptr ptr)
+ @ stdcall WdfVersionBindClass(ptr ptr ptr)
+ @ stdcall WdfVersionUnbind(ptr ptr ptr)
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 408e755..b9a3d69 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1157,6 +1157,7 @@ SOURCES = \
+ 	wine/unixlib.h \
+ 	wine/vulkan.h \
+ 	wine/vulkan_driver.h \
++	wine/wdf.h \
+ 	wine/wgl.h \
+ 	wine/winbase16.h \
+ 	wine/windef16.h \
+diff --git a/include/wine/wdf.h b/include/wine/wdf.h
+new file mode 100644
+index 0000000..3d460c9
+--- /dev/null
++++ b/include/wine/wdf.h
+@@ -0,0 +1,47 @@
++/* Internal interface between wdfldr.sys and ntoskrnl.exe.
++ * SPDX-License-Identifier: LGPL-2.1-or-later
++ */
++#ifndef __WINE_WDF_H
++#define __WINE_WDF_H
++
++/* KMDF loader ABI (Microsoft Windows-Driver-Frameworks, fxldr.h). */
++typedef struct
++{
++    ULONG Major, Minor, Build;
++} WDF_VERSION;
++
++typedef struct
++{
++    ULONG Size;
++    WCHAR *Component;
++    WDF_VERSION Version;
++    ULONG FuncCount;
++    void **FuncTable;
++    void *Module;
++} WDF_BIND_INFO;
++
++typedef struct
++{
++    WDF_BIND_INFO V1;
++    ULONG *MinimumVersionRequired;
++    BOOLEAN *ClientVersionHigherThanFramework;
++    ULONG *FuncCountPtr;
++    ULONG *StructCountPtr;
++    SIZE_T **StructTable;
++} WDF_BIND_INFO2;
++
++typedef struct
++{
++    ULONG Size;
++    NTSTATUS (WINAPI *LibraryCommission)(void);
++    NTSTATUS (WINAPI *LibraryDecommission)(void);
++    NTSTATUS (WINAPI *LibraryRegisterClient)( WDF_BIND_INFO *, void **, void ** );
++    NTSTATUS (WINAPI *LibraryUnregisterClient)( WDF_BIND_INFO *, void * );
++    WDF_VERSION Version;
++} WDF_LIBRARY_INFO;
++
++NTSTATUS WINAPI __wine_wdf_register_library( const WDF_LIBRARY_INFO *, const UNICODE_STRING * );
++NTSTATUS WINAPI __wine_wdf_bind( DRIVER_OBJECT *, UNICODE_STRING *, WDF_BIND_INFO *, void **, const UNICODE_STRING * );
++NTSTATUS WINAPI __wine_wdf_unbind( const UNICODE_STRING *, WDF_BIND_INFO *, void * );
++
++#endif

@@ -1,0 +1,125 @@
+Subject: [PATCH] ntoskrnl: Transfer deferred final object releases to a worker.
+
+The standalone driver host had no ObDereferenceObjectDeferDelete.
+Drop non-final references under the object lock. Keep the last one
+owned until a worker can release it through the normal path, including
+server ownership and device CLOSE delivery.
+
+FineWine. Exercise retained files in tests/runtime/driver-lifetime.c and
+driver objects surviving name reuse in tests/runtime/driver-extension.c.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -267,8 +267,19 @@
+ {
+     LONG ref;
+     POBJECT_TYPE type;
++    struct list deferred;
+ };
+ 
++static TP_WORK *release_work;
++static struct list deferred_objects = LIST_INIT(deferred_objects);
++static void CALLBACK release_objects( TP_CALLBACK_INSTANCE *instance, void *context, TP_WORK *work );
++
++static BOOL CALLBACK init_release_work( INIT_ONCE *once, void *param, void **context )
++{
++    release_work = CreateThreadpoolWork( release_objects, NULL, NULL );
++    return !!release_work;
++}
++
+ static void free_kernel_object( void *obj )
+ {
+     struct object_header *header = (struct object_header *)obj - 1;
+@@ -277,8 +288,11 @@
+ 
+ void *alloc_kernel_object( POBJECT_TYPE type, HANDLE handle, SIZE_T size, LONG ref )
+ {
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+     struct object_header *header;
+ 
++    /* A final dereference cannot fail or fall back to inline deletion. */
++    if (!InitOnceExecuteOnce( &once, init_release_work, NULL, NULL )) return NULL;
+     if (!(header = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*header) + size)) )
+         return NULL;
+ 
+@@ -350,6 +364,41 @@
+     LeaveCriticalSection( &obref_cs );
+ }
+ 
++static void CALLBACK release_objects( TP_CALLBACK_INSTANCE *instance, void *context, TP_WORK *work )
++{
++    struct list *entry;
++
++    EnterCriticalSection( &obref_cs );
++    while ((entry = list_head( &deferred_objects )))
++    {
++        struct object_header *header = CONTAINING_RECORD( entry, struct object_header, deferred );
++        list_remove( entry );
++        LeaveCriticalSection( &obref_cs );
++        ObDereferenceObject( header + 1 );
++        EnterCriticalSection( &obref_cs );
++    }
++    LeaveCriticalSection( &obref_cs );
++}
++
++/***********************************************************************
++ *           ObDereferenceObjectDeferDelete   (NTOSKRNL.EXE.@)
++ */
++void WINAPI ObDereferenceObjectDeferDelete( void *obj )
++{
++    struct object_header *header = (struct object_header *)obj - 1;
++
++    /* Transfer the last reference intact. A concurrent lookup must not
++     * see a zero count while the server reference is still owned. */
++    EnterCriticalSection( &obref_cs );
++    if (header->ref == 1)
++    {
++        if (list_empty( &deferred_objects )) SubmitThreadpoolWork( release_work );
++        list_add_tail( &deferred_objects, &header->deferred );
++    }
++    else --header->ref;
++    LeaveCriticalSection( &obref_cs );
++}
++
+ void ObReferenceObject( void *obj )
+ {
+     struct object_header *header = (struct object_header*)obj - 1;
+@@ -1683,6 +1732,7 @@
+ 
+ done:
+     stop_status = stop_drivers();
++    if (release_work) WaitForThreadpoolWorkCallbacks( release_work, FALSE );
+     return status ? status : stop_status;
+ }
+ 
+@@ -6615,6 +6665,7 @@
+         if (dpc_call_tp)
+             CloseThreadpool(dpc_call_tp);
+ 
++        if (release_work) CloseThreadpoolWork( release_work );
+         if (ipi_pool) CloseThreadpool( ipi_pool );
+         if (ipi_tls != TLS_OUT_OF_INDEXES) TlsFree( ipi_tls );
+         if (driver_tls != TLS_OUT_OF_INDEXES) TlsFree( driver_tls );
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -864,6 +864,7 @@
+ @ stub ObCreateObject
+ @ stub ObCreateObjectType
+ @ stdcall ObDereferenceObject(ptr)
++@ stdcall ObDereferenceObjectDeferDelete(ptr)
+ @ stub ObDereferenceSecurityDescriptor
+ @ stub ObFindHandleForObject
+ @ stdcall ObGetFilterVersion()
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -2068,6 +2068,7 @@
+ 
+ void    FASTCALL ObfReferenceObject(void*);
+ void      WINAPI ObDereferenceObject(void*);
++void      WINAPI ObDereferenceObjectDeferDelete(void*);
+ USHORT    WINAPI ObGetFilterVersion(void);
+ NTSTATUS  WINAPI ObRegisterCallbacks(POB_CALLBACK_REGISTRATION, void**);
+ NTSTATUS  WINAPI ObReferenceObjectByHandle(HANDLE,ACCESS_MASK,POBJECT_TYPE,KPROCESSOR_MODE,PVOID*,POBJECT_HANDLE_INFORMATION);

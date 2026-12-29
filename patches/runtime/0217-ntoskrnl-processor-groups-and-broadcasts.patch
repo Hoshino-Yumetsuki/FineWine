@@ -1,0 +1,541 @@
+Subject: [PATCH] ntoskrnl: Support processor groups and synchronous broadcasts.
+
+The standalone Wine build lacks the processor queries, group affinity
+and broadcast imports recorded in project note 14. Its group mask was
+always zero and a nested override could lose the original mask. Use
+Wine's single group and expose logical processor numbers even where the
+OS cannot pin a worker. Keep user changes separate from the driver's
+override on the server. Run tools/make_requests and rebuild wineserver
+and its clients together (protocol 998).
+
+Use a barrier with a dedicated pool for KeIpiGenericCall. Run the source
+callback on the caller and wait for the other logical processors before
+returning. This is not a hardware IPI or an interrupt-level transition.
+
+FineWine. See tests/runtime/driver-scheduler.c for group bounds, nested
+restore, CPU coverage and the source result with a pointer-sized context.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -62,6 +62,10 @@
+ DECLARE_CRITICAL_SECTION(dpc_call_cs);
+ static DWORD dpc_call_tls_index;
+ 
++static TP_POOL *ipi_pool;
++static DWORD ipi_tls;
++DECLARE_CRITICAL_SECTION(ipi_cs);
++
+ /* tid of the thread running client request */
+ static DWORD request_thread;
+ 
+@@ -3764,7 +3768,7 @@
+ 
+     thread->header.Type = 6;
+     thread->header.WaitListHead.Blink = INVALID_HANDLE_VALUE; /* mark as kernel object */
+-    thread->user_affinity = 0;
++    thread->system_affinity = 0;
+ 
+     if (!NtQueryInformationThread( handle, ThreadBasicInformation, &info, sizeof(info), NULL ))
+     {
+@@ -3919,9 +3923,10 @@
+ 
+ ULONG WINAPI KeQueryActiveProcessorCountEx(USHORT group_number)
+ {
+-    TRACE("group_number %u.\n", group_number);
++    ULONG count = GetActiveProcessorCount( group_number );
+ 
+-    return GetActiveProcessorCount(group_number);
++    TRACE("group_number %u.\n", group_number);
++    return min( count, 8 * sizeof(KAFFINITY) );
+ }
+ 
+ ULONG WINAPI KeQueryActiveProcessorCount(PKAFFINITY active_processors)
+@@ -4006,55 +4011,62 @@
+     KeSetSystemAffinityThreadEx(affinity);
+ }
+ 
+-KAFFINITY WINAPI KeSetSystemAffinityThreadEx(KAFFINITY affinity)
++/* Zero removes the override. Keep the user affinity in the server, where
++ * other threads may update it even while this override is in effect. */
++static KAFFINITY set_system_affinity( KAFFINITY mask, KAFFINITY active )
+ {
+-    DWORD_PTR system_affinity = KeQueryActiveProcessors();
+     PKTHREAD thread = KeGetCurrentThread();
+-    GROUP_AFFINITY old, new;
++    KAFFINITY previous = thread->system_affinity;
++    NTSTATUS status;
+ 
+-    TRACE("affinity %#Ix.\n", affinity);
++    SERVER_START_REQ( set_thread_info )
++    {
++        req->handle = wine_server_obj_handle( GetCurrentThread() );
++        req->mask = SET_THREAD_INFO_DRIVER_AFFINITY;
++        req->affinity = mask;
++        req->system_affinity = active;
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    if (status) return 0;
++    thread->system_affinity = mask;
++    return previous;
++}
+ 
+-    affinity &= system_affinity;
+-    if (!affinity) return 0;
++KAFFINITY WINAPI KeSetSystemAffinityThreadEx(KAFFINITY affinity)
++{
++    KAFFINITY active = KeQueryActiveProcessors();
+ 
+-    NtQueryInformationThread(GetCurrentThread(), ThreadGroupInformation,
+-            &old, sizeof(old), NULL);
+-
+-    if (old.Mask != system_affinity)
+-        thread->user_affinity = old.Mask;
+-
+-    memset(&new, 0, sizeof(new));
+-    new.Mask = affinity;
+-
+-    return NtSetInformationThread(GetCurrentThread(), ThreadGroupInformation, &new, sizeof(new))
+-            ? 0 : thread->user_affinity;
++    if (!(affinity &= active)) return 0;
++    return set_system_affinity( affinity, active );
+ }
+ 
+-
+-/***********************************************************************
+- *           KeRevertToUserAffinityThread   (NTOSKRNL.EXE.@)
+- */
+ void WINAPI KeRevertToUserAffinityThread(void)
+ {
+-    KeRevertToUserAffinityThreadEx(0);
++    if (KeGetCurrentThread()->system_affinity) set_system_affinity( 0, 0 );
+ }
+ 
+ void WINAPI KeRevertToUserAffinityThreadEx(KAFFINITY affinity)
+ {
+-    DWORD_PTR system_affinity = KeQueryActiveProcessors();
+-    PRKTHREAD thread = KeGetCurrentThread();
+-    GROUP_AFFINITY new;
++    if (affinity) KeSetSystemAffinityThreadEx( affinity );
++    else KeRevertToUserAffinityThread();
++}
+ 
+-    TRACE("affinity %#Ix.\n", affinity);
++void WINAPI KeSetSystemGroupAffinityThread( GROUP_AFFINITY *affinity, GROUP_AFFINITY *previous )
++{
++    GROUP_AFFINITY old = {0};
++    KAFFINITY active = KeQueryGroupAffinity( affinity->Group );
+ 
+-    affinity &= system_affinity;
++    if (affinity->Mask && !(affinity->Mask & ~active))
++        old.Mask = set_system_affinity( affinity->Mask, active );
++    if (previous) *previous = old;
++}
+ 
+-    memset(&new, 0, sizeof(new));
+-    new.Mask = affinity ? affinity
+-            : (thread->user_affinity ? thread->user_affinity : system_affinity);
+-
+-    NtSetInformationThread(GetCurrentThread(), ThreadGroupInformation, &new, sizeof(new));
+-    thread->user_affinity = affinity;
++void WINAPI KeRevertToUserGroupAffinityThread( GROUP_AFFINITY *previous )
++{
++    if (previous->Group || !KeGetCurrentThread()->system_affinity) return;
++    if (previous->Mask) KeSetSystemGroupAffinityThread( previous, NULL );
++    else set_system_affinity( 0, 0 );
+ }
+ 
+ /***********************************************************************
+@@ -5027,33 +5039,53 @@
+ }
+ 
+ /***********************************************************************
+- *          KeGetCurrentProcessorNumberEx   (NTOSKRNL.EXE.@)
++ *          KeGetCurrentProcessorNumber   (NTOSKRNL.EXE.@)
+  */
+-ULONG WINAPI KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER process_number)
++ULONG WINAPI KeGetCurrentProcessorNumber(void)
+ {
+-    ULONG cur_number = NtGetCurrentProcessorNumber();
++    const struct _KTHREAD *thread = NtCurrentTeb()->Instrumentation[1];
++    ULONG slot = PtrToUlong( TlsGetValue( ipi_tls ) );
++    ULONG cpu;
+ 
+-    FIXME("%p semi-stub\n", process_number);
++    if (slot) return slot - 1;
++    cpu = NtGetCurrentProcessorNumber();
++    if (cpu >= 8 * sizeof(KAFFINITY) || cpu >= NtCurrentTeb()->Peb->NumberOfProcessors) cpu = 0;
++    /* macOS can migrate a worker despite its Windows affinity. Report a
++     * processor in the requested set to clients indexing per-CPU data. */
++    if (thread && thread->system_affinity && !(thread->system_affinity & ((KAFFINITY)1 << cpu)))
++        for (cpu = 0; !(thread->system_affinity & ((KAFFINITY)1 << cpu)); ++cpu) ;
++    return cpu;
++}
+ 
+-    if (process_number)
+-    {
+-        process_number->Group = 0;
+-        process_number->Reserved = 0;
+-        process_number->Number = cur_number;
+-    }
++ULONG WINAPI KeGetCurrentProcessorNumberEx( PROCESSOR_NUMBER *number )
++{
++    ULONG cpu = KeGetCurrentProcessorNumber();
+ 
+-    return cur_number;
++    if (number) *number = (PROCESSOR_NUMBER){ 0, cpu, 0 };
++    return cpu;
+ }
+ 
+-/***********************************************************************
+- *          KeQueryGroupAffinity   (NTOSKRNL.EXE.@)
+- */
+-KAFFINITY WINAPI KeQueryGroupAffinity(USHORT group_number)
++KAFFINITY WINAPI KeQueryGroupAffinity( USHORT group )
+ {
+-    FIXME("%u stub\n", group_number);
+-    return 0;
++    return group ? 0 : KeQueryActiveProcessors();
+ }
+ 
++NTSTATUS WINAPI KeGetProcessorNumberFromIndex( ULONG index, PROCESSOR_NUMBER *number )
++{
++    if (!number || index >= 8 * sizeof(KAFFINITY) || !(KeQueryActiveProcessors() & ((KAFFINITY)1 << index)))
++        return STATUS_INVALID_PARAMETER;
++    *number = (PROCESSOR_NUMBER){ 0, index, 0 };
++    return STATUS_SUCCESS;
++}
++
++ULONG WINAPI KeGetProcessorIndexFromNumber( PROCESSOR_NUMBER *number )
++{
++    if (!number || number->Reserved || number->Number >= 8 * sizeof(KAFFINITY) ||
++        !(KeQueryGroupAffinity( number->Group ) & ((KAFFINITY)1 << number->Number)))
++        return INVALID_PROCESSOR_INDEX;
++    return number->Number;
++}
++
+ /***********************************************************************
+  *          KeQueryMaximumProcessorCountEx   (NTOSKRNL.EXE.@)
+  */
+@@ -6225,6 +6257,72 @@
+     return !KdDebuggerEnabled;
+ }
+ 
++/* Keep IPI workers independent of the DPC pool: a DPC can initiate a
++ * broadcast. Allocate the full set before allowing any callback to run. */
++struct ipi_call
++{
++    PKIPI_BROADCAST_WORKER routine;
++    ULONG_PTR context;
++    ULONG source;
++    LONG next;
++    RTL_BARRIER barrier;
++};
++
++static ULONG_PTR run_ipi( struct ipi_call *call, ULONG cpu )
++{
++    ULONG_PTR result;
++
++    TlsSetValue( ipi_tls, UlongToPtr( cpu + 1 ) );
++    RtlBarrier( &call->barrier, 0 );
++    result = call->routine( call->context );
++    TlsSetValue( ipi_tls, NULL );
++    return result;
++}
++
++static void CALLBACK ipi_worker( TP_CALLBACK_INSTANCE *instance, void *context, TP_WORK *work )
++{
++    struct ipi_call *call = context;
++    ULONG cpu = InterlockedIncrement( &call->next ) - 1;
++
++    if (cpu >= call->source) ++cpu;
++    run_ipi( call, cpu );
++}
++
++ULONG_PTR WINAPI KeIpiGenericCall( PKIPI_BROADCAST_WORKER routine, ULONG_PTR context )
++{
++    ULONG count = KeQueryActiveProcessorCountEx( 0 ), i;
++    struct ipi_call call = { routine, context, KeGetCurrentProcessorNumber() };
++    TP_CALLBACK_ENVIRON env = {0};
++    ULONG_PTR result;
++    TP_WORK *work;
++
++    if (!count || call.source >= count || ipi_tls == TLS_OUT_OF_INDEXES || TlsGetValue( ipi_tls ))
++    {
++        ERR( "Cannot initiate processor broadcast.\n" );
++        return 0;
++    }
++    if (count == 1) return routine( context );
++    EnterCriticalSection( &ipi_cs );
++    if (!ipi_pool && !(ipi_pool = CreateThreadpool( NULL ))) goto failed;
++    if (!SetThreadpoolThreadMinimum( ipi_pool, count - 1 )) goto failed;
++    env.Version = 1;
++    env.Pool = ipi_pool;
++    if (!(work = CreateThreadpoolWork( ipi_worker, &call, &env ))) goto failed;
++    RtlInitBarrier( &call.barrier, count, -1 );
++    for (i = 1; i < count; ++i) SubmitThreadpoolWork( work );
++    result = run_ipi( &call, call.source );
++    WaitForThreadpoolWorkCallbacks( work, FALSE );
++    CloseThreadpoolWork( work );
++    RtlDeleteBarrier( &call.barrier );
++    LeaveCriticalSection( &ipi_cs );
++    return result;
++
++failed:
++    LeaveCriticalSection( &ipi_cs );
++    ERR( "Cannot schedule processor broadcast.\n" );
++    return 0;
++}
++
+ struct generic_call_dpc_context
+ {
+     DEFERRED_REVERSE_BARRIER *reverse_barrier;
+@@ -6243,18 +6341,15 @@
+ 
+     TRACE("instance %p, context %p.\n", instance, context);
+ 
+-    NtQueryInformationThread(GetCurrentThread(), ThreadGroupInformation,
+-            &old, sizeof(old), NULL);
+-
+     memset(&new, 0, sizeof(new));
+ 
+-    new.Mask = 1 << c->cpu_index;
+-    NtSetInformationThread(GetCurrentThread(), ThreadGroupInformation, &new, sizeof(new));
++    new.Mask = (KAFFINITY)1 << c->cpu_index;
++    KeSetSystemGroupAffinityThread( &new, &old );
+ 
+     TlsSetValue(dpc_call_tls_index, context);
+     c->routine((PKDPC)0xdeadbeef, c->context, c->cpu_count_barrier, c->reverse_barrier);
+     TlsSetValue(dpc_call_tls_index, NULL);
+-    NtSetInformationThread(GetCurrentThread(), ThreadGroupInformation, &old, sizeof(old));
++    KeRevertToUserGroupAffinityThread( &old );
+ }
+ 
+ void WINAPI KeGenericCallDpc(PKDEFERRED_ROUTINE routine, void *context)
+@@ -6509,6 +6604,7 @@
+         NtBuildNumber = NtCurrentTeb()->Peb->OSBuildNumber;
+         ntoskrnl_heap = HeapCreate( HEAP_CREATE_ENABLE_EXECUTE, 0, 0 );
+         dpc_call_tls_index = TlsAlloc();
++        ipi_tls = TlsAlloc();
+         driver_tls = TlsAlloc();
+         LdrRegisterDllNotification( 0, ldr_notify_callback, NULL, &ldr_notify_cookie );
+         break;
+@@ -6520,6 +6616,8 @@
+         if (dpc_call_tp)
+             CloseThreadpool(dpc_call_tp);
+ 
++        if (ipi_pool) CloseThreadpool( ipi_pool );
++        if (ipi_tls != TLS_OUT_OF_INDEXES) TlsFree( ipi_tls );
+         if (driver_tls != TLS_OUT_OF_INDEXES) TlsFree( driver_tls );
+         HeapDestroy( ntoskrnl_heap );
+         RtlRemoveVectoredExceptionHandler( handler );
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -566,9 +566,11 @@
+ @ stub KeFlushEntireTb
+ @ stdcall KeFlushQueuedDpcs()
+ @ stdcall -arch=x86_64 KeGetCurrentIrql()
+-@ stdcall KeGetCurrentProcessorNumber() NtGetCurrentProcessorNumber
++@ stdcall KeGetCurrentProcessorNumber()
+ @ stdcall KeGetCurrentProcessorNumberEx(ptr)
+ @ stdcall KeGetCurrentThread()
++@ stdcall KeGetProcessorIndexFromNumber(ptr)
++@ stdcall KeGetProcessorNumberFromIndex(long ptr)
+ @ stub KeGetPreviousMode
+ @ stub KeGetRecommendedSharedDataAlignment
+ @ stub KeI386AbiosCall
+@@ -601,6 +603,7 @@
+ @ stdcall KeInsertQueue(ptr ptr)
+ @ stub KeInsertQueueApc
+ @ stdcall KeInsertQueueDpc(ptr ptr ptr)
++@ stdcall KeIpiGenericCall(ptr long)
+ @ stub KeIsAttachedProcess
+ @ stub KeIsExecutingDpc
+ @ stdcall KeLeaveCriticalRegion()
+@@ -650,6 +653,7 @@
+ @ stub KeRestoreFloatingPointState
+ @ stdcall KeRevertToUserAffinityThread()
+ @ stdcall KeRevertToUserAffinityThreadEx(long)
++@ stdcall KeRevertToUserGroupAffinityThread(ptr)
+ @ stub KeRundownQueue
+ @ stub KeSaveFloatingPointState
+ @ stub KeSaveStateForHibernate
+@@ -666,6 +670,7 @@
+ @ stub KeSetProfileIrql
+ @ stdcall KeSetSystemAffinityThread(long)
+ @ stdcall KeSetSystemAffinityThreadEx(long)
++@ stdcall KeSetSystemGroupAffinityThread(ptr ptr)
+ @ stdcall KeSetTargetProcessorDpc(ptr long)
+ @ stdcall KeSetTargetProcessorDpcEx(ptr ptr)
+ @ stub KeSetTimeIncrement
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -254,6 +254,11 @@
+      UCHAR UserApcPending;
+ } KAPC_STATE, *PKAPC_STATE;
+ 
++#define INVALID_PROCESSOR_INDEX 0xffffffff
++
++typedef ULONG_PTR (WINAPI KIPI_BROADCAST_WORKER)(ULONG_PTR);
++typedef KIPI_BROADCAST_WORKER *PKIPI_BROADCAST_WORKER;
++
+ #define FM_LOCK_BIT 0x1
+ 
+ typedef struct _FAST_MUTEX
+@@ -1994,7 +1999,10 @@
+ void      WINAPI KeEnterCriticalRegion(void);
+ void      WINAPI KeGenericCallDpc(PKDEFERRED_ROUTINE,PVOID);
+ ULONG     WINAPI KeGetCurrentProcessorNumber(void);
++ULONG     WINAPI KeGetCurrentProcessorNumberEx(PROCESSOR_NUMBER*);
+ PKTHREAD  WINAPI KeGetCurrentThread(void);
++ULONG     WINAPI KeGetProcessorIndexFromNumber(PROCESSOR_NUMBER*);
++NTSTATUS  WINAPI KeGetProcessorNumberFromIndex(ULONG,PROCESSOR_NUMBER*);
+ void      WINAPI KeInitializeDeviceQueue(KDEVICE_QUEUE*);
+ void      WINAPI KeInitializeDpc(KDPC*,PKDEFERRED_ROUTINE,void*);
+ void      WINAPI KeInitializeEvent(PRKEVENT,EVENT_TYPE,BOOLEAN);
+@@ -2003,9 +2011,11 @@
+ void      WINAPI KeInitializeTimerEx(PKTIMER,TIMER_TYPE);
+ void      WINAPI KeInitializeTimer(KTIMER*);
+ BOOLEAN   WINAPI KeInsertDeviceQueue(KDEVICE_QUEUE*,KDEVICE_QUEUE_ENTRY*);
++ULONG_PTR WINAPI KeIpiGenericCall(PKIPI_BROADCAST_WORKER,ULONG_PTR);
+ void      WINAPI KeLeaveCriticalRegion(void);
+ ULONG     WINAPI KeQueryActiveProcessorCountEx(USHORT);
+ KAFFINITY WINAPI KeQueryActiveProcessors(void);
++KAFFINITY WINAPI KeQueryGroupAffinity(USHORT);
+ void      WINAPI KeQuerySystemTime(LARGE_INTEGER*);
+ void      WINAPI KeQueryTickCount(LARGE_INTEGER*);
+ ULONG     WINAPI KeQueryTimeIncrement(void);
+@@ -2019,10 +2029,12 @@
+ LONG      WINAPI KeResetEvent(PRKEVENT);
+ void      WINAPI KeRevertToUserAffinityThread(void);
+ void      WINAPI KeRevertToUserAffinityThreadEx(KAFFINITY affinity);
++void      WINAPI KeRevertToUserGroupAffinityThread(GROUP_AFFINITY*);
+ LONG      WINAPI KeSetEvent(PRKEVENT,KPRIORITY,BOOLEAN);
+ KPRIORITY WINAPI KeSetPriorityThread(PKTHREAD,KPRIORITY);
+ void      WINAPI KeSetSystemAffinityThread(KAFFINITY);
+ KAFFINITY WINAPI KeSetSystemAffinityThreadEx(KAFFINITY affinity);
++void      WINAPI KeSetSystemGroupAffinityThread(GROUP_AFFINITY*,GROUP_AFFINITY*);
+ BOOLEAN   WINAPI KeSetTimer(KTIMER*,LARGE_INTEGER,KDPC*);
+ BOOLEAN   WINAPI KeSetTimerEx(KTIMER*,LARGE_INTEGER,LONG,KDPC*);
+ void      WINAPI KeSignalCallDpcDone(void*);
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl_private.h b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+--- a/dlls/ntoskrnl.exe/ntoskrnl_private.h
++++ b/dlls/ntoskrnl.exe/ntoskrnl_private.h
+@@ -68,7 +68,7 @@
+     PEPROCESS process;
+     CLIENT_ID id;
+     unsigned int critical_region;
+-    KAFFINITY user_affinity;
++    KAFFINITY system_affinity;
+     void *teb;
+ };
+ 
+diff --git a/server/thread.c b/server/thread.c
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -493,6 +493,7 @@
+     thread->process = (struct process *)grab_object( process );
+     thread->desktop = 0;
+     thread->affinity = process->affinity;
++    thread->driver_affinity = 0;
+     thread->disable_boost = process->disable_boost;
+     if (!current) current = thread;
+ 
+@@ -738,7 +739,7 @@
+     return NULL;
+ }
+ 
+-int set_thread_affinity( struct thread *thread, affinity_t affinity )
++static int apply_thread_affinity( struct thread *thread, affinity_t affinity )
+ {
+     int ret = 0;
+ #ifdef HAVE_SCHED_SETAFFINITY
+@@ -755,10 +756,16 @@
+         ret = sched_setaffinity( thread->unix_tid, sizeof(set), &set );
+     }
+ #endif
+-    if (!ret) thread->affinity = affinity;
+     return ret;
+ }
+ 
++int set_thread_affinity( struct thread *thread, affinity_t affinity )
++{
++    if (!thread->driver_affinity && apply_thread_affinity( thread, affinity )) return -1;
++    thread->affinity = affinity;
++    return 0;
++}
++
+ affinity_t get_thread_affinity( struct thread *thread )
+ {
+     affinity_t mask = 0;
+@@ -861,8 +868,18 @@
+         unsigned int status = set_thread_base_priority( thread, req->base_priority );
+         if (status) set_error( status );
+     }
+-    if (req->mask & SET_THREAD_INFO_AFFINITY)
++    if (req->mask & SET_THREAD_INFO_DRIVER_AFFINITY)
+     {
++        /* User and process affinity changes still update thread->affinity
++         * while a driver has an override. Restore the latest one atomically. */
++        if (thread != current || (req->affinity & ~req->system_affinity))
++            set_error( STATUS_INVALID_PARAMETER );
++        else if (apply_thread_affinity( thread, req->affinity ? req->affinity : thread->affinity ))
++            file_set_error();
++        else thread->driver_affinity = req->affinity;
++    }
++    else if (req->mask & SET_THREAD_INFO_AFFINITY)
++    {
+         affinity_t affinity = req->affinity & req->system_affinity;
+         if (!affinity || (affinity & thread->process->affinity) != affinity)
+             set_error( STATUS_INVALID_PARAMETER );
+@@ -1836,7 +1853,7 @@
+         reply->exit_code      = (thread->state == TERMINATED) ? thread->exit_code : STATUS_PENDING;
+         reply->priority       = get_effective_thread_priority( thread );
+         reply->base_priority  = thread->base_priority;
+-        reply->affinity       = thread->affinity;
++        reply->affinity       = thread->driver_affinity ? thread->driver_affinity : thread->affinity;
+         reply->suspend_count  = thread->suspend;
+         reply->desc_len       = thread->desc_len;
+         reply->flags          = 0;
+diff --git a/server/thread.h b/server/thread.h
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -93,7 +93,8 @@
+     client_ptr_t           suspend_cookie;/* wait cookie of suspending select */
+     client_ptr_t           teb;           /* TEB address (in client address space) */
+     client_ptr_t           entry_point;   /* entry point (in client address space) */
+-    affinity_t             affinity;      /* affinity mask */
++    affinity_t             affinity;      /* current user affinity mask */
++    affinity_t             driver_affinity; /* temporary kernel override, or zero */
+     int                    priority;      /* current thread priority */
+     int                    base_priority; /* base priority level (relative to process base priority class) */
+     int                    disable_boost; /* disable thread priority boost */
+diff --git a/server/protocol.def b/server/protocol.def
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1384,6 +1384,7 @@
+ #define SET_THREAD_INFO_DESCRIPTION     0x040
+ #define SET_THREAD_INFO_DBG_HIDDEN      0x080
+ #define SET_THREAD_INFO_DISABLE_BOOST   0x100
++#define SET_THREAD_INFO_DRIVER_AFFINITY 0x200
+ 
+ 
+ /* Suspend a thread */
+diff --git a/tools/make_requests b/tools/make_requests
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,9 +327,8 @@
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    # Even on a clean build, distinguish direct device opens from the
+-    # previous standalone cleanup/close protocol (996).
+-    return $protocol < 996 ? 996 : $protocol;
++    # A 997 server would silently ignore the driver affinity request.
++    return $protocol < 997 ? 997 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server

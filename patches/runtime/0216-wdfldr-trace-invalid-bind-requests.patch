@@ -1,0 +1,88 @@
+Subject: [PATCH] wdfldr: Report rejected requests before service lookup.
+
+An invalid v2 minimum returned without any trace, while an invalid
+component looked like a registry error. Distinguish both from failures
+reading the mapping, without dereferencing or logging malformed input
+for diagnostics. Keep the same statuses and output clearing.
+
+FineWine. Exercise with driver-wdf-lookup.c and driver-wdf-split.c in
+tests/runtime/driver-checks.sh --trace-wdf. Off by default.
+---
+diff --git a/dlls/wdfldr.sys/main.c b/dlls/wdfldr.sys/main.c
+--- a/dlls/wdfldr.sys/main.c
++++ b/dlls/wdfldr.sys/main.c
+@@ -44,11 +44,13 @@
+     return status;
+ }
+ 
++enum { max_name = 255 };
++
+ /* Look up the most specific mapping, not an arbitrary installed framework.
+  * Only missing keys or values permit fallback to a less specific version. */
+ static NTSTATUS get_service_path( const WDF_BIND_INFO *info, UNICODE_STRING *path )
+ {
+-    enum { max_name = 255, value_header = FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) };
++    enum { value_header = FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) };
+     static const WCHAR key_format[] =
+         L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Wdf\\Kmdf\\%ls\\Versions\\%lu\\%lu\\%lu";
+     static const WCHAR services[] = L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\";
+@@ -61,7 +63,7 @@
+         KEY_VALUE_PARTIAL_INFORMATION info;
+         BYTE bytes[value_header + (max_name + 1) * sizeof(WCHAR)];
+     } value;
+-    const WCHAR *component;
++    const WCHAR *component = info->Component;
+     OBJECT_ATTRIBUTES attr;
+     UNICODE_STRING key_name;
+     unsigned int i, depth, len;
+@@ -70,10 +72,6 @@
+     HANDLE key;
+     int written;
+ 
+-    if (!(component = info->Component) || !*component) return STATUS_INVALID_PARAMETER;
+-    for (i = 0; component[i]; ++i)
+-        if (i == max_name || component[i] == '\\' || component[i] == '/') return STATUS_INVALID_PARAMETER;
+-
+     /* Record the request before the library can negotiate a smaller table. */
+     TRACE( "Component %s, target %lu.%lu.%lu, minimum minor %lu, %lu functions.\n",
+            debugstr_w(component), info->Version.Major, info->Version.Minor, info->Version.Build,
+@@ -121,20 +119,25 @@
+ {
+     UNICODE_STRING service;
+     NTSTATUS status;
++    unsigned int i;
+ 
+-    if (!globals) return STATUS_INVALID_PARAMETER;
++    if (!globals) goto invalid;
+     *globals = NULL;
+     if (!driver || !path || !path->Buffer || !path->Length || path->Length % sizeof(WCHAR) ||
+         !info || (info->Size != sizeof(*info) && info->Size != sizeof(WDF_BIND_INFO2)) ||
+-        !info->FuncTable || !info->FuncCount) return STATUS_INVALID_PARAMETER;
++        !info->FuncTable || !info->FuncCount) goto invalid;
+     if (info->Size == sizeof(WDF_BIND_INFO2))
+     {
+         WDF_BIND_INFO2 *v2 = (WDF_BIND_INFO2 *)info;
+ 
+         if (!v2->MinimumVersionRequired || !v2->ClientVersionHigherThanFramework ||
+             !v2->FuncCountPtr || !v2->StructCountPtr || !v2->StructTable ||
+-            *v2->MinimumVersionRequired > info->Version.Minor) return STATUS_INVALID_PARAMETER;
++            *v2->MinimumVersionRequired > info->Version.Minor) goto invalid;
+     }
++    if (!info->Component || !*info->Component) goto invalid;
++    for (i = 0; info->Component[i]; ++i)
++        if (i == max_name || info->Component[i] == '\\' || info->Component[i] == '/') goto invalid;
++
+     if ((status = get_service_path( info, &service )))
+     {
+         TRACE( "Service lookup failed, status %#lx.\n", status );
+@@ -144,6 +147,10 @@
+     TRACE( "Provider bind status %#lx.\n", status );
+     RtlFreeUnicodeString( &service );
+     return status;
++
++invalid:
++    TRACE( "Invalid bind request, status %#lx.\n", STATUS_INVALID_PARAMETER );
++    return STATUS_INVALID_PARAMETER;
+ }
+ 
+ NTSTATUS WINAPI WdfVersionUnbind( UNICODE_STRING *path, WDF_BIND_INFO *info, void *globals )
