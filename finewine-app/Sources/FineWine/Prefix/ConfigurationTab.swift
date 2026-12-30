@@ -61,18 +61,35 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Whether the search text is in its title or in one of its settings' texts.
-    func matches(_ search: String, fex: Bool = false) -> Bool {
+    /// A nil list hides the category, including from search. Keep the runner's
+    /// program launcher and log tools without advertising Wine-only settings.
+    private func visibleKeys(for runner: RunnerSettings) -> [String]? {
+        guard runner != .standard else { return keys }
+        switch self {
+        case .general:
+            let common = keys.filter { $0.hasPrefix("profile.") || $0.hasPrefix("config.runtime_") }
+            return common + (runner.usesFEX ? ["runner.fex.target_label", "runner.fex.target_help", "runner.fex.programs_button"] : [])
+        case .graphics:
+            guard runner == .fexDisplay else { return nil }
+            return ["config.retina_title", "config.retina_desc", "config.auto_dpi_title", "config.auto_dpi_desc_normal",
+                    "config.auto_dpi_desc_retina", "config.screen_dpi_label", "config.screen_dpi_detail", "config.render_size_title"]
+        case .performance:
+            guard runner.usesFEX else { return nil }
+            return ["config.compact_records_title", "config.compact_records_desc", "config.fast_x87_title",
+                    "runner.fex.fast_x87_desc", "config.check_code_title", "config.check_code_desc",
+                    "config.single_blocks_title", "config.single_blocks_desc"]
+        case .advanced: return ["command.title", "command.detail"]
+        case .diagnostics:
+            guard runner.usesFEX else { return nil }
+            return keys.filter { $0.hasPrefix("config.health_") } + ["config.debug_card", "config.debug_footnote", "config.debug_logging_title"]
+        case .appearance, .folders, .input: return nil
+        }
+    }
+
+    func matches(_ search: String, runner: RunnerSettings = .standard) -> Bool {
+        guard let visibleKeys = visibleKeys(for: runner) else { return false }
         let needle = search.trimmingCharacters(in: .whitespaces)
         if needle.isEmpty || title.localizedCaseInsensitiveContains(needle) { return true }
-        var visibleKeys = keys
-        if fex && self == .general {
-            visibleKeys += ["runner.fex.target_label", "runner.fex.target_help", "runner.fex.programs_button"]
-        } else if fex && self == .performance {
-            visibleKeys.removeAll { $0 == "config.fast_x87_desc" }
-            visibleKeys += ["runner.fex.fast_x87_desc", "config.check_code_title", "config.check_code_desc",
-                            "config.single_blocks_title", "config.single_blocks_desc"]
-        }
         return visibleKeys.contains { tr($0).localizedCaseInsensitiveContains(needle) }
     }
 }
@@ -110,6 +127,7 @@ struct ConfigurationTab: View {
 
     /// The draft with the virtual desktop fields folded in.
     private var edited: PrefixSettings {
+        guard runner == .standard else { return draft }
         var settings = draft
         settings.virtualDesktop = desktopEnabled ? VirtualDesktop(width: desktopWidth, height: desktopHeight) : nil
         return settings
@@ -138,8 +156,12 @@ struct ConfigurationTab: View {
         return l10n.tr("config.runtime_limited", runtime.name)
     }
 
-    private var fex: Bool { presentation.usesFEX(selectedRuntime) }
-    private var categories: [ConfigCategory] { ConfigCategory.allCases.filter { $0.matches(search, fex: fex) } }
+    private var runner: RunnerSettings { presentation.settings(for: selectedRuntime) }
+    private var fex: Bool { runner.usesFEX }
+    private var categories: [ConfigCategory] {
+        let mode = runner
+        return ConfigCategory.allCases.filter { $0.matches(search, runner: mode) }
+    }
 
     var body: some View {
         let problems = edited.validationProblems()
@@ -160,21 +182,21 @@ struct ConfigurationTab: View {
             .frame(width: 210)
             Divider()
             ScrollView {
-                if categories.isEmpty {
-                    NoSearchResults(search: search)
-                } else {
-                    settings(problems: problems)
+                if let first = categories.first {
+                    settings(category: categories.contains(category) ? category : first, problems: problems)
                         .padding(20)
                         // room under the last setting for the floating buttons
                         .padding(.bottom, hasChanges ? 56 : 0)
                         .frame(maxWidth: 720)
                         .frame(maxWidth: .infinity)
+                } else {
+                    NoSearchResults(search: search)
                 }
             }
         }
         .task(id: selectedRuntime) { await presentation.load(selectedRuntime) }
         // A new hello can change which settings match an existing search.
-        .onChange(of: categories) {
+        .onChange(of: categories, initial: true) {
             if !categories.contains(category), let first = categories.first { category = first }
         }
         // The bar at the top scrolls away with the settings, and a change made further down
@@ -284,21 +306,18 @@ struct ConfigurationTab: View {
         return current.settings == edited ? l10n.tr("profile.matches") : l10n.tr("profile.differs")
     }
 
-    private func settings(problems: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            applyBar(problems: problems)
+    @ViewBuilder private var generalCards: some View {
+        profileCard
 
-            if category == .general {
-            profileCard
+        if runner == .standard, let note = limitedRuntimeNote {
+            Label(note, systemImage: "info.circle")
+                .font(.callout).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .glassCard(padding: 14)
+        }
 
-            if let note = limitedRuntimeNote {
-                Label(note, systemImage: "info.circle")
-                    .font(.callout).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .glassCard(padding: 14)
-            }
-
-            Card(title: l10n.tr("config.windows_card"), symbol: "macwindow") {
+        Card(title: l10n.tr("config.windows_card"), symbol: "macwindow") {
+            if runner == .standard {
                 Row(label: l10n.tr("config.win_version_label")) {
                     Picker(l10n.tr("config.win_version_label"), selection: $draft.windowsVersion) {
                         ForEach(WindowsVersion.allCases, id: \.self) { Text($0.displayName).tag($0) }
@@ -319,42 +338,121 @@ struct ConfigurationTab: View {
                     .labelsHidden().fixedSize()
                 }
                 Divider()
-                Row(label: l10n.tr("config.runtime_label")) {
-                    Picker(l10n.tr("config.runtime_label"), selection: $runtimeID) {
-                        if selectedRuntime == nil { Text(l10n.tr("app.none")).tag(String?.none) }
-                        ForEach(model.runtimes) { Text($0.name).tag(Optional($0.id)) }
-                    }
-                    .labelsHidden().fixedSize()
+            }
+            Row(label: l10n.tr("config.runtime_label")) {
+                Picker(l10n.tr("config.runtime_label"), selection: $runtimeID) {
+                    if selectedRuntime == nil { Text(l10n.tr("app.none")).tag(String?.none) }
+                    ForEach(model.runtimes) { Text($0.name).tag(Optional($0.id)) }
                 }
-                // The runner target is stored immediately, independently of the draft.
-                if let runtime = selectedRuntime, runtime.isRunner, runtimeID == startingRuntimeID {
-                    Divider()
-                    RunnerTargetPicker(runtime: runtime, fex: fex, selection: Binding(
-                        get: { (model.prefix(prefix.id) ?? prefix).metadata.runnerTarget },
-                        set: { model.setRunnerTarget($0, for: model.prefix(prefix.id) ?? prefix) }))
-                    Divider()
-                    let addPrograms = fex ? l10n.tr("runner.fex.programs_button") : l10n.tr("runner.programs_button")
-                    Row(label: addPrograms) {
-                        Button(addPrograms) {
-                            model.runnerProgramsRequest = RunnerProgramsRequest(id: prefix.id)
-                        }
-                        .fwButton()
+                .labelsHidden().fixedSize()
+            }
+            // The runner target is stored immediately, independently of the draft.
+            if let runtime = selectedRuntime, runtime.isRunner, runtimeID == startingRuntimeID {
+                Divider()
+                RunnerTargetPicker(runtime: runtime, fex: fex, selection: Binding(
+                    get: { (model.prefix(prefix.id) ?? prefix).metadata.runnerTarget },
+                    set: { model.setRunnerTarget($0, for: model.prefix(prefix.id) ?? prefix) }))
+                Divider()
+                let addPrograms = fex ? l10n.tr("runner.fex.programs_button") : l10n.tr("runner.programs_button")
+                Row(label: addPrograms) {
+                    Button(addPrograms) {
+                        model.runnerProgramsRequest = RunnerProgramsRequest(id: prefix.id)
                     }
-                }
-                // "Don't ask again" at a program's start, undone here.
-                if (model.prefix(prefix.id) ?? prefix).metadata.neverAskToUpgradeRuntime {
-                    Row(label: l10n.tr("config.runtime_upgrade_off_label"), detail: l10n.tr("config.runtime_upgrade_off_detail")) {
-                        Button(l10n.tr("config.runtime_upgrade_ask_again")) {
-                            model.setAsksToUpgradeRuntime(true, for: model.prefix(prefix.id) ?? prefix)
-                        }
-                        .fwButton()
-                    }
+                    .fwButton()
                 }
             }
+            // "Don't ask again" at a program's start, undone here.
+            if (model.prefix(prefix.id) ?? prefix).metadata.neverAskToUpgradeRuntime {
+                Row(label: l10n.tr("config.runtime_upgrade_off_label"), detail: l10n.tr("config.runtime_upgrade_off_detail")) {
+                    Button(l10n.tr("config.runtime_upgrade_ask_again")) {
+                        model.setAsksToUpgradeRuntime(true, for: model.prefix(prefix.id) ?? prefix)
+                    }
+                    .fwButton()
+                }
             }
+        }
+    }
 
-            if category == .graphics {
-            Card(title: l10n.tr("config.graphics_card"), symbol: "display", footnote: graphicsNote) {
+    /// FEX exposes just the primary screen. Fixed rendering affects the pixel
+    /// dimensions, not the backing scale used by automatic DPI.
+    @ViewBuilder private var displayControls: some View {
+        let screen = fex ? NSScreen.screens.first : NSScreen.main
+        let displayScale = fex ? (screen?.backingScaleFactor ?? 1) : model.currentAppearance.displayScale
+        let canSetRenderSize = runner.allowsRenderSize(for: draft, supportsUpscaling: !lacks(.upscaling))
+        Toggle(isOn: $draft.retinaMode) {
+            Text(l10n.tr("config.retina_title"))
+            Text(fex ? l10n.tr("config.retina_desc") : retinaDescription())
+        }
+        Divider()
+        if !fex {
+            Toggle(isOn: $draft.metalFXUpscaling) {
+                Text(l10n.tr("config.metalfx_upscale_title"))
+                Text(l10n.tr("config.metalfx_upscale_desc"))
+            }
+            .disabled(lacks(.upscaling))
+            if let cmp = retinaMetalFXIdleComparison(retinaMode: draft.retinaMode,
+                                                     metalFXUpscaling: draft.metalFXUpscaling,
+                                                     supportsUpscaling: !lacks(.upscaling)) {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: "sparkles")
+                        .foregroundStyle(.tint)
+                        .accessibilityHidden(true)
+                    Text(l10n.tr("config.retina_metalfx_hint",
+                                 cmp.fullWidth, cmp.fullHeight, cmp.pixelMultiplier,
+                                 cmp.logicalWidth, cmp.logicalHeight))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button(l10n.tr("config.retina_metalfx_action")) {
+                        draft.retinaMode = false
+                    }
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+            Divider()
+        }
+        Toggle(isOn: $draft.renderSizeEnabled) {
+            Text(l10n.tr("config.render_size_title"))
+            if !fex { Text(l10n.tr("config.render_size_desc")) }
+        }
+        .disabled(!canSetRenderSize)
+        if canSetRenderSize, let percent = runner.renderScale(for: draft) {
+            HStack(spacing: 12) {
+                Slider(value: Binding(get: { Double(draft.renderScale) },
+                                      set: { draft.renderScale = Int(($0 / 5).rounded()) * 5 }),
+                       in: Double(PrefixSettings.renderScaleRange.lowerBound)...Double(PrefixSettings.renderScaleRange.upperBound),
+                       step: 5)
+                    .accessibilityLabel(l10n.tr("config.render_size_title"))
+                Text(renderSizeLabel(percent, screen: screen, runner: runner, retina: draft.retinaMode))
+                    .font(.callout.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 190, alignment: .trailing)
+            }
+        }
+        Divider()
+        Toggle(isOn: $draft.automaticDPI) {
+            Text(l10n.tr("config.auto_dpi_title"))
+            if !fex || draft.automaticDPI {
+                Text(draft.retinaMode
+                     ? l10n.tr("config.auto_dpi_desc_retina", "\(draft.effectiveDPI(displayScale: displayScale))")
+                     : l10n.tr("config.auto_dpi_desc_normal"))
+            }
+        }
+        if !draft.automaticDPI {
+            Row(label: l10n.tr("config.screen_dpi_label"), detail: l10n.tr("config.screen_dpi_detail")) {
+                Stepper(value: $draft.dpi, in: PrefixSettings.dpiRange, step: 12) {
+                    Text("\(draft.dpi)").monospacedDigit()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var graphicsCards: some View {
+        Card(title: l10n.tr("config.graphics_card"), symbol: "display", footnote: fex ? nil : graphicsNote) {
+            if !fex {
                 Row(label: l10n.tr("config.direct3d_label"), detail: GraphicsBackend.scopeNote) {
                     Picker(l10n.tr("config.direct3d_label"), selection: $draft.graphicsBackend) {
                         ForEach(GraphicsBackend.allCases, id: \.self) { backend in
@@ -365,70 +463,9 @@ struct ConfigurationTab: View {
                     .labelsHidden().fixedSize()
                 }
                 Divider()
-                Toggle(isOn: $draft.retinaMode) {
-                    Text(l10n.tr("config.retina_title"))
-                    Text(retinaDescription())
-                }
-                Divider()
-                Toggle(isOn: $draft.metalFXUpscaling) {
-                    Text(l10n.tr("config.metalfx_upscale_title"))
-                    Text(l10n.tr("config.metalfx_upscale_desc"))
-                }
-                .disabled(lacks(.upscaling))
-                if let cmp = retinaMetalFXIdleComparison(retinaMode: draft.retinaMode,
-                                                         metalFXUpscaling: draft.metalFXUpscaling,
-                                                         supportsUpscaling: !lacks(.upscaling)) {
-                    HStack(alignment: .center, spacing: 10) {
-                        Image(systemName: "sparkles")
-                            .foregroundStyle(.tint)
-                            .accessibilityHidden(true)
-                        Text(l10n.tr("config.retina_metalfx_hint",
-                                     cmp.fullWidth, cmp.fullHeight, cmp.pixelMultiplier,
-                                     cmp.logicalWidth, cmp.logicalHeight))
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 8)
-                        Button(l10n.tr("config.retina_metalfx_action")) {
-                            draft.retinaMode = false
-                        }
-                        .controlSize(.small)
-                    }
-                    .padding(10)
-                    .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                }
-                Divider()
-                Toggle(isOn: $draft.renderSizeEnabled) {
-                    Text(l10n.tr("config.render_size_title"))
-                    Text(l10n.tr("config.render_size_desc"))
-                }
-                .disabled(draft.metalFXUpscaling || lacks(.upscaling))
-                if !draft.metalFXUpscaling && draft.renderSizeEnabled {
-                    HStack(spacing: 12) {
-                        Slider(value: Binding(get: { Double(draft.renderScale) },
-                                              set: { draft.renderScale = Int(($0 / 5).rounded()) * 5 }),
-                               in: Double(PrefixSettings.renderScaleRange.lowerBound)...Double(PrefixSettings.renderScaleRange.upperBound),
-                               step: 5)
-                        Text(renderSizeLabel(draft.renderScale))
-                            .font(.callout.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 190, alignment: .trailing)
-                    }
-                }
-                Divider()
-                Toggle(isOn: $draft.automaticDPI) {
-                    Text(l10n.tr("config.auto_dpi_title"))
-                    Text(draft.retinaMode
-                         ? l10n.tr("config.auto_dpi_desc_retina", "\(draft.effectiveDPI(displayScale: model.currentAppearance.displayScale))")
-                         : l10n.tr("config.auto_dpi_desc_normal"))
-                }
-                if !draft.automaticDPI {
-                    Row(label: l10n.tr("config.screen_dpi_label"), detail: l10n.tr("config.screen_dpi_detail")) {
-                        Stepper(value: $draft.dpi, in: 72...480, step: 12) {
-                            Text("\(draft.dpi)").monospacedDigit()
-                        }
-                    }
-                }
+            }
+            displayControls
+            if !fex {
                 Divider()
                 Toggle(isOn: $desktopEnabled) {
                     Text(l10n.tr("config.virtual_desktop_title"))
@@ -570,37 +607,49 @@ struct ConfigurationTab: View {
                 }
                 .disabled(lacks(.metalHUD))
             }
+        }
 
+        if !fex {
             ShaderOverlayCard(showsScope: true)
 
             ShaderCacheCard(prefix: prefix, settings: $draft, runtime: selectedRuntime)
                 .id(prefix.id)
-            }
+        }
+    }
+
+    private func settings(category: ConfigCategory, problems: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            applyBar(problems: problems)
+
+            if category == .general { generalCards }
+            if category == .graphics { graphicsCards }
 
             if category == .performance {
-            PerformanceReportingCard(prefix: prefix, settings: edited)
+            if !fex { PerformanceReportingCard(prefix: prefix, settings: edited) }
 
             Card(title: l10n.tr("config.perf_card"), symbol: "speedometer", footnote: fex ? nil : syncNote) {
-                Row(label: l10n.tr("config.sync_label"), detail: l10n.tr("config.sync_detail")) {
-                    Picker(l10n.tr("config.sync_label"), selection: $draft.syncMode) {
-                        ForEach(SyncMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                if !fex {
+                    Row(label: l10n.tr("config.sync_label"), detail: l10n.tr("config.sync_detail")) {
+                        Picker(l10n.tr("config.sync_label"), selection: $draft.syncMode) {
+                            ForEach(SyncMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                        }
+                        .labelsHidden().fixedSize()
                     }
-                    .labelsHidden().fixedSize()
+                    .disabled(lacks(.msync))
+                    Divider()
+                    Toggle(isOn: $draft.hideHypervisor) {
+                        Text(l10n.tr("config.hide_hypervisor_title"))
+                        Text(l10n.tr("config.hide_hypervisor_desc"))
+                    }
+                    .disabled(lacks(.emulator))
+                    Divider()
+                    Toggle(isOn: $draft.zeroPages) {
+                        Text(l10n.tr("config.zero_pages_title"))
+                        Text(l10n.tr("config.zero_pages_desc"))
+                    }
+                    .disabled(lacks(.zeroPages))
+                    Divider()
                 }
-                .disabled(lacks(.msync))
-                Divider()
-                Toggle(isOn: $draft.hideHypervisor) {
-                    Text(l10n.tr("config.hide_hypervisor_title"))
-                    Text(l10n.tr("config.hide_hypervisor_desc"))
-                }
-                .disabled(lacks(.emulator))
-                Divider()
-                Toggle(isOn: $draft.zeroPages) {
-                    Text(l10n.tr("config.zero_pages_title"))
-                    Text(l10n.tr("config.zero_pages_desc"))
-                }
-                .disabled(lacks(.zeroPages))
-                Divider()
                 Group {
                     Toggle(isOn: $draft.compactBlockRecords) {
                         Text(l10n.tr("config.compact_records_title"))
@@ -623,12 +672,14 @@ struct ConfigurationTab: View {
                     }
                 }
                 .disabled(!fex && lacks(.emulator))
-                Divider()
-                Toggle(isOn: $draft.matchAudioDevicePeriod) {
-                    Text(l10n.tr("config.audio_period_title"))
-                    Text(l10n.tr("config.audio_period_desc"))
+                if !fex {
+                    Divider()
+                    Toggle(isOn: $draft.matchAudioDevicePeriod) {
+                        Text(l10n.tr("config.audio_period_title"))
+                        Text(l10n.tr("config.audio_period_desc"))
+                    }
+                    .disabled(lacks(.audioDevicePeriod))
                 }
-                .disabled(lacks(.audioDevicePeriod))
             }
             }
 
@@ -735,7 +786,7 @@ struct ConfigurationTab: View {
             dualSenseCard
             }
 
-            if category == .advanced {
+            if category == .advanced && runner == .standard {
             if !model.isOnRunner(prefix) {
                 HStack(spacing: 12) {
                     Image(systemName: "shippingbox").foregroundStyle(Look.accent)
@@ -784,7 +835,9 @@ struct ConfigurationTab: View {
                  footnote: l10n.tr("config.env_footnote")) {
                 EnvironmentEditor(variables: $draft.environment)
             }
+            }
 
+            if category == .advanced {
             HStack(spacing: 12) {
                 Image(systemName: "play.rectangle").foregroundStyle(Look.accent)
                 Text(l10n.tr("command.detail"))
@@ -802,7 +855,7 @@ struct ConfigurationTab: View {
 
             if category == .diagnostics {
             PrefixDiagnosticsCard(prefix: prefix)
-            HangSnapshotCard(prefix: prefix)
+            if !fex { HangSnapshotCard(prefix: prefix) }
 
             Card(title: l10n.tr("config.debug_card"), symbol: "ladybug",
                  footnote: l10n.tr("config.debug_footnote")) {
@@ -812,12 +865,14 @@ struct ConfigurationTab: View {
                 Divider()
                 Toggle(isOn: $draft.debugLogging) {
                     Text(l10n.tr("config.debug_logging_title"))
-                    Text(l10n.tr("config.debug_logging_desc"))
+                    if !fex { Text(l10n.tr("config.debug_logging_desc")) }
                 }
-                Divider()
-                Toggle(isOn: $draft.streamlineLog) {
-                    Text(l10n.tr("config.streamline_log_title"))
-                    Text(l10n.tr("config.streamline_log_desc", PrefixSettings.streamlineLogName))
+                if !fex {
+                    Divider()
+                    Toggle(isOn: $draft.streamlineLog) {
+                        Text(l10n.tr("config.streamline_log_title"))
+                        Text(l10n.tr("config.streamline_log_desc", PrefixSettings.streamlineLogName))
+                    }
                 }
             }
             }
@@ -1044,14 +1099,29 @@ private func retinaMetalFXIdleComparison(retinaMode: Bool,
 }
 
 
-/// "75% · about 2268 × 1473": the screen a program sees at a render size, on the main display.
+extension RunnerSettings {
+    /// Match the camera inset and 640 × 480 floor in the FEX window server
+    /// (patches/fex-darwin/host/0002). Standard Wine keeps its usual preview.
+    func renderDimensions(_ percent: Int, points: CGSize, backingScale: Double,
+                          retina: Bool, cameraHeight: Double = 0) -> CGSize {
+        var size = points
+        let scale = self == .fexDisplay && !retina ? 1 : backingScale
+        var pixelsPerPoint = scale * Double(percent) / 100
+        if self == .fexDisplay {
+            let inset = ceil(cameraHeight + 1)
+            if cameraHeight > 0, inset < size.height / 2 { size.height -= inset }
+            pixelsPerPoint = min(scale, max(pixelsPerPoint, 640 / size.width, 480 / size.height))
+        }
+        return CGSize(width: (size.width * pixelsPerPoint).rounded(), height: (size.height * pixelsPerPoint).rounded())
+    }
+}
+
 @MainActor
-private func renderSizeLabel(_ percent: Int) -> String {
-    guard let screen = NSScreen.main else { return "\(percent)%" }
-    let scale = screen.backingScaleFactor
-    let width = Int((screen.frame.width * scale * Double(percent) / 100).rounded())
-    let height = Int((screen.frame.height * scale * Double(percent) / 100).rounded())
-    return LanguageManager.shared.tr("config.render_size_value", percent, width, height)
+private func renderSizeLabel(_ percent: Int, screen: NSScreen?, runner: RunnerSettings, retina: Bool) -> String {
+    guard let screen else { return "\(percent)%" }
+    let size = runner.renderDimensions(percent, points: screen.frame.size, backingScale: screen.backingScaleFactor,
+                                       retina: retina, cameraHeight: screen.safeAreaInsets.top)
+    return LanguageManager.shared.tr("config.render_size_value", percent, Int(size.width), Int(size.height))
 }
 
 

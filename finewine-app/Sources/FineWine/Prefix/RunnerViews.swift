@@ -1,26 +1,55 @@
 import FineWineCore
 import SwiftUI
 
-/// A runner's feature is not a Wine capability. In particular it does not
-/// grant all of `.emulator` (which also controls hiding the hypervisor).
-extension WineRuntime {
-    var isFEXDarwinRunner: Bool {
-        guard isRunner, id == "fex-darwin-x64", manifest.runnerProtocol == 1,
-              let hello = runnerHello, hello.protocol == 1 else { return false }
-        return hello.has("fex.darwin.v1")
+/// Presentation only: neither FEX feature grants Wine's `.emulator` or `.upscaling`.
+enum RunnerSettings: Sendable {
+    case standard, unconfirmedFEX, fex, fexDisplay
+
+    var usesFEX: Bool { self == .fex || self == .fexDisplay }
+
+    func allowsRenderSize(for settings: PrefixSettings, supportsUpscaling: Bool) -> Bool {
+        self == .fexDisplay || (self == .standard && supportsUpscaling && !settings.metalFXUpscaling)
     }
+
+    func renderScale(for settings: PrefixSettings) -> Int? {
+        switch self {
+        case .standard: return settings.effectiveRenderScale
+        case .fexDisplay: return settings.renderScaleForBackend(automaticUpscaling: false)
+        case .unconfirmedFEX, .fex: return nil
+        }
+    }
+}
+
+extension WineRuntime {
+    fileprivate var isFEXCandidate: Bool { isRunner && id == "fex-darwin-x64" }
+
+    var runnerSettings: RunnerSettings {
+        guard isFEXCandidate else { return .standard }
+        guard manifest.runnerProtocol == 1, let hello = runnerHello, hello.protocol == 1,
+              hello.has("fex.darwin.v1") else { return .unconfirmedFEX }
+        return hello.has("fex.display.v1") ? .fexDisplay : .fex
+    }
+
+    var isFEXDarwinRunner: Bool { runnerSettings.usesFEX }
 }
 
 /// Only use a hello for the runtime that supplied it, even if the picker changes mid-query.
 struct RunnerPresentation: DynamicProperty {
-    @State private var confirmed: WineRuntime?
+    @State private var confirmed: (runtime: WineRuntime, settings: RunnerSettings)?
 
-    func usesFEX(_ runtime: WineRuntime?) -> Bool { confirmed != nil && confirmed == runtime }
+    func settings(for runtime: WineRuntime?) -> RunnerSettings {
+        guard let runtime, runtime.isFEXCandidate else { return .standard }
+        guard let confirmed, confirmed.runtime == runtime else { return .unconfirmedFEX }
+        return confirmed.settings
+    }
+
+    func usesFEX(_ runtime: WineRuntime?) -> Bool { settings(for: runtime).usesFEX }
 
     @MainActor func load(_ runtime: WineRuntime?) async {
+        guard let runtime, runtime.isFEXCandidate else { confirmed = nil; return }
         // A cold lookup in the shared hello cache can start a process.
-        let fex = await Task.detached(priority: .userInitiated) { runtime?.isFEXDarwinRunner == true }.value
-        if !Task.isCancelled { confirmed = fex ? runtime : nil }
+        let settings = await Task.detached(priority: .userInitiated) { runtime.runnerSettings }.value
+        if !Task.isCancelled { confirmed = (runtime, settings) }
     }
 }
 
