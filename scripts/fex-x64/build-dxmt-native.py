@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Build only OUT/dxmt-native for a new Darwin FEX graphics stage. Offline, no install.
 
-  python3 -IB scripts/fex-x64/build-dxmt-native.py --output NEW_DIR
+  python3 -IB scripts/fex-x64/build-dxmt-native.py --output NEW_DIR [--d3d12]
 
 Use native Apple Silicon, Xcode with Metal, Ninja on PATH and the Meson
 1.12.1 Python environment described by prepare-display.py --help. Supply
@@ -10,6 +10,7 @@ local Git checkouts (worktree edits ignored) and unpacked Homebrew prefixes
 (defaults under build/fex-darwin/dxmt-reuse: source, llvm15 and zstd26):
   Zagrios/dxmt (Voile v26.3.0-29.beta2), misyltoad/mingw-directx-headers
   llvm@15 15.0.7 arm64_sonoma, zstd 1.6.0 arm64_tahoe (not macOS 27).
+For --d3d12 supply the same llvm-mingw used by the Neptune build.
 Only the verified headers and static archives are used, never bottle programs.
 
 Local developer build, not a redistribution bundle. Retain DXMT LICENSE and
@@ -50,6 +51,9 @@ PATCHES = (
     '0010-airconv-tessellation-quad-workloads-fit-what-the-pipeline-declares.patch',
     '0011-d3d11-airconv-three-float-typed-buffer-views-read-three-floats.patch',
 )
+D3D12 = HERE.parents[1] / 'patches/fex-darwin/dxmt'
+D3D12_PATCHES = ('0001-native-d3d12-queue.patch', '0002-neptune-shared-textures.patch')
+D3D12_SHA = '3baae1bf3b464d7aa2d9fa49f2c6d9beb32593521ea247e7721d97af71adf045'
 # Homebrew bottle SHA256 (before unpacking), then the exact subset used below:
 # llvm/15 b767f1c1ae0719c1a8d1b5f7e7c7d9cead4eca26cab4b204c72800e824c06845
 # zstd    406c93bb4ed7d09e857ba4d00e30fb72c2f6e7d610bd5e888a498b9269c957c4
@@ -74,16 +78,36 @@ def export(repo, pin, dest):
     archive.unlink()
 
 
-def sources(src, repo, headers):
+def patches(d3d12):
+    yield from (HERE.parents[1] / 'patches/dxmt' / name for name in PATCHES)
+    if d3d12:
+        yield from (D3D12 / name for name in D3D12_PATCHES)
+
+
+def stage_d3d12(src, mingw):
+    # The native headers pinned by DXMT predate ID3D12Device5. Take one
+    # checked WIDL header, not the Win32 headers or ABI of the cross SDK.
+    include = src / 'include/native/directx'
+    sdk = include / 'dxmt_mingw_d3d12.h'
+    shutil.copyfile(mingw / 'x86_64-w64-mingw32/include/d3d12.h', sdk)
+    if PREP['sha256'](sdk) != D3D12_SHA:
+        raise ValueError('expected the pinned llvm-mingw D3D12 header')
+    shutil.copyfile(D3D12 / 'd3d12.h', include / 'd3d12.h')
+
+
+def sources(src, repo, headers, mingw=None):
     export(repo, DXMT, src)
     export(headers, DIRECTX, src / 'include/native/directx')
     git(src, 'init', '-q', '--template=')  # keep git apply out of the enclosing checkout
-    exports = (src / 'src/dxmt-native/dxmt_native.exports').read_text()
-    for name in PATCHES:  # 0011 depends on 0010's cache version
-        patch = HERE.parents[1] / 'patches/dxmt' / name
+    lists = ['dxmt_native.exports']
+    if mingw:
+        lists.append('dxmt_native_d3d12.exports')
+        stage_d3d12(src, mingw)
+    exports = '\n'.join((src / 'src/dxmt-native' / name).read_text() for name in lists)
+    for patch in patches(bool(mingw)):  # 0011 depends on 0010's cache version
         if patch.is_symlink() or not patch.is_file():
             raise ValueError(f'expected regular patch: {patch}')
-        print(f"{PREP['sha256'](patch)}  {name}", flush=True)
+        print(f"{PREP['sha256'](patch)}  {patch.name}", flush=True)
         git(src, 'apply', '--whitespace=error', patch)
     return re.findall(r'^_\w+', exports, re.M)
 
@@ -140,12 +164,12 @@ def compile_native(args, work, llvm, link):
     subprocess.run([args.python, '-IB', '-m', 'mesonbuild.mesonmain', 'setup', 'obj', 'dxmt',
                     '--buildtype=release', '--wrap-mode=nodownload', f'-Dnative_llvm_path={llvm}',
                     f'-Dcpp_link_args={link}', '-Denable_nvapi=false', '-Denable_nvngx=false',
-                    '-Denable_tests=false', '-Denable_d3d12=false'], env=env, cwd=work, check=True)
+                    '-Denable_tests=false', f'-Denable_d3d12={str(args.d3d12).lower()}'], env=env, cwd=work, check=True)
     subprocess.run([ninja, '-j', str(args.jobs), '-C', 'obj', TARGET], env=env, cwd=work, check=True)
 
 
 def build(args, work):
-    exports = sources(work / 'dxmt', args.source, args.directx)
+    exports = sources(work / 'dxmt', args.source, args.directx, args.llvm_mingw if args.d3d12 else None)
     compile_native(args, work, *libraries(work, args.llvm, args.zstd))
     binary = work / 'result/dxmt-native'
     binary.parent.mkdir()
@@ -165,6 +189,8 @@ def main():
     parser.add_argument('--llvm', type=Path, default=LOCAL / 'llvm15', help='LLVM 15.0.7 prefix')
     parser.add_argument('--zstd', type=Path, default=LOCAL / 'zstd26', help='zstd 1.6.0 prefix')
     parser.add_argument('--python', type=Path, default=PREP['ROOT'] / 'pe-lab/py/bin/python3', help='native Meson Python')
+    parser.add_argument('--d3d12', action='store_true', help='include the native D3D12 backend for Neptune')
+    parser.add_argument('--llvm-mingw', type=Path, default=runpy.run_path(str(HERE / 'build-components.py'))['llvm_mingw']())
     parser.add_argument('--jobs', type=int, choices=(1, 2), default=2)
     args = parser.parse_args()
     out = args.output.parent.resolve() / args.output.name
@@ -178,7 +204,7 @@ def main():
         if args.source == LOCAL / 'source' and not (args.directx / '.git').exists():
             args.directx = LOCAL / 'native/include/native/directx'
     args.python = args.python.absolute()  # keep the venv symlink
-    for path in (args.source, args.directx, args.llvm, args.zstd):
+    for path in (args.source, args.directx, args.llvm, args.zstd, args.llvm_mingw):
         if out.is_relative_to(path.resolve()):
             parser.error(f'output inside input: {path}')
     args.directx = args.directx.resolve(strict=True)

@@ -1,0 +1,243 @@
+Export the native D3D12 swap chain pool using DXMT’s existing shared texture ABI.
+
+Neptune holds the storage live until the last Metal reference. No shared
+Win32 handle or Apple Silicon-only guest interface is introduced.
+
+Generated-by: LLM
+
+diff --git a/src/d3d11/d3d11_texture_shared_native.cpp b/src/d3d11/d3d11_texture_shared_native.cpp
+index 0cfac0b..a4cc346 100644
+--- a/src/d3d11/d3d11_texture_shared_native.cpp
++++ b/src/d3d11/d3d11_texture_shared_native.cpp
+@@ -1,5 +1,6 @@
+ #ifndef _WIN32
+ 
++#include "d3d11_device.hpp"
+ #include "d3d11_texture_shared_native.hpp"
+ #include "d3d11_resource.hpp"
+ #include "dxmt_format.hpp"
+@@ -95,6 +96,15 @@ AllocateShmLinearTexture2D(
+     logical_size = bytes_per_image;
+   }
+ 
++  return MapShmLinearTexture2D(pDevice->GetMTLDevice(), finalDesc, info, import_fd, stride, logical_size,
++                               import_offset, out_texture, out_allocation, out_pod);
++}
++
++HRESULT MapShmLinearTexture2D(
++    WMT::Device metal, const D3D11_TEXTURE2D_DESC1 &finalDesc, const WMTTextureInfo &info, int import_fd,
++    uint64_t stride, uint64_t logical_size, uint64_t import_offset, Rc<Texture> &out_texture,
++    Rc<TextureAllocation> &out_allocation, shm_texture_pod &out_pod
++) {
+   /* The surface may start part-way into the object (a texture placed in a
+    * shared heap); mmap needs a page-aligned file offset, so map from the page
+    * floor and place the texture at the delta inside the buffer. */
+@@ -139,7 +149,7 @@ AllocateShmLinearTexture2D(
+   buffer_info.options = WMTResourceHazardTrackingModeUntracked; /* StorageModeShared */
+   buffer_info.memory.set(mapped);
+   buffer_info.gpu_address = 0;
+-  auto buffer = pDevice->GetMTLDevice().newBufferMapped(buffer_info);
++  auto buffer = metal.newBufferMapped(buffer_info);
+   if (!buffer) {
+     ERR("shm texture: newBufferWithBytesNoCopy failed");
+     munmap(mapped, mapped_size);
+@@ -159,7 +169,7 @@ AllocateShmLinearTexture2D(
+   if (!(finalDesc.BindFlags & (D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_DEPTH_STENCIL)))
+     flags.set(TextureAllocationFlag::ShaderReadonly);
+ 
+-  Rc<Texture> texture = new Texture((unsigned)logical_size, (unsigned)stride, linear_info, pDevice->GetMTLDevice());
++  Rc<Texture> texture = new Texture((unsigned)logical_size, (unsigned)stride, linear_info, metal);
+   Rc<TextureAllocation> allocation =
+       texture->allocateFromBuffer(std::move(buffer), (uint8_t *)mapped + delta, (unsigned)delta, flags);
+   if (!allocation->texture()) {
+diff --git a/src/d3d11/d3d11_texture_shared_native.hpp b/src/d3d11/d3d11_texture_shared_native.hpp
+index bbec5f3..6d71ed3 100644
+--- a/src/d3d11/d3d11_texture_shared_native.hpp
++++ b/src/d3d11/d3d11_texture_shared_native.hpp
+@@ -16,11 +16,13 @@
+ #ifndef _WIN32
+ 
+ #include "../dxmt-native/dxmt_native.h"
+-#include "d3d11_device.hpp"
++#include "d3d11_3.h"
+ #include "dxmt_texture.hpp"
+ 
+ namespace dxmt {
+ 
++class MTLD3D11Device;
++
+ /* The GetSharedHandle/OpenSharedResource wire format is the embedder
+  * handle type; alias it so the internal code has one source of truth. */
+ using shm_texture_pod = dxmt_shared_texture_handle;
+@@ -47,6 +49,14 @@ HRESULT AllocateShmLinearTexture2D(
+     Rc<TextureAllocation> &out_allocation, shm_texture_pod &out_pod
+ );
+ 
++/* Common backing for native D3D11 and D3D12. The caller has validated the
++ * single-plane layout; finalDesc supplies the D3D11 fields of DMTX v2. */
++HRESULT MapShmLinearTexture2D(
++    WMT::Device metal, const D3D11_TEXTURE2D_DESC1 &finalDesc, const WMTTextureInfo &info, int import_fd,
++    uint64_t stride, uint64_t logical_size, uint64_t import_offset, Rc<Texture> &out_texture,
++    Rc<TextureAllocation> &out_allocation, shm_texture_pod &out_pod
++);
++
+ } // namespace dxmt
+ 
+ #endif /* !_WIN32 */
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+index ef39940..0b6def2 100644
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -34,6 +34,10 @@ const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba,
+ 
+ HRESULT PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc);
+ 
++#ifdef DXMT_NATIVE
++HRESULT ExportSharedTexture(MTLD3D12Device *device, ID3D12DeviceChild *object, HANDLE *handle);
++#endif
++
+ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
+ 
+   Com<IMTLDXGIAdapter> adapter_;
+@@ -684,7 +688,16 @@ public:
+   CreateSharedHandle(
+       ID3D12DeviceChild *object, const SECURITY_ATTRIBUTES *attributes, DWORD access, const WCHAR *name, HANDLE *handle
+   ) {
++#ifdef DXMT_NATIVE
++    if (!handle)
++      return E_POINTER;
++    *handle = nullptr;
++    if (!object || attributes || name)
++      return E_INVALIDARG;
++    return ExportSharedTexture(this, object, handle);
++#else
+     return E_NOTIMPL;
++#endif
+   };
+ 
+   HRESULT STDMETHODCALLTYPE
+diff --git a/src/d3d12/d3d12_texture.cpp b/src/d3d12/d3d12_texture.cpp
+index 5d29ca1..7fa05e1 100644
+--- a/src/d3d12/d3d12_texture.cpp
++++ b/src/d3d12/d3d12_texture.cpp
+@@ -20,6 +20,10 @@
+ #include "d3d12_pageable.hpp"
+ #include "dxmt_format.hpp"
+ #include "com/com_pointer.hpp"
++#ifdef DXMT_NATIVE
++#include "../d3d11/d3d11_texture_shared_native.hpp"
++#include <unistd.h>
++#endif
+ 
+ namespace dxmt {
+ 
+@@ -174,6 +178,57 @@ class MTLD3D12Texture : public MTLD3D12Pageable<MTLD3D12Resource> {
+   D3D12_RESOURCE_DESC desc_;
+   D3D12_HEAP_PROPERTIES heap_props_;
+   D3D12_HEAP_FLAGS heap_flags_;
++#ifdef DXMT_NATIVE
++  shm_texture_pod surface_{};
++  friend HRESULT ExportSharedTexture(MTLD3D12Device *, ID3D12DeviceChild *, HANDLE *);
++
++  HRESULT
++  InitializeShared(const WMTTextureInfo &info) {
++    // Neptune exports the pool before recording CopyResource. The GPU must
++    // write the very pages mapped by wsd, not a snapshot taken at export.
++    if (heap_props_.Type != D3D12_HEAP_TYPE_DEFAULT || desc_.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
++        desc_.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || desc_.Flags != D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET ||
++        desc_.DepthOrArraySize != 1 || desc_.MipLevels != 1 || desc_.SampleDesc.Count != 1 || desc_.SampleDesc.Quality ||
++        !desc_.Width || desc_.Width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
++        !desc_.Height || desc_.Height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
++      return E_INVALIDARG;
++    switch (desc_.Format) {
++    case DXGI_FORMAT_R8G8B8A8_UNORM:
++    case DXGI_FORMAT_B8G8R8A8_UNORM:
++    case DXGI_FORMAT_B8G8R8X8_UNORM:
++    case DXGI_FORMAT_R10G10B10A2_UNORM:
++      break;
++    default:
++      return DXGI_ERROR_UNSUPPORTED;
++    }
++
++    auto metal = device_->GetMTLDevice();
++    auto alignment = metal.minimumLinearTextureAlignmentForPixelFormat(info.pixel_format);
++    auto bytes = desc_.Width * MTLGetTexelSize(info.pixel_format);
++    if (!alignment || !bytes)
++      return E_INVALIDARG;
++    auto stride = (bytes + alignment - 1) / alignment * alignment;
++    if (stride > UINT32_MAX / desc_.Height)
++      return E_INVALIDARG;
++
++    D3D11_TEXTURE2D_DESC1 layout{};
++    layout.Width = info.width;
++    layout.Height = info.height;
++    layout.MipLevels = info.mipmap_level_count;
++    layout.ArraySize = info.array_length;
++    layout.Format = desc_.Format;
++    layout.SampleDesc = desc_.SampleDesc;
++    layout.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
++    layout.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
++    Rc<TextureAllocation> allocation;
++    HRESULT hr = MapShmLinearTexture2D(metal, layout, info, -1, stride, stride * info.height, 0,
++                                       texture, allocation, surface_);
++    if (FAILED(hr))
++      return hr;
++    texture->rename(std::move(allocation));
++    return device_->RegisterResidency(texture->current()->texture());
++  }
++#endif
+ 
+ public:
+   MTLD3D12Texture(MTLD3D12Device *pDevice) : MTLD3D12Pageable<MTLD3D12Resource>(pDevice) {}
+@@ -198,7 +253,7 @@ public:
+       break;
+     }
+ 
+-    WMTTextureInfo texture_info;
++    WMTTextureInfo texture_info{};
+     HRESULT hr = PopulateWMTTextureInfo(device_->GetMTLDevice(), texture_info, desc_);
+     if (FAILED(hr))
+       return hr;
+@@ -217,6 +272,12 @@ public:
+         return E_INVALIDARG;
+     }
+ 
++#ifdef DXMT_NATIVE
++    // The guest also sets a vendor linear-export bit. SHARED is a mask,
++    // not an exact flags value. Placed resources must keep their heap.
++    if (!pHeap && (HeapFlags & D3D12_HEAP_FLAG_SHARED))
++      return InitializeShared(texture_info);
++#endif
+     texture = new Texture(texture_info, device_->GetMTLDevice());
+     Flags<TextureAllocationFlag> flags = {};
+     if (pHeap) {
+@@ -230,6 +291,10 @@ public:
+   };
+ 
+   ~MTLD3D12Texture() {
++#ifdef DXMT_NATIVE
++    if (surface_.magic == DXMT_SHARED_TEXTURE_MAGIC && surface_.fd >= 0)
++      close(surface_.fd);
++#endif
+     if (texture && texture->current() && !texture->current()->flags().test(TextureAllocationFlag::AllocatedOnHeap))
+       device_->UnregisterResidency(texture->current()->texture());
+   }
+@@ -844,6 +909,18 @@ public:
+   };
+ };
+ 
++#ifdef DXMT_NATIVE
++HRESULT
++ExportSharedTexture(MTLD3D12Device *device, ID3D12DeviceChild *object, HANDLE *handle) {
++  auto *image = dynamic_cast<MTLD3D12Texture *>(object);
++  if (!image || image->device_ != device || image->surface_.magic != DXMT_SHARED_TEXTURE_MAGIC)
++    return E_INVALIDARG;
++  // npt_shared_export_blob duplicates the fd; the resource owns this POD.
++  *handle = &image->surface_;
++  return S_OK;
++}
++#endif
++
+ HRESULT
+ CreateCommittedTexture(
+     MTLD3D12Device *pDevice, const D3D12_HEAP_PROPERTIES *pHeapProps, D3D12_HEAP_FLAGS HeapFlags,

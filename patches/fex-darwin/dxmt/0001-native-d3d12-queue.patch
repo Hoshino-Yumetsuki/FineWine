@@ -1,0 +1,214 @@
+Build the existing DXMT D3D12 code for the native Neptune render server.
+
+Neptune owns the Win32 swap chain and its latency semaphore on the guest.
+Use the embedder event API for an already-completed native Metal fence,
+and count Windows UTF-16 object names without using Darwin wchar_t.
+
+Generated-by: LLM
+
+diff --git a/src/d3d12/d3d12.cpp b/src/d3d12/d3d12.cpp
+index 7a658d8..01478a3 100644
+--- a/src/d3d12/d3d12.cpp
++++ b/src/d3d12/d3d12.cpp
+@@ -80,6 +80,7 @@ D3D12GetDebugInterface(REFIID iid, void **debug) {
+   return E_NOINTERFACE;
+ }
+ 
++#ifdef _WIN32
+ BOOL WINAPI
+ DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+   if (reason != DLL_PROCESS_ATTACH)
+@@ -89,4 +90,6 @@ DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
+   return TRUE;
+ }
+ 
++#endif
++
+ } // namespace dxmt
+\ No newline at end of file
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+index 744adcb..583a690 100644
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -35,7 +35,14 @@ const GUID kD3D12CommandQueueDownlevelUUID = {
+     0x38a8c5ef, 0x7ccb, 0x4e81, {0x91, 0x4f, 0xa6, 0xe9, 0xd0, 0x72, 0xc4, 0x94}
+ };
+ 
+-class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, IMTLSwapChainFactory> {
++// Neptune owns the swap chain, waitable object and HWND in the Windows process.
++#ifdef DXMT_NATIVE
++using CommandQueueBase = MTLD3D12Pageable<MTLD3D12CommandQueue>;
++#else
++using CommandQueueBase = MTLD3D12Pageable<MTLD3D12CommandQueue, IMTLSwapChainFactory>;
++#endif
++
++class MTLD3D12CommandQueueImpl : public CommandQueueBase {
+ 
+   D3D12_COMMAND_QUEUE_DESC desc_;
+ 
+@@ -51,7 +58,9 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   struct InflightCommandBuffer {
+     WMT::Reference<WMT::CommandBuffer> cmdbuf{};
+     small_vector<WMT::Reference<WMT::Buffer>, 1> visibility_buffers;
++#ifndef DXMT_NATIVE
+     HANDLE semaphore{};
++#endif
+   };
+ 
+   std::array<InflightCommandBuffer, kCommandQueueSize> inflight_cmdbuf_pool_;
+@@ -62,7 +71,9 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+   void
+   CommandBufferWaitingThread() {
+     env::setThreadName("dxmt-cmdbuf-waiting-thread");
++#ifndef DXMT_NATIVE
+     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
++#endif
+ 
+     uint64_t internal_seq = 1;
+     for (;;) {
+@@ -76,8 +87,10 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+       if (inflight.cmdbuf.status() == WMTCommandBufferStatusError)
+         ERR("Device error: ", inflight.cmdbuf.error().description().getUTF8String());
+ 
++#ifndef DXMT_NATIVE
+       if (inflight.semaphore)
+         ReleaseSemaphore(inflight.semaphore, 1, nullptr);
++#endif
+ 
+       inflight = {};
+ 
+@@ -120,7 +133,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
+ 
+ public:
+   MTLD3D12CommandQueueImpl(MTLD3D12Device *pDevice) :
+-      MTLD3D12Pageable<MTLD3D12CommandQueue, IMTLSwapChainFactory>(pDevice),
++      CommandQueueBase(pDevice),
+       inflight_cmdbuf_wait_thread_([this]() { this->CommandBufferWaitingThread(); }) {}
+ 
+   ~MTLD3D12CommandQueueImpl() {
+@@ -168,10 +181,12 @@ public:
+       return S_OK;
+     }
+ 
++#ifndef DXMT_NATIVE
+     if (riid == __uuidof(IMTLSwapChainFactory)) {
+       *ppvObject = ref_and_cast<IMTLSwapChainFactory>(this);
+       return S_OK;
+     }
++#endif
+ 
+     if (riid == __uuidof(ID3D10Device) || riid == __uuidof(ID3D10Device1))
+       return E_NOINTERFACE;
+@@ -452,6 +467,7 @@ public:
+     return __ret;
+   };
+ 
++#ifndef DXMT_NATIVE
+   HRESULT STDMETHODCALLTYPE
+   CreateSwapChain(
+       IDXGIFactory1 *pFactory, HWND hWnd, const DXGI_SWAP_CHAIN_DESC1 *pDesc,
+@@ -483,6 +499,7 @@ public:
+ 
+     return S_OK;
+   }
++#endif
+ };
+ 
+ HRESULT
+diff --git a/src/d3d12/d3d12_device.hpp b/src/d3d12/d3d12_device.hpp
+index b5ef8da..c661d0c 100644
+--- a/src/d3d12/d3d12_device.hpp
++++ b/src/d3d12/d3d12_device.hpp
+@@ -57,7 +57,9 @@ public:
+ 
+ class MTLD3D12CommandQueue : public ID3D12CommandQueue {
+ public:
++#ifndef DXMT_NATIVE
+   virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) = 0;
++#endif
+ };
+ 
+ class MTLD3D12Resource : public ID3D12Resource {
+diff --git a/src/d3d12/d3d12_device_child.hpp b/src/d3d12/d3d12_device_child.hpp
+index 094fd72..0147d08 100644
+--- a/src/d3d12/d3d12_device_child.hpp
++++ b/src/d3d12/d3d12_device_child.hpp
+@@ -21,7 +21,9 @@
+ #include "com/com_object.hpp"
+ #include "com/com_private_data.hpp"
+ 
+-#if defined(__MINGW32__)
++#include <string>
++
++#if defined(__MINGW32__) || defined(DXMT_NATIVE)
+ 
+ const GUID kWKPDID_D3DDebugObjectNameW = {0x4cca5fd8, 0x921f, 0x42c8, 0x85, 0x66, 0x70, 0xca, 0xf2, 0xa9, 0xb7, 0x41};
+ 
+@@ -51,7 +53,7 @@ public:
+   SetName(const WCHAR *name) override {
+     size_t size = 0;
+     if (name)
+-      size = sizeof(WCHAR) * (wcslen(name) + 1);
++      size = sizeof(WCHAR) * (std::char_traits<WCHAR>::length(name) + 1);
+     return SetPrivateData(kWKPDID_D3DDebugObjectNameW, size, name);
+   }
+ 
+diff --git a/src/d3d12/d3d12_fence.cpp b/src/d3d12/d3d12_fence.cpp
+index 0a594a3..1e1c19b 100644
+--- a/src/d3d12/d3d12_fence.cpp
++++ b/src/d3d12/d3d12_fence.cpp
+@@ -20,6 +20,9 @@
+ #include "d3d12_device_child.hpp"
+ #include "com/com_pointer.hpp"
+ #include "log/log.hpp"
++#ifdef DXMT_NATIVE
++#include "../dxmt-native/dxmt_native.h"
++#endif
+ 
+ namespace dxmt {
+ 
+@@ -68,7 +71,11 @@ public:
+   SetEventOnCompletion(UINT64 Value, HANDLE Event) {
+     if (GetCompletedValue() >= Value) {
+       if (Event)
++#ifdef DXMT_NATIVE
++        dxmt_event_signal(Event);
++#else
+         SetEvent(Event);
++#endif
+       return S_OK;
+     }
+     if (!Event) {
+diff --git a/src/d3d12/d3d12_resource_helper.cpp b/src/d3d12/d3d12_resource_helper.cpp
+index 402bcc9..f4455f0 100644
+--- a/src/d3d12/d3d12_resource_helper.cpp
++++ b/src/d3d12/d3d12_resource_helper.cpp
+@@ -268,7 +268,7 @@ ExtractEntireResourceViewDescription<D3D12_UNORDERED_ACCESS_VIEW_DESC>(
+   return S_OK;
+ }
+ 
+-constexpr D3D12_RESOURCE_STATES kExclusiveWrite =
++const D3D12_RESOURCE_STATES kExclusiveWrite =
+     D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_UNORDERED_ACCESS | D3D12_RESOURCE_STATE_DEPTH_WRITE |
+     D3D12_RESOURCE_STATE_STREAM_OUT | D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST |
+     D3D12_RESOURCE_STATE_VIDEO_DECODE_WRITE | D3D12_RESOURCE_STATE_VIDEO_PROCESS_WRITE |
+diff --git a/src/d3d12/meson.build b/src/d3d12/meson.build
+index 953f5c5..7ca4fb0 100644
+--- a/src/d3d12/meson.build
++++ b/src/d3d12/meson.build
+@@ -16,7 +16,6 @@ d3d12_src = [
+   'd3d12_resource_helper.cpp',
+   'd3d12_root_signature.cpp',
+   'd3d12_sampler.cpp',
+-  'd3d12_swapchain.cpp',
+   'd3d12_texture.cpp',
+   '../d3d10/d3d10_blob.cpp',
+ ]
+@@ -27,6 +26,7 @@ d3d12_link_depends = []
+ d3d12_deps = [ dxgi_dep, dxmt_dep, airconv_forward_dep, util_dep, winemetal_dep, dxbc_parser_dep ]
+ 
+ if dxmt_crossbuild
++  d3d12_src += ['d3d12_swapchain.cpp']
+   d3d12_lib = shared_library('d3d12', d3d12_src,
+     name_prefix         : '',
+     dependencies        : d3d12_deps,

@@ -69,7 +69,7 @@ class NativeDXMT(unittest.TestCase):
         self.assertEqual(list(src.iterdir()), [])
 
     def test_only_native_target_no_inherited_flags(self):
-        args = argparse.Namespace(python=self.work / 'python3', jobs=2)
+        args = argparse.Namespace(python=self.work / 'python3', jobs=2, d3d12=False)
         with patch.dict(os.environ, CC='wrong', LDFLAGS='-lwrong', PYTHONPATH='wrong'), \
                 patch.dict(dxmt.PREP, native=lambda _: None), patch.object(shutil, 'which', return_value='/bin/ninja'), \
                 patch.object(subprocess, 'run') as run:
@@ -86,6 +86,36 @@ class NativeDXMT(unittest.TestCase):
             self.assertEqual(env['MACOSX_DEPLOYMENT_TARGET'], '26.0')
             self.assertEqual(env['CC'], '/usr/bin/clang')
             self.assertFalse({'LDFLAGS', 'PYTHONPATH'} & env.keys())
+
+    def test_d3d12_requires_a_pinned_header_and_explicit_opt_in(self):
+        (self.work / 'include/native/directx').mkdir(parents=True)
+        header = self.work / 'x86_64-w64-mingw32/include/d3d12.h'
+        header.parent.mkdir(parents=True)
+        header.write_text('unexpected header')
+        with self.assertRaisesRegex(ValueError, 'pinned llvm-mingw'):
+            dxmt.stage_d3d12(self.work, self.work)
+        args = argparse.Namespace(python=self.work / 'python3', jobs=1, d3d12=True)
+        with patch.dict(dxmt.PREP, native=lambda _: None), patch.object(shutil, 'which', return_value='/bin/ninja'), \
+                patch.object(subprocess, 'run') as run:
+            dxmt.compile_native(args, self.work, self.work / 'llvm', [])
+        self.assertIn('-Denable_d3d12=true', run.call_args_list[0].args[0])
+        self.assertEqual([p.name for p in dxmt.patches(False)], list(dxmt.PATCHES))
+        self.assertEqual([p.name for p in dxmt.patches(True)], list(dxmt.PATCHES + dxmt.D3D12_PATCHES))
+
+    def test_d3d12_stages_native_queue_and_distinct_header(self):
+        local = dxmt.LOCAL
+        mingw = local.parent / 'pe-lab/llvm-mingw'
+        repo, headers = local / 'source', local / 'native/include/native/directx'
+        if not APPLE or not all(p.exists() for p in (mingw, repo, headers)):
+            self.skipTest('optional DXMT checkouts missing')
+        src = self.work / 'src'
+        exports = dxmt.sources(src, repo, headers, mingw)
+        self.assertTrue({'_D3D11CreateDevice', '_D3D12CreateDevice', '_D3D12SerializeRootSignature'} <= set(exports))
+        self.assertEqual(len(exports), 22)
+        include = src / 'include/native/directx'
+        self.assertEqual(dxmt.PREP['sha256'](include / 'dxmt_mingw_d3d12.h'), dxmt.D3D12_SHA)
+        self.assertIn('WIDL_EXPLICIT_AGGREGATE_RETURNS', (include / 'd3d12.h').read_text())
+        self.assertIn('MapShmLinearTexture2D', (src / 'src/d3d12/d3d12_texture.cpp').read_text())
 
     def test_reject_wrong_image_identity_external_dependency_or_export(self):
         macho = runpy.run_path(str(REPO / 'tests/test-fex-x64-images.py'))['macho']
