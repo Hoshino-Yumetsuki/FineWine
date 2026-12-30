@@ -1,0 +1,59 @@
+native D3D12: respect the 0081 compute minimum and return only supported, requested levels.
+
+Generated-by: LLM
+
+diff --git a/src/d3d12/d3d12.cpp b/src/d3d12/d3d12.cpp
+--- a/src/d3d12/d3d12.cpp
++++ b/src/d3d12/d3d12.cpp
+@@ -36,8 +36,14 @@
+   Com<IDXGIFactory> dxgi_factory = nullptr;
+   Com<IMTLDXGIAdapter> dxgi_adapter_mtl = nullptr;
+ 
+-  if (MinimumFeatureLevel < D3D_FEATURE_LEVEL_11_0)
+-    return E_INVALIDARG;
++  // Same compute-only minimum as FineWine 0081. This vintage of the
++  // portable d3dcommon.h predates D3D_FEATURE_LEVEL_1_0_CORE.
++  constexpr auto core = static_cast<D3D_FEATURE_LEVEL>(0x1000);
++  if (ppDevice)
++    *ppDevice = nullptr;
++  if (MinimumFeatureLevel != core && MinimumFeatureLevel != D3D_FEATURE_LEVEL_11_0 &&
++      MinimumFeatureLevel != D3D_FEATURE_LEVEL_11_1)
++    return MinimumFeatureLevel > D3D_FEATURE_LEVEL_11_1 ? DXGI_ERROR_UNSUPPORTED : E_INVALIDARG;
+ 
+   HRESULT hr;
+ 
+@@ -55,6 +61,8 @@
+     }
+   } else {
+     dxgi_adapter = com_cast<IDXGIAdapter>(pAdapter);
++    if (!dxgi_adapter)
++      return E_INVALIDARG;
+   }
+ 
+   if (FAILED(hr = dxgi_adapter->QueryInterface(IID_PPV_ARGS(&dxgi_adapter_mtl)))) {
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -244,12 +244,17 @@
+       if (DataSize != sizeof(D3D12_FEATURE_DATA_FEATURE_LEVELS))
+         return E_INVALIDARG;
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_FEATURE_LEVELS *>(pFeatureData);
+-      if (!out->NumFeatureLevels)
+-        return E_INVALIDARG;
++      if (!out->NumFeatureLevels || !out->pFeatureLevelsRequested)
++        return E_INVALIDARG;
++      // Only report a level in the requested set, not the device ceiling
++      // when that level was never requested.
+       D3D_FEATURE_LEVEL max_level = {};
+-      for (unsigned i = 0; i < out->NumFeatureLevels; i++)
+-        max_level = std::max(out->pFeatureLevelsRequested[i], max_level);
+-      out->MaxSupportedFeatureLevel = std::min(max_level, D3D_FEATURE_LEVEL_11_1);
++      for (unsigned i = 0; i < out->NumFeatureLevels; i++) {
++        auto level = out->pFeatureLevelsRequested[i];
++        if (level <= D3D_FEATURE_LEVEL_11_1)
++          max_level = std::max(level, max_level);
++      }
++      out->MaxSupportedFeatureLevel = max_level;
+       return S_OK;
+     }
+     case D3D12_FEATURE_FORMAT_INFO:  {

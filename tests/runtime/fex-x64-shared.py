@@ -57,7 +57,11 @@ BRIDGES = {
 # D3D12 presentation is checked separately by Smoke against native wsd
 # events. These existing programs exercise GPU work, not just DLL loading.
 D3D12 = {name: (('-ld3d12', '-ldxgi', '-ldxguid', '-luuid', '-ld3dcompiler_47'), rb'ok')
-         for name in ('d3d12-caps', 'd3d12-dxil-draw', 'd3d12-execute-indirect')}
+         for name in ('d3d12-caps', 'fex-x64-d3d12-levels', 'd3d12-dxil-draw', 'd3d12-execute-indirect',
+                      'd3d12-timestamps')}
+D3D12['d3d12-guards'] = (('-ld3d12', '-ldxgi', '-ldxguid', '-luuid'),
+                        rb'ok \([1-9]\d* monitor\(s\); node 1 refused with 0x[0-9a-f]+; '
+                        rb'1_0_CORE device; destruction callback ran once\)')
 
 
 def build(smoke, home, probes):
@@ -104,7 +108,8 @@ def exercise(smoke, home, probes):
     for name, (_, marker) in probes.items():
         # finish waits for the tree and checks both the CLI status and the
         # complete DWORD result. Only then may the next file use this prefix.
-        smoke.start(name, 'run-file', 'A', '--file', home / f'{name}.exe')
+        args = ('--many',) if name == 'd3d12-timestamps' else ()
+        smoke.start(name, 'run-file', 'A', '--file', home / f'{name}.exe', args=args)
         output = smoke.finish(name, 0)
         lines = output.rstrip(b'\r\n').splitlines()
         last = lines[-1] if lines else b''
@@ -121,6 +126,11 @@ def exercise(smoke, home, probes):
             for point in (b'draw, texture', b'draw, null', b'draw, constant', b'compute, int64'):
                 smoke.require(name, any(line.startswith(point + b' (') and line.endswith(b': ok') for line in lines),
                               f'no successful SM6.0 result for {point!r}')
+        if name == 'd3d12-timestamps':
+            samples = [int(m[1]) for line in lines if (m := re.fullmatch(rb'entry [0-9]+: (\d+)', line))]
+            smoke.require(name, b'created 40 of 40 timestamp heaps of 8192' in lines and
+                          b'timestamp frequency: 1000000000' in lines and len(samples) == 3 and
+                          0 < samples[0] < samples[1] < samples[2], 'missing or invalid native Metal GPU timestamps')
         print(f'[{name}] PASS', flush=True)
     return skipped
 
@@ -131,7 +141,8 @@ def main():
     parser.add_argument('--work', type=Path, required=True, help='new directory outside the runtime for logs')
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--bridges', action='store_true', help='also exercise network, WASAPI and patched DXMT RGB32')
-    group.add_argument('--only-d3d12', action='store_true', help='only capabilities, SM6.0 draw/compute and ExecuteIndirect')
+    group.add_argument('--only-d3d12', action='store_true',
+                       help='only D3D12 levels, SM6.0 draw/compute, indirect commands, timestamps and guards')
     group.add_argument('--only-bridges', action='store_true', help='exercise only those three platform probes')
     args = parser.parse_args()
     probes = BRIDGES if args.only_bridges else ({**PROBES, **BRIDGES} if args.bridges else PROBES)

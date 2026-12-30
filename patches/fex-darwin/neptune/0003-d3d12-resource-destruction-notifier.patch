@@ -1,0 +1,236 @@
+Neptune: keep ID3DDestructionNotifier on the guest D3D12 resource.
+
+Use the resource family's shared aux and actual COM lifetime, not a second
+wire object. The generated callback type is an int placeholder; function
+pointers and application data must never cross the transport. Dispatch the
+remaining callbacks in registration order outside the notifier lock on
+normal final guest destruction, not on every public Release to zero. Do not
+enter application code when the device forcibly drains leaked wrappers.
+
+Guest lifetime only: not a host COM release acknowledgement or GPU fence.
+Base: Zagrios/neptune 17da695fa814c14e78874fb47b1497ab1a9a43d1, after 0002.
+Regression: tests/runtime/d3d12-guards.c (destruction notifier section).
+
+Generated-by: LLM
+
+diff --git a/mesa/src/virtio/neptune/npt_overrides_d3d12_resource.c b/mesa/src/virtio/neptune/npt_overrides_d3d12_resource.c
+index 12c9b3166c4aad5e154020c767a1470082e4d25a..36827fedc286f0bc23b91efd0c7a5c775ff75732 100644
+--- a/mesa/src/virtio/neptune/npt_overrides_d3d12_resource.c
++++ b/mesa/src/virtio/neptune/npt_overrides_d3d12_resource.c
+@@ -24,6 +24,7 @@
+  */
+ 
+ #include <inttypes.h>
++#include <limits.h>
+ #include <stdatomic.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -35,6 +36,7 @@
+ #include "npt_overrides.h"
+ #include "npt_resource.h"
+ #include "npt_transport_defs.h"
++#include "util/list.h"
+ 
+ #include "neptune-protocol/npt_protocol_client_id3d12resource.h"
+ #include "neptune-protocol/npt_protocol_guest_id3d12resource.h"
+@@ -54,8 +56,29 @@ static const GUID *const resource12_tiers[] = {
+    &NPT_IID_ID3D12Resource2, NULL,
+ };
+ 
++/* The generated PFN_DESTRUCTION_CALLBACK is an int placeholder. A guest
++ * function and its context must stay in this process, never on the wire. */
++typedef void (NPT_STDMETHODCALLTYPE *res12_callback_fn)(void *);
++
++struct res12_callback {
++   struct list_head link;
++   res12_callback_fn fn;
++   void *data;
++   UINT id;
++};
++
++struct res12_notifier {
++   struct npt_com_head iface;
++   struct npt_com_base *resource; /* borrowed; every interface ref is a resource ref */
++   SRWLOCK lock;
++   struct list_head callbacks;
++   UINT next_id;
++   bool closing;
++};
++
+ struct npt_d3d12_resource_aux {
+    struct npt_d3d_map_ring map_ring;
++   struct res12_notifier notifier;
+ 
+    /* From GetDesc, fetched once on first Map.  dimension < 0 means
+     * unqueried.  The texture fields serve WriteToSubresource, which
+@@ -203,6 +226,99 @@ npt_d3d12_sync_maps_flush(struct npt_ring *queue_ring)
+    ReleaseSRWLockExclusive(&g_sync_map_lock);
+ }
+ 
++static HRESULT NPT_STDMETHODCALLTYPE
++notifier_QueryInterface(void *self, REFIID iid, void **out)
++{
++   struct npt_com_base *resource = ((struct res12_notifier *)self)->resource;
++   const struct npt_id3d12resource_client_vtbl *v = (const void *)resource->lpVtbl;
++   return v->QueryInterface(resource, iid, out);
++}
++
++static ULONG NPT_STDMETHODCALLTYPE
++notifier_AddRef(void *self)
++{
++   return npt_com_default_addref(((struct res12_notifier *)self)->resource);
++}
++
++static ULONG NPT_STDMETHODCALLTYPE
++notifier_Release(void *self)
++{
++   return npt_com_default_release(((struct res12_notifier *)self)->resource);
++}
++
++static HRESULT NPT_STDMETHODCALLTYPE
++notifier_Register(void *self, res12_callback_fn fn, void *data, UINT *id)
++{
++   struct res12_notifier *n = self;
++   if (!fn)
++      return NPT_E_INVALIDARG;
++   struct res12_callback *cb = malloc(sizeof(*cb));
++   if (!cb)
++      return NPT_E_OUTOFMEMORY;
++   cb->fn = fn;
++   cb->data = data;
++   AcquireSRWLockExclusive(&n->lock);
++   if (n->closing || n->next_id == UINT_MAX) {
++      ReleaseSRWLockExclusive(&n->lock);
++      free(cb);
++      return NPT_E_FAIL;
++   }
++   cb->id = ++n->next_id;
++   list_addtail(&cb->link, &n->callbacks);
++   if (id)
++      *id = cb->id;
++   ReleaseSRWLockExclusive(&n->lock);
++   return NPT_S_OK;
++}
++
++static HRESULT NPT_STDMETHODCALLTYPE
++notifier_Unregister(void *self, UINT id)
++{
++   struct res12_notifier *n = self;
++   AcquireSRWLockExclusive(&n->lock);
++   list_for_each_entry(struct res12_callback, cb, &n->callbacks, link) {
++      if (cb->id != id)
++         continue;
++      list_del(&cb->link);
++      ReleaseSRWLockExclusive(&n->lock);
++      free(cb);
++      return NPT_S_OK;
++   }
++   ReleaseSRWLockExclusive(&n->lock);
++   return NPT_E_INVALIDARG;
++}
++
++static const void *notifier_vtbl[] = {
++   (const void *)notifier_QueryInterface,
++   (const void *)notifier_AddRef,
++   (const void *)notifier_Release,
++   [NPT_VTBL_ID3DDestructionNotifier_RegisterDestructionCallback] = (const void *)notifier_Register,
++   [NPT_VTBL_ID3DDestructionNotifier_UnregisterDestructionCallback] = (const void *)notifier_Unregister,
++};
++
++static void
++notifier_finish(struct res12_notifier *n)
++{
++   /* Only the owning aux is destroyed, after public and private holds
++    * drain. A forced device shutdown can instead discard leaked objects:
++    * free their records without entering possibly unloaded application code. */
++   struct list_head pending;
++   AcquireSRWLockExclusive(&n->lock);
++   n->closing = true;
++   list_replace(&n->callbacks, &pending);
++   list_inithead(&n->callbacks);
++   ReleaseSRWLockExclusive(&n->lock);
++   if (list_is_empty(&pending))
++      return;
++   const bool notify = !npt_device_is_shutting_down(n->resource->base.device);
++   list_for_each_entry_safe(struct res12_callback, cb, &pending, link) {
++      list_del(&cb->link);
++      if (notify)
++         cb->fn(cb->data);
++      free(cb);
++   }
++}
++
+ static void npt_d3d12_resource_aux_destroy(void *aux_raw);
+ 
+ static void
+@@ -211,6 +327,13 @@ npt_d3d12_resource_aux_init(struct npt_com_base *com,
+ {
+    struct npt_d3d12_resource_aux *aux = com->aux;
+    npt_d3d_map_ring_init(&aux->map_ring, com);
++   aux->notifier.iface.lpVtbl = notifier_vtbl;
++   aux->notifier.iface.id = host_id;
++   aux->notifier.resource = com;
++   InitializeSRWLock(&aux->notifier.lock);
++   list_inithead(&aux->notifier.callbacks);
++   aux->notifier.next_id = 0;
++   aux->notifier.closing = false;
+    aux->width = 0;
+    aux->dimension = -1;
+    aux->map_count = 0;
+@@ -224,7 +347,7 @@ npt_d3d12_resource_aux_init(struct npt_com_base *com,
+    aux->flush_next = NULL;
+    aux->in_flush_list = false;
+    com->aux_destroy = npt_d3d12_resource_aux_destroy;
+-   (void)dev; (void)host_id;
++   (void)dev;
+ }
+ 
+ static void
+@@ -232,6 +355,7 @@ npt_d3d12_resource_aux_destroy(void *aux_raw)
+ {
+    struct npt_d3d12_resource_aux *aux = aux_raw;
+    sync_map_list_remove(aux);
++   notifier_finish(&aux->notifier);
+    npt_d3d_map_ring_fini(&aux->map_ring);
+    /* A persistently-mapped resource may die without a final Unmap (legal
+     * per D3D12); its window pins die with it. */
+@@ -258,6 +382,31 @@ res12_aux(void *self)
+    return npt_com_family_aux(self, npt_d3d12_resource_aux_destroy);
+ }
+ 
++static HRESULT NPT_STDMETHODCALLTYPE
++res12_QueryInterface_override(void *self, REFIID iid, void **out)
++{
++   if (!out)
++      return NPT_E_POINTER;
++   *out = NULL;
++   if (!self || !iid)
++      return NPT_E_POINTER;
++   if (npt_guid_equal(iid, &NPT_IID_ID3DDestructionNotifier)) {
++      struct npt_d3d12_resource_aux *aux = res12_aux(self);
++      if (!aux)
++         return NPT_E_OUTOFMEMORY;
++      notifier_AddRef(&aux->notifier);
++      *out = &aux->notifier;
++      return NPT_S_OK;
++   }
++   /* Preserve each version's generated QI chain and host capability checks. */
++   const void **v = ((struct npt_com_base *)self)->lpVtbl;
++   if (v == (const void **)&npt_id3d12resource2_default_vtbl_storage)
++      return npt_id3d12resource2_default_QueryInterface(self, iid, out);
++   if (v == (const void **)&npt_id3d12resource1_default_vtbl_storage)
++      return npt_id3d12resource1_default_QueryInterface(self, iid, out);
++   return npt_id3d12resource_default_QueryInterface(self, iid, out);
++}
++
+ bool
+ npt_d3d12_resource_bind_shmem_heap(void *resource_wrapper,
+                                    void *heap_wrapper,
+@@ -720,6 +869,7 @@ res12_ReadFromSubresource_override(void *self, void *pDstData,
+ void
+ npt_overrides_d3d12_resource_init(void)
+ {
++   NPT_REGISTER_OVERRIDE_D3D12_RESOURCE(QueryInterface, res12_QueryInterface_override);
+    NPT_REGISTER_OVERRIDE_D3D12_RESOURCE(Map, res12_Map_override);
+    NPT_REGISTER_OVERRIDE_D3D12_RESOURCE(Unmap, res12_Unmap_override);
+    NPT_REGISTER_OVERRIDE_D3D12_RESOURCE(GetDesc, res12_GetDesc_override);
