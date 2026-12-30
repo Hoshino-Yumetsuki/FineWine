@@ -69,16 +69,7 @@ OUT="$BUILD_DIR/finewine-runtime"
 DEPS="$BUILD_DIR/finewine-deps"
 BREW="$(command -v brew || echo /opt/homebrew/bin/brew)"
 
-# ARM-series patches that the runtime leaves out. The first two can't go into an ARM64X build:
-# in ARM64EC code __x86_64__ is defined but x86 assembly does not assemble, and both add an x86
-# `int3` stub to kernel32. The third is in Wine since 12.0-rc1 (48d67d33: NtDelayExecution's
-# relative waits are a monotonic nanosleep); the series keeps it for the CrossOver ARM path
-# (scripts/build-wine-arm.sh), which is still on Wine 11.21.
-SKIP_ARM_PATCHES="
-0009-HACK-kernel32-Spoof-GetProcAddress-of-KiUserApcDispa.patch
-0010-HACK-kernel32-Lock-GetProcAddress-hack-to-when-neede.patch
-0011-ntdll-Implement-NtDelayExecution-relative-wait-using.patch
-"
+. "$REPO/scripts/lib/wine-series.sh"
 
 log(){ printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 die(){ echo "ERROR: $*" >&2; exit 1; }
@@ -118,32 +109,6 @@ cmd_fetch(){
   echo "source: $SRC ($(cat "$SRC/VERSION"), $(git -C "$SRC" rev-parse --short HEAD 2>/dev/null || echo 'not a git tree'))"
 }
 
-patch_series(){
-  local P="$REPO/patches/ARM" f
-  for f in $(ls "$P"/stage2-dwproton/misc/*.patch | sort) \
-           $(ls "$P"/stage2-dwproton/ace-core/*.patch | sort) \
-           $(ls "$P"/stage1-macos/*.patch | sort); do
-    case "$SKIP_ARM_PATCHES" in *"$(basename "$f")"*) continue ;; esac
-    echo "$f"
-  done
-  ls "$REPO"/patches/runtime/*.patch 2>/dev/null | sort || true
-}
-
-# Wine's own logo, the wine glass (user32's IDI_WINLOGO, which Wine's dialogs, windows without
-# an icon of their own and the Dock show), and winecfg's icon become FineWine's icon: Wine's own
-# windows are FineWine's to the user (doc 55). Made from the app's icon exports, dark as the
-# app's; with no exports (or no swift), Wine's logo stays.
-place_finewine_icon(){
-  local exports="$REPO/finewine-app/Resources/FW_Icon/Icon Exports" ico="$BUILD_DIR/finewine-logo.ico"
-  if [ ! -s "$ico" ] || [ "$REPO/finewine-app/scripts/make-ico.swift" -nt "$ico" ]; then
-    [ -d "$exports" ] && swift "$REPO/finewine-app/scripts/make-ico.swift" "$exports" Dark "$ico.tmp" >/dev/null 2>&1 &&
-      mv "$ico.tmp" "$ico" || { rm -f "$ico.tmp"; echo "  ! no FineWine icon made; Wine's logo stays" >&2; return 0; }
-  fi
-  cp "$ico" "$SRC/dlls/user32/resources/oic_winlogo.ico"
-  cp "$ico" "$SRC/programs/winecfg/winecfg.ico"
-  echo "Wine's logo is FineWine's icon"
-}
-
 cmd_apply(){
   log "Applying patches"
   [ -d "$SRC" ] || die "run 'fetch' first"
@@ -153,10 +118,8 @@ cmd_apply(){
     git -C "$SRC" apply "$f" || die "patch failed: $f"
     n=$((n+1))
   done < <(patch_series)
-  # The server protocol changed (MSync adds a reply field): regenerate the files derived from it.
-  ( cd "$SRC" && perl tools/make_requests )
+  finish_wine_sources
   echo "applied $n patches"
-  place_finewine_icon
   # The bridge to the Mac's Steam is two more modules in the Wine tree (see
   # scripts/build-steam-bridge.sh). They go in before configure, which lists what is built.
   if [ "${STEAM_BRIDGE:-1}" != 0 ]; then
