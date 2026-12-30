@@ -150,9 +150,8 @@ def batch(case):
     return ('\r\n'.join(lines) + '\r\n').encode('ascii')
 
 
-def stage(root, clone, case, files):
-    # Clone on APFS, never hard-link or edit the installed runtime. One case
-    # per clone so even the read-only guest fixture binding is case-specific.
+def clone_runtime(root, clone):
+    # Clone on APFS, never hard-link or edit the installed runtime.
     subprocess.run(['/bin/cp', '-cR', root, clone], check=True, timeout=90)
     probes = clone / 'probes'
     manifest = clone / 'runtime.json'
@@ -163,9 +162,15 @@ def stage(root, clone, case, files):
     manifest.write_text(json.dumps(meta) + '\n')
     session = probes / 'wine-session.sh'
     regular(session)
+    return session
+
+
+def stage(root, clone, case, files):
+    # One clone per case so the read-only guest fixture binding is case-specific.
+    session = clone_runtime(root, clone)
     session.write_text(SESSION)
     session.chmod(0o700)
-    folder = probes / 'fixtures'
+    folder = session.parent / 'fixtures'
     folder.mkdir()
     (folder / DRIVERS).mkdir(parents=True)
     if case in NOTIFY:

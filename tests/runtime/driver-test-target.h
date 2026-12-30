@@ -81,7 +81,8 @@ static BOOL driver_test_runtime(void)
     const char *version;
 
     if (!driver_test_module(GetModuleHandleW(NULL), &info) || !driver_test_module(ntdll, &info) ||
-        !driver_test_module(kernel, &info)) return FALSE;
+        !driver_test_module(kernel, &info) || !driver_test_module(GetModuleHandleW(L"kernelbase.dll"), &info))
+        return FALSE;
     get_version = (void *)GetProcAddress(ntdll, "wine_get_version");
     if (!get_version || !(version = get_version()) || strncmp(version, "12.", 3) ||
         version[3] < '0' || version[3] > '9') return FALSE;

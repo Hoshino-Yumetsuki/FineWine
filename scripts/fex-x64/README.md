@@ -225,6 +225,25 @@ Display changes the same disposable prefix repeatedly and compares the actual
 Windows mode, work area, DPI and refresh rate with Cocoa's primary screen.
 
 
+### Service dispatcher startup
+
+`python3 -IB tests/runtime/fex-x64-scm.py "$RT" --work "$(mktemp -d)/scm"`
+uses an APFS clone and two disposable prefixes. An AMD64 controller creates
+its own demand-start service, observes the live service process, checks its
+machine type and SCM-reported PID, and stops and deletes the service. The
+12-second dispatcher delay deliberately exceeds the old Wine deadline. In
+parallel the second prefix has a two-second limit; it must still time out.
+The early-exit cases require a real, nonzero process exit, not just SCM 1053.
+
+The Darwin FEX build allows 30 seconds for the initial dispatcher connection.
+Its other service control operations keep their 10-second default. A finite,
+positive `ServicesPipeTimeout` in the prefix's Windows Control key overrides
+both (DWORD milliseconds or legacy decimal string). No registry value is
+created by default. Use `-all,+timestamp,+pid,trace+serviceapi,trace+scmstart`
+to distinguish dispatcher timeout, early process exit and later command
+failure without emitting names or command lines. A connected dispatcher is
+not proof that a service is running, nor that a driver has initialized.
+
 ### Cross-host driver and KMDF tests
 
 Pass `--driver-fixtures` to `build.py` to keep the AMD64 test binaries in
