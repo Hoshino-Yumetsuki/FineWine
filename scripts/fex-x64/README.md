@@ -216,7 +216,9 @@ device identity, rotation, resize, waitable handles and native presentation
 on both windows. `--only-d3d12` runs capability, DXIL and indirect-command
 checks. Inspect the DXIL output for skipped tests above the reported shader
 model; a passing run requires actual SM6.0 texture, null, constant and
-64-bit compute results. It also tests sparse feature-level lists and actual
+64-bit compute results. It also tests sparse feature-level lists, `OPTIONS9`
+capability reporting and invalid structure sizes. SM6.0 integer arithmetic
+does not imply 64-bit typed or group-shared atomics. The timestamp test checks
 GPU timestamps at indices 4095, 4097 and 8191 across 40 simultaneous heaps.
 The guards probe also checks a compute-minimum device, monitor and node
 enumeration, and destruction callback registration, cancellation and firing

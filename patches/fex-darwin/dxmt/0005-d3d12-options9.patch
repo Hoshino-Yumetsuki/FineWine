@@ -1,0 +1,35 @@
+DXMT (FineWine Darwin build): answer the D3D12 OPTIONS9 capability query.
+
+The SM6.0 backend implements 64-bit arithmetic, not typed or group-shared
+64-bit atomics. Report the distinction and the lack of mesh and wave MMA
+support. Do not promote any feature level or shader model. Keep the exact
+structure-size check and reject an invalid output buffer.
+
+Test: tests/runtime/fex-x64-d3d12-levels.c, through the signed native library.
+
+Generated-by: LLM
+
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -380,6 +380,20 @@
+       auto *out = reinterpret_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS7 *>(pFeatureData);
+       out->MeshShaderTier = D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+       out->SamplerFeedbackTier = D3D12_SAMPLER_FEEDBACK_TIER_NOT_SUPPORTED;
++      return S_OK;
++    }
++    case D3D12_FEATURE_D3D12_OPTIONS9: {
++      if (!pFeatureData || DataSize != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS9))
++        return E_INVALIDARG;
++      // SM 6.0 integer arithmetic is not SM 6.6 atomic support. This
++      // backend also lacks mesh shaders and wave matrix instructions.
++      auto *out = static_cast<D3D12_FEATURE_DATA_D3D12_OPTIONS9 *>(pFeatureData);
++      out->MeshShaderPipelineStatsSupported = FALSE;
++      out->MeshShaderSupportsFullRangeRenderTargetArrayIndex = FALSE;
++      out->AtomicInt64OnTypedResourceSupported = FALSE;
++      out->AtomicInt64OnGroupSharedSupported = FALSE;
++      out->DerivativesInMeshAndAmplificationShadersSupported = FALSE;
++      out->WaveMMATier = D3D12_WAVE_MMA_TIER_NOT_SUPPORTED;
+       return S_OK;
+     }
+     case D3D12_FEATURE_SHADER_CACHE: {

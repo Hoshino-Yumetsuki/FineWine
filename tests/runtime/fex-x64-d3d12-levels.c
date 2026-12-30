@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <stdio.h>
+#include <string.h>
 
 static int check_list(ID3D12Device *device, const D3D_FEATURE_LEVEL *levels, UINT count, D3D_FEATURE_LEVEL expected)
 {
@@ -13,6 +14,23 @@ static int check_list(ID3D12Device *device, const D3D_FEATURE_LEVEL *levels, UIN
     HRESULT hr = ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_FEATURE_LEVELS, &data, sizeof(data));
     printf("levels: %u requested, expected %#x, got %#x, hr %#lx\n", count, expected, data.MaxSupportedFeatureLevel, hr);
     return hr != S_OK || data.MaxSupportedFeatureLevel != expected;
+}
+
+static int check_options9(ID3D12Device *device)
+{
+    D3D12_FEATURE_DATA_D3D12_OPTIONS9 data;
+    HRESULT hr;
+
+    memset(&data, 0xa5, sizeof(data));
+    hr = ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS9, &data, sizeof(data));
+    printf("options9: hr %#lx\n", hr);
+    if (hr != S_OK || data.MeshShaderPipelineStatsSupported || data.MeshShaderSupportsFullRangeRenderTargetArrayIndex ||
+        data.AtomicInt64OnTypedResourceSupported || data.AtomicInt64OnGroupSharedSupported ||
+        data.DerivativesInMeshAndAmplificationShadersSupported || data.WaveMMATier != D3D12_WAVE_MMA_TIER_NOT_SUPPORTED)
+        return 1;
+    hr = ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS9, &data, sizeof(data) - 1);
+    printf("options9 short buffer: hr %#lx\n", hr);
+    return hr != E_INVALIDARG;
 }
 
 int main(void)
@@ -32,6 +50,7 @@ int main(void)
     failed = check_list(device, levels, 4, D3D_FEATURE_LEVEL_11_1);
     failed |= check_list(device, levels, 3, D3D_FEATURE_LEVEL_11_0);
     failed |= check_list(device, levels, 2, 0);
+    failed |= check_options9(device);
     ID3D12Device_Release(device);
 
     hr = D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device, (void **)&other);
