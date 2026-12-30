@@ -1532,6 +1532,14 @@
 "runner.err_usage" = "%1$@가 FineWine의 요청을 수락하지 않았습니다: %2$@";
 "runner.err_vm" = "가상 머신 “%1$@”에서 실행하지 못했습니다: %2$@";
 "runner.err_wine_only" = "“%1$@”는 Wine이 아니라 %2$@로 실행하므로 이 Wine 단계는 적용되지 않습니다.";
+"runner.fex.target_label" = "실행 환경";
+"runner.fex.target_help" = "FEX가 이 Mac에서 이 프리픽스의 x64 프로그램을 실행합니다. 파일과 설정은 프리픽스별로 따로 저장됩니다.";
+"runner.fex.target_loading" = "FEX 실행 환경을 불러오는 중…";
+"runner.fex.targets_err" = "FEX 실행 환경을 불러올 수 없습니다";
+"runner.fex.programs_button" = "FEX 프로그램 추가…";
+"runner.fex.programs_loading" = "FEX 프로그램 목록을 불러오는 중…";
+"runner.fex.programs_err" = "FEX 프로그램 목록을 불러올 수 없습니다";
+"runner.fex.fast_x87_desc" = "x87 부동 소수점 연산에 80비트 대신 64비트 정밀도를 사용합니다. 속도가 빨라질 수 있지만 드물게 화면 표시 오류가 생길 수 있습니다.";
 "runner.pill" = "러너";
 "runner.programs_add" = "추가";
 "runner.programs_button" = "가상 머신에서 프로그램 추가…";

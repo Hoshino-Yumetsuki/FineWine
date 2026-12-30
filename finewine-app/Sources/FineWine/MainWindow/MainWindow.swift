@@ -483,8 +483,9 @@ struct NewPrefixSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
     @State private var runtimeID: String?
-    /// For a runner runtime: the VM the new prefix's programs run in.
+    /// For a runner runtime: the target the new prefix's programs run in.
     @State private var runnerTarget: String?
+    private var presentation = RunnerPresentation()
     /// The profile chosen ("" for FineWine's defaults).
     @State private var profileID: String
 
@@ -598,7 +599,8 @@ struct NewPrefixSheet: View {
                     }
                     if let runtime, runtime.isRunner {
                         Divider()
-                        RunnerTargetPicker(runtime: runtime, selection: $runnerTarget)
+                        RunnerTargetPicker(runtime: runtime, fex: presentation.usesFEX(runtime), selection: $runnerTarget)
+                            .task(id: runtime) { await presentation.load(runtime) }
                     }
                 }
             }

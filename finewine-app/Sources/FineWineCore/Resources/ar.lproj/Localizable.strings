@@ -1533,6 +1533,14 @@
 "runner.err_usage" = "لم يقبل %1$@ ما طلبه FineWine: %2$@";
 "runner.err_vm" = "تعذّر على الآلة الافتراضية «%1$@» تشغيله: %2$@";
 "runner.err_wine_only" = "يشغّل «%1$@» برامجه عبر %2$@ وليس Wine، لذا لا تنطبق خطوة Wine هذه عليه.";
+"runner.fex.target_label" = "بيئة التنفيذ";
+"runner.fex.target_help" = "يشغّل FEX برامج x64 الخاصة بهذه الحاوية على جهاز Mac هذا. تحتفظ كل حاوية بملفاتها وإعداداتها بشكل منفصل.";
+"runner.fex.target_loading" = "جارٍ تحميل بيئات تنفيذ FEX…";
+"runner.fex.targets_err" = "تعذّر تحميل بيئات تنفيذ FEX";
+"runner.fex.programs_button" = "إضافة برامج FEX…";
+"runner.fex.programs_loading" = "جارٍ تحميل قائمة برامج FEX…";
+"runner.fex.programs_err" = "تعذّر عرض قائمة برامج FEX";
+"runner.fex.fast_x87_desc" = "استخدام دقة 64 بت بدلًا من 80 بت في حسابات x87. قد يزيد ذلك السرعة، لكنه قد يسبب أخطاء نادرة في عرض الرسومات.";
 "runner.pill" = "مشغّل";
 "runner.programs_add" = "إضافة";
 "runner.programs_button" = "إضافة برامج من الآلة الافتراضية…";

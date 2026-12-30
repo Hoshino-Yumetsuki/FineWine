@@ -1,7 +1,7 @@
 import AppKit
 import FineWineCore
 
-/// The "Add Programs from the VM" sheet, for one prefix on a runner.
+/// The runner's program picker for one prefix.
 struct RunnerProgramsRequest: Identifiable {
     let id: UUID
 }
@@ -13,7 +13,7 @@ private final class RunnerLaunchStatus: @unchecked Sendable {
     var token: UUID?
 }
 
-/// Prefixes on a runner runtime (a Seemless VM; runner contract §2A).
+/// Prefixes on a runner runtime (runner contract §2A).
 extension AppModel {
     /// Whether the prefix runs its programs through a runner, from the runtimes already listed.
     func isOnRunner(_ prefix: Prefix) -> Bool {
@@ -28,16 +28,19 @@ extension AppModel {
     /// What a run command on a runner says while it runs: the loading window while the VM gets
     /// ready (§2A.12: only for a `vm:` line other than `ready`; closed at `ready` or the end),
     /// and an alert when the runner could not run it.
-    func runnerEvents(starting name: String) -> @Sendable (RunnerEvent) -> Void {
+    func runnerEvents(starting name: String, in prefix: Prefix) -> @Sendable (RunnerEvent) -> Void {
         let status = RunnerLaunchStatus()
-        let title = tr("runner.starting_title", name)
+        let runtime = runtime(for: prefix)
         let alertTitle = tr("dialog.err_prog_start", name)
         return { event in
             Task { @MainActor in
                 switch event {
                 case .progress(let progress):
                     switch status.window.take(progress) {
-                    case .show(let message): status.token = StatusSplash.shared.show(title: title, message: message)
+                    case .show(let message):
+                        let title = runtime?.isFEXDarwinRunner == true
+                            ? tr("splash.starting_program", name) : tr("runner.starting_title", name)
+                        status.token = StatusSplash.shared.show(title: title, message: message)
                     case .update(let message): StatusSplash.shared.update(status.token, message: message)
                     case .close: StatusSplash.shared.hide(status.token)
                     case .none: break
@@ -79,6 +82,9 @@ extension AppModel {
             let result = try service.addRunnerPrograms(programs, to: self.prefix(prefix.id) ?? prefix)
             replace(result.prefix)
             iconRevision += 1
-        } catch { show(error, title: tr("runner.programs_err")) }
+        } catch {
+            let fex = runtime(for: prefix)?.isFEXDarwinRunner == true
+            show(error, title: fex ? tr("dialog.err_prog_add") : tr("runner.programs_err"))
+        }
     }
 }

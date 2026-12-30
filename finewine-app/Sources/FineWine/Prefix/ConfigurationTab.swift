@@ -62,10 +62,18 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
     }
 
     /// Whether the search text is in its title or in one of its settings' texts.
-    func matches(_ search: String) -> Bool {
+    func matches(_ search: String, fex: Bool = false) -> Bool {
         let needle = search.trimmingCharacters(in: .whitespaces)
         if needle.isEmpty || title.localizedCaseInsensitiveContains(needle) { return true }
-        return keys.contains { tr($0).localizedCaseInsensitiveContains(needle) }
+        var visibleKeys = keys
+        if fex && self == .general {
+            visibleKeys += ["runner.fex.target_label", "runner.fex.target_help", "runner.fex.programs_button"]
+        } else if fex && self == .performance {
+            visibleKeys.removeAll { $0 == "config.fast_x87_desc" }
+            visibleKeys += ["runner.fex.fast_x87_desc", "config.check_code_title", "config.check_code_desc",
+                            "config.single_blocks_title", "config.single_blocks_desc"]
+        }
+        return visibleKeys.contains { tr($0).localizedCaseInsensitiveContains(needle) }
     }
 }
 
@@ -82,6 +90,7 @@ struct ConfigurationTab: View {
     @State private var showingWinetricks = false
     @State private var draft: PrefixSettings
     @State private var runtimeID: String?
+    private var presentation = RunnerPresentation()
     /// The profile the prefix uses once applied (`PrefixMetadata.profileID`).
     @State private var profileID: String?
     @State private var desktopEnabled: Bool
@@ -129,7 +138,8 @@ struct ConfigurationTab: View {
         return l10n.tr("config.runtime_limited", runtime.name)
     }
 
-    private var categories: [ConfigCategory] { ConfigCategory.allCases.filter { $0.matches(search) } }
+    private var fex: Bool { presentation.usesFEX(selectedRuntime) }
+    private var categories: [ConfigCategory] { ConfigCategory.allCases.filter { $0.matches(search, fex: fex) } }
 
     var body: some View {
         let problems = edited.validationProblems()
@@ -162,8 +172,9 @@ struct ConfigurationTab: View {
                 }
             }
         }
-        // The search moves to the first category with a match when the shown one has none.
-        .onChange(of: search) {
+        .task(id: selectedRuntime) { await presentation.load(selectedRuntime) }
+        // A new hello can change which settings match an existing search.
+        .onChange(of: categories) {
             if !categories.contains(category), let first = categories.first { category = first }
         }
         // The bar at the top scrolls away with the settings, and a change made further down
@@ -315,15 +326,16 @@ struct ConfigurationTab: View {
                     }
                     .labelsHidden().fixedSize()
                 }
-                // A prefix on a runner: the VM its programs run in, stored at once.
+                // The runner target is stored immediately, independently of the draft.
                 if let runtime = selectedRuntime, runtime.isRunner, runtimeID == startingRuntimeID {
                     Divider()
-                    RunnerTargetPicker(runtime: runtime, selection: Binding(
+                    RunnerTargetPicker(runtime: runtime, fex: fex, selection: Binding(
                         get: { (model.prefix(prefix.id) ?? prefix).metadata.runnerTarget },
                         set: { model.setRunnerTarget($0, for: model.prefix(prefix.id) ?? prefix) }))
                     Divider()
-                    Row(label: l10n.tr("runner.programs_button")) {
-                        Button(l10n.tr("runner.programs_button")) {
+                    let addPrograms = fex ? l10n.tr("runner.fex.programs_button") : l10n.tr("runner.programs_button")
+                    Row(label: addPrograms) {
+                        Button(addPrograms) {
                             model.runnerProgramsRequest = RunnerProgramsRequest(id: prefix.id)
                         }
                         .fwButton()
@@ -568,7 +580,7 @@ struct ConfigurationTab: View {
             if category == .performance {
             PerformanceReportingCard(prefix: prefix, settings: edited)
 
-            Card(title: l10n.tr("config.perf_card"), symbol: "speedometer", footnote: syncNote) {
+            Card(title: l10n.tr("config.perf_card"), symbol: "speedometer", footnote: fex ? nil : syncNote) {
                 Row(label: l10n.tr("config.sync_label"), detail: l10n.tr("config.sync_detail")) {
                     Picker(l10n.tr("config.sync_label"), selection: $draft.syncMode) {
                         ForEach(SyncMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
@@ -589,29 +601,28 @@ struct ConfigurationTab: View {
                 }
                 .disabled(lacks(.zeroPages))
                 Divider()
-                Toggle(isOn: $draft.compactBlockRecords) {
-                    Text(l10n.tr("config.compact_records_title"))
-                    Text(l10n.tr("config.compact_records_desc"))
+                Group {
+                    Toggle(isOn: $draft.compactBlockRecords) {
+                        Text(l10n.tr("config.compact_records_title"))
+                        Text(l10n.tr("config.compact_records_desc"))
+                    }
+                    Divider()
+                    Toggle(isOn: $draft.fastX87) {
+                        Text(l10n.tr("config.fast_x87_title"))
+                        Text(fex ? l10n.tr("runner.fex.fast_x87_desc") : l10n.tr("config.fast_x87_desc"))
+                    }
+                    Divider()
+                    Toggle(isOn: $draft.checkRewrittenCode) {
+                        Text(l10n.tr("config.check_code_title"))
+                        Text(l10n.tr("config.check_code_desc"))
+                    }
+                    Divider()
+                    Toggle(isOn: $draft.translateSingleBlocks) {
+                        Text(l10n.tr("config.single_blocks_title"))
+                        Text(l10n.tr("config.single_blocks_desc"))
+                    }
                 }
-                .disabled(lacks(.emulator))
-                Divider()
-                Toggle(isOn: $draft.fastX87) {
-                    Text(l10n.tr("config.fast_x87_title"))
-                    Text(l10n.tr("config.fast_x87_desc"))
-                }
-                .disabled(lacks(.emulator))
-                Divider()
-                Toggle(isOn: $draft.checkRewrittenCode) {
-                    Text(l10n.tr("config.check_code_title"))
-                    Text(l10n.tr("config.check_code_desc"))
-                }
-                .disabled(lacks(.emulator))
-                Divider()
-                Toggle(isOn: $draft.translateSingleBlocks) {
-                    Text(l10n.tr("config.single_blocks_title"))
-                    Text(l10n.tr("config.single_blocks_desc"))
-                }
-                .disabled(lacks(.emulator))
+                .disabled(!fex && lacks(.emulator))
                 Divider()
                 Toggle(isOn: $draft.matchAudioDevicePeriod) {
                     Text(l10n.tr("config.audio_period_title"))

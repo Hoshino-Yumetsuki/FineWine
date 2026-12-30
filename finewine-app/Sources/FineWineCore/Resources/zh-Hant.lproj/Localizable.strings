@@ -1548,6 +1548,14 @@
 "runner.err_usage" = "%1$@ 未接受 FineWine 的請求：%2$@";
 "runner.err_vm" = "虛擬機器「%1$@」無法執行它：%2$@";
 "runner.err_wine_only" = "「%1$@」使用 %2$@ 而非 Wine 執行程式，因此此 Wine 步驟不適用。";
+"runner.fex.target_label" = "執行環境";
+"runner.fex.target_help" = "FEX 在這台 Mac 上執行此容器的 x64 程式。每個容器的檔案和設定各自獨立。";
+"runner.fex.target_loading" = "正在載入 FEX 執行環境…";
+"runner.fex.targets_err" = "無法載入 FEX 執行環境";
+"runner.fex.programs_button" = "加入 FEX 程式…";
+"runner.fex.programs_loading" = "正在載入 FEX 程式清單…";
+"runner.fex.programs_err" = "無法列出 FEX 程式";
+"runner.fex.fast_x87_desc" = "將 x87 浮點運算的精度從 80 位元降至 64 位元。速度可能更快，但偶爾會出現畫面錯誤。";
 "runner.pill" = "執行器";
 "runner.programs_add" = "加入";
 "runner.programs_button" = "從虛擬機器加入程式…";

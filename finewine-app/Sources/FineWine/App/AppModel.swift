@@ -25,7 +25,7 @@ final class AppModel: ObservableObject {
     /// The UUIDs of the drives among them that are plugged in now.
     @Published var connectedDrives: Set<String> = []
     @Published var runtimes: [WineRuntime] = []
-    /// The "Add Programs from the VM" sheet, when it is open (a prefix on a runner).
+    /// The program picker for a prefix on a runner, when it is open.
     @Published var runnerProgramsRequest: RunnerProgramsRequest?
     /// The user's profiles: saved sets of settings (`SettingsProfile`).
     @Published var profiles: [SettingsProfile] = []
@@ -1252,13 +1252,13 @@ final class AppModel: ObservableObject {
         let prefixID = prefix.id
         // The icon of the program's shortcut app, when it has one: that is the program's own.
         let icon = program.shortcutPath.flatMap { FileManager.default.fileExists(atPath: $0) ? NSWorkspace.shared.icon(forFile: $0) : nil }
-        // On a runner the program's window is in the VM, not a Wine window: the runner's own
-        // loading window (`runnerEvents`) is shown while the VM gets ready.
+        // A runner reports its own startup progress through `runnerEvents`.
         let onRunner = isOnRunner(prefix)
         let status = onRunner ? nil : startingStatus(program.name, icon: icon, in: prefix)
         do {
             let pid = try service.launch(program, in: prefix, memoryTrace: memoryTrace, commandLog: commandLog,
-                                         runnerEvents: onRunner ? runnerEvents(starting: program.name) : nil, onExit: exitHandler(prefixID: prefix.id, pidBox: box) { code in
+                                         runnerEvents: onRunner ? runnerEvents(starting: program.name, in: prefix) : nil,
+                                         onExit: exitHandler(prefixID: prefix.id, pidBox: box) { code in
                 StatusSplash.shared.hide(status)
                 AppModel.shared.adoptNewPrograms(in: prefixID)
                 if program.isCommand, !onRunner, code != 0 {
@@ -1304,7 +1304,8 @@ final class AppModel: ObservableObject {
         let status = onRunner ? nil : startingStatus(tool.displayName, in: prefix)
         do {
             let pid = try service.launch(tool: tool, in: prefix,
-                                         runnerEvents: onRunner ? runnerEvents(starting: tool.displayName) : nil, onExit: exitHandler(prefixID: prefix.id, pidBox: box) { _ in
+                                         runnerEvents: onRunner ? runnerEvents(starting: tool.displayName, in: prefix) : nil,
+                                         onExit: exitHandler(prefixID: prefix.id, pidBox: box) { _ in
                 StatusSplash.shared.hide(status)
             })
             box.pid = pid
@@ -1337,7 +1338,8 @@ final class AppModel: ObservableObject {
         let status = onRunner ? nil : startingStatus(url.deletingPathExtension().lastPathComponent, in: prefix)
         do {
             let pid = try service.launch(executable: url, in: prefix,
-                                         runnerEvents: onRunner ? runnerEvents(starting: url.lastPathComponent) : nil, onExit: exitHandler(prefixID: prefixID, pidBox: box) { _ in
+                                         runnerEvents: onRunner ? runnerEvents(starting: url.lastPathComponent, in: prefix) : nil,
+                                         onExit: exitHandler(prefixID: prefixID, pidBox: box) { _ in
                 StatusSplash.shared.hide(status)
                 AppModel.shared.adoptNewPrograms(in: prefixID)
             })

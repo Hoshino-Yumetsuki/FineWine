@@ -1532,6 +1532,14 @@
 "runner.err_usage" = "%1$@ が FineWine からの要求を受け付けませんでした：%2$@";
 "runner.err_vm" = "仮想マシン「%1$@」で実行できませんでした：%2$@";
 "runner.err_wine_only" = "「%1$@」は Wine ではなく %2$@ で実行するため、この Wine 操作は適用されません。";
+"runner.fex.target_label" = "実行環境";
+"runner.fex.target_help" = "FEX はこの Mac 上で、このプレフィックスの x64 アプリを実行します。ファイルと設定はプレフィックスごとに保存されます。";
+"runner.fex.target_loading" = "FEX の実行環境を読み込み中…";
+"runner.fex.targets_err" = "FEX の実行環境を読み込めませんでした";
+"runner.fex.programs_button" = "FEX アプリを追加…";
+"runner.fex.programs_loading" = "FEX アプリの一覧を読み込み中…";
+"runner.fex.programs_err" = "FEX アプリの一覧を取得できませんでした";
+"runner.fex.fast_x87_desc" = "x87 の浮動小数点演算に 80 ビットではなく 64 ビットの精度を使います。高速化する場合がありますが、まれに描画が乱れることがあります。";
 "runner.pill" = "ランナー";
 "runner.programs_add" = "追加";
 "runner.programs_button" = "仮想マシンからアプリを追加…";

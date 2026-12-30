@@ -589,6 +589,14 @@
 "runner.vm.restarting" = "Windows no inició. Reiniciando %@…";
 "runner.vm.updating_tools" = "Actualizando las Seemless Tools a %@…";
 "runner.vm.ready" = "Windows está listo.";
+"runner.fex.target_label" = "Entorno de ejecución";
+"runner.fex.target_help" = "FEX ejecuta los programas x64 de este prefijo en este Mac. Cada prefijo conserva sus propios archivos y ajustes.";
+"runner.fex.target_loading" = "Cargando entornos de FEX…";
+"runner.fex.targets_err" = "No se pudieron cargar los entornos de FEX";
+"runner.fex.programs_button" = "Agregar programas de FEX…";
+"runner.fex.programs_loading" = "Cargando programas de FEX…";
+"runner.fex.programs_err" = "No se pudieron listar los programas de FEX";
+"runner.fex.fast_x87_desc" = "Usa una precisión de 64 bits en lugar de 80 para los cálculos x87. Puede ser más rápido, pero ocasionalmente pueden aparecer errores gráficos.";
 "runner.pill" = "Runner";
 "runner.target_label" = "Máquina virtual";
 "runner.target_none" = "Elegir…";
