@@ -65,7 +65,12 @@ FineWine's runtime and app need macOS 26 or later (`MACOS_MIN="26.0"` in `build-
 
 ### Optional KMDF build and client check
 
-`build-finewine-kmdf.sh` uses local Git checkouts of [Microsoft WDF](https://github.com/microsoft/Windows-Driver-Frameworks) and the MIT [TUR WDF support files](https://github.com/giorgiogiudice/TUR/tree/74a365c6410337aff7da4310439b94624e09af27/third-party/wdf) at the commits in `finewine-sources.lock`. It does not download, register or package a driver. Put Clang, `lld-link`, `llvm-dlltool`, `llvm-nm` and `llvm-readobj` on `PATH`. Both builds use a MinGW-w64 14 x86_64 sysroot for DDK headers and import names; the ARM64 build generates its own native import libraries.
+FineWine does not ship KMDF. Use trusted local checkouts of [Microsoft WDF](https://github.com/microsoft/Windows-Driver-Frameworks) and [TUR](https://github.com/giorgiogiudice/TUR/tree/74a365c6410337aff7da4310439b94624e09af27/third-party/wdf) at the commits in `finewine-sources.lock`.
+The [builder](build-finewine-kmdf.sh) reads committed files and does not install or load a driver.
+Put Clang, `lld-link`, `llvm-dlltool`, `llvm-nm` and `llvm-readobj` on `PATH`. Both targets use a MinGW-w64 14 x86_64 sysroot.
+
+Set `RT` to the standalone runtime (`0230` or later), `SRC` to its patched Wine tree and `OBJ` to its build directory. Use absolute paths.
+`KMDF_ARCH` defaults to `amd64`. Match the provider to the **driver**, not the application. AMD64 needs FEX and an x64 MinGW compiler (`X64_CC`).
 
 ```sh
 export KMDF_MINGW_DIR=/path/to/x86_64-w64-mingw32
@@ -77,41 +82,33 @@ for arch in arm64 amd64; do
 done
 ```
 
-`KMDF_ARCH` defaults to `amd64`. The current client check requires standalone `0230` or later, matching Wine source and build trees, and the public KMDF 1.15 headers including `wdfcontrol.h` and `wdftimer.h`. AMD64 needs FEX and an x64 MinGW compiler. The host architecture must match the **driver**, not necessarily the application.
+Without a mapping the client must fail to bind. With the mapping both cycles must pass the memory, timer, unbind and host-exit checks.
+To trace startup and shutdown, set `WINEDEBUG=-all,+timestamp,+pid,trace+wdfldr,trace+driverinit` before the test starts.
+To [inventory imports](../docs/project-information/65-driver-host-and-wdf.md#request-metadata-and-wmi-provider-ids) offline, run `python3 -I tests/runtime/kmdf-imports.py "$RT" "$SRC" "$PROVIDER"`.
+You can pass several providers. Use an `llvm-readobj` that prints both ARM64X views.
 
-The check creates a disposable prefix and selects the client architecture from the framework PE header. Without a mapping, binding must fail before either the memory or timer marker appears. With the mapping, the client verifies a memory copy, creates a non-PnP control device and uses it as the parent of an ordinary timer. It replaces a pending deadline, checks one callback and its parent, stops the timer and deletes both objects. Each load needs fresh memory, timer and unbind markers. [Scope and results](../docs/project-information/65-driver-host-and-wdf.md#ordinary-executive-timers).
+Append at most one option after `Wdf01000.sys`. Use the 1.15 headers for every mode.
 
-The observer opens the actual driver host process before STOP and requires a zero exit code. For each of two cycles it checks the client and provider with both service status APIs and checks that both modules disappear. Set `WINEDEBUG=-all,+timestamp,+pid,trace+wdfldr,trace+driverinit` before running `kmdf-checks.sh` to see the separate client and provider unload paths.
+| Option | Minimum runtime | What the test adds |
+|---|---|---|
+| `--inf-install` | `0230` | [First install](../docs/project-information/65-driver-host-and-wdf.md#first-install-controls-with-a-native-framework) through `wineboot` in a disposable copy. Requires an unprovisioned runtime, `share/wine/wine.inf` and an external temporary directory. Replaces manual mapping and its negative control. |
+| `--request-timeout` | `0235` | [Timeout and cancellation](../docs/project-information/65-driver-host-and-wdf.md#asynchronous-request-timeouts) on a stopped target. Requires `wdfrequest.h` and `wdfiotarget.h`. |
+| `--request-send` | `0237` | Also [deliver one IOCTL](../docs/project-information/65-driver-host-and-wdf.md#running-target-and-irp-completion) before stopping the target. |
+| `--fresh-install` | `0237` | Run the request checks before and after `wineboot --update` in a [new developer workspace](#new-kmdf-developer-prefix). |
+| `--named-target` | `0246` | Also [remove a device](../docs/project-information/65-driver-host-and-wdf.md#kmdf-named-target) opened by interface name. Rebuild the provider with the current builder for its `IoFileObjectType` fix. |
+| `--soak` | `0230` | Add a third load with a 250 ms periodic timer and WDM control requests. |
+| `--queue-soak` | `0232` | Use a [sequential KMDF queue](../docs/project-information/65-driver-host-and-wdf.md#control-device-initialization-and-io-queues) instead. Requires `wdfrequest.h` and `wdfio.h`. |
+| `--mixed-queue-soak` | `0232` | Use AMD64 observers with an ARM64 driver and provider. |
+| `--amd64-queue-soak` | `0232` | Use AMD64 observers, driver and provider. |
 
-To [inventory the framework imports](../docs/project-information/65-driver-host-and-wdf.md#request-metadata-and-wmi-provider-ids) without starting Wine, run `python3 -I tests/runtime/kmdf-imports.py "$RT" "$SRC" "$PROVIDER"` with matching patched sources and an `llvm-readobj` that prints both ARM64X views. You may supply several self-built provider images. The report distinguishes absent names and `.spec` stubs; it does not certify the C implementations.
-
-For the [first-install check](../docs/project-information/65-driver-host-and-wdf.md#first-install-controls-with-a-native-framework), append `--inf-install` instead. It needs an unprovisioned standalone runtime with `share/wine/wine.inf` and a temporary directory outside it. It clones the runtime into the temporary directory and lets `wineboot` copy the trusted self-built native PE, register a demand-start service and map KMDF major version 1. This replaces the manual provider setup and unmapped negative control for this mode only. The observer checks the installed file, configuration and never-started status before two cold client cycles. The copy and prefix are discarded. This does not add KMDF to the packaged runtime or test an upgrade of an existing prefix.
-
-For [asynchronous request timeouts](../docs/project-information/65-driver-host-and-wdf.md#asynchronous-request-timeouts), append `--request-timeout` instead. Use `0235` or later and the 1.15 `wdfrequest.h` and `wdfiotarget.h` headers. Both cold cycles queue two requests on the client's stopped I/O target. One must time out and the other must complete by explicit cancellation, with neither reaching the device. Add `trace+ntoskrnl,warn+debugstr` to the debug channels above to see both timer arms and the completion counts.
-
-With `0237` or later, use `--request-send` instead of `--request-timeout` to [exercise a running target](../docs/project-information/65-driver-host-and-wdf.md#running-target-and-irp-completion) first. The same device must receive one distinct IOCTL, complete it successfully and then receive neither queued request. Both modes use the same 1.15 headers and require two cold cycles.
-
-To add a third, longer cycle to the manual-mapping check, append **one** of these options after the framework path:
-
-- `--soak`: the driver handles buffered control requests in its WDM preprocessing callback. This tests the KMDF timer, not framework queue dispatch.
-- `--queue-soak`: requires runtime `0232` or later plus `wdfrequest.h` and `wdfio.h` from the same 1.15 headers. KMDF dispatches the requests through a sequential default queue. The observer checks three rejected requests, then verifies the data and sequence number of each successful reply. See [control-device initialization](../docs/project-information/65-driver-host-and-wdf.md#control-device-initialization-and-io-queues).
-- `--mixed-queue-soak`: AMD64 observers with ARM64 drivers. Pass an **ARM64** framework.
-- `--amd64-queue-soak`: AMD64 observers, driver host, test driver and provider. Pass an **AMD64** framework.
-
-Both explicit AMD64-observer modes require FEX and an x64 MinGW compiler
-(`X64_CC` overrides the default). They check the PE images, use a disposable
-C:-only prefix and wait for wineserver to exit before each of three cycles.
-Before communicating with the device, the observer checks its own machine
-and the active driver host's machine using `GetProcessInformation`.
-The driver must find the framework through its persistent mapping. This is a
-[self-built test](../docs/project-information/65-driver-host-and-wdf.md#cold-starts-with-an-amd64-application),
-not a switch for the driver selected by an application.
-
-All four modes build a separate client with a 250 ms periodic timer. The observer keeps the same host process and device handles while it checks both running services and reads the callback count for over a minute. The count must advance between samples, then stay fixed for one second after a synchronous stop. The observer closes the device before sending SCM STOP and checks the original process for exit. Only this cycle retries `ERROR_BUSY` after close, for up to one second and only while both services are still running without errors and the original host is alive. It logs each retry and requires STOP to succeed. Only this observer gets a 100-second timeout; other commands retain their 45-second limit.
+The last two modes verify the [live host machine](../docs/project-information/65-driver-host-and-wdf.md#cold-starts-with-an-amd64-application) after each server restart in a C:-only prefix.
+Soak tests hold the original process and device handles for over a minute. The callback count must stop changing for one second after drain.
+Only the long observer gets a 100-second timeout and up to one second to retry `ERROR_BUSY` after close, while both services and the host remain healthy.
 
 ### New KMDF developer prefix
 
-Use [prepare-finewine-kmdf.py](prepare-finewine-kmdf.py) to keep a developer prefix after setup. It takes an unprovisioned standalone runtime, a **trusted local build** from the previous section, and a **nonexistent** output directory outside the runtime and any Wine prefix. The parent must already exist. Use Python 3.9 or later and `llvm-readobj` on `PATH`. Choose the driver architecture, not the user application's. Record the SHA-256 when building the provider; a checksum alone does not establish trust or the framework version.
+Use Python 3.9 or later with `llvm-readobj` on `PATH`. Choose a new directory outside the unprovisioned runtime and any existing Wine prefix. Its parent must exist.
+Record the digest when you build the trusted provider. A checksum cannot establish trust or version.
 
 ```sh
 # Immediately after the trusted ARM64 build:
@@ -122,27 +119,16 @@ python3 -I scripts/prepare-finewine-kmdf.py "$RT" "$provider" "$workspace" \
     --arch arm64 --sha256 "${digest%% *}"
 ```
 
-The tool creates `pfx`, `home` and `tmp` under the output directory. It initializes C: without the default Z: mapping, copies one native framework to `system32/drivers`, creates a demand-start kernel service and maps KMDF major version 1. It neither starts the provider nor changes `wine.inf`. A new server must read back the configured, never-started service and the mapping before the tool writes `kmdf.json`. The version 1 record includes the runtime ID, driver architecture, provider digest and a SHA-256 inventory of the runtime manifest, loader, server, INF, driver-host modules and (for an AMD64 driver) FEX. A second read must match the first. A failed setup can leave an incomplete directory; use a new name rather than retrying in place. Keep using the matching loader and server, workspace `pfx` for `WINEPREFIX`, `home` for both `HOME` and `CFFIXED_USER_HOME`, and `tmp` for `TMPDIR`. These paths are not a security sandbox.
+[The tool](prepare-finewine-kmdf.py) creates `pfx`, `home` and `tmp`, maps only C:, installs the native image under `system32/drivers` and maps KMDF major version 1 to a demand-start service.
+It neither starts the provider nor edits `wine.inf`. A fresh server must read back the service and mapping before `kmdf.json` appears.
+The receipt pins the runtime ID, driver architecture, provider digest and runtime files, including FEX for AMD64. Failed setups may leave an incomplete directory. Use a new name rather than retrying in place.
 
-To [test provisioning and a forced update](../docs/project-information/65-driver-host-and-wdf.md#fresh-prefix-provisioning-and-update) without keeping the prefix, use `--fresh-install` with the same inputs as `--request-send` (`0237` or later). This separate mode uses the developer tool and never edits the runtime. It checks the service, request delivery, timeout, cancellation and unload before and after `wineboot --update`. Keep the manual mode for the missing-mapping control and `--inf-install` for the historical INF experiment.
-
-For [file-target removal](../docs/project-information/65-driver-host-and-wdf.md#file-target-notifications), use `--named-target` instead of `--fresh-install` with standalone `0246` or later. Rebuild the developer provider with the current script first. It corrects the `IoFileObjectType` import in a temporary copy of the MinGW-w64 DDK for both architectures, without editing the installed headers. Use the same driver architecture for the framework and the test client.
-
-```sh
-bash tests/runtime/kmdf-checks.sh "$RT" "$SRC" "$OBJ" \
-    "$WDF_SRC/src/publicinc/wdf/kmdf/1.15" "$out/Wdf01000.sys" --named-target
-```
-
-The client opens a root device by interface name. The test removes the registered node and requires one KMDF callback, a closed target and matching driver-side cleanup before it stops the client. It repeats after the prefix update. A successful open or a zero host exit code alone does not pass this test.
+For direct Wine calls use the same loader and server. Set `WINEPREFIX` to `pfx`, `HOME` and `CFFIXED_USER_HOME` to `home`, and `TMPDIR` to `tmp` in that workspace. These paths are not a security sandbox.
 
 ### Launch a prepared KMDF workspace from FineWine
 
-Use the app executable built from this checkout. The menu bar's normal prefix
-creation, updates and runtime fallback are **not** used. Do not import the
-workspace as a CrossOver bottle. The caller must already trust the workspace,
-the runtime, the locally built provider and the program it is about to run.
-The receipt detects mismatched builds, not tampering by someone who can also
-rewrite it. Older receipts without `runtimeFiles` require a fresh workspace.
+Use only a trusted runtime, workspace, provider and program. The receipt detects mismatches, not tampering. Recreate workspaces with receipts missing `runtimeFiles`.
+Do not import these prefixes as CrossOver bottles. The command bypasses normal prefix maintenance and runtime fallback.
 
 ```sh
 swift build --package-path finewine-app --product FineWine
@@ -152,65 +138,24 @@ app="$(swift build --package-path finewine-app --show-bin-path)/FineWine"
 "$app" --kmdf-run --trace "$RT" "$workspace" 'C:\Example Folder\Launcher.exe' 2>driver.log
 ```
 
-A newly provisioned provider is normally **stopped** until a driver requests
-it. The app checks the installed images, service and major-version mapping
-before executing the command. It uses the workspace home, C: and temporary
-folder. It runs the specified executable directly; a launcher can exit before
-its children. `--trace` enables `driverinit`, `wdfldr` and the server process
-status trace. Use a private log file; raw traces can include service names.
+The app checks the installed files, service and mapping, then runs the C: executable directly. Arguments after the executable go to the program. A launcher can exit before its children.
+Start tracing with an idle workspace. An existing server cannot inherit new settings. Keep stderr private because traces may name services.
 
-With standalone `0251` or later, use `--trace --expect-service-code` **before
-the runtime path** to compare a previously observed service notification.
-Use only a **public, non-sensitive code**: it is visible in FineWine's `argv`
-and may remain in shell history. The example uses the test probe's made-up
-code, three hyphen-separated groups of 1–10 ASCII digits each:
+`--trace` enables `driverinit`, `wdfldr` and process status. Put either or both extra options once after `--trace` and before `RT`:
+
+- `--expect-service-code 12-345678-910` (`0251` or later) adds `trace+servicenotify` and sets `FINEWINE_SERVICE_CODE`. Use three groups of 1 to 10 ASCII digits. Use only a public code: it appears in `argv` and may remain in shell history.
+- `--trace-driver-io` adds `trace+driverio` and sets `FINEWINE_DEVICE_OPEN=1` for the new server.
 
 ```sh
-"$app" --kmdf-run --trace --expect-service-code 12-345678-910 \
-    "$RT" "$workspace" 'C:\Example Folder\Launcher.exe' 2>notification.log
-```
-
-This sets `FINEWINE_SERVICE_CODE` for Wine and adds `trace+servicenotify`.
-`--trace` alone does neither. Arguments after the executable go to the
-program. The [notification check](#service-notification-checks) reports a
-comparison, not the message, caption or code. A `match` does not answer a
-dialog, simulate success or explain why a process exited.
-
-To include [driver I/O traces](#driver-io-traces) from a prepared workspace,
-use `--trace --trace-driver-io` before the runtime. This adds `trace+driverio`
-and sets `FINEWINE_DEVICE_OPEN=1` for the new server. Plain `--trace` does
-neither. The two extra options can appear in either order after `--trace`;
-each may be used only once. Start with an idle workspace: an existing
-server cannot inherit new settings from a later client.
-
-```sh
-"$app" --kmdf-run --trace --trace-driver-io \
+"$app" --kmdf-run --trace --trace-driver-io --expect-service-code 12-345678-910 \
     "$RT" "$workspace" 'C:\Example Folder\Launcher.exe' 2>device-open.log
 ```
 
-For repeated tests, use the **same runtime path and signed loaders**. The
-command sets `FINEWINE_DOCK_NAMES=0`, turns off the presence helper and does
-not select a different Game Mode loader. It does not generate one app per
-program or test version. This reduces changes to the identity seen by macOS;
-it does not grant network permission or prevent an initial system prompt.
-Changing an ad-hoc signature or rebuilding a loader can prompt again. See
-[Apple TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy).
+Keep the same runtime path and signed loaders across runs. The command disables per-program Dock names and presence, not [macOS privacy prompts](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy).
+This policy applies to the [test workspaces](../docs/project-information/65-driver-host-and-wdf.md#0259-controls-and-test-identity), not the normal app.
 
-The driver, multihost and KMDF probes and workspace setup also use the
-selected runtime without creating a Dock app per test program. The suites
-check their disposable prefix for an unexpected `.finewine-apps` entry.
-This does not change the normal app's Dock or Game Mode defaults. See the
-[before/after test](../docs/project-information/65-driver-host-and-wdf.md#0259-controls-and-test-identity).
-
-Set `FINEWINE_TEST_KMDF_APP="$app"` in front of the `--fresh-install` or
-`--named-target` command above to test service creation, client startup and
-observation through the app. The setup tool and the explicit `wineboot`
-update still use the runtime directly. The test creates its own workspace;
-it does not use the one in the launch examples.
-
-These CLI checks use self-built clients. The [separate launcher UI experiment](../docs/project-information/65-driver-host-and-wdf.md#0273-launcher-result)
-used its own harness, not `--kmdf-run` or the menu bar app. Neither login
-nor gameplay was observed in that experiment.
+Prefix `--fresh-install` or `--named-target` test commands with `FINEWINE_TEST_KMDF_APP="$app"` to use the app for the probes. Setup and forced updates still use Wine directly.
+These tests create their own workspaces. The [launcher comparison](../docs/project-information/65-driver-host-and-wdf.md#0273-launcher-result) used a separate harness.
 
 ### Service configuration and multihost checks
 
@@ -218,36 +163,21 @@ nor gameplay was observed in that experiment.
 bash tests/runtime/multihost-checks.sh "$RT" "$SRC" "$OBJ"
 ```
 
-The standalone `0270` suite creates a new C:-only prefix and loads only
-its own driver fixtures. It checks the last-host shutdown of a shared
-provider, dependency updates and starts through old handles after deletion.
-It does not change settings in the calling prefix.
+On `0270` or later this checks last-host shutdown, dependency updates and attempts to start a deleted service through an existing handle. The suite creates a C:-only prefix.
 
 ### Service notification checks
-
-`test-finewine-runtime.sh` runs [service-notification-checks.sh](../tests/runtime/service-notification-checks.sh)
-in a disposable prefix with only C: mapped. To run it separately, use the
-standalone runtime and its matching patched source and build directories:
 
 ```sh
 bash tests/runtime/service-notification-checks.sh "$RT" "$SRC" "$OBJ"
 ```
 
-The [probe](../tests/runtime/service-notification.c) uses synthetic English
-and Chinese messages on ARM64 and, with an x64 MinGW compiler, x64. One
-complete code gives `match` or `different`; no code gives `none` and more
-than one gives `ambiguous`. The channel stays silent if the expectation is
-missing or invalid, or tracing is off. Invalid lengths and unreadable ranges
-get diagnostic labels without reading the invalid text buffer. Every call
-must still return `STATUS_NOT_IMPLEMENTED` and leave the response unchanged.
+`test-finewine-runtime.sh` also runs this [synthetic probe](../tests/runtime/service-notification.c) in a private prefix.
+It checks English and Chinese messages on ARM64 and, with MinGW, AMD64. Expected results are `match`, `different`, `none` or `ambiguous`.
+Missing or invalid expectations and disabled tracing produce no comparison. Invalid buffers must not be read. Every call must return `STATUS_NOT_IMPLEMENTED` and leave the response unchanged.
 
 ### Driver I/O traces
 
-Standalone `0253` adds `trace+driverio` to follow requests in the driver
-host. [driver-checks.sh](../tests/runtime/driver-checks.sh) sets its own
-`WINEDEBUG` and leaves tracing off by default. Pass `--trace-driver-io`
-after the three paths, alone or with `--trace-wdf` for framework binding
-and driver startup. Unlike the app, the test runner needs no `--trace` prefix:
+[The driver suite](../tests/runtime/driver-checks.sh) sets its own `WINEDEBUG` and defaults to quiet. Pass `--trace-driver-io` alone or with `--trace-wdf`. Unlike the app, it needs no `--trace` prefix.
 
 ```sh
 bash tests/runtime/driver-checks.sh "$RT" "$SRC" "$OBJ" --trace-driver-io 2>driver-io.log
@@ -255,79 +185,37 @@ bash tests/runtime/driver-checks.sh "$RT" "$SRC" "$OBJ" --trace-wdf --trace-driv
 python3 -B tests/runtime/driver-io-check.py <drivers.log
 ```
 
-For a direct [KMDF client check](#optional-kmdf-build-and-client-check),
-set `WINEDEBUG=-all,+timestamp,+pid,trace+driverio` before `kmdf-checks.sh`
-starts the service manager. The driver host inherits its channels, not those
-of a later `sc.exe`. Leave `FINEWINE_TEST_KMDF_APP` unset: `--kmdf-run --trace`
-selects its own channels and does not enable `trace+driverio` by default.
+Use the verifier only with a complete successful self-built suite, not an application log. Use `--legacy` for `0254` through `0260` samples.
+For a direct `kmdf-checks.sh` run, set `WINEDEBUG=-all,+timestamp,+pid,trace+driverio` before the service manager starts. Leave `FINEWINE_TEST_KMDF_APP` unset.
 
-Starting with `0255`, the runner's `--trace-driver-io` also starts wineserver
-with `FINEWINE_DEVICE_OPEN=1`. The `device-open` record shows the caller PID,
-last stage, host PID and initial server status. An unresolved `lookup` has
-host zero; it cannot identify a target or even prove the object was a device.
-`open` includes exclusive-open failures, `handle` includes access checks, and
-`handoff` with `0x103` means pending, not a successful open. These are not
-local kernel opens or ordinary Unix file opens. Neither trace prints file
-names or payloads. Other enabled channels may print identifying details.
-The verifier above expects a **complete successful self-built suite**, not
-an application log. Use `--legacy` for older samples from `0254`–`0260`.
+| Trace | Interpretation |
+|---|---|
+| `driverio` (`0253`) | `Begin create` reached the host. `Return` is dispatch status. `Complete` is final status. |
+| Device and link records (`0254`) | Opening a link for deletion does not prove removal. |
+| `device-open` (`0255`) | `--trace-driver-io` sets `FINEWINE_DEVICE_OPEN=1` on the server. `open` includes exclusive failures, `handle` includes access checks and `handoff` with `0x103` means pending. |
+| `lookup` (`0259`, `0261`) | `lookup-dos`, `lookup-device` and `lookup-pipe` distinguish missing leaves. `0261` separates `lookup-drive`. A zero host identifies no target. |
 
-`0259` reports the parent of a missing leaf as `lookup-dos`, `lookup-device`
-or `lookup-pipe` when it can identify one of those namespaces. From `0261`,
-`lookup-drive` separates a missing ASCII drive letter followed by a colon
-from other DOS names. The letter is not logged. All lookup failures have host
-zero. They identify neither the missing name nor an intended service. Other failures remain `lookup`. The self-built
-[security client](../tests/runtime/driver-security.c) checks all four
-negative opens and verifies that aliases leave access checks intact.
-
-Look for `Begin create` to see whether an open reached the host. `Return`
-is the dispatch status, not necessarily the final `Complete` status. The
-channel reports operation classes and statuses without object names,
-addresses, IOCTL numbers, sizes or buffer data. `0254` adds device and link
-status, including the **open** for link deletion, not confirmation of removal.
-The driver checks cover [audit parameter construction](../tests/runtime/driver-audit.c)
-(`0252`) and [duplicate links and the original target](../tests/runtime/driver-pointer.c)
-(`0254`) without requiring tracing. `0258` and `0259` require protocol
-1004, `0260`–`0264` require 1005, `0265` requires 1006, and `0266`–`0273` use **1007**.
-Regenerate with `perl tools/make_requests`
-in the patched source tree before building. Use the matching server, Unix
-`ntdll.so` and driver hosts, not a mix of earlier binaries. The new CREATE
-checks also exercise `kernelbase.dll` on all available client architectures.
-
-The suite sets `FINEWINE_TEST_PRIVATE_PREFIX` to its own disposable prefix
-only for the [DOS query probe](../tests/runtime/dos-device-queries.c). The
-probe creates two non-permanent links and closes them after use. The
-[open lifetime probe](../tests/runtime/driver-open-lifetime.c) controls only
-its own test thread and child. The [handle-count test](../tests/runtime/process-handle-count.c)
-queries only its own process. It checks both API layers, limited query rights,
-denied access, duplicate handles and a hole below the last occupied slot.
-The volume probe uses the same API to detect leaks on three open paths.
-[The SystemRoot test](../tests/runtime/driver-system-root.c) compares the
-native and WOW64 views and checks paths and attributes. The [file lock
-test](../tests/runtime/file-lock-completion.c) expects completion packets
-only on the applicable successful overlapped operations. These tests need
-neither a game nor a user prefix. For `0267` and `0269`, also update the
-native `wow64.dll` in the runtime and test prefix. For `0270`–`0273`, update
-native `services.exe`, Unix `ntdll.so` and both `ntoskrnl.exe` images as
-well. The [buffered request test](../tests/runtime/driver-buffered-ioctl.c)
-checks ten cases per driver architecture, including a completion routine
-that temporarily retains the request. The driver suite also requires a
-WoW64-installed driver in `DriverStore` to select the native image while
-`DriverStoreX` selects its redirected counterpart when both are present.
+The I/O and server open records omit names and payloads. Other channels may identify users or services.
+Use the [matching server protocol and runtime files](../docs/project-information/65-driver-host-and-wdf.md#reproducing-the-checks). The [driver tests](../docs/project-information/65-driver-host-and-wdf.md#0260-and-0261-synthetic-checks) run in a disposable prefix without a game.
 
 ### Process exit status check
 
-With standalone `0240` or later, set `FINEWINE_PROCESS_STATUS=1` **before the dedicated wineserver starts**. The server writes a timestamp, Windows PID and parent PID, stage and 32-bit status to stderr. `self-request` and `external-request` describe the target relative to the caller. Requests can repeat. Only `exit` records the final status; none of these fields identifies the cause. Match a process by lifetime as well as PID because Wine reuses IDs.
+Build the AMD64 probe for standalone `0240` or later:
 
-Build [the child-process probe](../tests/runtime/process-status.c) with `x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -municode -o OrchardExit.exe tests/runtime/process-status.c`. Run it in a disposable prefix with the matching Wine loader and server, capturing probe stdout and server stderr separately. Wait for the server to exit before checking the files. Use a new server for each run:
+```sh
+x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -municode -o OrchardExit.exe tests/runtime/process-status.c
+```
+
+Set `FINEWINE_PROCESS_STATUS=1` before a dedicated server starts. Capture probe stdout and server stderr separately in a disposable prefix. Wait for the server to exit.
+Repeat with a fresh server and the variable unset or `0`, then check both captures:
 
 ```sh
 python3 -I tests/runtime/process-status.py traced.stdout traced.stderr
-# Repeat with the variable unset, or set to 0.
 python3 -I tests/runtime/process-status.py --quiet quiet.stdout quiet.stderr
 ```
 
-The probe waits for each original process handle before calling `GetExitCodeProcess`, including the child that exits with `259` (`STILL_ACTIVE`). A shell exit code cannot preserve all 32 bits. The checker is specific to these five children, not a general log parser.
+`self-request` and `external-request` can repeat. Only `exit` gives the final 32-bit status. Match lifetimes, not just reusable PIDs.
+The checker expects the probe's five children. The probe waits for each process handle to signal, so 259 (`STILL_ACTIVE`) can be a real exit code.
 
 ### Swift driver trace integration
 
@@ -364,7 +252,7 @@ Only point `FINEWINE_TEST_DRIVER_DIR` at trusted, self-built images. The test cr
 
 | Script | Purpose | Status |
 |---|---|---|
-| `test-finewine-runtime.sh` | Smoke-tests a built runtime in throwaway prefixes. `tests/runtime/driver-checks.sh` uses a prefix of its own for self-built drivers: registration, driver object extensions, executive timers, [WDM timers and queued DPCs](../docs/project-information/65-driver-host-and-wdf.md#wdm-timers-and-coalescing-windows), [IRP completion and owner lifetime](../docs/project-information/65-driver-host-and-wdf.md#completion-selection-and-driver-lifetime), [activity IDs, wake marks and WMI provider IDs](../docs/project-information/65-driver-host-and-wdf.md#request-metadata-and-wmi-provider-ids), WDF loader interfaces, provider devices and binding, host shutdown, module queries, device stacks, [interface notifications, callback rundown and pending PnP starts](../docs/project-information/65-driver-host-and-wdf.md#device-interface-notifications), file lifetime and I/O cancellation. Set `FINEWINE_TEST_KMDF_125` to the local public KMDF 1.25 header directory for the optional non-PnP client check. To [trace framework selection and binding](../docs/project-information/65-driver-host-and-wdf.md), run the driver helper directly with `--trace-wdf` after its three paths. The other checks cover prefix creation, the Retina work area on cold start, console output and mixed Chinese/Latin text in a console window, generated code, x18 repair, x64 programs under FEX, physical footprint after `MEM_RESET` with zero pages on and off, the memory log's `reset-remapped` total, a Vulkan device and Direct3D 12 through MoltenVK (ARM64 and x64, with and without DXMT selected), Vulkan ray queries and ray tracing pipelines, DLSS for Direct3D 12 and Vulkan as MetalFX (super resolution and frame generation), the GPU ids each layer reports, WebView2 graphics switches, Direct3D 11 through DXMT (including alpha changes in local and cross-process layered windows, and remote child geometry), the DLSS entry points, MSync and threadpool timers. It also checks that programs are told about the Apple GPU. With FEX, Clang, `llvm-readobj`, `llvm-dlltool` and `lld-link`, the [x64 Microsoft C++ exception tests](../docs/project-information/65-driver-host-and-wdf.md#0234-x64-fh4-exception-handling) exercise FH3 and both built-in FH4 exports without a Windows SDK or native DLLs. Set `FINEWINE_TEST_VCRUNTIME140` to a trusted local Microsoft x64 or x64-compatible ARM64X `vcruntime140.dll` to test Wine's built-in `msvcp140` with it in a fresh prefix. With KosmicKrisp in the runtime, on macOS 26 or later: Vulkan memory budgets, Metal usage and Mach port references across repeated queries (`KK_VULKAN_INCLUDE` can point to the Vulkan include directory), native shader reuse, concurrent pipeline creation and eviction (`tests/moltenvk/shader-activity.c`); in a prefix of its own, a Vulkan device and a window through KosmicKrisp (also with a smaller render size), the fallback to MoltenVK when the driver cannot be loaded, and Direct3D 12 through Wine's vkd3d on it; with vkd3d-proton in the runtime as well: Shader Model 6.5 and resource binding tier 3 offered, the Direct3D 12 render and swap chain test behind Wine's DXGI and behind DXMT's, and Shader Model 6 shaders drawn and computed. Each check is skipped with a line that says why when the runtime lacks the part. Test programs are in `tests/runtime/`. Some checks show a small window for a few seconds. | Working |
+| `test-finewine-runtime.sh` | Smoke-tests a built runtime in throwaway prefixes. [Driver checks](../docs/project-information/65-driver-host-and-wdf.md#reproducing-the-checks) use a separate prefix. Set `FINEWINE_TEST_KMDF_125` to the local public 1.25 headers for the optional non-PnP client. See [trace options](#driver-io-traces). The other checks cover prefix creation, the Retina work area on cold start, console output and mixed Chinese/Latin text in a console window, generated code, x18 repair, x64 programs under FEX, physical footprint after `MEM_RESET` with zero pages on and off, the memory log's `reset-remapped` total, a Vulkan device and Direct3D 12 through MoltenVK (ARM64 and x64, with and without DXMT selected), Vulkan ray queries and ray tracing pipelines, DLSS for Direct3D 12 and Vulkan as MetalFX (super resolution and frame generation), the GPU ids each layer reports, WebView2 graphics switches, Direct3D 11 through DXMT (including alpha changes in local and cross-process layered windows, and remote child geometry), the DLSS entry points, MSync and threadpool timers. It also checks that programs are told about the Apple GPU. With FEX, Clang, `llvm-readobj`, `llvm-dlltool` and `lld-link`, the [x64 Microsoft C++ exception tests](../docs/project-information/65-driver-host-and-wdf.md#0234-x64-fh4-exception-handling) exercise FH3 and both built-in FH4 exports without a Windows SDK or native DLLs. Set `FINEWINE_TEST_VCRUNTIME140` to a trusted local Microsoft x64 or x64-compatible ARM64X `vcruntime140.dll` to test Wine's built-in `msvcp140` with it in a fresh prefix. With KosmicKrisp in the runtime, on macOS 26 or later: Vulkan memory budgets, Metal usage and Mach port references across repeated queries (`KK_VULKAN_INCLUDE` can point to the Vulkan include directory), native shader reuse, concurrent pipeline creation and eviction (`tests/moltenvk/shader-activity.c`); in a prefix of its own, a Vulkan device and a window through KosmicKrisp (also with a smaller render size), the fallback to MoltenVK when the driver cannot be loaded, and Direct3D 12 through Wine's vkd3d on it; with vkd3d-proton in the runtime as well: Shader Model 6.5 and resource binding tier 3 offered, the Direct3D 12 render and swap chain test behind Wine's DXGI and behind DXMT's, and Shader Model 6 shaders drawn and computed. Each check is skipped with a line that says why when the runtime lacks the part. Test programs are in `tests/runtime/`. Some checks show a small window for a few seconds. | Working |
 | `test-moltenvk-raytracing.sh` | Runs three tests natively against a MoltenVK build (default `build/moltenvk-out-finewine`): `tests/moltenvk/raytracing.c` (acceleration structures, ray queries, host builds, serialization), `tests/moltenvk/rtpipeline.c` (a ray tracing pipeline with all six shader stages) and `tests/moltenvk/metalfx.c` (MetalFX upscaling and frame generation, and the reported GPU ids). No Wine involved. Needs `glslangValidator`. `lib/compile-rt-shaders.sh` compiles the pipeline test's shaders into one header. | Working |
 | `bench-finewine-runtime.sh` | Measures where the time goes: builds `tests/runtime/bench.c` (CPU, memory, atomics, Windows system calls and synchronisation) natively, for Rosetta, and as ARM64 and x64 Windows programs, plus the Direct3D 11 and 12 draw-call benchmarks, and prints one table. `WINEMSYNC=0` measures without MSync. Results and what was done about them are in [`docs/project-information/22-performance.md`](../docs/project-information/22-performance.md). | Working |
 | `bench-frames.sh` | A/B frame times, 1% lows, live shader hitches and anti-cheat-safe observation: runs `tests/runtime/bench-frames.c` (Direct3D 11, off-screen or real `--present` swap chain, optional mid-loop `--hitch` shaders and `--warm` cold-vs-warm cache pass) across two FineWine runtimes (`--baseline` / `--candidate`), two env configs (`--env-a` / `--env-b`), or CrossOver (`--crossover APP`), with `%` deltas and `--no-mem` for jitter-free 1% lows. `--observe PID [SECONDS]` samples a running process's memory footprint, swap/compressor growth, CPU % and Apple GPU utilization (`IOAccelerator` Device/Renderer/Tiler %) with an automatic bottleneck summary (safe with anti-cheats). | Working |
@@ -373,7 +261,7 @@ Only point `FINEWINE_TEST_DRIVER_DIR` at trusted, self-built images. The test cr
 
 | Script | Purpose | Status |
 |---|---|---|
-| `triage-bundle.py` | Offline analysis of a log, collected folder or ZIP without launching Wine. `--format json` includes sources, general findings and ordered `driver_events` from [WDF, driver and SCM traces](../docs/project-information/65-driver-host-and-wdf.md#reading-the-service-managers-side). For **one plain-text launch log**, `python3 -I scripts/triage-bundle.py run.log --format driver-json` exports only the timeline and coverage indicators, replacing service and component names with aliases. For an ordinary debug log, `--format loader-json` also includes a [separate timeline of image categories and selected loader errors](../docs/project-information/65-driver-host-and-wdf.md#reading-an-ordinary-debug-log), without module paths or addresses. Loading an image does not confirm driver initialization. Review timestamps, IDs and other remaining metadata before sharing. Each timeline keeps the first and last 1,024 events above 2,048 and reports the gap. General findings in the full report still consider failures in the omitted middle. | Working |
+| `triage-bundle.py` | Analyze a log, folder or ZIP offline. `--format json` includes sources, findings and [driver events](../docs/project-information/65-driver-host-and-wdf.md#collecting-a-startup-trace). For one plain-text log, [driver-json](../docs/project-information/65-driver-host-and-wdf.md#exporting-just-the-driver-events) aliases service names and omits raw samples. [loader-json](../docs/project-information/65-driver-host-and-wdf.md#reading-an-ordinary-debug-log) also summarizes module and startup records. Review remaining metadata before sharing. | Working |
 | `01-capture-failure.sh` | Launches Endfield via CrossOver with `CX_LOG` + `--wait-children`, collects logs + crash reports, and auto-classifies the failure (recognizes the stage-1 protector loop). `CX_APP=` picks the CrossOver app. | Working |
 | `diagnose-vulkan.sh` | Runs Endfield through the patched CrossOver with the game's Vulkan renderer and MoltenVK logging, and captures the stderr CrossOver's GUI discards into `~/endfield-debug/diagnose-<timestamp>/`. `SHADER_DUMP=1` dumps SPIR-V and MSL per pipeline, `LOGLEVEL=4` turns on MoltenVK debug logging, `VALIDATION=1` adds Metal validation (very slow). | Working |
 | `launch-endfield.sh` | Launches `Endfield.exe` directly through the patched app (adds `-force-d3d11`); optional Wine logging via `DEBUG=light` or `DEBUG=1`. Kept for reference: direct launches are not a supported way to use FineWine and can stop at a black window on recent game builds. | Unsupported |
