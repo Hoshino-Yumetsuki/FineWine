@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
- * AMD64 Wine/X11 smoke test. Link with -lgdi32 -luser32.
+ * AMD64 Wine Obelisk client-area smoke test. Link with -lgdi32 -luser32.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -30,11 +30,12 @@ int main(void)
 {
     WNDCLASSW cls = {0};
     DEVMODEW mode = {0};
-    POINT origin = {0};
+    COLORREF left = CLR_INVALID, right = CLR_INVALID;
     HWND window;
-    HDC screen;
+    HDC dc;
     MSG msg;
-    int width, height, i, ok = 0;
+    DWORD start;
+    int width, height, visible, obelisk, ok = 0;
 
     SetProcessDPIAware();
     width = GetSystemMetrics(SM_CXSCREEN);
@@ -45,26 +46,31 @@ int main(void)
         goto done;
     cls.hInstance = GetModuleHandleW(NULL);
     cls.lpfnWndProc = window_proc;
-    cls.lpszClassName = L"FineWineX11Probe";
+    cls.lpszClassName = L"FineWineObeliskProbe";
     if (!RegisterClassW(&cls)) goto done;
-    window = CreateWindowW(cls.lpszClassName, L"FineWine X11", WS_OVERLAPPEDWINDOW,
+    window = CreateWindowW(cls.lpszClassName, L"FineWine GDI", WS_OVERLAPPEDWINDOW,
                            64, 64, 300, 180, NULL, NULL, cls.hInstance, NULL);
     if (!window) goto done;
     ShowWindow(window, SW_SHOWNORMAL);
     UpdateWindow(window);
-    /* Read the desktop, not just the backing bitmap of a possibly hidden window. */
-    for (i = 0; i < 100 && IsWindowVisible(window); ++i)
+    /* Keep dispatching through wsd's independent show+1s diagnostic. */
+    start = GetTickCount();
+    while (IsWindowVisible(window) && GetTickCount() - start < 1100)
     {
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
-        origin.x = origin.y = 0;
-        if (!ClientToScreen(window, &origin) || !(screen = GetDC(NULL))) break;
-        ok = GetModuleHandleW(L"winex11.drv") &&
-             GetPixel(screen, origin.x + 50, origin.y + 40) == colors[0] &&
-             GetPixel(screen, origin.x + 150, origin.y + 40) == colors[1];
-        ReleaseDC(NULL, screen);
-        if (ok) break;
         Sleep(20);
     }
+    obelisk = GetModuleHandleW(L"wineobelisk.drv") != NULL;
+    visible = IsWindowVisible(window) && !IsIconic(window);
+    if (visible && (dc = GetDC(window)))
+    {
+        left = GetPixel(dc, 50, 40);
+        right = GetPixel(dc, 150, 40);
+        ReleaseDC(window, dc);
+    }
+    fprintf(stderr, "fex-x64-window: wineobelisk.drv=%d visible=%d client COLORREFs=%#lx,%#lx\n",
+            obelisk, visible, left, right);
+    ok = obelisk && visible && left == colors[0] && right == colors[1];
     DestroyWindow(window);
 done:
     fprintf(stderr, "fex-x64-window: display=%dx%d bpp=%lu\n", width, height, mode.dmBitsPerPel);

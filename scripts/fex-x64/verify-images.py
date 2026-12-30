@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Statically check the unpacked Linux/FEX and WineHQ images before packaging."""
+"""Statically check the native Darwin FEX host, x86-64 Wine and optional graphics images."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -11,10 +11,10 @@ import sys
 
 
 EM_X86_64 = 62
-EM_AARCH64 = 183
 WINE = 'opt/wine-devel'
 UNIX = 'x86_64-unix'
 WINDOWS = 'x86_64-windows'
+UNIX_LOADERS = {'wine', 'wine-preloader', 'wine64', 'wine64-preloader'}
 SYSTEM_PE = {
     'ntdll.dll', 'kernel32.dll', 'kernelbase.dll', 'advapi32.dll', 'user32.dll',
     'win32u.dll', 'gdi32.dll', 'shell32.dll', 'msvcrt.dll', 'ucrtbase.dll',
@@ -23,13 +23,90 @@ SYSTEM_PE = {
 }
 
 
-def elf(data, machine):
+def check_dylib(data, pos, size, minimum):
+    if size < minimum:
+        raise ValueError('truncated Mach-O dylib command')
+    offset, = struct.unpack_from('<I', data, pos + 8)
+    if not minimum <= offset < size:
+        raise ValueError('invalid Mach-O dylib name offset')
+    end = data.find(b'\0', pos + offset, pos + size)
+    if end <= pos + offset:
+        raise ValueError('empty or unterminated Mach-O dylib name')
+    parts = data[pos + offset:end].lower().split(b'/')
+    library = parts[-1].removeprefix(b'lib').split(b'.', 1)[0]
+    for framework in ('Virtualization', 'Hypervisor'):
+        name = framework.lower().encode()
+        if name + b'.framework' in parts or library == name:
+            raise ValueError(f'forbidden Mach-O dependency: {framework}')
+
+
+def macho(data, *, dylib=False):
+    # mach_header_64: little-endian, thin CPU_TYPE_ARM64, MH_EXECUTE or MH_DYLIB.
+    if len(data) < 32 or data[:4] != b'\xcf\xfa\xed\xfe':
+        raise ValueError('expected a thin 64-bit Mach-O image')
+    cpu, kind, count, command_bytes = struct.unpack_from('<I4xIII', data, 4)
+    if cpu != 0x0100000c or kind != (6 if dylib else 2):
+        raise ValueError('expected an ARM64 Mach-O ' + ('dynamic library' if dylib else 'executable'))
+    pos, end = 32, 32 + command_bytes
+    if end > len(data) or count > command_bytes // 8:
+        raise ValueError('invalid Mach-O load command table')
+    macos = False
+    has_id = False
+    entry = None
+    executable = []
+    for _ in range(count):
+        if pos + 8 > end:
+            raise ValueError('truncated Mach-O load command')
+        cmd, length = struct.unpack_from('<II', data, pos)
+        if length < 8 or length % 8 or pos + length > end:
+            raise ValueError('invalid Mach-O load command size')
+        # LC_LOAD_DYLIB, PREBOUND, WEAK, REEXPORT, LAZY and UPWARD (ignore LC_REQ_DYLD).
+        if (cmd & 0x7fffffff) in (0xc, 0x10, 0x18, 0x1f, 0x20, 0x23):
+            check_dylib(data, pos, length, 20 if cmd == 0x10 else 24)
+        elif cmd == 0xd:  # LC_ID_DYLIB
+            if not dylib or has_id:
+                raise ValueError('unexpected Mach-O dylib ID')
+            check_dylib(data, pos, length, 24)
+            has_id = True
+        elif cmd == 0x32:  # LC_BUILD_VERSION
+            if length < 24:
+                raise ValueError('truncated Mach-O build version')
+            platform, tools = struct.unpack_from('<I8xI', data, pos + 8)
+            if platform != 1 or length != 24 + 8 * tools:
+                raise ValueError('expected a macOS Mach-O build version')
+            macos = True
+        elif cmd in (0x24, 0x25, 0x2f, 0x30):  # LC_VERSION_MIN_*
+            if cmd != 0x24 or length != 16:
+                raise ValueError('expected a macOS Mach-O version')
+            macos = True
+        elif cmd == 0x19:  # LC_SEGMENT_64
+            if length < 72:
+                raise ValueError('truncated Mach-O segment')
+            start, size, prot, sections = struct.unpack_from('<QQ4xII', data, pos + 40)
+            if length != 72 + 80 * sections or start + size > len(data):
+                raise ValueError('invalid Mach-O segment')
+            if size and prot & 4:  # VM_PROT_EXECUTE
+                executable.append((start, start + size))
+        elif cmd == 0x80000028:  # LC_MAIN
+            if dylib or length != 24 or entry is not None:
+                raise ValueError('invalid Mach-O entry command')
+            entry, = struct.unpack_from('<Q', data, pos + 8)
+        pos += length
+    if pos != end or not macos:
+        raise ValueError('inconsistent load commands or missing macOS platform')
+    if dylib:
+        if not has_id or not executable:
+            raise ValueError('missing Mach-O dylib ID or executable segment')
+    elif entry is None or entry < end or entry % 4 or not any(a <= entry and entry + 4 <= b for a, b in executable):
+        raise ValueError('missing or invalid executable Mach-O entry point')
+
+
+def elf(data):
     if len(data) < 64 or data[:7] != b'\x7fELF\x02\x01\x01':
         raise ValueError('expected a little-endian ELF64 image')
     kind, actual, version = struct.unpack_from('<HHI', data, 16)
-    if actual != machine:
-        wanted = 'EM_AARCH64' if machine == EM_AARCH64 else 'EM_X86_64'
-        raise ValueError(f'expected {wanted}, got ELF e_machine={actual}')
+    if actual != EM_X86_64:
+        raise ValueError(f'expected EM_X86_64, got ELF e_machine={actual}')
     ehsize, entsize, count = struct.unpack_from('<HHH', data, 52)
     offset, = struct.unpack_from('<Q', data, 32)
     if version != 1 or ehsize != 64 or kind not in (2, 3):  # ET_EXEC or ET_DYN
@@ -134,8 +211,7 @@ def pe(data):
 
 @contextmanager
 def directory(parent, path):
-    # Open each component relative to a pinned directory. No inspected path
-    # needs a symlink in the WineHQ layout (bin's unrelated aliases are ignored).
+    # Open each component relative to a pinned directory, never through a link.
     try:
         with ExitStack() as stack:
             for name in path.split('/'):
@@ -149,16 +225,18 @@ def directory(parent, path):
 def check_image(name, role, data):
     # WineHQ also ships static archives, extensionless loaders and PE files
     # with less common suffixes (e.g. .cpl, .ocx and .acm).
-    if role == WINDOWS:
+    if role in ('fex', 'dylib'):
+        macho(data, dylib=role == 'dylib')
+    elif role == WINDOWS:
         if data[:2] != b'MZ' and not name.lower().endswith(('.dll', '.exe', '.sys', '.drv')):
             return 0
         pe(data)
     else:
         if role == UNIX and data[:4] != b'\x7fELF' and not (
-            name.endswith('.so') or '.so.' in name or name in ('wine', 'wine-preloader')
+            name.endswith('.so') or '.so.' in name or name in UNIX_LOADERS
         ):
             return 0
-        elf(data, EM_AARCH64 if role == 'fex' else EM_X86_64)
+        elf(data)
     return 1
 
 
@@ -168,6 +246,8 @@ def check_file(folder, name, role):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise ValueError('expected a regular file')
+        if role == 'fex' and not info.st_mode & 0o111:
+            raise ValueError('host file is not executable')
         if not info.st_size:
             return check_image(name, role, b'')
         with mmap.mmap(fd, 0, access=mmap.ACCESS_READ) as data:
@@ -178,7 +258,7 @@ def check_file(folder, name, role):
         os.close(fd)
 
 
-def scan(folder, role, required=()):
+def scan(folder, role, required=(), *, aliases=None):
     names = os.listdir(folder)
     missing = set(required).difference(names)
     if missing:
@@ -193,6 +273,13 @@ def scan(folder, role, required=()):
                 count += scan(child, role)
         elif stat.S_ISREG(mode):
             count += check_file(folder, name, role)
+        elif stat.S_ISLNK(mode) and aliases and name in aliases:
+            expected, target_dir = aliases[name]
+            if os.readlink(name, dir_fd=folder) != expected:
+                raise ValueError(f'{name}: unexpected Wine alias target')
+            # Never open the link text (not even the known ../ path). Only the
+            # fixed leaf in the pinned Unix directory is opened with O_NOFOLLOW.
+            check_file(target_dir, expected.rsplit('/', 1)[-1], 'wine')
         else:
             raise ValueError(f'{name}: unexpected link or special file')
     return count
@@ -207,19 +294,43 @@ def check_architectures(names):
             raise ValueError(f'unexpected Wine architecture: {name}')
 
 
-def verify(root):
+def check_graphics(base):
+    with directory(base, 'graphics') as graphics:
+        if any(name.lower() == 'x86_64' for name in os.listdir(graphics)):
+            raise ValueError('unexpected graphics/x86_64')
+        with directory(graphics, 'bin') as tools:
+            check_file(tools, 'virgl_test_server', 'fex')
+        with directory(graphics, 'libexec') as tools:
+            check_file(tools, 'virgl_render_server', 'fex')
+        with directory(graphics, 'lib') as libs:
+            scan(libs, 'dylib', {'libepoxy.0.dylib', 'libvirglrenderer.1.dylib'})
+        with directory(graphics, 'dxmt-native.framework/Versions/A') as framework:
+            check_file(framework, 'dxmt-native', 'dylib')
+    with directory(base, 'windows') as windows:
+        for name in ('d3d11.dll', 'dxgi.dll'):
+            check_file(windows, name, WINDOWS)
+
+
+def verify(root, graphics=False):
     base = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        with directory(base, 'usr/bin') as tools:
-            for name in ('FEX', 'FEXServer'):
-                check_file(tools, name, 'fex')
-        with directory(base, WINE + '/bin') as tools:
-            for name in ('wine', 'wineserver'):
-                check_file(tools, name, 'wine')
-        with directory(base, WINE + '/lib/wine') as lib:
+        with directory(base, 'bin') as tools:
+            check_file(tools, 'fexdarwin-run', 'fex')
+            if graphics:
+                check_file(tools, 'wsd', 'fex')
+        if graphics:
+            check_graphics(base)
+        with directory(base, WINE) as wine, directory(wine, 'lib/wine') as lib:
             check_architectures(os.listdir(lib))
             with directory(lib, UNIX) as folder:
-                unix = scan(folder, UNIX, {'ntdll.so'})
+                with directory(wine, 'bin') as tools:
+                    scan(tools, 'wine', {'wine', 'wineserver'}, aliases={
+                        'wine': ('../lib/wine/x86_64-unix/wine', folder),
+                    })
+                unix = scan(folder, UNIX, {'ntdll.so', 'wine', 'wine-preloader'}, aliases={
+                    'wine-preloader': ('wine64-preloader', folder),
+                    'wine64': ('wine', folder),
+                })
             with directory(lib, WINDOWS) as folder:
                 windows = scan(folder, WINDOWS, SYSTEM_PE)
             return unix, windows
@@ -230,11 +341,15 @@ def verify(root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', metavar='ROOT')
+    parser.add_argument('--graphics', action='store_true', help='also check wsd, virgl, DXMT and the Windows graphics DLLs')
+    args = parser.parse_args()
     try:
-        unix, windows = verify(parser.parse_args().root)
+        unix, windows = verify(args.root, graphics=args.graphics)
     except (OSError, ValueError) as error:
         sys.exit(f'verify-images: {error}')
-    print(f'Verified AArch64 FEX + FEXServer, x86_64 wine + wineserver, {unix} Unix ELF, {windows} AMD64 PE')
+    print(f'Verified macOS ARM64 Mach-O fexdarwin-run, x86_64 wine + wineserver, {unix} Unix ELF, {windows} AMD64 PE')
+    if args.graphics:
+        print('Verified ARM64 wsd, virgl servers and graphics libraries, AMD64 d3d11.dll + dxgi.dll')
 
 
 if __name__ == '__main__':

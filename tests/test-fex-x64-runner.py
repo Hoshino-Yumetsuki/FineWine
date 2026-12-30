@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline contract tests. Only the copied runner and a fake run-vm are executed."""
+"""Offline contract tests. Only the copied runner and a fake run-fex are executed."""
 
 import json
 import os
@@ -15,7 +15,7 @@ import uuid
 
 
 RUNNER = Path(__file__).resolve().parents[1] / 'scripts/fex-x64/runner.py'
-RUNTIME = 'fex-linux-x64'
+RUNTIME = 'fex-darwin-x64'
 FAKE_BACKEND = r'''
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
@@ -45,7 +45,8 @@ if config.get('ignore_term'):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 record = dict(state=str(state), request=str(request), files=sorted(p.name for p in request.iterdir()),
               argv=(request / 'argv').read_bytes().decode('utf-8'),
-              cwd=(request / 'cwd').read_bytes().decode('utf-8'))
+              cwd=(request / 'cwd').read_bytes().decode('utf-8'),
+              settings=json.loads((request / 'options').read_bytes()))
 if (request / 'input.exe').exists():
     record['input'] = (request / 'input.exe').read_bytes().hex()
 with (root / 'calls').open('a') as f:
@@ -76,16 +77,19 @@ class RunnerTests(unittest.TestCase):
         self.home.mkdir()
         self.runner = self.root / 'runner.py'
         shutil.copy(RUNNER, self.runner)
-        for name in ('kernel', 'initrd', 'runtime.raw', 'vm'):
-            (self.root / name).touch()
-        (self.root / 'vm').chmod(0o700)
-        backend = self.root / 'run-vm'
+        self.assets = ('bin/fexdarwin-run', 'bin/wsd', 'probes/wine-session.sh', 'verify-images.py',
+                       'sysroot/bin/sh', 'opt/wine-devel/bin/wine', 'opt/wine-devel/bin/wineserver')
+        for name in self.assets:
+            item = self.root / name
+            item.parent.mkdir(parents=True, exist_ok=True)
+            item.touch(mode=0o700)
+        backend = self.root / 'run-fex'
         backend.write_text('#!' + sys.executable + '\n' + FAKE_BACKEND)
         backend.chmod(0o700)
         self.behavior()
         self.prefix = self.base / 'FineWine prefix'
         self.metadata = dict(id=str(uuid.uuid4()).upper(), runtimeID=RUNTIME, runnerTarget='x64')
-        self.state_root = self.home / 'Library/Application Support/FineWine-FEX'
+        self.state_root = self.home / 'Library/Application Support/FineWine-FEX-Darwin'
         self.state = self.state_root / self.metadata['id'].lower()
         self.write_prefix(self.prefix)
         self.result = self.base / 'run.result.json'
@@ -129,6 +133,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual({p['key']: p['path'] for p in programs}, {
             'architecture': r'C:\windows\system32\fex-x64-guest.exe',
             'driver': r'C:\windows\system32\fex-x64-driver.exe',
+            'display': r'C:\windows\system32\fex-x64-window.exe',
+            'd3d11': r'C:\windows\system32\fex-x64-d3d.exe',
         })
         for program in programs:
             self.assertTrue(program['path'].startswith('C:\\windows\\'))
@@ -170,7 +176,7 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse((self.root / 'calls').exists())
 
     def test_incomplete_installation(self):
-        for name in ('kernel', 'initrd', 'runtime.raw', 'vm', 'run-vm'):
+        for name in (*self.assets, 'run-fex'):
             with self.subTest(name=name):
                 component = self.root / name
                 missing = component.rename(self.root / 'missing')
@@ -178,7 +184,7 @@ class RunnerTests(unittest.TestCase):
                 self.call('tool', '--tool', 'cmd', '--result', self.result, status=125)
                 self.assertEqual(json.loads(self.result.read_text())['failure'], 'runner')
                 missing.rename(component)
-        (self.root / 'run-vm').chmod(0o600)
+        (self.root / 'run-fex').chmod(0o600)
         self.call('launch', '--app-key', 'architecture', status=125)
         self.assertFalse((self.root / 'calls').exists())
 
@@ -190,7 +196,7 @@ class RunnerTests(unittest.TestCase):
                       '--wait', 'tree', '--result', self.result, status=5)
         self.assertEqual(p.stdout, b'guest\x00\xffoutput')
         self.assertIn(b'backend diagnostic', p.stderr)
-        self.assertEqual(p.stderr.splitlines()[-1], b'fex-linux-x64: exit 3221225477 (0xC0000005)')
+        self.assertEqual(p.stderr.splitlines()[-1], b'fex-darwin-x64: exit 3221225477 (0xC0000005)')
         result = json.loads(self.result.read_text())
         self.assertEqual((result['protocol'], result['status'], result['exitCode'], result['exitCodeHex']),
                          (1, 'exited', 3221225477, '0xC0000005'))
@@ -199,7 +205,7 @@ class RunnerTests(unittest.TestCase):
         call, = self.calls()
         self.assertEqual(Path(call['state']), self.state)
         self.assertFalse(Path(call['request']).exists())
-        self.assertEqual(call['files'], ['argv', 'cwd'])
+        self.assertEqual(call['files'], ['argv', 'cwd', 'options'])
         self.assertEqual(call['argv'], '\0'.join([path, *args, '']))
         self.assertEqual(call['cwd'], cwd)
         self.assertEqual([p.name for p in self.prefix.iterdir()], ['finewine.json'])
@@ -214,37 +220,33 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len({c['request'] for c in calls}), len(calls))
         self.assertTrue(all(c['cwd'] == '' and not Path(c['request']).exists() for c in calls))
 
-    def test_network_is_opt_in_per_uuid_and_self_checks_remain_offline(self):
-        path = r'C:\windows\system32\cmd.exe'
-        self.call('launch', '--path', path)
-        self.assertEqual(self.query('network', '--mode', 'nat'), {'network': 'nat'})
-        self.call('launch', '--path', path)
-        other = self.base / 'other'
-        self.write_prefix(other, id=str(uuid.uuid4()))
-        self.call('launch', '--path', path, prefix=other)
+    def test_fex_options_are_typed_and_isolated(self):
+        self.write_prefix(self.prefix, settings={'fastX87': True, 'translateSingleBlocks': True,
+                                                'checkRewrittenCode': 'yes', 'unknown': 'ignored'})
         self.call('launch', '--app-key', 'architecture')
-        self.assertEqual(self.query('network', '--mode', 'off'), {'network': 'off'})
-        self.call('launch', '--path', path)
-        self.assertEqual(['nat' in c['files'] for c in self.calls()], [False, True, False, False, False])
-        self.call('network', '--mode', 'invalid', status=127)
+        other = self.base / 'other'
+        self.write_prefix(other, id=str(uuid.uuid4()), settings={'checkRewrittenCode': True})
+        self.call('launch', '--app-key', 'driver', prefix=other)
+        a, b = self.calls()
+        self.assertEqual(a['settings'], dict(fastX87=True, translateSingleBlocks=True,
+                                             checkRewrittenCode=False, graphics=False, probe=True))
+        self.assertFalse(b['settings']['fastX87'])
+        self.assertTrue(b['settings']['checkRewrittenCode'])
+        self.assertNotEqual(a['state'], b['state'])
 
-    def test_graphical_probe_is_offscreen_and_interactive_tools_are_explicit(self):
-        (self.root / 'backend.json').write_text(json.dumps({'graphics': True}))
-        self.assertIn('display', {p['key'] for p in self.query('programs')['programs']})
+    def test_graphical_probes_and_tools_are_explicit(self):
         self.call('launch', '--app-key', 'display')
         self.call('tool', '--tool', 'notepad')
         self.call('tool', '--tool', 'cmd', status=126)
         display, notepad = self.calls()
-        self.assertIn('offscreen', display['files'])
-        self.assertNotIn('offscreen', notepad['files'])
+        self.assertTrue(display['settings']['graphics'])
+        self.assertTrue(notepad['settings']['graphics'])
+        self.assertFalse(notepad['settings']['probe'])
         self.assertEqual(notepad['argv'], r'C:\windows\system32\notepad.exe' + '\0')
 
-    def test_headless_tools_are_refused_without_starting_backend(self):
-        for tool in ('notepad', 'regedit', 'settings', 'cmd'):
-            self.call('tool', '--tool', tool, '--result', self.result, status=126)
-            result = json.loads(self.result.read_text())
-            self.assertEqual((result['status'], result['failure']), ('failed', 'refused'))
-            self.assertIn('no display', result['reason'])
+    def test_no_legacy_backend_fallback(self):
+        self.write_prefix(self.prefix, runtimeID='fex-linux-x64')
+        self.assert_invalid_prefix()
         self.assertFalse((self.root / 'calls').exists())
 
     def test_only_one_explicit_regular_exe_is_copied(self):
@@ -253,7 +255,7 @@ class RunnerTests(unittest.TestCase):
         (self.base / 'other.exe').write_bytes(b'other')
         self.call('run-file', '--file', exe, '--arg', '--quiet', '--arg', '', '--wait', 'tree')
         call, = self.calls()
-        self.assertEqual(call['files'], ['argv', 'cwd', 'input.exe'])
+        self.assertEqual(call['files'], ['argv', 'cwd', 'input.exe', 'options'])
         self.assertEqual(call['argv'], r'C:\FineWineInput\input.exe' + '\0--quiet\0\0')
         self.assertEqual(call['cwd'], '')
         self.assertEqual(call['input'], exe.read_bytes().hex())
@@ -295,7 +297,7 @@ class RunnerTests(unittest.TestCase):
             with self.subTest(code=code, status=status):
                 self.behavior(code=code, status=status)
                 p = self.call('launch', '--app-key', 'driver', '--result', self.result, status=125)
-                self.assertIn(b'fex-linux-x64: failed runner:', p.stderr.splitlines()[-1])
+                self.assertIn(b'fex-darwin-x64: failed runner:', p.stderr.splitlines()[-1])
                 result = json.loads(self.result.read_text())
                 self.assertEqual((result['status'], result['failure'], result['exitCode']),
                                  ('failed', 'runner', None))
@@ -331,7 +333,7 @@ class RunnerTests(unittest.TestCase):
     def assert_terminated(self, process, result, code):
         _, err = process.communicate(timeout=5)
         self.assertEqual(process.returncode, code, err)
-        self.assertEqual(err.splitlines()[-1], b'fex-linux-x64: terminated')
+        self.assertEqual(err.splitlines()[-1], b'fex-darwin-x64: terminated')
         data = json.loads(result.read_text())
         self.assertEqual(data['status'], 'terminated')
         self.assertIsNone(data['exitCode'])

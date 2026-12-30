@@ -1,19 +1,15 @@
 #!/usr/bin/env python3
-"""Stage pinned Ubuntu Noble, FEX and WineHQ payloads. Never install or run them.
+# SPDX-License-Identifier: LGPL-2.1-or-later
+"""Stage the pinned Voile Linux userland and native DXMT graphics only.
 
-The locks pin runtime subsets, not an apt installation (no i386, desktop,
-maintainer scripts or package manager). Kernel debs use the arm cache prefix.
---graphics adds Xorg, client libraries, CJK fonts and Ubuntu's Mozilla CA set,
-not Mesa drivers or a Vulkan ICD.
-Use Python 3.14+ with compression.zstd, or install the host zstd command.
+The pin comes from Voile's Ed25519-verified release feed. The cache holds the
+original archive; no release program, installer or package script is executed.
 """
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
 import hashlib
 import json
+import lzma
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -23,329 +19,241 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-
-try:
-    from compression.zstd import ZstdFile
-except ImportError:
-    ZstdFile = None
+import unicodedata
 
 
 LOCK = Path(__file__).with_name('packages.lock.json')
-GRAPHICS_LOCK = LOCK.with_name('graphics.lock.json')
-ORIGINS = {
-    'arm': 'https://ports.ubuntu.com/ubuntu-ports/',
-    'x64': 'https://archive.ubuntu.com/ubuntu/',
-    'fex': 'https://ppa.launchpadcontent.net/fex-emu/fex/ubuntu/',
-    'wine': 'https://dl.winehq.org/wine-builds/ubuntu/',
-}
-GROUPS = ('arm', 'fex', 'x64', 'wine', 'kernel')
-LIB_DIRS = {'arm': 'usr/lib/aarch64-linux-gnu', 'x64': 'usr/lib/x86_64-linux-gnu'}
-CJK_FONT = 'usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf'
-CA_CONFIG = 'etc/ca-certificates.conf'
-CA_ROOT = 'usr/share/ca-certificates'
-CA_NAME = re.compile(r'mozilla/[\w.+=-]+\.crt')
+VERSION = 'v26.3.0-29.beta2'
+ROOT = f'voile-{VERSION}'
+ARCHIVE = ROOT + '.tar.xz'
+URL = f'https://github.com/Zagrios/Voile/releases/download/{VERSION}/{ARCHIVE}'
 CHUNK = 1024 * 1024
+WINE = 'opt/wine-devel'
+UNIX = 'lib/wine/x86_64-unix'
+PE = 'lib/wine/x86_64-windows'
+LICENSES = 'licenses/voile'
+SOURCE = LICENSES + '/source.json'
+WINE_LINKS = {
+    f'{WINE}/bin/wine': f'../{UNIX}/wine',
+    f'{WINE}/{UNIX}/wine-preloader': 'wine64-preloader',
+    f'{WINE}/{UNIX}/wine64': 'wine',
+}
+FRAMEWORK = 'graphics/dxmt-native.framework'
+GRAPHICS_LINKS = {
+    f'{FRAMEWORK}/Versions/Current': 'A',
+    f'{FRAMEWORK}/dxmt-native': 'Versions/Current/dxmt-native',
+}
+LINKS = {**WINE_LINKS, **GRAPHICS_LINKS}
+GRAPHICS = {
+    'graphics/bin/virgl_test_server', 'graphics/libexec/virgl_render_server',
+    'graphics/lib/libepoxy.0.dylib', 'graphics/lib/libvirglrenderer.1.dylib',
+    f'{FRAMEWORK}/Versions/A/dxmt-native', *GRAPHICS_LINKS,
+}
+WINDOWS = {'windows/d3d11.dll', 'windows/dxgi.dll'}
+NOTICES = {'wine.txt', 'dxmt.txt', 'dxmt-COPYING.LIB.txt', 'llvm.txt', 'freetype.txt',
+           'gnutls.txt', 'glib.txt', 'gmp.txt', 'nettle.txt', 'pcre2.txt', 'proxy-libintl.txt'}
+REQUIRED = {
+    *WINDOWS, *GRAPHICS, *WINE_LINKS, SOURCE, f'{LICENSES}/wine.txt', f'{LICENSES}/linux/lock.json',
+    'sysroot/usr/bin/dash', 'sysroot/usr/lib/x86_64-linux-gnu/libc.so.6',
+    f'{WINE}/bin/wineserver', f'{WINE}/share/wine/wine.inf',
+    *(f'{WINE}/{UNIX}/{name}' for name in ('wine', 'wine64-preloader', 'ntdll.so', 'wineobelisk.so', 'nptunix.so')),
+    *(f'{WINE}/{PE}/{name}' for name in ('ntdll.dll', 'kernel32.dll', 'wineboot.exe', 'wineobelisk.drv', 'nptunix.dll')),
+}
 
 
-@dataclass(frozen=True)
-class Package:
-    group: str
-    name: str
-    url: str
-    size: int
-    sha256: str
-    graphics: bool = False
-
-    @property
-    def tag(self):
-        return 'arm' if self.group == 'kernel' else self.group
-
-    @property
-    def filename(self):
-        return self.tag + '-' + self.url.rsplit('/', 1)[-1]
-
-    @property
-    def destination(self):
-        return 'arm' if self.group == 'fex' else self.group
+def load_lock(path=LOCK):
+    pin = json.loads(path.read_text(encoding='utf-8'))
+    if (not isinstance(pin, dict) or pin.get('format') != 1 or pin.get('version') != VERSION
+            or pin.get('url') != URL or type(pin.get('size')) is not int or pin['size'] <= 0
+            or not isinstance(pin.get('sha256'), str) or not re.fullmatch('[0-9a-f]{64}', pin['sha256'])):
+        raise ValueError('invalid Voile release pin')
+    return pin
 
 
-def load_lock(path=LOCK, *, graphics=False):
-    groups = tuple(LIB_DIRS) if graphics else GROUPS
-    lock = json.loads(path.read_text(encoding='utf-8'))
-    if not isinstance(lock, dict) or lock.pop('format', None) != 1 or set(lock) != set(groups):
-        raise ValueError(f'invalid {path.name} format or groups')
-    packages = []
-    for group in groups:
-        if not isinstance(lock[group], dict) or not lock[group]:
-            raise ValueError(f'empty or invalid package group: {group}')
-        for name, entry in lock[group].items():
-            if not isinstance(entry, dict) or set(entry) != {'url', 'size', 'sha256'}:
-                raise ValueError(f'invalid package fields: {group}/{name}')
-            pkg = Package(group, name, graphics=graphics, **entry)
-            arch = 'arm64' if pkg.tag in ('arm', 'fex') else 'amd64'
-            prefix = ORIGINS[pkg.tag] + 'pool/main/'
-            pattern = rf'[a-z0-9+.-]+/[a-z0-9+.-]+/{re.escape(name)}_[a-zA-Z0-9.+~-]+_({arch}|all)\.deb'
-            if (not isinstance(pkg.url, str) or not isinstance(pkg.sha256, str)
-                    or not re.fullmatch(r'[a-z0-9][a-z0-9+.-]*', name) or not pkg.url.startswith(prefix)
-                    or not re.fullmatch(pattern, pkg.url[len(prefix):]) or '/..' in pkg.url
-                    or type(pkg.size) is not int or pkg.size <= 0 or not re.fullmatch('[0-9a-f]{64}', pkg.sha256)):
-                raise ValueError(f'invalid package pin: {group}/{name}')
-            packages.append(pkg)
-    return packages
-
-
-def selection(graphics):
-    packages = load_lock()
-    if graphics:
-        packages.extend(load_lock(GRAPHICS_LOCK, graphics=True))
-    if len({(p.tag, p.name) for p in packages}) != len(packages):
-        raise ValueError('duplicate package in locks')
-    return packages
-
-
-def verified_copy(pkg, source, dest):
-    # Unpack the bytes we hashed, not a cache path that may subsequently change.
+def verified_copy(pin, source, private):
+    # No cache path is re-opened after verification. In particular a concurrent
+    # cache replacement cannot change the archive supplied to the tar reader.
     fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as src:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size != pkg.size:
-            raise ValueError(f'{pkg.filename}: expected a regular file of {pkg.size} bytes')
+        if not stat.S_ISREG(info.st_mode) or info.st_size != pin['size']:
+            raise ValueError(f'{source}: expected a regular file of {pin["size"]} bytes')
         digest = hashlib.sha256()
-        with dest.open('xb') as out:
-            while chunk := src.read(CHUNK):
-                out.write(chunk)
-                digest.update(chunk)
-            if out.tell() != pkg.size or digest.hexdigest() != pkg.sha256:
-                raise ValueError(f'{pkg.filename}: size or SHA256 mismatch')
+        while chunk := src.read(CHUNK):
+            if private.tell() + len(chunk) > pin['size']:
+                raise ValueError(f'{source}: size changed during verification')
+            private.write(chunk)
+            digest.update(chunk)
+        if private.tell() != pin['size'] or digest.hexdigest() != pin['sha256']:
+            raise ValueError(f'{source}: size or SHA256 mismatch')
+    private.seek(0)
 
 
-def fetch(pkg, cache, stage):
-    cached = cache / pkg.filename
-    staged = stage / pkg.filename
+def fetch(pin, cache, private):
+    cached = cache / ARCHIVE
     if os.path.lexists(cached):
-        verified_copy(pkg, cached, staged)
+        verified_copy(pin, cached, private)
         return
-    print(f'Downloading {pkg.filename}', flush=True)
+    print(f'Downloading {ARCHIVE}', flush=True)
     with tempfile.TemporaryDirectory(prefix='.fetch-', dir=cache) as scratch:
-        partial = Path(scratch) / 'download.deb'
+        partial = Path(scratch) / 'download.part'
         subprocess.run(['/usr/bin/curl', '-q', '-fsSL', '--proto', '=https', '--proto-redir', '=https',
-                        '--retry', '3', '--connect-timeout', '20', '--max-time', '300',
-                        '--max-filesize', str(pkg.size), '-o', partial, pkg.url], check=True)
-        verified_copy(pkg, partial, staged)
+                        '--retry', '3', '--connect-timeout', '20', '--max-time', '900',
+                        '--max-filesize', str(pin['size']), '-o', partial, pin['url']], check=True)
+        verified_copy(pin, partial, private)
         try:
-            os.link(partial, cached)  # Atomic publication; never replace another build's file.
+            os.link(partial, cached)  # Atomic publication without replacing another build's file.
         except FileExistsError:
-            pass  # We already have a verified private copy.
+            pass  # Our own private snapshot is already verified.
 
 
-@contextmanager
-def payload(deb, part='data'):
-    # Print a single member. Never materialize ar-supplied filenames or run
-    # package scripts, including when reading ca-certificates' control data.
-    prefix = part + '.tar'
-    names = subprocess.check_output(['/usr/bin/ar', 't', deb], text=True).splitlines()
-    members = [n for n in names if n.startswith(prefix)]
-    if len(members) != 1 or members[0][len(prefix):] not in ('', '.zst', '.gz', '.xz'):
-        raise ValueError(f'{deb.name}: expected one supported {prefix} member')
-    member = members[0]
-    with ExitStack() as stack:
-        processes = []
-
-        def pipe(command, stdin=None):
-            process = stack.enter_context(subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE))
-            processes.append(process)
-            return stack.enter_context(process.stdout)
-
-        stream = pipe(['/usr/bin/ar', 'p', deb, member])
-        if member.endswith('.zst'):
-            if ZstdFile is not None:
-                stream = stack.enter_context(ZstdFile(stream, 'rb'))
-            else:
-                zstd = shutil.which('zstd')
-                if not zstd:
-                    raise ValueError(f'{member} requires Python compression.zstd or the host zstd command')
-                compressed = stream
-                stream = pipe([zstd, '-dc'], compressed)
-                compressed.close()
-        with tarfile.open(fileobj=stream, mode='r|*', bufsize=CHUNK) as archive:
-            yield archive
-        # A tar reader can stop before the last padding block. Drain the pipe
-        # and check both tools rather than treating a broken pipeline as success.
-        while stream.read(CHUNK):
-            pass
-        for process in reversed(processes):
-            if process.wait():
-                raise subprocess.CalledProcessError(process.returncode, process.args)
+# The Debian root includes another Wine (including i386), launch shims and
+# graphics demos. Keep runtime data and libraries, not its alternate engines.
+ROOT_TOOLS = frozenset('''
+    sh dash env ld.so cat echo printf test [ true false pwd ls id groups uname
+    basename dirname readlink realpath stat head tail cut tr sort uniq wc expr
+    cp mv rm mkdir rmdir ln chmod touch mktemp sleep date timeout getconf getent
+    locale iconv fc-list fc-match fc-cache fc-query fc-scan
+'''.split())
+ROOT_DATA = {'X11', 'alsa', 'ca-certificates', 'fontconfig', 'fonts', 'glib-2.0',
+             'gst-plugins-base', 'gstreamer-1.0', 'iso-codes', 'locale',
+             'libmysofa', 'libthai', 'mime', 'xml'}
+ROOT_ETC = {'passwd', 'group', 'hosts', 'resolv.conf', 'nsswitch.conf', 'gai.conf',
+            'ld.so.conf', 'ld.so.conf.d', 'fonts', 'ca-certificates', 'ssl', 'gss', 'pulse'}
+ROOT_ENTRIES = {'bin', 'lib', 'lib64', 'sbin', 'usr/sbin', 'dev', 'proc', 'sys', 'home', 'opt', 'tmp', 'run', 'var'}
+EXCLUDED_PREFIXES = ('steam', 'lsteamclient', 'xgameruntime', 'i386-', 'aarch64-', 'arm64-',
+                     'libvirt', 'virtio', 'vmware', 'qemu', 'rosetta', 'hypervisor', 'virtualization')
 
 
-def link_target(path, target):
-    # The guest's absolute Fontconfig links must not refer to the build Mac.
-    if (path.parent == PurePosixPath('etc/fonts/conf.d')
-            and target == '/usr/share/fontconfig/conf.avail/' + path.name):
-        return '../../..' + target
-    parts = PurePosixPath(target).parts
-    # Only leading '..' components are safe: never traverse a link and then pop it.
-    up = parts.count('..')
-    if not parts or target.startswith('/') or up > len(path.parent.parts) or '..' in parts[up:]:
-        raise ValueError(f'unsafe symlink: {path} -> {target}')
-    return target
+def sysroot_path(path):
+    parts = path.parts
+    name = str(path)
+    if len(parts) == 5 and parts[:3] == ('usr', 'share', 'doc') and path.name == 'copyright':
+        return f'{LICENSES}/debian/{parts[3]}/copyright'
+    if name.startswith('usr/lib/x86_64-linux-gnu/'):
+        keep = (parts[3] not in ('wine', 'dri', 'gbm', 'vdpau')
+                and not path.name.startswith(('libvulkan_', 'libVkLayer_')) and path.name != 'gst-ptp-helper')
+    elif name.startswith('usr/bin/'):
+        keep = len(parts) == 3 and path.name in ROOT_TOOLS
+    elif name.startswith('usr/share/'):
+        keep = parts[2] in ROOT_DATA
+    elif name.startswith('etc/'):
+        keep = parts[1] in ROOT_ETC or name == 'etc/X11/rgb.txt'
+    else:
+        keep = (name in ROOT_ENTRIES
+                or name.startswith(('usr/lib64/', 'usr/lib/locale/', 'usr/lib/ssl/', 'usr/lib/sasl2/')))
+    return 'sysroot/' + name if keep else None
 
 
-# These packages also ship unrelated libraries (e.g. GLib's GIO needs a
-# separate mount stack; libxml2 uses ICU data and uc, not its test suite).
-LIB_SUBSETS = {
-    'libglib2.0-0t64': ('libglib-2.0', 'libgobject-2.0'),
-    'libicu74': ('libicudata', 'libicuuc'),
-    'libcap2': ('libcap',),
-    'libbrotli1': ('libbrotlicommon', 'libbrotlidec'),
-    'libexpat1': ('libexpat',),
-}
+def destination(member):
+    """Translate only approved paths, before creating any filesystem entry."""
+    path = PurePosixPath(member)
+    if (not path.parts or path.parts[0] != ROOT or '..' in path.parts or str(path) != member
+            or re.search(r'[\\:\x00-\x1f\x7f]', member)):
+        raise ValueError(f'unsafe archive path: {member!r}')
+    rel = path.relative_to(ROOT)
+    name = str(rel)
+    if name == 'runtime.json':
+        return SOURCE
+    if name.startswith('licenses/'):
+        notice = str(rel.relative_to('licenses'))
+        if notice in NOTICES or (notice.startswith(('linux/', 'gstreamer/'))
+                                 and notice.endswith(('.txt', '.rst', '.json'))):
+            return f'{LICENSES}/{notice}'
+    if not name.startswith('linux/'):
+        return None
+    part = rel.relative_to('linux')
+    if str(part) in GRAPHICS or str(part) in WINDOWS:
+        return str(part)
+    if any(s.casefold().startswith(EXCLUDED_PREFIXES) for s in part.parts):
+        return None
+    if part.parts[0] == 'wine':
+        wine = part.relative_to('wine')
+        if (str(wine) in ('bin/wine', 'bin/wineserver') or str(wine.parent) in (UNIX, PE)
+                or str(wine) == 'share/wine/wine.inf' or str(wine.parent) in ('share/wine/fonts', 'share/wine/nls', 'share/wine/winmd')):
+            return f'{WINE}/{wine}'
+    if part.parts[0] == 'root' and len(part.parts) > 1:
+        return sysroot_path(part.relative_to('root'))
+    return None
 
 
-def graphics_file(pkg, path):
-    if pkg.name == 'fonts-droid-fallback':
-        return pkg.group == 'arm' and str(path) == CJK_FONT
-    if pkg.name == 'ca-certificates':
-        return pkg.group == 'arm' and (str(path) == CA_CONFIG or (
-            path.is_relative_to(CA_ROOT) and CA_NAME.fullmatch(str(path.relative_to(CA_ROOT))) is not None))
-    if pkg.group == 'arm' and (str(path) == 'usr/bin/xkbcomp'
-                               or str(path).startswith(('usr/lib/xorg/', 'usr/share/X11/'))):
-        return True
-    # Only top-level shared libraries and their SONAME links. In particular,
-    # don't include dri/, gbm/dri_gbm.so or the GLib host utilities.
-    if str(path.parent) != LIB_DIRS[pkg.group]:
-        return False
-    stem, sep, _ = path.name.partition('.so.')
-    subset = LIB_SUBSETS.get(pkg.name)
-    return bool(sep) and stem.startswith('lib') and (subset is None or stem in subset)
+def check_link(name, target):
+    if name in LINKS:
+        if target != LINKS[name]:
+            raise ValueError(f'unexpected alias: {name} -> {target}')
+        return
+    # The Debian root has relative usrmerge, library and font links. Only
+    # leading '..' can be reasoned about without following another symlink.
+    path = PurePosixPath(target)
+    up = path.parts.count('..')
+    depth = len(PurePosixPath(name).parts) - 2  # exclude sysroot/ and the filename
+    if (not name.startswith('sysroot/') or not path.parts or path.is_absolute() or str(path) != target
+            or re.search(r'[\\:\x00-\x1f\x7f]', target) or up > depth or '..' in path.parts[up:]):
+        raise ValueError(f'unsafe symlink: {name} -> {target}')
 
 
-def filter_payload(source, output, pkg):
-    # Re-emit just ordinary entries. This also strips pax overrides, ownership,
-    # ACLs and privileged bits before bsdtar sees anything from the package.
-    copyright_path = f'usr/share/doc/{pkg.name}/copyright'
-    required = set()
-    if pkg.name == 'util-linux':
-        required.update(('usr/bin/setpriv', copyright_path))
-    if pkg.graphics:
-        required.add(copyright_path)
-    has_payload = False
-    with tarfile.open(fileobj=output, mode='w|', bufsize=CHUNK, copybufsize=CHUNK) as clean:
-        for entry in source:
-            path = PurePosixPath(entry.name)
-            if path.is_absolute() or '..' in path.parts or (not path.parts and not entry.isdir()):
-                raise ValueError(f'unsafe archive path: {entry.name}')
-            if not path.parts:
-                continue
-            name = str(path)
-            if name in required:
-                if not entry.isfile():
-                    raise ValueError(f'{name}: expected a regular file')
-                required.remove(name)
-            elif pkg.name == 'util-linux':
-                continue
-            elif pkg.graphics:
-                if entry.isdir() or not graphics_file(pkg, path):
-                    continue
-                if pkg.name in ('ca-certificates', 'fonts-droid-fallback') and not entry.isfile():
-                    raise ValueError(f'{name}: expected a regular file')
-                has_payload = True
-            info = tarfile.TarInfo(name)
-            info.mode = entry.mode & 0o755
-            info.mtime = int(entry.mtime)
-            if entry.isdir():
-                info.type = tarfile.DIRTYPE
-            elif entry.issym():
-                info.type = tarfile.SYMTYPE
-                info.linkname = link_target(path, entry.linkname)
-            elif entry.isfile() and not entry.issparse() and entry.size >= 0:
-                info.size = entry.size
-            else:
-                raise ValueError(f'unsupported archive entry: {name}')
-            clean.addfile(info, source.extractfile(entry) if info.isfile() else None)
-    if required:
-        raise ValueError(f'{pkg.filename}: missing {sorted(required)}')
-    if pkg.graphics and not has_payload:
-        raise ValueError(f'{pkg.filename}: no graphics payload selected')
-
-
-def unpack(pkg, deb, target):
-    # Keep bsdtar's traversal and symlink protections enabled. Never overwrite
-    # a previous package's files. Read through the final tar padding to EOF:
-    # otherwise bsdtar can close the pipe while tarfile is still writing zeros.
-    command = ['/usr/bin/bsdtar', '-xkf', '-', '--ignore-zeros', '--no-same-owner', '--no-same-permissions',
-               '--no-xattrs', '--no-acls', '--no-fflags', '--no-mac-metadata', '-C', target]
-    with payload(deb) as source, subprocess.Popen(command, stdin=subprocess.PIPE) as tar:
-        with tar.stdin as output:
-            filter_payload(source, output, pkg)
-        if tar.wait():
-            raise subprocess.CalledProcessError(tar.returncode, command)
-
-
-def default_ca_config(deb):
-    # Noble generates the conffile at install time. On a fresh install its
-    # debconf config selects CERTS_LIST. Read only that literal, never eval it
-    # or assume every .crt in the archive is trusted (it includes an example).
-    lists = []
-    with payload(deb, 'control') as control:
-        for entry in control:
-            if PurePosixPath(entry.name) == PurePosixPath('config') and entry.isfile():
-                text = control.extractfile(entry).read().decode('utf-8')
-                lists.extend(re.findall(r'^CERTS_LIST="([^"\n]+)"$', text, re.MULTILINE))
-    if len(lists) != 1:
-        raise ValueError('expected one literal CERTS_LIST in ca-certificates control/config')
-    names = [name.strip() for name in lists[0].split(',')]
-    if not all(CA_NAME.fullmatch(name) for name in names):
-        raise ValueError('unexpected certificate in CERTS_LIST')
-    return '\n'.join(names) + '\n'
-
-
-def enabled_certs(config):
-    enabled = {}
-    disabled = set()
-    for line in config.splitlines():
-        line = line.strip()
-        if not line or line.startswith('#'):
+def extract(archive, output):
+    """Stream into a new private tree. Never use extractall or apply tar metadata."""
+    if output.is_symlink() or any(output.iterdir()):
+        raise ValueError('extraction requires an empty, private directory')
+    output = output.resolve(strict=True)
+    pending = {}
+    seen = set()
+    files = set()
+    for entry in archive:
+        name = destination(entry.name)
+        if name is None:
             continue
-        name = line.removeprefix('!')
-        if not CA_NAME.fullmatch(name):
-            raise ValueError(f'invalid {CA_CONFIG} entry: {line!r}')
-        if line.startswith('!'):
-            disabled.add(name)
+        key = unicodedata.normalize('NFC', name).casefold()
+        if key in seen:
+            raise ValueError(f'duplicate archive path: {name}')
+        seen.add(key)
+        dest = output / name
+        if name in LINKS and not entry.issym():
+            raise ValueError(f'expected a symlink: {name}')
+        if entry.isdir():
+            dest.mkdir(parents=True, exist_ok=True)
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if entry.issym():
+            check_link(name, entry.linkname)
+            pending[name] = entry.linkname
+        elif entry.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not entry.issparse() and entry.size >= 0:
+            with archive.extractfile(entry) as src, dest.open('xb') as out:
+                shutil.copyfileobj(src, out, CHUNK)
+                if out.tell() != entry.size:
+                    raise ValueError(f'truncated archive entry: {name}')
+            dest.chmod(0o755 if entry.mode & 0o111 and not name.startswith(LICENSES + '/') else 0o644)
         else:
-            enabled[name] = None
-    names = [name for name in enabled if name not in disabled]
-    if not names:
-        raise ValueError(f'no enabled certificates in {CA_CONFIG}')
-    return names
+            raise ValueError(f'unsupported archive entry: {name}')
+        files.add(name)
+
+    # Every parent directory already exists. A link with descendants therefore
+    # collides with a real directory, and no file is ever written through it.
+    for name, target in pending.items():
+        (output / name).symlink_to(target)
+    for name in pending:
+        tree = WINE if name in WINE_LINKS else name.partition('/')[0]
+        resolved = (output / name).resolve(strict=True)
+        if not resolved.is_relative_to(output / tree):
+            raise ValueError(f'link escapes {tree}: {name}')
+    return files
 
 
-def build_ca_bundle(arm, deb):
-    """Use only this image's explicit Ubuntu selection, never the host CA store."""
-    config = arm / CA_CONFIG
-    if not os.path.lexists(config):
-        config.parent.mkdir(parents=True, exist_ok=True)
-        with config.open('x', encoding='utf-8') as out:
-            out.write(default_ca_config(deb))
-    if config.is_symlink() or not config.is_file():
-        raise ValueError(f'expected a regular {CA_CONFIG}')
-    certs = []
-    for name in enabled_certs(config.read_text(encoding='utf-8')):
-        path = arm / CA_ROOT / name
-        if path.is_symlink() or not path.is_file():
-            raise ValueError(f'missing or unsafe enabled certificate: {name}')
-        pem = path.read_bytes().rstrip(b'\r\n')
-        if not re.fullmatch(rb'-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+\n-----END CERTIFICATE-----', pem):
-            raise ValueError(f'expected one PEM certificate: {name}')
-        certs.append(pem + b'\n')
-    bundle = arm / 'etc/ssl/certs/ca-certificates.crt'
-    bundle.parent.mkdir(parents=True, exist_ok=True)
-    with bundle.open('xb') as out:
-        out.writelines(certs)
-    print(f'Bundled {len(certs)} Ubuntu CA certificates')
+def validate(output, files):
+    missing = REQUIRED - files
+    if missing:
+        raise ValueError(f'incomplete Voile archive: missing {sorted(missing)}')
+    manifest = json.loads((output / SOURCE).read_text(encoding='utf-8'))
+    if not isinstance(manifest, dict) or manifest.get('version') != VERSION or manifest.get('contract') != 1:
+        raise ValueError('unexpected Voile runtime version or contract')
+    for name in ('sysroot/bin/sh', 'sysroot/lib64/ld-linux-x86-64.so.2', *WINE_LINKS, f'{FRAMEWORK}/dxmt-native'):
+        if not (output / name).is_file():
+            raise ValueError(f'missing runtime link target: {name}')
 
 
-def build(packages, cache, output):
+def build(cache, output):
+    pin = load_lock()
     cache_path, output_path = cache.resolve(), output.resolve()
     if (cache.is_symlink() or output.is_symlink() or cache_path.is_relative_to(output_path)
             or output_path.is_relative_to(cache_path)):
@@ -353,20 +261,12 @@ def build(packages, cache, output):
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
         cache.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='.verified-', dir=output) as work:
-            stage = Path(work)
-            with ThreadPoolExecutor(max_workers=6) as pool:
-                list(pool.map(lambda pkg: fetch(pkg, cache, stage), packages))
-            print(f'Verified {len(packages)} packages. Extracting into {output}', flush=True)
-            for pkg in packages:
-                target = output / pkg.destination
-                target.mkdir(exist_ok=True)
-                try:
-                    unpack(pkg, stage / pkg.filename, target)
-                    if pkg.graphics and pkg.group == 'arm' and pkg.name == 'ca-certificates':
-                        build_ca_bundle(target, stage / pkg.filename)
-                except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
-                    raise ValueError(f'{pkg.filename}: {error}') from error
+        with tempfile.TemporaryFile(dir=output) as snapshot:
+            fetch(pin, cache, snapshot)
+            print(f'Verified {ARCHIVE}. Staging Linux userland and native graphics.', flush=True)
+            with lzma.open(snapshot, 'rb') as stream, tarfile.open(fileobj=stream, mode='r|', bufsize=CHUNK) as tar:
+                files = extract(tar, output_path)
+            validate(output_path, files)
     except BaseException:
         shutil.rmtree(output)
         raise
@@ -374,15 +274,14 @@ def build(packages, cache, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--cache', required=True, type=Path, help='shared .deb download cache')
+    parser.add_argument('--cache', required=True, type=Path, help='directory for the pinned .tar.xz')
     parser.add_argument('--output', required=True, type=Path, help='new, non-existing work directory')
-    parser.add_argument('--graphics', action='store_true', help='also stage the optional Xorg and X11 runtime')
     args = parser.parse_args()
     try:
-        build(selection(args.graphics), args.cache, args.output)
-    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
+        build(args.cache, args.output)
+    except (OSError, EOFError, RuntimeError, ValueError, lzma.LZMAError, tarfile.TarError, subprocess.CalledProcessError) as error:
         sys.exit(f'packages: {error}')
-    print('Ready: arm/ (including FEX), x64/, wine/, kernel/')
+    print(f'Ready: {args.output} (sysroot, opt/wine-devel, graphics, windows, licenses/voile)')
 
 
 if __name__ == '__main__':

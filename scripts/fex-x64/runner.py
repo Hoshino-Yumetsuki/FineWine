@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -IB
-"""FineWine runner v1 for the installed Linux/FEX x64 guest."""
+"""FineWine runner v1 for the native Darwin/FEX x64 backend."""
 
 import argparse
 from contextlib import contextmanager, nullcontext
@@ -21,21 +21,20 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parent
-RUNTIME = 'fex-linux-x64'
+RUNTIME = 'fex-darwin-x64'
 TARGET = 'x64'
-STATE_ROOT = Path.home().absolute() / 'Library/Application Support/FineWine-FEX'
+STATE_ROOT = Path.home().absolute() / 'Library/Application Support/FineWine-FEX-Darwin'
 CONTROL = 'runner.sock'
 RUN_COMMANDS = ('launch', 'tool', 'run-file')
 SYSTEM = 'C:\\windows\\system32\\'
 PROGRAMS = {
     'architecture': ('Verify x64 architecture and services', SYSTEM + 'fex-x64-guest.exe', ('--services',)),
     'driver': ('Verify x64 driver', SYSTEM + 'fex-x64-driver.exe', ()),
+    'display': ('Verify Cocoa display', SYSTEM + 'fex-x64-window.exe', ()),
+    'd3d11': ('Verify D3D11 on Metal', SYSTEM + 'fex-x64-d3d.exe', ()),
 }
 
 
-GRAPHICS = (ROOT / 'backend.json').is_file() and json.loads((ROOT / 'backend.json').read_text()).get('graphics') is True
-if GRAPHICS:
-    PROGRAMS['display'] = ('Verify virtual display', SYSTEM + 'fex-x64-window.exe', ())
 TOOLS = {
     'notepad': SYSTEM + 'notepad.exe', 'regedit': r'C:\windows\regedit.exe',
     'control': SYSTEM + 'control.exe', 'taskmgr': SYSTEM + 'taskmgr.exe',
@@ -58,12 +57,10 @@ class Parser(argparse.ArgumentParser):
 def parse(command, words, args):
     parser = Parser(add_help=False, allow_abbrev=False)
     if command not in ('hello', 'targets'):
-        if command not in ('check', 'programs', 'running', 'stop', 'network', *RUN_COMMANDS):
+        if command not in ('check', 'programs', 'running', 'stop', *RUN_COMMANDS):
             parser.error('unknown command: ' + command)
         parser.add_argument('--prefix', required=True, type=Path)
         parser.add_argument('--target', required=command != 'running', default=TARGET)
-    if command == 'network':
-        parser.add_argument('--mode', required=True, choices=['nat', 'off'])
     if command == 'programs':
         parser.add_argument('--icons')
     if command == 'stop':
@@ -102,9 +99,10 @@ def parse(command, words, args):
 
 
 def installation():
-    for name in ('kernel', 'initrd', 'runtime.raw', 'vm', 'run-vm'):
+    for name in ('bin/fexdarwin-run', 'bin/wsd', 'run-fex', 'probes/wine-session.sh', 'verify-images.py',
+                 'sysroot/bin/sh', 'opt/wine-devel/bin/wine', 'opt/wine-devel/bin/wineserver'):
         path = ROOT / name
-        if not path.is_file() or not os.access(path, os.X_OK if name in ('vm', 'run-vm') else os.R_OK):
+        if not path.is_file() or not os.access(path, os.X_OK if name != 'verify-images.py' else os.R_OK):
             raise Failure('runner', f'missing or inaccessible runtime component: {name}')
 
 
@@ -130,7 +128,7 @@ def prefix_state(args):
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as e:
         raise Failure('refused', f'invalid finewine.json or prefix UUID: {e}')
     if metadata.get('runtimeID') != RUNTIME or metadata.get('runnerTarget') != TARGET:
-        raise Failure('refused', 'not a dedicated fex-linux-x64/x64 prefix')
+        raise Failure('refused', 'not a dedicated fex-darwin-x64/x64 prefix')
     for marker in ('system.reg', 'drive_c', 'dosdevices'):
         if os.path.lexists(prefix / marker):
             raise Failure('refused', f'local Wine prefix contains {marker}')
@@ -160,8 +158,8 @@ def guest_path(path):
 
 def program(command, args):
     if command == 'tool':
-        if not GRAPHICS or args.tool not in TOOLS:
-            raise Failure('refused', f'tool {args.tool} is unavailable: the guest has no display or interactive console for it')
+        if args.tool not in TOOLS:
+            raise Failure('refused', f'tool {args.tool} is unavailable: no interactive console or unknown tool')
         return args.tool, [TOOLS[args.tool]], ''
     if command == 'run-file':
         if not args.file.is_absolute() or args.file.suffix.lower() != '.exe':
@@ -207,7 +205,7 @@ def reply(conn, answer):
 
 
 def session_active(child):
-    # run-vm can die on TERM while vm is still shutting down, even with all
+    # run-fex can die on TERM while Wine is still shutting down, even with all
     # inherited descriptors closed. On Darwin a zombie alone cannot receive
     # signal 0: keep the leader unreaped (and its PGID reserved) until the
     # whole group is gone. Other systems count zombies, so reap there first.
@@ -222,10 +220,9 @@ def session_active(child):
 
 @contextmanager
 def backend(state, request, lock):
-    env = os.environ.copy()
-    env.pop('WINEPREFIX', None)
+    env = {key: os.environ[key] for key in ('PATH', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'LC_ALL') if key in os.environ}
     # Inherit the directory lock so an orphaned backend cannot overlap a new launch.
-    with subprocess.Popen([ROOT / 'run-vm', state, request], cwd=ROOT, env=env,
+    with subprocess.Popen([ROOT / 'run-fex', state, request], cwd=ROOT, env=env,
                           stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(lock,)) as child:
         try:
             yield child
@@ -236,11 +233,10 @@ def backend(state, request, lock):
             print(file=sys.stderr)
 
 
-def supervise(listener, state, request, lock, name):
+def supervise(listener, state, request, lock, name, waiters):
     launch = {'launch': str(uuid.uuid4()), 'name': name, 'pid': None}
     requested = sent = None
     deadline = None
-    waiters = []
 
     def interrupt(signum, frame):
         nonlocal requested
@@ -283,15 +279,13 @@ def supervise(listener, state, request, lock, name):
             else:
                 conn.close()
     if requested:
-        for conn in waiters:
-            reply(conn, {'stopped': 1})
         return 'terminated', 137 if requested == signal.SIGKILL else 143
     if child.returncode:
-        raise Failure('runner', f'run-vm exited with status {child.returncode}')
+        raise Failure('runner', f'run-fex exited with status {child.returncode}')
     with regular_file('exit-code') as f:
         data = f.read(13)
     if not re.fullmatch(rb'[0-9]{1,10}(?:\r?\n)?', data) or int(data) > 0xffffffff:
-        raise Failure('runner', 'invalid exit-code from run-vm')
+        raise Failure('runner', 'invalid exit-code from run-fex')
     return 'exited', int(data)
 
 
@@ -300,6 +294,9 @@ def claim(prefix, state):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        owner = os.fstat(lock)
+        if owner.st_uid != os.getuid() or owner.st_mode & 0o022:
+            raise Failure('refused', 'unsafe state ownership or permissions')
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -314,15 +311,33 @@ def claim(prefix, state):
         os.close(lock)
 
 
-def network_enabled():
-    try:
-        with regular_file('network-nat') as f:
-            return f.read(5) == b'nat\n'
-    except FileNotFoundError:
-        return False
+def options(command, args, prefix):
+    # Only forward settings with a corresponding FEXCore implementation.
+    # Do not parse arbitrary host variables or inject flags by application name.
+    with regular_file(prefix / 'finewine.json') as f:
+        settings = json.load(f).get('settings', {})
+    if not isinstance(settings, dict):
+        raise Failure('refused', 'invalid prefix settings')
+    result = {key: settings.get(key) is True for key in
+              ('fastX87', 'translateSingleBlocks', 'checkRewrittenCode')}
+    key = args.app_key if command == 'launch' else None
+    result['probe'] = key in PROGRAMS
+    result['graphics'] = key not in ('architecture', 'driver') and not (
+        command == 'launch' and args.path and args.path.casefold() == (SYSTEM + 'cmd.exe').casefold())
+    return result
 
 
 def run(command, args, prefix, state):
+    waiters = []
+    try:
+        return launch(command, args, prefix, state, waiters)
+    finally:
+        # Do not acknowledge a stop until the state lock is released.
+        for conn in waiters:
+            reply(conn, {'stopped': 1})
+
+
+def launch(command, args, prefix, state, waiters):
     name, argv, cwd = program(command, args)
     try:
         source = regular_file(args.file) if command == 'run-file' else nullcontext()
@@ -333,11 +348,9 @@ def run(command, args, prefix, state):
             request = Path(directory)
             (request / 'argv').write_bytes(b''.join(arg.encode('utf-8') + b'\0' for arg in argv))
             (request / 'cwd').write_bytes(cwd.encode('utf-8'))
-            # The self-checks use the actual display, but never steal input focus.
-            if (command == 'launch' and args.app_key in PROGRAMS) or os.environ.get('FINEWINE_FEX_OFFSCREEN') == '1':
-                (request / 'offscreen').touch()
-            if not (command == 'launch' and args.app_key in PROGRAMS) and network_enabled():
-                (request / 'nat').touch()
+            (request / 'options').write_text(json.dumps(options(command, args, prefix)))
+            if command == 'launch' and args.app_key in ('architecture', 'driver'):
+                (request / args.app_key).touch()
             if exe is not None:
                 with (request / 'input.exe').open('xb') as dest:
                     shutil.copyfileobj(exe, dest)
@@ -347,7 +360,7 @@ def run(command, args, prefix, state):
                 listener.bind(CONTROL)
                 listener.listen()
                 try:
-                    return supervise(listener, state, request, lock, name)
+                    return supervise(listener, state, request, lock, name, waiters)
                 finally:
                     Path(CONTROL).unlink(missing_ok=True)
 
@@ -356,23 +369,9 @@ def query(command, args):
     if command == 'hello':
         return {'protocol': 1, 'runner': RUNTIME, 'version': '1.0', 'features': []}
     if command == 'targets':
-        return {'targets': [{'id': TARGET, 'name': 'Linux / FEX x64', 'state': 'stopped'}]}
+        return {'targets': [{'id': TARGET, 'name': 'Darwin / FEX x64', 'state': 'stopped'}]}
     prefix, state = prefix_state(args)
     owned = check_owner(state, prefix)
-    if command == 'network':
-        # Explicit CLI-only setting. Do not change FineWine metadata or any
-        # host service. Absence of the marker always means no network device.
-        with claim(prefix, state):
-            flag = Path('network-nat')
-            if args.mode == 'nat':
-                if not os.path.lexists(flag):
-                    with flag.open('xb') as f:
-                        f.write(b'nat\n')
-                if not network_enabled():
-                    raise Failure('refused', 'invalid network setting')
-            else:
-                flag.unlink(missing_ok=True)
-            return {'network': args.mode}
     if command == 'check':
         return {'ok': True}
     if command == 'programs':

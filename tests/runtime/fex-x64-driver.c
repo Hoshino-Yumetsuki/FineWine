@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * MinGW AMD64: define ORCHARD_FEX_DRIVER for orchardfex.sys, otherwise build
- * the controller. Only run inside the dedicated offline FEX guest (Z: is its own root).
+ * the controller. Only run inside the dedicated FEX Darwin prefix (Z: is the userspace root).
  */
 #if !defined(__x86_64__) || defined(__arm64ec__) || defined(_M_ARM64EC)
 #error This probe requires an AMD64 target
@@ -214,7 +214,7 @@ int main(void)
     const DWORD access = SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS | DELETE;
     SC_HANDLE scm, service;
     SERVICE_STATUS s;
-    static const WCHAR expected[] = L"\\??\\Z:\\data\\home\\prefix";
+    static const WCHAR expected[] = L"\\??\\Z:\\home\\user\\prefix";
     WCHAR opt[2], prefix[ARRAYSIZE(expected)];
     DWORD attrs, drives = GetLogicalDrives();
     BOOL ok = FALSE;
@@ -222,7 +222,7 @@ int main(void)
     if (GetEnvironmentVariableW(L"FINEWINE_FEX_TEST", opt, 2) != 1 || opt[0] != L'1' ||
         GetEnvironmentVariableW(L"WINECONFIGDIR", prefix, ARRAYSIZE(prefix)) != ARRAYSIZE(expected) - 1 ||
         _wcsicmp(prefix, expected) || drives != ((1u << 2) | (1u << 25)) ||
-        GetFileAttributesW(L"Z:\\ro\\usr\\bin\\FEX") == INVALID_FILE_ATTRIBUTES)
+        GetFileAttributesW(L"Z:\\opt\\wine\\bin\\wineserver") == INVALID_FILE_ATTRIBUTES)
     {
         fprintf(stderr, "Requires the private FEX test prefix (logical drives: %#lx)\n", drives);
         return 2;

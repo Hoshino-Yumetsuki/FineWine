@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Opt-in packaged FEX guest test: python3 -IB fex-x64-smoke.py ROOT [--work NEW_DIR].
+"""Test the packaged Darwin FEX runner: python3 -IB fex-x64-smoke.py ROOT [--work NEW_DIR].
 
-This boots real guests. --work keeps the binary stdout, stderr and result files,
-not the disposable HOME, prefixes or VM disks.
+Graphics probes open native macOS windows. --work keeps stdout, stderr and
+result files, not the disposable HOME or Wine prefixes.
 """
 
 import argparse
@@ -20,10 +20,10 @@ import time
 import uuid
 
 
-RUNTIME = 'fex-linux-x64'
+RUNTIME = 'fex-darwin-x64'
 TARGET = 'x64'
 QUERY_TIMEOUT = 15
-GUEST_TIMEOUT = 300
+RUN_TIMEOUT = 300
 FEX_MAPPINGS = {
     b'wineserver': b'bin/wineserver',
     b'services.exe': b'lib/wine/x86_64-unix/ntdll.so',
@@ -49,13 +49,14 @@ class Smoke:
         backend = root / 'backend.json'
         if backend.is_file() and json.loads(backend.read_bytes()).get('graphics') is True:
             self.probes['display'] = b'fex-x64-window: PASS'
+            self.probes['d3d11'] = b'fex-x64-d3d: PASS'
         self.work = work
         self.jobs = {}
         tmp = home / 'tmp'
         tmp.mkdir()
         self.env = {k: os.environ[k] for k in ('PATH', 'LANG', 'LC_ALL', 'USER', 'LOGNAME', 'SHELL')
                     if k in os.environ}
-        self.env.update(HOME=str(home), TMPDIR=str(tmp), FINEWINE_FEX_OFFSCREEN='1')
+        self.env.update(HOME=str(home), TMPDIR=str(tmp))
         self.prefixes = {}
         for name in ('A', 'B'):
             prefix = home / name
@@ -78,7 +79,7 @@ class Smoke:
                 argv.extend(['--arg', arg])
             argv.extend(['--wait', 'tree', '--result', self.log(tag, 'result.json')])
         print(f'[{tag}] {command}', flush=True)
-        # File-backed streams keep simultaneous boots independent and preserve NULs.
+        # Separate files preserve binary stdout and isolate concurrent launches.
         with self.log(tag, 'stdout').open('xb') as out, self.log(tag, 'stderr').open('xb') as err:
             child = subprocess.Popen(argv, env=self.env, cwd=self.prefixes.get(prefix, self.work),
                                      stdin=subprocess.DEVNULL, stdout=out, stderr=err, start_new_session=True)
@@ -116,7 +117,7 @@ class Smoke:
         return answer
 
     def finish(self, tag, code=0):
-        output = self.wait(tag, GUEST_TIMEOUT, code)
+        output = self.wait(tag, RUN_TIMEOUT, code)
         try:
             result = json.loads(self.log(tag, 'result.json').read_bytes())
         except (OSError, ValueError) as e:
@@ -130,10 +131,34 @@ class Smoke:
     def check_fex_mappings(self):
         lines = self.log('architecture', 'stderr').read_bytes().splitlines()
         for name, image in FEX_MAPPINGS.items():
-            pattern = re.compile(rb'fex-linux-x64: ' + re.escape(name) + rb' pid=[1-9][0-9]* via FEX, mapped '
+            pattern = re.compile(rb'fex-darwin-x64: ' + re.escape(name) + rb' pid=[1-9][0-9]* via FEX, mapped '
                                  + re.escape(image))
             self.require('architecture', any(pattern.fullmatch(line) for line in lines),
                          f'missing live FEX mapping for {name.decode()}: {image.decode()}')
+
+    def check_graphics(self, tag):
+        # Match the same window within this launch. The overlay counter can
+        # reset at destruction, so retain evidence from earlier wsd snapshots.
+        shown, presented, two_frames = set(), set(), set()
+        for line in self.log(tag, 'stderr').read_bytes().splitlines():
+            if match := re.fullmatch(rb'wsd: window (\d+) shown by macOS', line):
+                shown.add(match[1])
+            elif match := re.fullmatch(rb'wsd: window (\d+) \[[^]]+\]: (.*)', line):
+                fields = dict(re.findall(rb'\b(presented|overlay_presented)=(\d+)(?=\s|$)', match[2]))
+                if int(fields.get(b'presented', 0)) >= 1:
+                    presented.add(match[1])
+                if int(fields.get(b'overlay_presented', 0)) >= 2:
+                    two_frames.add(match[1])
+            elif match := re.fullmatch(rb'neptune unixlib wsi \(wsd\): .*?\b(\d+) shown events\b.*'
+                                       rb', window (\d+)', line):
+                if int(match[1]) >= 2:
+                    two_frames.add(match[2])
+
+        self.require(tag, shown, 'missing wsd window shown by macOS')
+        self.require(tag, shown & presented, 'no shown wsd window with presented >= 1')
+        if tag == 'd3d11':
+            self.require(tag, shown & presented & two_frames,
+                         'expected overlay_presented >= 2 or at least two Neptune shown events for the same window')
 
     def run(self):
         hello = self.query('hello')
@@ -155,6 +180,8 @@ class Smoke:
             self.require(key, marker in output.splitlines(), f'missing {marker!r} in stdout: {output[-512:]!r}')
             if key == 'architecture':
                 self.check_fex_mappings()
+            elif key in ('display', 'd3d11'):
+                self.check_graphics(key)
 
         self.start('echo', 'run-file', 'A', '--file', self.echo, args=ECHO_ARGS)
         output = self.finish('echo', ECHO_CODE)

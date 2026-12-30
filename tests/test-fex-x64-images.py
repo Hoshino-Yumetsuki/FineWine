@@ -1,17 +1,33 @@
-"""Static image checks. Synthetic images stay in memory; no guest code is run."""
+"""Static Darwin host and Wine image checks. No inspected code is run."""
 
 import importlib.util
 import os
 from pathlib import Path
 from struct import pack, pack_into
+import tempfile
 import unittest
-from unittest.mock import patch
 
 
 REPO = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location('verify_images', REPO / 'scripts/fex-x64/verify-images.py')
 images = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(images)
+
+
+def dylib(path, command=0xc, offset=24):
+    size = (offset + len(path) + 1 + 7) & ~7
+    header = pack('<III', command, size, offset)
+    return (header.ljust(offset, b'\0') + path).ljust(size, b'\0')
+
+
+def macho(*imports, cpu=0x0100000c, kind=2, platform=1):
+    # One executable __TEXT page, LC_BUILD_VERSION and LC_MAIN or LC_ID_DYLIB.
+    text = pack('<II16sQQQQIIII', 0x19, 72, b'__TEXT', 0x100000000, 4096, 0, 4096, 5, 5, 0, 0)
+    version = pack('<6I', 0x32, 24, platform, 0x0f0000, 0x0f0000, 0)
+    identity = dylib(b'@rpath/libtest.dylib', 0xd) if kind == 6 else pack('<IIQQ', 0x80000028, 24, 0x800, 0)
+    commands = text + version + identity + b''.join(imports)
+    header = pack('<8I', 0xfeedfacf, cpu, 0, kind, 3 + len(imports), len(commands), 0, 0)
+    return bytearray(header + commands).ljust(4096, b'\0')
 
 
 def elf(machine):
@@ -65,15 +81,49 @@ def relocated(version, symbol, by_va=False):
 
 
 class ImageTests(unittest.TestCase):
+    def test_thin_arm64_macos_executable(self):
+        data = macho(dylib(b'/usr/lib/libSystem.B.dylib'), dylib(b'@rpath/IOKit.framework/IOKit'))
+        data.extend(b'Hypervisor.framework Virtualization.framework')  # not dependencies
+        self.assertEqual(images.check_image('fexdarwin-run', 'fex', data), 1)
+        for bad in (b'', b'#!/bin/sh', elf(183), macho(cpu=0x01000007), macho(kind=6),
+                    macho(platform=2), b'\xca\xfe\xba\xbe' + data[4:], data[:31], data[:150]):
+            with self.assertRaises(ValueError):
+                images.check_image('fexdarwin-run', 'fex', bad)
+
+    def test_forbidden_macho_imports(self):
+        for cmd in (0xc, 0x10, 0x80000018, 0x8000001f, 0x20, 0x80000023):
+            for path in (b'/System/Library/Frameworks/Virtualization.framework/Versions/A/Virtualization',
+                         b'@rpath/Hypervisor.framework/Hypervisor', b'@loader_path/libHypervisor.dylib'):
+                with self.subTest(cmd=cmd, path=path), self.assertRaisesRegex(ValueError, 'Virtualization|Hypervisor'):
+                    images.macho(macho(dylib(b'/usr/lib/libSystem.B.dylib'), dylib(path, cmd, 28)))
+
+    def test_invalid_macho_load_commands(self):
+        # Bad counts, alignment, lengths, non-executable segment, platform tools and entry point.
+        for offset, value in [(16, 2), (16, 4), (20, 0xffffffff), (36, 0), (36, 71), (36, 4096),
+                              (32 + 60, 1), (104, 0), (104 + 20, 1), (128, 0), (128 + 8, 4096)]:
+            data = macho()
+            pack_into('<I', data, offset, value)
+            with self.subTest(offset=offset, value=value), self.assertRaises(ValueError):
+                images.macho(data)
+        for cmd in (pack('<II', 0xc, 8), pack('<III12x', 0xc, 24, 24),
+                    pack('<III12x8s', 0xc, 32, 24, b'non-null'), pack('<III12x', 0xc, 24, 8)):
+            with self.assertRaises(ValueError):
+                images.macho(macho(cmd))
+
+    def test_macho_dylib_needs_its_own_id(self):
+        data = macho(kind=6)
+        images.macho(data, dylib=True)
+        pack_into('<I', data, 128, 0xc)  # an import isn't LC_ID_DYLIB
+        with self.assertRaisesRegex(ValueError, 'dylib ID'):
+            images.macho(data, dylib=True)
+
     def test_elf_roles_and_extensionless_loader(self):
-        for name, role, machine in [('FEX', 'fex', 183), ('FEXServer', 'fex', 183),
-                                    ('wine', 'wine', 62), ('wineserver', 'wine', 62),
-                                    ('ntdll.so', images.UNIX, 62), ('wine-preloader', images.UNIX, 62),
-                                    ('unexpected', images.UNIX, 62)]:
+        for name, role in [('wine', 'wine'), ('wineserver', 'wine'), ('wine', images.UNIX),
+                           ('ntdll.so', images.UNIX), ('wine-preloader', images.UNIX), ('unexpected', images.UNIX)]:
             with self.subTest(name=name):
-                self.assertEqual(images.check_image(name, role, elf(machine)), 1)
+                self.assertEqual(images.check_image(name, role, elf(62)), 1)
                 with self.assertRaisesRegex(ValueError, 'e_machine'):
-                    images.check_image(name, role, elf(62 if machine == 183 else 183))
+                    images.check_image(name, role, elf(183))
 
     def test_truncated_and_non_elf_images(self):
         for data in (b'', b'#!/bin/sh', elf(62)[:64], elf(62)[:-1]):
@@ -83,7 +133,7 @@ class ImageTests(unittest.TestCase):
             data = elf(62)
             data[offset] = 0
             with self.assertRaises(ValueError):
-                images.elf(data, 62)
+                images.elf(data)
 
     def test_archives_are_not_images(self):
         for role in (images.UNIX, images.WINDOWS):
@@ -130,24 +180,184 @@ class ImageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 images.pe(pe()[:end])
 
-    def test_other_wine_architectures_and_missing_system_images(self):
+    def test_other_wine_architectures(self):
         for extra in ('aarch64-unix', 'arm64ec-windows', 'arm64-windows', 'i386-unix', 'i386-windows'):
             with self.assertRaisesRegex(ValueError, extra):
                 images.check_architectures([images.UNIX, images.WINDOWS, extra])
-        for name in ('ntdll.dll', 'kernel32.dll', 'kernelbase.dll', 'wineboot.exe',
-                     'services.exe', 'winedevice.exe', 'ntoskrnl.exe'):
-            with patch('os.listdir', return_value=list(images.SYSTEM_PE - {name})):
-                with self.assertRaisesRegex(ValueError, name):
-                    images.scan(-1, images.WINDOWS, images.SYSTEM_PE)
 
 
-class UbuntuWineHQTests(unittest.TestCase):
+class LayoutTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='fex-darwin-images-')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.host = self.root / 'bin/fexdarwin-run'
+        self.host.parent.mkdir()
+        self.host.write_bytes(macho())
+        self.host.chmod(0o755)
+        wine = self.root / 'opt/wine-devel'
+        self.bin = wine / 'bin'
+        self.unix = wine / 'lib/wine/x86_64-unix'
+        self.windows = wine / 'lib/wine/x86_64-windows'
+        for folder in (self.bin, self.unix, self.windows):
+            folder.mkdir(parents=True)
+        for path in (self.bin / 'wine', self.bin / 'wineserver', self.unix / 'wine',
+                     self.unix / 'wine-preloader', self.unix / 'ntdll.so'):
+            path.write_bytes(elf(62))
+            path.chmod(0o755)
+        for name in images.SYSTEM_PE:
+            (self.windows / name).write_bytes(pe())
+
+    def test_required_images(self):
+        self.assertEqual(images.verify(self.root), (3, len(images.SYSTEM_PE)))
+        for folder, names in [(self.bin, ['wine', 'wineserver']), (self.unix, ['ntdll.so', 'wine', 'wine-preloader']),
+                              (self.windows, ['ntdll.dll', 'kernel32.dll', 'kernelbase.dll', 'wineboot.exe',
+                                              'services.exe', 'winedevice.exe', 'ntoskrnl.exe'])]:
+            for name in names:
+                path = folder / name
+                missing = path.rename(self.root / 'missing')
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
+                    images.verify(self.root)
+                missing.rename(path)
+
+    def test_required_files_are_parsed_not_just_present(self):
+        for path, bad, reason in [
+            (self.host, macho(dylib(b'@rpath/Hypervisor.framework/Hypervisor')), 'Hypervisor'),
+            (self.unix / 'wine', b'#!/bin/sh', 'ELF64'),
+            (self.unix / 'wine-preloader', elf(183), 'EM_X86_64'),
+            (self.windows / 'winedevice.exe', pe(0xaa64), 'AMD64'),
+            (self.windows / 'ntoskrnl.exe', relocated(2, 6), 'ARM64X'),
+        ]:
+            original = path.read_bytes()
+            path.write_bytes(bad)
+            with self.subTest(name=path.name), self.assertRaisesRegex(ValueError, reason):
+                images.verify(self.root)
+            path.write_bytes(original)
+
+    def test_host_must_be_a_regular_executable(self):
+        self.host.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, 'executable'):
+            images.verify(self.root)
+        self.host.chmod(0o755)
+        target = self.host.rename(self.root / 'real-host')
+        with self.assertRaisesRegex(ValueError, 'fexdarwin-run'):
+            images.verify(self.root)
+        self.host.symlink_to(target)
+        with self.assertRaises(ValueError):
+            images.verify(self.root)
+
+    def voile_aliases(self):
+        (self.bin / 'wine').unlink()
+        (self.unix / 'wine-preloader').rename(self.unix / 'wine64-preloader')
+        aliases = {self.bin / 'wine': '../lib/wine/x86_64-unix/wine',
+                   self.unix / 'wine-preloader': 'wine64-preloader', self.unix / 'wine64': 'wine'}
+        for path, target in aliases.items():
+            path.symlink_to(target)
+        return aliases
+
+    def test_only_exact_voile_aliases_in_their_own_directories(self):
+        aliases = self.voile_aliases()
+        self.assertEqual(images.verify(self.root), (3, len(images.SYSTEM_PE)))
+        for path, target in aliases.items():
+            # Even equivalent spellings are not on the allowlist.
+            path.unlink()
+            path.symlink_to('./' + target)
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'alias target'):
+                images.verify(self.root)
+            path.unlink()
+            path.symlink_to(target)
+        (self.unix / 'nested').mkdir()
+        for path in (self.bin / 'wine64', self.unix / 'other', self.unix / 'nested/wine64', self.windows / 'wine64'):
+            path.symlink_to('wine')
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'unexpected link'):
+                images.verify(self.root)
+            path.unlink()
+
+    def test_alias_targets_must_be_real_x64_elf_files(self):
+        links = self.voile_aliases()
+        for link in links:
+            fd = os.open(link.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                with self.assertRaises(OSError):
+                    images.check_file(fd, link.name, 'wine')
+            finally:
+                os.close(fd)
+        for name in ('wine', 'wine64-preloader'):
+            path = self.unix / name
+            original = path.rename(self.root / name)
+            with self.assertRaises(ValueError):
+                images.verify(self.root)
+            path.symlink_to(original)
+            with self.assertRaises(ValueError):
+                images.verify(self.root)
+            path.unlink()
+            path.write_bytes(elf(183))
+            with self.assertRaisesRegex(ValueError, 'EM_X86_64'):
+                images.verify(self.root)
+            original.replace(path)
+
+    def graphics(self):
+        files = {
+            'bin/wsd': macho(),
+            'graphics/bin/virgl_test_server': macho(),
+            'graphics/libexec/virgl_render_server': macho(),
+            'graphics/lib/libepoxy.0.dylib': macho(kind=6),
+            'graphics/lib/libvirglrenderer.1.dylib': macho(kind=6),
+            'graphics/dxmt-native.framework/Versions/A/dxmt-native': macho(kind=6),
+            'windows/d3d11.dll': pe(),
+            'windows/dxgi.dll': pe(),
+        }
+        for name, data in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            if path.name in ('wsd', 'virgl_test_server', 'virgl_render_server'):
+                path.chmod(0o755)
+        return files
+
+    def test_graphics_required_files_and_architectures(self):
+        files = self.graphics()
+        images.verify(self.root, graphics=True)
+        for name, data in files.items():
+            path = self.root / name
+            missing = path.rename(self.root / 'missing')
+            with self.subTest(missing=name), self.assertRaisesRegex(ValueError, path.name):
+                images.verify(self.root, graphics=True)
+            missing.rename(path)
+            if name.startswith('windows/'):
+                bad, reason = relocated(1, 6), 'ARM64X'
+            elif name.startswith(('graphics/lib/', 'graphics/dxmt-native.framework/')):
+                bad, reason = macho(cpu=0x01000007, kind=6), 'ARM64'
+            else:
+                bad, reason = macho(dylib(b'@rpath/Virtualization.framework/Virtualization')), 'Virtualization'
+            path.write_bytes(bad)
+            with self.subTest(wrong_image=name), self.assertRaisesRegex(ValueError, reason):
+                images.verify(self.root, graphics=True)
+            path.write_bytes(data)
+
+    def test_graphics_rejects_x64_directory_and_wrong_library_type(self):
+        self.graphics()
+        foreign = self.root / 'graphics/x86_64'
+        foreign.mkdir()
+        with self.assertRaisesRegex(ValueError, 'graphics/x86_64'):
+            images.verify(self.root, graphics=True)
+        foreign.rmdir()
+        path = self.root / 'graphics/lib/libepoxy.0.dylib'
+        path.write_bytes(macho())
+        with self.assertRaisesRegex(ValueError, 'dynamic library'):
+            images.verify(self.root, graphics=True)
+        path.write_bytes(macho(dylib(b'@rpath/Hypervisor.framework/Hypervisor'), kind=6))
+        with self.assertRaisesRegex(ValueError, 'Hypervisor'):
+            images.verify(self.root, graphics=True)
+
+
+class DarwinWineTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # The downloaded build tree is intentionally not in source control.
         explicit = os.environ.get('FEX_X64_TEST_ROOT')
         if not explicit:
-            raise unittest.SkipTest('set FEX_X64_TEST_ROOT to an unpacked Ubuntu/WineHQ data tree')
+            raise unittest.SkipTest('set FEX_X64_TEST_ROOT to a staged Darwin FEX + Wine root')
         cls.root = Path(explicit)
 
     def test_unmodified_distribution(self):
@@ -155,14 +365,10 @@ class UbuntuWineHQTests(unittest.TestCase):
         self.assertGreater(unix, 1)
         self.assertGreater(windows, len(images.SYSTEM_PE))
 
-    def test_link_to_valid_elf_is_not_followed(self):
-        # Even this harmless WineHQ alias must not be opened as an image.
-        root = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        self.addCleanup(os.close, root)
-        with images.directory(root, 'opt/wine-devel/bin') as folder:
-            self.assertEqual(os.readlink('wineboot', dir_fd=folder), 'wine')
-            with self.assertRaises(OSError):
-                images.check_file(folder, 'wineboot', 'wine')
+    def test_staged_graphics(self):
+        if not os.path.lexists(self.root / 'graphics'):
+            self.skipTest('no graphics tree in the supplied root')
+        images.verify(self.root, graphics=True)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,173 @@
+#!/usr/bin/python3 -IB
+# SPDX-License-Identifier: LGPL-2.1-or-later
+"""Supervise native FEX, Cocoa and DXMT for a single FineWine launch."""
+
+from contextlib import ExitStack, contextmanager
+import json
+import mmap
+import os
+from pathlib import Path
+import platform
+import runpy
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent
+PARENT = os.getppid()
+
+
+def fail(reason):
+    raise ValueError(reason)
+
+
+def safe_directory(path):
+    path.mkdir(mode=0o700, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        fail('unsafe directory: ' + str(path))
+    return path
+
+
+def host_path(directory):
+    # Semicolons separate LKD bindings and a terminal ':ro' changes the mode.
+    if ';' in str(directory) or str(directory).endswith(':ro'):
+        fail('unsupported directory name for a FEX binding')
+    return str(directory)
+
+
+@contextmanager
+def process(args, env, cwd, stdout, stderr=None):
+    # Keep every helper in the private process group created by runner.py.
+    child = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
+    try:
+        yield child
+    finally:
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+
+
+@contextmanager
+def diagnostics():
+    # The Windows CRT may log one token at a time. Preserve complete Cocoa
+    # presentation records in probe logs rather than interleaving writers.
+    with tempfile.TemporaryFile() as log:
+        try:
+            yield log
+        finally:
+            log.seek(0)
+            sys.stderr.buffer.write(b'\n')
+            while data := log.read(65536):
+                sys.stderr.buffer.write(data)
+            sys.stderr.buffer.flush()
+
+
+def spawn_graphics(stack, env, scratch, cache, probe):
+    graphics = ROOT / 'graphics'
+    wsd = ROOT / 'FineWine FEX Display.app/Contents/MacOS/wsd'
+    if not wsd.samefile(ROOT / 'bin/wsd'):
+        fail('unexpected window server')
+    log = stack.enter_context(diagnostics()) if probe else sys.stderr
+    display = stack.enter_context(process([wsd, '--dir', scratch], env, scratch, log, log))
+    dxmt = str(graphics / 'dxmt-native.framework/Versions/A/dxmt-native')
+    graphics_env = dict(env, NPT_BACKEND='dxmt', DXMT_SHADER_CACHE_PATH=str(cache),
+                        RENDER_SERVER_EXEC_PATH=str(graphics / 'libexec/virgl_render_server'),
+                        NPT_D3D11_LIBRARY_PATH=dxmt, NPT_DXGI_LIBRARY_PATH=dxmt)
+    renderer = stack.enter_context(process([graphics / 'bin/virgl_test_server', '--no-virgl', '--no-fork',
+                                            '--multi-clients', '--socket-path', scratch / 'vtest.sock'],
+                                           graphics_env, scratch, sys.stderr))
+    deadline = time.monotonic() + 10
+    while not all((scratch / name).is_socket() for name in ('wsd.sock', 'vtest.sock')):
+        if display.poll() is not None or renderer.poll() is not None or time.monotonic() >= deadline:
+            fail('Cocoa or DXMT failed to start')
+        time.sleep(0.05)
+    return [display, renderer]
+
+
+def session(state, request, scratch):
+    verify = runpy.run_path(str(ROOT / 'verify-images.py'))
+    verify['verify'](ROOT, graphics=True)
+    if (ROOT / 'bin/fexdarwin.env').exists():
+        fail('unexpected FEX development overrides')
+    if (request / 'input.exe').exists():
+        with (request / 'input.exe').open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
+            verify['pe'](image)
+    home = safe_directory(state / 'home')
+    result = safe_directory(request / 'result')
+    tmp, shm = [safe_directory(scratch / name) for name in ('tmp', 'shm')]
+    # Avoid importing macOS credentials, DYLD paths, PATH or a parent Wine
+    # environment. Only explicit, per-prefix settings may change FEX options.
+    env = {'HOME': str(home), 'PATH': '/usr/bin:/bin', 'TMPDIR': str(tmp)}
+    options = json.loads((request / 'options').read_text())
+    fex = [ROOT / 'bin/fexdarwin-run', '--cwd', '/home/user']
+    for key, values in [('checkRewrittenCode', ['--smc=full']),
+                        ('translateSingleBlocks', ['--fex-config', 'MULTIBLOCK=0']),
+                        ('fastX87', ['--fex-config', 'X87REDUCEDPRECISION=1'])]:
+        if options.get(key) is True:
+            fex.extend(values)
+    bindings = {'/home/user': home, '/opt/wine': ROOT / 'opt/wine-devel', '/request': request,
+                '/result': result, '/opt/finewine': ROOT / 'probes', '/opt/neptune': ROOT / 'windows'}
+    variables = {'HOME': '/home/user', 'USER': 'user', 'LOGNAME': 'user', 'LANG': 'en_US.UTF-8',
+                 'PATH': '/opt/wine/bin:/usr/bin:/bin', 'WINEARCH': 'win64', 'WINEPREFIX': '/home/user/prefix',
+                 'WINEDEBUG': 'fixme-all', 'WINEDLLOVERRIDES': 'winemenubuilder.exe=d;winedbg.exe=d'}
+    with ExitStack() as stack:
+        helpers = []
+        if options['graphics']:
+            helpers = spawn_graphics(stack, env, scratch, safe_directory(state / 'dxmt-cache'), options['probe'])
+            bindings['/run/obelisk'] = scratch
+            variables.update(VTEST_SOCKET_NAME='/run/obelisk/vtest.sock', NPT_DEBUG='force_vtest')
+        writable = {'/home/user', '/result', '/run/obelisk'}
+        binds = ';'.join(f'{name}={host_path(path)}' + ('' if name in writable else ':ro')
+                         for name, path in bindings.items())
+        env = dict(env, FEXDARWIN_LKD='1', FEXDARWIN_ROOT=str(ROOT / 'sysroot'), FEXDARWIN_ROOT_RO='1',
+                   FEXDARWIN_BIND=binds, LKD_HOST_TMP=str(tmp), LKD_HOST_SHM=str(shm),
+                   FEXDARWIN_SUPERVISOR_PID=str(os.getpid()))
+        for name, value in variables.items():
+            fex.extend(['--env', f'{name}={value}'])
+        fex.extend(['/bin/sh', '/opt/finewine/wine-session.sh'])
+        engine = stack.enter_context(process(fex, env, scratch, None))
+        deadline = time.monotonic() + (180 if options['probe'] else 24 * 3600)
+        while engine.poll() is None:
+            if os.getppid() != PARENT or any(p.poll() is not None for p in helpers):
+                fail('lost launch supervisor or graphics helper')
+            if time.monotonic() > deadline:
+                fail('Wine session timed out')
+            time.sleep(0.1)
+        if engine.returncode:
+            fail(f'FEX or the Wine launcher failed ({engine.returncode})')
+    # This file is written by a Windows process. Never follow an output link
+    # into the Mac, and never interpret stdout or a host status as a DWORD.
+    path = result / 'exit-code'
+    if not stat.S_ISREG(path.lstat().st_mode) or path.is_symlink():
+        fail('invalid Wine exit record')
+    os.replace(path, state / 'exit-code')
+
+
+def main():
+    if len(sys.argv) != 3 or sys.platform != 'darwin' or platform.machine() != 'arm64':
+        fail('requires a native Apple Silicon runner')
+    state, request = (Path(p).resolve(strict=True) for p in sys.argv[1:])
+    if request.parent != state or not request.name.startswith('request-') or not (state / 'runner.owner').is_file():
+        fail('invalid launch directory')
+    # UNIX socket paths must stay short even with a very long macOS home.
+    with tempfile.TemporaryDirectory(prefix='fwfx-', dir='/private/tmp') as directory:
+        session(state, request, Path(directory))
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(143)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f'fex-darwin-x64: {exc}')
