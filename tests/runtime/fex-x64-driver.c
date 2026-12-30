@@ -9,6 +9,7 @@
 #ifdef ORCHARD_FEX_DRIVER
 #include <ntddk.h>
 #include <ntimage.h>
+#include "fex-x64-mutex.h"
 #else
 #include <windows.h>
 #include <winioctl.h>
@@ -132,6 +133,8 @@ NTSTATUS NTAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry)
         return STATUS_INVALID_IMAGE_FORMAT;
     driver_image = inspect(driver->DriverStart, (PVOID)DriverEntry, driver->DriverSize);
     kernel_image = inspect(kernel, pc, 0);
+    status = test_guarded_mutex();
+    if (status != STATUS_SUCCESS) return status;
     driver->DriverUnload = unload;
     driver->MajorFunction[IRP_MJ_CREATE] = dispatch;
     driver->MajorFunction[IRP_MJ_CLEANUP] = dispatch;

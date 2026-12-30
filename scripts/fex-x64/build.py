@@ -35,7 +35,8 @@ def probes(out):
     ddk = lib.parents[1] / 'include/ddk'
     jobs = [('guest', 'fex-x64-guest.exe', '-ladvapi32'),
             ('driver', 'fex-x64-driver.exe', '-ladvapi32'),
-            ('driver', 'orchardfex.sys', '-I' + str(ddk), '-DORCHARD_FEX_DRIVER', '-ffreestanding',
+            ('driver', 'orchardfex.sys', '-I' + str(ddk), '-DORCHARD_FEX_DRIVER',
+             '-DORCHARD_FEX_MUTEX_CONTENTION', '-ffreestanding',
              '-fno-stack-protector', '-nostdlib', '-shared', '-Wl,--subsystem,native,--entry,DriverEntry', '-lntoskrnl'),
             ('launch', 'fex-x64-launch.exe', '-municode'), ('echo', 'fex-x64-echo.exe', '-municode'),
             ('window', 'fex-x64-window.exe', '-lgdi32', '-luser32'),
@@ -78,6 +79,13 @@ def finish(output, target):
     run(output / 'runner.py', 'hello')
 
 
+def build_kernel(output):
+    exports = ['KeAcquireGuardedMutex', 'KeAcquireGuardedMutexUnsafe', 'KeReleaseGuardedMutex',
+               'KeReleaseGuardedMutexUnsafe', 'KeTryToAcquireGuardedMutex']
+    run(HERE / 'build-kernel-pe.sh', '--output', output, '--patch-dir', PATCHES / 'kernel',
+        *(word for name in exports for word in ('--allow-export', name)))
+
+
 def package(args):
     target = args.output.absolute()
     if os.path.lexists(target):
@@ -92,6 +100,7 @@ def package(args):
         with ThreadPoolExecutor(max_workers=4) as pool:
             host = pool.submit(run, '/usr/bin/nice', '-n', '10', HERE / 'build-host.sh', work / 'host')
             windows = pool.submit(probes, work / 'probes')
+            kernel = pool.submit(build_kernel, work / 'kernel')
             neptune = pool.submit(run, HERE / 'build-neptune.sh', '--patch-dir', PATCHES / 'neptune',
                                   '--output', work / 'neptune')
             aliases = pool.submit(run, HERE / 'export-fonts.sh', work / 'font-aliases.reg')
@@ -99,9 +108,11 @@ def package(args):
             run('/usr/bin/nice', '-n', '10', HERE / 'build-display-drivers.sh', '--runtime', output,
                 '--patch-dir', PATCHES / 'wine', '--output', work / 'drivers')
             windows.result()
+            kernel.result()
             aliases.result()
             neptune.result()
             host.result()
+        (work / 'kernel/ntoskrnl.exe').replace(output / 'opt/wine-devel/lib/wine/x86_64-windows/ntoskrnl.exe')
         for dll in ('d3d11.dll', 'dxgi.dll'):
             (work / 'neptune' / dll).replace(output / 'windows' / dll)
         (work / 'drivers/wineobelisk.so').replace(output / 'opt/wine-devel/lib/wine/x86_64-unix/wineobelisk.so')
