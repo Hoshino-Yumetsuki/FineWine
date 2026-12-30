@@ -405,6 +405,7 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
     public var automaticDPI: Bool = true
     /// Screen DPI used when `automaticDPI` is off; 96 is 100% scaling.
     public var dpi: Int = 96
+    public static let dpiRange = 72...480
     /// Run programs inside one desktop window of this size instead of separate Mac windows.
     public var virtualDesktop: VirtualDesktop?
     public var leftOptionIsAlt: Bool = true
@@ -542,8 +543,11 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
     public var renderScale: Int = 75
     public static let renderScaleRange = 50...95
     /// The render size as it is used: nil when it is not in effect.
-    public var effectiveRenderScale: Int? {
-        guard !metalFXUpscaling, renderSizeEnabled else { return nil }
+    public var effectiveRenderScale: Int? { renderScaleForBackend(automaticUpscaling: true) }
+
+    /// Backends without automatic upscaling can still offer a fixed render size.
+    public func renderScaleForBackend(automaticUpscaling: Bool) -> Int? {
+        guard renderSizeEnabled, !(automaticUpscaling && metalFXUpscaling) else { return nil }
         return min(max(renderScale, Self.renderScaleRange.lowerBound), Self.renderScaleRange.upperBound)
     }
     /// Whether upscaling is on when a program starts.
@@ -697,7 +701,7 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
     /// exception that ends a program is reported as an error anyway.
     public static let debugLoggingWineChannels = "+timestamp,+pid,err+all,fixme+all,warn+threadname,+loaddll"
 
-    private var defaultWineDebugChannels: String {
+    var defaultWineDebugChannels: String {
         if debugChannels.isEmpty || debugChannels == "-all" {
             return debugLogging ? Self.debugLoggingWineChannels : "-all"
         }
@@ -848,7 +852,7 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
         if !windowsBuild.isEmpty, UInt32(windowsBuild) == nil {
             problems.append(tr("validation.win_build_number"))
         }
-        if !automaticDPI, !(72...480).contains(dpi) {
+        if !automaticDPI, !Self.dpiRange.contains(dpi) {
             problems.append(tr("validation.dpi_range"))
         }
         if let desktop = virtualDesktop, desktop.width < 640 || desktop.height < 480 {
@@ -891,6 +895,12 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
         guard retinaMode else { return 96 }
         let scale = min(max(displayScale, 1), 4)
         return Int((96 * scale).rounded())
+    }
+
+    /// Only the settings shared by all Wine displays. A bridged driver does not
+    /// need the rest of the native runtime's version or shell registry settings.
+    func dpiEdit(displayScale: Double) -> RegistryEdit {
+        .dword(Self.desktopKey, "LogPixels", UInt32(clamping: effectiveDPI(displayScale: displayScale)))
     }
 
     /// The pixel sizes a full-screen program sees with high-resolution mode on vs. off on a
@@ -974,7 +984,7 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
         edits.append(.string(Self.macDriverKey, "RetinaMode", retinaMode ? "y" : "n"))
         edits.append(.string(Self.macDriverKey, "LeftOptionIsAlt", leftOptionIsAlt ? "y" : "n"))
         edits.append(.string(Self.macDriverKey, "RightOptionIsAlt", rightOptionIsAlt ? "y" : "n"))
-        edits.append(.dword(Self.desktopKey, "LogPixels", UInt32(max(effectiveDPI(displayScale: displayScale), 0))))
+        edits.append(dpiEdit(displayScale: displayScale))
 
         if let desktop = virtualDesktop {
             edits.append(.string(Self.explorerKey, "Desktop", "Default"))
@@ -996,6 +1006,17 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
     }
 
     // MARK: Environment
+
+    /// Compiler options common to the ARM64EC and whole-Wine FEX engines.
+    /// Keep identity/compatibility switches and arbitrary environment overrides out.
+    var fexCompilerOptions: [(name: String, value: String)] {
+        var out: [(String, String)] = []
+        if compactBlockRecords { out.append(("FEX_COMPACTBLOCKRECORDS", "1")) }
+        if checkRewrittenCode { out.append(("FEX_SMCCHECKS", "full")) }
+        if translateSingleBlocks { out.append(("FEX_MULTIBLOCK", "0")) }
+        if fastX87 { out.append(("FEX_X87REDUCEDPRECISION", "1")) }
+        return out
+    }
 
     /// The environment variables these settings add to every Wine process in the prefix. The
     /// user's own variables come last so they can override anything above them.
@@ -1048,11 +1069,8 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
         if has(.compatSwitches), hideWineExports { out.append(("FINEWINE_HIDE_WINE_EXPORTS", "1")) }
         if has(.emulator), hideHypervisor { out.append(("FEX_HIDEHYPERVISORBIT", "1")) }
         if has(.zeroPages), zeroPages { out.append(("FINEWINE_ZERO_PAGES", "1")) }
-        if has(.emulator), compactBlockRecords { out.append(("FEX_COMPACTBLOCKRECORDS", "1")) }
-        if has(.emulator), checkRewrittenCode { out.append(("FEX_SMCCHECKS", "full")) }
-        if has(.emulator), translateSingleBlocks { out.append(("FEX_MULTIBLOCK", "0")) }
+        if has(.emulator) { out += fexCompilerOptions }
         if has(.aceCallbacks), !aceKernelCallbacks { out.append(("FINEWINE_ACE_CALLBACKS", "0")) }
-        if has(.emulator), fastX87 { out.append(("FEX_X87REDUCEDPRECISION", "1")) }
         if has(.rawMouse), rawMouse { out.append(("FINEWINE_RAW_MOUSE", "1")) }
         if has(.audioDevicePeriod), !matchAudioDevicePeriod { out.append(("FINEWINE_AUDIO_DEVICE_PERIOD", "0")) }
         if has(.restoreGamma), !restoreGamma { out.append(("FINEWINE_RESTORE_GAMMA", "0")) }

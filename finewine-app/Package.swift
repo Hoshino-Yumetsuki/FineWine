@@ -26,6 +26,11 @@ let package = Package(
             path: "Sources/FineWine",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .executableTarget(
+            name: "FineWineRunnerPlan",
+            dependencies: ["FineWineCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
         .testTarget(
             name: "FineWineCoreTests",
             dependencies: ["FineWineCore"],
