@@ -15,6 +15,22 @@ final class FEXRunnerTests: XCTestCase {
         return SettingsProfile(name: "FEX settings", settings: settings)
     }
 
+    func testLaunchServicesHomeOverrideIsScopedToDarwinFEX() throws {
+        let executable = URL(fileURLWithPath: "/usr/bin/false")
+        let local = RunnerClient(executable: executable, runtimeID: id)
+        let external = RunnerClient(executable: executable, runtimeID: "another-runner")
+        let source = ["HOME": "/Users/account", "FINEWINE_HOME": "/Users/account/Private Lab/",
+                      "WINEPREFIX": "/other", "FEXDARWIN_ROOT": "/other", "PATH": "/usr/bin"]
+        let env = local.processEnvironment(from: source)
+        XCTAssertEqual(env, ["HOME": "/Users/account/Private Lab", "PATH": "/usr/bin"])
+        XCTAssertEqual(external.processEnvironment(from: source), RunnerClient.environment(from: source))
+        for override in [nil, "", "relative"] as [String?] {
+            var invalid = source
+            invalid[FineWinePaths.homeOverrideVariable] = override
+            XCTAssertEqual(local.processEnvironment(from: invalid), RunnerClient.environment(from: invalid))
+        }
+    }
+
     func testPerformanceSettingsStayInPrefixMetadata() throws {
         let sandbox = Sandbox()
         let fake = FakeRunner(in: sandbox, hello: #"{"protocol":1,"runner":"\#(id)"}"#)

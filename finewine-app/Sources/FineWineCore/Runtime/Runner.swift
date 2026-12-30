@@ -314,6 +314,18 @@ public struct RunnerClient: Sendable {
         source.filter { inheritedVariables.contains($0.key) }
     }
 
+    /// Launch Services can restore the account HOME when opening an app bundle.
+    /// Keep local FEX state beside the explicitly selected development home,
+    /// for both queries and launches. Do not expose a new environment key or
+    /// change HOME for another runner that uses it to find its own data.
+    func processEnvironment(from source: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+        var environment = Self.environment(from: source)
+        if runtimeID == "fex-darwin-x64", let base = source[FineWinePaths.homeOverrideVariable], base.hasPrefix("/") {
+            environment["HOME"] = URL(fileURLWithPath: base, isDirectory: true).standardizedFileURL.path
+        }
+        return environment
+    }
+
     /// How long a query may take (§2A.3 "Timing").
     public static let helloTimeout: TimeInterval = 5
     public static let queryTimeout: TimeInterval = 15
@@ -375,7 +387,7 @@ public struct RunnerClient: Sendable {
         let process = Process()
         process.executableURL = executable
         process.arguments = arguments
-        process.environment = Self.environment()
+        process.environment = processEnvironment()
         process.currentDirectoryURL = directory
         process.standardInput = FileHandle.nullDevice
         let out = Pipe(), err = Pipe()
@@ -551,7 +563,7 @@ public struct RunnerClient: Sendable {
             throw FineWineError(tr("error.step_failed", executable.lastPathComponent, 127))
         }
         process.arguments = arguments
-        process.environment = Self.environment()
+        process.environment = processEnvironment()
         process.currentDirectoryURL = directory
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = handle

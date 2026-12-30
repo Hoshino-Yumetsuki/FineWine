@@ -102,7 +102,9 @@ For an isolated development workspace launch the app executable with **both**
 `FINEWINE_HOME` and `HOME` set to a private absolute directory. Its app data
 root is then `$FINEWINE_HOME/Support`. The runner stores the actual C: at
 `$HOME/Library/Application Support/FineWine-FEX-Darwin/<lowercase-prefix-uuid>/home/prefix/drive_c`.
-Use the same `HOME` every time. The UUID is bound to one metadata path. Moving,
+The app passes the absolute `FINEWINE_HOME` override as `HOME` to this runner
+only, even if Launch Services restored the account's original `HOME`. Use
+that same `HOME` for CLI checks. The UUID is bound to one metadata path. Moving,
 copying or deleting a metadata folder does not move, clone or erase Wine state.
 Stop the prefix before making a backup. Never reuse a UUID in another directory.
 
