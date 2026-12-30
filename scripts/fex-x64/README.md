@@ -72,6 +72,19 @@ changed inputs fail the build, never select another renderer. Without the
 flag only this native graphics component comes prebuilt alongside its
 support libraries. The Windows D3D11 and DXGI libraries are always compiled.
 
+### Optional developer KMDF image
+
+The normal build does not bundle a provider. For a **new, dedicated** developer
+runtime, use a trusted local AMD64 `Wdf01000.sys` built by
+`../build-finewine-kmdf.sh`. Verify its digest independently and pass both
+`--kmdf-provider FILE` and `--kmdf-sha256 EXPECTED_HEX` to `build.py`. The
+packager uses `prepare-finewine-kmdf.py` to check the PE, architecture and
+registration import. The native and AMD64 tests share `scripts/lib/kmdf-inf.py`.
+Only the selected architecture receives a demand-start service and a major
+version mapping on Wine setup. The original image is copied without editing.
+Check `licenses/wine/kmdf.json` in that runtime. Selecting such a runtime
+for a prefix will provision the framework at its next Wine setup/update.
+
 ## Use in FineWine
 
 1. Add the runtime folder with **Add Runtime**. Alternatively place just its
@@ -135,7 +148,7 @@ cross-prefix interference; it is **not** a security sandbox for untrusted code.
   updated Wine setup excludes Mono/Gecko downloads only for the bootstrap;
   ordinary .NET apps retain Wine's `mscoree`.
 - `ntoskrnl.exe` uses the same guarded mutex implementation (0218), not a
-  separately maintained port. No KMDF provider is bundled. Passing a self-built
+  separately maintained port. Passing a self-built
   WDM test is not evidence of third-party driver or game compatibility.
 
 ## Reproduce the checks

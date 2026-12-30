@@ -102,6 +102,36 @@ def build_wine(work, output):
         shutil.copy(work / 'src' / name, licenses)
 
 
+def stage_kmdf(output, provider, digest):
+    # Private stage only. The same checked bytes, demand service, major
+    # mapping and Wine INF sections as the native FineWine developer tests.
+    scripts = HERE.parent
+    tools = runpy.run_path(str(HERE / 'build-components.py'))
+    reader = tools['llvm_mingw']() / 'bin/llvm-readobj'
+    tools['arm64'](reader)
+    data = runpy.run_path(str(scripts / 'prepare-finewine-kmdf.py'))['provider_bytes'](
+        provider, 'amd64', digest, readobj=reader)
+    runpy.run_path(str(HERE / 'verify-images.py'))['pe'](data)
+    wine = output / 'opt/wine-devel'
+    tree = wine / 'share/wine'
+    inf = tree / 'wine.inf'
+    if (inf.resolve(strict=True) != inf or inf.stat().st_nlink != 1 or
+            not (wine / 'lib/wine/x86_64-windows/wdfldr.sys').is_file() or
+            os.path.lexists(wine / 'lib/wine/x86_64-windows/Wdf01000.sys')):
+        raise ValueError('expected a clean x64 Wine stage with WDF loader support')
+    content = runpy.run_path(str(scripts / 'lib/kmdf-inf.py'))['render'](inf.read_bytes(), 'amd64')
+    (tree / 'kmdf').mkdir()
+    (tree / 'kmdf/Wdf01000.sys').write_bytes(data)
+    inf.write_bytes(content)
+    notice = provider.parent / 'LICENSE'
+    if notice.is_file() and not notice.is_symlink():
+        shutil.copyfile(notice, output / 'licenses/wine/Wdf01000.LICENSE')
+    receipt = dict(arch='amd64', sha256=digest, service='Wdf01000', start='demand')
+    with (output / 'licenses/wine/kmdf.json').open('x') as f:
+        json.dump(receipt, f, indent=2)
+        f.write('\n')
+
+
 def package(args):
     target = args.output.parent.resolve() / args.output.name
     if os.path.lexists(target):
@@ -131,6 +161,8 @@ def package(args):
             source.result()
             headers.result()
             build_wine(work, output)
+            if args.kmdf_provider:
+                stage_kmdf(output, args.kmdf_provider, args.kmdf_sha256)
             for task in (host, windows, aliases, neptune, plan):
                 task.result()
             if metal:
@@ -159,7 +191,11 @@ def main():
     parser.add_argument('--build-dxmt', action='store_true', help='rebuild native DXMT with the shared shader patches')
     parser.add_argument('--wine-source', type=Path, help='FineWine Wine checkout; read only',
                         default=os.getenv('WINE_SRC_DIR') or REPO / 'build/finewine-runtime-src')
+    parser.add_argument('--kmdf-provider', type=Path, help='trusted local AMD64 build of Wdf01000.sys')
+    parser.add_argument('--kmdf-sha256', help='required digest of that local KMDF build')
     args = parser.parse_args()
+    if bool(args.kmdf_provider) != bool(args.kmdf_sha256):
+        parser.error('pass --kmdf-provider and --kmdf-sha256 together')
     if args.cache.resolve().is_relative_to(args.output.resolve()):
         parser.error('keep the package cache outside the output directory')
     try:

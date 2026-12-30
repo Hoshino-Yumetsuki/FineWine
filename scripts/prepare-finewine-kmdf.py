@@ -38,11 +38,11 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def provider_bytes(path, arch, digest):
+def provider_bytes(path, arch, digest, *, readobj='llvm-readobj'):
     require(stat.S_ISREG(path.lstat().st_mode), 'expected a local regular provider file')
     data = path.read_bytes()
     require(hashlib.sha256(data).hexdigest() == digest, 'provider SHA-256 mismatch')
-    info = subprocess.run(['llvm-readobj', '--file-headers', '--coff-imports', '-'],
+    info = subprocess.run([readobj, '--file-headers', '--coff-imports', '-'],
                           input=data, stdout=subprocess.PIPE, check=True, timeout=30).stdout.decode('utf-8')
     fmt = {'arm64': 'COFF-ARM64', 'amd64': 'COFF-x86-64'}[arch]
     require(re.findall(r'^\s*Format: (\S+)', info, re.M) == [fmt] and

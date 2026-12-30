@@ -16,6 +16,35 @@ HEADER = ('Format: COFF-ARM64\n  Magic: 0x20B\n  Subsystem: IMAGE_SUBSYSTEM_NATI
 FEX = ('lib/wine/aarch64-windows/xtajit64.dll', 'lib/wine/aarch64-windows/xtajit64.dll.winestub')
 
 
+class FrameworkInf(unittest.TestCase):
+    render = staticmethod(runpy.run_path(str(Path(__file__).resolve().parents[1] / 'scripts/lib/kmdf-inf.py'))['render'])
+    base = (b'[DefaultInstall.ntarm64]\nNeeds=BaseInstall\n[DefaultInstall.ntarm64.Services]\n'
+            b'[DefaultInstall.ntamd64]\nNeeds=BaseInstall\n[DefaultInstall.ntamd64.Services]\n'
+            b'[WineSourceDirs]\n[DestinationDirs]\n')
+
+    def test_only_the_selected_architecture_gets_the_demand_service(self):
+        for arch in ('arm64', 'amd64'):
+            with self.subTest(arch=arch):
+                data = self.render(self.base, arch)
+                section = b'DefaultInstall.nt' + arch.encode()
+                self.assertIn(b'[' + section + b']\nNeeds=BaseInstall,KmdfInstall\n', data)
+                self.assertIn(b'[' + section + b'.Services]\nAddService=Wdf01000,0,KmdfService\n', data)
+                self.assertEqual(data.count(b'AddService=Wdf01000'), 1)
+                self.assertIn(b'ServiceType=1\nStartType=3\nErrorControl=1\n', data)
+                self.assertIn(b'KmdfFiles = 12\n', data)
+                self.assertIn(rb'KmdfLibrary\Versions\1,"Service",,"Wdf01000"', data)
+                with self.assertRaises(ValueError):
+                    self.render(data, arch)
+
+    def test_refuse_incomplete_duplicate_or_wrong_architecture(self):
+        for broken in (self.base + self.base, self.base.replace(b'ntamd64', b'ntx86'),
+                       self.base.replace(b'WineSourceDirs', b'Other'), self.base + b'WdF01000'):
+            with self.assertRaises(ValueError):
+                self.render(broken, 'amd64')
+        with self.assertRaises(ValueError):
+            self.render(self.base, 'x64')
+
+
 class PrepareKMDF(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

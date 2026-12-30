@@ -205,35 +205,7 @@ if [ "$setup" = inf ]; then
         [ -f "$data/wine.inf" ] && [ ! -L "$data/wine.inf" ] || fail 'need a standalone runtime with a local wine.inf'
     # This fixture is for fresh prefixes only. Reject an already provisioned
     # runtime or a changed layout rather than adding a second set of entries.
-    perl -0777 -we '
-        my $s = <>;
-        die "unexpected wine.inf\n" if !defined($s) || $s =~ /Wdf01000|Kmdf/i;
-        die "expected native install section\n" unless
-            ($s =~ s/^\[DefaultInstall\.ntarm64\]\nNeeds=BaseInstall$/$&,KmdfInstall/gm) == 1;
-        die "expected native services section\n" unless
-            ($s =~ s/^\[DefaultInstall\.ntarm64\.Services\]\n/$&AddService=Wdf01000,0,KmdfService\n/gm) == 1;
-        die "expected source section\n" unless ($s =~ s/^\[WineSourceDirs\]\n/$&KmdfFiles = kmdf\n/gm) == 1;
-        die "expected destination section\n" unless ($s =~ s/^\[DestinationDirs\]\n/$&KmdfFiles = 12\n/gm) == 1;
-        print $s;
-    ' "$data/wine.inf" > "$work/fixture.inf"
-    cat >> "$work/fixture.inf" <<'EOF'
-
-[KmdfInstall]
-CopyFiles=KmdfFiles
-AddReg=KmdfMapping
-
-[KmdfFiles]
-Wdf01000.sys
-
-[KmdfMapping]
-HKLM,System\CurrentControlSet\Control\Wdf\Kmdf\KmdfLibrary\Versions\1,"Service",,"Wdf01000"
-
-[KmdfService]
-ServiceBinary="%12%\Wdf01000.sys"
-ServiceType=1
-StartType=3
-ErrorControl=1
-EOF
+    python3 -IB "$repo/scripts/lib/kmdf-inf.py" arm64 "$data/wine.inf" > "$work/fixture.inf"
     mkdir "$data/kmdf"
     cp "$framework" "$data/kmdf/$provider.sys"
     mv "$work/fixture.inf" "$data/wine.inf"
