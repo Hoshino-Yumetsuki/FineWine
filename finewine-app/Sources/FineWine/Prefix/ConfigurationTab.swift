@@ -136,7 +136,7 @@ struct ConfigurationTab: View {
     private var hasChanges: Bool {
         edited != prefix.metadata.settings || runtimeID != startingRuntimeID
             || profileID != prefix.metadata.profileID
-            || (selectedRuntime?.isRunner != true && prefix.metadata.settings != prefix.metadata.appliedSettings)
+            || prefix.metadata.hasUnappliedWineSettings(onRunner: model.isOnRunner(prefix))
     }
 
     private var selectedRuntime: WineRuntime? { model.runtimes.first { $0.id == runtimeID } }
@@ -1308,7 +1308,9 @@ struct PrefixDiagnosticsCard: View {
     @State private var copied = false
 
     private func reload() async {
+        healthFindings = nil
         let (health, logs) = await model.prefixDiagnostics(for: prefix)
+        guard !Task.isCancelled else { return }
         healthFindings = health
         logFindings = logs
     }
@@ -1318,7 +1320,12 @@ struct PrefixDiagnosticsCard: View {
         Card(title: l10n.tr("config.health_card"), symbol: "stethoscope",
              footnote: l10n.tr("config.health_footnote")) {
             if let healthFindings {
-                if healthFindings.isEmpty {
+                if healthFindings.contains(where: { $0.kind == .runnerNotChecked }) {
+                    Label(l10n.tr("runner.pill") + " · " + l10n.tr("tools.c_drive_label") + " — " + l10n.tr("update.never_checked"),
+                          systemImage: "info.circle")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else if healthFindings.isEmpty {
                     Label(l10n.tr("config.health_ok"), systemImage: "checkmark.circle.fill")
                         .font(.callout)
                         .foregroundStyle(.green)
@@ -1417,6 +1424,6 @@ struct PrefixDiagnosticsCard: View {
                 }
             }
         }
-        .task(id: prefix.id) { await reload() }
+        .task(id: "\(prefix.id)|\(model.isOnRunner(prefix))") { await reload() }
     }
 }

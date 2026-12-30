@@ -29,6 +29,44 @@ final class PrefixHealthTests: XCTestCase {
         XCTAssertEqual(PrefixHealth(freeBytes: plenty).check(try healthyPrefix(in: sandbox)), [])
     }
 
+    func testRunnerHealthIsNotCheckedEvenBeforeTargetSelection() {
+        let sandbox = Sandbox()
+        var manifest = RuntimeManifest(id: "runner", name: "Runner", version: "1", wineVersion: "")
+        manifest.kind = "runner"
+        let runtime = WineRuntime(manifest: manifest, root: sandbox.root, kind: .external)
+        let prefix = Prefix(metadata: PrefixMetadata(name: "P", runtimeID: runtime.id), directory: sandbox.root)
+        let health = PrefixHealth { _ in XCTFail("The metadata volume is not the runner's drive"); return 0 }
+        let findings = health.check(prefix, runtime: runtime)
+        XCTAssertEqual(findings.map(\.kind), [.runnerNotChecked])
+        XCTAssertEqual(findings.map(\.severity), [.notice])
+    }
+
+    func testMissingRunnerDoesNotFallBackToLocalHealthChecks() {
+        let sandbox = Sandbox()
+        var prefix = Prefix(metadata: PrefixMetadata(name: "P", runtimeID: "fex-darwin-x64"), directory: sandbox.root)
+        prefix.metadata.runnerTarget = "x64"
+        let bundled = WineRuntime(manifest: RuntimeManifest(id: "wine", name: "Wine", version: "1", wineVersion: "12"),
+                                  root: sandbox.root, kind: .bundled)
+        let health = PrefixHealth(freeBytes: plenty)
+        XCTAssertEqual(health.check(prefix).map(\.kind), [.runnerNotChecked])
+        XCTAssertEqual(health.check(prefix, runtime: bundled).map(\.kind), [.runnerNotChecked])
+        var collector = LogCollector(paths: sandbox.paths, userName: "someone", diagnosticReports: nil)
+        collector.displays = { [] }
+        collector.health = health
+        let summary = collector.summary(for: prefix, runtime: nil, appVersion: "1", files: [])
+        XCTAssertTrue(summary.contains("Prefix health:\n  notice: Not checked"), summary)
+        let issue = collector.issueSummaryMarkdown(for: prefix, runtime: nil, appVersion: "1")
+        XCTAssertTrue(issue.contains("[notice]** Not checked"), issue)
+        XCTAssertFalse(issue.contains("No prefix problems found."))
+
+        prefix.metadata.runnerTarget = nil
+        prefix.metadata.programs = [Program(name: "Probe", windowsPath: "", runnerKey: "architecture")]
+        XCTAssertEqual(health.check(prefix, runtime: bundled).map(\.kind), [.runnerNotChecked])
+        // A deliberate switch back to installed local Wine wins over stale runner keys.
+        prefix.metadata.runtimeID = bundled.id
+        XCTAssertEqual(health.check(prefix, runtime: bundled).map(\.kind), [.notInitialized, .missingDriveC])
+    }
+
     func testEachBrokenStateIsFound() throws {
         let fm = FileManager.default
         let cases: [(name: String, expected: PrefixHealth.Kind, breakIt: (Prefix) throws -> Void)] = [

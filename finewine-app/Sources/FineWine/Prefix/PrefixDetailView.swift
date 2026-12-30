@@ -74,6 +74,13 @@ struct PrefixDetailView: View {
     }
 }
 
+extension PrefixMetadata {
+    /// Only local Wine writes settings to the registry and records appliedSettings.
+    func hasUnappliedWineSettings(onRunner: Bool) -> Bool {
+        !onRunner && settings != appliedSettings
+    }
+}
+
 /// A prefix's tags, in one row: where it is kept, its runtime, Steam, its profile, its size,
 /// whether it runs, and the user's own tags. Location and runtime open a menu.
 struct PrefixTagLine: View {
@@ -118,7 +125,7 @@ struct PrefixTagLine: View {
                 Pill(text: size, symbol: "internaldrive").help(l10n.tr("prefix.size_help"))
             }
             if model.isRunning(prefix) { Pill(text: l10n.tr("app.running"), symbol: "play.fill", tint: .green) }
-            if prefix.metadata.settings != prefix.metadata.appliedSettings {
+            if prefix.metadata.hasUnappliedWineSettings(onRunner: model.isOnRunner(prefix)) {
                 Pill(text: l10n.tr("detail.settings_not_applied"), symbol: "clock.arrow.circlepath", tint: .orange)
             }
             ForEach(model.tags(for: prefix)) { TagPill(tag: $0) }

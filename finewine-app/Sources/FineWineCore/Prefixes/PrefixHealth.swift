@@ -12,7 +12,7 @@ public struct PrefixHealth {
     }
 
     public enum Kind: String, CaseIterable, Sendable {
-        case notInitialized, missingDriveC, driveCLink, microsoftVisualCpp, lowDiskSpace
+        case notInitialized, missingDriveC, driveCLink, microsoftVisualCpp, lowDiskSpace, runnerNotChecked
     }
 
     public struct Finding: Equatable, Sendable {
@@ -53,6 +53,14 @@ public struct PrefixHealth {
     /// `runtime` is the one the prefix runs on, when there is one: it tells whether Microsoft's
     /// Visual C++ libraries are still a problem.
     public func check(_ prefix: Prefix, runtime: WineRuntime? = nil) -> [Finding] {
+        // The UI may supply bundled Wine when the named runtime is missing. Only
+        // a matching Wine runtime overrides old runner metadata after a switch.
+        let missingRuntime = runtime == nil || runtime?.id != prefix.metadata.runtimeID
+        if runtime?.isRunner == true || (missingRuntime && prefix.metadata.looksLikeRunnerPrefix) {
+            // An empty list would tell both diagnostic summaries that nothing was wrong.
+            return [Finding(kind: .runnerNotChecked, severity: .notice,
+                            detail: "Not checked: the runner manages the C: drive separately from this metadata folder.")]
+        }
         var findings: [Finding] = []
         let fm = FileManager.default
         if !prefix.isInitialized {

@@ -3,6 +3,17 @@ import XCTest
 @testable import FineWine
 
 final class RunnerPresentationTests: XCTestCase {
+    func testOnlyWineNeedsSettingsWrittenToTheLocalRegistry() {
+        var metadata = PrefixMetadata(name: "P", runtimeID: "fex-darwin-x64")
+        XCTAssertFalse(metadata.hasUnappliedWineSettings(onRunner: true))
+        XCTAssertTrue(metadata.hasUnappliedWineSettings(onRunner: false))
+        metadata.appliedSettings = metadata.settings
+        XCTAssertFalse(metadata.hasUnappliedWineSettings(onRunner: false))
+        metadata.settings.fastX87.toggle()
+        XCTAssertFalse(metadata.hasUnappliedWineSettings(onRunner: true))
+        XCTAssertTrue(metadata.hasUnappliedWineSettings(onRunner: false))
+    }
+
     // Exercise the same cached hello as the UI without an installed runtime or a launch.
     private func runtime(features: [String], protocolVersion: Int = 1) throws -> WineRuntime {
         let id = "fex-darwin-x64"

@@ -354,7 +354,10 @@ final class AppModel: ObservableObject {
 
     /// A prefix's size as text ("12.4 GB"), nil until it has been measured.
     func sizeText(for prefix: Prefix) -> String? {
-        prefixSizes[prefix.id].map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
+        // A runner owns its C: elsewhere. Its small metadata folder does not
+        // represent the size of the installation, even if it was cached.
+        guard !isOnRunner(prefix) else { return nil }
+        return prefixSizes[prefix.id].map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
     }
 
     /// Measures the prefixes that have not been measured in the last `maxAge` seconds (all of
@@ -363,6 +366,7 @@ final class AppModel: ObservableObject {
         guard !sizeMeasuringUnderWay else { return }
         let now = Date()
         let due = prefixes.filter { prefix in
+            guard !isOnRunner(prefix) else { return false }
             guard let last = sizesMeasuredAt[prefix.id] else { return true }
             return now.timeIntervalSince(last) >= maxAge
         }
