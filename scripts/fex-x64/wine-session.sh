@@ -5,12 +5,61 @@
 set -eu
 umask 077
 cd "$HOME"
-if [ ! -f "$WINEPREFIX/.finewine-ready" ]; then
-    WINEDLLOVERRIDES='winemenubuilder.exe=d;mscoree,mshtml=;winedbg.exe=d' wine cmd.exe /d /c exit 0 >&2
+
+# wineboot --init compares wine.inf's mtime in seconds, not the age of our
+# marker. A replacement runtime can have an older inf. Wine owns the stamp.
+ready=$WINEPREFIX/.finewine-ready
+stamp=$WINEPREFIX/.update-timestamp
+inf_time=$(stat -c %Y /opt/wine/share/wine/wine.inf)
+case $inf_time in ''|*[!0-9]*) echo 'Invalid wine.inf timestamp' >&2; exit 4;; esac
+cr=$(printf '\r')
+
+read_stamp() {
+    recorded=
+    if [ -L "$stamp" ] || { [ -e "$stamp" ] && [ ! -f "$stamp" ]; }; then
+        echo 'Expected a regular Wine update stamp' >&2
+        exit 4
+    fi
+    if [ -f "$stamp" ]; then
+        IFS= read -r recorded <"$stamp" || :  # also accept a final line without LF
+        recorded=${recorded%"$cr"}
+    fi
+}
+
+needs_update() {
+    case $recorded in "$inf_time"|disable*) return 1;; esac
+    return 0
+}
+
+bootstrap() {
+    # Suppress addon installation only in the boot family. Drain it before
+    # launching with the original overrides so .NET can load mscoree again.
+    boot_rc=0
+    WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}mscoree,mshtml=" wine "$@" >&2 || boot_rc=$?
     wineserver -w
+    if [ "$boot_rc" -ne 0 ]; then exit "$boot_rc"; fi
+    read_stamp
+    if needs_update; then
+        echo 'Wine bootstrap did not complete the wine.inf update' >&2
+        exit 4
+    fi
     test -s "$WINEPREFIX/system.reg"
     test -f "$WINEPREFIX/drive_c/windows/system32/kernel32.dll"
-    touch "$WINEPREFIX/.finewine-ready"
+    touch "$ready"
+}
+
+read_stamp
+if [ ! -f "$ready" ] || needs_update; then
+    # wineboot writes the timestamp *before* installing. Invalidate the old
+    # marker first so a failed upgrade is retried even if the stamp advanced.
+    rm -f "$ready"
+    if [ "$recorded" = "$inf_time" ]; then
+        # Interrupted bootstrap: --update forces the skipped INF pass, and
+        # --restart avoids starting the user's startup programs under overrides.
+        bootstrap wineboot.exe --update --restart
+    else
+        bootstrap cmd.exe /d /c exit 0
+    fi
 fi
 cd "$WINEPREFIX/drive_c"
 [ "$(readlink ../dosdevices/c:)" = '../drive_c' ] && [ "$(readlink ../dosdevices/z:)" = / ] || exit 4
