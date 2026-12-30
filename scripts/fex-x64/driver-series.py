@@ -1,82 +1,115 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""WDM/SCM diffs for Wine 12.0-rc1 (42c95e676ec8). The shared queue owns staging and order."""
+"""Project the shared Wine driver series onto a plain AMD64 build.
 
-import hashlib
+The implementation belongs to the original patches. Here we only select
+prerequisites, drop references to features not built for this ABI and
+re-anchor context. Each substitution must match exactly, before git apply.
+"""
+
 from pathlib import Path
-import re
 
 
-# The shared application selection supplies 0241 (ConfigMgr) before 0242.
-SERIES = ('0197', '0214', '0218', '0232', '0242', '0250', '0252', '0263', '0270')
-
-# Pin only transformed diffs, excluding their mail headers. Each pair replaces
-# complete context lines; no hunk header, addition or deletion is rewritten.
-_REBASE = {
-    # The original driver's last reference still calls free_driver_object().
-    # No separate registry_path, service_type or stop_status on this baseline.
-    '0214': ('cdc8f7ebb273c35101e66606e183edb64300230fa69b683f04216b8db504e9ce', (
-        ('     return status ? status : stop_status;', '     return status;'),
-        ('     RtlFreeUnicodeString( &driver->registry_path );', '     free_kernel_object( driver );'),
-        ('     UNICODE_STRING registry_path;\n     SERVICE_STATUS_HANDLE service_handle;\n     DWORD service_type;',
-         '     SERVICE_STATUS_HANDLE service_handle;\n     struct wine_rb_entry entry;\n     struct list root_pnp_devices;'),
-    )),
-    # 0197 supplies KTHREAD.teb, but not 0217's processor APIs or affinity rename.
-    '0218': ('4df58ef2cc36299c636f789fbb3725f0b6f7a5b2557d9ee70a4387e963b86234', (
-        (' ULONG     WINAPI KeGetCurrentProcessorNumberEx(PROCESSOR_NUMBER*);',
-         ' PKTHREAD  WINAPI KeGetCurrentThread(void);'),
-        (' BOOLEAN   WINAPI KeInsertDeviceQueue(KDEVICE_QUEUE*,KDEVICE_QUEUE_ENTRY*);\n'
-         ' ULONG_PTR WINAPI KeIpiGenericCall(PKIPI_BROADCAST_WORKER,ULONG_PTR);',
-         ' void      WINAPI KeInitializeTimer(KTIMER*);\n'
-         ' BOOLEAN   WINAPI KeInsertDeviceQueue(KDEVICE_QUEUE*,KDEVICE_QUEUE_ENTRY*);'),
-        (' KAFFINITY WINAPI KeQueryGroupAffinity(USHORT);', ' void      WINAPI KeQuerySystemTime(LARGE_INTEGER*);'),
-        ('     KAFFINITY system_affinity;', '     KAFFINITY user_affinity;'),
-    )),
-    # Only the function following the removed IoGetDeviceInterfaces stub differs.
-    '0242': ('ce7e9b23c2b4a74d7b441430d99067456cab8253fd2b15e0fb5ae41e236aaf4a', (
-        (' static void wait_for_irp( KEVENT *event )\n {',
-         ' /***********************************************************************\n'
-         '  *           IoGetDeviceObjectPointer   (NTOSKRNL.EXE.@)'),
-    )),
-    # Append the public push locks to the actual Wine 12 spec tail. Replace
-    # three absent timer/mutex declarations with three adjacent resource APIs.
-    # 0252 then matches the new tail without any adaptation.
-    '0250': ('946e1c572aa06fd88872eeb07cfb5b4a4f8b9aad0a5216179b2f936052e7c662', (
-        (' @ stdcall IoWMIDeviceObjectToProviderId(ptr)\n @ stdcall IoUnregisterPlugPlayNotificationEx(ptr)\n'
-         ' @ stdcall -arch=arm64 PsGetProcessWow64Process(ptr)',
-         ' \n @ cdecl wine_ntoskrnl_main_loop(long)\n @ cdecl wine_enumerate_root_devices(wstr)'),
-        (' void      WINAPI ExQueryTimerResolution(ULONG*,ULONG*,ULONG*);',
-         ' BOOLEAN   WINAPI ExIsResourceAcquiredExclusiveLite(ERESOURCE*);\n'
-         ' ULONG     WINAPI ExIsResourceAcquiredSharedLite(ERESOURCE*);\n'
-         ' void *    WINAPI ExRegisterCallback(PCALLBACK_OBJECT,PCALLBACK_FUNCTION,void*);'),
-        (' BOOLEAN   WINAPI ExSetTimer(PEX_TIMER,LONGLONG,LONGLONG,PEXT_SET_PARAMETERS);\n'
-         ' ULONG     WINAPI ExSetTimerResolution(ULONG,BOOLEAN);', ' ULONG     WINAPI ExSetTimerResolution(ULONG,BOOLEAN);'),
-        (' BOOLEAN FASTCALL ExTryToAcquireFastMutex(FAST_MUTEX*);\n void      WINAPI ExUnregisterCallback(void*);',
-         ' void      WINAPI ExUnregisterCallback(void*);'),
-    )),
+# The native series provides a few generic prerequisite changes before the
+# runtime queue. 0010 and the selected parts of 0012 are intermediate inputs,
+# not providers: the series below must replace them before configuration.
+BASE = {
+    'ARM/stage2-dwproton/ace-core': ('0005', '0006', '0015', '0017'),
+    'ARM/stage1-macos': ('0010', '0011', '0012', '0014'),
 }
+# This block has a common server ABI. Exclude the Mach transport and the
+# WoW64-only redirection changes. Application patches in the same interval
+# are selected by the application profile, not a second time here.
+SERIES = tuple(f'{n:04}' for n in range(197, 282) if n not in (
+    205, 222, 223, 234, 236, 240, 241, 251, 256, 268, 269, 274, 275, 276))
+EXCLUDE = {'0198': 'dlls/ntdll/unix/server.c', '0199': 'dlls/wow64/virtual.c'}
+REBASE = {'0199', '0204', '0208', '0211', '0215', '0226', '0228', '0246', '0247', '0262', '0277', '0278', '0280'}
 
 
-def read_patch(patches: Path, number: str) -> tuple[str, str]:
-    """Return the original filename and git diff without modifying either tree."""
-    if number not in SERIES:
-        raise ValueError(f'not a shared driver patch: {number}')
-    matches = list(patches.glob(f'{number}-*.patch'))
-    if len(matches) != 1 or matches[0].is_symlink() or not matches[0].is_file():
-        raise ValueError(f'expected one regular {number} patch in {patches}')
-    path = matches[0]
-    data = path.read_bytes()
-    start = re.search(rb'^diff --git a/', data, re.MULTILINE)
-    if not start:
-        raise ValueError(f'no git diff in {path.name}')
-    body = data[start.start():]
-    diff = body.decode('utf-8')
-    if number in _REBASE:
-        digest, contexts = _REBASE[number]
-        if hashlib.sha256(body).hexdigest() != digest:
-            raise ValueError(f'unreviewed {number} diff: {path.name}')
-        for old, new in contexts:
-            anchor = f'\n{old}\n'
-            if diff.count(anchor) != 1:
-                raise ValueError(f'expected one {number} context: {old}')
-            diff = diff.replace(anchor, f'\n{new}\n')
-    return path.name, diff
+def required(path):
+    return (path.parent.name == 'runtime' and path.name[:4] in REBASE or
+            path.parent.name == 'stage1-macos' and path.name.startswith('0012-'))
+
+
+def adapt(path: Path):
+    """Return a patch for git apply --recount, without context fuzz or rejects."""
+    if not required(path):
+        raise ValueError(f'not an adapted patch: {path.name}')
+    number = path.name[:4]
+    text = path.read_text()
+
+    def replace(old, new, count=1):
+        nonlocal text
+        if text.count(old) != count:
+            raise ValueError(f'{path.name}: expected {count} occurrences of {old!r}')
+        text = text.replace(old, new)
+
+    def omit(begin, end):
+        nonlocal text
+        if text.count(begin) != 1:
+            raise ValueError(f'{path.name}: expected one {begin!r}')
+        start = text.index(begin)
+        stop = text.index(end, start + len(begin))
+        text = text[:start] + text[stop:]
+
+    config = ' static CONFIGURATION_INFORMATION configuration_information;\n'
+    if number == '0012':
+        # Only keep preimages for routines implemented by 0200–0206. Do not
+        # add zero-argument security exports or unimplemented token queries.
+        omit('+NTSTATUS WINAPI SeCaptureSecurityDescriptor(', config)
+        last = text.index('@@', text.index('+@ stdcall RtlInsertElementGenericTableFullAvl()'))
+        text = text[:last]
+    elif number in ('0204', '0228'):
+        old = ' NTSTATUS WINAPI SeCaptureSecurityDescriptor(void)\n'
+        if number == '0204':
+            old += ' {\n     FIXME( "stub\\n" );\n'
+        replace(old, config)
+    elif number == '0199':
+        # No Mac memory logger around the unmap. Keep the actual view locks.
+        for sign in '+-':
+            replace(sign + '        if (memtrace_on()) memtrace_event( MT_UNMAP, view->base, view->size, 0, 0 );\n', '')
+        replace('     }\n }\n \n+\n+/* virtual_mutex must be held by the caller. */',
+                ' }\n \n+\n+/* virtual_mutex must be held by the caller. */')
+    elif number == '0208':
+        # hidclass has no platform-specific XInput interface here.
+        replace('             if (pdo->is_xinput) IoSetDeviceInterfaceState( &pdo->xinput_link_name, FALSE );',
+                '             if (pdo->is_keyboard) IoSetDeviceInterfaceState( &pdo->keyboard_link_name, FALSE );')
+    elif number in ('0211', '0215'):
+        # Only the normal direct DriverInit call exists on this target.
+        omit(' #if defined(__x86_64__) && !defined(__arm64ec__)\n', ' #else\n')
+        replace(' #else\n', '')
+        replace(' #endif\n+        TlsSetValue( driver_tls, prev );' if number == '0211' else
+                ' #endif\n         TlsSetValue( driver_tls, prev );',
+                ('+' if number == '0211' else ' ') + '        TlsSetValue( driver_tls, prev );')
+    elif number in ('0226', '0246'):
+        replace(' #if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)',
+                ' #if defined(__i386__) || defined(__x86_64__)')
+    elif number == '0247':
+        replace('  *           MmCopyMemory    (NTOSKRNL.@)', '  *           MmCopyVirtualMemory    (NTOSKRNL.@)')
+    elif number == '0262':
+        replace(' #endif\n \n static NTSTATUS find_file_in_dir(', '  */\n static NTSTATUS find_file_in_dir(')
+    elif number in ('0277', '0278', '0280'):
+        # This build has no callback-disabling setting. Always register and
+        # dispatch the real events, with the original object type checks.
+        guard = '    if (!ace_callbacks_enabled()) return'
+        if number == '0277':
+            replace('-' + guard + ';\n', '', 2)
+            replace('+' + guard + ' STATUS_SUCCESS;\n', '')
+        elif number == '0278':
+            replace('-' + guard + ' STATUS_SUCCESS;\n', '')
+            replace('+            else if (ace_callbacks_enabled()) mask |=', '+            else mask |=')
+        else:
+            replace('     return enabled;\n }\n \n-/* Invoke the registered',
+                    '     return status;\n }\n \n-/* Invoke the registered')
+            replace('-' + guard + ';\n', '', 2)
+            replace('if ((type && type != PsProcessType && type != PsThreadType) || !ace_callbacks_enabled())',
+                    'if (type && type != PsProcessType && type != PsThreadType)')
+    return text
+
+
+def verify(src):
+    kernel = (src / 'dlls/ntoskrnl.exe/ntoskrnl.c').read_text()
+    loader = (src / 'dlls/wdfldr.sys/main.c').read_text()
+    if ('driver_object->DriverInit( driver_object, keyname )' not in kernel or
+            any(s in kernel for s in ('call_driver_init(', 'ace_callbacks_enabled(', 'SeCaptureSecurityDescriptor(void)')) or
+            '__wine_wdf_bind(' not in loader or 'wdf_function_stub' in loader):
+        raise ValueError('incomplete WDM/WDF patch application or unexpected driver policy')

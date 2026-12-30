@@ -1,98 +1,64 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Check the shared patch transformation without a Wine tree or build."""
+"""Check that projecting an AMD64 driver build does not fork the implementations."""
 
 from pathlib import Path
-import re
 import runpy
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PATCHES = ROOT / 'patches/runtime'
-MODULE = runpy.run_path(str(ROOT / 'scripts/fex-x64/driver-series.py'))
-read_patch = MODULE['read_patch']
+BUILD = runpy.run_path(str(ROOT / 'scripts/fex-x64/shared-wine.py'))
+WDM = BUILD['WDM']
 
 
-def original(number):
-    path, = PATCHES.glob(f'{number}-*.patch')
-    data = path.read_bytes()
-    return path.name, data[data.index(b'diff --git a/'):].decode('utf-8')
-
-
-def hunks(diff):
-    # Keep every header and +/- line byte-for-byte, and count context per hunk.
-    for part in re.split(r'(?m)(?=^@@ -|^diff --git )', diff):
-        lines = part.splitlines(keepends=True)
-        yield len(lines), [line for line in lines if not line.startswith(' ')]
+def changes(diff):
+    return [line for line in diff.splitlines() if line.startswith(('+', '-'))]
 
 
 class DriverSeriesTests(unittest.TestCase):
-    def test_shared_diffs(self):
-        targets = {
-            '0214': {'dlls/ntoskrnl.exe/ntoskrnl.c', 'dlls/ntoskrnl.exe/ntoskrnl_private.h'},
-            '0218': {'include/ddk/wdm.h', 'dlls/ntoskrnl.exe/ntoskrnl_private.h'},
-            '0242': {'dlls/ntoskrnl.exe/ntoskrnl.c'},
-            '0250': {'include/ddk/wdm.h', 'dlls/ntoskrnl.exe/ntoskrnl.exe.spec'},
-        }
-        for number in MODULE['SERIES']:
-            with self.subTest(number=number):
-                name, raw = original(number)
-                actual, diff = read_patch(PATCHES, number)
-                self.assertEqual(actual, name)
-                if number not in targets:
-                    self.assertEqual(diff, raw)
-                    continue
-                self.assertEqual(list(hunks(diff)), list(hunks(raw)))
-                pairs = zip(raw.split('diff --git a/'), diff.split('diff --git a/'))
-                changed = {a.split()[0] for a, b in pairs if a != b}
-                self.assertEqual(changed, targets[number])
+    def setUp(self):
+        _, self.queue = BUILD['profile']()
+        self.patches = {p.name[:4]: p for p in self.queue if WDM['required'](p)}
 
-    def test_0218_wine12_after_0197(self):
-        _, diff = read_patch(PATCHES, '0218')
-        self.assertIn(' PKTHREAD  WINAPI KeGetCurrentThread(void);\n', diff)
-        self.assertIn(' void      WINAPI KeInitializeTimer(KTIMER*);\n BOOLEAN   WINAPI KeInsertDeviceQueue(', diff)
-        self.assertIn(' void      WINAPI KeQuerySystemTime(LARGE_INTEGER*);\n', diff)
-        self.assertIn('     KAFFINITY user_affinity;\n     void *teb;\n', diff)
+    def test_shared_series(self):
+        numbers = [int(p.name[:4]) for p in self.queue if p.parent == BUILD['RUNTIME']]
+        self.assertEqual([n for n in numbers if n >= 197], [n for n in range(197, 282) if n not in (205, 269)])
+        self.assertNotIn(150, numbers)
+        self.assertEqual(set(self.patches), WDM['REBASE'] | {'0012'})
+        # No return-address override or placeholder memory-copy implementation.
+        self.assertFalse(any(p.name[:4] in ('0003', '0004') for p in self.queue))
+        for p in self.queue:
+            with self.subTest(patch=p.name):
+                self.assertEqual(WDM['required'](p), 'adapter' in BUILD['record'](p))
 
-    def test_only_transformed_diffs_are_pinned(self):
+    def test_reanchor_preserves_original_changes(self):
+        for key in ('0204', '0208', '0215', '0226', '0228', '0246', '0247', '0262'):
+            p = self.patches[key]
+            with self.subTest(patch=p.name):
+                self.assertEqual(changes(WDM['adapt'](p)), changes(p.read_text()))
+        for key, token in [('0199', 'memtrace_event('), ('0211', 'call_driver_init(')]:
+            p = self.patches[key]
+            self.assertEqual(changes(WDM['adapt'](p)), [s for s in changes(p.read_text()) if token not in s])
+
+    def test_callbacks_are_not_optional(self):
+        for key in ('0277', '0278', '0280'):
+            body = WDM['adapt'](self.patches[key])
+            self.assertNotIn('ace_callbacks_enabled()', body)
+            self.assertIn('TRACE_(drivernotify)', body)
+        self.assertIn('else mask |= kind == THREAD_NOTIFY', WDM['adapt'](self.patches['0278']))
+        self.assertIn('type != PsThreadType) return FALSE;', WDM['adapt'](self.patches['0280']))
+        self.assertNotIn('SeCaptureSecurityDescriptor', WDM['adapt'](self.patches['0012']))
+
+    def test_ambiguous_or_missing_context_is_fatal(self):
+        original = self.patches['0211']
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            name = '0197-revised.patch'
-            body = 'diff --git a/example b/example\n--- a/example\n+++ b/example\n@@ -1 +1 @@\n-a\n+b\n'
-            (root / name).write_text('Subject: example diff --git a/x b/x\n\n' + body)
-            self.assertEqual(read_patch(root, '0197'), (name, body))
-            for number in ('0214', '0218', '0242', '0250'):
-                with self.subTest(number=number):
-                    name, body = original(number)
-                    (root / name).write_text('Subject: revised mail header\n\n' + body)
-                    self.assertEqual(read_patch(root, number), read_patch(PATCHES, number))
-                    for marker in (r'^ ', r'^\+(?!\+\+ b/)'):
-                        changed = re.sub(marker, r'\g<0>changed', body, count=1, flags=re.MULTILINE)
-                        self.assertNotEqual(body, changed)
-                        (root / name).write_text(changed)
-                        with self.assertRaisesRegex(ValueError, number):
-                            read_patch(root, number)
-
-    def test_reject_invalid_input(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with self.assertRaises(ValueError):
-                read_patch(root, '0218')
-            with self.assertRaises(ValueError):
-                read_patch(PATCHES, '0256')  # selected separately by the shared queue
-            link = root / '0197-link.patch'
-            link.symlink_to(next(PATCHES.glob('0197-*.patch')))
-            with self.assertRaises(ValueError):
-                read_patch(root, '0197')
-            link.unlink()
-            (root / '0197-empty.patch').write_text('no diff\n')
-            with self.assertRaises(ValueError):
-                read_patch(root, '0197')
-            name, body = original('0197')
-            (root / name).write_text(body)
-            with self.assertRaises(ValueError):
-                read_patch(root, '0197')
+            dest = Path(tmp) / 'runtime' / original.name
+            dest.parent.mkdir()
+            for text in ('', original.read_text() * 2, 'unrecognized input'):
+                dest.write_text(text)
+                with self.assertRaises(ValueError):
+                    WDM['adapt'](dest)
 
 
 if __name__ == '__main__':

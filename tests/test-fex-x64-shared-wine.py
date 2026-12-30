@@ -67,6 +67,15 @@ class WineSources(unittest.TestCase):
             self.assertIn('struct heap_lfh', (src / 'dlls/ntdll/heap.c').read_text())
             self.assertIn('KeTryToAcquireGuardedMutex', (src / 'dlls/ntoskrnl.exe/sync.c').read_text())
             self.assertIn('webview_defaults', (src / 'dlls/kernelbase/process.c').read_text())
+            kernel = (src / 'dlls/ntoskrnl.exe/ntoskrnl.c').read_text()
+            self.assertIn('driver_object->DriverInit( driver_object, keyname )', kernel)
+            self.assertNotIn('call_driver_init(', kernel)
+            self.assertNotIn('ace_callbacks_enabled', kernel)
+            self.assertIn('ob_pre_open(', kernel)
+            self.assertIn('__wine_wdf_bind(', (src / 'dlls/wdfldr.sys/main.c').read_text())
+            self.assertNotIn('wdf_function_stub', (src / 'dlls/wdfldr.sys/main.c').read_text())
+            self.assertIn('#define SERVER_PROTOCOL_VERSION 1011',
+                          (src / 'include/wine/server_protocol.h').read_text().splitlines())
             for path in info['modules']:
                 self.assertTrue((src / path / 'Makefile.in').is_file())
             self.assertTrue((src / 'dlls/wineobelisk.drv/finewine-surface.h').is_file())

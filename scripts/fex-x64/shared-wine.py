@@ -43,7 +43,6 @@ PORTABLE = {
 # Only the LFH prerequisite and PE-side synchronization belong in this ABI.
 # Do not import the rest of 0058 or the Mach-only Unix parts of 0161/0174.
 FILES = {'0058': 'dlls/ntdll/heap.c', '0161': 'dlls/ntdll/sync.c', '0174': 'dlls/ntdll/sync.c'}
-NSI = PATCHES / 'ARM/stage1-macos/0014-nsi-wait-for-cancelled-change-notifications.patch'
 
 
 def common(script, **paths):
@@ -61,10 +60,10 @@ def profile():
     ids = [number for group in PORTABLE.values() for number in group.split()] + list(WDM['SERIES'])
     if len(set(ids)) != len(ids) or set(FILES) - set(ids):
         raise ValueError('duplicate or dangling Wine patch selection')
-    patches = [Path(p) for p in queue]
-    selected = [p for p in patches if p == NSI or (p.parent == RUNTIME and p.name[:4] in ids)]
-    if (len(selected) != len(ids) + 1 or NSI not in selected or
-            {p.name[:4] for p in selected if p.parent == RUNTIME} != set(ids)):
+    expected = {(PATCHES / name, number) for name, numbers in WDM['BASE'].items() for number in numbers}
+    expected.update((RUNTIME, number) for number in ids)
+    selected = [Path(p) for p in queue if (Path(p).parent, Path(p).name[:4]) in expected]
+    if len(selected) != len(expected) or {(p.parent, p.name[:4]) for p in selected} != expected:
         raise ValueError('missing or ambiguous patch in the FineWine series')
     for patch in selected:
         if not patch.is_file() or patch.is_symlink():
@@ -93,25 +92,31 @@ def export(repo, commit, work):
 def apply(src, patches):
     for p in patches:
         number = p.name[:4]
-        selected = FILES.get(number)
+        selected = FILES.get(number) if p.parent == RUNTIME else None
         args = []
         if selected:
             if f'+++ b/{selected}\n' not in p.read_text():
                 raise ValueError(f'missing {selected} in {p.name}')
             args = ['--include=' + selected]
-        if p.parent == RUNTIME and number in WDM['SERIES']:
-            name, body = WDM['read_patch'](RUNTIME, number)
-            if name != p.name:
-                raise ValueError(f'unexpected driver patch: {name}')
-            p = src.parent / name
+        if p.parent == RUNTIME and number in WDM['EXCLUDE']:
+            args.append('--exclude=' + WDM['EXCLUDE'][number])
+        if WDM['required'](p):
+            body = WDM['adapt'](p)
+            p = src.parent / p.name
             p.write_text(body)
+            args.append('--recount')
         git(src, 'apply', *args, p)
+    WDM['verify'](src)
 
 
 def record(patch):
     result = dict(path=str(patch.relative_to(PATCHES)), sha256=PREP['sha256'](patch))
     if patch.parent == RUNTIME and patch.name[:4] in FILES:
         result['only'] = FILES[patch.name[:4]]
+    if patch.parent == RUNTIME and patch.name[:4] in WDM['EXCLUDE']:
+        result['exclude'] = WDM['EXCLUDE'][patch.name[:4]]
+    if WDM['required'](patch):
+        result['adapter'] = 'driver-series.py'
     return result
 
 
@@ -138,7 +143,7 @@ def prepare(repo, dest):
                           platform=[record(p) for p in [*abi, *(DARWIN / n for n in BRIDGE['PATCHES'])]])
         (src / 'finewine-source.json').write_text(json.dumps(provenance, indent=2) + '\n')
         PREP['publish'](src, dest)
-    print(f'Wine {commit}: {len(patches)} shared FineWine patches, {len(FILES)} file-scoped')
+    print(f'Wine {commit}: {len(patches)} shared FineWine patches, {len(FILES) + len(WDM["EXCLUDE"])} file-scoped')
 
 
 if __name__ == '__main__':
