@@ -1,0 +1,124 @@
+Neptune: preserve empty D3D11 layouts and return the host validation result.
+
+A non-null descriptor array with NumElements == 0 is valid for a shader
+using only generated vertex/instance IDs. The pinned host recovers the
+pointer from the wire array count, separately from the D3D element count.
+Send storage for an empty array without reading or adding a vertex element.
+Keep the same server ABI, reject a genuinely null array, and still require
+DXMT to validate the shader input signature. Wait for that result before
+publishing an ID; release temporary layouts used only for validation.
+
+Base: Zagrios/neptune 17da695fa814c14e78874fb47b1497ab1a9a43d1, after 0003.
+Regression: tests/runtime/d3d11-input-layout.c.
+
+Generated-by: LLM
+
+diff --git a/mesa/src/virtio/neptune/neptune-protocol/npt_protocol_guest_id3d11device.h b/mesa/src/virtio/neptune/neptune-protocol/npt_protocol_guest_id3d11device.h
+index 69aac44..2affda4 100644
+--- a/mesa/src/virtio/neptune/neptune-protocol/npt_protocol_guest_id3d11device.h
++++ b/mesa/src/virtio/neptune/neptune-protocol/npt_protocol_guest_id3d11device.h
+@@ -1393,6 +1393,20 @@ struct npt_command_ID3D11Device_CreateInputLayout {
+     HRESULT ret;
+ };
+ 
++/* The host maps a zero wire array count to a null pointer. Preserve a
++ * present but empty array by reserving one unused slot in the transport;
++ * the API's separate NumElements stays zero. Never read caller storage
++ * for an empty array, even when the caller supplied a non-null pointer. */
++static inline UINT
++npt_input_layout_wire_count(const D3D11_INPUT_ELEMENT_DESC **elements, UINT count)
++{
++    static const D3D11_INPUT_ELEMENT_DESC empty = {0};
++    if (!*elements) return 0;
++    if (count) return count;
++    *elements = &empty;
++    return 1;
++}
++
+ static inline size_t
+ npt_sizeof_ID3D11Device_CreateInputLayout(const D3D11_INPUT_ELEMENT_DESC * pInputElementDescs,const UINT NumElements,const void * pShaderBytecodeWithInputSignature,const SIZE_T BytecodeLength,ID3D11InputLayout ** ppInputLayout)
+ {
+@@ -1401,8 +1415,9 @@ npt_sizeof_ID3D11Device_CreateInputLayout(const D3D11_INPUT_ELEMENT_DESC * pInpu
+     const int max_mode = 0;
+     (void)max_mode;  /* unused when the command has no struct/union inputs */
+     size_t cmd_size = sizeof(struct npt_command_header);
+-    cmd_size += npt_sizeof_array_count(pInputElementDescs ? NumElements : 0);
+-    for (uint32_t _i = 0; _i < (pInputElementDescs ? NumElements : 0); _i++)
++    const UINT wire_count = npt_input_layout_wire_count(&pInputElementDescs, NumElements);
++    cmd_size += npt_sizeof_array_count(wire_count);
++    for (uint32_t _i = 0; _i < wire_count; _i++)
+         cmd_size += npt_sizeof_D3D11_INPUT_ELEMENT_DESC(&pInputElementDescs[_i], max_mode);
+     cmd_size += npt_sizeof_UINT(&NumElements, max_mode);
+     if (pShaderBytecodeWithInputSignature) {
+@@ -1435,13 +1450,10 @@ npt_encode_ID3D11Device_CreateInputLayout(struct npt_cs_encoder *enc,
+         .cmd_size = _cmd_size,
+     };
+     npt_cs_encoder_write(enc, sizeof(_hdr), &_hdr, sizeof(_hdr));
+-    if (pInputElementDescs) {
+-        npt_encode_array_count(enc, NumElements);
+-        for (uint32_t _i = 0; _i < (uint32_t)(NumElements); _i++)
+-            npt_encode_D3D11_INPUT_ELEMENT_DESC(enc, &pInputElementDescs[_i]);
+-    } else {
+-        npt_encode_array_count(enc, 0);
+-    }
++    const UINT wire_count = npt_input_layout_wire_count(&pInputElementDescs, NumElements);
++    npt_encode_array_count(enc, wire_count);
++    for (uint32_t _i = 0; _i < wire_count; _i++)
++        npt_encode_D3D11_INPUT_ELEMENT_DESC(enc, &pInputElementDescs[_i]);
+     npt_encode_UINT(enc, &NumElements);
+     if (pShaderBytecodeWithInputSignature) {
+         npt_encode_array_count(enc, BytecodeLength);
+diff --git a/mesa/src/virtio/neptune/npt_overrides_d3d11_device.c b/mesa/src/virtio/neptune/npt_overrides_d3d11_device.c
+index c9facc0..e6fc881 100644
+--- a/mesa/src/virtio/neptune/npt_overrides_d3d11_device.c
++++ b/mesa/src/virtio/neptune/npt_overrides_d3d11_device.c
+@@ -73,6 +73,40 @@ dev_aux(void *self)
+    return ((struct npt_com_base *)self)->aux;
+ }
+ 
++static HRESULT NPT_STDMETHODCALLTYPE
++dev_CreateInputLayout_override(void *self, const D3D11_INPUT_ELEMENT_DESC *elements,
++                               UINT count, const void *bytecode, SIZE_T size,
++                               ID3D11InputLayout **layout)
++{
++   struct npt_device *dev = npt_com_self_device(self);
++   ID3D11InputLayout *raw = NULL;
++
++   if (layout) *layout = NULL;
++   if (!elements || !bytecode || !size || count > D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT)
++      return NPT_E_INVALIDARG;
++   for (UINT i = 0; i < count; ++i)
++      if (!elements[i].SemanticName || elements[i].InputSlot >= D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT)
++         return NPT_E_INVALIDARG;
++
++   /* Signature mismatch is a recoverable API error even on a single ring.
++    * An asynchronous submit would return an ID the host never registered. */
++   HRESULT hr = npt_call_ID3D11Device_CreateInputLayout(
++      npt_com_self_ring(self), npt_com_self_id(self), elements, count, bytecode, size, &raw);
++   if (NPT_FAILED(hr)) return hr;
++   if (!raw) return NPT_E_FAIL;
++
++   /* The host protocol always supplies an output slot. Validate against
++    * the same backend and release its temporary object, never pass ID 0. */
++   uint64_t id = (uint64_t)(uintptr_t)raw;
++   if (!layout) {
++      npt_com_send_release(dev, id);
++      return NPT_S_FALSE;
++   }
++   *layout = npt_com_get_or_wrap_or_release(dev, &NPT_IID_ID3D11InputLayout,
++                                            id, (struct npt_com_base *)self);
++   return *layout ? hr : NPT_E_OUTOFMEMORY;
++}
++
+ static HRESULT NPT_STDMETHODCALLTYPE
+ dev_CreateBuffer_override(void *self,
+                           const D3D11_BUFFER_DESC *pDesc,
+@@ -821,6 +855,8 @@ npt_overrides_d3d11_device_init(void)
+ #ifdef __WINE__
+    install_shared_texture_overrides();
+ #endif
++   NPT_REGISTER_OVERRIDE_D3D11_DEVICE (CreateInputLayout,
++                                       dev_CreateInputLayout_override);
+    NPT_REGISTER_OVERRIDE_D3D11_DEVICE (CreateBuffer,
+                                        dev_CreateBuffer_override);
+    NPT_REGISTER_OVERRIDE_D3D11_DEVICE (CreateTexture1D,

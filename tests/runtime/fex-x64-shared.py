@@ -51,6 +51,7 @@ BRIDGES = {
     'fex-x64-adapters': (('-liphlpapi',), None),
     'fex-x64-audio': (('-lole32',), rb'ok wineobeliskaudio\.drv cycles=2 frames=[1-9]\d* events=[1-9]\d*,[1-9]\d* silent'),
     'fex-x64-rgb32': (('-ld3d11', '-ld3dcompiler_47'), rb'PASS'),
+    'd3d11-input-layout': (('-ld3d11', '-ld3dcompiler_47'), rb'ok'),
 }
 
 
@@ -140,10 +141,10 @@ def main():
     parser.add_argument('root', type=Path, help='packaged runtime containing runner.py')
     parser.add_argument('--work', type=Path, required=True, help='new directory outside the runtime for logs')
     group = parser.add_mutually_exclusive_group()
-    group.add_argument('--bridges', action='store_true', help='also exercise network, WASAPI and patched DXMT RGB32')
+    group.add_argument('--bridges', action='store_true', help='also exercise network, WASAPI, DXMT RGB32 and D3D11 layouts')
     group.add_argument('--only-d3d12', action='store_true',
                        help='only D3D12 levels, SM6.0 draw/compute, indirect commands, timestamps and guards')
-    group.add_argument('--only-bridges', action='store_true', help='exercise only those three platform probes')
+    group.add_argument('--only-bridges', action='store_true', help='exercise only the four platform probes')
     args = parser.parse_args()
     probes = BRIDGES if args.only_bridges else ({**PROBES, **BRIDGES} if args.bridges else PROBES)
     if args.only_d3d12:

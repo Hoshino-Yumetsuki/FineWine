@@ -207,7 +207,11 @@ mappings. The SCM-loaded test driver must first acquire, contend for and release
 a guarded mutex, then return an actual 20-byte buffered IOCTL reply and stop.
 Smoke also tests GDI, D3D11 shader execution and pixel readback, real compositor
 events, CJK, UTF-8 arguments, full DWORD exit codes and simultaneous isolated
-prefixes. On D3D12 builds, smoke additionally checks GPU clear/readback, COM
+prefixes. `--only-bridges` includes a D3D11 input-layout probe with seven GPU
+readbacks. It distinguishes a present zero-element array for system IDs from
+a null array, verifies validation-only calls, and expects real errors for
+missing or mismatched semantics without losing the device. On D3D12 builds,
+smoke additionally checks GPU clear/readback, COM
 device identity, rotation, resize, waitable handles and native presentation
 on both windows. `--only-d3d12` runs capability, DXIL and indirect-command
 checks. Inspect the DXIL output for skipped tests above the reported shader
