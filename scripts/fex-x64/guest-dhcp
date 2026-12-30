@@ -1,0 +1,18 @@
+#!/bin/sh
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Only on an explicitly enabled VZ NAT interface. Treat DHCP values as data.
+set -eu
+[ "$interface" = eth0 ] || exit 1
+case "$1" in
+    deconfig) ifconfig eth0 0.0.0.0 ;;
+    bound|renew)
+        ifconfig eth0 "$ip" netmask "$subnet" up
+        route del default dev eth0 2>/dev/null || :
+        route add default gw "${router%% *}" dev eth0
+        : >/etc/resolv.conf
+        for address in $dns; do
+            case "$address" in ''|*[!0-9.]*) exit 1;; esac
+            printf 'nameserver %s\n' "$address" >>/etc/resolv.conf
+        done
+        ;;
+esac

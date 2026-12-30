@@ -41,6 +41,14 @@ printf '%s\n' 'root:x:0:0:root:/root:/bin/sh' 'guest:x:1000:1000:guest:/data/hom
 printf '%s\n' 'root:x:0:' 'guest:x:1000:' >/etc/group
 echo '127.0.0.1 localhost finewine' >/etc/hosts
 hostname finewine
+ifconfig lo 127.0.0.1 up
+if [ -s /ro/etc/ssl/certs/ca-certificates.crt ]; then ln -s /ro/etc/ssl /etc/ssl; fi
+if grep -qw 'fwnat=1' /proc/cmdline; then
+    ifconfig eth0 up
+    udhcpc -i eth0 -q -n -t 5 -T 2 -s /guest-dhcp
+    [ -s /etc/resolv.conf ] && route -n | grep -q '^0.0.0.0 .*eth0$' || exit 7
+    echo 'fex-linux-x64: VZ NAT lease acquired'
+fi
 # The optional seed is created on the Mac for a new volume only. Do not
 # follow links or grant the guest write access to the filesystem root.
 if [ -d /data/import ] && [ ! -L /data/import ]; then
@@ -60,6 +68,7 @@ if [ -f /guest-display ]; then . /guest-display; fi
 
 # A pipe makes Windows stdout binary-safe (including NUL); leave hvc2 closed
 # until after the guest process tree has exited and its volume has been synced.
+echo "fex-linux-x64: vm: waiting for Windows"
 mkfifo /run/output
 (stty -opost -echo <&3; cat /run/output >&3) 3<>/dev/hvc1 &
 output=$!

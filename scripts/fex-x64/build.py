@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import runpy
 import shutil
 import subprocess
@@ -38,9 +39,19 @@ def executable(name):
 
 
 def vm(output):
-    run('/usr/bin/xcrun', 'swiftc', '-O', HERE / 'vm.swift', '-o', output / 'vm')
-    run('/usr/bin/codesign', '-s', '-', '-f', '--entitlements', HERE / 'virtualization.entitlements', output / 'vm')
-    run('/usr/bin/codesign', '--verify', '--strict', output / 'vm')
+    # A stable bundle identity lets macOS present the guest window and route
+    # input without rebuilding, renaming or re-signing the FineWine app.
+    bundle = output / 'FineWine FEX Guest.app'
+    cli = bundle / 'Contents/MacOS/vm'
+    cli.parent.mkdir(parents=True)
+    info = dict(CFBundleIdentifier='org.finewine.fex-x64.guest', CFBundleName='FineWine FEX Guest',
+                CFBundleExecutable='vm', CFBundlePackageType='APPL', CFBundleVersion='1',
+                CFBundleShortVersionString='0.1.0', NSHighResolutionCapable=True)
+    (bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
+    run('/usr/bin/xcrun', 'swiftc', '-O', HERE / 'vm.swift', '-o', cli)
+    run('/usr/bin/codesign', '-s', '-', '-f', '--entitlements', HERE / 'virtualization.entitlements', bundle)
+    run('/usr/bin/codesign', '--verify', '--strict', bundle)
+    (output / 'vm').symlink_to(cli.relative_to(output))
 
 
 def probes(out, graphics):
@@ -79,6 +90,7 @@ def ramdisk(work, output, graphics):
     (root / 'bin/sh').symlink_to('busybox')
     shutil.copy(HERE / 'guest-init', root / 'init')
     shutil.copy(HERE / 'guest-run', root)
+    shutil.copy(HERE / 'guest-dhcp', root)
     if graphics:
         for name in ('guest-display', 'xorg.conf'):
             shutil.copy(HERE / name, root)
@@ -134,7 +146,7 @@ def package(args):
             disk(work, output, mkfs)
             init.result()
             swift.result()
-        for name in ('runner.py', 'run-vm', 'verify-images.py', 'packages.lock.json'):
+        for name in ('runner.py', 'run-vm', 'verify-images.py', 'seed.py', 'packages.lock.json'):
             shutil.copy(HERE / name, output)
         if args.graphics:
             shutil.copy(HERE / 'graphics.lock.json', output)

@@ -58,10 +58,12 @@ class Parser(argparse.ArgumentParser):
 def parse(command, words, args):
     parser = Parser(add_help=False, allow_abbrev=False)
     if command not in ('hello', 'targets'):
-        if command not in ('check', 'programs', 'running', 'stop', *RUN_COMMANDS):
+        if command not in ('check', 'programs', 'running', 'stop', 'network', *RUN_COMMANDS):
             parser.error('unknown command: ' + command)
         parser.add_argument('--prefix', required=True, type=Path)
         parser.add_argument('--target', required=command != 'running', default=TARGET)
+    if command == 'network':
+        parser.add_argument('--mode', required=True, choices=['nat', 'off'])
     if command == 'programs':
         parser.add_argument('--icons')
     if command == 'stop':
@@ -312,6 +314,14 @@ def claim(prefix, state):
         os.close(lock)
 
 
+def network_enabled():
+    try:
+        with regular_file('network-nat') as f:
+            return f.read(5) == b'nat\n'
+    except FileNotFoundError:
+        return False
+
+
 def run(command, args, prefix, state):
     name, argv, cwd = program(command, args)
     try:
@@ -326,6 +336,8 @@ def run(command, args, prefix, state):
             # The self-checks use the actual display, but never steal input focus.
             if (command == 'launch' and args.app_key in PROGRAMS) or os.environ.get('FINEWINE_FEX_OFFSCREEN') == '1':
                 (request / 'offscreen').touch()
+            if not (command == 'launch' and args.app_key in PROGRAMS) and network_enabled():
+                (request / 'nat').touch()
             if exe is not None:
                 with (request / 'input.exe').open('xb') as dest:
                     shutil.copyfileobj(exe, dest)
@@ -347,6 +359,20 @@ def query(command, args):
         return {'targets': [{'id': TARGET, 'name': 'Linux / FEX x64', 'state': 'stopped'}]}
     prefix, state = prefix_state(args)
     owned = check_owner(state, prefix)
+    if command == 'network':
+        # Explicit CLI-only setting. Do not change FineWine metadata or any
+        # host service. Absence of the marker always means no network device.
+        with claim(prefix, state):
+            flag = Path('network-nat')
+            if args.mode == 'nat':
+                if not os.path.lexists(flag):
+                    with flag.open('xb') as f:
+                        f.write(b'nat\n')
+                if not network_enabled():
+                    raise Failure('refused', 'invalid network setting')
+            else:
+                flag.unlink(missing_ok=True)
+            return {'network': args.mode}
     if command == 'check':
         return {'ok': True}
     if command == 'programs':

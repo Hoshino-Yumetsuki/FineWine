@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 // Single-prefix Apple Silicon guest. The VM gets only the explicitly attached
-// disks; there is no Rosetta share, host directory, network or clipboard.
+// disks; no Rosetta share, host directory or clipboard. Networking is opt-in.
 import AppKit
 import Foundation
 import Virtualization
@@ -42,8 +42,9 @@ final class Guest: NSObject, VZVirtualMachineDelegate, NSWindowDelegate {
     private var signals: [DispatchSourceSignal] = []
     func run(_ args: [String]) throws {
         guard VZVirtualMachine.isSupported else { fail("hardware virtualization unavailable") }
-        guard args.count == 7, ["console", "offscreen", "window"].contains(args[6]) else {
-            fail("expected kernel initrd runtime.raw state.raw request.raw result display-mode")
+        guard args.count == 8, ["console", "offscreen", "window"].contains(args[6]),
+              ["off", "nat"].contains(args[7]) else {
+            fail("expected kernel initrd runtime.raw state.raw request.raw result display-mode network")
         }
         let paths = args.prefix(6).map { URL(fileURLWithPath: $0) }
         let config = VZVirtualMachineConfiguration()
@@ -57,6 +58,12 @@ final class Guest: NSObject, VZVirtualMachineDelegate, NSWindowDelegate {
         config.cpuCount = min(4, VZVirtualMachineConfiguration.maximumAllowedCPUCount)
         config.memorySize = 4 * 1024 * 1024 * 1024
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
+        if args[7] == "nat" {
+            let network = VZVirtioNetworkDeviceConfiguration()
+            network.attachment = VZNATNetworkDeviceAttachment()
+            config.networkDevices = [network]
+            loader.commandLine += " fwnat=1"
+        }
         if args[6] != "console" {
             let gpu = VZVirtioGraphicsDeviceConfiguration()
             gpu.scanouts = [VZVirtioGraphicsScanoutConfiguration(widthInPixels: 1280, heightInPixels: 800)]
@@ -100,5 +107,5 @@ final class Guest: NSObject, VZVirtualMachineDelegate, NSWindowDelegate {
 let guest = Guest()
 do { try guest.run(Array(CommandLine.arguments.dropFirst())) }
 catch { fail(error.localizedDescription) }
-if CommandLine.arguments.last == "window" { NSApplication.shared.run() }
+if CommandLine.arguments[7] == "window" { NSApplication.shared.run() }
 else { dispatchMain() }

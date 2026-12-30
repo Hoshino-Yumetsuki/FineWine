@@ -66,6 +66,7 @@ def main():
     tool = Path(config['mke2fs'])
     if not tool.is_absolute() or not os.access(tool, os.X_OK):
         raise ValueError('missing mke2fs, rebuild the runtime')
+    print('fex-linux-x64: vm: starting "Linux / FEX x64"', file=sys.stderr, flush=True)
     payload, size = prepare(request)
     image = request / 'request.raw'
     mkfs(tool, image, size, payload)
@@ -79,12 +80,15 @@ def main():
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
         raise ValueError('not a private regular state image')
     # exec preserves the runner's directory lock and process group across the VM.
-    vm = ROOT / 'vm'
+    vm = (ROOT / 'vm').resolve(strict=True)
+    if not vm.is_relative_to(ROOT):
+        raise ValueError('VM helper is outside the runtime')
     display = 'console'
     if config.get('graphics'):
         display = 'offscreen' if (request / 'offscreen').exists() else 'window'
+    network = 'nat' if (request / 'nat').exists() else 'off'
     os.execv(vm, [vm, ROOT / 'kernel', ROOT / 'initrd', ROOT / 'runtime.raw', disk, image,
-                  state / 'exit-code', display])
+                  state / 'exit-code', display, network])
 
 
 if __name__ == '__main__':

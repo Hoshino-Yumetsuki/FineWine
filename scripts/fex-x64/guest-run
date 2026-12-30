@@ -57,6 +57,7 @@ check_fex() {
 launch() {
     wine 'C:\windows\system32\fex-x64-launch.exe' 'Z:\input\argv' 'Z:\input\cwd' 'Z:\run\user\exit-code'
 }
+echo "fex-linux-x64: vm: ready" >&2
 if [ -f /input/architecture ]; then
     launch & app=$!
     for name in wineserver services.exe winedevice.exe; do

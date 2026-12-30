@@ -214,6 +214,31 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len({c['request'] for c in calls}), len(calls))
         self.assertTrue(all(c['cwd'] == '' and not Path(c['request']).exists() for c in calls))
 
+    def test_network_is_opt_in_per_uuid_and_self_checks_remain_offline(self):
+        path = r'C:\windows\system32\cmd.exe'
+        self.call('launch', '--path', path)
+        self.assertEqual(self.query('network', '--mode', 'nat'), {'network': 'nat'})
+        self.call('launch', '--path', path)
+        other = self.base / 'other'
+        self.write_prefix(other, id=str(uuid.uuid4()))
+        self.call('launch', '--path', path, prefix=other)
+        self.call('launch', '--app-key', 'architecture')
+        self.assertEqual(self.query('network', '--mode', 'off'), {'network': 'off'})
+        self.call('launch', '--path', path)
+        self.assertEqual(['nat' in c['files'] for c in self.calls()], [False, True, False, False, False])
+        self.call('network', '--mode', 'invalid', status=127)
+
+    def test_graphical_probe_is_offscreen_and_interactive_tools_are_explicit(self):
+        (self.root / 'backend.json').write_text(json.dumps({'graphics': True}))
+        self.assertIn('display', {p['key'] for p in self.query('programs')['programs']})
+        self.call('launch', '--app-key', 'display')
+        self.call('tool', '--tool', 'notepad')
+        self.call('tool', '--tool', 'cmd', status=126)
+        display, notepad = self.calls()
+        self.assertIn('offscreen', display['files'])
+        self.assertNotIn('offscreen', notepad['files'])
+        self.assertEqual(notepad['argv'], r'C:\windows\system32\notepad.exe' + '\0')
+
     def test_headless_tools_are_refused_without_starting_backend(self):
         for tool in ('notepad', 'regedit', 'settings', 'cmd'):
             self.call('tool', '--tool', tool, '--result', self.result, status=126)
