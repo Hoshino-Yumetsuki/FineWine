@@ -42,6 +42,7 @@ class Smoke:
     def __init__(self, root, work, home):
         self.runner = root / 'runner.py'
         self.echo = root / 'fex-x64-echo.exe'
+        self.cjk = root / 'fex-x64-cjk.exe'
         self.probes = {
             'architecture': b'fex-x64-guest: PASS result=0',
             'driver': b'OrchardFexProbe: PASS',
@@ -183,6 +184,11 @@ class Smoke:
             elif key in ('display', 'd3d11'):
                 self.check_graphics(key)
 
+        # Exercise file-based fonts, GDI and DirectWrite in an isolated prefix.
+        self.start('cjk', 'run-file', 'A', '--file', self.cjk, args=('0',))
+        output = self.finish('cjk')
+        self.require('cjk', b'cjk: all checks passed' in output.splitlines(), 'missing CJK result')
+
         self.start('echo', 'run-file', 'A', '--file', self.echo, args=ECHO_ARGS)
         output = self.finish('echo', ECHO_CODE)
         expected = b''.join(s.encode('utf-8') + b'\0' for s in (r'C:\FineWineInput\input.exe', *ECHO_ARGS))
@@ -231,7 +237,7 @@ def main():
     parser.add_argument('--work', type=Path, help='new directory in which to keep logs and JSON results')
     args = parser.parse_args()
     root = args.runtime_root.resolve(strict=True)
-    for name in ('runner.py', 'fex-x64-echo.exe'):
+    for name in ('runner.py', 'fex-x64-echo.exe', 'fex-x64-cjk.exe'):
         if not (root / name).is_file():
             parser.error(f'missing {root / name}')
     with ExitStack() as stack:

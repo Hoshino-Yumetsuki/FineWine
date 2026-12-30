@@ -39,17 +39,20 @@ def probes(out):
              '-fno-stack-protector', '-nostdlib', '-shared', '-Wl,--subsystem,native,--entry,DriverEntry', '-lntoskrnl'),
             ('launch', 'fex-x64-launch.exe', '-municode'), ('echo', 'fex-x64-echo.exe', '-municode'),
             ('window', 'fex-x64-window.exe', '-lgdi32', '-luser32'),
+            ('cjk', 'fex-x64-cjk.exe', '-mconsole', '-municode', '-Wno-unused-parameter',
+             '-Wno-missing-field-initializers', '-lgdi32', '-ldwrite', '-luuid'),
             ('d3d', 'fex-x64-d3d.exe', '-ld3d11', '-ldxgi', '-ldxguid', '-ld3dcompiler_47', '-lgdi32', '-luser32')]
     check_pe = runpy.run_path(str(HERE / 'verify-images.py'))['pe']
     for name, dest, *flags in jobs:
-        run(cc, '-O2', '-Wall', '-Wextra', '-Werror', '-s', '-o', out / dest,
-            TESTS / f'fex-x64-{name}.c', *flags)
+        source = 'cjk.c' if name == 'cjk' else f'fex-x64-{name}.c'
+        run(cc, '-O2', '-Wall', '-Wextra', '-Werror', '-s', '-o', out / dest, TESTS / source, *flags)
         check_pe((out / dest).read_bytes())
 
 
 def finish(output, target):
     run(sys.executable, '-IB', HERE / 'verify-images.py', '--graphics', output)
-    (output / 'probes/fex-x64-echo.exe').rename(output / 'fex-x64-echo.exe')
+    for name in ('fex-x64-echo.exe', 'fex-x64-cjk.exe'):
+        (output / 'probes' / name).rename(output / name)
     for name in ('runner.py', 'run-fex', 'verify-images.py', 'packages.lock.json'):
         shutil.copy(HERE / name, output)
     shutil.copy(HERE / 'wine-session.sh', output / 'probes')
