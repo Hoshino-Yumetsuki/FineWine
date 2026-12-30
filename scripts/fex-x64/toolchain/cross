@@ -1,0 +1,30 @@
+#!/bin/bash
+# SPDX-License-Identifier: LGPL-2.1-or-later
+# Invoked via private x86_64-linux-gnu-* links; never handles Windows PE builds.
+set -euo pipefail
+case ${0##*/} in
+    x86_64-linux-gnu-g++) exec "$ZIG" c++ -target x86_64-linux-gnu.2.36 "$@" ;;
+    x86_64-linux-gnu-cpp) exec "$ZIG" cc -target x86_64-linux-gnu.2.36 -E "$@" ;;
+    x86_64-linux-gnu-gcc) ;;
+    x86_64-linux-gnu-ld) exec /usr/bin/arch -arm64 "$LLVM_MINGW/bin/ld.lld" --threads=1 "$@" ;;
+    *) exec /usr/bin/arch -arm64 "$LLVM_MINGW/bin/llvm-${0##*-}" "$@" ;;
+esac
+
+# Zig adds startup objects even with -nostartfiles. Wine's freestanding
+# preloader has its own entry and its link rule omits the regular LDFLAGS.
+case " $* " in
+    *' -nostartfiles '*)
+        args=()
+        for arg in "$@"; do
+            case $arg in
+                -m64|-std=*|-nostartfiles|-nodefaultlibs) ;;
+                -static-pie) args+=(-pie --no-dynamic-linker -z norelro) ;;
+                -Wl,*) IFS=, read -r -a flags <<< "${arg#-Wl,}"; args+=("${flags[@]}") ;;
+                *) args+=("$arg") ;;
+            esac
+        done
+        exec /usr/bin/arch -arm64 "$LLVM_MINGW/bin/ld.lld" --threads=1 -z max-page-size=16384 "${args[@]}" ;;
+    # ntdll.so needs the real Debian _Unwind_Find_FDE. Do not add a RUNPATH.
+    *' -shared '*) set -- "$@" -Wl,--as-needed "$LIBGCC_S" ;;
+esac
+exec "$ZIG" cc -target x86_64-linux-gnu.2.36 "$@"
