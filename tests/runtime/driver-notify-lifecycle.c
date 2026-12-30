@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
- * ARM64 FineWine only. Build DRIVER_NOTIFY_LIFECYCLE_KERNEL as a native DLL
+ * ARM64 FineWine or explicit FINEWINE_FEX_X64_TEST. Build DRIVER_NOTIFY_LIFECYCLE_KERNEL as a native DLL
  * and stage two copies as OrchardNotifyA.sys and OrchardNotifyB.sys. Run the
  * console build (advapi32) as C:\notify-lifecycle.exe without arguments.
  * The runner supplies a fresh C-only WINEPREFIX, the same absolute path in
@@ -27,6 +27,7 @@
 #include <string.h>
 #include <wchar.h>
 #endif
+#include "driver-test-target.h"
 
 #define SERVICE_A L"FineWineNotifyA"
 #define SERVICE_B L"FineWineNotifyB"
@@ -434,40 +435,13 @@ static struct driver drivers[] =
 };
 static unsigned int failures;
 
-static BOOL disabled(const char *name)
-{
-    const char *value = getenv(name);
-    return value && !strcmp(value, "0");
-}
-
 static BOOL private_prefix(void)
 {
-    const WCHAR *prefix = _wgetenv(L"WINEPREFIX"), *expected = _wgetenv(L"FINEWINE_TEST_PRIVATE_PREFIX");
-    const WCHAR *config = _wgetenv(L"WINECONFIGDIR");
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    WCHAR image[MAX_PATH];
-    DWORD len;
     unsigned int i;
 
-    if (!ntdll || !GetProcAddress(ntdll, "__finewine_get_version") || !prefix || *prefix != '/' ||
-        !prefix[1] || !expected || wcscmp(prefix, expected) || GetLogicalDrives() != (1u << 2) ||
-        !disabled("FINEWINE_DOCK_NAMES") || !disabled("FINEWINE_GAME_PRESENCE") ||
-        !disabled("FINEWINE_BUNDLE_ICONS")) return FALSE;
-    /* In a C:-only prefix the configuration directory itself has no DOS
-     * mapping. Match the runtime's NT name, not just two caller variables. */
-    if (!config || wcsncmp(config, L"\\??\\unix", 8)) return FALSE;
-    config += 8;
-    for (; *prefix; ++prefix, ++config)
-        if (*config != (*prefix == '/' ? '\\' : *prefix)) return FALSE;
-    if (*config) return FALSE;
-    len = GetModuleFileNameW(NULL, image, ARRAYSIZE(image));
-    if (!len || len >= ARRAYSIZE(image) || lstrcmpiW(image, CONTROLLER)) return FALSE;
+    if (!driver_test_private_prefix(CONTROLLER)) return FALSE;
     for (i = 0; i < ARRAYSIZE(drivers); ++i)
-    {
-        DWORD attr = GetFileAttributesW(drivers[i].image);
-        if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
-            return FALSE;
-    }
+        if (!driver_test_file(drivers[i].image)) return FALSE;
     return TRUE;
 }
 

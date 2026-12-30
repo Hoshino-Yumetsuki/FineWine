@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
- * ARM64 FineWine only, in a fresh C-only prefix (see driver-notify-lifecycle.c).
+ * ARM64 FineWine or explicit FINEWINE_FEX_X64_TEST, in a fresh C-only prefix.
  * DRIVER_IMAGE_NOTIFY_KERNEL: native DLL staged as OrchardImage.sys in drivers.
  * Otherwise: C:\image-notify.exe (-mconsole -ladvapi32), no arguments.
  * Build driver-image-library.c with -shared as C:\OrchardImageTest.dll.
@@ -21,7 +21,6 @@
 #else
 #include <windows.h>
 #include <winternl.h>
-#include <psapi.h>
 #include <winioctl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,9 +28,7 @@
 #include <wchar.h>
 #endif
 
-#if !defined(__aarch64__) || defined(__arm64ec__)
-#error This probe is for native ARM64 FineWine only
-#endif
+#include "driver-test-target.h"
 
 #define SERVICE L"FineWineImageNotify"
 #define DEVICE L"OrchardImage"
@@ -272,40 +269,10 @@ static HANDLE device = INVALID_HANDLE_VALUE, host_process;
 static DWORD host;
 static unsigned int failures;
 
-static BOOL disabled(const char *name)
-{
-    const char *value = getenv(name);
-    return value && !strcmp(value, "0");
-}
-
 static BOOL private_prefix(void)
 {
-    static const WCHAR *const files[] = {CONTROLLER, DRIVER, LIBRARY};
-    const WCHAR *prefix = _wgetenv(L"WINEPREFIX"), *expected = _wgetenv(L"FINEWINE_TEST_PRIVATE_PREFIX");
-    const WCHAR *config = _wgetenv(L"WINECONFIGDIR");
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    WCHAR image[MAX_PATH];
-    DWORD len;
-    unsigned int i;
-
-    if (!ntdll || !GetProcAddress(ntdll, "__finewine_get_version") || !prefix || *prefix != '/' ||
-        !prefix[1] || !expected || wcscmp(prefix, expected) || GetLogicalDrives() != (1u << 2) ||
-        !disabled("FINEWINE_DOCK_NAMES") || !disabled("FINEWINE_GAME_PRESENCE") ||
-        !disabled("FINEWINE_BUNDLE_ICONS")) return FALSE;
-    if (!config || wcsncmp(config, L"\\??\\unix", 8)) return FALSE;
-    config += 8;
-    for (; *prefix; ++prefix, ++config)
-        if (*config != (*prefix == '/' ? '\\' : *prefix)) return FALSE;
-    if (*config) return FALSE;
-    len = GetModuleFileNameW(NULL, image, ARRAYSIZE(image));
-    if (!len || len >= ARRAYSIZE(image) || lstrcmpiW(image, CONTROLLER)) return FALSE;
-    for (i = 0; i < ARRAYSIZE(files); ++i)
-    {
-        DWORD attr = GetFileAttributesW(files[i]);
-        if (attr == INVALID_FILE_ATTRIBUTES || (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
-            return FALSE;
-    }
-    return TRUE;
+    return driver_test_private_prefix(CONTROLLER) && driver_test_file(CONTROLLER) &&
+           driver_test_file(DRIVER) && driver_test_file(LIBRARY);
 }
 
 static BOOL failed(const char *step, DWORD error)
@@ -402,30 +369,13 @@ static BOOL rendezvous(struct channel *c)
     return SetEvent(c->ready) && WaitForSingleObject(c->advance, TIMEOUT) == WAIT_OBJECT_0;
 }
 
-static const IMAGE_NT_HEADERS64 *pe_headers(const void *base, SIZE_T available)
-{
-    const IMAGE_DOS_HEADER *dos = base;
-    const IMAGE_NT_HEADERS64 *nt;
-
-    if (available < sizeof(*dos) + sizeof(*nt) || dos->e_magic != IMAGE_DOS_SIGNATURE ||
-        dos->e_lfanew < (LONG)sizeof(*dos) || (DWORD)dos->e_lfanew > available - sizeof(*nt)) return NULL;
-    nt = (const void *)((const BYTE *)base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->FileHeader.Machine != IMAGE_FILE_MACHINE_ARM64 ||
-        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return NULL;
-    return nt;
-}
-
 static BOOL inspect(HMODULE module, const WCHAR *path, ULONGLONG salt, struct image *out)
 {
-    const IMAGE_NT_HEADERS64 *nt;
     MODULEINFO info;
     WCHAR actual[MAX_PATH];
     DWORD len;
 
-    if (!module || !GetModuleInformation(GetCurrentProcess(), module, &info, sizeof(info)) ||
-        info.lpBaseOfDll != module) return FALSE;
-    nt = pe_headers(module, info.SizeOfImage);
-    if (!nt || nt->OptionalHeader.SizeOfImage != info.SizeOfImage) return FALSE;
+    if (!driver_test_module(module, &info)) return FALSE;
     len = GetModuleFileNameW(module, actual, ARRAYSIZE(actual));
     if (!len || len >= ARRAYSIZE(actual) || lstrcmpiW(actual, path)) return FALSE;
     out->tag = base_tag(module, salt);
@@ -453,7 +403,7 @@ static BOOL no_execute_view(struct channel *c)
         if (!c->map_error) c->map_error = ERROR_GEN_FAILURE;
     }
     else if (VirtualQuery(view, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.AllocationBase != view ||
-             mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE || !(nt = pe_headers(view, mbi.RegionSize)) ||
+             mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE || !(nt = driver_test_headers(view, mbi.RegionSize)) ||
              !(nt->FileHeader.Characteristics & IMAGE_FILE_DLL) || GetModuleHandleW(TEST_DLL))
         c->map_error = ERROR_BAD_EXE_FORMAT;
     else c->map_error = ERROR_SUCCESS;

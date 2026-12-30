@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
- * ARM64 FineWine, one disposable C:-only prefix, no arguments:
+ * ARM64 FineWine or explicit FINEWINE_FEX_X64_TEST, one disposable C:-only prefix, no arguments:
  *   DRIVER_NOTIFY_REENTRY_DRIVER      native DLL (-lntoskrnl -lwinecrt0)
  *       C:\windows\system32\drivers\driver-notify-reentry.sys
  *   DRIVER_NOTIFY_REENTRY_CONTROLLER  console (-ladvapi32)
@@ -7,9 +7,6 @@
  * Use the private environment from multihost-checks.sh. Exit 0: pass,
  * 1: failed check or timeout, 2: unsafe environment or setup/teardown error.
  */
-#if !defined(__aarch64__) && !defined(_M_ARM64)
-#error This test requires native ARM64.
-#endif
 #if defined(DRIVER_NOTIFY_REENTRY_DRIVER) == defined(DRIVER_NOTIFY_REENTRY_CONTROLLER)
 #error Select exactly one reentry build.
 #endif
@@ -30,6 +27,7 @@
 #include <string.h>
 #include <wchar.h>
 #endif
+#include "driver-test-target.h"
 
 #define SERVICE L"FineWineNotifyReentry"
 #define CONTROL L"OrchardNotifyReentryControl"
@@ -236,35 +234,6 @@ NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *key)
 #define TIMEOUT 8000
 #define CHILD_EXIT 0x59
 
-static BOOL disabled(const char *name)
-{
-    const char *value = getenv(name);
-    return value && !strcmp(value, "0");
-}
-
-static BOOL private_prefix(void)
-{
-    const WCHAR *prefix = _wgetenv(L"WINEPREFIX"), *expected = _wgetenv(L"FINEWINE_TEST_PRIVATE_PREFIX");
-    const WCHAR *config = _wgetenv(L"WINECONFIGDIR");
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    WCHAR image[MAX_PATH];
-    DWORD len, attr;
-
-    /* Test for the FineWine marker only; never call a private export. */
-    if (!ntdll || !GetProcAddress(ntdll, "__finewine_get_version") || !prefix || *prefix != '/' ||
-        !prefix[1] || !expected || wcscmp(prefix, expected) || GetLogicalDrives() != (1u << 2) ||
-        !disabled("FINEWINE_DOCK_NAMES") || !disabled("FINEWINE_GAME_PRESENCE") ||
-        !disabled("FINEWINE_BUNDLE_ICONS") || !config || wcsncmp(config, L"\\??\\unix", 8)) return FALSE;
-    config += 8;
-    for (; *prefix; ++prefix, ++config)
-        if (*config != (*prefix == '/' ? '\\' : *prefix)) return FALSE;
-    if (*config) return FALSE;
-    len = GetModuleFileNameW(NULL, image, ARRAYSIZE(image));
-    if (!len || len >= ARRAYSIZE(image) || lstrcmpiW(image, CONTROLLER)) return FALSE;
-    attr = GetFileAttributesW(IMAGE);
-    return attr != INVALID_FILE_ATTRIBUTES && !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
-}
-
 static BOOL exchange(HANDLE device, DWORD code, struct report *out)
 {
     DWORD bytes;
@@ -391,7 +360,7 @@ int main(int argc, char **argv)
     HANDLE thread;
     DWORD code = 2;
 
-    if (!private_prefix())
+    if (!driver_test_private_prefix(CONTROLLER) || !driver_test_file(IMAGE))
     {
         if (argc == 1) puts("driver-notify-reentry: unsafe environment");
         return 2;
