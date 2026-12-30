@@ -64,6 +64,14 @@ header packages are build-only, never installed. The release cache is
 `build/fex-darwin/voile-cache` unless `--cache` selects a different directory.
 No build step installs software into `/Applications` or changes a prefix.
 
+For a native DXMT source build, add `--build-dxmt`. It uses the existing
+`patches/dxmt/0010` and `0011` in order and records the inputs in
+`licenses/dxmt-source.json`. See `build-dxmt-native.py --help` for the pinned
+local DXMT/DirectX checkouts, LLVM 15, zstd and Metal tools. Missing or
+changed inputs fail the build, never select another renderer. Without the
+flag only this native graphics component comes prebuilt alongside its
+support libraries. The Windows D3D11 and DXGI libraries are always compiled.
+
 ## Use in FineWine
 
 1. Add the runtime folder with **Add Runtime**. Alternatively place just its

@@ -114,7 +114,9 @@ def package(args):
     with tempfile.TemporaryDirectory(prefix='.build-fex-', dir=target.parent) as directory:
         work = Path(directory)
         output = work / 'runtime'
-        with ThreadPoolExecutor(max_workers=7) as pool:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            metal = pool.submit(run, sys.executable, '-IB', HERE / 'build-dxmt-native.py',
+                                '--output', work / 'dxmt') if args.build_dxmt else None
             source = pool.submit(run, sys.executable, '-IB', HERE / 'shared-wine.py',
                                  '--source', args.wine_source, '--output', work / 'src')
             deps = [sys.executable, '-IB', HERE / 'packages.py', '--cache', args.cache]
@@ -131,6 +133,14 @@ def package(args):
             build_wine(work, output)
             for task in (host, windows, aliases, neptune, plan):
                 task.result()
+            if metal:
+                metal.result()
+                (work / 'dxmt/dxmt-native').replace(output / 'graphics/dxmt-native.framework/Versions/A/dxmt-native')
+                dxmt = runpy.run_path(str(HERE / 'build-dxmt-native.py'))
+                source = dict(commit=dxmt['DXMT'][0], headers=dxmt['DIRECTX'][0],
+                              patches=[dict(name=p, sha256=dxmt['PREP']['sha256'](REPO / 'patches/dxmt' / p))
+                                       for p in dxmt['PATCHES']])
+                (output / 'licenses/dxmt-source.json').write_text(json.dumps(source, indent=2) + '\n')
         (work / 'neptune').rename(output / 'windows')
         (work / 'font-aliases.reg').rename(work / 'probes/font-aliases.reg')
         (work / 'host/bin').rename(output / 'bin')
@@ -146,6 +156,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True, help='new directory; keep it at this path')
     parser.add_argument('--cache', type=Path, default=REPO / 'build/fex-darwin/voile-cache')
+    parser.add_argument('--build-dxmt', action='store_true', help='rebuild native DXMT with the shared shader patches')
     parser.add_argument('--wine-source', type=Path, help='FineWine Wine checkout; read only',
                         default=os.getenv('WINE_SRC_DIR') or REPO / 'build/finewine-runtime-src')
     args = parser.parse_args()
