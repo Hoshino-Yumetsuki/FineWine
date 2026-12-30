@@ -115,7 +115,22 @@ def check_compilers(tools, binaries):
 
 # Neptune: preserve the upstream .def lists before applying any patches.
 DRIVER = Path('src/virtio/neptune')
-DLLS = ('d3d11.dll', 'dxgi.dll')
+DLLS = ('d3d11.dll', 'd3d12.dll', 'dxgi.dll')
+
+
+def neptune_exports(definition):
+    # Preserve aliased public names and the ordinals used by D3D12 imports.
+    symbols = {}
+    for line in definition.partition('EXPORTS')[2].splitlines():
+        line = line.partition(';')[0].strip()
+        if not line:
+            continue
+        match = re.fullmatch(r'(\w+)(?:\s*=\s*\w+)?(?:\s+@(\d+))?', line)
+        if not match or match[1] in symbols:
+            raise ValueError(f'bad Neptune export: {line}')
+        symbols[match[1]] = int(match[2]) if match[2] else None
+    require(symbols, 'empty Neptune export list')
+    return symbols
 
 
 def build_neptune(args):
@@ -139,7 +154,7 @@ def build_neptune(args):
         exports = {}
         for dll in DLLS:
             definition = (src / 'mesa' / DRIVER / dll).with_suffix('.def')
-            exports[dll] = definition.read_text().partition('EXPORTS')[2].split()
+            exports[dll] = neptune_exports(definition.read_text())
         apply_patches(src, args.patch_dir)
         compile_neptune(work, tools, python, ninja, args.jobs)
         for dll in DLLS:
@@ -185,7 +200,10 @@ def verify_neptune(tools, path, exports):
         raise ValueError(f'not a PE32+ AMD64 DLL: {path}')
     if not re.search(r'TimeDateStamp: .*\(0x0\)', info):
         raise ValueError(f'nonzero COFF timestamp: {path}')
-    if re.findall(r'^  Name: (.+)$', info, re.M) != exports:
+    entries = re.findall(r'^  Ordinal: (\d+)\n  Name: (.+)$', info, re.M)
+    actual = {name: int(ordinal) for ordinal, name in entries}
+    if (len(entries) != len(exports) or actual.keys() != exports.keys() or
+            any(ordinal is not None and actual[name] != ordinal for name, ordinal in exports.items())):
         raise ValueError(f'{path}: exports differ from pinned .def')
     print(f'{sha256(path)}  {path.name}  ({len(exports)} exports)')
 

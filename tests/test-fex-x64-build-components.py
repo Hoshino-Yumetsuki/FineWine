@@ -71,7 +71,26 @@ class Components(unittest.TestCase):
         log = self.command('neptune', '--python', VENV / 'bin/python3')
         self.assertIn('d3d11.dll  (3 exports)', log)
         self.assertIn('dxgi.dll  (5 exports)', log)
-        self.check_pe(('d3d11.dll', 'dxgi.dll'))
+        self.assertIn('d3d12.dll  (8 exports)', log)
+        self.check_pe(('d3d11.dll', 'd3d12.dll', 'dxgi.dll'))
+
+    def test_pinned_public_names_and_ordinals(self):
+        parse = BUILD['neptune_exports']
+        exports = parse('LIBRARY d3d12.dll\nEXPORTS\n; comment\nCreate @101\nSerialize = internal ; alias')
+        self.assertEqual(exports, {'Create': 101, 'Serialize': None})
+        for definition in ('', 'EXPORTS\nCreate @bad', 'EXPORTS\nCreate\nCreate @101'):
+            with self.assertRaises(ValueError):
+                parse(definition)
+        header = 'IMAGE_FILE_MACHINE_AMD64 IMAGE_FILE_DLL Magic: 0x20B TimeDateStamp: Thu (0x0)\n'
+        info = header + '  Ordinal: 9\n  Name: Serialize\n  Ordinal: 101\n  Name: Create\n'
+        dll = self.work / 'd3d12.dll'
+        dll.write_bytes(b'dll')
+        for value in (info.replace('101', '100'), info.replace('Serialize', 'internal'),
+                      info + '  Ordinal: 103\n  Name: Unchecked\n'):
+            with patch.object(subprocess, 'check_output', return_value=value), self.assertRaisesRegex(ValueError, 'exports'):
+                BUILD['verify_neptune'](self.work, dll, exports)
+        with patch.object(subprocess, 'check_output', return_value=info):
+            BUILD['verify_neptune'](self.work, dll, exports)
 
     def test_cli_guards(self):
         self.command('neptune', '--jobs', '4', error='--jobs / JOBS')
