@@ -1,0 +1,132 @@
+# FineWine FEX x64 on Apple Silicon
+
+This is an **opt-in runner for a new prefix**. The normal FineWine runtime is
+still the default. Do not select the runner on an existing Wine prefix or copy
+its registry, `drive_c` or `dosdevices` over a runner prefix.
+
+## What runs where
+
+The app uses FineWine's existing `PrefixService` and runner protocol v1. The
+native arm64 `fexdarwin-run` translates x86-64 user code with FEXCore, including
+the x86-64 ELF Wine loader, wineserver and Unix libraries. LKD implements the
+Linux system-call ABI inside macOS processes. There is no booted Linux kernel,
+virtual disk, VM, Hypervisor.framework, Rosetta fallback or ARM64EC PE runtime.
+The Windows side is AMD64 only. Wine's `winedevice.exe` hosts drivers **in
+user mode**, not in the macOS kernel. An x64 `.sys` mapping alone is not a
+successful DriverEntry, a working Windows kernel or a protection guarantee.
+
+The base is the pinned Voile Wine 11 build, **not** a copy of FineWine's native
+Wine 12 runtime. The packager rebuilds FEX/LKD, the Cocoa window server, Wine's
+Unix display driver, Neptune's Windows front ends and `ntoskrnl.exe` from
+pinned sources. Other selected files (including native DXMT) come from the
+verified release in `packages.lock.json`. See `licenses/voile/source.json`
+for provenance; the upstream inventory also describes components not staged.
+This is a local developer build, not a redistribution package.
+
+## Build
+
+Use native Apple Silicon macOS, Apple command line tools + Swift, Python 3.9+
+(3.12 for the Meson example), CMake, native Ninja, Bison 3 and MinGW-w64
+`x86_64-w64-mingw32-gcc` with its DDK headers. The FineWine UI targets macOS 26.
+Run from the repository root:
+
+```sh
+# Install missing pinned Wine, Neptune, Zig and llvm-mingw sources/tools locally.
+# Existing unrecognized inputs fail verification rather than being overwritten.
+python3 -IB scripts/fex-x64/prepare-display.py --fetch
+# Follow its --help for the local, native Python + Meson venv if missing.
+python3 -IB scripts/fex-x64/prepare-display.py --check
+RT="$PWD/build/FineWine-FEX-x64"
+python3 -IB scripts/fex-x64/build.py --output "$RT"
+```
+
+Use a new directory and keep it at that absolute path. `FEX_DARWIN_SOURCE`
+can point to the exact `voile-lkd` checkout with its pinned FEX submodules to
+avoid the host source download. `LLVM_MINGW` can name a native UCRT toolchain.
+Bison is taken from `build/fex-darwin/nt-build-lab/bison/bin/bison` if present,
+otherwise `/opt/homebrew/opt/bison/bin/bison`. The release cache is
+`build/fex-darwin/voile-cache` unless `--cache` selects a different directory.
+No build step installs software into `/Applications` or changes a prefix.
+
+## Use in FineWine
+
+1. Add the runtime folder with **Add Runtime**. Alternatively place just its
+   `runtime.json` in a new `Runtimes/fex-darwin-x64` folder under the selected
+   FineWine data root. The manifest's `root` must still point to the build.
+2. Create a new prefix using **FineWine FEX x64 · Darwin**, target **Darwin / FEX x64**.
+   In its settings, **Add FEX Programs** offers architecture, driver, GDI and
+   D3D11 probes. These are real executables, not a scan of installed programs.
+3. Use **Run File** for one standalone AMD64 `.exe`. Only that file is staged,
+   not its siblings. For software with sidecar files, install in the isolated
+   C: drive and launch the vendor's normal Windows entry point. No automatic
+   scan or import of other prefixes, their applications or their credentials.
+
+For an isolated development workspace launch the app executable with **both**
+`FINEWINE_HOME` and `HOME` set to a private absolute directory. Its app data
+root is then `$FINEWINE_HOME/Support`. The runner stores the actual C: at
+`$HOME/Library/Application Support/FineWine-FEX-Darwin/<lowercase-prefix-uuid>/home/prefix/drive_c`.
+Use the same `HOME` every time. The UUID is bound to one metadata path. Moving,
+copying or deleting a metadata folder does not move, clone or erase Wine state.
+Stop the prefix before making a backup. Never reuse a UUID in another directory.
+
+```sh
+# P is the FineWine metadata directory, not the WINEPREFIX or the C: drive.
+P="$FINEWINE_HOME/Support/Prefixes/FEX x64"
+"$RT/runner.py" check --prefix "$P" --target x64
+"$RT/runner.py" launch --prefix "$P" --target x64 --app-key architecture --wait tree
+"$RT/runner.py" launch --prefix "$P" --target x64 --app-key driver --wait tree
+"$RT/runner.py" running --prefix "$P"
+"$RT/runner.py" stop --prefix "$P" --target x64
+```
+
+One process tree at a time per UUID; different prefixes can run concurrently.
+Use the runner, never launch the translation engine or helpers directly. Each
+launch has a supervisor, private process group, temporary files, shared memory,
+display and render sockets and a per-prefix DXMT cache. This limits accidental
+cross-prefix interference; it is **not** a security sandbox for untrusted code.
+
+## Reuse and limits
+
+- FineWine FEX patch 0008, compact block records (default on), `fastX87`,
+  `checkRewrittenCode` and `translateSingleBlocks` come from the existing
+  performance settings. The existing diagnostics panel also passes `debugLogging`
+  or an explicit Wine channel list, e.g. `fixme-all,trace+service,trace+loaddll`.
+  Keep logs private. Other Wine backend options do not automatically apply.
+- Graphics uses AMD64 D3D11/DXGI → Neptune → native arm64 DXMT → Metal. Choose
+  DX11 in launchers that offer it. No D3D12, x86-32 or hybrid PE fallback.
+  WebView2 uses the HWND presentation switches from FineWine 0191. A child
+  surface uses the Wine root's generation and the sender's buffers. One overlay
+  per root is supported. A successful Present is not proof that a frame was shown.
+- The same `CJKFonts.swift` and `RegistryFile` that FineWine uses generate
+  aliases. Only public system fonts are linked from a read-only binding. The
+  tests check glyph coverage, not locale-perfect glyph selection. Initial and
+  updated Wine setup excludes Mono/Gecko downloads only for the bootstrap;
+  ordinary .NET apps retain Wine's `mscoree`.
+- The kernel build preserves the 1,667 original named ordinals and extends the
+  guarded mutex family using the approach of FineWine 0218. Its APC region
+  bookkeeping does not emulate kernel APC delivery. No KMDF provider or other
+  driver framework is bundled. Passing the WDM probe does not establish that
+  a third-party driver or a game works.
+
+## Reproduce the checks
+
+```sh
+python3 -IB scripts/fex-x64/verify-images.py --graphics "$RT"
+for test in tests/test-fex-x64-*.py tests/runtime/fex-x64-cross-test.py; do
+    FEX_X64_TEST_ROOT="$RT" python3 -IB "$test" || exit 1
+done
+python3 -IB tests/runtime/fex-x64-smoke.py "$RT"
+python3 -IB tests/runtime/fex-x64-cross.py "$RT"
+FINEWINE_TEST_FEX_X64="$RT" FINEWINE_RUN_FEX_X64_TESTS=1 \
+    swift test --package-path finewine-app --filter 'FEXRunnerTests|RunnerTests|RunnerPresentationTests'
+```
+
+The graphical checks need a visible, unlocked desktop. Use `--work NEW_DIR` on
+smoke/cross to preserve only logs and result records. Smoke checks live images
+of the main process, child, `services.exe`, `winedevice.exe` and FEX-hosted Unix
+mappings. The SCM-loaded test driver must first acquire, contend for and release
+a guarded mutex, then return an actual 20-byte buffered IOCTL reply and stop.
+Smoke also tests GDI, D3D11 shader execution and pixel readback, real compositor
+events, CJK, UTF-8 arguments, full DWORD exit codes and simultaneous isolated
+prefixes. Cross deliberately collides two clients' window slots and requires
+new visible frames after a move, followed by detach before host destruction.

@@ -351,8 +351,8 @@ that Wine needs; FineWine does not ship or test one. Keep in mind:
 
 ## Runner runtimes (format 3)
 
-A runner runtime is not a Wine build: it is a program that runs a prefix's Windows programs
-somewhere else, such as a Seemless virtual machine. FineWine and the runner talk through the
+A runner runtime is a program that owns execution for a prefix, rather than a Wine build
+that FineWine launches directly. It can be local or use a Seemless virtual machine. FineWine and the runner talk through the
 runner contract v1, pinned in Seemless's `docs/spikes/finewine-runner.md` §2A; that text is
 normative and this section only says how FineWine applies it.
 
@@ -369,6 +369,12 @@ normative and this section only says how FineWine applies it.
 }
 ```
 
+The [Darwin FEX x64 runner](../scripts/fex-x64/README.md) runs locally without a VM or
+Rosetta. Its ID is `fex-darwin-x64`, its only target is `x64`, and `hello` advertises
+`fex.darwin.v1`. It consumes a limited set of FineWine settings directly from the prefix
+metadata. The app does not apply the normal Wine launch environment or expose other Wine
+capabilities on the strength of this feature. It requires a new prefix.
+
 Seemless writes this file itself, to `Runtimes/seemless/runtime.json` in FineWine's data folder,
 when its FineWine option is turned on. FineWine offers it only when:
 
@@ -384,14 +390,14 @@ A prefix on a runner:
 
 - is only FineWine's folder (`finewine.json`, logs, program icons in `runner-icons/`); Wine
   never sets it up, and nothing of Wine (registry settings, tools, Wine started ahead of time,
-  the x64 emulator) is done for it. Its settings are stored but not applied.
-- stores the virtual machine its programs run in as `runnerTarget` (from `runner targets`),
+  the x64 emulator) is done by the app for it. A runner can read supported settings itself.
+- stores its execution target as `runnerTarget` (from `runner targets`),
   chosen when it is made or in its settings. Several prefixes may use the same one.
 - gets its programs from `runner programs` (Find Installed Programs opens a list to choose
   from); such a program keeps its `runnerKey` and is started with `--app-key`, any other with
   `--path` and its Windows path in the guest.
 - starts programs with `launch … --wait tree --result <log>.result.json`, files from the Mac
-  with `run-file` (`.exe` and `.msi` only), and Wine's tools as the runner's `tool`s (Wine
+  with `run-file` (`.exe` or `.msi`, subject to runner support), and Wine's tools as the runner's `tool`s (Wine
   configuration opens Seemless's VM settings, Uninstaller the guest's Installed apps page).
 - passes the runner only `PATH HOME USER LOGNAME TMPDIR LANG LC_ALL SHELL`, stdin `/dev/null`,
   and the prefix as working folder. Its stdout and stderr go into the launch log.
