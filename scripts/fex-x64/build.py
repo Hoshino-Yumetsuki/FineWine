@@ -73,7 +73,7 @@ def finish(output, target):
     (output / 'bin/wsd').unlink()
     os.link(path, output / 'bin/wsd')
     (output / 'backend.json').write_text(json.dumps({'graphics': True, 'engine': 'fex-darwin'}) + '\n')
-    manifest = dict(formatVersion=3, kind='runner', id='fex-darwin-x64', version='0.1.0',
+    manifest = dict(formatVersion=3, kind='runner', id='fex-darwin-x64', version='0.2.0',
                     name='FineWine FEX x64 · Darwin', root=str(target.resolve()), runner='runner.py', runnerProtocol=1)
     (output / 'runtime.json').write_text(json.dumps(manifest, indent=2) + '\n')
     run(output / 'runner.py', 'hello')
@@ -90,52 +90,55 @@ def build_plan(output):
     shutil.copy(path, output)
 
 
-def build_kernel(output):
-    exports = ['KeAcquireGuardedMutex', 'KeAcquireGuardedMutexUnsafe', 'KeReleaseGuardedMutex',
-               'KeReleaseGuardedMutexUnsafe', 'KeTryToAcquireGuardedMutex']
-    run(HERE / 'build-kernel-pe.sh', '--output', output, '--patch-dir', PATCHES / 'kernel',
-        *(word for name in exports for word in ('--allow-export', name)))
+def build_wine(work, output):
+    # No Wine binaries in the dependency archive. Rebuild server, loader,
+    # Windows DLLs, Unix modules and drivers together from one source export.
+    run(HERE / 'compile-wine.sh', '--source', work / 'src', '--runtime', output,
+        '--dev', work / 'dev', '--output', work / 'wine')
+    (work / 'wine/opt').rename(output / 'opt')
+    licenses = output / 'licenses/wine'
+    licenses.mkdir()
+    for name in ('LICENSE', 'COPYING.LIB', 'AUTHORS', 'finewine-source.json'):
+        shutil.copy(work / 'src' / name, licenses)
 
 
 def package(args):
-    target = args.output.absolute()
+    target = args.output.parent.resolve() / args.output.name
     if os.path.lexists(target):
         raise ValueError('choose a new output directory; never replace an existing installation')
     if platform.machine() != 'arm64' or sys.platform != 'darwin':
         raise ValueError('build on native Apple Silicon macOS')
+    if not (args.wine_source / '.git').exists() or target.is_relative_to(args.wine_source.resolve()):
+        raise ValueError('set WINE_SRC_DIR to a FineWine Wine checkout, outside of the output')
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.build-fex-', dir=target.parent) as directory:
         work = Path(directory)
         output = work / 'runtime'
-        # Only the Unix display driver needs the staged ELF libraries.
-        with ThreadPoolExecutor(max_workers=5) as pool:
+        with ThreadPoolExecutor(max_workers=7) as pool:
+            source = pool.submit(run, sys.executable, '-IB', HERE / 'shared-wine.py',
+                                 '--source', args.wine_source, '--output', work / 'src')
+            deps = [sys.executable, '-IB', HERE / 'packages.py', '--cache', args.cache]
+            headers = pool.submit(run, *deps, '--headers', '--output', work / 'dev')
             host = pool.submit(run, '/usr/bin/nice', '-n', '10', HERE / 'build-host.sh', work / 'host')
             plan = pool.submit(build_plan, work / 'FineWineRunnerPlan')
             windows = pool.submit(probes, work / 'probes')
-            kernel = pool.submit(build_kernel, work / 'kernel')
             neptune = pool.submit(run, HERE / 'build-neptune.sh', '--patch-dir', PATCHES / 'neptune',
                                   '--output', work / 'neptune')
             aliases = pool.submit(run, HERE / 'export-fonts.sh', work / 'font-aliases.reg')
-            run(sys.executable, '-IB', HERE / 'packages.py', '--cache', args.cache, '--output', output)
-            run('/usr/bin/nice', '-n', '10', HERE / 'build-display-drivers.sh', '--runtime', output,
-                '--patch-dir', PATCHES / 'wine', '--output', work / 'drivers')
-            plan.result()
-            windows.result()
-            kernel.result()
-            aliases.result()
-            neptune.result()
-            host.result()
-        (work / 'kernel/ntoskrnl.exe').replace(output / 'opt/wine-devel/lib/wine/x86_64-windows/ntoskrnl.exe')
-        for dll in ('d3d11.dll', 'dxgi.dll'):
-            (work / 'neptune' / dll).replace(output / 'windows' / dll)
-        (work / 'drivers/wineobelisk.so').replace(output / 'opt/wine-devel/lib/wine/x86_64-unix/wineobelisk.so')
+            run(*deps, '--output', output)
+            source.result()
+            headers.result()
+            build_wine(work, output)
+            for task in (host, windows, aliases, neptune, plan):
+                task.result()
+        (work / 'neptune').rename(output / 'windows')
         (work / 'font-aliases.reg').rename(work / 'probes/font-aliases.reg')
         (work / 'host/bin').rename(output / 'bin')
         (work / 'FineWineRunnerPlan').rename(output / 'bin/FineWineRunnerPlan')
         (work / 'host/licenses/fex-darwin').rename(output / 'licenses/fex-darwin')
         (work / 'probes').rename(output / 'probes')
         finish(output, target)
-        output.rename(target)
+        runpy.run_path(str(HERE / 'prepare-display.py'))['publish'](output, target)
     print(f'Built {target}. No app or prefix was changed.')
 
 
@@ -143,6 +146,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True, help='new directory; keep it at this path')
     parser.add_argument('--cache', type=Path, default=REPO / 'build/fex-darwin/voile-cache')
+    parser.add_argument('--wine-source', type=Path, help='FineWine Wine checkout; read only',
+                        default=os.getenv('WINE_SRC_DIR') or REPO / 'build/finewine-runtime-src')
     args = parser.parse_args()
     if args.cache.resolve().is_relative_to(args.output.resolve()):
         parser.error('keep the package cache outside the output directory')

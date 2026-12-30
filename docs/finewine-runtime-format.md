@@ -371,7 +371,9 @@ normative and this section only says how FineWine applies it.
 
 The [Darwin FEX x64 runner](../scripts/fex-x64/README.md) runs locally without a VM or
 Rosetta. Its ID is `fex-darwin-x64`, its only target is `x64`, and `hello` advertises
-`fex.darwin.v1`. It consumes a limited set of FineWine settings directly from the prefix
+`fex.darwin.v1`. A runner also advertising `fex.display.v1` accepts the existing Retina,
+DPI and fixed rendering scale controls for its primary display. It uses FineWineCore to
+project the supported settings from the prefix
 metadata. The app does not apply the normal Wine launch environment or expose other Wine
 capabilities on the strength of this feature. It requires a new prefix.
 

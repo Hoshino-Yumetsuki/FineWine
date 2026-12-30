@@ -248,9 +248,6 @@ def session(state, request, scratch, lock):
         if options['graphics']:
             helpers = spawn_graphics(stack, env, scratch, safe_directory(state / 'dxmt-cache'), options)
             bindings['/run/obelisk'] = scratch
-            # FineWine 0191: keep WebView2's swapchain in the HWND owner.
-            variables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = (
-                '--in-process-gpu --disable-features=ForceSWDCompWhenDCompFallbackRequired')
             variables.update(VTEST_SOCKET_NAME='/tmp/.virgl_test', NPT_DEBUG='force_vtest')
         writable = {'/home/user', '/result', '/run/obelisk'}
         binds = ';'.join(f'{name}={host_path(path)}' + ('' if name in writable else ':ro')

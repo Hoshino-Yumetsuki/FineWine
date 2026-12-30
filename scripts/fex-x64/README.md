@@ -15,23 +15,37 @@ The Windows side is AMD64 only. Wine's `winedevice.exe` hosts drivers **in
 user mode**, not in the macOS kernel. An x64 `.sys` mapping alone is not a
 successful DriverEntry, a working Windows kernel or a protection guarantee.
 
-The base is the pinned Voile Wine 11 build, **not** a copy of FineWine's native
-Wine 12 runtime. The packager rebuilds FEX/LKD, the Cocoa window server, Wine's
-Unix display driver, Neptune's Windows front ends and `ntoskrnl.exe` from
-pinned sources. Other selected files (including native DXMT) come from the
-verified release in `packages.lock.json`. See `licenses/voile/source.json`
-for provenance; the upstream inventory also describes components not staged.
-This is a local developer build, not a redistribution package.
+Both builds use `WINE_COMMIT` in `finewine-sources.lock`, the original patch
+queue in `scripts/lib/wine-series.sh`, the same protocol generator, and the
+same icon and settings sources. `shared-wine.py` selects the portable files
+in native order. Wine's loader, server, DLLs, drivers and Unix modules all
+build together. The three platform bridges (display, audio and Neptune Unix
+calls) are exported from the pinned Voile source, not its prebuilt Wine.
+The build records the actual selection, SHA-256 and any file-scoped portions
+in `licenses/wine/finewine-source.json`. An ARM64EC, Mach, WoW64 or
+winemac-only change is not a working x64 feature just because it applies.
+
+The verified archive in `packages.lock.json` supplies the Linux ABI libraries
+and native graphics dependencies, **no Wine or Windows binaries**. See
+`licenses/voile/source.json` for the upstream inventory (also includes files
+not staged). No package scripts run. This is a local developer build, not a
+redistribution package.
 
 ## Build
 
 Use native Apple Silicon macOS, Apple command line tools + Swift, Python 3.9+
-(3.12 for the Meson example), CMake, native Ninja, Bison 3 and MinGW-w64
+(3.12 for the Meson example), CMake, native Ninja, Bison 3, host FreeType and MinGW-w64
 `x86_64-w64-mingw32-gcc` with its DDK headers. The FineWine UI targets macOS 26.
 Run from the repository root:
 
 ```sh
-# Install missing pinned Wine, Neptune, Zig and llvm-mingw sources/tools locally.
+# Point to a checkout containing FineWine's locked Wine commit. Its worktree
+# may already be patched. Only committed objects are read. If missing, use
+# a new directory, never reset a developer checkout:
+export WINE_SRC_DIR="$PWD/build/finewine-runtime-src"
+# git clone --branch "$(sed -n 's/^WINE_TAG=//p' finewine-sources.lock)" --depth 1 \
+#   https://gitlab.winehq.org/wine/wine.git "$WINE_SRC_DIR"
+# Install missing pinned bridge, Neptune, Zig and llvm-mingw inputs locally.
 # Existing unrecognized inputs fail verification rather than being overwritten.
 python3 -IB scripts/fex-x64/prepare-display.py --fetch
 # Follow its --help for the local, native Python + Meson venv if missing.
@@ -44,7 +58,9 @@ Use a new directory and keep it at that absolute path. `FEX_DARWIN_SOURCE`
 can point to the exact `voile-lkd` checkout with its pinned FEX submodules to
 avoid the host source download. `LLVM_MINGW` can name a native UCRT toolchain.
 Bison is taken from `build/fex-darwin/nt-build-lab/bison/bin/bison` if present,
-otherwise `/opt/homebrew/opt/bison/bin/bison`. The release cache is
+otherwise `/opt/homebrew/opt/bison/bin/bison`. Override with `BISON_ROOT` and
+`HOST_FREETYPE` for other native installations. The five pinned Debian
+header packages are build-only, never installed. The release cache is
 `build/fex-darwin/voile-cache` unless `--cache` selects a different directory.
 No build step installs software into `/Applications` or changes a prefix.
 
@@ -93,14 +109,16 @@ cross-prefix interference; it is **not** a security sandbox for untrusted code.
   Cocoa presenter and FineWine's Mac driver share the 0025/0181 camera geometry
   via 0282. This does not enable multiple displays, automatic MetalFX or the
   native driver's full-screen Spaces.
-- FineWine FEX patch 0008, compact block records (default on), `fastX87`,
+- FineWine FEX patches 0008 (compact block records) and 0019 (instruction
+  decode length) are applied directly to the Darwin build. `fastX87`,
   `checkRewrittenCode` and `translateSingleBlocks` come from the existing
   performance settings. The existing diagnostics panel also passes `debugLogging`
   or an explicit Wine channel list, e.g. `fixme-all,trace+service,trace+loaddll`.
   Keep logs private. Other Wine backend options do not automatically apply.
 - Graphics uses AMD64 D3D11/DXGI → Neptune → native arm64 DXMT → Metal. Choose
   DX11 in launchers that offer it. No D3D12, x86-32 or hybrid PE fallback.
-  WebView2 uses the HWND presentation switches from FineWine 0191. A child
+  WebView2 uses the original FineWine 0015/0191 in kernelbase; the runner
+  does not append a second set of switches. A child
   surface uses the Wine root's generation and the sender's buffers. One overlay
   per root is supported. A successful Present is not proof that a frame was shown.
 - The same `CJKFonts.swift` and `RegistryFile` that FineWine uses generate
@@ -108,11 +126,9 @@ cross-prefix interference; it is **not** a security sandbox for untrusted code.
   tests check glyph coverage, not locale-perfect glyph selection. Initial and
   updated Wine setup excludes Mono/Gecko downloads only for the bootstrap;
   ordinary .NET apps retain Wine's `mscoree`.
-- The kernel build preserves the 1,667 original named ordinals and extends the
-  guarded mutex family using the approach of FineWine 0218. Its APC region
-  bookkeeping does not emulate kernel APC delivery. No KMDF provider or other
-  driver framework is bundled. Passing the WDM probe does not establish that
-  a third-party driver or a game works.
+- `ntoskrnl.exe` uses the same guarded mutex implementation (0218), not a
+  separately maintained port. No KMDF provider is bundled. Passing a self-built
+  WDM test is not evidence of third-party driver or game compatibility.
 
 ## Reproduce the checks
 
@@ -123,13 +139,14 @@ for test in tests/test-fex-x64-*.py tests/runtime/fex-x64-cross-test.py; do
 done
 python3 -IB tests/runtime/fex-x64-smoke.py "$RT"
 python3 -IB tests/runtime/fex-x64-cross.py "$RT"
+python3 -IB tests/runtime/fex-x64-shared.py "$RT"
 python3 -IB tests/runtime/fex-x64-display.py "$RT"
 FINEWINE_TEST_FEX_X64="$RT" FINEWINE_RUN_FEX_X64_TESTS=1 \
     swift test --package-path finewine-app --filter 'FEXRunnerTests|RunnerTests|RunnerPresentationTests'
 ```
 
 The graphical checks need a visible, unlocked desktop. Use `--work NEW_DIR` on
-smoke/cross/display to preserve only logs and result records. Smoke checks live images
+smoke/cross/display/shared to preserve only logs and result records. Smoke checks live images
 of the main process, child, `services.exe`, `winedevice.exe` and FEX-hosted Unix
 mappings. The SCM-loaded test driver must first acquire, contend for and release
 a guarded mutex, then return an actual 20-byte buffered IOCTL reply and stop.

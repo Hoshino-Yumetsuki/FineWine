@@ -7,6 +7,7 @@ original archive; no release program, installer or package script is executed.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import lzma
@@ -28,36 +29,23 @@ ROOT = f'voile-{VERSION}'
 ARCHIVE = ROOT + '.tar.xz'
 URL = f'https://github.com/Zagrios/Voile/releases/download/{VERSION}/{ARCHIVE}'
 CHUNK = 1024 * 1024
-WINE = 'opt/wine-devel'
-UNIX = 'lib/wine/x86_64-unix'
-PE = 'lib/wine/x86_64-windows'
 LICENSES = 'licenses/voile'
 SOURCE = LICENSES + '/source.json'
-WINE_LINKS = {
-    f'{WINE}/bin/wine': f'../{UNIX}/wine',
-    f'{WINE}/{UNIX}/wine-preloader': 'wine64-preloader',
-    f'{WINE}/{UNIX}/wine64': 'wine',
-}
 FRAMEWORK = 'graphics/dxmt-native.framework'
-GRAPHICS_LINKS = {
+LINKS = {
     f'{FRAMEWORK}/Versions/Current': 'A',
     f'{FRAMEWORK}/dxmt-native': 'Versions/Current/dxmt-native',
 }
-LINKS = {**WINE_LINKS, **GRAPHICS_LINKS}
 GRAPHICS = {
     'graphics/bin/virgl_test_server', 'graphics/libexec/virgl_render_server',
     'graphics/lib/libepoxy.0.dylib', 'graphics/lib/libvirglrenderer.1.dylib',
-    f'{FRAMEWORK}/Versions/A/dxmt-native', *GRAPHICS_LINKS,
+    f'{FRAMEWORK}/Versions/A/dxmt-native', *LINKS,
 }
-WINDOWS = {'windows/d3d11.dll', 'windows/dxgi.dll'}
 NOTICES = {'wine.txt', 'dxmt.txt', 'dxmt-COPYING.LIB.txt', 'llvm.txt', 'freetype.txt',
            'gnutls.txt', 'glib.txt', 'gmp.txt', 'nettle.txt', 'pcre2.txt', 'proxy-libintl.txt'}
 REQUIRED = {
-    *WINDOWS, *GRAPHICS, *WINE_LINKS, SOURCE, f'{LICENSES}/wine.txt', f'{LICENSES}/linux/lock.json',
+    *GRAPHICS, SOURCE, f'{LICENSES}/wine.txt', f'{LICENSES}/linux/lock.json',
     'sysroot/usr/bin/dash', 'sysroot/usr/lib/x86_64-linux-gnu/libc.so.6',
-    f'{WINE}/bin/wineserver', f'{WINE}/share/wine/wine.inf',
-    *(f'{WINE}/{UNIX}/{name}' for name in ('wine', 'wine64-preloader', 'ntdll.so', 'wineobelisk.so', 'nptunix.so')),
-    *(f'{WINE}/{PE}/{name}' for name in ('ntdll.dll', 'kernel32.dll', 'wineboot.exe', 'wineobelisk.drv', 'nptunix.dll')),
 }
 
 
@@ -89,12 +77,12 @@ def verified_copy(pin, source, private):
     private.seek(0)
 
 
-def fetch(pin, cache, private):
-    cached = cache / ARCHIVE
+def fetch(pin, cache, private, name=ARCHIVE):
+    cached = cache / name
     if os.path.lexists(cached):
         verified_copy(pin, cached, private)
         return
-    print(f'Downloading {ARCHIVE}', flush=True)
+    print(f'Downloading {name}', flush=True)
     with tempfile.TemporaryDirectory(prefix='.fetch-', dir=cache) as scratch:
         partial = Path(scratch) / 'download.part'
         subprocess.run(['/usr/bin/curl', '-q', '-fsSL', '--proto', '=https', '--proto-redir', '=https',
@@ -163,15 +151,11 @@ def destination(member):
     if not name.startswith('linux/'):
         return None
     part = rel.relative_to('linux')
-    if str(part) in GRAPHICS or str(part) in WINDOWS:
+    # Neither release Wine nor PE graphics is a fallback. Both are built from source.
+    if str(part) in GRAPHICS:
         return str(part)
     if any(s.casefold().startswith(EXCLUDED_PREFIXES) for s in part.parts):
         return None
-    if part.parts[0] == 'wine':
-        wine = part.relative_to('wine')
-        if (str(wine) in ('bin/wine', 'bin/wineserver') or str(wine.parent) in (UNIX, PE)
-                or str(wine) == 'share/wine/wine.inf' or str(wine.parent) in ('share/wine/fonts', 'share/wine/nls', 'share/wine/winmd')):
-            return f'{WINE}/{wine}'
     if part.parts[0] == 'root' and len(part.parts) > 1:
         return sysroot_path(part.relative_to('root'))
     return None
@@ -233,7 +217,7 @@ def extract(archive, output):
     for name, target in pending.items():
         (output / name).symlink_to(target)
     for name in pending:
-        tree = WINE if name in WINE_LINKS else name.partition('/')[0]
+        tree = name.partition('/')[0]
         resolved = (output / name).resolve(strict=True)
         if not resolved.is_relative_to(output / tree):
             raise ValueError(f'link escapes {tree}: {name}')
@@ -247,12 +231,42 @@ def validate(output, files):
     manifest = json.loads((output / SOURCE).read_text(encoding='utf-8'))
     if not isinstance(manifest, dict) or manifest.get('version') != VERSION or manifest.get('contract') != 1:
         raise ValueError('unexpected Voile runtime version or contract')
-    for name in ('sysroot/bin/sh', 'sysroot/lib64/ld-linux-x86-64.so.2', *WINE_LINKS, f'{FRAMEWORK}/dxmt-native'):
+    for name in ('sysroot/bin/sh', 'sysroot/lib64/ld-linux-x86-64.so.2', f'{FRAMEWORK}/dxmt-native'):
         if not (output / name).is_file():
             raise ValueError(f'missing runtime link target: {name}')
 
 
-def build(cache, output):
+def headers(pin, cache, output):
+    # The sysroot already supplies the runtime libraries. Extract only headers,
+    # not linker scripts, foreign tools, maintainer scripts or a second Wine.
+    entries = pin['headers']
+    expected = {f'debian-{n}-dev.deb' for n in ('freetype', 'gio', 'gnutls', 'gst-plugins-base', 'gstreamer')}
+    if entries.keys() != expected:
+        raise ValueError('incomplete development header lock')
+    with tempfile.TemporaryDirectory(prefix='.headers-', dir=output) as temp:
+        def snapshot(name):
+            dest = Path(temp) / name
+            entry = entries[name]
+            if (not re.fullmatch(r'https://snapshot\.debian\.org/archive/debian/[^ ]+/pool/[^ ]+_amd64\.deb', entry['url'])
+                    or not re.fullmatch('[a-f0-9]{64}', entry['sha256']) or not 0 < entry['size'] < 15000000):
+                raise ValueError(f'unexpected Debian header pin: {name}')
+            with dest.open('xb') as f:
+                fetch(entry, cache, f, name)
+            return dest
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            snapshots = list(pool.map(snapshot, entries))
+        for package in snapshots:
+            members = subprocess.check_output(['/usr/bin/ar', 't', package], text=True).split()
+            member, = [m for m in members if m.startswith('data.tar.')]
+            dirs = ['./usr/include']
+            if package.name == 'debian-gio-dev.deb':
+                dirs.append('./usr/lib/x86_64-linux-gnu/glib-2.0/include')
+            data = subprocess.check_output(['/usr/bin/ar', 'p', package, member])
+            subprocess.run(['/usr/bin/bsdtar', '-xf', '-', '--no-same-owner', '--no-xattrs',
+                            '--no-mac-metadata', '-C', output, *dirs], input=data, check=True)
+
+
+def build(cache, output, *, dev=False):
     pin = load_lock()
     cache_path, output_path = cache.resolve(), output.resolve()
     if (cache.is_symlink() or output.is_symlink() or cache_path.is_relative_to(output_path)
@@ -261,6 +275,9 @@ def build(cache, output):
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
         cache.mkdir(parents=True, exist_ok=True)
+        if dev:
+            headers(pin, cache, output)
+            return
         with tempfile.TemporaryFile(dir=output) as snapshot:
             fetch(pin, cache, snapshot)
             print(f'Verified {ARCHIVE}. Staging Linux userland and native graphics.', flush=True)
@@ -276,12 +293,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cache', required=True, type=Path, help='directory for the pinned .tar.xz')
     parser.add_argument('--output', required=True, type=Path, help='new, non-existing work directory')
+    parser.add_argument('--headers', action='store_true', help='stage just the build-time development headers')
     args = parser.parse_args()
     try:
-        build(args.cache, args.output)
-    except (OSError, EOFError, RuntimeError, ValueError, lzma.LZMAError, tarfile.TarError, subprocess.CalledProcessError) as error:
+        build(args.cache, args.output, dev=args.headers)
+    except (OSError, EOFError, RuntimeError, ValueError, KeyError, TypeError, lzma.LZMAError, tarfile.TarError, subprocess.CalledProcessError) as error:
         sys.exit(f'packages: {error}')
-    print(f'Ready: {args.output} (sysroot, opt/wine-devel, graphics, windows, licenses/voile)')
+    print(f'Ready: {args.output}')
 
 
 if __name__ == '__main__':

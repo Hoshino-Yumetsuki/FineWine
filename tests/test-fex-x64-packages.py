@@ -145,18 +145,16 @@ class PackageTests(unittest.TestCase):
             items[name] = b'forbidden'
         items['linux/steam/steamclient.dll'] = (tarfile.SYMTYPE, '../../steam/steamclient.dll')
         self.stage(items)
-        self.assertEqual({f.name for f in self.out.iterdir()}, {'sysroot', 'opt', 'graphics', 'windows', 'licenses'})
+        self.assertEqual({f.name for f in self.out.iterdir()}, {'sysroot', 'graphics', 'licenses'})
         for p in self.out.rglob('*'):
             if p.is_symlink():
                 self.assertTrue(p.resolve(strict=True).is_relative_to(self.out.resolve()))
             elif p.is_file():
                 self.assertNotEqual(p.read_bytes(), b'forbidden', p)
                 self.assertFalse(p.stat().st_mode & 0o6000)
-        for name, target in ALIASES.items():
-            path = self.out / WINE / name.removeprefix('linux/wine/')
-            self.assertEqual(os.readlink(path), target)
-            self.assertTrue(path.resolve().is_relative_to((self.out / WINE).resolve()))
-            self.assertTrue(os.access(path, os.X_OK))
+        # Even a complete legacy Wine + PE package cannot populate the new runtime.
+        self.assertFalse((self.out / 'opt').exists())
+        self.assertFalse((self.out / 'windows').exists())
         self.assertEqual((self.out / DXMT / 'dxmt-native').read_bytes(), b'DXMT')
         self.assertEqual((self.out / 'sysroot/bin/sh').read_bytes(), b'shell')
         self.assertEqual((self.out / 'sysroot/etc/fonts/conf.d/font.conf').read_bytes(), b'font settings')
@@ -169,16 +167,16 @@ class PackageTests(unittest.TestCase):
         for name in (str(self.marker), f'{ROOT}/linux/root/usr/bin/../../../../outside',
                      f'{ROOT}/linux/root/etc//hosts', f'{ROOT}/linux/root/etc/./hosts',
                      f'{ROOT}/linux/root/etc/..\\outside', 'wrong-root/linux/windows/dxgi.dll',
-                     f'{ROOT}/linux/windows/dxgi.dll', f'{ROOT}/linux/wine/{PE}/NTDLL.DLL'):
+                     f'{ROOT}/linux/graphics/bin/virgl_test_server', f'{ROOT}/linux/root/usr/lib/x86_64-linux-gnu/LIBC.SO.6'):
             with self.subTest(name=name):
                 self.rejected(fixture(), [(name, b'overwrite')])
 
-    def test_only_exact_wine_and_dxmt_aliases(self):
-        for name in (*ALIASES, f'linux/{DXMT}/Versions/Current', f'linux/{DXMT}/dxmt-native'):
+    def test_only_exact_dxmt_aliases(self):
+        for name in (f'linux/{DXMT}/Versions/Current', f'linux/{DXMT}/dxmt-native'):
             for replacement in (b'not a link', (tarfile.SYMTYPE, '../../../outside'), (tarfile.SYMTYPE, 'other')):
                 with self.subTest(name=name, replacement=replacement):
                     self.rejected({**fixture(), name: replacement})
-        self.rejected({**fixture(), f'linux/wine/{UNIX}/other.so': (tarfile.SYMTYPE, 'ntdll.so')})
+        self.rejected({**fixture(), 'linux/graphics/lib/libepoxy.0.dylib': (tarfile.SYMTYPE, 'other')})
 
     def test_sysroot_links_cannot_escape_or_redirect_writes(self):
         name = 'linux/root/etc/fonts/link'
@@ -193,12 +191,20 @@ class PackageTests(unittest.TestCase):
     def test_hardlinks_special_files_missing_and_inconsistent_payloads(self):
         for kind in (tarfile.LNKTYPE, tarfile.FIFOTYPE, tarfile.CHRTYPE, tarfile.BLKTYPE):
             with self.subTest(kind=kind):
-                self.rejected({**fixture(), 'linux/windows/d3d11.dll': (kind, str(self.marker))})
-        for missing in ('runtime.json', 'linux/wine/bin/wine', 'linux/windows/dxgi.dll', 'licenses/wine.txt'):
+                self.rejected({**fixture(), 'linux/graphics/bin/virgl_test_server': (kind, str(self.marker))})
+        for missing in ('runtime.json', 'linux/root/usr/bin/dash', 'linux/graphics/bin/virgl_test_server', 'licenses/wine.txt'):
             items = fixture()
             del items[missing]
             self.rejected(items)
         self.rejected({**fixture(), 'runtime.json': b'{"version":"other", "contract":1}'})
+
+    def test_header_cache_corruption_fails_before_extraction(self):
+        for name in packages['load_lock']()['headers']:
+            (self.cache / name).write_bytes(b'not a Debian archive')
+        with patch('subprocess.run') as run, self.assertRaises(ValueError):
+            self.build(self.cache, self.out, dev=True)
+        run.assert_not_called()
+        self.assertFalse(self.out.exists())
 
     def test_cache_integrity_symlink_and_existing_output(self):
         pin = dict(packages['load_lock'](), size=3, sha256=hashlib.sha256(b'xz!').hexdigest())
