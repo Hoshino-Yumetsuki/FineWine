@@ -1,0 +1,29 @@
+Pass the owned child HWND instead of discarding it at GA_ROOT.
+
+Generated-by: LLM
+
+diff --git a/mesa/src/virtio/neptune/npt_renderer_wine_common.c b/mesa/src/virtio/neptune/npt_renderer_wine_common.c
+--- a/mesa/src/virtio/neptune/npt_renderer_wine_common.c
++++ b/mesa/src/virtio/neptune/npt_renderer_wine_common.c
+@@ -62,11 +62,18 @@
+     * other than winex11). */
+    uint32_t x11_window = 0;
+ #ifdef NPT_WSI_WSD
+-   /* Obelisk: wineobelisk.drv publishes the wsd window id of each top-level HWND under this property; the
+-    * swapchain of a child window presents into its top-level window. The value travels in x11_window. */
++   /* Top-level slots are connection-local. Never interpret another process's
++    * slot on this socket. For an owned child, pass the exact Win32 handle;
++    * wineobelisk resolves its parent and tracks changes in client geometry. */
+    if (hwnd) {
++      DWORD owner = 0;
+       HWND top = GetAncestor(hwnd, GA_ROOT);
+-      x11_window = (uint32_t)(uintptr_t)GetPropW(top ? top : hwnd, L"__wine_obelisk_window");
++      if (top && GetWindowThreadProcessId(hwnd, &owner) && owner == GetCurrentProcessId()) {
++         if (top == hwnd)
++            x11_window = (uint32_t)(uintptr_t)GetPropW(hwnd, L"__wine_obelisk_window");
++         else if (GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD)
++            x11_window = (uint32_t)(uintptr_t)hwnd;
++      }
+    }
+    if (!x11_window) {
+       npt_log("unixlib_wsi_init: no wsd window for hwnd %p", (void *)hwnd);

@@ -63,6 +63,22 @@ if [ ! -f "$ready" ] || needs_update; then
 fi
 cd "$WINEPREFIX/drive_c"
 [ "$(readlink ../dosdevices/c:)" = '../drive_c' ] && [ "$(readlink ../dosdevices/z:)" = / ] || exit 4
+# Make the same fonts available to file-based programs, GDI and DirectWrite.
+# LKD binds /System/Library/Fonts read-only. The list and .reg are generated
+# from system files, not from a scan of the Windows-controlled directory.
+if [ -f /request/fonts.list ]; then
+    [ ! -L windows/Fonts ] || exit 4
+    mkdir -p windows/Fonts
+    while IFS= read -r font; do
+        entry=windows/Fonts/${font##*/}
+        if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then
+            ln -s -- "$font" "$entry"
+        fi
+    done </request/fonts.list
+    wine regedit.exe /S 'Z:\request\fonts.reg' >&2
+    wineserver -w
+    cp --remove-destination /request/font-id ../.finewine-fonts
+fi
 # All writes go through the userspace filesystem, never through host-side
 # traversal of a DOS symbolic link. Only our own files are installed here.
 cp /opt/finewine/*.exe windows/system32/

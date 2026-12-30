@@ -125,6 +125,12 @@ grep -qx 'HAS_CLANG_PRESERVE_ALL:INTERNAL=1' "$core/CMakeCache.txt" || die 'FEX 
     -DFEX_SOURCE_DIR="$src/fex" -DFEX_BUILD_DIR="$core" -DLKD_DIR="$src/lkd" -DLKD_LIB="$archive"
 "$cmake" --build "$host" --parallel 4 --target fexdarwin-run
 
+# Use the same child-surface protocol as the x64 Wine user driver. Apply to
+# the exported copy, never to the upstream working tree or FineWine itself.
+here=$(cd -P -- "$(dirname -- "$0")" && pwd)
+cp "$here/finewine-surface.h" "$src/wsd/"
+/usr/bin/git -C "$src" apply -p1 "$here/../../patches/fex-darwin/host/0001-child-surfaces.patch"
+
 # Upstream wsd/build.sh writes bin/wsd beside its sources. Run it only on the
 # private snapshot, with Apple's clang and codesign, not the caller's checkout.
 PATH=/usr/bin:/bin:/usr/sbin:/sbin MACOSX_DEPLOYMENT_TARGET=15.0 /bin/sh "$src/wsd/build.sh"

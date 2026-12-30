@@ -3,6 +3,7 @@
 """Supervise native FEX, Cocoa and DXMT for a single FineWine launch."""
 
 from contextlib import ExitStack, contextmanager
+import hashlib
 import json
 import mmap
 import os
@@ -90,6 +91,56 @@ def check_wine_paths(home, probes, *, graphics, driver, input_file):
         fail('refusing to replace an existing FineWineInput/input.exe')
 
 
+SYSTEM_FONTS = Path('/System/Library/Fonts')
+
+
+def prepare_fonts(home, request, aliases, system=SYSTEM_FONTS):
+    # Same source as FineWine 0193: only the Mac's public system files. Do
+    # not bundle font data, scan user directories or overwrite prefix fonts.
+    if not system.is_dir() or system.resolve() != system:
+        fail('missing system fonts')
+    folder = home / 'prefix/drive_c/windows/Fonts'
+    if os.path.lexists(folder) and not stat.S_ISDIR(folder.lstat().st_mode):
+        fail('unsafe Windows Fonts directory')
+    marker = home / 'prefix/.finewine-fonts'
+    files, names = [], set()
+    for base, patterns in [(system, ('Hiragino*.ttc', 'STHeiti*.ttc', 'AppleSDGothic*.ttc', '*W3.ttc',
+                                      '*明朝*.ttc', 'Helvetica*.ttc', 'Apple Symbols.ttf')),
+                           (system / 'Supplemental', ('Arial*.ttf', 'Tahoma*.ttf', 'Times New Roman*.ttf',
+                                                     'Courier New*.ttf', 'Verdana*.ttf', 'Microsoft Sans Serif.ttf',
+                                                     '*Song*.ttc', '*Gothic*.ttc', '*Ming*.ttc'))]:
+        if not base.is_dir() or base.resolve() != base:
+            continue
+        for pattern in patterns:
+            for font in sorted(base.glob(pattern)):
+                info = font.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022 or font.name.casefold() in names or
+                        any(c in font.name for c in '\r\n\t"\\:') or font.name.startswith('.')):
+                    continue
+                entry = folder / font.name
+                if os.path.lexists(entry) and (not entry.is_symlink() or os.readlink(entry) != str(font)):
+                    continue
+                names.add(font.name.casefold())
+                files.append(font)
+    if not files:
+        fail('no supported public system fonts found')
+    with regular_file(aliases) as f:
+        registry = f.read()
+    lines = [r'[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts]']
+    lines.extend(f'"FineWine {f.name} (TrueType)"="{f.name}"' for f in files)
+    registry += ('\r\n' + '\r\n'.join(lines) + '\r\n').encode('utf-16le')
+    paths = ''.join(str(f) + '\n' for f in files).encode('utf-8')
+    stamp = hashlib.sha256(registry + paths).hexdigest().encode()
+    if os.path.lexists(marker):
+        with regular_file(marker) as f:
+            if (os.fstat(f.fileno()).st_nlink == 1 and f.read(65) == stamp and
+                    all((folder / font.name).is_symlink() for font in files)):
+                return
+    (request / 'fonts.list').write_bytes(paths)
+    (request / 'fonts.reg').write_bytes(registry)
+    (request / 'font-id').write_bytes(stamp)
+
+
 def host_path(directory):
     # Semicolons separate LKD bindings and a terminal ':ro' changes the mode.
     if ';' in str(directory) or str(directory).endswith(':ro'):
@@ -137,11 +188,13 @@ def spawn_graphics(stack, env, scratch, cache, probe):
     graphics_env = dict(env, NPT_BACKEND='dxmt', DXMT_SHADER_CACHE_PATH=str(cache),
                         RENDER_SERVER_EXEC_PATH=str(graphics / 'libexec/virgl_render_server'),
                         NPT_D3D11_LIBRARY_PATH=dxmt, NPT_DXGI_LIBRARY_PATH=dxmt)
+    # Embedded browsers may discard VTEST_SOCKET_NAME. Neptune's fallback
+    # must resolve to the same private LKD /tmp, never the host /tmp.
     renderer = stack.enter_context(process([graphics / 'bin/virgl_test_server', '--no-virgl', '--no-fork',
-                                            '--multi-clients', '--socket-path', scratch / 'vtest.sock'],
+                                            '--multi-clients', '--socket-path', scratch / 'tmp/.virgl_test'],
                                            graphics_env, scratch, sys.stderr))
     deadline = time.monotonic() + 10
-    while not all((scratch / name).is_socket() for name in ('wsd.sock', 'vtest.sock')):
+    while not all((scratch / name).is_socket() for name in ('wsd.sock', 'tmp/.virgl_test')):
         if display.poll() is not None or renderer.poll() is not None or time.monotonic() >= deadline:
             fail('Cocoa or DXMT failed to start')
         time.sleep(0.05)
@@ -167,6 +220,7 @@ def session(state, request, scratch, lock):
         options = json.load(f)
     check_wine_paths(home, ROOT / 'probes', graphics=options['graphics'],
                      driver=(request / 'driver').exists(), input_file=input_file)
+    prepare_fonts(home, request, ROOT / 'probes/font-aliases.reg')
     fex = [ROOT / 'bin/fexdarwin-run', '--cwd', '/home/user']
     for key, values in [('compactBlockRecords', ['--fex-config', 'COMPACTBLOCKRECORDS=1']),
                         ('checkRewrittenCode', ['--smc=full']),
@@ -175,7 +229,7 @@ def session(state, request, scratch, lock):
         if options.get(key) is True:
             fex.extend(values)
     print('fex-darwin-x64: native arm64 FEXCore; options:', ' '.join(fex[3:]) or 'defaults', file=sys.stderr)
-    bindings = {'/home/user': home, '/opt/wine': ROOT / 'opt/wine-devel', '/request': request,
+    bindings = {str(SYSTEM_FONTS): SYSTEM_FONTS, '/home/user': home, '/opt/wine': ROOT / 'opt/wine-devel', '/request': request,
                 '/result': result, '/opt/finewine': ROOT / 'probes', '/opt/neptune': ROOT / 'windows'}
     variables = {'HOME': '/home/user', 'USER': 'user', 'LOGNAME': 'user', 'LANG': 'en_US.UTF-8',
                  'PATH': '/opt/wine/bin:/usr/bin:/bin', 'WINEARCH': 'win64', 'WINEPREFIX': '/home/user/prefix',
@@ -185,7 +239,10 @@ def session(state, request, scratch, lock):
         if options['graphics']:
             helpers = spawn_graphics(stack, env, scratch, safe_directory(state / 'dxmt-cache'), options['probe'])
             bindings['/run/obelisk'] = scratch
-            variables.update(VTEST_SOCKET_NAME='/run/obelisk/vtest.sock', NPT_DEBUG='force_vtest')
+            # FineWine 0191: keep WebView2's swapchain in the HWND owner.
+            variables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = (
+                '--in-process-gpu --disable-features=ForceSWDCompWhenDCompFallbackRequired')
+            variables.update(VTEST_SOCKET_NAME='/tmp/.virgl_test', NPT_DEBUG='force_vtest')
         writable = {'/home/user', '/result', '/run/obelisk'}
         binds = ';'.join(f'{name}={host_path(path)}' + ('' if name in writable else ':ro')
                          for name, path in bindings.items())

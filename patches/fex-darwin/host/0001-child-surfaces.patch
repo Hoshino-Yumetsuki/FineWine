@@ -1,0 +1,181 @@
+Route explicitly exported Wine child surfaces to their Metal host.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -31,6 +31,7 @@
+ #include <IOKit/pwr_mgt/IOPMLib.h>
+ #include <stdatomic.h>
+ #include "wsd_protocol.h"
++#include "finewine-surface.h"
+
+ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+@@ -187,6 +188,8 @@
+
+ @interface WsdWindow : NSObject <NSWindowDelegate>
+ @property uint32_t windowId;
++@property struct fw_surface surface;
++@property uint32_t childId;
+ @property(weak) WsdClient *client;
+ @property(strong) NSWindow *window;
+ @property(strong) WsdView *view;
+@@ -1199,10 +1202,23 @@
+   [self.client send:WSD_EV_RELEASE payload:&r len:sizeof(r) extra:nil];
+ }
+
++- (void)enqueue:(WsdBuffer *)b present:(const struct wsd_present *)p {
++  uint64_t rx = now_ns();
++  if (self.pendingBuffer) {
++    [self releaseBuffer:self.pendingBuffer serial:self.pendingSerial shown:NO];
++    self.replaced++;
++  }
++  probe_frame(b, p->client_time_ns, rx);
++  self.pendingBuffer = b;
++  self.pendingSerial = p->serial;
++  self.pendingClientNs = p->client_time_ns;
++  self.pendingReceivedNs = rx;
++}
++
+ /* Display-link tick: encode the latest pending frame, if any. */
+ - (void)tick:(CADisplayLink *)link {
+   [self tickPlane];
+-  if (self.overlay) [self.overlay tickPlane];
++  if (self.overlay && !self.overlay.layer.hidden) [self.overlay tickPlane];
+ }
+
+ - (void)tickPlane {
+@@ -1239,6 +1255,7 @@
+   self.replaced = 0;
+   uint64_t serial = self.pendingSerial;
+   __weak WsdWindow *weakSelf = self;
++  __weak WsdClient *producer = self.client;
+   [d addPresentedHandler:^(id<MTLDrawable> dr) {
+     struct wsd_ev_presented e2 = ev;
+     e2.presented_ns = (uint64_t)(dr.presentedTime * 1e9);
+@@ -1274,7 +1291,7 @@
+         sw.redisplayTries++;
+         sw.redisplay = YES;
+       }
+-      if (!redisplay) [weakSelf sendEvent:WSD_EV_PRESENTED payload:&e2 len:sizeof(e2) extra:nil];
++      if (!redisplay) [producer send:WSD_EV_PRESENTED payload:&e2 len:sizeof(e2) extra:nil];
+     });
+   }];
+   [cb presentDrawable:d];
+@@ -1285,7 +1302,10 @@
+   [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+     (void)layer;
+     if (!redisplay)
+-      dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf releaseBuffer:b serial:serial shown:YES]; });
++      dispatch_async(dispatch_get_main_queue(), ^{
++        struct wsd_ev_release r = {b.bufferId, 1, serial};
++        [producer send:WSD_EV_RELEASE payload:&r len:sizeof(r) extra:nil];
++      });
+   }];
+   [cb commit];
+ }
+@@ -1394,6 +1414,7 @@
+ - (void)removeOverlay {
+   WsdWindow *o = self.overlay;
+   if (!o) return;
++  if (o.childId) LOG("window %u: child %u detached after %u shown", self.windowId, o.childId, o.nPresented);
+   if (o.pendingBuffer) [o releaseBuffer:o.pendingBuffer serial:o.pendingSerial shown:NO];
+   o.pendingBuffer = nil;
+   o.lastBuffer = nil;
+@@ -1523,6 +1544,9 @@
+ - (void)close {
+   if (self.dead) return;
+   self.dead = YES;
++  for (WsdClient *host in g_clients.allObjects)
++    for (WsdWindow *w in host.windows.allValues)
++      if (w.overlay.childId && w.overlay.client == self) [w removeOverlay];
+   for (WsdWindow *w in self.windows.allValues) [w destroy];
+   [self.windows removeAllObjects];
+   [self.buffers removeAllObjects]; /* textures die after in-flight command buffers release them */
+@@ -2102,24 +2126,74 @@
+     }
+     break;
+   }
++  case FW_WSD_EXPORT: {
++    NEED(fw_surface);
++    WsdWindow *w = [self win:m->slot req:type];
++    if (!w) break;
++    if (n != sizeof(*m) || !m->cookie || !m->root || w.surface.cookie) {
++      [self error:type code:-EINVAL]; break;
++    }
++    w.surface = *m;
++    break;
++  }
++  case FW_WSD_CHILD: {
++    NEED(fw_child);
++    const struct wsd_present_region *r = &m->region;
++    uint32_t child = r->present.window_id;
++    if (n != sizeof(*m) || !m->target.cookie || !m->target.root || child <= WSD_MAX_WINDOWS ||
++        child == m->target.root || m->op < FW_CHILD_PRESENT || m->op > FW_CHILD_DETACH ||
++        !r->width || !r->height || r->width > 16384 || r->height > 16384) {
++      [self error:type code:-EINVAL]; break;
++    }
++    /* Only the owner exports a generation. Never match by slot alone, never
++     * route input or any other operation across connections. */
++    WsdWindow *w = nil;
++    for (WsdClient *owner in g_clients) {
++      WsdWindow *candidate = owner.windows[@(m->target.slot)];
++      if (!candidate || candidate.surface.cookie != m->target.cookie || candidate.surface.root != m->target.root) continue;
++      if (w) { [self error:type code:-EINVAL]; return; }
++      w = candidate;
++    }
++    BOOL owns = w.overlay && w.overlay.client == self && w.overlay.childId == child;
++    if (m->op == FW_CHILD_DETACH) {
++      if (owns) [w removeOverlay];
++      break;
++    }
++    if (m->op == FW_CHILD_LAYOUT && !owns) break;
++    WsdBuffer *b = m->op == FW_CHILD_PRESENT ? self.buffers[@(r->present.buffer_id)] : nil;
++    if (m->op == FW_CHILD_PRESENT && !b) { [self error:type code:-ENOENT]; break; }
++    if (!w || (w.overlay && !owns)) {
++      /* The parent closed first, or another surface owns its one plane. */
++      if (b) {
++        struct wsd_ev_release drop = {b.bufferId, 0, r->present.serial};
++        [self send:WSD_EV_RELEASE payload:&drop len:sizeof(drop) extra:nil];
++      }
++      [self error:type code:w ? -EBUSY : -ENOENT];
++      break;
++    }
++    WsdWindow *o = [w overlayAt:NSMakeRect(r->x, r->y, r->width, r->height)];
++    if (!owns) {
++      o.client = self;
++      o.childId = o.windowId = child;
++      LOG("window %u: child %u attached, owner %d presenter %d", w.windowId, child, w.client.pid, self.pid);
++    }
++    if (o.layer.hidden == !!m->visible) {
++      o.layer.hidden = !m->visible;
++      LOG("window %u: child %u visible %u", w.windowId, child, m->visible);
++    }
++    if (b) [o enqueue:b present:&r->present];
++    break;
++  }
+   case WSD_PRESENT_REGION: {
+     NEED(wsd_present_region);
+-    uint64_t rx = now_ns();
+     WsdWindow *w = [self win:m->present.window_id req:type];
+     if (!w) break;
++    if (w.overlay.childId) { [self error:type code:-EBUSY]; break; }
+     if (!m->width || !m->height) { [w removeOverlay]; break; }
+     WsdBuffer *b = self.buffers[@(m->present.buffer_id)];
+     if (!b) { [self error:type code:-ENOENT]; break; }
+     WsdWindow *o = [w overlayAt:NSMakeRect(m->x, m->y, m->width, m->height)];
+-    if (o.pendingBuffer) {
+-      [o releaseBuffer:o.pendingBuffer serial:o.pendingSerial shown:NO];
+-      o.replaced++;
+-    }
+-    probe_frame(b, m->present.client_time_ns, rx);
+-    o.pendingBuffer = b;
+-    o.pendingSerial = m->present.serial;
+-    o.pendingClientNs = m->present.client_time_ns;
+-    o.pendingReceivedNs = rx;
++    [o enqueue:b present:&m->present];
+     break;
+   }
+   case WSD_SET_TITLE: {

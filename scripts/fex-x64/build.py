@@ -18,6 +18,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 TESTS = REPO / 'tests/runtime'
+PATCHES = REPO / 'patches/fex-darwin'
 
 
 def run(*cmd):
@@ -84,13 +85,24 @@ def package(args):
     with tempfile.TemporaryDirectory(prefix='.build-fex-', dir=target.parent) as directory:
         work = Path(directory)
         output = work / 'runtime'
-        # Host tools, PE probes and the pinned x86-64 userspace are independent.
-        with ThreadPoolExecutor(max_workers=3) as pool:
+        # Only the Unix display driver needs the staged ELF libraries.
+        with ThreadPoolExecutor(max_workers=4) as pool:
             host = pool.submit(run, '/usr/bin/nice', '-n', '10', HERE / 'build-host.sh', work / 'host')
             windows = pool.submit(probes, work / 'probes')
+            neptune = pool.submit(run, HERE / 'build-neptune.sh', '--patch-dir', PATCHES / 'neptune',
+                                  '--output', work / 'neptune')
+            aliases = pool.submit(run, HERE / 'export-fonts.sh', work / 'font-aliases.reg')
             run(sys.executable, '-IB', HERE / 'packages.py', '--cache', args.cache, '--output', output)
+            run('/usr/bin/nice', '-n', '10', HERE / 'build-display-drivers.sh', '--runtime', output,
+                '--patch-dir', PATCHES / 'wine', '--output', work / 'drivers')
             windows.result()
+            aliases.result()
+            neptune.result()
             host.result()
+        for dll in ('d3d11.dll', 'dxgi.dll'):
+            (work / 'neptune' / dll).replace(output / 'windows' / dll)
+        (work / 'drivers/wineobelisk.so').replace(output / 'opt/wine-devel/lib/wine/x86_64-unix/wineobelisk.so')
+        (work / 'font-aliases.reg').rename(work / 'probes/font-aliases.reg')
         (work / 'host/bin').rename(output / 'bin')
         (work / 'host/licenses/fex-darwin').rename(output / 'licenses/fex-darwin')
         (work / 'probes').rename(output / 'probes')

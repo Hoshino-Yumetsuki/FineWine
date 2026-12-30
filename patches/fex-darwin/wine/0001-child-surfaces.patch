@@ -1,0 +1,168 @@
+Export each root generation and follow Win32 child geometry and lifetime.
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -53,8 +53,9 @@
+ #include "wine/gdi_driver.h"
+ #include "wine/debug.h"
+ #include "unixlib.h"
+ #include "wsd_protocol.h"
++#include "finewine-surface.h"
+
+ WINE_DEFAULT_DEBUG_CHANNEL(obelisk);
+
+ #define SHM_ALIGN      0x4000  /* host page; wsd maps the whole fd */
+@@ -479,8 +480,107 @@
+     *ex_style_mask = WS_EX_TOOLWINDOW | WS_EX_DLGMODALFRAME;
+     return TRUE;
+ }
+
++/* Slots 1..WSD_MAX_WINDOWS belong to this connection. A child swapchain
++ * carries the original Wine HWND instead. Register a single-use identity for
++ * the parent through the Wine server; slot reuse cannot redirect old frames. */
++static const WCHAR surface_propW[] = {'_','_','f','w','_','s','u','r','f','a','c','e',0};
++static pthread_mutex_t child_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct fw_child children[WSD_MAX_WINDOWS];
++
++static void export_surface( HWND hwnd, UINT slot )
++{
++    struct fw_surface target = { 0, HandleToULong( hwnd ), slot };
++    if (syscall( SYS_getrandom, &target.cookie, sizeof(target.cookie), 0 ) != sizeof(target.cookie) || !target.cookie)
++        return;
++    if (wsd_send( FW_WSD_EXPORT, &target, sizeof(target), NULL, 0, -1 ))
++        NtUserSetProp( hwnd, surface_propW, (HANDLE)(ULONG_PTR)target.cookie );
++}
++
++/* Resolve only the actual root of a child owned by this process. The server
++ * already tracks the offset of that root's client within its native frame. */
++static BOOL describe_child( HWND hwnd, struct fw_child *child )
++{
++    HWND root = NtUserGetAncestor( hwnd, GA_ROOT );
++    DWORD pid = 0;
++    RECT rect;
++
++    if (!root || root == hwnd || !NtUserGetWindowThread( hwnd, &pid ) || pid != GetCurrentProcessId() ||
++        !(NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_CHILD)) return FALSE;
++    child->target.cookie = (ULONG_PTR)NtUserGetProp( root, surface_propW );
++    child->target.slot = HandleToULong( NtUserGetProp( root, obelisk_window_propW ) );
++    child->target.root = HandleToULong( root );
++    if (!child->target.cookie || !child->target.slot || !NtUserGetClientRect( hwnd, &rect, 0 )) return FALSE;
++    NtUserMapWindowPoints( hwnd, root, (POINT *)&rect, 2, 0 );
++    child->region.present.window_id = HandleToULong( hwnd );
++    child->region.x = rect.left;
++    child->region.y = rect.top;
++    child->region.width = max( rect.right - rect.left, 1 );
++    child->region.height = max( rect.bottom - rect.top, 1 );
++    child->visible = !IsRectEmpty( &rect ) && NtUserIsWindowVisible( hwnd );
++    return TRUE;
++}
++
++static void detach_child( struct fw_child *child )
++{
++    child->op = FW_CHILD_DETACH;
++    wsd_send( FW_WSD_CHILD, child, sizeof(*child), NULL, 0, -1 );
++    memset( child, 0, sizeof(*child) );
++}
++
++/* Follow Win32 position changes even if the app has stopped submitting. */
++static void update_children( HWND hwnd, BOOL destroy )
++{
++    UINT i;
++    pthread_mutex_lock( &child_lock );
++    for (i = 0; i < ARRAY_SIZE(children); ++i)
++    {
++        struct fw_child *child = &children[i], next = {0};
++        HWND window = ULongToHandle( child->region.present.window_id );
++        if (!window || (window != hwnd && !NtUserIsChild( hwnd, window ))) continue;
++        if (destroy || !describe_child( window, &next ) || next.target.cookie != child->target.cookie)
++            detach_child( child );
++        else
++        {
++            next.op = FW_CHILD_LAYOUT;
++            *child = next;
++            wsd_send( FW_WSD_CHILD, child, sizeof(*child), NULL, 0, -1 );
++        }
++    }
++    pthread_mutex_unlock( &child_lock );
++}
++
++static BOOL present_child( const struct wsd_present_region *region )
++{
++    struct fw_child *child = NULL, msg;
++    BOOL ret = FALSE;
++    UINT i, id = region->present.window_id;
++
++    pthread_mutex_lock( &child_lock );
++    for (i = 0; i < ARRAY_SIZE(children); ++i)
++    {
++        UINT current = children[i].region.present.window_id;
++        if (current == id) { child = &children[i]; break; }
++        if (!current && !child) child = &children[i];
++    }
++    if (!child) goto done;
++    if (!region->width || !region->height)
++    {
++        if (child->region.present.window_id) detach_child( child );
++        ret = TRUE;
++        goto done;
++    }
++    if (!child->region.present.window_id && !describe_child( ULongToHandle( id ), child )) goto done;
++    msg = *child;
++    msg.op = FW_CHILD_PRESENT;
++    msg.region.present = region->present;
++    ret = wsd_send( FW_WSD_CHILD, &msg, sizeof(msg), NULL, 0, -1 );
++done:
++    pthread_mutex_unlock( &child_lock );
++    return ret;
++}
++
+ static void OBELISK_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+                                    const struct window_rects *rects, struct window_surface *surface )
+ {
+     DWORD style = NtUserGetWindowLongW( hwnd, GWL_STYLE ), ex_style = NtUserGetWindowLongW( hwnd, GWL_EXSTYLE );
+@@ -490,8 +590,9 @@
+     UINT width = rects->visible.right - rects->visible.left, height = rects->visible.bottom - rects->visible.top;
+     UINT frame = frame_style( style, ex_style ), id;
+     struct obelisk_win *win = NULL;
+
++    update_children( hwnd, FALSE );
+     if (!is_toplevel( hwnd )) return;
+     TRACE( "hwnd %p rects %s flags %08x visible %u fullscreen %u\n", hwnd, debugstr_window_rects( rects ),
+            swp_flags, visible, fullscreen );
+
+@@ -554,8 +655,9 @@
+         win->created = TRUE;
+         win->style = frame;
+         /* nptunix (Neptune D3D presentation) finds the wsd window of a HWND through this property */
+         NtUserSetProp( hwnd, obelisk_window_propW, ULongToHandle( win_id( win ) ));
++        export_surface( hwnd, win_id( win ) );
+         win->width = width;
+         win->height = height;
+         win->x = rects->visible.left;
+         win->y = rects->visible.top;
+@@ -646,8 +748,10 @@
+ static void OBELISK_DestroyWindow( HWND hwnd )
+ {
+     struct obelisk_win *win;
+
++    update_children( hwnd, TRUE );
++    NtUserRemoveProp( hwnd, surface_propW );
+     NtUserRemoveProp( hwnd, obelisk_window_propW );
+
+     pthread_mutex_lock( &win_lock );
+     if ((win = get_win( hwnd ))) destroy_win( win );
+@@ -1435,8 +1539,11 @@
+ #define OBELISK_EXPORT __attribute__((visibility("default")))
+
+ OBELISK_EXPORT BOOL obelisk_wsd_send( UINT type, const void *payload, UINT len, int fd )
+ {
++    if (type == WSD_PRESENT_REGION && len == sizeof(struct wsd_present_region) &&
++        ((const struct wsd_present_region *)payload)->present.window_id > WSD_MAX_WINDOWS)
++        return present_child( payload );
+     return wsd_send( type, payload, len, NULL, 0, fd );
+ }
+
+ OBELISK_EXPORT void obelisk_wsd_set_release_listener( void (*listener)( UINT buffer_id, UINT shown, UINT64 serial ) )
