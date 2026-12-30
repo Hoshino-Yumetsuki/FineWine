@@ -1,0 +1,199 @@
+Subject: [PATCH] ntoskrnl: Dispatch executive work items on system workers.
+
+Expose WORK_QUEUE_ITEM and its initializer in wdm.h. Prepare reusable
+thread pool work objects before allocating the first kernel object, with
+separate FIFO lists for the executive queues and high priority submissions
+for critical work. Dequeue and snapshot the routine and argument under the
+lock; a driver may reuse or release the item inside the callback. Restore
+pool thread state on return. Do not change IRQL or call a driver inline.
+
+Tests: tests/runtime/fex-x64-work-items.py (isolated AMD64 driver).
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index 424a116..3fb4e41 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -284,10 +284,40 @@ static TP_WORK *release_work;
+ static struct list deferred_objects = LIST_INIT(deferred_objects);
+ static void CALLBACK release_objects( TP_CALLBACK_INSTANCE *instance, void *context, TP_WORK *work );
+ 
+-static BOOL CALLBACK init_release_work( INIT_ONCE *once, void *param, void **context )
++struct executive_queue
+ {
+-    release_work = CreateThreadpoolWork( release_objects, NULL, NULL );
+-    return !!release_work;
++    LIST_ENTRY items;
++    TP_WORK *work;
++};
++
++static struct executive_queue queues[MaximumWorkQueue];
++static INIT_ONCE kernel_work_once = INIT_ONCE_STATIC_INIT;
++DECLARE_CRITICAL_SECTION(work_queue_cs);
++static void CALLBACK run_executive_work( TP_CALLBACK_INSTANCE *instance, void *context, TP_WORK *work );
++
++/* Allocate the reusable submissions before the first driver object. Neither
++ * a final dereference nor ExQueueWorkItem has an error return. */
++static BOOL CALLBACK init_kernel_work( INIT_ONCE *once, void *param, void **context )
++{
++    TP_CALLBACK_ENVIRON_V3 env = { .Version = 3, .Size = sizeof(env) };
++    unsigned int i;
++
++    for (i = 0; i < ARRAY_SIZE(queues); ++i)
++    {
++        InitializeListHead( &queues[i].items );
++        env.CallbackPriority = i == DelayedWorkQueue ? TP_CALLBACK_PRIORITY_NORMAL : TP_CALLBACK_PRIORITY_HIGH;
++        if (!(queues[i].work = CreateThreadpoolWork( run_executive_work, &queues[i], (TP_CALLBACK_ENVIRON *)&env )))
++            goto failed;
++    }
++    if ((release_work = CreateThreadpoolWork( release_objects, NULL, NULL ))) return TRUE;
++
++failed:
++    while (i)
++    {
++        CloseThreadpoolWork( queues[--i].work );
++        queues[i].work = NULL;
++    }
++    return FALSE;
+ }
+ 
+ static void free_kernel_object( void *obj )
+@@ -298,11 +328,9 @@ static void free_kernel_object( void *obj )
+ 
+ void *alloc_kernel_object( POBJECT_TYPE type, HANDLE handle, SIZE_T size, LONG ref )
+ {
+-    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+     struct object_header *header;
+ 
+-    /* A final dereference cannot fail or fall back to inline deletion. */
+-    if (!InitOnceExecuteOnce( &once, init_release_work, NULL, NULL )) return NULL;
++    if (!InitOnceExecuteOnce( &kernel_work_once, init_kernel_work, NULL, NULL )) return NULL;
+     if (!(header = HeapAlloc( GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*header) + size)) )
+         return NULL;
+ 
+@@ -2712,6 +2740,67 @@ void WINAPI IoFreeMdl(PMDL mdl)
+ }
+ 
+ 
++static void CALLBACK run_executive_work( TP_CALLBACK_INSTANCE *instance, void *context, TP_WORK *work )
++{
++    struct executive_queue *queue = context;
++    struct _KTHREAD *thread = KeGetCurrentThread();
++    PEPROCESS process = thread->process;
++    HANDLE pid = thread->id.UniqueProcess;
++    PWORKER_THREAD_ROUTINE routine;
++    WORK_QUEUE_ITEM *item;
++    void *parameter;
++
++    /* One submission per entry. RemoveHeadList clears both links. The
++     * callback can immediately requeue the same storage or free it. */
++    EnterCriticalSection( &work_queue_cs );
++    item = CONTAINING_RECORD( RemoveHeadList( &queue->items ), WORK_QUEUE_ITEM, List );
++    routine = item->WorkerRoutine;
++    parameter = item->Parameter;
++    LeaveCriticalSection( &work_queue_cs );
++
++    /* A pool thread can be reused outside the system worker context. */
++    if (PsInitialSystemProcess)
++    {
++        thread->process = PsInitialSystemProcess;
++        thread->id.UniqueProcess = PsGetProcessId( PsInitialSystemProcess );
++    }
++    TRACE( "Calling %p(%p).\n", routine, parameter );
++    routine( parameter );
++    thread->id.UniqueProcess = pid;
++    thread->process = process;
++}
++
++/***********************************************************************
++ *           ExQueueWorkItem  (NTOSKRNL.EXE.@)
++ */
++void WINAPI ExQueueWorkItem( WORK_QUEUE_ITEM *item, WORK_QUEUE_TYPE type )
++{
++    struct executive_queue *queue;
++
++    TRACE( "%p %u.\n", item, type );
++    if ((unsigned int)type >= ARRAY_SIZE(queues))
++    {
++        WARN( "Invalid work queue %u.\n", type );
++        return;
++    }
++    if (!InitOnceExecuteOnce( &kernel_work_once, init_kernel_work, NULL, NULL ))
++    {
++        ERR( "Cannot initialize kernel work queues.\n" );
++        return;
++    }
++    queue = &queues[type];
++    EnterCriticalSection( &work_queue_cs );
++    if (item->List.Flink)
++    {
++        LeaveCriticalSection( &work_queue_cs );
++        WARN( "Work item %p is already queued.\n", item );
++        return;
++    }
++    InsertTailList( &queue->items, &item->List );
++    LeaveCriticalSection( &work_queue_cs );
++    SubmitThreadpoolWork( queue->work );
++}
++
+ struct _IO_WORKITEM
+ {
+     DEVICE_OBJECT *device;
+@@ -8501,6 +8590,8 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
+             CloseThreadpool(dpc_call_tp);
+ 
+         if (dpc_work) CloseThreadpoolWork( dpc_work );
++        for (unsigned int i = 0; i < ARRAY_SIZE(queues); ++i)
++            if (queues[i].work) CloseThreadpoolWork( queues[i].work );
+         if (release_work) CloseThreadpoolWork( release_work );
+         if (ipi_pool) CloseThreadpool( ipi_pool );
+         if (ipi_tls != TLS_OUT_OF_INDEXES) TlsFree( ipi_tls );
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 70a1203..af7a1a2 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -187,7 +187,7 @@
+ @ stdcall ExNotifyCallback(ptr ptr ptr)
+ @ stub ExQueryPoolBlockSize
+ @ stdcall ExQueryTimerResolution(ptr ptr ptr)
+-@ stub ExQueueWorkItem
++@ stdcall ExQueueWorkItem(ptr long)
+ @ stub ExRaiseAccessViolation
+ @ stub ExRaiseDatatypeMisalignment
+ @ stub ExRaiseException
+diff --git a/include/ddk/wdm.h b/include/ddk/wdm.h
+index 01e185c..7aaf997 100644
+--- a/include/ddk/wdm.h
++++ b/include/ddk/wdm.h
+@@ -1979,6 +1979,22 @@ typedef enum _WORK_QUEUE_TYPE {
+     MaximumWorkQueue
+ } WORK_QUEUE_TYPE;
+ 
++typedef void (WINAPI WORKER_THREAD_ROUTINE)(void *);
++typedef WORKER_THREAD_ROUTINE *PWORKER_THREAD_ROUTINE;
++
++typedef struct _WORK_QUEUE_ITEM {
++    LIST_ENTRY List;
++    PWORKER_THREAD_ROUTINE WorkerRoutine;
++    void *volatile Parameter;
++} WORK_QUEUE_ITEM, *PWORK_QUEUE_ITEM;
++
++static inline void ExInitializeWorkItem( WORK_QUEUE_ITEM *item, PWORKER_THREAD_ROUTINE routine, void *context )
++{
++    item->WorkerRoutine = routine;
++    item->Parameter = context;
++    item->List.Flink = NULL;
++}
++
+ typedef void (WINAPI *PIO_WORKITEM_ROUTINE)(PDEVICE_OBJECT,void*);
+ 
+ NTSTATUS WINAPI ObCloseHandle(IN HANDLE handle);
+@@ -2102,6 +2118,7 @@ BOOLEAN   WINAPI ExIsResourceAcquiredExclusiveLite(ERESOURCE*);
+ ULONG     WINAPI ExIsResourceAcquiredSharedLite(ERESOURCE*);
+ void *    WINAPI ExRegisterCallback(PCALLBACK_OBJECT,PCALLBACK_FUNCTION,void*);
+ void      WINAPI ExQueryTimerResolution(ULONG*,ULONG*,ULONG*);
++void      WINAPI ExQueueWorkItem(PWORK_QUEUE_ITEM,WORK_QUEUE_TYPE);
+ void    FASTCALL ExReleaseFastMutex(FAST_MUTEX*);
+ void    FASTCALL ExReleaseFastMutexUnsafe(PFAST_MUTEX);
+ void    FASTCALL ExReleasePushLockExclusiveEx(PEX_PUSH_LOCK,ULONG);

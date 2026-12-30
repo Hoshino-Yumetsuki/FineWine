@@ -244,16 +244,19 @@ to distinguish dispatcher timeout, early process exit and later command
 failure without emitting names or command lines. A connected dispatcher is
 not proof that a service is running, nor that a driver has initialized.
 
-### Cross-host driver and KMDF tests
+### Executive work items, cross-host drivers and KMDF
 
 Pass `--driver-fixtures` to `build.py` to keep the AMD64 test binaries in
-`$RT/driver-fixtures/notify`. For KMDF, set `WDF_SRC` to a local checkout at
+`$RT/driver-fixtures/notify` and `$RT/driver-fixtures/work-items`. For KMDF, set `WDF_SRC` to a local checkout at
 `KMDF_WDF_COMMIT` from `finewine-sources.lock` and pass the two provider flags
 above. The build additionally produces `$RT/driver-fixtures/kmdf` against the
 same Wine object tree. These folders are **not** mounted or installed on a
 normal launch. Do not copy them to a game prefix.
 
 ```sh
+python3 -IB tests/runtime/fex-x64-work-items.py "$RT" \
+    --fixtures "$RT/driver-fixtures/work-items" \
+    --work "$(mktemp -d)/work-items"
 # Omit the --kmdf line when testing only notifications.
 python3 -IB tests/runtime/fex-x64-drivers.py "$RT" \
     --notify "$RT/driver-fixtures/notify" \
@@ -262,7 +265,12 @@ python3 -IB tests/runtime/fex-x64-drivers.py "$RT" \
 ```
 
 Use a work directory on the same APFS volume as `$RT`. Each case gets a
-private runtime clone, HOME, UUID and C:-only prefix. The notification tests
+private runtime clone, HOME, UUID and C:-only prefix. The work-item driver
+statically imports `ExQueueWorkItem` (0284). It queues from DISPATCH_LEVEL,
+checks that the callback can wait on the submitter at PASSIVE_LEVEL, requeues
+across delayed and critical queues, then frees the item from its last callback.
+The controller requires a real unload request and a clean driver-host exit.
+The notification tests
 check process and thread lifetimes across two driver hosts, reentrancy, and
 image loads/removal. The KMDF tests verify an installed provider by digest,
 1.33 binding/unbinding, and 1.15 memory, timer, send, timeout and cancellation.

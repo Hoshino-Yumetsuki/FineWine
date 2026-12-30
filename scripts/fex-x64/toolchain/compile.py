@@ -44,7 +44,7 @@ def arguments(argv):
     parser.add_argument('--dev', type=Path, required=True, help='extracted Debian development headers under usr/')
     parser.add_argument('--output', type=Path, required=True, help=f'new staging root; installs below OUTPUT/{PREFIX}')
     parser.add_argument('--driver-fixtures', action='store_true',
-                        help='build OUTPUT/driver-fixtures/notify; set WDF_SRC to the pinned Microsoft WDF '
+                        help='build notification and work-item fixtures; set WDF_SRC to the pinned Microsoft WDF '
                              'checkout to also build OUTPUT/driver-fixtures/kmdf')
     args = parser.parse_args(argv)
     wdf = os.getenv('WDF_SRC') if args.driver_fixtures else None
@@ -131,13 +131,13 @@ def snapshot(source, dest):
 
 
 def build_driver_fixtures(work, env, wdf_src):
-    # Both scripts consume the same private source snapshot and Linux import
+    # These scripts consume the same private source snapshot and Linux import
     # libraries. Their C: overlays are siblings of opt/, never Wine install inputs.
     src, linux = work / 'src', work / 'linux'
     fixtures = work / 'stage/driver-fixtures'
     fixtures.mkdir()
-    subprocess.run([TESTS / 'fex-x64-notify-build.sh', src, linux, fixtures / 'notify'],
-                   cwd=work, env=env, check=True)
+    for script, folder in [('fex-x64-notify-build.sh', 'notify'), ('driver-work-item-build.sh', 'work-items')]:
+        subprocess.run([TESTS / script, src, linux, fixtures / folder], cwd=work, env=env, check=True)
     if wdf_src is not None:
         # Building wdfldr.sys itself does not produce its import library.
         subprocess.run([*MAKE, 'dlls/wdfldr.sys/x86_64-windows/libwdfldr.a'], cwd=linux, env=env, check=True)

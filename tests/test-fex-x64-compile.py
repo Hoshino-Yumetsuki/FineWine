@@ -180,7 +180,8 @@ class CompileWine(unittest.TestCase):
                 install_tree(cwd.parent / 'stage')
             if fail in (Path(cmd[0]).name, cmd[-1]):
                 raise subprocess.CalledProcessError(1, cmd)
-            if cmd[0] in (HERE / 'runtime/fex-x64-notify-build.sh', HERE / 'runtime/fex-x64-kmdf-build.sh'):
+            if cmd[0] in (HERE / 'runtime/fex-x64-notify-build.sh', HERE / 'runtime/driver-work-item-build.sh',
+                          HERE / 'runtime/fex-x64-kmdf-build.sh'):
                 self.assertEqual((cmd[1] / 'VERSION').read_bytes(), (self.source / 'VERSION').read_bytes())
                 put(cmd[3] / 'fixture.exe', PE)
 
@@ -190,27 +191,29 @@ class CompileWine(unittest.TestCase):
             WINE['run'](WINE['arguments']([*self.argv, '--driver-fixtures']))
         return calls
 
-    def test_notify_only_without_wdf(self):
+    def test_notification_and_work_items_without_wdf(self):
         calls = self.fixture_build()
-        self.assertEqual(len(calls), 6)
-        self.assertIn('install-lib', calls[-2][0])
-        cmd, work, env = calls[-1]
-        self.assertEqual(cmd, [HERE / 'runtime/fex-x64-notify-build.sh', work / 'src', work / 'linux',
-                               work / 'stage/driver-fixtures/notify'])
-        self.assertEqual(env['LLVM_MINGW'], str(self.llvm))
-        self.assertNotIn('WDF_SRC', env)
-        self.assertFalse(work.exists())
+        self.assertEqual(len(calls), 7)
+        self.assertIn('install-lib', calls[-3][0])
         fixtures = self.output / 'driver-fixtures'
-        self.assertEqual([p.name for p in fixtures.iterdir()], ['notify'])
-        self.assertEqual((fixtures / 'notify/fixture.exe').read_bytes(), PE)
+        expected = [('fex-x64-notify-build.sh', 'notify'), ('driver-work-item-build.sh', 'work-items')]
+        self.assertEqual({p.name for p in fixtures.iterdir()}, {folder for _, folder in expected})
+        for (script, folder), (cmd, work, env) in zip(expected, calls[-2:]):
+            self.assertEqual(cmd, [HERE / 'runtime' / script, work / 'src', work / 'linux',
+                                   work / 'stage/driver-fixtures' / folder])
+            self.assertEqual(env['LLVM_MINGW'], str(self.llvm))
+            self.assertNotIn('WDF_SRC', env)
+            self.assertFalse(work.exists())
+            self.assertEqual((fixtures / folder / 'fixture.exe').read_bytes(), PE)
         self.assertFalse(list((self.output / 'opt').rglob('fixture.exe')))
 
     def test_kmdf_uses_same_private_wine_objects_and_scoped_environment(self):
         wdf = self.root / 'WDF checkout'
         put(wdf / '.git/HEAD', b'unchanged')
         calls = self.fixture_build(os.path.relpath(wdf))
-        self.assertEqual(len(calls), 8)
-        notify, work, env = calls[-3]
+        self.assertEqual(len(calls), 9)
+        notify, work, env = calls[-4]
+        self.assertEqual(calls[-3][0][0], HERE / 'runtime/driver-work-item-build.sh')
         make, cwd, make_env = calls[-2]
         kmdf, _, kmdf_env = calls[-1]
         self.assertEqual(notify[0], HERE / 'runtime/fex-x64-notify-build.sh')
@@ -225,7 +228,8 @@ class CompileWine(unittest.TestCase):
         self.assertEqual(kmdf_env['LLVM_MINGW'], str(self.llvm))
         self.assertEqual((wdf / '.git/HEAD').read_bytes(), b'unchanged')
         self.assertEqual({p.relative_to(self.output).as_posix() for p in self.output.rglob('fixture.exe')},
-                         {'driver-fixtures/notify/fixture.exe', 'driver-fixtures/kmdf/fixture.exe'})
+                         {'driver-fixtures/notify/fixture.exe', 'driver-fixtures/work-items/fixture.exe',
+                          'driver-fixtures/kmdf/fixture.exe'})
         self.assertFalse(work.exists())
 
     def test_reject_bad_wdf_before_compilation(self):
@@ -254,7 +258,8 @@ class CompileWine(unittest.TestCase):
     def test_fixture_failure_does_not_publish_wine_or_partial_fixtures(self):
         wdf = self.root / 'wdf'
         put(wdf / '.git/HEAD')
-        for step in ('fex-x64-notify-build.sh', 'dlls/wdfldr.sys/x86_64-windows/libwdfldr.a', 'fex-x64-kmdf-build.sh'):
+        for step in ('fex-x64-notify-build.sh', 'driver-work-item-build.sh',
+                     'dlls/wdfldr.sys/x86_64-windows/libwdfldr.a', 'fex-x64-kmdf-build.sh'):
             with self.subTest(step=step), self.assertRaises(subprocess.CalledProcessError):
                 self.fixture_build(str(wdf), fail=step)
             self.assertFalse(self.output.exists())

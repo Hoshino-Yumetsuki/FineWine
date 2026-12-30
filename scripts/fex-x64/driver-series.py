@@ -19,8 +19,8 @@ BASE = {
 # This block has a common server ABI. Exclude the Mach transport and the
 # WoW64-only redirection changes. Application patches in the same interval
 # are selected by the application profile, not a second time here.
-SERIES = tuple(f'{n:04}' for n in range(197, 282) if n not in (
-    205, 222, 223, 234, 236, 240, 241, 251, 256, 268, 269, 274, 275, 276))
+SERIES = tuple(f'{n:04}' for n in range(197, 285) if n not in (
+    205, 222, 223, 234, 236, 240, 241, 251, 256, 268, 269, 274, 275, 276, 282, 283))
 EXCLUDE = {'0198': 'dlls/ntdll/unix/server.c', '0199': 'dlls/wow64/virtual.c'}
 REBASE = {'0199', '0204', '0208', '0211', '0215', '0226', '0228', '0246', '0247', '0262', '0277', '0278', '0280'}
 
