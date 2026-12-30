@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
+"""Run the original no-argument Wine probes on a packaged Darwin FEX runner.
+
+python3 -IB tests/runtime/fex-x64-shared.py ROOT --work NEW_DIR
+Keep the build logs, runner output and protocol results, not the private HOME,
+executables or Wine state. The real runner may open native windows.
+"""
+
+import argparse
+from contextlib import suppress
+import os
+from pathlib import Path
+import re
+import runpy
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+HERE = Path(__file__).resolve().parent
+SMOKE = runpy.run_path(str(HERE / 'fex-x64-smoke.py'))
+BUILD_TIMEOUT = 60
+
+# Link flags and the final stdout line after "<name>: ". None means that the
+# original probe reports errors by exit code and has no success message.
+PROBES = {
+    'decommit': ((), rb'ok'),
+    'heap-lfh': ((), None),
+    'richedit-utf8': (('-luser32',), rb'ok'),
+    'dualstack-sockopt': (('-lws2_32',), rb'ok'),
+    'flush-buffers': ((), rb'ok \(concurrent flushes, OVERLAPPED across 16 bytes, far timers\)'),
+    'msync': ((), rb'ok'),
+    'threadpool-timers': ((), rb'ok \(relative rearm, absolute transitions, periodic expiry, cancellation, windows\)'),
+    'job-terminate': (('-municode',), rb'ok'),
+    'interface-nodes': (('-lcfgmgr32', '-lsetupapi', '-luuid'), None),
+    'cred-enumerate': (('-ladvapi32',), rb'ok \(filter: 1 found, exact name: 1 found, no filter: found among [1-9]\d*\)'),
+    'audio-endpoints': (('-lole32', '-luuid', '-lsetupapi'),
+                        rb'ok [1-9]\d* endpoints, \d+ with a driver container, xaudio2 device choice '
+                        rb'(?:checked|one endpoint|weak \(same channel counts\))'),
+    'suspend-spin': ((), rb'ok 50'),
+    'code-rewrite': ((), rb'ok 72000'),  # 5 runs x 8 threads x 3 rounds x 150 pages x 4 functions
+}
+
+
+def build(smoke, home):
+    # Keep at most two GCC drivers alive. Each owns a group so a timeout or
+    # interrupt can also stop its assembler/linker before HOME is removed.
+    pending = list(PROBES)
+    active = {}
+    try:
+        while pending or active:
+            while pending and len(active) < 2:
+                name = pending.pop(0)
+                flags, _ = PROBES[name]
+                argv = ['x86_64-w64-mingw32-gcc', '-O1', '-s', HERE / f'{name}.c', '-o', home / f'{name}.exe', *flags]
+                with smoke.log(name, 'build.log').open('xb') as log:
+                    child = subprocess.Popen(argv, cwd=home, env=smoke.env, stdin=subprocess.DEVNULL,
+                                             stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                    active[name] = child, time.monotonic() + BUILD_TIMEOUT
+            for name, (child, deadline) in list(active.items()):
+                status = child.poll()
+                if status is None and time.monotonic() < deadline:
+                    continue
+                if status != 0:
+                    reason = 'timed out' if status is None else f'exited {status}'
+                    raise RuntimeError(f'{name}: compiler {reason}; see {name}.build.log')
+                del active[name]
+            if active:
+                time.sleep(0.05)
+    finally:
+        for child, _ in active.values():
+            if child.poll() is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+        for child, _ in active.values():
+            child.wait(timeout=5)
+
+
+def exercise(smoke, home):
+    hello = smoke.query('hello')
+    smoke.require('hello', hello.get('protocol') == 1 and hello.get('runner') == SMOKE['RUNTIME'], repr(hello))
+    check = smoke.query('check', 'A')
+    smoke.require('A-check', check.get('ok') is True, repr(check))
+    build(smoke, home)
+    skipped = 0
+    for name, (_, marker) in PROBES.items():
+        # finish waits for the tree and checks both the CLI status and the
+        # complete DWORD result. Only then may the next file use this prefix.
+        smoke.start(name, 'run-file', 'A', '--file', home / f'{name}.exe')
+        output = smoke.finish(name, 0)
+        lines = output.rstrip(b'\r\n').splitlines()
+        last = lines[-1] if lines else b''
+        if name == 'audio-endpoints' and last == b'audio-endpoints: no output device':
+            print(f'[{name}] SKIP: no output device', flush=True)
+            skipped += 1
+            continue
+        # In particular, job-terminate and suspend-spin can print FAILED and
+        # still return zero, so a successful process exit alone isn't enough.
+        if marker is not None:
+            smoke.require(name, re.fullmatch(re.escape(name.encode()) + rb': ' + marker, last),
+                          f'missing success marker in stdout: {output[-512:]!r}')
+        print(f'[{name}] PASS', flush=True)
+    return skipped
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('root', type=Path, help='packaged runtime containing runner.py')
+    parser.add_argument('--work', type=Path, required=True, help='new directory outside the runtime for logs')
+    args = parser.parse_args()
+    root = args.root.resolve(strict=True)
+    if not (root / 'runner.py').is_file():
+        parser.error('missing runner.py')
+    if args.work.resolve().is_relative_to(root):
+        parser.error('--work must be outside the runtime')
+    args.work.mkdir(mode=0o700, exist_ok=False)
+    work = args.work.resolve(strict=True)
+    print(f'Logs: {work}', flush=True)
+    with tempfile.TemporaryDirectory(dir=work, prefix='home-') as directory:
+        home = Path(directory)
+        smoke = SMOKE['Smoke'](root, work, home)
+        # Smoke also provisions B for its isolation test. Never launch or stop B here.
+        del smoke.prefixes['B']
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, signal.default_int_handler)
+        try:
+            skipped = exercise(smoke, home)
+        finally:
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                signal.signal(sig, signal.SIG_IGN)
+            clean = smoke.cleanup()
+        if not clean:
+            raise RuntimeError('runner cleanup failed')
+    print(f'fex-x64-shared: PASS ({len(PROBES) - skipped} passed, {skipped} skipped)')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(f'fex-x64-shared: FAIL: {error}')
