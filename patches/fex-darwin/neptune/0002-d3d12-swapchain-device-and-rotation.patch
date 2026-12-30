@@ -1,0 +1,215 @@
+Neptune: preserve the D3D12 device identity and flip-chain state across resize.
+
+A wire GetDevice returns a fresh guest id, even for the creating device.
+Query the device already pinned by the queue or resource. This gives DXGI
+and the application their own public references to the original wrapper;
+no new global cache, private hold or host release is needed.
+
+Keep frame latency controls exclusive to waitable D3D12 chains. Rotate the
+actual backbuffers independently of the lifetime present count and WSI pool.
+Regression: tests/runtime/d3d12-clear.c (no arguments).
+
+Generated-by: LLM
+
+diff --git a/mesa/src/virtio/neptune/npt_overrides_d3d12_device.c b/mesa/src/virtio/neptune/npt_overrides_d3d12_device.c
+index 97a431f..57ae7a5 100644
+--- a/mesa/src/virtio/neptune/npt_overrides_d3d12_device.c
++++ b/mesa/src/virtio/neptune/npt_overrides_d3d12_device.c
+@@ -60,10 +60,12 @@
+ #include "npt_overrides.h"
+ #include "npt_tls.h"
+
++#include "neptune-protocol/npt_protocol_client_id3d12commandqueue.h"
+ #include "neptune-protocol/npt_protocol_client_id3d12descriptorheap.h"
+ #include "neptune-protocol/npt_protocol_client_id3d12device.h"
+ #include "neptune-protocol/npt_protocol_client_id3d12fence.h"
+ #include "neptune-protocol/npt_protocol_client_id3d12pipelinelibrary.h"
++#include "neptune-protocol/npt_protocol_client_id3d12resource.h"
+ #include "neptune-protocol/npt_protocol_guest_id3d12device.h"
+ #include "neptune-protocol/npt_protocol_defs.h"
+
+@@ -767,6 +769,30 @@ dev12_CreatePlacedResource1_override(
+    return hr;
+ }
+
++/* The wire GetDevice mints another guest id for the same host device.
++ * Keep the creating COM identity instead, including when DXGI asks the
++ * queue for the device to retain for the lifetime of a swapchain. */
++static HRESULT NPT_STDMETHODCALLTYPE
++dev12_child_GetDevice(void *self, const IID *riid, void **out)
++{
++   if (!out)
++      return NPT_E_POINTER;
++   *out = NULL;
++   if (!riid)
++      return NPT_E_POINTER;
++
++   /* A live child pins its direct parent, not arbitrary ancestors. An
++    * alias or imported object need not have a device as that parent. */
++   struct npt_com_base *parent = ((struct npt_com_base *)self)->base.parent;
++   if (!parent || npt_com_chain_tier(parent->chain, &NPT_IID_ID3D12Device) != 0)
++      return npt_id3d12devicechild_default_GetDevice(self, riid, out);
++
++   /* QI supplies exactly one public reference, even if the app already
++    * released its device. Never turn a failed QI into a new wire alias. */
++   const struct npt_id3d12device_client_vtbl *v = (const void *)parent->lpVtbl;
++   return v->QueryInterface(parent, riid, out);
++}
++
+ static HRESULT NPT_STDMETHODCALLTYPE
+ dev12_CreateCommandQueue_override(void *self,
+                                   const D3D12_COMMAND_QUEUE_DESC *pDesc,
+@@ -1046,6 +1072,11 @@ static const GUID *const pipelinelibrary12_tiers[] = {
+ void
+ npt_overrides_d3d12_device_init(void)
+ {
++   NPT_REGISTER_OVERRIDE(id3d12commandqueue, GetDevice, dev12_child_GetDevice);
++   NPT_REGISTER_OVERRIDE(id3d12resource, GetDevice, dev12_child_GetDevice);
++   NPT_REGISTER_OVERRIDE(id3d12resource1, GetDevice, dev12_child_GetDevice);
++   NPT_REGISTER_OVERRIDE(id3d12resource2, GetDevice, dev12_child_GetDevice);
++
+    NPT_REGISTER_OVERRIDE_D3D12_DEVICE(CheckFeatureSupport,
+                                       dev12_CheckFeatureSupport_override);
+    NPT_REGISTER_OVERRIDE_D3D12_DEVICE(GetCopyableFootprints,
+diff --git a/mesa/src/virtio/neptune/npt_swapchain12.c b/mesa/src/virtio/neptune/npt_swapchain12.c
+index 6d2e2bb..86c770f 100644
+--- a/mesa/src/virtio/neptune/npt_swapchain12.c
++++ b/mesa/src/virtio/neptune/npt_swapchain12.c
+@@ -15,8 +15,8 @@
+  *   backbuffers     desc.BufferCount committed DEFAULT-heap host
+  *                   textures with REAL flip-model rotation:
+  *                   GetBuffer(i) returns buffer i and
+- *                   GetCurrentBackBufferIndex() = present_count %
+- *                   BufferCount.
++ *                   GetCurrentBackBufferIndex() restarts at zero on
++ *                   resize, unlike the lifetime present count.
+  *   present pool    NPT_SC_PRESENT_IMAGES committed host textures
+  *                   created with HEAP_FLAG_SHARED plus the host's
+  *                   EXPORT_LINEAR_DMABUF bit, exported once via
+@@ -101,6 +101,7 @@ struct npt_guest_swapchain12 {
+    uint64_t fence_value;
+
+    /* Flip-model backbuffers (real rotation). */
++   _Atomic UINT backbuffer_index;
+    void *backbuffer[NPT_SC_MAX_SWAP_CHAIN_BUFFERS];
+    uint64_t backbuffer_id[NPT_SC_MAX_SWAP_CHAIN_BUFFERS];
+
+@@ -417,7 +418,7 @@ gsc12_GetDevice(void *self, const IID *riid, void **ppDevice)
+ {
+    struct npt_guest_swapchain12 *s = gsc12(self);
+    HRESULT hr = npt_gsc_qi_held(s->device, riid, ppDevice);
+-   if (NPT_FAILED(hr))
++   if (hr == NPT_E_NOINTERFACE)
+       hr = npt_gsc_qi_held(s->queue, riid, ppDevice);
+    return hr;
+ }
+@@ -426,6 +427,15 @@ gsc12_GetDevice(void *self, const IID *riid, void **ppDevice)
+ /* Present                                                             */
+ /* ------------------------------------------------------------------ */
+
++/* Only Present and ResizeBuffers write the index, under present_mutex.
++ * WSI rotates its separate presentation pool by the lifetime count. */
++static void
++gsc12_advance(struct npt_guest_swapchain12 *s)
++{
++   s->backbuffer_index = (s->backbuffer_index + 1) % s->base.desc.BufferCount;
++   s->base.present_count++;
++}
++
+ static HRESULT
+ gsc12_present_common(void *self, UINT SyncInterval, UINT Flags)
+ {
+@@ -451,7 +461,7 @@ gsc12_present_common(void *self, UINT SyncInterval, UINT Flags)
+    if (!c->wsi_initialized && !c->wsi_failed)
+       gsc12_ensure_wsi(s);
+    if (c->wsi_failed) {
+-      c->present_count++;
++      gsc12_advance(s);
+       mtx_unlock(&c->present_mutex);
+       /* No worker will complete this frame; release the latency object
+        * synchronously so a waiting app is not stalled. */
+@@ -468,7 +478,7 @@ gsc12_present_common(void *self, UINT SyncInterval, UINT Flags)
+    npt_gsc_backpressure_wait(c);
+    if (prof) t1 = npt_profile_now_ns();
+
+-   const uint32_t bb = c->present_count % c->desc.BufferCount;
++   const uint32_t bb = s->backbuffer_index;
+    const uint32_t img = c->present_count % NPT_SC_PRESENT_IMAGES;
+    npt_gsc_reuse_gate(c, img);
+
+@@ -512,7 +522,7 @@ gsc12_present_common(void *self, UINT SyncInterval, UINT Flags)
+    atomic_fetch_add(&c->image_inflight[img], 1);
+    npt_gsc_wsi_push(c, img, wait_fence_fd, token, SyncInterval);
+
+-   c->present_count++;
++   gsc12_advance(s);
+    npt_profile_present_marker();
+    if (prof) {
+       t3 = npt_profile_now_ns();
+@@ -564,9 +574,23 @@ gsc12_GetBuffer(void *self, UINT Buffer, const IID *riid, void **ppSurface)
+ static UINT NPT_STDMETHODCALLTYPE
+ gsc12_GetCurrentBackBufferIndex(void *self)
+ {
+-   struct npt_guest_swapchain12 *s = gsc12(self);
+-   struct npt_guest_swapchain_common *c = &s->base;
+-   return c->desc.BufferCount ? c->present_count % c->desc.BufferCount : 0;
++   return gsc12(self)->backbuffer_index;
++}
++
++static HRESULT NPT_STDMETHODCALLTYPE
++gsc12_GetMaximumFrameLatency(void *self, UINT *latency)
++{
++   if (!(gsc12(self)->base.desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
++      return NPT_DXGI_ERROR_INVALID_CALL;
++   return npt_gsc_GetMaximumFrameLatency(self, latency);
++}
++
++static HRESULT NPT_STDMETHODCALLTYPE
++gsc12_SetMaximumFrameLatency(void *self, UINT latency)
++{
++   if (!(gsc12(self)->base.desc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT))
++      return NPT_DXGI_ERROR_INVALID_CALL;
++   return npt_gsc_SetMaximumFrameLatency(self, latency);
+ }
+
+ static HRESULT
+@@ -576,7 +600,10 @@ gsc12_resize_common(void *self, UINT BufferCount, UINT Width, UINT Height,
+    struct npt_guest_swapchain12 *s = gsc12(self);
+    struct npt_guest_swapchain_common *c = &s->base;
+    struct npt_device *dev = c->com->base.device;
+-   (void)SwapChainFlags;
++
++   /* The latency semaphore belongs to the swapchain, not its buffers. */
++   if ((SwapChainFlags ^ c->desc.Flags) & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
++      return NPT_E_INVALIDARG;
+
+    if (BufferCount > NPT_SC_MAX_SWAP_CHAIN_BUFFERS ||
+        BufferCount == 1 /* flip model needs >= 2; 0 keeps current */)
+@@ -608,6 +635,8 @@ gsc12_resize_common(void *self, UINT BufferCount, UINT Width, UINT Height,
+     * (refcounting keeps a straggler alive) but recreate. */
+    gsc12_release_backbuffers(s, dev);
+    HRESULT hr = gsc12_create_backbuffers(s);
++   if (NPT_SUCCEEDED(hr))
++      s->backbuffer_index = 0;
+
+    mtx_unlock(&c->present_mutex);
+    return hr;
+@@ -749,8 +778,8 @@ static const struct npt_idxgiswapchain4_client_vtbl gsc12_vtbl = {
+    .GetRotation = npt_gsc_GetRotation,
+    .SetSourceSize = npt_gsc_SetSourceSize,
+    .GetSourceSize = npt_gsc_GetSourceSize,
+-   .SetMaximumFrameLatency = npt_gsc_SetMaximumFrameLatency,
+-   .GetMaximumFrameLatency = npt_gsc_GetMaximumFrameLatency,
++   .SetMaximumFrameLatency = gsc12_SetMaximumFrameLatency,
++   .GetMaximumFrameLatency = gsc12_GetMaximumFrameLatency,
+    .GetFrameLatencyWaitableObject = npt_gsc_GetFrameLatencyWaitableObject,
+    .SetMatrixTransform = npt_gsc_SetMatrixTransform,
+    .GetMatrixTransform = npt_gsc_GetMatrixTransform,
+@@ -896,6 +925,7 @@ npt_guest_swapchain12_create(void *queue_unknown,
+    com->lpVtbl = (const void **)&gsc12_vtbl;
+
+    npt_gsc_init(&s->base, com, desc1, fs_desc, hwnd, "guest swapchain12");
++   atomic_init(&s->backbuffer_index, 0);
+
+    /* Ownership of the resolved refs transfers to the swapchain. */
+    s->queue = queue;
