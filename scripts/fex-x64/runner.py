@@ -2,14 +2,14 @@
 """FineWine runner v1 for the native Darwin/FEX x64 backend."""
 
 import argparse
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 import fcntl
 import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
-import shutil
+import select
 import signal
 import socket
 import stat
@@ -102,13 +102,55 @@ def installation():
     for name in ('bin/fexdarwin-run', 'bin/wsd', 'run-fex', 'probes/wine-session.sh', 'verify-images.py',
                  'sysroot/bin/sh', 'opt/wine-devel/bin/wine', 'opt/wine-devel/bin/wineserver'):
         path = ROOT / name
+        if name not in ('sysroot/bin/sh', 'opt/wine-devel/bin/wine') and path.resolve() != path:
+            raise Failure('runner', f'redirected runtime component: {name}')
         if not path.is_file() or not os.access(path, os.X_OK if name != 'verify-images.py' else os.R_OK):
             raise Failure('runner', f'missing or inaccessible runtime component: {name}')
 
 
-def regular_file(path):
+def plain_path(path):
+    # Swift also hands us macOS temporary paths under /var or /tmp.
+    path = path.absolute()
+    if sys.platform == 'darwin' and path.parts[1:2] in (('var',), ('tmp',)):
+        path = Path('/private') / path.relative_to('/')
+    try:
+        normalized = Path(os.path.abspath(path))
+        if path.resolve() == normalized:
+            return normalized
+    except (OSError, RuntimeError):
+        pass
+    raise Failure('refused', f'unsafe redirected path: {path}')
+
+
+@contextmanager
+def directory(path, create=False):
+    # Pin the destination: no later rename or symlink can redirect a publication.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open('/', flags)
+    try:
+        for part in path.relative_to('/').parts:
+            if part == '..':
+                raise Failure('refused', 'unsafe directory component')
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def regular_file(path, *, dir_fd=None):
     # Check the opened file, not just its name. In particular, never block on a FIFO.
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     if not stat.S_ISREG(os.fstat(fd).st_mode):
         os.close(fd)
         raise OSError(f'not a regular file: {path}')
@@ -119,7 +161,7 @@ def prefix_state(args):
     if args.target != TARGET:
         raise Failure('refused', 'only the x64 target is available')
     try:
-        prefix = args.prefix.resolve(strict=True)
+        prefix = plain_path(args.prefix)
         with regular_file(prefix / 'finewine.json') as f:
             metadata = json.load(f)
         value = metadata['id']
@@ -132,19 +174,35 @@ def prefix_state(args):
     for marker in ('system.reg', 'drive_c', 'dosdevices'):
         if os.path.lexists(prefix / marker):
             raise Failure('refused', f'local Wine prefix contains {marker}')
-    state = STATE_ROOT / value.lower()
-    if STATE_ROOT.is_symlink() or state.is_symlink() or state.resolve().is_relative_to(prefix):
-        raise Failure('refused', 'unsafe FEX state directory')
-    return prefix, state
+    state = plain_path(STATE_ROOT / value.lower())
+    if any(prefix.is_relative_to(p) or p.is_relative_to(prefix) for p in (state.parent, ROOT)):
+        raise Failure('refused', 'prefix overlaps runtime or FEX state')
+    for path in (state.parent, state):
+        if path.exists():
+            check_directory(path.lstat())
+    return prefix, state, metadata.get('settings', {})
+
+
+def check_directory(info):
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        raise Failure('refused', 'unsafe state directory ownership or permissions')
 
 
 def check_owner(state, prefix):
     try:
         with regular_file(state / 'runner.owner') as f:
-            if f.read() != os.fsencode(prefix):
+            info = os.fstat(f.fileno())
+            if info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o022:
+                raise Failure('refused', 'unsafe state owner record')
+            expected = os.fsencode(prefix)
+            if f.read(len(expected) + 1) != expected:
                 raise Failure('refused', 'this UUID already belongs to another prefix')
     except FileNotFoundError:
+        if state.exists() and any(state.iterdir()):
+            raise Failure('refused', 'nonempty state has no owner record')
         return False
+    except OSError as e:
+        raise Failure('refused', 'invalid state owner record') from e
     return True
 
 
@@ -187,6 +245,8 @@ def control(command, args, state, owned):
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(13)
         try:
+            if not stat.S_ISSOCK(os.lstat(CONTROL).st_mode):
+                raise Failure('refused', 'invalid runner socket')
             client.connect(CONTROL)
             client.sendall(b'?' if command == 'running' else (b'K' if args.force else b'S'))
             with client.makefile('rb') as response:
@@ -218,22 +278,74 @@ def session_active(child):
         return child.poll() is None
 
 
+def signal_group(child, sig):
+    # A reaped leader no longer reserves the process-group ID.
+    if child.returncode is None:
+        try:
+            os.killpg(child.pid, sig)
+        except ProcessLookupError:
+            pass
+
+
+@contextmanager
+def watch_leader(child):
+    # Apple's system Python has no waitid(WNOWAIT). NOTE_EXIT leaves the
+    # leader waitable, so its PID cannot be reused during group cleanup.
+    if sys.platform != 'darwin':
+        yield lambda: False
+        return
+    with closing(select.kqueue()) as queue:
+        event = select.kevent(child.pid, filter=select.KQ_FILTER_PROC,
+                              flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT, fflags=select.KQ_NOTE_EXIT)
+        try:
+            queue.control([event], 0, 0)
+        except ProcessLookupError:  # exited between Popen and registration
+            yield lambda: True
+        else:
+            yield lambda: bool(queue.control(None, 1, 0))
+
+
 @contextmanager
 def backend(state, request, lock):
-    env = {key: os.environ[key] for key in ('PATH', 'HOME', 'USER', 'LOGNAME', 'TMPDIR', 'LANG', 'LC_ALL') if key in os.environ}
-    # Inherit the directory lock so an orphaned backend cannot overlap a new launch.
-    with subprocess.Popen([ROOT / 'run-fex', state, request], cwd=ROOT, env=env,
-                          stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(lock,)) as child:
-        try:
-            yield child
-        finally:
-            if child.poll() is None:
-                os.killpg(child.pid, signal.SIGKILL)
-            # The backend's last diagnostic need not have ended with a newline.
-            print(file=sys.stderr)
+    env = {key: os.environ[key] for key in ('PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL') if key in os.environ}
+    # The runner outlives a forced stop. Keep cleanup here, not in the group
+    # being killed, and keep the path short enough for Darwin's sun_path.
+    with tempfile.TemporaryDirectory(prefix='fwfx-', dir='/private/tmp' if sys.platform == 'darwin' else None) as scratch:
+        env.update(TMPDIR=scratch, FINEWINE_FEX_LOCK_FD=str(lock))
+        with subprocess.Popen([ROOT / 'run-fex', state, request], cwd=ROOT, env=env,
+                              stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(lock,)) as child:
+            try:
+                yield child
+            finally:
+                if child.returncode is None:
+                    signal_group(child, signal.SIGKILL)
+                    while session_active(child):
+                        time.sleep(0.05)
+                # The backend's last diagnostic need not have ended with a newline.
+                print(file=sys.stderr)
 
 
-def supervise(listener, state, request, lock, name, waiters):
+def receive(listener, launch, waiters):
+    try:
+        conn, _ = listener.accept()
+    except (socket.timeout, BlockingIOError):
+        return None
+    conn.settimeout(0.5)
+    try:
+        op = conn.recv(1)
+    except (socket.timeout, ConnectionError):
+        op = None
+    if op == b'?':
+        reply(conn, {'running': [launch]})
+    elif op in (b'S', b'K'):
+        waiters.append(conn)
+        return signal.SIGKILL if op == b'K' else signal.SIGTERM
+    else:
+        conn.close()
+    return None
+
+
+def supervise(listener, state, request, lock, name, waiters, exe):
     launch = {'launch': str(uuid.uuid4()), 'name': name, 'pid': None}
     requested = sent = None
     deadline = None
@@ -246,40 +358,40 @@ def supervise(listener, state, request, lock, name, waiters):
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, interrupt)
 
-    listener.settimeout(0.1)
-    with backend(state, request, lock) as child:
-        while session_active(child):
-            # Only this parent signals its own, still unreaped session leader. No PID file.
-            if deadline is not None and time.monotonic() >= deadline:
-                requested = signal.SIGKILL
-            if requested != sent and child.returncode is None:
-                try:
-                    os.killpg(child.pid, requested)
-                except (ProcessLookupError, PermissionError):
-                    if not session_active(child):
-                        break
-                    raise
-                sent = requested
-                deadline = time.monotonic() + 10
-            try:
-                conn, _ = listener.accept()
-            except socket.timeout:
-                continue
-            conn.settimeout(0.5)
-            try:
-                op = conn.recv(1)
-            except (socket.timeout, ConnectionError):
-                op = None
-            if op == b'?':
-                reply(conn, {'running': [launch]})
-            elif op in (b'S', b'K'):
-                requested = signal.SIGKILL if op == b'K' else requested or signal.SIGTERM
-                # Allow --force to interrupt the grace period, but answer only after exit.
-                waiters.append(conn)
-            else:
-                conn.close()
+    # Also serve running/stop during a long run-file copy. Never start a
+    # backend for an input whose preparation was cancelled.
+    listener.setblocking(False)
+    if exe is not None:
+        with (request / 'input.exe').open('xb') as dest:
+            while not requested:
+                if op := receive(listener, launch, waiters):
+                    requested = op
+                    break
+                chunk = exe.read(1024 * 1024)
+                if not chunk:
+                    break
+                dest.write(chunk)
     if requested:
         return 'terminated', 137 if requested == signal.SIGKILL else 143
+
+    listener.settimeout(0.1)
+    with backend(state, request, lock) as child, watch_leader(child) as exited:
+        while session_active(child):
+            # A dead run-fex can leave wsd or a renderer running indefinitely.
+            # Observe exit without reaping; internal cleanup isn't a user stop.
+            if not sent and (requested == signal.SIGTERM or (not requested and exited())):
+                signal_group(child, signal.SIGTERM)
+                sent = signal.SIGTERM
+                deadline = time.monotonic() + (10 if requested else 2)
+            if sent != signal.SIGKILL and (requested == signal.SIGKILL or
+                                           (deadline is not None and time.monotonic() >= deadline)):
+                signal_group(child, signal.SIGKILL)
+                sent = signal.SIGKILL
+            op = receive(listener, launch, waiters)
+            if op and (op == signal.SIGKILL or not requested):
+                requested = op
+    if requested:
+        return 'terminated', 137 if sent == signal.SIGKILL else 143
     if child.returncode:
         raise Failure('runner', f'run-fex exited with status {child.returncode}')
     with regular_file('exit-code') as f:
@@ -291,31 +403,23 @@ def supervise(listener, state, request, lock, name, waiters):
 
 @contextmanager
 def claim(prefix, state):
-    state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    lock = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        owner = os.fstat(lock)
-        if owner.st_uid != os.getuid() or owner.st_mode & 0o022:
-            raise Failure('refused', 'unsafe state ownership or permissions')
+    with directory(state, create=True) as lock:
+        check_directory(os.fstat(lock))
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Failure('refused', 'a launch is already running for this UUID')
         os.fchdir(lock)
         # The association survives a reboot and is checked under the same UUID lock.
-        if not check_owner(state, prefix):
+        if not check_owner(Path('.'), prefix):
             with open('runner.owner', 'xb') as f:
                 f.write(os.fsencode(prefix))
         yield lock
-    finally:
-        os.close(lock)
 
 
-def options(command, args, prefix):
+def options(command, args, settings):
     # Only forward settings with a corresponding FEXCore implementation.
     # Do not parse arbitrary host variables or inject flags by application name.
-    with regular_file(prefix / 'finewine.json') as f:
-        settings = json.load(f).get('settings', {})
     if not isinstance(settings, dict):
         raise Failure('refused', 'invalid prefix settings')
     result = {key: settings.get(key) is True for key in
@@ -328,20 +432,20 @@ def options(command, args, prefix):
     return result
 
 
-def run(command, args, prefix, state):
+def run(command, args, prefix, state, settings):
     waiters = []
     try:
-        return launch(command, args, prefix, state, waiters)
+        return launch(command, args, prefix, state, waiters, options(command, args, settings))
     finally:
         # Do not acknowledge a stop until the state lock is released.
         for conn in waiters:
             reply(conn, {'stopped': 1})
 
 
-def launch(command, args, prefix, state, waiters):
+def launch(command, args, prefix, state, waiters, config):
     name, argv, cwd = program(command, args)
     try:
-        source = regular_file(args.file) if command == 'run-file' else nullcontext()
+        source = regular_file(plain_path(args.file)) if command == 'run-file' else nullcontext()
     except OSError as e:
         raise Failure('refused', f'cannot open local .exe: {e}')
     with source as exe, claim(prefix, state) as lock:
@@ -349,21 +453,26 @@ def launch(command, args, prefix, state, waiters):
             request = Path(directory)
             (request / 'argv').write_bytes(b''.join(arg.encode('utf-8') + b'\0' for arg in argv))
             (request / 'cwd').write_bytes(cwd.encode('utf-8'))
-            (request / 'options').write_text(json.dumps(options(command, args, prefix)))
+            (request / 'options').write_text(json.dumps(config))
             if command == 'launch' and args.app_key in ('architecture', 'driver'):
                 (request / args.app_key).touch()
-            if exe is not None:
-                with (request / 'input.exe').open('xb') as dest:
-                    shutil.copyfileobj(exe, dest)
-            Path('exit-code').unlink(missing_ok=True)
-            Path(CONTROL).unlink(missing_ok=True)
+            for leaf, valid in (('exit-code', stat.S_ISREG), (CONTROL, stat.S_ISSOCK)):
+                try:
+                    info = os.lstat(leaf)
+                except FileNotFoundError:
+                    continue
+                if not valid(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+                    raise Failure('refused', f'unsafe state entry: {leaf}')
+                os.unlink(leaf)
             with socket.socket(socket.AF_UNIX) as listener:
                 listener.bind(CONTROL)
+                bound = os.lstat(CONTROL)
                 listener.listen()
                 try:
-                    return supervise(listener, state, request, lock, name, waiters)
+                    return supervise(listener, state, request, lock, name, waiters, exe)
                 finally:
-                    Path(CONTROL).unlink(missing_ok=True)
+                    if os.path.lexists(CONTROL) and os.path.samestat(bound, os.lstat(CONTROL)):
+                        os.unlink(CONTROL)
 
 
 def query(command, args):
@@ -371,7 +480,7 @@ def query(command, args):
         return {'protocol': 1, 'runner': RUNTIME, 'version': '1.0', 'features': ['fex.darwin.v1']}
     if command == 'targets':
         return {'targets': [{'id': TARGET, 'name': 'Darwin / FEX x64', 'state': 'stopped'}]}
-    prefix, state = prefix_state(args)
+    prefix, state, _ = prefix_state(args)
     owned = check_owner(state, prefix)
     if command == 'check':
         return {'ok': True}
@@ -385,23 +494,74 @@ def timestamp():
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def write_result(path, result):
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode='w', delete=False) as f:
-        try:
+def prepare_result(stack, args):
+    # Swift writes beside the log, not necessarily under HOME. The CLI may
+    # reuse a previous runner result, but never clobber an unrelated file.
+    path = plain_path(args.result)
+    protected = [ROOT, STATE_ROOT.resolve()]
+    if getattr(args, 'prefix', None):
+        protected.append(args.prefix.resolve())
+    if (any(path.is_relative_to(p) for p in protected) or
+            path.name.casefold() in ('finewine.json', 'runtime.json', CONTROL, 'runner.owner', 'exit-code') or
+            (getattr(args, 'file', None) and path == args.file.resolve())):
+        raise Failure('refused', 'unsafe result destination')
+    parent = stack.enter_context(directory(path.parent))
+    try:
+        with regular_file(path.name, dir_fd=parent) as f:
+            old = os.fstat(f.fileno())
+            if old.st_nlink != 1 or old.st_uid != os.getuid() or old.st_size > 65536:
+                raise ValueError('unsafe existing result')
+            previous = json.load(f)
+            if (not isinstance(previous, dict) or previous.get('protocol') != 1 or
+                    previous.get('status') not in ('exited', 'terminated', 'failed') or
+                    not {'started', 'ended', 'exitCode', 'failure'} <= previous.keys()):
+                raise ValueError('not a runner result')
+    except FileNotFoundError:
+        old = None
+    except (OSError, ValueError) as e:
+        raise Failure('refused', 'refusing to overwrite an unrelated result file') from e
+    return parent, path.name, old
+
+
+def write_result(parent, name, old, result):
+    temp = '.result-' + uuid.uuid4().hex
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+    try:
+        with os.fdopen(fd, 'w') as f:
             json.dump(result, f)
-            f.close()
-            os.replace(f.name, path)
-        finally:
-            Path(f.name).unlink(missing_ok=True)
+        if old is None:
+            # Publish atomically, without replacing a file created during the run.
+            os.link(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
+        else:
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if not os.path.samestat(old, current) or current.st_ctime_ns != old.st_ctime_ns:
+                raise OSError('result destination changed during launch')
+            os.replace(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
+    finally:
+        try:
+            os.unlink(temp, dir_fd=parent)
+        except FileNotFoundError:
+            pass
 
 
 def main(argv):
+    with ExitStack() as stack:
+        return dispatch(argv, stack)
+
+
+def dispatch(argv, stack):
     command = argv[0] if argv else ''
     args = argparse.Namespace(result=None)
+    destination = None
     result = dict(protocol=1, status='failed', exitCode=None, exitCodeHex=None, pid=None,
                   failure=None, reason=None, started=timestamp())
     try:
-        parse(command, argv[1:], args)
+        try:
+            parse(command, argv[1:], args)
+        finally:
+            # A usage error also gets a result, but only at a safe destination.
+            if args.result is not None:
+                destination = prepare_result(stack, args)
         installation()
         if command not in RUN_COMMANDS:
             print(json.dumps(query(command, args)))
@@ -414,7 +574,7 @@ def main(argv):
             result.update(exitCode=code, exitCodeHex=hex_code)
             line = f'exit {code} ({hex_code})'
         code &= 0xff
-    except (Failure, OSError, ValueError) as e:
+    except (Failure, OSError, ValueError, RuntimeError) as e:
         reason = ' '.join(str(e).splitlines())
         if command == 'check':
             print(json.dumps({'ok': False, 'reason': reason}))
@@ -423,9 +583,9 @@ def main(argv):
         result.update(failure=kind, reason=reason)
         line = f'failed {kind}: {reason}'
         code = {'runner': 125, 'refused': 126, 'usage': 127}[kind]
-    if args.result is not None:
+    if destination is not None:
         try:
-            write_result(args.result, dict(result, ended=timestamp()))
+            write_result(*destination, dict(result, ended=timestamp()))
         except OSError as e:
             line, code = f'failed runner: cannot write result: {e}', 125
     print(f'{RUNTIME}: {line}', file=sys.stderr)
@@ -433,4 +593,5 @@ def main(argv):
 
 
 if __name__ == '__main__':
+    os.umask(0o077)
     sys.exit(main(sys.argv[1:]))

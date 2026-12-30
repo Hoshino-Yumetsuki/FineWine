@@ -24,12 +24,70 @@ def fail(reason):
     raise ValueError(reason)
 
 
-def safe_directory(path):
-    path.mkdir(mode=0o700, exist_ok=True)
+def safe_directory(path, *, create=True):
+    if path.resolve() != path:
+        fail('redirected directory: ' + str(path))
+    if create:
+        path.mkdir(mode=0o700, exist_ok=True)
     info = path.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
         fail('unsafe directory: ' + str(path))
     return path
+
+
+@contextmanager
+def regular_file(path, *, executable=False):
+    if path.parent.resolve(strict=True) != path.parent:
+        fail('redirected file directory: ' + str(path.parent))
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as f:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or (executable and not info.st_mode & 0o111):
+            fail('unexpected file type or permissions: ' + str(path))
+        yield f
+
+
+def display_executable(root):
+    # The packager hard-links the signed executable to bin/wsd. A folder
+    # copy can split that link, but must not change a single byte.
+    wsd = root / 'FineWine FEX Display.app/Contents/MacOS/wsd'
+    with regular_file(root / 'bin/wsd', executable=True) as verified, regular_file(wsd, executable=True) as app:
+        a, b = os.fstat(verified.fileno()), os.fstat(app.fileno())
+        if not a.st_size or a.st_size != b.st_size:
+            fail('unexpected window server size')
+        if not os.path.samestat(a, b):
+            for block in iter(lambda: verified.read(65536), b''):
+                if app.read(len(block)) != block:
+                    fail('unexpected window server contents')
+    return wsd
+
+
+def check_wine_paths(home, probes, *, graphics, driver, input_file):
+    # Preflight the guest script's write destinations without following even
+    # dangling links. Never traverse dosdevices/c: or z: on the host.
+    prefix = home / 'prefix'
+    drive = prefix / 'drive_c'
+    system = drive / 'windows/system32'
+    dirs = [prefix, drive, prefix / 'dosdevices', drive / 'windows', system]
+    files = [prefix / '.finewine-ready', prefix / 'system.reg']
+    files.extend(system / exe.name for exe in probes.glob('*.exe'))
+    if graphics:
+        files.extend([system / 'd3d11.dll', system / 'dxgi.dll'])
+    if driver:
+        dirs.append(system / 'drivers')
+        files.append(system / 'drivers/orchardfex.sys')
+    if input_file:
+        dirs.append(drive / 'FineWineInput')
+    for path in dirs:
+        if os.path.lexists(path) and not stat.S_ISDIR(path.lstat().st_mode):
+            fail('unsafe Wine directory: ' + path.name)
+    for path in files:
+        if os.path.lexists(path):
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                fail('unsafe Wine file: ' + path.name)
+    if input_file and os.path.lexists(drive / 'FineWineInput/input.exe'):
+        fail('refusing to replace an existing FineWineInput/input.exe')
 
 
 def host_path(directory):
@@ -72,9 +130,7 @@ def diagnostics():
 
 def spawn_graphics(stack, env, scratch, cache, probe):
     graphics = ROOT / 'graphics'
-    wsd = ROOT / 'FineWine FEX Display.app/Contents/MacOS/wsd'
-    if not wsd.samefile(ROOT / 'bin/wsd'):
-        fail('unexpected window server')
+    wsd = display_executable(ROOT)
     log = stack.enter_context(diagnostics()) if probe else sys.stderr
     display = stack.enter_context(process([wsd, '--dir', scratch], env, scratch, log, log))
     dxmt = str(graphics / 'dxmt-native.framework/Versions/A/dxmt-native')
@@ -92,13 +148,14 @@ def spawn_graphics(stack, env, scratch, cache, probe):
     return [display, renderer]
 
 
-def session(state, request, scratch):
+def session(state, request, scratch, lock):
     verify = runpy.run_path(str(ROOT / 'verify-images.py'))
     verify['verify'](ROOT, graphics=True)
     if (ROOT / 'bin/fexdarwin.env').exists():
         fail('unexpected FEX development overrides')
-    if (request / 'input.exe').exists():
-        with (request / 'input.exe').open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
+    input_file = os.path.lexists(request / 'input.exe')
+    if input_file:
+        with regular_file(request / 'input.exe') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
             verify['pe'](image)
     home = safe_directory(state / 'home')
     result = safe_directory(request / 'result')
@@ -106,7 +163,10 @@ def session(state, request, scratch):
     # Avoid importing macOS credentials, DYLD paths, PATH or a parent Wine
     # environment. Only explicit, per-prefix settings may change FEX options.
     env = {'HOME': str(home), 'PATH': '/usr/bin:/bin', 'TMPDIR': str(tmp)}
-    options = json.loads((request / 'options').read_text())
+    with regular_file(request / 'options') as f:
+        options = json.load(f)
+    check_wine_paths(home, ROOT / 'probes', graphics=options['graphics'],
+                     driver=(request / 'driver').exists(), input_file=input_file)
     fex = [ROOT / 'bin/fexdarwin-run', '--cwd', '/home/user']
     for key, values in [('compactBlockRecords', ['--fex-config', 'COMPACTBLOCKRECORDS=1']),
                         ('checkRewrittenCode', ['--smc=full']),
@@ -145,23 +205,35 @@ def session(state, request, scratch):
             time.sleep(0.1)
         if engine.returncode:
             fail(f'FEX or the Wine launcher failed ({engine.returncode})')
-    # This file is written by a Windows process. Never follow an output link
-    # into the Mac, and never interpret stdout or a host status as a DWORD.
-    path = result / 'exit-code'
-    if not stat.S_ISREG(path.lstat().st_mode) or path.is_symlink():
+    publish_exit(result / 'exit-code', lock)
+
+
+def publish_exit(path, lock):
+    # Only publish a private regular file, never a link or a host return code.
+    # The runner checks the exact DWORD syntax after the entire group drains.
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+            or not 1 <= info.st_size <= 12):
         fail('invalid Wine exit record')
-    os.replace(path, state / 'exit-code')
+    # The runner cleared its own old record before starting this request.
+    os.link(path, 'exit-code', dst_dir_fd=lock, follow_symlinks=False)
+    path.unlink()
 
 
 def main():
     if len(sys.argv) != 3 or sys.platform != 'darwin' or platform.machine() != 'arm64':
         fail('requires a native Apple Silicon runner')
-    state, request = (Path(p).resolve(strict=True) for p in sys.argv[1:])
-    if request.parent != state or not request.name.startswith('request-') or not (state / 'runner.owner').is_file():
+    state, request = map(Path, sys.argv[1:])
+    lock = int(os.environ.get('FINEWINE_FEX_LOCK_FD', '-1'))
+    if (request.parent != state or not request.name.startswith('request-') or lock < 3 or
+            not os.path.samestat(os.fstat(lock), state.lstat()) or not stat.S_ISREG((state / 'runner.owner').lstat().st_mode)):
         fail('invalid launch directory')
-    # UNIX socket paths must stay short even with a very long macOS home.
-    with tempfile.TemporaryDirectory(prefix='fwfx-', dir='/private/tmp') as directory:
-        session(state, request, Path(directory))
+    scratch = Path(os.environ.get('TMPDIR', ''))
+    if scratch.parent != Path('/private/tmp') or not scratch.name.startswith('fwfx-'):
+        fail('invalid scratch directory')
+    for path in (state, request, scratch):
+        safe_directory(path, create=False)
+    session(state, request, scratch, lock)
 
 
 if __name__ == '__main__':
@@ -171,5 +243,5 @@ if __name__ == '__main__':
         main()
     except KeyboardInterrupt:
         sys.exit(143)
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         sys.exit(f'fex-darwin-x64: {exc}')

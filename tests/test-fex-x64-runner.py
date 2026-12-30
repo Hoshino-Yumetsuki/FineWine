@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""Offline contract tests. Only the copied runner and a fake run-fex are executed."""
+"""Offline runner tests. Only dummy helpers run; no FEX, Cocoa, or Wine."""
 
+import io
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
+import signal
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import uuid
 
 
@@ -31,6 +36,8 @@ if len(sys.argv) == 2:
         (state / 'drained').touch()
         sys.exit(0)
     signal.signal(signal.SIGTERM, shutdown)
+    if (state / 'stubborn').exists():
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     (state / 'ready').touch()
     time.sleep(20)
     sys.exit(0)
@@ -39,11 +46,13 @@ root = Path(__file__).parent
 state, request = map(Path, sys.argv[1:])
 assert state.is_absolute() and request.is_absolute()
 assert 'WINEPREFIX' not in os.environ
+assert os.path.samestat(state.stat(), os.fstat(int(os.environ['FINEWINE_FEX_LOCK_FD'])))
 assert not (state / 'exit-code').exists()
 config = json.loads((root / 'behavior').read_text())
 if config.get('ignore_term'):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 record = dict(state=str(state), request=str(request), files=sorted(p.name for p in request.iterdir()),
+              scratch=os.environ.get('TMPDIR'),
               argv=(request / 'argv').read_bytes().decode('utf-8'),
               cwd=(request / 'cwd').read_bytes().decode('utf-8'),
               settings=json.loads((request / 'options').read_bytes()))
@@ -53,7 +62,16 @@ with (root / 'calls').open('a') as f:
     print(json.dumps(record), file=f)
 sys.stdout.buffer.write(b'guest\x00\xffoutput')
 sys.stderr.write(config.get('diagnostic', 'backend diagnostic\n'))
-if config.get('wrapper'):
+if config.get('crash'):
+    if config.get('stubborn'):
+        (state / 'stubborn').touch()
+    worker = subprocess.Popen([sys.executable, __file__, state], close_fds=True,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    while not (state / 'ready').exists() and worker.poll() is None:
+        time.sleep(0.01)
+    (state / 'release').touch()
+    os._exit(23)
+elif config.get('wrapper'):
     # Do not rely on inheriting the lock FD or a pipe to detect the slow child.
     subprocess.run([sys.executable, __file__, state], close_fds=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -187,6 +205,99 @@ class RunnerTests(unittest.TestCase):
         (self.root / 'run-fex').chmod(0o600)
         self.call('launch', '--app-key', 'architecture', status=125)
         self.assertFalse((self.root / 'calls').exists())
+
+    def test_result_refuses_collisions_even_on_failure(self):
+        exe = self.base / 'selected.exe'
+        exe.write_bytes(b'MZ example')
+        notes = self.base / 'unrelated.json'
+        notes.write_text('{"keep": true}')
+        link = self.base / 'alias.json'
+        link.symlink_to(notes)
+        linked_dir = self.base / 'linked logs'
+        linked_dir.symlink_to(self.prefix)
+        self.state_root.mkdir(parents=True)
+        for dest in (self.prefix / 'finewine.json', self.prefix / 'new.json', self.root / 'behavior',
+                     self.state_root / 'report.json', exe, notes, link, linked_dir / 'new.json'):
+            with self.subTest(dest=dest.name):
+                before = dest.read_bytes() if dest.exists() else None
+                self.call('run-file', '--file', exe, '--result', dest, status=126)
+                self.assertEqual(dest.read_bytes() if dest.exists() else None, before)
+        self.call('launch', '--app-key', 'missing', '--result', self.prefix / 'finewine.json', status=126)
+        self.assertEqual(json.loads((self.prefix / 'finewine.json').read_text()), self.metadata)
+        self.assertTrue(link.is_symlink())
+        self.assertFalse((self.root / 'calls').exists())
+
+    def test_swift_log_result_and_reuse(self):
+        logs = self.base / 'Support/Logs/FEX x64 独立'
+        logs.mkdir(parents=True)
+        path = logs / '2026-12-30 11.00.00 Verify x64.result.json'
+        self.call('launch', '--app-key', 'driver', '--result', path)
+        self.assertEqual(json.loads(path.read_text())['exitCode'], 0)
+        self.behavior(code='4294967295\n')
+        self.call('launch', '--app-key', 'driver', '--result', path, status=255)
+        self.assertEqual(json.loads(path.read_text())['exitCodeHex'], '0xFFFFFFFF')
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_unclaimed_state_and_redirected_parent_are_not_adopted(self):
+        self.state.mkdir(parents=True)
+        original = self.state / 'exit-code'
+        original.write_text('not ours')
+        self.assert_invalid_prefix()
+        self.assertEqual(original.read_text(), 'not ours')
+        self.assertFalse((self.state / 'runner.owner').exists())
+        support = self.state_root.parent
+        moved = support.rename(self.base / 'elsewhere')
+        support.symlink_to(moved)
+        self.write_prefix(self.prefix, id=str(uuid.uuid4()))
+        self.assert_invalid_prefix()
+        self.assertFalse((self.root / 'calls').exists())
+
+    def test_claim_does_not_unlink_unexpected_control_entries(self):
+        self.call('launch', '--app-key', 'driver')
+        control = self.state / 'runner.sock'
+        control.write_bytes(b'keep')
+        self.call('launch', '--app-key', 'driver', status=126)
+        self.assertEqual(control.read_bytes(), b'keep')
+        control.unlink()
+        output = self.state / 'exit-code'
+        output.unlink(missing_ok=True)
+        output.symlink_to(self.prefix / 'finewine.json')
+        self.call('launch', '--app-key', 'driver', status=126)
+        self.assertTrue(output.is_symlink())
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_usage_errors_cannot_replace_prefix_metadata(self):
+        path = self.prefix / 'finewine.json'
+        self.call('launch', '--result', path, status=126)
+        self.assertEqual(json.loads(path.read_bytes()), self.metadata)
+        self.call('launch', '--result', self.result, status=127)
+        self.assertEqual(json.loads(self.result.read_bytes())['failure'], 'usage')
+
+    def test_result_created_during_launch_is_not_overwritten(self):
+        p = self.start(self.prefix, self.state, self.result)
+        self.result.write_text('different writer')
+        self.assertEqual(self.query('stop'), {'stopped': 1})
+        _, err = p.communicate(timeout=5)
+        self.assertEqual(p.returncode, 125, err)
+        self.assertEqual(self.result.read_text(), 'different writer')
+
+    def test_stop_while_staging_input_prevents_backend_start(self):
+        # A control connection queued during copy must be serviced before Popen.
+        runner = runpy.run_path(str(self.runner))
+        waiters = []
+        with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as client:
+            listener.bind(str(self.base / 'listener'))
+            listener.listen()
+            client.connect(str(self.base / 'listener'))
+            client.sendall(b'K')
+            try:
+                with patch.object(signal, 'signal'), patch.object(subprocess, 'Popen') as spawn:
+                    answer = runner['supervise'](listener, self.state, self.base, -1, 'Setup', waiters, io.BytesIO(b'input'))
+                    self.assertEqual(answer, ('terminated', 137))
+                    spawn.assert_not_called()
+            finally:
+                for conn in waiters:
+                    conn.close()
 
     def test_launch_bytes_streams_and_result(self):
         self.behavior(code='3221225477\n', diagnostic='backend diagnostic')
@@ -374,6 +485,31 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.query('running'), {'running': []})
         self.assertFalse(Path(self.calls()[0]['request']).exists())
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'Darwin NOTE_EXIT and process-group semantics')
+    def test_group_leader_failure_drains_helpers_and_reports_runner_error(self):
+        for stubborn in (False, True):
+            with self.subTest(stubborn=stubborn):
+                (self.state / 'ready').unlink(missing_ok=True)
+                self.behavior(crash=True, stubborn=stubborn)
+                p = self.background('launch', '--app-key', 'display', '--result', self.result, prefix=self.prefix)
+                _, err = p.communicate(timeout=7)
+                self.assertEqual(p.returncode, 125, err)
+                self.assertIn(b'run-fex exited with status 23', err)
+                self.assertEqual(json.loads(self.result.read_text())['status'], 'failed')
+                if not stubborn:
+                    self.assertTrue((self.state / 'drained').exists())
+                self.assertFalse(Path(self.calls()[-1]['scratch']).exists())
+                self.assertEqual(self.query('running'), {'running': []})
+
+    def test_force_stop_reclaims_private_scratch(self):
+        p = self.start(self.prefix, self.state, self.result, ignore_term=True)
+        scratch = Path(self.calls()[0]['scratch'])
+        self.assertNotEqual(scratch, self.base)
+        self.assertTrue(scratch.is_dir())
+        self.assertEqual(self.query('stop', '--force'), {'stopped': 1})
+        self.assert_terminated(p, self.result, 137)
+        self.assertFalse(scratch.exists())
+
     def test_lock_covers_guest_shutdown_after_wrapper_exits(self):
         p = self.start(self.prefix, self.state, self.result, wrapper=True)
         self.behavior()
@@ -401,6 +537,97 @@ class RunnerTests(unittest.TestCase):
         self.assert_terminated(p, self.result, 137)
         self.assertFalse((self.state / 'drained').exists())
         self.assertEqual(self.query('running'), {'running': []})
+
+
+class BackendTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Import the private backend's validators; do not invoke its entry point.
+        cls.backend = runpy.run_path(str(RUNNER.with_name('run-fex')))
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def test_signed_wsd_hardlink_or_independent_byte_copy(self):
+        original = self.root / 'bin/wsd'
+        app = self.root / 'FineWine FEX Display.app/Contents/MacOS/wsd'
+        for path in (original, app):
+            path.parent.mkdir(parents=True)
+        original.write_bytes(b'A' * 65536 + b'B')
+        original.chmod(0o755)
+        check = self.backend['display_executable']
+        os.link(original, app)
+        self.assertEqual(check(self.root), app)
+        app.unlink()
+        shutil.copy(original, app)
+        self.assertFalse(app.samefile(original))
+        self.assertEqual(check(self.root), app)
+        app.chmod(0o644)
+        with self.assertRaises(ValueError):
+            check(self.root)
+        app.chmod(0o755)
+        app.write_bytes(b'A' * 65536 + b'C')
+        with self.assertRaisesRegex(ValueError, 'contents'):
+            check(self.root)
+        app.unlink()
+        app.symlink_to(original)
+        with self.assertRaises(OSError):
+            check(self.root)
+        app.unlink()
+        app.parent.rmdir()
+        app.parent.symlink_to(original.parent)
+        with self.assertRaisesRegex(ValueError, 'redirected'):
+            check(self.root)
+
+    def test_publish_preserves_dword_and_never_replaces_a_competing_file(self):
+        state, result = self.root / 'state', self.root / 'result'
+        state.mkdir()
+        result.mkdir()
+        lock = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.addCleanup(os.close, lock)
+        src, dst = result / 'exit-code', state / 'exit-code'
+        publish = self.backend['publish_exit']
+        src.write_bytes(b'4294967295\r\n')
+        publish(src, lock)
+        self.assertEqual(dst.read_bytes(), b'4294967295\r\n')
+        self.assertFalse(src.exists())
+        src.write_bytes(b'0\n')
+        with self.assertRaises(FileExistsError):
+            publish(src, lock)
+        self.assertEqual(dst.read_bytes(), b'4294967295\r\n')
+        src.unlink()
+        for make_link in (lambda: src.symlink_to(dst), lambda: os.link(dst, src)):
+            make_link()
+            with self.assertRaises(ValueError):
+                publish(src, lock)
+            src.unlink()
+
+    def test_existing_guest_write_targets_are_not_followed(self):
+        home = self.root / 'home'
+        drive = home / 'prefix/drive_c'
+        system = drive / 'windows/system32'
+        (system / 'drivers').mkdir(parents=True)
+        probes = self.root / 'probes'
+        probes.mkdir()
+        (probes / 'fex-x64-launch.exe').touch()
+        check = self.backend['check_wine_paths']
+        modes = dict(graphics=True, driver=True, input_file=True)
+        check(home, probes, **modes)
+        for item in (drive / 'FineWineInput', system / 'dxgi.dll', system / 'drivers/orchardfex.sys',
+                     system / 'fex-x64-launch.exe', home / 'prefix/.finewine-ready'):
+            item.symlink_to('missing')
+            with self.subTest(item=item.name), self.assertRaises(ValueError):
+                check(home, probes, **modes)
+            item.unlink()
+        (drive / 'FineWineInput').mkdir()
+        exe = drive / 'FineWineInput/input.exe'
+        exe.write_bytes(b'not a staging file')
+        with self.assertRaisesRegex(ValueError, 'refusing to replace'):
+            check(home, probes, **modes)
+        self.assertEqual(exe.read_bytes(), b'not a staging file')
+        check(home, probes, graphics=False, driver=False, input_file=False)
 
 
 if __name__ == '__main__':
