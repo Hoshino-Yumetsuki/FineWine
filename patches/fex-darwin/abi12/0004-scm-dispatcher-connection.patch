@@ -1,0 +1,132 @@
+services: distinguish cold dispatcher connection from subsequent control requests.
+
+Only for the whole-Wine Darwin FEX target. Allow the translated service
+process the 30-second dispatcher startup interval without changing the
+ordinary RPC deadlines or the process-exit wakeup. Honor a prefix's
+finite ServicesPipeTimeout as REG_DWORD, retaining Wine's REG_SZ support.
+The opt-in scmstart trace reports no service names, paths or arguments.
+
+Generated-by: LLM
+
+diff --git a/programs/services/services.c b/programs/services/services.c
+--- a/programs/services/services.c
++++ b/programs/services/services.c
+@@ -39,6 +39,7 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(service);
+ WINE_DECLARE_DEBUG_CHANNEL(driverinit);
++WINE_DECLARE_DEBUG_CHANNEL(scmstart);
+ 
+ /* The narrow trace only needs a short service key, never a display name or path. */
+ const char *debugstr_driver_service(const WCHAR *name)
+@@ -57,6 +58,9 @@
+ 
+ struct scmdatabase *active_database;
+ 
++/* A cold translated process must reach StartServiceCtrlDispatcher before
++ * the SCM can send anything. Do not extend the subsequent control RPCs. */
++static DWORD service_connect_timeout = 30000;
+ DWORD service_pipe_timeout = 10000;
+ DWORD service_kill_timeout = 60000;
+ static DWORD default_preshutdown_timeout = 180000;
+@@ -1270,8 +1274,8 @@
+ static DWORD process_send_start_message(struct process_entry *process, BOOL shared_process,
+                                         const WCHAR *name, const WCHAR **argv, DWORD argc)
+ {
+-    OVERLAPPED overlapped;
+-    DWORD i, len, result;
++    OVERLAPPED overlapped = {0};
++    DWORD i, len, result, wait = WAIT_OBJECT_0, start = GetTickCount();
+     WCHAR *str, *p;
+ 
+     WINE_TRACE("%p %s %p %ld\n", process, wine_dbgstr_w(name), argv, argc);
+@@ -1284,21 +1288,31 @@
+             HANDLE handles[2];
+             handles[0] = process->overlapped_event;
+             handles[1] = process->process;
+-            if (WaitForMultipleObjects( 2, handles, FALSE, service_pipe_timeout ) != WAIT_OBJECT_0)
+-                CancelIo(process->control_pipe);
++            wait = WaitForMultipleObjects( 2, handles, FALSE, service_connect_timeout );
++            if (wait != WAIT_OBJECT_0) CancelIo(process->control_pipe);
+             if (!GetOverlappedResult(process->control_pipe, &overlapped, &len, FALSE))
+             {
++                DWORD error = GetLastError();
++                WINE_TRACE_(scmstart)("pid=%04lx stage=connect result=%s elapsed=%lu limit=%lu error=%lu\n",
++                                     process->process_id, wait == WAIT_TIMEOUT ? "timeout" :
++                                     wait == WAIT_OBJECT_0 + 1 ? "exited" : "failed",
++                                     GetTickCount() - start, service_connect_timeout, error);
+                 WINE_ERR("service %s failed to start\n", wine_dbgstr_w(name));
+                 return ERROR_SERVICE_REQUEST_TIMEOUT;
+             }
+         }
+         else if (GetLastError() != ERROR_PIPE_CONNECTED)
+         {
++            DWORD error = GetLastError();
++            WINE_TRACE_(scmstart)("pid=%04lx stage=connect result=failed elapsed=%lu limit=%lu error=%lu\n",
++                                 process->process_id, GetTickCount() - start, service_connect_timeout, error);
+             WINE_ERR("pipe connect failed\n");
+             return ERROR_SERVICE_REQUEST_TIMEOUT;
+         }
+     }
+ 
++    WINE_TRACE_(scmstart)("pid=%04lx stage=connect result=connected elapsed=%lu limit=%lu error=0\n",
++                         process->process_id, GetTickCount() - start, service_connect_timeout);
+     len = lstrlenW(name) + 1;
+     for (i = 0; i < argc; i++)
+         len += lstrlenW(argv[i])+1;
+@@ -1319,7 +1333,11 @@
+ 
+     if (!process_send_control(process, shared_process, name,
+                               SERVICE_CONTROL_START, (const BYTE *)str, len, &result))
++    {
++        WINE_TRACE_(scmstart)("pid=%04lx stage=command result=failed limit=%lu\n",
++                             process->process_id, service_pipe_timeout);
+         result = ERROR_SERVICE_REQUEST_TIMEOUT;
++    }
+ 
+     free(str);
+     return result;
+@@ -1381,6 +1399,30 @@
+     scmdatabase_unlock(db);
+ }
+ 
++/* Windows stores milliseconds in a DWORD. Accept Wine's decimal string
++ * too, including a missing terminator, but never convert invalid data to
++ * INFINITE or read past the byte count returned by the registry. */
++static DWORD read_pipe_timeout(HKEY key)
++{
++    union { WCHAR text[64]; DWORD dword; } data;
++    DWORD type, size = sizeof(data), i, val = 0;
++
++    if (RegQueryValueExW(key, L"ServicesPipeTimeout", NULL, &type, (BYTE *)&data, &size)) return 0;
++    if (type == REG_DWORD && size == sizeof(DWORD)) val = data.dword;
++    else if (type == REG_SZ && !(size % sizeof(WCHAR)))
++    {
++        size /= sizeof(WCHAR);
++        if (size && !data.text[size - 1]) size--;
++        for (i = 0; i < size; i++)
++        {
++            DWORD digit = data.text[i] - '0';
++            if (digit > 9 || val > (MAXDWORD - digit) / 10) return 0;
++            val = val * 10 + digit;
++        }
++    }
++    return val == INFINITE ? 0 : val;
++}
++
+ static void load_registry_parameters(void)
+ {
+     HKEY key;
+@@ -1389,10 +1431,8 @@
+ 
+     if (RegOpenKeyW( HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control", &key )) return;
+ 
+-    count = sizeof(buffer);
+-    if (!RegQueryValueExW( key, L"ServicesPipeTimeout", NULL, &type, (BYTE *)buffer, &count ) &&
+-        type == REG_SZ && (val = wcstol( buffer, NULL, 10 )))
+-        service_pipe_timeout = val;
++    if ((val = read_pipe_timeout(key))) service_connect_timeout = service_pipe_timeout = val;
++    WINE_TRACE_(scmstart)("connect_ms=%lu control_ms=%lu\n", service_connect_timeout, service_pipe_timeout);
+ 
+     count = sizeof(buffer);
+     if (!RegQueryValueExW( key, L"WaitToKillServiceTimeout", NULL, &type, (BYTE *)buffer, &count ) &&
