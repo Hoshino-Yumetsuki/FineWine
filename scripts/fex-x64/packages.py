@@ -3,7 +3,8 @@
 
 The locks pin runtime subsets, not an apt installation (no i386, desktop,
 maintainer scripts or package manager). Kernel debs use the arm cache prefix.
---graphics adds Xorg and the client libraries, not Mesa drivers or a Vulkan ICD.
+--graphics adds Xorg, client libraries, CJK fonts and Ubuntu's Mozilla CA set,
+not Mesa drivers or a Vulkan ICD.
 Use Python 3.14+ with compression.zstd, or install the host zstd command.
 """
 
@@ -39,6 +40,10 @@ ORIGINS = {
 }
 GROUPS = ('arm', 'fex', 'x64', 'wine', 'kernel')
 LIB_DIRS = {'arm': 'usr/lib/aarch64-linux-gnu', 'x64': 'usr/lib/x86_64-linux-gnu'}
+CJK_FONT = 'usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf'
+CA_CONFIG = 'etc/ca-certificates.conf'
+CA_ROOT = 'usr/share/ca-certificates'
+CA_NAME = re.compile(r'mozilla/[\w.+=-]+\.crt')
 CHUNK = 1024 * 1024
 
 
@@ -134,12 +139,14 @@ def fetch(pkg, cache, stage):
 
 
 @contextmanager
-def payload(deb):
-    # ar only prints the data member. Never materialize ar-supplied filenames.
+def payload(deb, part='data'):
+    # Print a single member. Never materialize ar-supplied filenames or run
+    # package scripts, including when reading ca-certificates' control data.
+    prefix = part + '.tar'
     names = subprocess.check_output(['/usr/bin/ar', 't', deb], text=True).splitlines()
-    members = [n for n in names if n.startswith('data.tar')]
-    if len(members) != 1 or members[0] not in ('data.tar', 'data.tar.zst', 'data.tar.gz', 'data.tar.xz'):
-        raise ValueError(f'{deb.name}: expected one supported data.tar member')
+    members = [n for n in names if n.startswith(prefix)]
+    if len(members) != 1 or members[0][len(prefix):] not in ('', '.zst', '.gz', '.xz'):
+        raise ValueError(f'{deb.name}: expected one supported {prefix} member')
     member = members[0]
     with ExitStack() as stack:
         processes = []
@@ -156,7 +163,7 @@ def payload(deb):
             else:
                 zstd = shutil.which('zstd')
                 if not zstd:
-                    raise ValueError('data.tar.zst requires Python compression.zstd or the host zstd command')
+                    raise ValueError(f'{member} requires Python compression.zstd or the host zstd command')
                 compressed = stream
                 stream = pipe([zstd, '-dc'], compressed)
                 compressed.close()
@@ -196,6 +203,11 @@ LIB_SUBSETS = {
 
 
 def graphics_file(pkg, path):
+    if pkg.name == 'fonts-droid-fallback':
+        return pkg.group == 'arm' and str(path) == CJK_FONT
+    if pkg.name == 'ca-certificates':
+        return pkg.group == 'arm' and (str(path) == CA_CONFIG or (
+            path.is_relative_to(CA_ROOT) and CA_NAME.fullmatch(str(path.relative_to(CA_ROOT))) is not None))
     if pkg.group == 'arm' and (str(path) == 'usr/bin/xkbcomp'
                                or str(path).startswith(('usr/lib/xorg/', 'usr/share/X11/'))):
         return True
@@ -235,6 +247,8 @@ def filter_payload(source, output, pkg):
             elif pkg.graphics:
                 if entry.isdir() or not graphics_file(pkg, path):
                     continue
+                if pkg.name in ('ca-certificates', 'fonts-droid-fallback') and not entry.isfile():
+                    raise ValueError(f'{name}: expected a regular file')
                 has_payload = True
             info = tarfile.TarInfo(name)
             info.mode = entry.mode & 0o755
@@ -268,6 +282,69 @@ def unpack(pkg, deb, target):
             raise subprocess.CalledProcessError(tar.returncode, command)
 
 
+def default_ca_config(deb):
+    # Noble generates the conffile at install time. On a fresh install its
+    # debconf config selects CERTS_LIST. Read only that literal, never eval it
+    # or assume every .crt in the archive is trusted (it includes an example).
+    lists = []
+    with payload(deb, 'control') as control:
+        for entry in control:
+            if PurePosixPath(entry.name) == PurePosixPath('config') and entry.isfile():
+                text = control.extractfile(entry).read().decode('utf-8')
+                lists.extend(re.findall(r'^CERTS_LIST="([^"\n]+)"$', text, re.MULTILINE))
+    if len(lists) != 1:
+        raise ValueError('expected one literal CERTS_LIST in ca-certificates control/config')
+    names = [name.strip() for name in lists[0].split(',')]
+    if not all(CA_NAME.fullmatch(name) for name in names):
+        raise ValueError('unexpected certificate in CERTS_LIST')
+    return '\n'.join(names) + '\n'
+
+
+def enabled_certs(config):
+    enabled = {}
+    disabled = set()
+    for line in config.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        name = line.removeprefix('!')
+        if not CA_NAME.fullmatch(name):
+            raise ValueError(f'invalid {CA_CONFIG} entry: {line!r}')
+        if line.startswith('!'):
+            disabled.add(name)
+        else:
+            enabled[name] = None
+    names = [name for name in enabled if name not in disabled]
+    if not names:
+        raise ValueError(f'no enabled certificates in {CA_CONFIG}')
+    return names
+
+
+def build_ca_bundle(arm, deb):
+    """Use only this image's explicit Ubuntu selection, never the host CA store."""
+    config = arm / CA_CONFIG
+    if not os.path.lexists(config):
+        config.parent.mkdir(parents=True, exist_ok=True)
+        with config.open('x', encoding='utf-8') as out:
+            out.write(default_ca_config(deb))
+    if config.is_symlink() or not config.is_file():
+        raise ValueError(f'expected a regular {CA_CONFIG}')
+    certs = []
+    for name in enabled_certs(config.read_text(encoding='utf-8')):
+        path = arm / CA_ROOT / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f'missing or unsafe enabled certificate: {name}')
+        pem = path.read_bytes().rstrip(b'\r\n')
+        if not re.fullmatch(rb'-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+\n-----END CERTIFICATE-----', pem):
+            raise ValueError(f'expected one PEM certificate: {name}')
+        certs.append(pem + b'\n')
+    bundle = arm / 'etc/ssl/certs/ca-certificates.crt'
+    bundle.parent.mkdir(parents=True, exist_ok=True)
+    with bundle.open('xb') as out:
+        out.writelines(certs)
+    print(f'Bundled {len(certs)} Ubuntu CA certificates')
+
+
 def build(packages, cache, output):
     cache_path, output_path = cache.resolve(), output.resolve()
     if (cache.is_symlink() or output.is_symlink() or cache_path.is_relative_to(output_path)
@@ -286,6 +363,8 @@ def build(packages, cache, output):
                 target.mkdir(exist_ok=True)
                 try:
                     unpack(pkg, stage / pkg.filename, target)
+                    if pkg.graphics and pkg.group == 'arm' and pkg.name == 'ca-certificates':
+                        build_ca_bundle(target, stage / pkg.filename)
                 except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as error:
                     raise ValueError(f'{pkg.filename}: {error}') from error
     except BaseException:

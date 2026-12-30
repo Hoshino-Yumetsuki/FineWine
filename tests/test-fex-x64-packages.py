@@ -2,6 +2,7 @@
 """Offline package-selection, cache and archive tests. No guest execution."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import hashlib
 import io
 from pathlib import Path
@@ -57,6 +58,10 @@ class PackageTests(unittest.TestCase):
         self.assertTrue(names.isdisjoint(extra))
         self.assertTrue({('arm', 'xserver-xorg-core'), ('arm', 'xserver-xorg-input-libinput'),
                          ('arm', 'xkb-data'), ('arm', 'x11-xkb-utils'), ('x64', 'libgnutls30t64'),
+                         ('arm', 'fonts-droid-fallback'), ('arm', 'ca-certificates'),
+                         ('x64', 'libusb-1.0-0'), ('x64', 'libgssapi-krb5-2'), ('x64', 'libkrb5-3'),
+                         ('x64', 'libcom-err2'), ('x64', 'libkeyutils1'), ('x64', 'libkrb5support0'),
+                         ('x64', 'libk5crypto3'), ('x64', 'libssl3t64'),
                          ('x64', 'libx11-6'), ('x64', 'libvulkan1'), ('x64', 'libudev1')} <= extra)
         self.assertFalse(any('mesa' in p.name for p in full))
         for pkg in full:
@@ -91,12 +96,81 @@ class PackageTests(unittest.TestCase):
         result = filtered(sample(), (link, tarfile.SYMTYPE, target))
         self.assertEqual(result[link].linkname, '../../..' + target)
 
+    def test_graphics_font_and_ca_paths_are_package_specific(self):
+        font = 'usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf'
+        config = 'etc/ca-certificates.conf'
+        cert = 'usr/share/ca-certificates/mozilla/NetLock_=Főtanúsítvány.crt'
+        entries = [font, config, cert, 'usr/share/fonts-droid-fallback/truetype/DroidSansFallback.ttf',
+                   'usr/share/doc/ca-certificates/examples/ca-certificates-local/local/Local_Root_CA.crt',
+                   'usr/share/ca-certificates/mozilla/nested/unwanted.crt', 'usr/sbin/update-ca-certificates',
+                   'etc/fonts/conf.d/65-droid-sans-fallback.conf', 'etc/ssl/certs/ca-certificates.crt']
+        for name, wanted in [('fonts-droid-fallback', {font}), ('ca-certificates', {config, cert})]:
+            pkg = sample(name, graphics=True)
+            notice = f'usr/share/doc/{name}/copyright'
+            self.assertEqual(set(filtered(pkg, notice, *entries)), {notice, *wanted})
+            with self.assertRaisesRegex(ValueError, 'regular file'):
+                filtered(pkg, notice, (next(iter(wanted)), tarfile.SYMTYPE, 'other'))
+
     def test_reject_outside_paths_links_and_special_files(self):
         for entry in ['../out', '/out', 'etc/../../out', ('usr/lib/a', tarfile.SYMTYPE, '../../../out'),
                       ('a', tarfile.SYMTYPE, '/out'), ('a/b', tarfile.SYMTYPE, 'link/../out'),
                       ('a', tarfile.LNKTYPE, 'b'), ('a', tarfile.FIFOTYPE, '')]:
             with self.subTest(entry=entry), self.assertRaises(ValueError):
                 filtered(sample(), entry)
+
+
+class CertificateTests(unittest.TestCase):
+    def setUp(self):
+        build = REPO / 'build'
+        build.mkdir(exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(dir=build, prefix='fex-ca-test.')
+        self.addCleanup(scratch.cleanup)
+        self.arm = Path(scratch.name)
+        self.certs = self.arm / 'usr/share/ca-certificates/mozilla'
+        self.certs.mkdir(parents=True)
+        self.config = self.arm / 'etc/ca-certificates.conf'
+        self.config.parent.mkdir()
+        self.bundle = self.arm / 'etc/ssl/certs/ca-certificates.crt'
+        self.pem = b'-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----'
+        (self.certs / 'A.crt').write_bytes(self.pem)
+        (self.certs / 'B.crt').write_bytes(self.pem.replace(b'YWJj', b'ZGVm') + b'\n')
+        (self.certs / 'unlisted.crt').write_bytes(b'not selected')
+
+    def test_system_config_exclusions_override_positives_in_either_order(self):
+        self.config.write_text('# Ubuntu\nmozilla/A.crt\n!mozilla/B.crt\nmozilla/B.crt\n'
+                               'mozilla/A.crt\nmozilla/unlisted.crt\n!mozilla/unlisted.crt\n\n')
+        packages['build_ca_bundle'](self.arm, None)
+        self.assertEqual(self.bundle.read_bytes(), self.pem + b'\n')
+
+    def test_fresh_install_uses_literal_control_list_not_a_directory_glob(self):
+        @contextmanager
+        def control(deb, part):
+            self.assertEqual(part, 'control')
+            data = io.BytesIO()
+            script = b'exit 1\nCERTS_LIST="mozilla/B.crt, mozilla/A.crt"\n'
+            with tarfile.open(fileobj=data, mode='w') as archive:
+                info = tarfile.TarInfo('./config')
+                info.size = len(script)
+                archive.addfile(info, io.BytesIO(script))
+            data.seek(0)
+            with tarfile.open(fileobj=data, mode='r|') as archive:
+                yield archive
+
+        build = packages['build_ca_bundle']
+        with patch.dict(build.__globals__, payload=control):
+            build(self.arm, None)
+        self.assertEqual(self.config.read_text(), 'mozilla/B.crt\nmozilla/A.crt\n')
+        self.assertEqual(self.bundle.read_bytes(), (self.certs / 'B.crt').read_bytes() + self.pem + b'\n')
+
+    def test_missing_unsafe_empty_and_malformed_selections_fail_closed(self):
+        (self.certs / 'link.crt').symlink_to('A.crt')
+        (self.certs / 'two.crt').write_bytes(self.pem + b'\n' + self.pem)
+        for selection in ['# none', '!mozilla/A.crt', 'mozilla/nonexistent.crt', 'mozilla/link.crt',
+                          'mozilla/../A.crt', '/mozilla/A.crt', 'mozilla/unlisted.crt', 'mozilla/two.crt']:
+            self.config.write_text(selection + '\n')
+            with self.subTest(selection=selection), self.assertRaises(ValueError):
+                packages['build_ca_bundle'](self.arm, None)
+            self.assertFalse(self.bundle.exists())
 
 
 class CacheTests(unittest.TestCase):
