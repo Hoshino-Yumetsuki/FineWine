@@ -233,7 +233,8 @@ def session(state, request, scratch, lock):
                 '/result': result, '/opt/finewine': ROOT / 'probes', '/opt/neptune': ROOT / 'windows'}
     variables = {'HOME': '/home/user', 'USER': 'user', 'LOGNAME': 'user', 'LANG': 'en_US.UTF-8',
                  'PATH': '/opt/wine/bin:/usr/bin:/bin', 'WINEARCH': 'win64', 'WINEPREFIX': '/home/user/prefix',
-                 'WINEDEBUG': 'fixme-all', 'WINEDLLOVERRIDES': 'winemenubuilder.exe=d;winedbg.exe=d'}
+                 'WINEDEBUG': options.get('debugChannels', 'fixme-all'),
+                 'WINEDLLOVERRIDES': 'winemenubuilder.exe=d;winedbg.exe=d'}
     with ExitStack() as stack:
         helpers = []
         if options['graphics']:

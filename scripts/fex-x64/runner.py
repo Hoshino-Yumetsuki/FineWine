@@ -424,6 +424,18 @@ def options(command, args, settings):
         raise Failure('refused', 'invalid prefix settings')
     result = {key: settings.get(key) is True for key in
               ('fastX87', 'translateSingleBlocks', 'checkRewrittenCode')}
+    # Reuse FineWine's per-prefix Wine channel field, never the launching
+    # shell's environment. Only Wine's channel syntax goes into --env.
+    channels = settings.get('debugChannels', '')
+    if not isinstance(channels, str) or len(channels) > 1024:
+        raise Failure('refused', 'invalid Wine debug channel list')
+    if channels in ('', '-all') and settings.get('debugLogging') is True:
+        channels = '+timestamp,+pid,err+all,fixme+all,warn+threadname,+loaddll'
+    if channels:
+        if not all(re.fullmatch(r'(?:trace|warn|err|fixme)?[+-][a-zA-Z0-9_]+', token)
+                   for token in channels.split(',')):
+            raise Failure('refused', 'invalid Wine debug channel list')
+        result['debugChannels'] = channels
     key = args.app_key if command == 'launch' else None
     result['compactBlockRecords'] = settings.get('compactBlockRecords', True) is True
     result['probe'] = key in PROGRAMS

@@ -346,6 +346,19 @@ class RunnerTests(unittest.TestCase):
         self.assertTrue(b['settings']['checkRewrittenCode'])
         self.assertNotEqual(a['state'], b['state'])
 
+    def test_diagnostics_are_typed_and_prefix_local(self):
+        channels = 'fixme-all,trace+service,trace+driverinit,trace+loaddll'
+        for settings, expected in [({'debugChannels': channels}, channels),
+                                   ({'debugChannels': '-all'}, '-all'),
+                                   ({'debugLogging': True}, '+timestamp,+pid,err+all,fixme+all,warn+threadname,+loaddll')]:
+            self.write_prefix(self.prefix, settings=settings)
+            self.call('launch', '--app-key', 'driver')
+            self.assertEqual(self.calls()[-1]['settings']['debugChannels'], expected)
+        for invalid in (42, ['-all'], '+dll\n', '+dll,', '+dll;echo', '+dll=foo', '++dll', '+' + 'a' * 1024):
+            self.write_prefix(self.prefix, settings={'debugChannels': invalid})
+            self.call('launch', '--app-key', 'driver', status=126)
+        self.assertEqual(len(self.calls()), 3)
+
     def test_graphical_probes_and_tools_are_explicit(self):
         self.call('launch', '--app-key', 'display')
         self.call('tool', '--tool', 'notepad')
