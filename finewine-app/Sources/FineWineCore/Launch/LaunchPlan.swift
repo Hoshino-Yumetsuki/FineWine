@@ -665,6 +665,19 @@ public struct LaunchPlanner {
         return GameFixes.fixes(forSteamAppID: id)
     }
 
+    /// Whether the program is a game with known fixes that work with this runtime, whatever the
+    /// prefix's "Known fixes for games" setting says. It reads the game's files.
+    public func hasKnownFixes(for program: Program) -> Bool {
+        guard !program.isCommand else { return false }
+        if !GameFixes.launchArguments(forWindowsPath: program.windowsPath).isEmpty { return true }
+        guard let id = realSteamAppID(for: program) else { return false }
+        let fixes = GameFixes.fixes(forSteamAppID: id)
+        if fixes.unrealEngine != nil { return true }
+        guard runtime.supports(.compatSwitches) else { return false }
+        return !fixes.environment.isEmpty || !fixes.dllOverrides.isEmpty
+            || (!fixes.startupDialogExecutables.isEmpty && runtime.dialogAnswerer != nil)
+    }
+
     /// The Unreal Engine settings the game gets by itself (`GameFixes.unrealEngine`), if the
     /// prefix allows game fixes. Unlike the switches, these need nothing from the runtime.
     public func unrealEngineSettings(for program: Program) -> UnrealEngineSettings? {
@@ -678,10 +691,12 @@ public struct LaunchPlanner {
         -> (project: String, set: [(name: String, value: String)], remove: [(name: String, value: String)])? {
         guard let exe = WindowsPath.macURL(for: program.windowsPath, inPrefix: prefix.directory) else { return nil }
         let fix = unrealEngineSettings(for: program)
-        guard let project = fix?.project ?? UnrealEngineProject.name(forProgramAt: exe) else { return nil }
+        // With the fix off, what an earlier start wrote for it comes out again.
+        let unused = fix == nil ? realSteamAppID(for: program).flatMap { GameFixes.fixes(forSteamAppID: $0).unrealEngine } : nil
+        guard let project = fix?.project ?? unused?.project ?? UnrealEngineProject.name(forProgramAt: exe) else { return nil }
         let settings = prefix.metadata.settings
         var set = fix?.systemSettings ?? []
-        var remove: [(name: String, value: String)] = []
+        var remove = unused?.systemSettings ?? []
         let skip = (name: Self.unrealSetupVariable, value: "0")
         if settings.skipUnrealShaderSetup { set.append(skip) } else { remove.append(skip) }
         let threads = (name: Self.unrealCompileThreadsVariable, value: String(max(1, performanceCores)))

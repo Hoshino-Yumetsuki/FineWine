@@ -1598,3 +1598,11 @@
 "steam.err_runner_no_vm_bridge" = "“%@”在虚拟机中运行程序，而当前 FineWine 的所有运行时都缺少适用于虚拟机的 Steam 桥接。请更新 FineWine 后重试。";
 "config.unreal_engine_videos_title" = "Unreal Engine videos (experimental)";
 "config.unreal_engine_videos_desc" = "Offers Unreal Engine Electra the system-memory NV12 video path needed by some macOS games. Per prefix, off by default; turn it off to restore the normal decoder path.";
+
+"gamefix.tag_on" = "游戏修正：开";
+"gamefix.tag_off" = "游戏修正：关";
+"gamefix.tag_help" = "此前缀中有一款带已知修正的游戏。点按可查看 FineWine 做了什么。";
+"gamefix.panel_title" = "此游戏有已知修正";
+"gamefix.panel_on" = "FineWine 会自动应用，无需任何设置。";
+"gamefix.panel_off" = "修正已关闭：游戏启动时不会应用。";
+"gamefix.next_start" = "游戏正在运行：更改将在下次启动时生效。";

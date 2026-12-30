@@ -1584,3 +1584,11 @@
 "steam.err_runner_no_vm_bridge" = "يشغّل «%@» برامجه في آلة افتراضية، ولا تحتوي أي بيئة تشغيل في FineWine على جسر Steam للآلات الافتراضية (VM). حدّث FineWine ثم أعد المحاولة مرة أخرى.";
 "config.unreal_engine_videos_title" = "Unreal Engine videos (experimental)";
 "config.unreal_engine_videos_desc" = "Offers Unreal Engine Electra the system-memory NV12 video path needed by some macOS games. Per prefix, off by default; turn it off to restore the normal decoder path.";
+
+"gamefix.tag_on" = "إصلاحات اللعبة: مفعّلة";
+"gamefix.tag_off" = "إصلاحات اللعبة: متوقفة";
+"gamefix.tag_help" = "في هذه الحاوية لعبة لها إصلاحات معروفة. انقر لترى ما يفعله FineWine.";
+"gamefix.panel_title" = "لهذه اللعبة إصلاحات معروفة";
+"gamefix.panel_on" = "يطبّقها FineWine نيابةً عنك. لا حاجة إلى إعداد أي شيء.";
+"gamefix.panel_off" = "الإصلاحات متوقفة: تبدأ اللعبة من دونها.";
+"gamefix.next_start" = "اللعبة قيد التشغيل: يسري هذا من تشغيلها التالي.";

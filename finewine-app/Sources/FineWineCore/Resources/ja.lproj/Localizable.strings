@@ -1582,3 +1582,11 @@
 "steam.err_runner_no_vm_bridge" = "「%@」は仮想マシンで実行しますが、仮想マシン用 Steam ブリッジを備えた FineWine ランタイムがありません。FineWine を更新して再試行してください。";
 "config.unreal_engine_videos_title" = "Unreal Engine videos (experimental)";
 "config.unreal_engine_videos_desc" = "Offers Unreal Engine Electra the system-memory NV12 video path needed by some macOS games. Per prefix, off by default; turn it off to restore the normal decoder path.";
+
+"gamefix.tag_on" = "ゲームの修正：オン";
+"gamefix.tag_off" = "ゲームの修正：オフ";
+"gamefix.tag_help" = "このプレフィックスには既知の修正があるゲームが入っています。クリックすると FineWine が行うことを確認できます。";
+"gamefix.panel_title" = "このゲームには既知の修正があります";
+"gamefix.panel_on" = "FineWine が自動で適用します。設定は必要ありません。";
+"gamefix.panel_off" = "オフになっています。ゲームは修正なしで起動します。";
+"gamefix.next_start" = "ゲームは実行中です。次回の起動から反映されます。";

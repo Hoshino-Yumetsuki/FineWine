@@ -1597,3 +1597,11 @@
 "config.health_footnote" = "Copia un resumen en Markdown sin tu nombre de usuario con hardware, pantallas, runtime, estado del prefijo y errores detectados, listo para pegar en un issue de GitHub.";
 "config.unreal_engine_videos_title" = "Unreal Engine videos (experimental)";
 "config.unreal_engine_videos_desc" = "Offers Unreal Engine Electra the system-memory NV12 video path needed by some macOS games. Per prefix, off by default; turn it off to restore the normal decoder path.";
+
+"gamefix.tag_on" = "Arreglos: sí";
+"gamefix.tag_off" = "Arreglos: no";
+"gamefix.tag_help" = "Este prefijo tiene un juego con arreglos conocidos. Haz clic para ver qué hace FineWine.";
+"gamefix.panel_title" = "Este juego tiene arreglos conocidos";
+"gamefix.panel_on" = "FineWine los aplica por ti. No tienes que configurar nada.";
+"gamefix.panel_off" = "Están desactivados: el juego arranca sin ellos.";
+"gamefix.next_start" = "El juego está abierto: esto se aplica la próxima vez que arranque.";

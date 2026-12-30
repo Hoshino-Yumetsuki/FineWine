@@ -564,6 +564,13 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Turns the known fixes of the prefix's games on or off (the "Game fixes" tag).
+    func setGameFixes(_ on: Bool, in prefix: Prefix) {
+        guard busy[prefix.id] == nil else { return }
+        do { replace(try service.setGameFixes(on, in: self.prefix(prefix.id) ?? prefix)) }
+        catch { show(error, title: tr("dialog.err_settings_save")) }
+    }
+
     func rename(_ prefix: Prefix, to name: String) {
         do { replace(try service.prefixes.rename(prefix, to: name)); reload() }
         catch { show(error, title: tr("dialog.err_prefix_rename")) }

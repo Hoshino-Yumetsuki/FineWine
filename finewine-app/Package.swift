@@ -17,7 +17,9 @@ let package = Package(
             // Licenses (scripts/collect-licenses.py) is copied into the app by build-app.sh and
             // read from the source tree in tests, so SwiftPM leaves it alone.
             exclude: ["Licenses"],
-            resources: [.process("Resources")],
+            // The game fixes are compiled into the program: the built app does not ship
+            // SwiftPM's resource bundle, so a file in it could be missing.
+            resources: [.process("Resources"), .embedInCode("Launch/game-fixes.json")],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         .executableTarget(

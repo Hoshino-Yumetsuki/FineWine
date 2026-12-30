@@ -166,6 +166,18 @@ struct ConfigurationTab: View {
         .onChange(of: search) {
             if !categories.contains(category), let first = categories.first { category = first }
         }
+        // Applied elsewhere (or just now): take the stored settings as the new baseline. The "Game
+        // fixes" tag stores only its switch, so the changes not applied yet are kept then.
+        .onChange(of: prefix.metadata.settings) { old, new in
+            var onlySwitch = old
+            onlySwitch.gameFixes = new.gameFixes
+            if onlySwitch == new {
+                draft.gameFixes = new.gameFixes
+            } else {
+                draft = new
+                desktopEnabled = new.virtualDesktop != nil
+            }
+        }
         // The bar at the top scrolls away with the settings, and a change made further down
         // was easy to leave unapplied (a switch turned on, never stored). While something is
         // unapplied the same two buttons stay in reach in the corner.
@@ -810,11 +822,6 @@ struct ConfigurationTab: View {
                 }
             }
             }
-        }
-        .onChange(of: prefix.metadata.settings) { _, new in
-            // Applied elsewhere (or just now): take the stored settings as the new baseline.
-            draft = new
-            desktopEnabled = new.virtualDesktop != nil
         }
     }
 

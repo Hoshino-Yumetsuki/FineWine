@@ -1597,3 +1597,11 @@
 "config.health_collect_logs" = "Collect Logs…";
 "config.health_open_last_log" = "Show Last Log";
 "config.health_footnote" = "Copies a redacted Markdown summary (no user name) with hardware, displays, runtime, prefix health, and detected errors ready to paste into a GitHub issue.";
+
+"gamefix.tag_on" = "Game fixes: on";
+"gamefix.tag_off" = "Game fixes: off";
+"gamefix.tag_help" = "This prefix has a game with known fixes. Click to see what FineWine does.";
+"gamefix.panel_title" = "This game has known fixes";
+"gamefix.panel_on" = "FineWine applies them for you. There is nothing to set up.";
+"gamefix.panel_off" = "They are off: the game starts without them.";
+"gamefix.next_start" = "The game is running: this applies from its next start.";

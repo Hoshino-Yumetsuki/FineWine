@@ -485,7 +485,7 @@ switch back. See
 ## Profiles
 
 A profile is a set of prefix settings saved under a name. None are built in: what a particular
-game needs is not a profile's job but a game fix (`GameFixes.swift`), applied by itself in any
+game needs is not a profile's job but a game fix (`game-fixes.json`), applied by itself in any
 prefix while **Known fixes for games** (Configuration > Graphics) is on. For example, `Endfield.exe` gets `-force-d3d11` and keeps
 its prefix on MoltenVK. Defaults that suit games in general are FineWine's own: a new prefix is
 Windows 11 reporting build 26100 (24H2), with DXMT and the hypervisor flag hidden.

@@ -1598,3 +1598,11 @@
 "steam.err_runner_no_vm_bridge" = "「%@」在虛擬機器中執行程式，而 FineWine 的執行階段均缺少虛擬機器用的 Steam 橋接。請更新 FineWine 後再試。";
 "config.unreal_engine_videos_title" = "Unreal Engine videos (experimental)";
 "config.unreal_engine_videos_desc" = "Offers Unreal Engine Electra the system-memory NV12 video path needed by some macOS games. Per prefix, off by default; turn it off to restore the normal decoder path.";
+
+"gamefix.tag_on" = "遊戲修正：開";
+"gamefix.tag_off" = "遊戲修正：關";
+"gamefix.tag_help" = "此前綴中有一款帶已知修正的遊戲。按一下可查看 FineWine 做了什麼。";
+"gamefix.panel_title" = "此遊戲有已知修正";
+"gamefix.panel_on" = "FineWine 會自動套用，無需任何設定。";
+"gamefix.panel_off" = "修正已關閉：遊戲啟動時不會套用。";
+"gamefix.next_start" = "遊戲正在執行：變更將於下次啟動時生效。";
