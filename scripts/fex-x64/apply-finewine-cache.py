@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -IB
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Adapt FineWine FEX patch 0008 to a disposable Darwin FEX export, never a checkout."""
+"""Apply FineWine FEX 0008 and 0019 to a disposable Darwin FEX export, never a checkout."""
 
 import argparse
 import hashlib
@@ -13,13 +13,21 @@ from textwrap import indent
 
 
 REPO = Path(__file__).resolve().parents[2]
-PATCH_SHA = '49aa397d4f61aa96a728dd19eed9f6b8cef3db9500f5a5ff58e8357e86e3d9be'
+# Not 0004: EmitSuspendInterruptCheck only checks the suspend doorbell on
+# Wow64/Arm64ec. Darwin uses HostTypeEnum::Unknown and the runner has no gdbserver.
+# 0019 fixes the decoded length (including for SMC validation). Darwin still
+# computes the guest fetch fault address independently in FirstUnfetchable.
+PATCHES = {
+    '0008': '49aa397d4f61aa96a728dd19eed9f6b8cef3db9500f5a5ff58e8357e86e3d9be',
+    '0019': '180aa1a7044493afecd64f00dfea47ba19bb3337fd66309de06d6c0a86f4f3aa',
+}
 # Unmodified git archive of Zagrios/FEX ea5cd565957966dd12e8404cd955861b459e332f.
 INTERFACE = 'FEXCore/Source/Interface/'
 INPUTS = {
     INTERFACE + 'Config/Config.json.in': '79f3a4eceb353b52e1c7c5507a3258422ed103c2a1fd4b9c4038236a7da47d42',
     INTERFACE + 'Core/LookupCache.h': 'da0f8e451f89480df1f17f9f03b48dcd2d671e9c432aee222d02e8a72606153a',
     INTERFACE + 'Core/LookupCache.cpp': '2743960d6d2f45d9eb3514ccee45ffbf25c496f35102076af47a4d246a56e462',
+    INTERFACE + 'Core/Frontend.cpp': 'de4075ca2abf7e6481513612d17697f5de2e36c64be417e6e0206aa8eda26155',
 }
 
 
@@ -74,9 +82,9 @@ def adapt_invalidation(source, patched):
 ''' + source[end:]
 
 
-def adapt(files, patch):
+def adapt(files, number, patch):
     # The pinned unified diff has only context, additions and deletions. Match
-    # whole hunks once (no fuzz), with just two Darwin-specific exceptions.
+    # whole hunks once (no fuzz), with two Darwin-specific exceptions in 0008.
     for section in patch.split('--- a/')[1:]:
         header, *hunks = section.split('@@ -')
         name = header.splitlines()[0]
@@ -85,17 +93,17 @@ def adapt(files, patch):
             lines = hunk.splitlines(keepends=True)[1:]
             old = ''.join(line[1:] for line in lines if not line.startswith('+'))
             new = ''.join(line[1:] for line in lines if not line.startswith('-'))
-            if 'CompactCodePages.lower_bound(' in new:
+            if number == '0008' and 'CompactCodePages.lower_bound(' in new:
                 source = adapt_invalidation(source, new)
                 continue
-            if 'void RecordCompact(' in new:
+            if number == '0008' and 'void RecordCompact(' in new:
                 # Darwin uses unordered_dense, not the ordered map in 0008.
                 # Drop the old allocator's size estimates, keep RecordCompact unchanged.
                 old = old.replace('fextl::map<', 'fextl::robin_map<')
                 new = new.replace('fextl::map<', 'fextl::robin_map<')
                 new = new[:new.index('  // The hash set')] + new[new.index('  // Here a page'):]
             if source.count(old) != 1:
-                raise ValueError(f'expected one match for 0008 in {name}: {hunk.splitlines()[0]}')
+                raise ValueError(f'expected one match for {number} in {name}: {hunk.splitlines()[0]}')
             source = source.replace(old, new, 1)
         files[name] = source
 
@@ -104,12 +112,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('snapshot', type=Path, metavar='FEX_SNAPSHOT_PATH')
     root = snapshot_root(parser.parse_args().snapshot)
-    patches = list((REPO / 'patches/fex').glob('0008-*.patch'))
-    if len(patches) != 1:
-        raise ValueError('expected exactly one patches/fex/0008-*.patch')
-    patch = checked_text(patches[0], PATCH_SHA)
     files = {name: checked_text(root / name, digest) for name, digest in INPUTS.items()}
-    adapt(files, patch)
+    for number, digest in PATCHES.items():
+        patches = list((REPO / 'patches/fex').glob(f'{number}-*.patch'))
+        if len(patches) != 1:
+            raise ValueError(f'expected exactly one patches/fex/{number}-*.patch')
+        adapt(files, number, checked_text(patches[0], digest))
 
     # Finish all validation and staging before replacing any input. Keep the
     # originals until the last rename succeeds, including on an interrupted run.
@@ -130,7 +138,7 @@ def main():
                 if backup.exists():
                     backup.replace(target)
             raise
-    print('Applied FineWine 0008 to Darwin FEX (COMPACTBLOCKRECORDS defaults to off)')
+    print('Applied FineWine 0008 (COMPACTBLOCKRECORDS, core default off) and 0019 (partial decode length) to Darwin FEX')
 
 
 if __name__ == '__main__':
