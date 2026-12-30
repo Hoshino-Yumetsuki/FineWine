@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-2.1-or-later
-r"""Prepare the native macOS build inputs for build-display-drivers.sh and build-neptune.sh.
+r"""Prepare the native macOS build inputs for the Wine bridges, the cross-toolchain and Neptune.
 
 Default: offline, read-only check. --fetch fills missing paths only. The two
 Git commits are unsigned: verify their exact commit/tree IDs, not a branch.
@@ -60,7 +60,7 @@ class Tool(NamedTuple):
 SOURCES = (
     Source('voile/wine', 'https://github.com/Zagrios/voile-wine.git',
            '35c9bb332fc299335d6cb3d551096b831c48848d', 'adca2b2e03479faabceb88b36c3d2b6f8b6042ea',
-           ('include', 'dlls/wineobelisk.drv', 'dlls/nptunix')),
+           ('dlls/wineobelisk.drv', 'dlls/wineobeliskaudio.drv', 'dlls/nptunix')),
     Source('voile/neptune', 'https://github.com/Zagrios/neptune.git',
            '17da695fa814c14e78874fb47b1497ab1a9a43d1', '4f1ade0d822f68aafd3564c74c54d31dec7744a9',
            ('mesa',)),

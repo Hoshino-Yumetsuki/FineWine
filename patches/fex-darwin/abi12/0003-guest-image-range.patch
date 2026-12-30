@@ -1,0 +1,57 @@
+ntdll, server: keep random x64 EXE placement inside the FEX guest window
+
+LKD subtracts the native process reservation from the address window. Its
+upper bound isn't a power of two. Refine the existing probe using only
+non-replacing mappings, to Wine allocation granularity, as in the Voile
+loader. This keeps Wine's top-down reservations out of the host-only tail.
+
+Use the 8 GiB immediately above the end of Wine's randomized DLL pool for
+the server's randomized EXE range, not the top of a bare 47-bit process.
+Keep the original 64K alignment, interval width, randomization and the
+usual conflict handling. The fixed base of non-relocatable images is
+unchanged. Only for the x64 Darwin FEX build.
+
+Generated-by: LLM
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2627,6 +2627,23 @@
+         else if (errno == EEXIST) break;
+         addr >>= 1;
+     }
++    /* Offset mode leaves a non-power-of-two guest window. Refine the
++     * successful lower bound without replacing existing mappings. */
++    if (addr && addr < ((UINT_PTR)1 << 63))
++    {
++        UINT_PTR high = addr << 1;
++        while (high - addr > granularity_mask + 1)
++        {
++            UINT_PTR mid = (addr + (high - addr) / 2) & ~granularity_mask;
++            void *ret = mmap( (void *)mid, host_page_size, PROT_NONE,
++                              MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANON, -1, 0 );
++            BOOL usable = ret == MAP_FAILED ? errno == EEXIST : ret == (void *)mid;
++            if (ret != MAP_FAILED) munmap( ret, host_page_size );
++            if (usable) addr = mid;
++            else high = mid;
++        }
++        return (void *)addr;
++    }
+     return (void *)((addr << 1) - (granularity_mask + 1));
+ #else
+     if (__builtin_frame_address(0) < address_space_limit)
+diff --git a/server/mapping.c b/server/mapping.c
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -1308,8 +1308,9 @@
+
+     if (mapping->image.base >> 32)
+     {
+-        start = 0x7ff600000000;
+-        end   = 0x7ff800000000;
++        /* Above ranges64 (see init_memory), below LKD's guest ceiling. */
++        start = 0x700000000000;
++        end   = start + 0x200000000;
+         if (size >= end - start) return 0;
+         end -= size;
+     }

@@ -1,0 +1,256 @@
+Build the pinned Voile drivers against Wine 12's own driver interfaces.
+
+win32u takes the surface size in the callback table. mmdevapi loads the
+Unix library directly and no longer creates or passes a PE timer thread.
+Use its Unix thread helper and realign both dispatch tables. The release
+parameters are now just a 64-bit stream handle and an HRESULT in both ABIs.
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -435,9 +435,10 @@
+
+ static const struct window_surface_funcs obelisk_surface_funcs =
+ {
+-    obelisk_surface_set_clip,
+-    obelisk_surface_flush,
+-    obelisk_surface_destroy
++    .size = sizeof(struct window_surface),
++    .set_clip = obelisk_surface_set_clip,
++    .flush = obelisk_surface_flush,
++    .destroy = obelisk_surface_destroy
+ };
+
+ static BOOL OBELISK_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface )
+@@ -459,7 +460,7 @@
+     info->bmiHeader.biBitCount    = 32;
+     info->bmiHeader.biSizeImage   = width * height * 4;
+     info->bmiHeader.biCompression = BI_RGB;
+-    *surface = window_surface_create( sizeof(struct window_surface), &obelisk_surface_funcs, hwnd, surface_rect, info, 0 );
++    *surface = window_surface_create( &obelisk_surface_funcs, hwnd, surface_rect, info, 0 );
+     TRACE( "hwnd %p rect %s surface %p\n", hwnd, wine_dbgstr_rect( surface_rect ), *surface );
+     return TRUE;
+ }
+diff --git a/dlls/wineobeliskaudio.drv/Makefile.in b/dlls/wineobeliskaudio.drv/Makefile.in
+--- a/dlls/wineobeliskaudio.drv/Makefile.in
++++ b/dlls/wineobeliskaudio.drv/Makefile.in
+@@ -1,6 +1,4 @@
+-MODULE    = wineobeliskaudio.drv
+ UNIXLIB   = wineobeliskaudio.so
+-IMPORTS   = uuid ole32 user32 advapi32
+ UNIX_LIBS = $(PTHREAD_LIBS)
+
+ SOURCES = \
+diff --git a/dlls/wineobeliskaudio.drv/obeliskaudio.c b/dlls/wineobeliskaudio.drv/obeliskaudio.c
+--- a/dlls/wineobeliskaudio.drv/obeliskaudio.c
++++ b/dlls/wineobeliskaudio.drv/obeliskaudio.c
+@@ -66,6 +66,7 @@
+     UINT flags;
+     AUDCLNT_SHAREMODE share;
+     HANDLE event;
++    HANDLE timer_thread;
+
+     UINT32 stream_id;
+     struct wsd_audio_ring *ring;
+@@ -315,27 +316,6 @@
+     return STATUS_SUCCESS;
+ }
+
+-static NTSTATUS obelisk_process_attach(void *args)
+-{
+-#ifdef _WIN64
+-    if (NtCurrentTeb()->WowTebOffset)
+-    {
+-        SYSTEM_BASIC_INFORMATION info;
+-
+-        NtQuerySystemInformation(SystemEmulationBasicInformation, &info, sizeof(info), NULL);
+-        zero_bits = (ULONG_PTR)info.HighestUserAddress | 0x7fffffff;
+-    }
+-#endif
+-    return STATUS_SUCCESS;
+-}
+-
+-static NTSTATUS obelisk_main_loop(void *args)
+-{
+-    struct main_loop_params *params = args;
+-    NtSetEvent(params->event, NULL);
+-    return STATUS_SUCCESS;
+-}
+-
+ static NTSTATUS obelisk_get_endpoint_ids(void *args)
+ {
+     static const WCHAR speakers[] = {'S','p','e','a','k','e','r','s',' ','(','m','a','c','O','S',')',0};
+@@ -612,10 +592,15 @@
+     struct obelisk_stream *stream = handle_get_stream(params->stream);
+     SIZE_T size;
+
+-    if(params->timer_thread){
++    if(stream->timer_thread){
++        obelisk_lock(stream);
+         stream->please_quit = TRUE;
+-        NtWaitForSingleObject(params->timer_thread, FALSE, NULL);
+-        NtClose(params->timer_thread);
++        obelisk_unlock(stream);
++        if(NtWaitForSingleObject(stream->timer_thread, FALSE, NULL)){
++            params->result = E_FAIL;
++            return STATUS_SUCCESS;
++        }
++        NtClose(stream->timer_thread);
+     }
+
+     stream_command(stream, WSD_AUDIO_CLOSE);
+@@ -636,8 +621,11 @@
+     return STATUS_SUCCESS;
+ }
+
++static void obelisk_timer_loop(void *args);
++
+ static NTSTATUS obelisk_start(void *args)
+ {
++    static const WCHAR name[] = {'o','b','e','l','i','s','k','_','t','i','m','e','r',0};
+     struct start_params *params = args;
+     struct obelisk_stream *stream = handle_get_stream(params->stream);
+
+@@ -648,6 +636,13 @@
+
+     if(stream->playing)
+         return obelisk_unlock_result(stream, &params->result, AUDCLNT_E_NOT_STOPPED);
++
++    if(!stream->timer_thread){
++        HANDLE timer;
++        if(create_unix_thread(&timer, name, obelisk_timer_loop, stream))
++            return obelisk_unlock_result(stream, &params->result, E_FAIL);
++        stream->timer_thread = timer;
++    }
+
+     stream->playing = TRUE;
+     stream_command(stream, WSD_AUDIO_START);
+@@ -806,10 +801,9 @@
+     atomic_store_explicit((_Atomic UINT64 *)&stream->ring->read_frames, stream->ring_read, memory_order_release);
+ }
+
+-static NTSTATUS obelisk_timer_loop(void *args)
+-{
+-    struct timer_loop_params *params = args;
+-    struct obelisk_stream *stream = handle_get_stream(params->stream);
++static void obelisk_timer_loop(void *args)
++{
++    struct obelisk_stream *stream = args;
+     LARGE_INTEGER delay, now, next;
+     int adjust;
+
+@@ -844,8 +838,6 @@
+     }
+
+     obelisk_unlock(stream);
+-
+-    return STATUS_SUCCESS;
+ }
+
+ static NTSTATUS obelisk_get_render_buffer(void *args)
+@@ -1307,16 +1299,16 @@
+
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+-    obelisk_process_attach,
+-    obelisk_not_implemented,
+-    obelisk_main_loop,
++    [process_attach] = obelisk_not_implemented,
++    [process_detach] = obelisk_not_implemented,
++    [main_loop_start] = obelisk_not_implemented,
++    [main_loop_stop] = obelisk_not_implemented,
+     obelisk_get_endpoint_ids,
+     obelisk_create_stream,
+     obelisk_release_stream,
+     obelisk_start,
+     obelisk_stop,
+     obelisk_reset,
+-    obelisk_timer_loop,
+     obelisk_get_render_buffer,
+     obelisk_release_render_buffer,
+     obelisk_get_capture_buffer,
+@@ -1352,6 +1344,15 @@
+
+ typedef UINT PTR32;
+
++static NTSTATUS obelisk_wow64_process_attach(void *args)
++{
++    SYSTEM_BASIC_INFORMATION info;
++    NTSTATUS status = NtQuerySystemInformation(SystemEmulationBasicInformation, &info, sizeof(info), NULL);
++
++    if(!status) zero_bits = (ULONG_PTR)info.HighestUserAddress | 0x7fffffff;
++    return status;
++}
++
+ static NTSTATUS obelisk_wow64_test_connect(void *args)
+ {
+     struct
+@@ -1366,19 +1367,6 @@
+     obelisk_test_connect(&params);
+     params32->priority = params.priority;
+     return STATUS_SUCCESS;
+-}
+-
+-static NTSTATUS obelisk_wow64_main_loop(void *args)
+-{
+-    struct
+-    {
+-        PTR32 event;
+-    } *params32 = args;
+-    struct main_loop_params params =
+-    {
+-        .event = ULongToHandle(params32->event)
+-    };
+-    return obelisk_main_loop(&params);
+ }
+
+ static NTSTATUS obelisk_wow64_get_endpoint_ids(void *args)
+@@ -1436,24 +1424,6 @@
+         .stream = ULongToPtr(params32->stream)
+     };
+     obelisk_create_stream(&params);
+-    params32->result = params.result;
+-    return STATUS_SUCCESS;
+-}
+-
+-static NTSTATUS obelisk_wow64_release_stream(void *args)
+-{
+-    struct
+-    {
+-        stream_handle stream;
+-        PTR32 timer_thread;
+-        HRESULT result;
+-    } *params32 = args;
+-    struct release_stream_params params =
+-    {
+-        .stream = params32->stream,
+-        .timer_thread = ULongToHandle(params32->timer_thread)
+-    };
+-    obelisk_release_stream(&params);
+     params32->result = params.result;
+     return STATUS_SUCCESS;
+ }
+@@ -1872,16 +1842,16 @@
+
+ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+ {
+-    obelisk_process_attach,
+-    obelisk_not_implemented,
+-    obelisk_wow64_main_loop,
++    [process_attach] = obelisk_wow64_process_attach,
++    [process_detach] = obelisk_not_implemented,
++    [main_loop_start] = obelisk_not_implemented,
++    [main_loop_stop] = obelisk_not_implemented,
+     obelisk_wow64_get_endpoint_ids,
+     obelisk_wow64_create_stream,
+-    obelisk_wow64_release_stream,
++    obelisk_release_stream,
+     obelisk_start,
+     obelisk_stop,
+     obelisk_reset,
+-    obelisk_timer_loop,
+     obelisk_wow64_get_render_buffer,
+     obelisk_release_render_buffer,
+     obelisk_wow64_get_capture_buffer,

@@ -1,0 +1,87 @@
+#!/usr/bin/python3 -IB
+# SPDX-License-Identifier: LGPL-2.1-or-later
+"""Add the pinned Voile bridges to a disposable x86_64 Linux Wine 12 export.
+
+Run after git archive of WINE_COMMIT from finewine-sources.lock and any
+shared FineWine patches, before configure. A scratch git init is fine
+(no remotes or history). No checkout, fetch or build.
+"""
+
+import argparse
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import tempfile
+
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+PREP = runpy.run_path(str(HERE / 'prepare-display.py'))
+VOILE = next(p for p in PREP['SOURCES'] if p.path == 'voile/wine')
+git = PREP['git']  # offline, no replacements, hooks or lazy fetches
+DRIVERS = VOILE.inputs
+FILES = ('configure.ac', 'configure', 'loader/wine.inf.in', 'programs/explorer/desktop.c', 'dlls/mmdevapi/main.c')
+PATCHES = ('wine/0001-child-surfaces.patch', 'wine/0002-work-area.patch',
+           'bridge12/0001-register-drivers.patch', 'bridge12/0002-wine12-abi.patch')
+
+
+def adapt(src, repo):
+    # Some build scripts git init an export solely to isolate git apply.
+    for parent in (src, *src.parents):
+        if parent == ROOT and src.is_relative_to(ROOT / 'build'):
+            break
+        dot = parent / '.git'
+        if not os.path.lexists(dot):
+            continue
+        if (parent == src and dot.is_dir() and not dot.is_symlink() and
+                git(src, 'rev-parse', '--show-toplevel') == str(src) and
+                not git(src, 'remote') and not git(src, 'rev-list', '--all', '--max-count=1')):
+            continue
+        raise ValueError(f'refusing to modify a checkout: {parent}')
+    for name in ('Makefile', 'include/config.h', *DRIVERS):
+        if os.path.lexists(src / name):
+            raise ValueError(f'expected a fresh export, found {name}')
+    for name in (*FILES, 'VERSION', 'dlls/mmdevapi/unixlib.h'):
+        path = src / name
+        if not path.is_file() or path.resolve() != path:
+            raise ValueError(f'expected a regular source file without symlinks: {path}')
+    # The old and new audio tables have the same length but different slots.
+    if ((src / 'VERSION').read_text().strip() != 'Wine version 12.0-rc1' or
+            PREP['sha256'](src / 'dlls/mmdevapi/unixlib.h') !=
+            '0de9fde40d091d82afb74df6d01628b87044fc4e0976289af8872919cea2fc21'):
+        raise ValueError('expected the FineWine Wine 12.0-rc1 mmdevapi ABI')
+    if git(repo, 'rev-parse', '--verify', VOILE.commit + '^{tree}') != VOILE.tree:
+        raise ValueError(f'wrong Voile tree for {VOILE.commit}')
+
+    # Apply every hunk in private staging before touching any existing source.
+    with tempfile.TemporaryDirectory(prefix='.bridge12-', dir=src) as tmp:
+        stage = Path(tmp)
+        git(stage, 'init', '-q', '--template=')  # keep git apply out of the enclosing repo
+        for name in FILES:
+            (stage / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(src / name, stage / name)
+        archive = stage / 'drivers.tar'
+        git(repo, 'archive', '--format=tar', f'--output={archive}', VOILE.commit, *DRIVERS)
+        subprocess.run(['/usr/bin/bsdtar', '-xf', archive, '--no-same-owner', '--no-xattrs',
+                        '--no-mac-metadata', '-C', stage], check=True)
+        shutil.copyfile(HERE / 'finewine-surface.h', stage / 'dlls/wineobelisk.drv/finewine-surface.h')
+        for name in PATCHES:
+            git(stage, 'apply', '--whitespace=error', ROOT / 'patches/fex-darwin' / name)
+        for name in DRIVERS:
+            PREP['publish'](stage / name, src / name)
+        for name in FILES:
+            (stage / name).replace(src / name)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('snapshot', type=Path, help='unconfigured Wine 12 source export, modified in place')
+    parser.add_argument('--voile', type=Path, default=PREP['ROOT'] / VOILE.path, help='local voile/wine checkout')
+    args = parser.parse_args()
+    try:
+        adapt(args.snapshot.resolve(strict=True), args.voile.resolve(strict=True))
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+    print(f'Wine 12: added Obelisk display, audio and nptunix from {VOILE.commit}')

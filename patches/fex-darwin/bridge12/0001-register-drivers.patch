@@ -1,0 +1,175 @@
+Register the Obelisk and Neptune bridges in the Wine 12 x64 Linux build.
+
+Keep the generated configure script in sync without requiring Autoconf.
+Use Voile's driver order even before wineboot installs the AMD64 defaults.
+AddReg flag 2 preserves explicit choices, including disabled audio. The
+existing FakeDlls wildcard installs wineobelisk.drv and nptunix.dll.
+
+Generated-by: LLM
+
+diff --git a/configure.ac b/configure.ac
+--- a/configure.ac
++++ b/configure.ac
+@@ -1134,6 +1134,15 @@
+ enable_wineandroid_drv=${enable_wineandroid_drv:-no}
+ enable_winemac_drv=${enable_winemac_drv:-no}
+
++case $HOST_ARCH:$host_os in
++  x86_64:linux*) ;;
++  *)
++    enable_nptunix=no
++    enable_wineobelisk_drv=no
++    enable_wineobeliskaudio_drv=no
++    ;;
++esac
++
+ dnl **** External libraries ****
+
+ if test "x$with_system_dllpath" != "x" -a -n "$PE_ARCHS"
+@@ -1490,7 +1499,7 @@
+                  [linux/input.h not found, the Wayland driver won't be supported.],
+                  [enable_winewayland_drv])
+
+-if test "$enable_wineandroid_drv$enable_winemac_drv$enable_winewayland_drv" = "nonono"
++if test "$enable_wineandroid_drv$enable_winemac_drv$enable_winewayland_drv$enable_wineobelisk_drv" = "nononono"
+ then
+     WINE_ERROR_WITH(x,[test "x$X_LIBS" = "x"],
+ [X ${notice_platform}development files not found. Wine will be built
+@@ -1928,7 +1937,7 @@
+
+
+ dnl **** Check for any sound system ****
+-if test "x$enable_winealsa_drv$enable_winecoreaudio_drv$enable_winepulse_drv$enable_wineoss_drv$enable_wineandroid_drv" = xnonononono -a \
++if test "x$enable_winealsa_drv$enable_winecoreaudio_drv$enable_winepulse_drv$enable_wineoss_drv$enable_wineandroid_drv$enable_wineobeliskaudio_drv" = xnononononono -a \
+         "x$with_alsa$with_coreaudio$with_oss$with_pulse" != xnononono
+ then
+     WINE_WARNING([No sound system was found. Windows applications will be silent.])
+@@ -3003,6 +3012,7 @@
+ WINE_CONFIG_MAKEFILE(dlls/normaliz)
+ WINE_CONFIG_MAKEFILE(dlls/npmshtml)
+ WINE_CONFIG_MAKEFILE(dlls/npptools)
++WINE_CONFIG_MAKEFILE(dlls/nptunix)
+ WINE_CONFIG_MAKEFILE(dlls/nsi)
+ WINE_CONFIG_MAKEFILE(dlls/nsi/tests)
+ WINE_CONFIG_MAKEFILE(dlls/nsiproxy.sys)
+@@ -3347,6 +3357,8 @@
+ WINE_CONFIG_MAKEFILE(dlls/winehid.sys)
+ WINE_CONFIG_MAKEFILE(dlls/winemac.drv)
+ WINE_CONFIG_MAKEFILE(dlls/winemapi)
++WINE_CONFIG_MAKEFILE(dlls/wineobelisk.drv)
++WINE_CONFIG_MAKEFILE(dlls/wineobeliskaudio.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineoss.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineps.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineps16.drv16)
+diff --git a/configure b/configure
+--- a/configure
++++ b/configure
+@@ -1395,6 +1395,7 @@
+ enable_normaliz
+ enable_npmshtml
+ enable_npptools
++enable_nptunix
+ enable_nsi
+ enable_nsiproxy_sys
+ enable_ntdll
+@@ -1628,6 +1629,8 @@
+ enable_winehid_sys
+ enable_winemac_drv
+ enable_winemapi
++enable_wineobelisk_drv
++enable_wineobeliskaudio_drv
+ enable_wineoss_drv
+ enable_wineps_drv
+ enable_wineps16_drv16
+@@ -13122,6 +13125,15 @@
+ enable_wineandroid_drv=${enable_wineandroid_drv:-no}
+ enable_winemac_drv=${enable_winemac_drv:-no}
+
++case $HOST_ARCH:$host_os in
++  x86_64:linux*) ;;
++  *)
++    enable_nptunix=no
++    enable_wineobelisk_drv=no
++    enable_wineobeliskaudio_drv=no
++    ;;
++esac
++
+
+ if test "x$with_system_dllpath" != "x" -a -n "$PE_ARCHS"
+ then
+@@ -17004,7 +17016,7 @@
+ enable_winewayland_drv=${enable_winewayland_drv:-no}
+ fi
+
+-if test "$enable_wineandroid_drv$enable_winemac_drv$enable_winewayland_drv" = "nonono"
++if test "$enable_wineandroid_drv$enable_winemac_drv$enable_winewayland_drv$enable_wineobelisk_drv" = "nononono"
+ then
+     if test "x$X_LIBS" = "x"
+ then :
+@@ -19700,7 +19712,7 @@
+ fi
+
+
+-if test "x$enable_winealsa_drv$enable_winecoreaudio_drv$enable_winepulse_drv$enable_wineoss_drv$enable_wineandroid_drv" = xnonononono -a \
++if test "x$enable_winealsa_drv$enable_winecoreaudio_drv$enable_winepulse_drv$enable_wineoss_drv$enable_wineandroid_drv$enable_wineobeliskaudio_drv" = xnononononono -a \
+         "x$with_alsa$with_coreaudio$with_oss$with_pulse" != xnononono
+ then
+     as_fn_append wine_warnings "|No sound system was found. Windows applications will be silent."
+@@ -22653,6 +22665,7 @@
+ wine_fn_config_makefile dlls/normaliz enable_normaliz
+ wine_fn_config_makefile dlls/npmshtml enable_npmshtml
+ wine_fn_config_makefile dlls/npptools enable_npptools
++wine_fn_config_makefile dlls/nptunix enable_nptunix
+ wine_fn_config_makefile dlls/nsi enable_nsi
+ wine_fn_config_makefile dlls/nsi/tests enable_tests
+ wine_fn_config_makefile dlls/nsiproxy.sys enable_nsiproxy_sys
+@@ -22997,6 +23010,8 @@
+ wine_fn_config_makefile dlls/winehid.sys enable_winehid_sys
+ wine_fn_config_makefile dlls/winemac.drv enable_winemac_drv
+ wine_fn_config_makefile dlls/winemapi enable_winemapi
++wine_fn_config_makefile dlls/wineobelisk.drv enable_wineobelisk_drv
++wine_fn_config_makefile dlls/wineobeliskaudio.drv enable_wineobeliskaudio_drv
+ wine_fn_config_makefile dlls/wineoss.drv enable_wineoss_drv
+ wine_fn_config_makefile dlls/wineps.drv enable_wineps_drv
+ wine_fn_config_makefile dlls/wineps16.drv16 enable_wineps16_drv16
+diff --git a/programs/explorer/desktop.c b/programs/explorer/desktop.c
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -40,7 +40,7 @@
+ #define DESKTOP_CLASS_ATOM ((LPCWSTR)MAKEINTATOM(32769))
+ #define DESKTOP_ALL_ACCESS 0x01ff
+
+-static const WCHAR default_driver[] = L"mac,x11,wayland";
++static const WCHAR default_driver[] = L"obelisk,mac,x11,wayland";
+
+ static BOOL using_root = TRUE;
+
+diff --git a/dlls/mmdevapi/main.c b/dlls/mmdevapi/main.c
+--- a/dlls/mmdevapi/main.c
++++ b/dlls/mmdevapi/main.c
+@@ -120,7 +120,7 @@
+
+ static BOOL WINAPI init_driver(INIT_ONCE *once, void *param, void **context)
+ {
+-    static WCHAR default_list[] = L"pulse,alsa,oss,coreaudio";
++    static WCHAR default_list[] = L"obeliskaudio,pulse,alsa,oss,coreaudio";
+     DriverFuncs driver;
+     HKEY key;
+     WCHAR reg_list[256], *p, *next, *driver_list = default_list;
+diff --git a/loader/wine.inf.in b/loader/wine.inf.in
+--- a/loader/wine.inf.in
++++ b/loader/wine.inf.in
+@@ -96,8 +96,13 @@
+ WineFakeDlls=FakeDllsWin64
+ AddReg=\
+     CurrentVersionWow64.ntamd64,\
++    ObeliskDrivers,\
+     VCRuntime.ntamd64,\
+     VersionInfo
++
++[ObeliskDrivers]
++HKCU,Software\Wine\Drivers,"Graphics",2,"obelisk,mac,x11,wayland"
++HKCU,Software\Wine\Drivers,"Audio",2,"obeliskaudio,pulse,alsa,oss,coreaudio"
+
+ [DefaultInstall.ntarm64]
+ Needs=BaseInstall
