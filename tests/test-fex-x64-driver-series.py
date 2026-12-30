@@ -23,23 +23,23 @@ class DriverSeriesTests(unittest.TestCase):
 
     def test_shared_series(self):
         numbers = [int(p.name[:4]) for p in self.queue if p.parent == BUILD['RUNTIME']]
-        self.assertEqual([n for n in numbers if n >= 197], [n for n in range(197, 285) if n not in (205, 269, 282, 283)])
+        self.assertEqual([n for n in numbers if n >= 197], [n for n in range(197, 285) if n not in (205, 269, 282)])
         self.assertNotIn(150, numbers)
         self.assertEqual(set(self.patches), WDM['REBASE'] | {'0012'})
-        # No return-address override or placeholder memory-copy implementation.
-        self.assertFalse(any(p.name[:4] in ('0003', '0004') for p in self.queue))
+        # Include kernel-mode DriverInit return address, without placeholder MmCopyMemory.
+        self.assertTrue(any(p.name[:4] == '0003' for p in self.queue))
+        self.assertFalse(any(p.name[:4] == '0004' for p in self.queue))
         for p in self.queue:
             with self.subTest(patch=p.name):
                 self.assertEqual(WDM['required'](p), 'adapter' in BUILD['record'](p))
 
     def test_reanchor_preserves_original_changes(self):
-        for key in ('0204', '0208', '0215', '0226', '0228', '0246', '0247', '0262'):
+        for key in ('0204', '0208', '0226', '0228', '0246', '0247', '0262'):
             p = self.patches[key]
             with self.subTest(patch=p.name):
                 self.assertEqual(changes(WDM['adapt'](p)), changes(p.read_text()))
-        for key, token in [('0199', 'memtrace_event('), ('0211', 'call_driver_init(')]:
-            p = self.patches[key]
-            self.assertEqual(changes(WDM['adapt'](p)), [s for s in changes(p.read_text()) if token not in s])
+        p = self.patches['0199']
+        self.assertEqual(changes(WDM['adapt'](p)), [s for s in changes(p.read_text()) if 'memtrace_event(' not in s])
 
     def test_callbacks_are_not_optional(self):
         for key in ('0277', '0278', '0280'):
@@ -49,9 +49,14 @@ class DriverSeriesTests(unittest.TestCase):
         self.assertIn('else mask |= kind == THREAD_NOTIFY', WDM['adapt'](self.patches['0278']))
         self.assertIn('type != PsThreadType) return FALSE;', WDM['adapt'](self.patches['0280']))
         self.assertNotIn('SeCaptureSecurityDescriptor', WDM['adapt'](self.patches['0012']))
+        kernel = (ROOT / 'patches/runtime/0283-ntoskrnl-process-open-system-threads.patch').read_text()
+        self.assertIn('+NTSTATUS WINAPI ZwOpenProcess(', kernel)
+        self.assertIn('ObOpenObjectByPointer( process,', kernel)
+        self.assertIn('+__ASM_GLOBAL_FUNC( PsGetContextThread,', kernel)
+        self.assertIn('+    thread->process = PsInitialSystemProcess;', kernel)
 
     def test_ambiguous_or_missing_context_is_fatal(self):
-        original = self.patches['0211']
+        original = self.patches['0208']
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / 'runtime' / original.name
             dest.parent.mkdir()

@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: FineWine <finewine@localhost>
+Date: Thu, 31 Dec 2026 02:50:00 +0800
+Subject: [PATCH] ntoskrnl: Open processes and start system threads in the
+ kernel context.
+
+ZwOpenProcess opens the referenced process through ObOpenObjectByPointer,
+not the user-mode ntdll alias. A handle create then runs its pre/post
+callbacks on the requesting thread with the process object and requested
+access. PsCreateSystemThread(NULL, ...) associates the new KTHREAD with
+System (PID 4) before entering the driver routine. Retain the thread's real
+ID and explicit target-process thread creation.
+
+The AMD64 PsGetContextThread thunk supplies the stack layout expected by
+ACE-CORE. Wuthering Waves' ACE-CORE106010031 and ACE-CORE206010031 open
+SamSs with PROCESS_DUP_HANDLE from their system monitor thread once per
+second and require its matching Ob callback. With these changes both
+services stayed RUNNING for an 18-second direct launch, with paired
+callbacks and no Tace/Wace bugcheck. PsGetContextThread and ioctl 22c084
+return STATUS_SUCCESS.
+
+Do not modify the driver, suppress its bugcheck, or forge its pending
+callback count. Rebuild ntoskrnl.exe.
+
+Port the PsGetContextThread thunk from dw-proton dac7007ad0ab (shxrrydw).
+FineWine.
+---
+ dlls/ntoskrnl.exe/ntoskrnl.c       | 81 +++++++++++++++++++++++++++++++++++---
+ dlls/ntoskrnl.exe/ntoskrnl.exe.spec |  2 +-
+ 2 files changed, 77 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+index a571d83..94c0dbb 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -2073,6 +2073,7 @@ static DWORD WINAPI wine_ntoskrnl_main_loop( LPVOID arg )
+ 
+     /* Set the system process global before setting up the request thread trickery  */
+     PsInitialSystemProcess = IoGetCurrentProcess();
++    PsInitialSystemProcess->info.UniqueProcessId = 4;
+     request_thread = GetCurrentThreadId();
+ 
+     pnp_manager_start();
+@@ -4753,6 +4754,24 @@ PEPROCESS WINAPI IoGetCurrentProcess(void)
+ }
+ 
+ /***********************************************************************
++ *           ZwOpenProcess  (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI ZwOpenProcess( HANDLE *handle, ACCESS_MASK access,
++                               const OBJECT_ATTRIBUTES *attr, const CLIENT_ID *id )
++{
++    PEPROCESS process;
++    NTSTATUS status;
++
++    if (!handle || !id) return STATUS_INVALID_PARAMETER;
++    *handle = NULL;
++    if ((status = PsLookupProcessByProcessId( id->UniqueProcess, &process ))) return status;
++    status = ObOpenObjectByPointer( process, attr ? attr->Attributes : 0, NULL, access,
++                                    PsProcessType, KernelMode, handle );
++    ObDereferenceObject( process );
++    return status;
++}
++
++/***********************************************************************
+  *           PsLookupProcessByProcessId  (NTOSKRNL.EXE.@)
+  */
+ NTSTATUS WINAPI PsLookupProcessByProcessId( HANDLE processid, PEPROCESS *process )
+@@ -4955,6 +4955,6 @@ HANDLE WINAPI PsGetThreadProcessId( PETHREAD thread )
+  *           PsGetContextThread    (NTOSKRNL.@)
+  */
+-NTSTATUS WINAPI PsGetContextThread(PETHREAD thread, CONTEXT *context, KPROCESSOR_MODE mode)
++NTSTATUS WINAPI get_context_thread( PETHREAD thread, CONTEXT *context, KPROCESSOR_MODE mode )
+ {
+     NTSTATUS status;
+     HANDLE h;
+@@ -4976,6 +4976,26 @@ NTSTATUS WINAPI PsGetContextThread(PETHREAD thread, CONTEXT *context, KPROCESSOR
+     return status;
+ }
+ 
++/*********************************************************************
++ *           PsGetContextThread    (NTOSKRNL.@)
++ */
++#if defined(__x86_64__) && !defined(__arm64ec__)
++__ASM_GLOBAL_FUNC( PsGetContextThread,
++                   "subq $0x28,%rsp\n\t"
++                   __ASM_SEH(".seh_stackalloc 0x28\n\t")
++                   __ASM_SEH(".seh_endprologue\n\t")
++                   __ASM_CFI(".cfi_adjust_cfa_offset 0x28\n\t")
++                   "call " __ASM_NAME("get_context_thread") "\n\t"
++                   "addq $0x28,%rsp\n\t"
++                   __ASM_CFI(".cfi_adjust_cfa_offset -0x28\n\t")
++                   "ret" )
++#else
++NTSTATUS WINAPI PsGetContextThread( PETHREAD thread, CONTEXT *context, KPROCESSOR_MODE mode )
++{
++    return get_context_thread( thread, context, mode );
++}
++#endif
++
+ /***********************************************************************
+  *           KeInsertQueue   (NTOSKRNL.EXE.@)
+  */
+@@ -5932,6 +5984,25 @@ NTSTATUS WINAPI PsTerminateSystemThread( NTSTATUS ExitStatus )
+ }
+ 
+ 
++struct system_thread_start
++{
++    PKSTART_ROUTINE routine;
++    void *context;
++};
++
++static void system_thread_start( void *arg )
++{
++    struct system_thread_start *start = arg;
++    PKSTART_ROUTINE routine = start->routine;
++    void *context = start->context;
++    struct _KTHREAD *thread = KeGetCurrentThread();
++
++    thread->process = PsInitialSystemProcess;
++    thread->id.UniqueProcess = ULongToHandle( 4 );
++    ExFreePool( start );
++    routine( context );
++}
++
+ /***********************************************************************
+  *           PsCreateSystemThread   (NTOSKRNL.EXE.@)
+  */
+@@ -5940,10 +6011,21 @@ NTSTATUS WINAPI PsCreateSystemThread(PHANDLE ThreadHandle, ULONG DesiredAccess,
+ 			             HANDLE ProcessHandle, PCLIENT_ID ClientId,
+                                      PKSTART_ROUTINE StartRoutine, PVOID StartContext)
+ {
+-    if (!ProcessHandle) ProcessHandle = GetCurrentProcess();
+-    return RtlCreateUserThread(ProcessHandle, 0, FALSE, 0, 0,
+-                               0, StartRoutine, StartContext,
+-                               ThreadHandle, ClientId);
++    struct system_thread_start *start;
++    NTSTATUS status;
++
++    if (ProcessHandle)
++        return RtlCreateUserThread(ProcessHandle, 0, FALSE, 0, 0,
++                                   0, StartRoutine, StartContext,
++                                   ThreadHandle, ClientId);
++    if (!(start = ExAllocatePool( NonPagedPool, sizeof(*start) ))) return STATUS_NO_MEMORY;
++    start->routine = StartRoutine;
++    start->context = StartContext;
++    status = RtlCreateUserThread(GetCurrentProcess(), 0, FALSE, 0, 0,
++                                 0, system_thread_start, start,
++                                 ThreadHandle, ClientId);
++    if (status) ExFreePool( start );
++    return status;
+ }
+ 
+ /***********************************************************************
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+index 5e286b9..c37b715 100644
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -1485,7 +1485,7 @@
+ @ stdcall -private ZwOpenKeyEx(ptr long ptr long) NtOpenKeyEx
+ @ stdcall -private ZwOpenKeyTransacted(ptr long ptr long) NtOpenKeyTransacted
+ @ stdcall -private ZwOpenKeyTransactedEx(ptr long ptr long long) NtOpenKeyTransactedEx
+-@ stdcall -private ZwOpenProcess(ptr long ptr ptr) NtOpenProcess
++@ stdcall -private ZwOpenProcess(ptr long ptr ptr)
+ @ stdcall -private ZwOpenProcessToken(long long ptr) NtOpenProcessToken
+ @ stdcall -private ZwOpenProcessTokenEx(long long long ptr) NtOpenProcessTokenEx
+ @ stdcall ZwOpenSection(ptr long ptr) NtOpenSection
+-- 
+2.52.0

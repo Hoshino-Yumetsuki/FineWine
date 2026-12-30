@@ -49,7 +49,7 @@ directory. Details and authorship: [Licence and provenance](#licence-and-provena
 | `x64/stage2-dwproton` | 41 (`misc` 4, `em-backports` 17, `ace-core` 20) | same | same | Patcher, x64 |
 | `x64/moltenvk` | 7 + 1 SPIRV-Cross | MoltenVK v1.4.2 | `scripts/build-moltenvk.sh` | Patcher (x64 and ARM payloads) and FineWine |
 | `ARM` | 17 (`stage1-macos` 7, `stage2-dwproton/ace-core` 6, `misc` 4) + `winemac-shim/fwalpha.m` | Wine 11.21 | `scripts/build-wine-arm.sh apply` | Patcher, ARM; also the base of FineWine's runtime |
-| `runtime` | 271 | Wine 12.0-rc1, after `ARM` | `scripts/build-finewine-runtime.sh apply` | FineWine |
+| `runtime` | 271 (+1 FEX x64) | Wine 12.0-rc1, after `ARM` | `scripts/build-finewine-runtime.sh apply` | FineWine |
 | `fex` | 23 | FEX-2612 | `scripts/build-fex.sh` | FineWine |
 | `dxmt` | 25 + meson cross file | DXMT (`DXMT_COMMIT`) | `scripts/build-dxmt.sh` | FineWine |
 | `dxvk` | 3 | DXVK 1.10.3 from CrossOver's source archive | `scripts/build-dxvk.sh` | FineWine |
@@ -638,6 +638,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0280` | ntoskrnl, server: pair object callbacks with local kernel handle creation, not reference lookup | FineWine |
 | `0281` | ntdll, server: distinguish submitted path forms and collected device CREATE results on request | FineWine |
 | [`0282`](runtime/0282-winemac-share-screen-geometry.patch) | winemac and the native FEX presenter: use the same camera inset and full-screen frame | FineWine |
+| [`0283`](runtime/0283-ntoskrnl-process-open-system-threads.patch) | ntoskrnl: kernel process opens use Ob callbacks; system threads use System PID 4; AMD64 `PsGetContextThread` thunk (FEX x64) | FineWine, dw-proton `dac7007ad0ab` |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -1707,6 +1708,19 @@ input-method ones:
   pointer opens. Referencing an existing handle does not create one. Regenerate
   protocol 1011; rebuild wineserver, Unix ntdll and both ntoskrnl images.
   [Test and scope](../docs/project-information/65-driver-host-and-wdf.md#0280-object-handle-creation).
+- `0283-ntoskrnl-process-open-system-threads.patch`: the FEX x64 shared Wine
+  queue implements kernel `ZwOpenProcess` through `ObOpenObjectByPointer`, so
+  process handle-create callbacks run on the requesting thread. System threads
+  started with a NULL process handle enter their driver routine with the real
+  thread ID and System process identity (PID 4). It also supplies AMD64's
+  `PsGetContextThread` thunk. Both Wuthering Waves ACE-CORE services remained RUNNING
+  for an 18-second direct launch with repeated monitor callbacks and no Tace
+  or Wace bugcheck. `tests/runtime/driver-object-notify.c` was compiled with Wine's
+  x64 DDK and run in a disposable FEX prefix: the System thread opened the real host
+  process with `PROCESS_DUP_HANDLE`, and the paired callbacks verified System PID 4,
+  the System EPROCESS, the requesting KTHREAD, object type, access and call context.
+  This patch is selected by `scripts/fex-x64/driver-series.py`, not the unverified
+  native runtime queue; no server ABI changes.
 - `0281-ntdll-device-path-diagnostics.patch`: optional `trace+driverpath`
   reports bounded spelling classes and the delegated open result without
   names or handle values. `FINEWINE_DEVICE_OPEN=1` now distinguishes `claim`

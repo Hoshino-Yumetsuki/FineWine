@@ -13,16 +13,16 @@ from pathlib import Path
 # runtime queue. 0010 and the selected parts of 0012 are intermediate inputs,
 # not providers: the series below must replace them before configuration.
 BASE = {
-    'ARM/stage2-dwproton/ace-core': ('0005', '0006', '0015', '0017'),
+    'ARM/stage2-dwproton/ace-core': ('0003', '0005', '0006', '0015', '0017'),
     'ARM/stage1-macos': ('0010', '0011', '0012', '0014'),
 }
 # This block has a common server ABI. Exclude the Mach transport and the
 # WoW64-only redirection changes. Application patches in the same interval
 # are selected by the application profile, not a second time here.
 SERIES = tuple(f'{n:04}' for n in range(197, 285) if n not in (
-    205, 222, 223, 234, 236, 240, 241, 251, 256, 268, 269, 274, 275, 276, 282, 283))
+    205, 222, 223, 234, 236, 240, 241, 251, 256, 268, 269, 274, 275, 276, 282))
 EXCLUDE = {'0198': 'dlls/ntdll/unix/server.c', '0199': 'dlls/wow64/virtual.c'}
-REBASE = {'0199', '0204', '0208', '0211', '0215', '0226', '0228', '0246', '0247', '0262', '0277', '0278', '0280'}
+REBASE = {'0199', '0204', '0208', '0226', '0228', '0246', '0247', '0262', '0277', '0278', '0280', '0283'}
 
 
 def required(path):
@@ -73,13 +73,6 @@ def adapt(path: Path):
         # hidclass has no platform-specific XInput interface here.
         replace('             if (pdo->is_xinput) IoSetDeviceInterfaceState( &pdo->xinput_link_name, FALSE );',
                 '             if (pdo->is_keyboard) IoSetDeviceInterfaceState( &pdo->keyboard_link_name, FALSE );')
-    elif number in ('0211', '0215'):
-        # Only the normal direct DriverInit call exists on this target.
-        omit(' #if defined(__x86_64__) && !defined(__arm64ec__)\n', ' #else\n')
-        replace(' #else\n', '')
-        replace(' #endif\n+        TlsSetValue( driver_tls, prev );' if number == '0211' else
-                ' #endif\n         TlsSetValue( driver_tls, prev );',
-                ('+' if number == '0211' else ' ') + '        TlsSetValue( driver_tls, prev );')
     elif number in ('0226', '0246'):
         replace(' #if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)',
                 ' #if defined(__i386__) || defined(__x86_64__)')
@@ -108,8 +101,16 @@ def adapt(path: Path):
 
 def verify(src):
     kernel = (src / 'dlls/ntoskrnl.exe/ntoskrnl.c').read_text()
+    instr = (src / 'dlls/ntoskrnl.exe/instr.c').read_text()
+    spec = (src / 'dlls/ntoskrnl.exe/ntoskrnl.exe.spec').read_text()
     loader = (src / 'dlls/wdfldr.sys/main.c').read_text()
-    if ('driver_object->DriverInit( driver_object, keyname )' not in kernel or
-            any(s in kernel for s in ('call_driver_init(', 'ace_callbacks_enabled(', 'SeCaptureSecurityDescriptor(void)')) or
+    if ('call_driver_init( driver_object, keyname, driver_object->DriverInit )' not in kernel or
+            '0xFFFF800000000000' not in kernel or
+            'driver_object->DriverInit( driver_object, keyname )' not in kernel or
+            'context->Rip &= 0x00007FFFFFFFFFFF' not in instr or
+            any(s not in kernel for s in ('NTSTATUS WINAPI ZwOpenProcess(', '__ASM_GLOBAL_FUNC( PsGetContextThread,',
+                                          'thread->process = PsInitialSystemProcess;')) or
+            '@ stdcall -private ZwOpenProcess(ptr long ptr ptr)\n' not in spec or
+            any(s in kernel for s in ('ace_callbacks_enabled(', 'SeCaptureSecurityDescriptor(void)')) or
             '__wine_wdf_bind(' not in loader or 'wdf_function_stub' in loader):
         raise ValueError('incomplete WDM/WDF patch application or unexpected driver policy')

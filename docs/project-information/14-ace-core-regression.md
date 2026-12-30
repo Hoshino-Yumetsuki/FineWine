@@ -653,6 +653,12 @@ is the realistic path. The tracer was reverted.
 
 ### 13.9 Runtime `"Tace"` is a timed notify-routine handshake `[NEW 2026-10-15]`
 
+> **Superseded conclusion (2026-12-31, runtime patch 0283).** The earlier experiments only
+> ruled out their generic callback deliveries. Wuthering Waves' ACE-CORE system monitor thread
+> needs its own SamSs process open with `PROCESS_DUP_HANDLE` to produce a matching Ob pre/post
+> callback with the requesting thread, System PID 4 and requested/granted access intact. Section
+> 15 records the verified fix. The earlier "not callback-driven" conclusion is not valid.
+
 Once the `"Wace"`/`DriverEntry` wall (§13.1) and the MDL/section‑view wall (§13.3) are past, the
 `ACE-CORE*.sys` drivers **load successfully and the game is playable** — but they still raise
 `KeBugCheckEx 0x65636154` from a background thread a moment later. A runtime log from the
@@ -862,8 +868,9 @@ Hardware result (launcher, `+ntoskrnl`, protocol v1811):
 - **`BBD0`/`BC10` are still never `KeSetEvent`-ed, and `KeBugCheckEx 65636154` still fires** for
   both drivers. The only driver-global events ever set are `A8D8`/`B968` (the already-signaled pair).
 
-**Conclusion:** the `Tace` watchdog is **not** an Ob/handle-operation watchdog — in-process *or*
-cross-process. With this, every delivered Wine-side event mechanism has been exhausted:
+**Historical conclusion (superseded by §15):** these specific Ob deliveries did not satisfy the
+watchdog. They did not exercise ACE's own System-thread `ZwOpenProcess` with the required identity
+and callback fields. With this, the then-implemented Wine-side event mechanisms had been exhausted:
 
 | Mechanism | Delivered? | Signals `BBD0`/`BC10`? |
 |---|---|---|
@@ -899,8 +906,8 @@ Hardware result (launcher, `+ntoskrnl`, v1812):
   `FLTMGR.SYS`, …) via the replay.
 - **`BBD0`/`BC10` are still never set, and `KeBugCheckEx 65636154` still fires.**
 
-**Conclusion — the callback hypothesis is closed.** Every Wine-deliverable kernel callback family
-now fires on hardware, and none signals the watchdog:
+**Historical conclusion (superseded by §15):** every generic Wine-deliverable callback family
+then implemented fired on hardware, but none satisfied the watchdog:
 
 | Mechanism | Delivered? | Signals `BBD0`/`BC10`? |
 |---|---|---|
@@ -911,11 +918,8 @@ now fires on hardware, and none signals the watchdog:
 | User-mode **load-image** notify + replay (`0019`) | ✅ (~2,960) | ❌ |
 | `KeSetTimer`/DPC, `ExNotifyCallback` | ACE never calls them | ❌ |
 
-`Tace` is therefore **not callback-driven** — it is an internal, almost certainly
-VMProtect-virtualized, timing/consistency watchdog inside `ACE-CORE*.sys` that cannot be satisfied
-by delivering kernel events to it. It remains **cosmetic**: the kernel component is non-functional
-but the user-mode ACE path keeps the game fully playable. `0019` is kept as a correctness feature
-(`PsSetLoadImageNotifyRoutineEx` now behaves like Windows for registered drivers), not a fix.
+This did not justify ruling out callbacks altogether: the local process-open and System-thread
+identity requirements were not yet implemented. `0019` remains a correctness feature, not a fix.
 
 > **Later finding (`0020`, issue #132, static analysis only).** The ~18k `0018` deliveries were
 > very likely not 18k real handle opens. `dispatch_ob` in ntoskrnl opens the process or thread a
@@ -940,3 +944,35 @@ upstream's behaviour back. The app writes it from the prefix setting "Anti-cheat
 game whose drivers register no callbacks, so "automatic" means on. Once a game is known to need it
 off, a GameFix can turn it off for that game. Not yet tested with any game: Silver Palace's
 first crash (2026-12-16) was in the game's own x64 code under FEX, not in a driver.
+
+## 15. Wuthering Waves ACE-CORE: local process opens and System identity (2026-12-31, runtime patch 0283)
+
+The two drivers are `ACE-CORE106010031.sys` and `ACE-CORE206010031.sys`. Both previously called
+`KeBugCheckEx(0x65636154)` about one second after `DriverEntry`. The FEX x64 shared Wine queue
+now includes `0283`:
+
+- Kernel `ZwOpenProcess` uses `PsLookupProcessByProcessId`, `ObOpenObjectByPointer` and
+  `ObDereferenceObject`, rather than the ntdll `NtOpenProcess` alias. The kernel pointer open
+  therefore runs the real local handle-create pre/post callbacks with the actual open result.
+- `PsCreateSystemThread(NULL, ...)` enters the driver routine through a short trampoline that
+  associates the new `KTHREAD` with `PsInitialSystemProcess` and System PID 4. The thread retains
+  its real thread ID. An explicit `ProcessHandle` still uses the existing target-process path.
+- The AMD64 `PsGetContextThread` thunk supplies the expected stack layout; both drivers' ioctl
+  `0x22c084` returns `STATUS_SUCCESS`.
+
+Direct-launch verification lasted 18 seconds: both drivers returned `STATUS_SUCCESS` from
+`DriverEntry`, reported `RUNNING`, and received repeated paired monitor callbacks. Neither
+`Tace` nor `Wace` occurred. No driver binary, bugcheck handler or pending count was modified.
+The official launcher then loaded `Wuthering Waves.exe` and the real
+`Client-Win64-Shipping.exe`, with no bugcheck before both ACE hosts encountered the separate
+unimplemented `ExQueueWorkItem` export and exited. That missing interface is deferred to the
+user; `0283` does not claim that the full game path is complete. The patch is currently limited
+to the FEX x64 queue, not the unverified native runtime queue.
+
+The extended `driver-object-notify.c` regression ran in a disposable FEX x64 prefix. Its System
+thread used the private `ZwOpenProcess` export to open the actual driver-host process with
+`PROCESS_DUP_HANDLE`. Both callbacks verified PID 4, `PsInitialSystemProcess`, the requesting
+System KTHREAD, the process object type and the requested/granted access. The pre/post
+`CallContext` paired, the thread was joined before unregistering, and no callback remained on the
+post-unregister open. The test also compiles against the MinGW DDK, whose current-thread inline
+reads the host TLS slot; that variant must resolve `PsGetCurrentThread` through the kernel export.
