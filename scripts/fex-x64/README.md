@@ -213,3 +213,28 @@ model; a passing run requires actual SM6.0 texture, null, constant and
 new visible frames after a move, followed by detach before host destruction.
 Display changes the same disposable prefix repeatedly and compares the actual
 Windows mode, work area, DPI and refresh rate with Cocoa's primary screen.
+
+
+### Cross-host driver and KMDF tests
+
+Pass `--driver-fixtures` to `build.py` to keep the AMD64 test binaries in
+`$RT/driver-fixtures/notify`. For KMDF, set `WDF_SRC` to a local checkout at
+`KMDF_WDF_COMMIT` from `finewine-sources.lock` and pass the two provider flags
+above. The build additionally produces `$RT/driver-fixtures/kmdf` against the
+same Wine object tree. These folders are **not** mounted or installed on a
+normal launch. Do not copy them to a game prefix.
+
+```sh
+# Omit the --kmdf line when testing only notifications.
+python3 -IB tests/runtime/fex-x64-drivers.py "$RT" \
+    --notify "$RT/driver-fixtures/notify" \
+    --kmdf "$RT/driver-fixtures/kmdf" \
+    --work "$(mktemp -d)/drivers"
+```
+
+Use a work directory on the same APFS volume as `$RT`. Each case gets a
+private runtime clone, HOME, UUID and C:-only prefix. The notification tests
+check process and thread lifetimes across two driver hosts, reentrancy, and
+image loads/removal. The KMDF tests verify an installed provider by digest,
+1.33 binding/unbinding, and 1.15 memory, timer, send, timeout and cancellation.
+The harness checks both Windows results and actual callback/module evidence.

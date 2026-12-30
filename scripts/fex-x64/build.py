@@ -104,12 +104,15 @@ def build_plan(output):
     shutil.copy(path, output)
 
 
-def build_wine(work, output):
+def build_wine(work, output, driver_fixtures=False):
     # No Wine binaries in the dependency archive. Rebuild server, loader,
     # Windows DLLs, Unix modules and drivers together from one source export.
     run(HERE / 'compile-wine.sh', '--source', work / 'src', '--runtime', output,
-        '--dev', work / 'dev', '--output', work / 'wine')
+        '--dev', work / 'dev', '--output', work / 'wine', *(['--driver-fixtures'] if driver_fixtures else []))
     (work / 'wine/opt').rename(output / 'opt')
+    if driver_fixtures:
+        # Not a probe mount. Only the isolated test harness stages these files.
+        (work / 'wine/driver-fixtures').rename(output / 'driver-fixtures')
     licenses = output / 'licenses/wine'
     licenses.mkdir()
     for name in ('LICENSE', 'COPYING.LIB', 'AUTHORS', 'finewine-source.json'):
@@ -175,7 +178,7 @@ def package(args):
             run(*deps, '--output', output)
             source.result()
             headers.result()
-            build_wine(work, output)
+            build_wine(work, output, args.driver_fixtures)
             if args.kmdf_provider:
                 stage_kmdf(output, args.kmdf_provider, args.kmdf_sha256)
             for task in (host, windows, aliases, neptune, plan):
@@ -211,11 +214,16 @@ def main():
     parser.add_argument('--d3d12', action='store_true', help='build experimental D3D12 on native DXMT (implies --build-dxmt)')
     parser.add_argument('--wine-source', type=Path, help='FineWine Wine checkout; read only',
                         default=os.getenv('WINE_SRC_DIR') or REPO / 'build/finewine-runtime-src')
+    parser.add_argument('--driver-fixtures', action='store_true',
+                        help='retain the self-built AMD64 notification tests and, with WDF_SRC, KMDF tests')
     parser.add_argument('--kmdf-provider', type=Path, help='trusted local AMD64 build of Wdf01000.sys')
     parser.add_argument('--kmdf-sha256', help='required digest of that local KMDF build')
     args = parser.parse_args()
     if bool(args.kmdf_provider) != bool(args.kmdf_sha256):
         parser.error('pass --kmdf-provider and --kmdf-sha256 together')
+    if (args.driver_fixtures and os.getenv('WDF_SRC') and
+            args.output.resolve().is_relative_to(Path(os.environ['WDF_SRC']).resolve())):
+        parser.error('choose an output outside WDF_SRC')
     if args.cache.resolve().is_relative_to(args.output.resolve()):
         parser.error('keep the package cache outside the output directory')
     try:

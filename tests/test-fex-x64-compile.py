@@ -40,6 +40,17 @@ def install_tree(stage):
     return prefix
 
 
+def mock_configure(cmd, cwd):
+    if cmd[0] != '../src/configure':
+        return
+    if cwd.name == 'host':
+        put(cwd / 'include/config.h', b'#define SONAME_LIBFREETYPE "libfreetype.6.dylib"\n')
+    else:
+        put(cwd / 'include/config.h', b'#define SONAME_LIBFREETYPE "libfreetype.so.6"\n'
+                                      b'#define SONAME_LIBGNUTLS "libgnutls.so.30"\n')
+        put(cwd / 'config.log', b'ac_cv_func_gst_pad_new=yes\n')
+
+
 class CompileWine(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix='wine cross test ')
@@ -70,7 +81,7 @@ class CompileWine(unittest.TestCase):
         self.ft.mkdir()
         self.env = dict(os.environ, LLVM_MINGW=str(self.llvm), BISON_ROOT=str(self.bison.parent.parent),
                         ZIG=str(self.zig), HOST_FREETYPE=str(self.ft))
-        with patch.dict(os.environ, self.env):
+        with patch.dict(os.environ, self.env, WDF_SRC='ignored without --driver-fixtures'):
             self.args = WINE['arguments'](self.argv)
         self.assertEqual((self.args.llvm, self.args.bison, self.args.zig, self.args.freetype),
                          (self.llvm, self.bison, self.zig, self.ft))
@@ -129,17 +140,12 @@ class CompileWine(unittest.TestCase):
         def record(cmd, *, cwd, env, check):
             self.assertTrue(check)
             calls.append((cmd, cwd.name, env.copy()))
-            if cmd[0] == '../src/configure':
-                if cwd.name == 'host':
-                    put(cwd / 'include/config.h', b'#define SONAME_LIBFREETYPE "libfreetype.6.dylib"\n')
-                else:
-                    put(cwd / 'include/config.h', b'#define SONAME_LIBFREETYPE "libfreetype.so.6"\n'
-                                                  b'#define SONAME_LIBGNUTLS "libgnutls.so.30"\n')
-                    put(cwd / 'config.log', b'ac_cv_func_gst_pad_new=yes\n')
+            mock_configure(cmd, cwd)
 
         native = Mock()
         with patch.dict(os.environ, CC='bad', MAKEFLAGS='-j99', WINEPREFIX='/not/a/build', ZIG_LIB_DIR='bad'), \
              patch.dict(WINE['PREP'], native=native), patch.object(subprocess, 'run', side_effect=record):
+            self.assertIsNone(self.args.wdf_src)
             WINE['compile_wine'](self.work, self.args)
         self.assertEqual([cwd for _, cwd, _ in calls], ['host', 'host', 'linux', 'linux', 'linux'])
         host, tools, linux, build, install = [cmd for cmd, _, _ in calls]
@@ -158,8 +164,101 @@ class CompileWine(unittest.TestCase):
         self.assertEqual(build, ['/usr/bin/make', '-j3', 'all'])
         self.assertEqual(install, ['/usr/bin/make', '-j3', 'install-lib', 'DESTDIR=../stage'])
         for _, _, env in calls:
-            self.assertFalse(set(env) & {'CC', 'MAKEFLAGS', 'WINEPREFIX', 'ZIG_LIB_DIR'})
+            self.assertFalse(set(env) & {'CC', 'MAKEFLAGS', 'WINEPREFIX', 'ZIG_LIB_DIR', 'WDF_SRC'})
             self.assertEqual(env['HOME'], str(self.work / 'home'))
+
+    def fixture_build(self, wdf='', fail=None):
+        calls = []
+        pin = next(line.split('=')[1] for line in (HERE.parent / 'finewine-sources.lock').read_text().splitlines()
+                   if line.startswith('KMDF_WDF_COMMIT='))
+
+        def record(cmd, *, cwd, env, check):
+            self.assertTrue(check)
+            calls.append((cmd, cwd, env.copy()))
+            mock_configure(cmd, cwd)
+            if 'install-lib' in cmd:
+                install_tree(cwd.parent / 'stage')
+            if fail in (Path(cmd[0]).name, cmd[-1]):
+                raise subprocess.CalledProcessError(1, cmd)
+            if cmd[0] in (HERE / 'runtime/fex-x64-notify-build.sh', HERE / 'runtime/fex-x64-kmdf-build.sh'):
+                self.assertEqual((cmd[1] / 'VERSION').read_bytes(), (self.source / 'VERSION').read_bytes())
+                put(cmd[3] / 'fixture.exe', PE)
+
+        with patch.dict(os.environ, self.env, WDF_SRC=wdf, MAKEFLAGS='-j99', clear=True), \
+             patch.dict(WINE['PREP'], native=Mock(), git=Mock(return_value=pin), publish=Path.rename), \
+             patch.dict(WINE['run'].__globals__, tools=Mock()), patch.object(subprocess, 'run', side_effect=record):
+            WINE['run'](WINE['arguments']([*self.argv, '--driver-fixtures']))
+        return calls
+
+    def test_notify_only_without_wdf(self):
+        calls = self.fixture_build()
+        self.assertEqual(len(calls), 6)
+        self.assertIn('install-lib', calls[-2][0])
+        cmd, work, env = calls[-1]
+        self.assertEqual(cmd, [HERE / 'runtime/fex-x64-notify-build.sh', work / 'src', work / 'linux',
+                               work / 'stage/driver-fixtures/notify'])
+        self.assertEqual(env['LLVM_MINGW'], str(self.llvm))
+        self.assertNotIn('WDF_SRC', env)
+        self.assertFalse(work.exists())
+        fixtures = self.output / 'driver-fixtures'
+        self.assertEqual([p.name for p in fixtures.iterdir()], ['notify'])
+        self.assertEqual((fixtures / 'notify/fixture.exe').read_bytes(), PE)
+        self.assertFalse(list((self.output / 'opt').rglob('fixture.exe')))
+
+    def test_kmdf_uses_same_private_wine_objects_and_scoped_environment(self):
+        wdf = self.root / 'WDF checkout'
+        put(wdf / '.git/HEAD', b'unchanged')
+        calls = self.fixture_build(os.path.relpath(wdf))
+        self.assertEqual(len(calls), 8)
+        notify, work, env = calls[-3]
+        make, cwd, make_env = calls[-2]
+        kmdf, _, kmdf_env = calls[-1]
+        self.assertEqual(notify[0], HERE / 'runtime/fex-x64-notify-build.sh')
+        self.assertEqual(make, [*WINE['MAKE'], 'dlls/wdfldr.sys/x86_64-windows/libwdfldr.a'])
+        self.assertEqual(cwd, work / 'linux')
+        self.assertEqual(kmdf, [HERE / 'runtime/fex-x64-kmdf-build.sh', work / 'src', cwd,
+                                work / 'stage/driver-fixtures/kmdf'])
+        self.assertEqual(kmdf[1:3], notify[1:3])
+        self.assertTrue(all('WDF_SRC' not in e and 'MAKEFLAGS' not in e for _, _, e in calls[:-1]))
+        self.assertEqual(make_env, env)
+        self.assertEqual(kmdf_env, dict(env, WDF_SRC=str(wdf)))
+        self.assertEqual(kmdf_env['LLVM_MINGW'], str(self.llvm))
+        self.assertEqual((wdf / '.git/HEAD').read_bytes(), b'unchanged')
+        self.assertEqual({p.relative_to(self.output).as_posix() for p in self.output.rglob('fixture.exe')},
+                         {'driver-fixtures/notify/fixture.exe', 'driver-fixtures/kmdf/fixture.exe'})
+        self.assertFalse(work.exists())
+
+    def test_reject_bad_wdf_before_compilation(self):
+        wdf = self.root / 'wdf'
+        put(wdf / '.git/HEAD')
+        link = self.root / 'redirected'
+        link.symlink_to(wdf, target_is_directory=True)
+        bad_git = self.root / 'linked git'
+        bad_git.mkdir()
+        (bad_git / '.git').symlink_to(wdf / '.git', target_is_directory=True)
+        self.args.driver_fixtures = True
+        git = Mock(return_value='0' * 40)
+        with patch.dict(WINE['PREP'], git=git), patch.object(subprocess, 'run') as run:
+            for path in (self.root / 'missing', self.bison, self.ft, link, bad_git, wdf):
+                self.args.wdf_src = path
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'WDF_SRC'):
+                    WINE['run'](self.args)
+            self.args.wdf_src = wdf
+            self.args.output = wdf / 'absent' / 'new'
+            with self.assertRaisesRegex(ValueError, 'output inside input'):
+                WINE['run'](self.args)
+            git.assert_called_once_with(wdf, 'rev-parse', '--verify', 'HEAD')
+            run.assert_not_called()
+        self.assertFalse(self.args.output.parent.exists())
+
+    def test_fixture_failure_does_not_publish_wine_or_partial_fixtures(self):
+        wdf = self.root / 'wdf'
+        put(wdf / '.git/HEAD')
+        for step in ('fex-x64-notify-build.sh', 'dlls/wdfldr.sys/x86_64-windows/libwdfldr.a', 'fex-x64-kmdf-build.sh'):
+            with self.subTest(step=step), self.assertRaises(subprocess.CalledProcessError):
+                self.fixture_build(str(wdf), fail=step)
+            self.assertFalse(self.output.exists())
+            self.assertFalse(list(self.root.glob('.compile-wine-*')))
 
     def test_missing_host_freetype_stops_before_make(self):
         def configure(cmd, *, cwd, **kwargs):

@@ -19,6 +19,8 @@ import tempfile
 
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+TESTS = REPO / 'tests/runtime'
 BUILD = runpy.run_path(str(HERE.parent / 'build-components.py'))
 PREP = BUILD['PREP']
 IMAGES = runpy.run_path(str(HERE.parent / 'verify-images.py'))
@@ -41,7 +43,12 @@ def arguments(argv):
     parser.add_argument('--runtime', type=Path, required=True, help='prepared runtime containing sysroot/usr/lib')
     parser.add_argument('--dev', type=Path, required=True, help='extracted Debian development headers under usr/')
     parser.add_argument('--output', type=Path, required=True, help=f'new staging root; installs below OUTPUT/{PREFIX}')
+    parser.add_argument('--driver-fixtures', action='store_true',
+                        help='build OUTPUT/driver-fixtures/notify; set WDF_SRC to the pinned Microsoft WDF '
+                             'checkout to also build OUTPUT/driver-fixtures/kmdf')
     args = parser.parse_args(argv)
+    wdf = os.getenv('WDF_SRC') if args.driver_fixtures else None
+    args.wdf_src = Path(wdf) if wdf else None
     args.llvm = BUILD['llvm_mingw']()
     args.bison = BUILD['bison']()
     args.zig = Path(os.getenv('ZIG') or LOCAL / PREP['ZIG'].path / 'zig')
@@ -56,6 +63,17 @@ def inputs(args):
         setattr(args, key, getattr(args, key).resolve(strict=True))
     for root in (args.source, args.runtime, args.dev, args.llvm, args.zig.parent, args.bison.parent.parent, args.freetype):
         require(not args.output.is_relative_to(root), f'output inside input: {root}')
+    if args.wdf_src is not None:
+        # Resolve relative to the caller, not the temporary Linux build directory.
+        dot = args.wdf_src / '.git'
+        require(args.wdf_src.is_dir() and not args.wdf_src.is_symlink() and not dot.is_symlink()
+                and (dot.is_dir() or dot.is_file()), 'WDF_SRC must be a local Git checkout')
+        args.wdf_src = args.wdf_src.resolve(strict=True)
+        require(not args.output.is_relative_to(args.wdf_src), f'output inside input: WDF_SRC {args.wdf_src}')
+        # Fail before compiling Wine. The KMDF builder rechecks the pin and archives the headers.
+        head = PREP['git'](args.wdf_src, 'rev-parse', '--verify', 'HEAD')
+        require(f'KMDF_WDF_COMMIT={head}' in (REPO / 'finewine-sources.lock').read_text().splitlines(),
+                'WDF_SRC is not at KMDF_WDF_COMMIT')
     if os.getenv('WINEPREFIX'):
         prefix = Path(os.environ['WINEPREFIX']).resolve()
         require(not args.output.is_relative_to(prefix), f'output inside Wine prefix: {prefix}')
@@ -112,6 +130,21 @@ def snapshot(source, dest):
     shutil.copytree(source, dest, ignore=exclude)
 
 
+def build_driver_fixtures(work, env, wdf_src):
+    # Both scripts consume the same private source snapshot and Linux import
+    # libraries. Their C: overlays are siblings of opt/, never Wine install inputs.
+    src, linux = work / 'src', work / 'linux'
+    fixtures = work / 'stage/driver-fixtures'
+    fixtures.mkdir()
+    subprocess.run([TESTS / 'fex-x64-notify-build.sh', src, linux, fixtures / 'notify'],
+                   cwd=work, env=env, check=True)
+    if wdf_src is not None:
+        # Building wdfldr.sys itself does not produce its import library.
+        subprocess.run([*MAKE, 'dlls/wdfldr.sys/x86_64-windows/libwdfldr.a'], cwd=linux, env=env, check=True)
+        subprocess.run([TESTS / 'fex-x64-kmdf-build.sh', src, linux, fixtures / 'kmdf'],
+                       cwd=work, env=dict(env, WDF_SRC=str(wdf_src)), check=True)
+
+
 def compile_wine(work, args):
     host, linux = work / 'host', work / 'linux'
     for sub in ('bin', 'host', 'linux', 'tmp', 'home', 'stage'):
@@ -161,6 +194,8 @@ def compile_wine(work, args):
     # Wine emits unquoted $(DESTDIR) into shell recipes. Stay relative even
     # when the caller's staging parent contains spaces.
     subprocess.run([*MAKE, 'install-lib', 'DESTDIR=../stage'], cwd=linux, env=env, check=True)
+    if args.driver_fixtures:
+        build_driver_fixtures(work, env, args.wdf_src)
 
 
 def finish(stage):
@@ -211,6 +246,8 @@ def run(args):
         finish(work / 'stage')
         PREP['publish'](work / 'stage', args.output)
     print('Built', args.output / PREFIX)
+    if args.driver_fixtures:
+        print('Built', args.output / 'driver-fixtures')
 
 
 if __name__ == '__main__':
