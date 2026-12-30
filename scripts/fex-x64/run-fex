@@ -108,11 +108,13 @@ def session(state, request, scratch):
     env = {'HOME': str(home), 'PATH': '/usr/bin:/bin', 'TMPDIR': str(tmp)}
     options = json.loads((request / 'options').read_text())
     fex = [ROOT / 'bin/fexdarwin-run', '--cwd', '/home/user']
-    for key, values in [('checkRewrittenCode', ['--smc=full']),
+    for key, values in [('compactBlockRecords', ['--fex-config', 'COMPACTBLOCKRECORDS=1']),
+                        ('checkRewrittenCode', ['--smc=full']),
                         ('translateSingleBlocks', ['--fex-config', 'MULTIBLOCK=0']),
                         ('fastX87', ['--fex-config', 'X87REDUCEDPRECISION=1'])]:
         if options.get(key) is True:
             fex.extend(values)
+    print('fex-darwin-x64: native arm64 FEXCore; options:', ' '.join(fex[3:]) or 'defaults', file=sys.stderr)
     bindings = {'/home/user': home, '/opt/wine': ROOT / 'opt/wine-devel', '/request': request,
                 '/result': result, '/opt/finewine': ROOT / 'probes', '/opt/neptune': ROOT / 'windows'}
     variables = {'HOME': '/home/user', 'USER': 'user', 'LOGNAME': 'user', 'LANG': 'en_US.UTF-8',

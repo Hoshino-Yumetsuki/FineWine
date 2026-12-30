@@ -92,6 +92,10 @@ for module in "${modules[@]}"; do
     snapshot "$checkout/fex/$module" "$pin" "$src/fex/$module"
 done
 
+# Reuse the per-page cache from the regular FineWine FEX build, but keep
+# the Darwin fork's allocation and invalidation rules. Never patch the source checkout.
+"$python" -IB "$(dirname "$0")/apply-finewine-cache.py" "$src/fex"
+
 unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CMAKE_TOOLCHAIN_FILE CMAKE_PREFIX_PATH
 export CMAKE_BUILD_PARALLEL_LEVEL=4
 common=(-G Ninja "-DCMAKE_MAKE_PROGRAM=$ninja" -DCMAKE_BUILD_TYPE=Release

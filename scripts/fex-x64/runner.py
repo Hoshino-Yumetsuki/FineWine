@@ -321,6 +321,7 @@ def options(command, args, prefix):
     result = {key: settings.get(key) is True for key in
               ('fastX87', 'translateSingleBlocks', 'checkRewrittenCode')}
     key = args.app_key if command == 'launch' else None
+    result['compactBlockRecords'] = settings.get('compactBlockRecords', True) is True
     result['probe'] = key in PROGRAMS
     result['graphics'] = key not in ('architecture', 'driver') and not (
         command == 'launch' and args.path and args.path.casefold() == (SYSTEM + 'cmd.exe').casefold())
@@ -367,7 +368,7 @@ def launch(command, args, prefix, state, waiters):
 
 def query(command, args):
     if command == 'hello':
-        return {'protocol': 1, 'runner': RUNTIME, 'version': '1.0', 'features': []}
+        return {'protocol': 1, 'runner': RUNTIME, 'version': '1.0', 'features': ['fex.darwin.v1']}
     if command == 'targets':
         return {'targets': [{'id': TARGET, 'name': 'Darwin / FEX x64', 'state': 'stopped'}]}
     prefix, state = prefix_state(args)

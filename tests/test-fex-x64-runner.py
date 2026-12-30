@@ -126,7 +126,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_queries_are_offline(self):
         hello = self.query('hello')
-        self.assertEqual((hello['protocol'], hello['runner'], hello['features']), (1, RUNTIME, []))
+        self.assertEqual((hello['protocol'], hello['runner'], hello['features']), (1, RUNTIME, ['fex.darwin.v1']))
         self.assertEqual([t['id'] for t in self.query('targets')['targets']], ['x64'])
         self.assertTrue(self.query('check')['ok'])
         programs = self.query('programs', '--icons', self.base / 'icons')['programs']
@@ -222,15 +222,16 @@ class RunnerTests(unittest.TestCase):
 
     def test_fex_options_are_typed_and_isolated(self):
         self.write_prefix(self.prefix, settings={'fastX87': True, 'translateSingleBlocks': True,
-                                                'checkRewrittenCode': 'yes', 'unknown': 'ignored'})
+                                                'checkRewrittenCode': 'yes', 'unknown': 'ignored', 'compactBlockRecords': False})
         self.call('launch', '--app-key', 'architecture')
         other = self.base / 'other'
         self.write_prefix(other, id=str(uuid.uuid4()), settings={'checkRewrittenCode': True})
         self.call('launch', '--app-key', 'driver', prefix=other)
         a, b = self.calls()
         self.assertEqual(a['settings'], dict(fastX87=True, translateSingleBlocks=True,
-                                             checkRewrittenCode=False, graphics=False, probe=True))
+                                             checkRewrittenCode=False, compactBlockRecords=False, graphics=False, probe=True))
         self.assertFalse(b['settings']['fastX87'])
+        self.assertTrue(b['settings']['compactBlockRecords'])
         self.assertTrue(b['settings']['checkRewrittenCode'])
         self.assertNotEqual(a['state'], b['state'])
 
