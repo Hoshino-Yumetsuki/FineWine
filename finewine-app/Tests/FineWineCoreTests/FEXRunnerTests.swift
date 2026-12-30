@@ -2,7 +2,8 @@ import XCTest
 @testable import FineWineCore
 
 /// FINEWINE_TEST_FEX_X64=/path/to/runtime.json swift test --package-path finewine-app --filter FEXRunnerTests
-/// Also set FINEWINE_RUN_FEX_X64_TESTS=1 to launch the two packaged Darwin probes.
+/// Set FINEWINE_RUN_FEX_X64_TESTS=1 to launch the architecture and driver probes.
+/// Add FINEWINE_RUN_FEX_D3D12_TESTS=1 on an unlocked desktop for the visible D3D12 probe.
 final class FEXRunnerTests: XCTestCase {
     private let id = "fex-darwin-x64"
     private let probes = [("architecture", "fex-x64-guest: PASS result=0"), ("driver", "OrchardFexProbe: PASS")]
@@ -143,7 +144,11 @@ final class FEXRunnerTests: XCTestCase {
         XCTAssertEqual(saved.metadata.runtimeID, id)
         XCTAssertEqual(saved.metadata.runnerTarget, "x64")
         XCTAssertEqual(saved.metadata.settings, profile.settings)
-        for (key, marker) in probes {
+        var selected = probes
+        if ProcessInfo.processInfo.environment["FINEWINE_RUN_FEX_D3D12_TESTS"] == "1" {
+            selected.append(("d3d12", "d3d12-clear: ok"))
+        }
+        for (key, marker) in selected {
             let offered = try XCTUnwrap(programs.first { $0.key == key }, "Missing FEX program: \(key)")
             let program = try XCTUnwrap(saved.metadata.programs.first { $0.runnerKey == key })
             XCTAssertEqual(program.windowsPath, offered.path)

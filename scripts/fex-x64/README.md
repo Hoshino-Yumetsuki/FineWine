@@ -78,7 +78,7 @@ support libraries. The Windows D3D11 and DXGI libraries are always compiled.
 D3D11 patches, Metal device, shader cache and window server. It additionally
 builds the existing D3D12 module and uses the D3D12 header from the pinned
 llvm-mingw toolchain. Neptune handles Win32 swap chains and latency events
-in the x64 process. Only the render server maps the native framework. No
+in the x64 process. The native framework stays on the macOS side of the bridge. No
 Vulkan driver, x86 macOS library or alternate Wine tree is involved.
 
 ```sh
@@ -88,7 +88,7 @@ python3 -IB scripts/fex-x64/build.py --output "$RT" --d3d12
 
 The D3D12 client and host are matched by hash in `backend.json`. The build
 checks the PE export names and pinned ordinals as well as both sets of native
-exports. Other builds do not install or override `d3d12.dll`. A D3D12 build
+exports. Other builds do not install or override the Neptune `d3d12.dll`. A D3D12 build
 still supports a D3D11 launcher; it does not force a game's renderer.
 
 ### Optional developer KMDF image
@@ -195,6 +195,9 @@ python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/d3d12" --
 python3 -IB tests/runtime/fex-x64-display.py "$RT"
 FINEWINE_TEST_FEX_X64="$RT" FINEWINE_RUN_FEX_X64_TESTS=1 \
     swift test --package-path finewine-app --filter 'FEXRunnerTests|RunnerTests|RunnerPresentationTests'
+# Include the visible D3D12 program through PrefixService on an unlocked desktop:
+FINEWINE_TEST_FEX_X64="$RT" FINEWINE_RUN_FEX_X64_TESTS=1 FINEWINE_RUN_FEX_D3D12_TESTS=1 \
+    swift test --package-path finewine-app --filter FEXRunnerTests
 ```
 
 The graphical checks need a visible, unlocked desktop. Use `--work NEW_DIR` on
@@ -209,7 +212,14 @@ device identity, rotation, resize, waitable handles and native presentation
 on both windows. `--only-d3d12` runs capability, DXIL and indirect-command
 checks. Inspect the DXIL output for skipped tests above the reported shader
 model; a passing run requires actual SM6.0 texture, null, constant and
-64-bit compute results. Cross deliberately collides two clients' window slots and requires
+64-bit compute results. It also tests sparse feature-level lists and actual
+GPU timestamps at indices 4095, 4097 and 8191 across 40 simultaneous heaps.
+The guards probe also checks a compute-minimum device, monitor and node
+enumeration, and destruction callback registration, cancellation and firing
+at final resource release in the guest.
+The device must resolve a real counter-sampling probe before advertising
+Direct/Compute timestamp frequency. Copy-queue timestamps and paired-clock
+calibration are not provided. Cross deliberately collides two clients' window slots and requires
 new visible frames after a move, followed by detach before host destruction.
 Display changes the same disposable prefix repeatedly and compares the actual
 Windows mode, work area, DPI and refresh rate with Cocoa's primary screen.
