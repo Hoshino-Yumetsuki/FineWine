@@ -266,7 +266,7 @@ static BOOL soak_host(SC_HANDLE scm, const WCHAR *controller, const WCHAR *provi
         }
         if (!clock_ioctl(device, pid, IOCTL_ORCHARD_QUERY, "sample", &sample, sequence)) goto done;
         now = GetTickCount();
-        if (!i) start = now; /* Time the soak from the first completed query. */
+        if (!i) start = now;
         log_clock_sample(pid, "sample", now - start, &sample);
         if (!wait_live_host(process, pid, 0)) goto done;
         if (sample.state != ORCHARD_TICKING || (i && sample.ticks <= ticks))

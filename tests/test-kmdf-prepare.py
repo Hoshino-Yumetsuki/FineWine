@@ -258,10 +258,11 @@ class PrepareKMDF(unittest.TestCase):
                     status.replace('STATE : 1', 'STATE : 4')):
             with self.assertRaises(ValueError):
                 check(bad, service, mapping)
-        for bad in (service.replace('0x3', '0x2'), service.replace('Wdf01000.sys', 'Other.sys'), service + service):
+        for bad in (service.replace('0x3', '0x2'), service.replace('Wdf01000.sys', 'Other.sys'),
+                    service + service, 'Start REG_DWORD 0x2\n' + service, service + 'Type\n'):
             with self.assertRaises(ValueError):
                 check(status, bad, mapping)
-        for bad in ('', mapping.replace('REG_SZ', 'REG_EXPAND_SZ'), mapping.replace('Wdf01000', 'Other')):
+        for bad in ('', mapping.replace('REG_SZ', 'REG_EXPAND_SZ'), mapping.replace('Wdf01000', 'Other'), mapping * 2):
             with self.assertRaises(ValueError):
                 check(status, service, bad)
 

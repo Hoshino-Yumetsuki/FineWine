@@ -68,6 +68,21 @@ driver() {
         -o "$work/$image.dll" "$@" -lntoskrnl -lwinecrt0
     mv "$work/$image.dll" "$work/$image.sys"
 }
+build_probe_clients() {
+    local arch=$1; shift
+    "$@" -o "$work/query-$arch.exe" "$here/driver-query.c" -lntdll & jobs+=($!)
+    "$@" -o "$work/count-$arch.exe" "$here/process-handle-count.c" -lntdll & jobs+=($!)
+    "$@" -o "$work/locks-$arch.exe" "$here/file-lock-completion.c" & jobs+=($!)
+    "$@" -o "$work/process-$arch.exe" "$here/driver-process.c" -lntdll & jobs+=($!)
+    if [ "$arch" = x86_64 ]; then set -- "$@" -isystem "$src/include" -isystem "$src/include/msvcrt"; fi
+    "$@" -o "$work/dos-$arch.exe" "$here/dos-device-queries.c" -lntdll & jobs+=($!)
+    "$@" -o "$work/root-$arch.exe" "$here/driver-system-root.c" -lntdll & jobs+=($!)
+}
+driver_x64() {
+    local image=$1 source=$2; shift 2
+    "$x64" -O2 "$@" -isystem "$ddk" -nostdlib -Wl,--subsystem,native,--entry,DriverEntry \
+        -o "$work/$image.sys" "$here/driver-$source.c" -lntoskrnl & jobs+=($!)
+}
 install_driver() {
     local service=$1 image=$2 dir=system32; shift 2
     case "$image" in OrchardI386|OrchardPointer32|OrchardExtension32|OrchardScheduler32|OrchardPartialMdl32|OrchardCompletion32|OrchardBuffered32|OrchardMetadata32|OrchardPushlock32|OrchardBugcheck32|OrchardAudit32|OrchardInterfaces32|OrchardStart32|OrchardRegister32|OrchardNested32|OrchardQuery32|OrchardProcess32|OrchardWdf*32) dir=syswow64 ;; esac
@@ -119,9 +134,7 @@ check_query_clients() {
     done
 }
 
-# Mach ports arrive on one queue for the whole prefix. A client starting
-# while the server is processing another client's request must not lose its
-# ports. Exercise both the device and the independent module query path.
+# Concurrent clients share one Mach port queue per prefix.
 check_concurrent_clients() {
     local image=$1 round pid failed=0 client=arm64 modules=arm64
     local -a probes
@@ -151,13 +164,8 @@ wdf_archs=(aarch64)
 ddk=
 winecc aarch64 -mconsole -o "$work/modules-arm64.exe" "$here/driver-modules.c" -ladvapi32 & jobs=($!)
 driver aarch64 OrchardQuery -DDRIVER_QUERY_KERNEL "$here/driver-query.c" & jobs+=($!)
-winecc aarch64 -mconsole -o "$work/query-aarch64.exe" "$here/driver-query.c" -lntdll & jobs+=($!)
-winecc aarch64 -mconsole -o "$work/dos-aarch64.exe" "$here/dos-device-queries.c" -lntdll & jobs+=($!)
-winecc aarch64 -mconsole -o "$work/root-aarch64.exe" "$here/driver-system-root.c" -lntdll & jobs+=($!)
-winecc aarch64 -mconsole -o "$work/count-aarch64.exe" "$here/process-handle-count.c" -lntdll & jobs+=($!)
-winecc aarch64 -mconsole -o "$work/locks-aarch64.exe" "$here/file-lock-completion.c" & jobs+=($!)
+build_probe_clients aarch64 winecc aarch64 -mconsole
 driver aarch64 OrchardProcess -DDRIVER_PROCESS_KERNEL "$here/driver-process.c" & jobs+=($!)
-winecc aarch64 -mconsole -o "$work/process-aarch64.exe" "$here/driver-process.c" -lntdll & jobs+=($!)
 winecc aarch64 -mconsole -o "$work/thread-arm64.exe" "$here/driver-thread.c" & jobs+=($!)
 driver aarch64 OrchardThread -DDRIVER_THREAD_KERNEL "$here/driver-thread.c" & jobs+=($!)
 driver aarch64 OrchardShared "$src/dlls/ntoskrnl.exe/tests/driver2.c" & jobs+=($!)
@@ -189,74 +197,36 @@ winecc aarch64 -mconsole -o "$work/unload.exe" "$here/driver-unload.c" -ladvapi3
 winecc aarch64 -mconsole -o "$work/avl-arm64.exe" "$here/ntdll-avl.c" -lntdll & jobs+=($!)
 if [ -x "$x64" ] && [ -f "$rt/lib/wine/aarch64-windows/xtajit64.dll.winestub" ]; then
     cpus+=(x64)
-    "$x64" -O2 -o "$work/query-x86_64.exe" "$here/driver-query.c" -lntdll & jobs+=($!)
-    "$x64" -O2 -isystem "$src/include" -isystem "$src/include/msvcrt" -o "$work/dos-x86_64.exe" "$here/dos-device-queries.c" -lntdll & jobs+=($!)
-    "$x64" -O2 -isystem "$src/include" -isystem "$src/include/msvcrt" -o "$work/root-x86_64.exe" "$here/driver-system-root.c" -lntdll & jobs+=($!)
-    "$x64" -O2 -o "$work/count-x86_64.exe" "$here/process-handle-count.c" -lntdll & jobs+=($!)
-    "$x64" -O2 -o "$work/locks-x86_64.exe" "$here/file-lock-completion.c" & jobs+=($!)
-    "$x64" -O2 -o "$work/process-x86_64.exe" "$here/driver-process.c" -lntdll & jobs+=($!)
+    build_probe_clients x86_64 "$x64" -O2
     "$x64" -O2 -o "$work/modules-x64.exe" "$here/driver-modules.c" -ladvapi32 & jobs+=($!)
     "$x64" -O2 -o "$work/thread-x64.exe" "$here/driver-thread.c" & jobs+=($!)
     lib="$("$x64" -print-file-name=libntoskrnl.a)"
     ddk="$(dirname "$lib")/../include/ddk"
     if [ -f "$lib" ] && [ -f "$ddk/ntifs.h" ]; then
-        "$x64" -O2 -DDRIVER_QUERY_KERNEL -isystem "$ddk" -nostdlib \
-            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardQuery64.sys" \
-            "$here/driver-query.c" -lntoskrnl & jobs+=($!)
-        "$x64" -O2 -DDRIVER_PROCESS_KERNEL -isystem "$ddk" -nostdlib \
-            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardProcess64.sys" \
-            "$here/driver-process.c" -lntoskrnl & jobs+=($!)
-        "$x64" -O2 -DDRIVER_THREAD_KERNEL -isystem "$ddk" -nostdlib \
-            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardX64.sys" \
-            "$here/driver-thread.c" -lntoskrnl & jobs+=($!)
-        "$x64" -O2 -DDRIVER_POINTER_KERNEL -isystem "$ddk" -nostdlib \
-            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardPointer64.sys" \
-            "$here/driver-pointer.c" -lntoskrnl & jobs+=($!)
-        "$x64" -O2 -isystem "$ddk" -nostdlib \
-            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardExtension64.sys" \
-            "$here/driver-extension.c" -lntoskrnl & jobs+=($!)
-        "$x64" -O2 -isystem "$ddk" -nostdlib \
-            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardScheduler64.sys" \
-            "$here/driver-scheduler.c" -lntoskrnl & jobs+=($!)
-        "$x64" -O2 -isystem "$ddk" -nostdlib \
-            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardPartialMdl64.sys" \
-            "$here/driver-mdl.c" -lntoskrnl & jobs+=($!)
-        "$x64" -O2 -isystem "$ddk" -nostdlib \
-            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardCompletion64.sys" \
-            "$here/driver-completion.c" -lntoskrnl & jobs+=($!)
-        "$x64" -O2 -isystem "$ddk" -nostdlib \
-            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardBuffered64.sys" \
-            "$here/driver-buffered-ioctl.c" -lntoskrnl & jobs+=($!)
-        "$x64" -O2 -isystem "$ddk" -nostdlib \
-            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardMetadata64.sys" \
-            "$here/driver-metadata.c" -lntoskrnl & jobs+=($!)
-        "$x64" -O2 -isystem "$ddk" -nostdlib \
-            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardPushlock64.sys" \
-            "$here/driver-pushlock.c" -lntoskrnl & jobs+=($!)
-        "$x64" -O2 -isystem "$ddk" -nostdlib \
-            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardBugcheck64.sys" \
-            "$here/driver-bugcheck.c" -lntoskrnl & jobs+=($!)
-        "$x64" -O2 -isystem "$ddk" -nostdlib \
-            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardAudit64.sys" \
-            "$here/driver-audit.c" -lntoskrnl & jobs+=($!)
-        "$x64" -O2 -isystem "$ddk" -nostdlib \
-            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardInterfaces64.sys" \
-            "$here/driver-interfaces.c" -lntoskrnl & jobs+=($!)
-        "$x64" -O2 -DDRIVER_PNP_START_KERNEL -isystem "$ddk" -nostdlib \
-            -Wl,--subsystem,native,--entry,DriverEntry -o "$work/OrchardStart64.sys" \
-            "$here/driver-pnp-start.c" -lntoskrnl & jobs+=($!)
+        driver_x64 OrchardQuery64 query -DDRIVER_QUERY_KERNEL
+        driver_x64 OrchardProcess64 process -DDRIVER_PROCESS_KERNEL
+        driver_x64 OrchardX64 thread -DDRIVER_THREAD_KERNEL
+        driver_x64 OrchardPointer64 pointer -DDRIVER_POINTER_KERNEL
+        driver_x64 OrchardExtension64 extension
+        driver_x64 OrchardScheduler64 scheduler
+        driver_x64 OrchardPartialMdl64 mdl
+        driver_x64 OrchardCompletion64 completion
+        driver_x64 OrchardBuffered64 buffered-ioctl
+        driver_x64 OrchardMetadata64 metadata
+        driver_x64 OrchardPushlock64 pushlock
+        driver_x64 OrchardBugcheck64 bugcheck
+        driver_x64 OrchardAudit64 audit
+        driver_x64 OrchardInterfaces64 interfaces
+        driver_x64 OrchardStart64 pnp-start -DDRIVER_PNP_START_KERNEL
+    else
+        ddk=
     fi
 fi
 if [ -f "$rt/lib/wine/aarch64-windows/xtajit.dll" ] && [ -f "$rt/lib/wine/i386-windows/ntdll.dll" ]; then
     wdf_archs+=(i386)
     driver i386 OrchardQuery32 -DDRIVER_QUERY_KERNEL "$here/driver-query.c" & jobs+=($!)
-    winecc i386 -mconsole -o "$work/query-i386.exe" "$here/driver-query.c" -lntdll & jobs+=($!)
-    winecc i386 -mconsole -o "$work/dos-i386.exe" "$here/dos-device-queries.c" -lntdll & jobs+=($!)
-    winecc i386 -mconsole -o "$work/root-i386.exe" "$here/driver-system-root.c" -lntdll & jobs+=($!)
-    winecc i386 -mconsole -o "$work/count-i386.exe" "$here/process-handle-count.c" -lntdll & jobs+=($!)
-    winecc i386 -mconsole -o "$work/locks-i386.exe" "$here/file-lock-completion.c" & jobs+=($!)
+    build_probe_clients i386 winecc i386 -mconsole
     driver i386 OrchardProcess32 -DDRIVER_PROCESS_KERNEL "$here/driver-process.c" & jobs+=($!)
-    winecc i386 -mconsole -o "$work/process-i386.exe" "$here/driver-process.c" -lntdll & jobs+=($!)
     # Also exercise the 15-argument stdcall import in the 32-bit host.
     driver i386 OrchardI386 "$here/driver-file.c" & jobs+=($!)
     driver i386 OrchardFail32 "$src/dlls/ntoskrnl.exe/tests/driver3.c" & jobs+=($!)
@@ -270,8 +240,7 @@ if [ -f "$rt/lib/wine/aarch64-windows/xtajit.dll" ] && [ -f "$rt/lib/wine/i386-w
     fi
 fi
 
-# Build both sides of the WDF import boundary as native driver images. Keep
-# MinGW's DDK separate from Wine's headers except for the loader contract.
+# Only the loader contract is shared between MinGW's DDK and Wine's headers.
 winecc aarch64 -mconsole -o "$work/wdf-host.exe" "$here/driver-wdf-host.c" -ladvapi32 & jobs+=($!)
 for arch in "${wdf_archs[@]}"; do
     suffix=; [ "$arch" != i386 ] || suffix=32
@@ -295,7 +264,7 @@ for arch in "${wdf_archs[@]}"; do
         driver "$arch" "OrchardWdfDdiClient$suffix" "${ddi_flags[@]}" "$here/driver-wdf-ddi.c" -lwdfldr & jobs+=($!)
     fi
 done
-if [ -n "${ddk:-}" ] && [ -f "$lib" ] && [ -f "$ddk/ntifs.h" ]; then
+if [ -n "$ddk" ]; then
     dlltool="$(dirname "$x64")/x86_64-w64-mingw32-dlltool"
     [ -x "$dlltool" ] || dlltool="$(command -v llvm-dlltool || :)"
     if [ -x "$dlltool" ]; then
@@ -396,12 +365,9 @@ stop_driver FineWineThreadProbe
 wine "$work/modules-arm64.exe" -OrchardThread.sys
 wine "$work/modules-arm64.exe" +OrchardShared.sys 2
 
-# Register the two test nodes once. The interface drivers share their IDs,
-# but must leave all links inactive before the next architecture starts.
+# The interface drivers reuse node IDs across architectures.
 wine "$work/interface-nodes.exe"
 
-# Driver object extensions must survive name reuse, not migrate to the
-# next driver with the same name. Each extension image races eight allocators.
 for suffix in '' 32 64; do
     [ -f "$work/OrchardExtension$suffix.sys" ] || continue
     for fixture in Extension Scheduler PartialMdl Completion Buffered Metadata Pushlock Bugcheck Audit Interfaces; do

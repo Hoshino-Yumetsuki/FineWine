@@ -76,63 +76,59 @@ def is_benign_line(lower: str) -> bool:
     return any(marker in lower for marker in BENIGN_MARKERS)
 
 
-# Match only complete records and keep each observation independent: loads can
-# nest on a thread, and LogCollector may clip the file or group excerpts by process.
+# Loads can nest on one thread. Never infer a service name from an earlier line.
 WINE_RECORD_PREFIX = (
     r"(?:(?P<time>[0-9]{1,10}\.[0-9]{3}):)?(?:(?P<pid>[a-fA-F0-9]{4,8}):)?"
     r"(?P<tid>[a-fA-F0-9]{4,8}):"
 )
-DRIVER_HEADER = re.compile(WINE_RECORD_PREFIX + r"trace:(?P<body>(?:wdfldr|driverinit):.*)")
+DRIVER_HEADER = re.compile(WINE_RECORD_PREFIX + r"trace:(?P<record>(?:wdfldr|driverinit):\w+) ")
 DRIVER_NAME = r'L"(?P<name>[^"\r\n]{1,300})"'
 DRIVER_STATUS = r"(?P<status>0|0[xX][a-fA-F0-9]{1,8})\."
 SCM_HOST_PID = r"(?P<host_pid>[a-fA-F0-9]{4,8})"
 SCM_DWORD = r"[0-9]{1,10}"
-DRIVER_RECORDS = {
-    "request": re.compile(
-        r"wdfldr:get_service_path Component " + DRIVER_NAME
-        + r", target (?P<target>[0-9]{1,10}\.[0-9]{1,10}\.[0-9]{1,10}), "
-          r"minimum minor (?P<minimum_minor>[0-9]{1,10}), (?P<functions>[0-9]{1,10}) functions\."
-    ),
-    "selection": re.compile(r"wdfldr:get_service_path Selected service " + DRIVER_NAME
-                            + r" at version depth (?P<depth>[0-3])\."),
-    "invalid": re.compile(r"wdfldr:WdfVersionBind Invalid bind request, status (?P<status>0[xX][cC]000000[dD])\."),
-    "lookup": re.compile(r"wdfldr:WdfVersionBind Service lookup failed, status " + DRIVER_STATUS),
-    "registration": re.compile(r"wdfldr:WdfRegisterLibrary Library registration status " + DRIVER_STATUS),
-    "bind": re.compile(r"wdfldr:WdfVersionBind Provider bind status " + DRIVER_STATUS),
-    "unbind": re.compile(r"wdfldr:WdfVersionUnbind Client unbind status " + DRIVER_STATUS),
-}
-for stage, message in (
-    ("image", "image load failed, status " + DRIVER_STATUS),
-    ("setup", "entry setup failed, status " + DRIVER_STATUS),
-    ("no-entry", r"no entry point\."),
-    ("call", r"calling DriverEntry\."),
-    ("return", "DriverEntry returned status " + DRIVER_STATUS),
+DRIVER_SERVICE = "Service " + DRIVER_NAME + ": "
+DRIVER_RECORDS: dict[str, list[Tuple[str, re.Pattern[str]]]] = {}
+for record, stage, message in (
+    ("wdfldr:get_service_path", "request", "Component " + DRIVER_NAME
+     + r", target (?P<target>[0-9]{1,10}\.[0-9]{1,10}\.[0-9]{1,10}), "
+       r"minimum minor (?P<minimum_minor>[0-9]{1,10}), (?P<functions>[0-9]{1,10}) functions\."),
+    ("wdfldr:get_service_path", "selection", "Selected service " + DRIVER_NAME + r" at version depth (?P<depth>[0-3])\."),
+    ("wdfldr:WdfVersionBind", "invalid", r"Invalid bind request, status (?P<status>0[xX][cC]000000[dD])\."),
+    ("wdfldr:WdfVersionBind", "lookup", "Service lookup failed, status " + DRIVER_STATUS),
+    ("wdfldr:WdfVersionBind", "bind", "Provider bind status " + DRIVER_STATUS),
+    ("wdfldr:WdfRegisterLibrary", "registration", "Library registration status " + DRIVER_STATUS),
+    ("wdfldr:WdfVersionUnbind", "unbind", "Client unbind status " + DRIVER_STATUS),
+    ("driverinit:init_driver", "image", DRIVER_SERVICE + "image load failed, status " + DRIVER_STATUS),
+    ("driverinit:init_driver", "setup", DRIVER_SERVICE + "entry setup failed, status " + DRIVER_STATUS),
+    ("driverinit:init_driver", "no-entry", DRIVER_SERVICE + r"no entry point\."),
+    ("driverinit:init_driver", "call", DRIVER_SERVICE + r"calling DriverEntry\."),
+    ("driverinit:init_driver", "return", DRIVER_SERVICE + "DriverEntry returned status " + DRIVER_STATUS),
+    ("driverinit:device_handler", "stop", DRIVER_SERVICE + r"forwarded STOP\."),
+    ("driverinit:ZwUnloadDriver", "unload-rejected", DRIVER_SERVICE + "unload request rejected, status " + DRIVER_STATUS),
+    ("driverinit:unload_driver", "unload-setup", DRIVER_SERVICE + "unload setup failed, status " + DRIVER_STATUS),
+    ("driverinit:unload_driver", "unload-call",
+     DRIVER_SERVICE + r"calling DriverUnload \((?P<reason>host shutdown|unload request)\)\."),
+    ("driverinit:unload_driver", "unload-return", DRIVER_SERVICE + r"DriverUnload returned\."),
+    ("driverinit:unload_driver", "unload-cleanup", DRIVER_SERVICE + "unload cleanup status " + DRIVER_STATUS),
+    ("driverinit:abandon_driver", "retained", DRIVER_SERVICE + "shutdown retained image, status " + DRIVER_STATUS),
+    ("driverinit:service_handler", "host-control", r"Host received (?P<control>STOP|SHUTDOWN)\."),
+    ("driverinit:ServiceMain", "host-loop", "Host loop returned status " + DRIVER_STATUS),
+    ("driverinit:svcctl_ControlService", "scm-stop-request",
+     DRIVER_SERVICE + rf"SCM STOP request \((?P<target>driver|host), host {SCM_HOST_PID}\)\."),
+    ("driverinit:svcctl_ControlService", "scm-stop-result",
+     DRIVER_SERVICE + rf"SCM STOP result \((?P<exchange>not sent|exchange failed|reply)\), Win32 (?P<win32>{SCM_DWORD})\."),
+    ("driverinit:svcctl_SetServiceStatus", "scm-status",
+     DRIVER_SERVICE + rf"reported (?P<state>RUNNING|STOP_PENDING|STOPPED), host {SCM_HOST_PID}, "
+                      rf"Win32 (?P<win32>{SCM_DWORD}), specific (?P<specific>{SCM_DWORD})\."),
+    ("driverinit:svcctl_SetServiceStatus", "scm-shutdown",
+     DRIVER_SERVICE + rf"shared shutdown requested, host {SCM_HOST_PID}\."),
+    ("driverinit:shutdown_callback", "scm-host-stop", rf"Shared host {SCM_HOST_PID}: sending STOP\."),
+    ("driverinit:process_monitor_thread_proc", "scm-host-exit",
+     DRIVER_SERVICE + rf"host {SCM_HOST_PID} exited, SCM set STOPPED, Win32 (?P<win32>1067)\."),
+    ("driverinit:process_terminate", "scm-terminate",
+     DRIVER_SERVICE + rf"SCM termination set STOPPED, host {SCM_HOST_PID}\."),
 ):
-    DRIVER_RECORDS[stage] = re.compile("driverinit:init_driver Service " + DRIVER_NAME + ": " + message)
-
-for stage, function, message in (
-    ("stop", "device_handler", r"forwarded STOP\."),
-    ("unload-rejected", "ZwUnloadDriver", "unload request rejected, status " + DRIVER_STATUS),
-    ("unload-setup", "unload_driver", "unload setup failed, status " + DRIVER_STATUS),
-    ("unload-call", "unload_driver", r"calling DriverUnload \((?P<reason>host shutdown|unload request)\)\."),
-    ("unload-return", "unload_driver", r"DriverUnload returned\."),
-    ("unload-cleanup", "unload_driver", "unload cleanup status " + DRIVER_STATUS),
-    ("retained", "abandon_driver", "shutdown retained image, status " + DRIVER_STATUS),
-    ("scm-stop-request", "svcctl_ControlService", rf"SCM STOP request \((?P<target>driver|host), host {SCM_HOST_PID}\)\."),
-    ("scm-stop-result", "svcctl_ControlService",
-     rf"SCM STOP result \((?P<exchange>not sent|exchange failed|reply)\), Win32 (?P<win32>{SCM_DWORD})\."),
-    ("scm-status", "svcctl_SetServiceStatus",
-     rf"reported (?P<state>RUNNING|STOP_PENDING|STOPPED), host {SCM_HOST_PID}, "
-     rf"Win32 (?P<win32>{SCM_DWORD}), specific (?P<specific>{SCM_DWORD})\."),
-    ("scm-shutdown", "svcctl_SetServiceStatus", rf"shared shutdown requested, host {SCM_HOST_PID}\."),
-    ("scm-host-exit", "process_monitor_thread_proc",
-     rf"host {SCM_HOST_PID} exited, SCM set STOPPED, Win32 (?P<win32>1067)\."),
-    ("scm-terminate", "process_terminate", rf"SCM termination set STOPPED, host {SCM_HOST_PID}\."),
-):
-    DRIVER_RECORDS[stage] = re.compile(f"driverinit:{function} Service " + DRIVER_NAME + ": " + message)
-DRIVER_RECORDS["host-control"] = re.compile(r"driverinit:service_handler Host received (?P<control>STOP|SHUTDOWN)\.")
-DRIVER_RECORDS["host-loop"] = re.compile(r"driverinit:ServiceMain Host loop returned status " + DRIVER_STATUS)
-DRIVER_RECORDS["scm-host-stop"] = re.compile(rf"driverinit:shutdown_callback Shared host {SCM_HOST_PID}: sending STOP\.")
+    DRIVER_RECORDS.setdefault(record, []).append((stage, re.compile(message)))
 
 DRIVER_LABELS = {
     "unload-rejected": "Driver unload request", "unload-setup": "Driver unload setup",
@@ -143,34 +139,38 @@ DRIVER_LABELS = {
     "bind": "WDF provider bind", "unbind": "WDF explicit client unbind",
     "image": "Driver image load", "setup": "Driver entry setup", "return": "DriverEntry",
 }
-# Reserve space for both startup and shutdown, even for a long session.
 MAX_DRIVER_EVENTS = 2048
+
+
+def match_trace(header: re.Match[str], records: dict) -> Optional[Tuple[str, dict]]:
+    for stage, pattern in records.get(header['record'], ()):
+        match = pattern.fullmatch(header.string, header.end())
+        if not match:
+            continue
+        fields = match.groupdict()
+        # SCM codes are decimal DWORDs, not hexadecimal NTSTATUS values.
+        if ('win32' in fields and int(fields['win32']) > 0xffffffff or
+                'specific' in fields and int(fields['specific']) > 0xffffffff):
+            return None
+        if 'status' in fields:
+            fields['status'] = f"0x{int(fields['status'], 16):08x}"
+        return stage, fields
+    return None
 
 
 def driver_event(line: str) -> Optional[dict]:
     if len(line) > 512:
         return None
-    header = DRIVER_HEADER.fullmatch(line)
-    if not header:
+    header = DRIVER_HEADER.match(line)
+    if not header or not (record := match_trace(header, DRIVER_RECORDS)):
         return None
-    for stage, pattern in DRIVER_RECORDS.items():
-        match = pattern.fullmatch(header['body'])
-        if not match:
-            continue
-        fields = match.groupdict()
-        # SCM codes are decimal DWORDs, not NTSTATUS; keep the captured strings.
-        if any(int(fields[key]) > 0xffffffff for key in ('win32', 'specific') if key in fields):
-            return None
-        if 'name' in fields:
-            name = fields.pop('name')
-            # Do not copy paths, escapes or arbitrary message text to a report.
-            fields['component' if stage == 'request' else 'service'] = (
-                name if re.fullmatch(r'[A-Za-z0-9_.-]{1,255}', name) else '[redacted]'
-            )
-        if 'status' in fields:
-            fields['status'] = f"0x{int(fields['status'], 16):08x}"
-        return dict(stage=stage, tid=header['tid'], pid=header['pid'], time=header['time'], **fields)
-    return None
+    stage, fields = record
+    if 'name' in fields:
+        name = fields.pop('name')
+        fields['component' if stage == 'request' else 'service'] = (
+            name if re.fullmatch(r'[A-Za-z0-9_.-]{1,255}', name) else '[redacted]'
+        )
+    return dict(stage=stage, tid=header['tid'], pid=header['pid'], time=header['time'], **fields)
 
 
 RULES: List[Tuple[str, str, str, re.Pattern[str]]] = [
@@ -588,8 +588,6 @@ class DriverTimeline:
         }
 
 
-# Default debug logging includes loaddll but not the dedicated driver channels.
-# These are image observations, never evidence of DriverEntry or service status.
 LOADER_PATH = r'L"(?P<module>[^"\x00-\x1f]+)"'
 LOADER_ADDRESS = r'[0-9A-Fa-f]{8}(?:[0-9A-Fa-f]{8})?'  # Wine %p prints two digits per byte.
 LOADER_IMPORT = r'(?P<dependency>[^"\x00-\x1f]+) \(which is needed by ' + LOADER_PATH + r'\)'
@@ -627,7 +625,6 @@ LOADER_MODULES = {'services.exe': 'scm', 'winedevice.exe': 'driver-host', 'ntosk
 
 
 def module_category(path: str) -> str:
-    # Classify the final name only. Do not export the path, module name or image address.
     name = path.replace('\\', '/').rsplit('/', 1)[-1].lower()
     if name in LOADER_MODULES:
         return LOADER_MODULES[name]
@@ -644,27 +641,19 @@ class LoaderTimeline(DriverTimeline):
         header = LOADER_HEADER.match(text)
         if not header:
             return
-        if len(text) <= 1024:
-            for stage, pattern in LOADER_RECORDS[header['record']]:
-                match = pattern.fullmatch(text, header.end())
-                if not match:
-                    continue
-                fields = match.groupdict()
-                if 'win32' in fields and int(fields['win32']) > 0xffffffff:
-                    break
-                if 'status' in fields:
-                    fields['status'] = f"0x{int(fields['status'], 16):08x}"
-                for key in ('module', 'dependency'):
-                    if key in fields:
-                        fields[key] = module_category(fields[key])
-                if 'kind' in fields:
-                    self.loads += 1
-                    if fields['module'] in ('dll', 'exe', 'other'):
-                        return  # Count general loaddll coverage without exporting the app's module list.
-                self.observe(dict(line=line, stage=stage, time=header['time'], pid=header['pid'],
-                                  tid=header['tid'], **fields))
+        if len(text) > 1024 or not (record := match_trace(header, LOADER_RECORDS)):
+            self.unmatched += 1
+            return
+        stage, fields = record
+        for key in ('module', 'dependency'):
+            if key in fields:
+                fields[key] = module_category(fields[key])
+        if 'kind' in fields:
+            self.loads += 1
+            if fields['module'] in ('dll', 'exe', 'other'):
                 return
-        self.unmatched += 1
+        self.observe(dict(line=line, stage=stage, time=header['time'], pid=header['pid'],
+                          tid=header['tid'], **fields))
 
 
 def driver_only(target: Path, *, include_loader: bool = False) -> dict:
@@ -691,8 +680,7 @@ def driver_only(target: Path, *, include_loader: bool = False) -> dict:
                 unmatched += 1
 
     report = timeline.report()
-    # Alias only retained events so the name map is bounded too. Don't merge
-    # different spellings, or give already redacted names a false identity.
+    # Assign aliases after clipping so discarded events cannot grow the name map.
     names: dict[Tuple[str, str], str] = {}
     for event in report['driver_events']:
         for key in ('service', 'component'):

@@ -365,7 +365,6 @@ check_cycle() {
             fail "root did not verify both queries, removal and close on cycle $cycle"
         wine "$modules" "-$pear.sys"
     fi
-    # Only the continuous observer needs more than the ordinary 45 seconds.
     wine_timed "$limit" "$host" "$observer" || fail "client/provider lifecycle failed on cycle $cycle"
     marker_is unbound unbound
     wine "$modules" "-$client.sys"

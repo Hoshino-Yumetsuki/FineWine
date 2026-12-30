@@ -42,7 +42,6 @@ def provider_bytes(path, arch, digest):
     require(stat.S_ISREG(path.lstat().st_mode), 'expected a local regular provider file')
     data = path.read_bytes()
     require(hashlib.sha256(data).hexdigest() == digest, 'provider SHA-256 mismatch')
-    # Examine the same bytes that will be installed, not a second read by name.
     info = subprocess.run(['llvm-readobj', '--file-headers', '--coff-imports', '-'],
                           input=data, stdout=subprocess.PIPE, check=True, timeout=30).stdout.decode('utf-8')
     fmt = {'arm64': 'COFF-ARM64', 'amd64': 'COFF-x86-64'}[arch]
@@ -62,7 +61,6 @@ def runtime_file(rt, name):
 
 
 def check_runtime(rt, arch):
-    # Bind the exact bytes used for the identity and provisioning checks.
     manifest = runtime_file(rt, 'runtime.json').read_bytes()
     meta = json.loads(manifest)
     require(isinstance(meta, dict) and meta.get('architecture') == 'arm64' and
@@ -93,8 +91,7 @@ def check_runtime(rt, arch):
 def create_workspace(rt, out):
     require(out.name not in ('', '.', '..') and not os.path.lexists(out), 'output must not exist')
     out = out.parent.resolve(strict=True) / out.name
-    # Compare filesystem identities too: macOS can resolve alternate spellings
-    # of the same directory on a case-insensitive volume.
+    # macOS may resolve different spellings to the same directory.
     for parent in out.parents:
         require(not parent.samefile(rt), 'output must be outside the runtime')
         require(not any(os.path.lexists(parent / name) for name in ('system.reg', 'dosdevices', '.update-timestamp')),
@@ -111,13 +108,23 @@ def readback(status, service, mapping):
     for field, value in [('TYPE', '1'), ('STATE', '1'), ('WIN32_EXIT_CODE', '1077'), ('SERVICE_EXIT_CODE', '0')]:
         require(re.search(rf'^\s*{field}\s*:\s*{value}(?:\s|$)', status, re.M),
                 f'expected an unstarted kernel service: {field}')
-    for text, name, kind, value in [(service, 'Type', 'REG_DWORD', '0x1'),
-                                     (service, 'Start', 'REG_DWORD', '0x3'),
-                                     (service, 'ErrorControl', 'REG_DWORD', '0x1'),
-                                     (service, 'ImagePath', 'REG_EXPAND_SZ', IMAGE),
-                                     (mapping, 'Service', 'REG_SZ', PROVIDER)]:
-        rows = [line.split(None, 2) for line in text.splitlines() if line.split()[:1] == [name]]
-        require(rows == [[name, kind, value]], f'unexpected persisted value: {name}')
+    check_registry(service, {
+        'Type': ('REG_DWORD', '0x1'),
+        'Start': ('REG_DWORD', '0x3'),
+        'ErrorControl': ('REG_DWORD', '0x1'),
+        'ImagePath': ('REG_EXPAND_SZ', IMAGE),
+    })
+    check_registry(mapping, {'Service': ('REG_SZ', PROVIDER)})
+
+
+def check_registry(text, expected):
+    rows = {}
+    for line in text.splitlines():
+        fields = line.split(None, 2)
+        if fields and fields[0] in expected:
+            rows.setdefault(fields[0], []).append(tuple(fields[1:]))
+    for name, value in expected.items():
+        require(rows.get(name) == [value], f'unexpected persisted value: {name}')
 
 
 def provision(rt, out, data):
@@ -159,8 +166,7 @@ def provision(rt, out, data):
                 f'wrong installed {path.name}')
     require(not os.path.lexists(wow) and not os.path.lexists(dest), 'existing framework image')
     run('-p4', server=True)
-    # No upgrades. Check both SCM and the registry; Wine reports only the low
-    # byte of ERROR_SERVICE_DOES_NOT_EXIST through the Unix process status.
+    # Only the low byte of ERROR_SERVICE_DOES_NOT_EXIST reaches Unix.
     try:
         run('sc', 'query', PROVIDER, expected=1060 % 256)
         run('reg', 'query', SERVICE, expected=1)
@@ -197,7 +203,7 @@ def main():
         out = create_workspace(rt, args.output)
         provision(rt, out, data)
         require(check_runtime(rt, args.arch) == (runtime_id, runtime_files), 'runtime changed during setup')
-        # The marker alone signals success. Publish it complete, without replacing an existing file.
+        # Publish a complete receipt without replacing an existing one.
         pending = out / '.kmdf.json.tmp'
         with pending.open('x') as f:
             json.dump(dict(runtime=runtime_id, arch=args.arch, sha256=args.sha256,

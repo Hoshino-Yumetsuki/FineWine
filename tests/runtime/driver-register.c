@@ -104,7 +104,7 @@ static NTSTATUS WINAPI initialize_retry(DRIVER_OBJECT *driver, UNICODE_STRING *r
 
 static void WINAPI unload(DRIVER_OBJECT *driver)
 {
-    (void)driver; /* DriverEntry tears down all test registrations. */
+    (void)driver;
 }
 
 NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry)

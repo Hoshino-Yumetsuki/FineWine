@@ -55,8 +55,7 @@ cmp "$work/wdf/LICENSE" "$tur/LICENSE"
 public="$work/wdf/src/publicinc/wdf/kmdf/1.33"
 includes="$work/includes"
 
-# Normalize Microsoft include spelling on a scratch copy. Use explicit KMDF
-# include groups so UMDF equivalents cannot shadow a kernel-mode header.
+# Use KMDF include groups so UMDF headers cannot shadow kernel headers.
 KMDF_INCLUDE_PATHS="$ddk
 $mingw/include" perl -MFile::Find -e '
     my ($gen, $framework, $public, $compat) = @ARGV;
@@ -119,9 +118,7 @@ $mingw/include" perl -MFile::Find -e '
     }
   ' "$includes" "$framework" "$public" "$compat"
 
-# The MinGW C branch emits an external definition for each ntstrsafe inline
-# on COFF. Give those header-only C helpers internal linkage, while leaving
-# the C++ branch and all function bodies intact.
+# MinGW C emits duplicate COFF definitions for ntstrsafe inlines without internal linkage.
 awk '
   /^#define _STRSAFE_EXTERN_C extern$/ { $NF = "static"; changed++ }
   { print }
@@ -131,9 +128,7 @@ awk '
   exit 1
 }
 
-# MinGW marks IoFileObjectType as both dllimport and a pointer to the
-# exported POBJECT_TYPE slot. The import already follows the IAT: expose
-# the address of that slot to WDF, not the address of the type name.
+# dllimport already follows the IAT. WDF needs the type slot, not another dereference.
 awk '
   /^extern POBJECT_TYPE NTSYSAPI \*IoFileObjectType;$/ {
     print "extern POBJECT_TYPE NTSYSAPI IoFileObjectType;"
@@ -144,9 +139,7 @@ awk '
   END { if (changed != 1) exit 1 }
 ' "$ddk/wdm.h" > "$work/wdm.h" || { echo 'Unexpected MinGW-w64 IoFileObjectType declaration' >&2; exit 1; }
 
-# MinGW-w64 14's DDK predates ARM64. Use its 64-bit interlocked helpers,
-# lookaside layout and natural I/O stack alignment, but not AMD64 intrinsics,
-# CR8 access or the x86 processor control region. Only edit the scratch copy.
+# MinGW-w64 14 lacks ARM64 DDK headers. Reuse 64-bit layouts, not AMD64 intrinsics.
 if [ "$machine" = arm64 ]; then
   awk '
     /^#if defined \(_M_AMD64\)$/ { print "#if defined (_M_AMD64) || defined (_M_ARM64)"; atomics++; next }
@@ -213,7 +206,6 @@ flags=(--target="$target-w64-mingw32" -ffreestanding -fms-extensions -fms-compat
   -D__WDF_BUILD_NUMBER=0 -D__WDF_MAJOR_VERSION_STRING=01 -D__WDF_MINOR_VERSION_STRING=033
   -I"$compat" -I"$includes" -isystem "$ddk" -isystem "$mingw/include"
   -include "$compat/tur-wdf-prelude.h")
-# Short diagnostic logs per TU keep parallel compiler errors readable.
 compile() {
   local src="$1" obj="$2"
   local cxx=()
@@ -245,27 +237,21 @@ done < "$tur/sources.txt"
 for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || failed=1; done
 [ "$failed" = 0 ] || exit 1
 
-# TurWdfEntry calls DriverEntry directly. Enforce its no-constructors contract
-# rather than producing a driver with uninitialized C++ objects.
 llvm-readobj --sections "${objects[@]}" > "$work/sections"
 if grep -E 'Name: (\.ctors|\.init_array|\.CRT\$X[IC])' "$work/sections" >&2; then
   echo 'Unexpected initializer: TurWdfEntry does not run static constructors' >&2
   exit 1
 fi
 
-# Derive the unresolved set across the framework, then classify each symbol
-# before building target-specific import libraries. The x64 MinGW archive
-# supplies symbol names and data/function types only; it is never linked.
-llvm-nm --format=posix --extern-only "${objects[@]}" | awk '$2 == "U" {print $1}' | sort -u > "$work/undefined"
-llvm-nm --format=posix --extern-only --defined-only "${objects[@]}" | awk 'NF >= 2 {print $1}' | sort -u > "$work/defined"
-comm -23 "$work/undefined" "$work/defined" | sed 's/^__imp_//' | sort -u > "$work/import-symbols"
+# Resolve exact COFF names before stripping import prefixes.
+llvm-nm --format=posix --extern-only "${objects[@]}" | awk '
+    $2 == "U" { needed[$1] = 1; next }
+    NF >= 2 { defined[$1] = 1 }
+    END { for (name in needed) if (!(name in defined)) print name }
+  ' | sed 's/^__imp_//' | sort -u > "$work/import-symbols"
 
-# MinGW-w64's import archive describes most of the kernel ABI: a callable
-# export has a thunk as well as __imp_X; a data export has only __imp_X.
-# The newer exports below come from the MinGW DDK (extended timers), the
-# pinned WDF build headers (newer I/O, time, pool and PoFx routines), and
-# Microsoft's pinned fxverifierkm.h (two verifier routines). The archive
-# need not contain them, but no other unresolved symbol may become an import.
+# Inspect, never link, the MinGW archive. Only functions have a thunk alongside __imp_X.
+# The DDK, WDF headers and fxverifierkm.h supply the additional exports below.
 llvm-nm --format=posix --extern-only --defined-only "$kernel_lib" > "$work/mingw-symbols"
 cat > "$work/new-kernel-exports" <<'EOF'
 ExAllocatePool2

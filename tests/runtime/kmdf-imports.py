@@ -72,13 +72,21 @@ def classify(key, tables, stubs):
     raise ValueError('forwarder cycle at ' + '!'.join(key))
 
 
-def inventory(runtime, source, provider):
-    arch, names = imports(readobj(provider, '--coff-imports'))
-    tables, stubs = {}, {}
-    for module, directory in MODULES.items():
-        tables[module] = exports(readobj(runtime / 'lib/wine/aarch64-windows' / module, '--coff-exports'), arch)
-        spec = (source / 'dlls' / directory / (directory + '.spec')).read_text()
-        stubs[module] = set(re.findall(r'^\s*(?:@|\d+)\s+stub\s+(?:-\S+\s+)*(\S+)', spec, re.M))
+def inventory(runtime, source, providers):
+    images, stubs, views = {}, {}, {}
+    for provider in providers:
+        arch, names = imports(readobj(provider, '--coff-imports'))
+        if not images:
+            for module, directory in MODULES.items():
+                images[module] = readobj(runtime / 'lib/wine/aarch64-windows' / module, '--coff-exports')
+                spec = (source / 'dlls' / directory / (directory + '.spec')).read_text()
+                stubs[module] = set(re.findall(r'^\s*(?:@|\d+)\s+stub\s+(?:-\S+\s+)*(\S+)', spec, re.M))
+        if arch not in views:
+            views[arch] = {module: exports(text, arch) for module, text in images.items()}
+        report(arch, names, views[arch], stubs)
+
+
+def report(arch, names, tables, stubs):
     groups = collections.defaultdict(list)
     for key in sorted(names):
         groups[classify(key, tables, stubs)].append('!'.join(key))
@@ -96,8 +104,7 @@ def main():
     parser.add_argument('provider', nargs='+', type=Path)
     args = parser.parse_args()
     try:
-        for provider in args.provider:
-            inventory(args.runtime, args.source, provider)
+        inventory(args.runtime, args.source, args.provider)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         print(f'kmdf-imports: {error}', file=sys.stderr)
         return 2

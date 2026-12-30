@@ -147,7 +147,6 @@ public struct LogCollector {
                 guard Self.launchName(of: log) != Self.shutDownName else { return false }
                 let bytes = self.size(log)
                 if bytes >= 256 { return true }
-                // A short trace or a warning that the existing host may not trace is useful too.
                 guard bytes > 0 else { return false }
                 let text = self.head(of: log, bytes: 256)
                 return text.split(whereSeparator: \.isNewline).contains { line in

@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 import runpy
+import tempfile
 import unittest
+from unittest.mock import patch
 
 
 audit = runpy.run_path(str(Path(__file__).parent / 'runtime/kmdf-imports.py'))
@@ -29,6 +33,27 @@ class ImportInventory(unittest.TestCase):
                     text.replace('RVA:', 'Address:'), text.replace('0x1234', '0x0')):
             with self.assertRaises(ValueError):
                 audit['exports'](bad, 'ARM64')
+
+    def test_mixed_providers_keep_their_export_view_and_input_order(self):
+        def readobj(path, option):
+            if option == '--coff-imports':
+                return f'Format: COFF-{path.stem}\n' + 'Import {\n  Name: HAL.DLL\n  Symbol: Read (5)\n}\n'
+            item = 'Export {\n  Ordinal: 1\n  Name: Read\n  RVA: 0x1000\n}\n'
+            return ('\nFormat: COFF-ARM64X\n' + item + 'HybridObject {\n  Format: COFF-ARM64EC\n'
+                    + item.replace('Read', 'Other') + '}\n')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for directory in audit['MODULES'].values():
+                folder = Path(tmp) / 'dlls' / directory
+                folder.mkdir(parents=True)
+                (folder / (directory + '.spec')).write_text('')
+            argv = ['inventory', tmp, tmp, 'ARM64.sys', 'x86-64.sys', 'ARM64.sys']
+            output = StringIO()
+            with patch('sys.argv', argv), patch.dict(audit['main'].__globals__, readobj=readobj), redirect_stdout(output):
+                self.assertEqual(audit['main'](), 0)
+        arm = 'ARM64: 1 imports, 1 named (not spec-stubs), 0 absent, 0 spec-stubs'
+        amd = 'AMD64: 1 imports, 0 named (not spec-stubs), 1 absent, 0 spec-stubs'
+        self.assertEqual(output.getvalue().splitlines(), [arm, amd, '  absent: hal.dll!Read', arm])
 
     def test_forwarded_target(self):
         symbols = {'OrchardRead': None}

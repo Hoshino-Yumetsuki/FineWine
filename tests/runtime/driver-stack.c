@@ -81,7 +81,7 @@ done:
 
 static void WINAPI unload(DRIVER_OBJECT *driver)
 {
-    (void)driver; /* DriverEntry tears down all test devices. */
+    (void)driver;
 }
 
 NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry)
