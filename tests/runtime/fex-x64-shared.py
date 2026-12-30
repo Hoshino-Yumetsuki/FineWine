@@ -45,16 +45,25 @@ PROBES = {
 }
 
 
-def build(smoke, home):
+# Extra native bridge checks are explicit, since RGB32 requires the shared
+# DXMT build and WASAPI needs an available default render endpoint.
+BRIDGES = {
+    'fex-x64-adapters': (('-liphlpapi',), None),
+    'fex-x64-audio': (('-lole32',), rb'ok wineobeliskaudio\.drv cycles=2 frames=[1-9]\d* events=[1-9]\d*,[1-9]\d* silent'),
+    'fex-x64-rgb32': (('-ld3d11', '-ld3dcompiler_47'), rb'PASS'),
+}
+
+
+def build(smoke, home, probes):
     # Keep at most two GCC drivers alive. Each owns a group so a timeout or
     # interrupt can also stop its assembler/linker before HOME is removed.
-    pending = list(PROBES)
+    pending = list(probes)
     active = {}
     try:
         while pending or active:
             while pending and len(active) < 2:
                 name = pending.pop(0)
-                flags, _ = PROBES[name]
+                flags, _ = probes[name]
                 argv = ['x86_64-w64-mingw32-gcc', '-O1', '-s', HERE / f'{name}.c', '-o', home / f'{name}.exe', *flags]
                 with smoke.log(name, 'build.log').open('xb') as log:
                     child = subprocess.Popen(argv, cwd=home, env=smoke.env, stdin=subprocess.DEVNULL,
@@ -79,14 +88,14 @@ def build(smoke, home):
             child.wait(timeout=5)
 
 
-def exercise(smoke, home):
+def exercise(smoke, home, probes):
     hello = smoke.query('hello')
     smoke.require('hello', hello.get('protocol') == 1 and hello.get('runner') == SMOKE['RUNTIME'], repr(hello))
     check = smoke.query('check', 'A')
     smoke.require('A-check', check.get('ok') is True, repr(check))
-    build(smoke, home)
+    build(smoke, home, probes)
     skipped = 0
-    for name, (_, marker) in PROBES.items():
+    for name, (_, marker) in probes.items():
         # finish waits for the tree and checks both the CLI status and the
         # complete DWORD result. Only then may the next file use this prefix.
         smoke.start(name, 'run-file', 'A', '--file', home / f'{name}.exe')
@@ -110,7 +119,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('root', type=Path, help='packaged runtime containing runner.py')
     parser.add_argument('--work', type=Path, required=True, help='new directory outside the runtime for logs')
+    parser.add_argument('--bridges', action='store_true', help='also exercise network, WASAPI and patched DXMT RGB32')
+    parser.add_argument('--only-bridges', action='store_true', help='exercise only those three platform probes')
     args = parser.parse_args()
+    probes = BRIDGES if args.only_bridges else ({**PROBES, **BRIDGES} if args.bridges else PROBES)
     root = args.root.resolve(strict=True)
     if not (root / 'runner.py').is_file():
         parser.error('missing runner.py')
@@ -127,14 +139,14 @@ def main():
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, signal.default_int_handler)
         try:
-            skipped = exercise(smoke, home)
+            skipped = exercise(smoke, home, probes)
         finally:
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 signal.signal(sig, signal.SIG_IGN)
             clean = smoke.cleanup()
         if not clean:
             raise RuntimeError('runner cleanup failed')
-    print(f'fex-x64-shared: PASS ({len(PROBES) - skipped} passed, {skipped} skipped)')
+    print(f'fex-x64-shared: PASS ({len(probes) - skipped} passed, {skipped} skipped)')
 
 
 if __name__ == '__main__':

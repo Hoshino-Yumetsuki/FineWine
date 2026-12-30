@@ -162,7 +162,9 @@ for test in tests/test-fex-x64-*.py tests/runtime/fex-x64-cross-test.py; do
 done
 python3 -IB tests/runtime/fex-x64-smoke.py "$RT"
 python3 -IB tests/runtime/fex-x64-cross.py "$RT"
-python3 -IB tests/runtime/fex-x64-shared.py "$RT"
+python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/shared"
+# With --build-dxmt and an available output device (silent WASAPI data):
+python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/bridges" --only-bridges
 python3 -IB tests/runtime/fex-x64-display.py "$RT"
 FINEWINE_TEST_FEX_X64="$RT" FINEWINE_RUN_FEX_X64_TESTS=1 \
     swift test --package-path finewine-app --filter 'FEXRunnerTests|RunnerTests|RunnerPresentationTests'
