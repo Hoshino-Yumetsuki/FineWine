@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -IB
 """FineWine runner v1 for the installed Linux/FEX x64 guest."""
 
 import argparse
@@ -30,6 +30,17 @@ SYSTEM = 'C:\\windows\\system32\\'
 PROGRAMS = {
     'architecture': ('Verify x64 architecture and services', SYSTEM + 'fex-x64-guest.exe', ('--services',)),
     'driver': ('Verify x64 driver', SYSTEM + 'fex-x64-driver.exe', ()),
+}
+
+
+GRAPHICS = (ROOT / 'backend.json').is_file() and json.loads((ROOT / 'backend.json').read_text()).get('graphics') is True
+if GRAPHICS:
+    PROGRAMS['display'] = ('Verify virtual display', SYSTEM + 'fex-x64-window.exe', ())
+TOOLS = {
+    'notepad': SYSTEM + 'notepad.exe', 'regedit': r'C:\windows\regedit.exe',
+    'control': SYSTEM + 'control.exe', 'taskmgr': SYSTEM + 'taskmgr.exe',
+    'explorer': SYSTEM + 'explorer.exe', 'appsfeatures': SYSTEM + 'uninstaller.exe',
+    'settings': SYSTEM + 'winecfg.exe',
 }
 
 
@@ -147,7 +158,9 @@ def guest_path(path):
 
 def program(command, args):
     if command == 'tool':
-        raise Failure('refused', f'tool {args.tool} is unavailable: the guest has no display or interactive console')
+        if not GRAPHICS or args.tool not in TOOLS:
+            raise Failure('refused', f'tool {args.tool} is unavailable: the guest has no display or interactive console for it')
+        return args.tool, [TOOLS[args.tool]], ''
     if command == 'run-file':
         if not args.file.is_absolute() or args.file.suffix.lower() != '.exe':
             raise Failure('refused', 'run-file requires an absolute path to a local .exe file')
@@ -310,6 +323,9 @@ def run(command, args, prefix, state):
             request = Path(directory)
             (request / 'argv').write_bytes(b''.join(arg.encode('utf-8') + b'\0' for arg in argv))
             (request / 'cwd').write_bytes(cwd.encode('utf-8'))
+            # The self-checks use the actual display, but never steal input focus.
+            if (command == 'launch' and args.app_key in PROGRAMS) or os.environ.get('FINEWINE_FEX_OFFSCREEN') == '1':
+                (request / 'offscreen').touch()
             if exe is not None:
                 with (request / 'input.exe').open('xb') as dest:
                     shutil.copyfileobj(exe, dest)
