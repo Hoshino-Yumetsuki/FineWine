@@ -1,6 +1,8 @@
 """Static Darwin host and Wine image checks. No inspected code is run."""
 
 import importlib.util
+import json
+import runpy
 import os
 from pathlib import Path
 from struct import pack, pack_into
@@ -334,6 +336,38 @@ class LayoutTests(unittest.TestCase):
             with self.subTest(wrong_image=name), self.assertRaisesRegex(ValueError, reason):
                 images.verify(self.root, graphics=True)
             path.write_bytes(data)
+
+    def test_optional_d3d12_requires_a_matched_native_host_and_client(self):
+        self.graphics()
+        client = self.root / 'windows/d3d12.dll'
+        host = self.root / 'graphics/dxmt-native.framework/Versions/A/dxmt-native'
+        probe = self.root / 'probes/fex-x64-d3d12.exe'
+        probe.parent.mkdir(exist_ok=True)
+        probe.write_bytes(pe())
+        client.write_bytes(pe())
+        with self.assertRaisesRegex(ValueError, 'without matching'):
+            images.verify(self.root, graphics=True)
+        manifest = runpy.run_path(str(REPO / 'scripts/fex-x64/build.py'))['graphics_manifest']
+        manifest(self.root, True)
+        images.verify(self.root, graphics=True)
+        for path, replacement, error in ((host, macho(kind=6) + b'mismatch', 'D3D12 build'),
+                                          (client, pe() + b'mismatch', 'D3D12 build'),
+                                          (client, relocated(1, 6), 'ARM64X'), (probe, relocated(1, 6), 'ARM64X')):
+            saved = path.read_bytes()
+            path.write_bytes(replacement)
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, error):
+                images.verify(self.root, graphics=True)
+            path.write_bytes(saved)
+        client.unlink()
+        with self.assertRaisesRegex(ValueError, 'd3d12.dll'):
+            images.verify(self.root, graphics=True)
+        record = self.root / 'backend.json'
+        for bad in (None, True, {'d3d12.dll': 'wrong'}, {'d3d12.dll': None, 'dxmt-native': None}):
+            record.write_text(json.dumps({'d3d12': bad}))
+            with self.assertRaisesRegex(ValueError, 'invalid D3D12'):
+                images.verify(self.root, graphics=True)
+        manifest(self.root, False)
+        images.verify(self.root, graphics=True)
 
     def test_graphics_rejects_x64_directory_and_wrong_library_type(self):
         self.graphics()

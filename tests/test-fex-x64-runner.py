@@ -179,6 +179,18 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         self.assertTrue(answer['reason'])
         self.call('launch', '--app-key', 'architecture', status=126, **kwargs)
 
+    def test_optional_direct3d12_probe(self):
+        self.call('launch', '--app-key', 'd3d12', status=126)
+        (self.root / 'windows').mkdir(exist_ok=True)
+        (self.root / 'windows/d3d12.dll').touch()
+        self.assertNotIn('d3d12', [p['key'] for p in self.query('programs')['programs']])
+        (self.root / 'probes/fex-x64-d3d12.exe').touch()
+        self.assertIn('d3d12', [p['key'] for p in self.query('programs')['programs']])
+        self.call('launch', '--app-key', 'd3d12')
+        call, = self.calls()
+        self.assertEqual(call['argv'], r'C:\windows\system32\fex-x64-d3d12.exe' + '\0rate\0')
+        self.assertTrue(call['settings']['graphics'] and call['settings']['probe'])
+
     def test_dedicated_runner_prefix_only(self):
         self.assert_invalid_prefix(target='other')
         metadata = self.prefix / 'finewine.json'
@@ -625,10 +637,11 @@ class BackendTests(unittest.TestCase):
         probes = self.root / 'probes'
         probes.mkdir()
         (probes / 'fex-x64-launch.exe').touch()
+        (probes / 'fex-x64-d3d12.exe').touch()
         check = self.backend['check_wine_paths']
         modes = dict(graphics=True, driver=True, input_file=True)
         check(home, probes, **modes)
-        for item in (drive / 'FineWineInput', system / 'dxgi.dll', system / 'drivers/orchardfex.sys',
+        for item in (drive / 'FineWineInput', system / 'dxgi.dll', system / 'd3d12.dll', system / 'drivers/orchardfex.sys',
                      system / 'fex-x64-launch.exe', home / 'prefix/.finewine-ready'):
             item.symlink_to('missing')
             with self.subTest(item=item.name), self.assertRaises(ValueError):

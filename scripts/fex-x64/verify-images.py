@@ -2,6 +2,8 @@
 """Statically check the native Darwin FEX host, x86-64 Wine and optional graphics images."""
 
 import argparse
+import hashlib
+import json
 from contextlib import ExitStack, contextmanager
 import mmap
 import os
@@ -240,7 +242,7 @@ def check_image(name, role, data):
     return 1
 
 
-def check_file(folder, name, role):
+def check_file(folder, name, role, expected=None):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
     try:
         info = os.fstat(fd)
@@ -251,7 +253,10 @@ def check_file(folder, name, role):
         if not info.st_size:
             return check_image(name, role, b'')
         with mmap.mmap(fd, 0, access=mmap.ACCESS_READ) as data:
-            return check_image(name, role, data)
+            result = check_image(name, role, data)
+            if expected is not None and hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError('does not match the D3D12 build')
+            return result
     except ValueError as error:
         raise ValueError(f'{name}: {error}') from error
     finally:
@@ -294,7 +299,24 @@ def check_architectures(names):
             raise ValueError(f'unexpected Wine architecture: {name}')
 
 
+def graphics_pair(base):
+    if 'backend.json' not in os.listdir(base):
+        return {}
+    fd = os.open('backend.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=base)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+            raise ValueError('invalid backend.json')
+        config = json.load(stream)
+    pair = config.get('d3d12', {}) if isinstance(config, dict) else None
+    if not isinstance(pair, dict) or (pair and (set(pair) != {'dxmt-native', 'd3d12.dll'} or
+                                               not all(isinstance(v, str) for v in pair.values()))):
+        raise ValueError('invalid D3D12 build record')
+    return pair
+
+
 def check_graphics(base):
+    pair = graphics_pair(base)
     with directory(base, 'graphics') as graphics:
         if any(name.lower() == 'x86_64' for name in os.listdir(graphics)):
             raise ValueError('unexpected graphics/x86_64')
@@ -305,10 +327,16 @@ def check_graphics(base):
         with directory(graphics, 'lib') as libs:
             scan(libs, 'dylib', {'libepoxy.0.dylib', 'libvirglrenderer.1.dylib'})
         with directory(graphics, 'dxmt-native.framework/Versions/A') as framework:
-            check_file(framework, 'dxmt-native', 'dylib')
+            check_file(framework, 'dxmt-native', 'dylib', pair.get('dxmt-native'))
     with directory(base, 'windows') as windows:
         for name in ('d3d11.dll', 'dxgi.dll'):
             check_file(windows, name, WINDOWS)
+        if pair:
+            check_file(windows, 'd3d12.dll', WINDOWS, pair['d3d12.dll'])
+            with directory(base, 'probes') as probes:
+                check_file(probes, 'fex-x64-d3d12.exe', WINDOWS)
+        elif any(name.lower() == 'd3d12.dll' for name in os.listdir(windows)):
+            raise ValueError('d3d12.dll without matching native D3D12 build record')
 
 
 def verify(root, graphics=False):
@@ -350,7 +378,8 @@ def main():
         sys.exit(f'verify-images: {error}')
     print(f'Verified macOS ARM64 Mach-O fexdarwin-run, x86_64 wine + wineserver, {unix} Unix ELF, {windows} AMD64 PE')
     if args.graphics:
-        print('Verified ARM64 wsd, virgl servers and graphics libraries, AMD64 d3d11.dll + dxgi.dll')
+        extra = ' + d3d12.dll' if os.path.isfile(os.path.join(args.root, 'windows/d3d12.dll')) else ''
+        print('Verified ARM64 wsd, virgl servers and graphics libraries, AMD64 d3d11.dll + dxgi.dll' + extra)
 
 
 if __name__ == '__main__':

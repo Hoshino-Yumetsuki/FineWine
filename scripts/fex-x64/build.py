@@ -4,6 +4,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ def run(*cmd):
     subprocess.run(cmd, check=True)
 
 
-def probes(out):
+def probes(out, d3d12=False):
     out.mkdir()
     cc = shutil.which('x86_64-w64-mingw32-gcc')
     if not cc:
@@ -43,14 +44,28 @@ def probes(out):
             ('cjk', 'fex-x64-cjk.exe', '-mconsole', '-municode', '-Wno-unused-parameter',
              '-Wno-missing-field-initializers', '-lgdi32', '-ldwrite', '-luuid'),
             ('d3d', 'fex-x64-d3d.exe', '-ld3d11', '-ldxgi', '-ldxguid', '-ld3dcompiler_47', '-lgdi32', '-luser32')]
+    if d3d12:
+        jobs.append(('d3d12-clear', 'fex-x64-d3d12.exe', '-Wno-missing-field-initializers',
+                     '-ld3d12', '-ldxgi', '-ldxguid', '-luuid'))
     check_pe = runpy.run_path(str(HERE / 'verify-images.py'))['pe']
     for name, dest, *flags in jobs:
-        source = 'cjk.c' if name == 'cjk' else f'fex-x64-{name}.c'
+        source = f'{name}.c' if name in ('cjk', 'd3d12-clear') else f'fex-x64-{name}.c'
         run(cc, '-O2', '-Wall', '-Wextra', '-Werror', '-s', '-o', out / dest, TESTS / source, *flags)
         check_pe((out / dest).read_bytes())
 
 
-def finish(output, target):
+def graphics_manifest(output, d3d12):
+    config = dict(graphics=True, engine='fex-darwin')
+    if d3d12:
+        # Match the exact host and client verified at build time. The stock
+        # D3D11-only framework has the same name, ID and CPU architecture.
+        files = ['graphics/dxmt-native.framework/Versions/A/dxmt-native', 'windows/d3d12.dll']
+        config['d3d12'] = {Path(f).name: hashlib.sha256((output / f).read_bytes()).hexdigest() for f in files}
+    (output / 'backend.json').write_text(json.dumps(config, indent=2) + '\n')
+
+
+def finish(output, target, d3d12):
+    graphics_manifest(output, d3d12)
     run(sys.executable, '-IB', HERE / 'verify-images.py', '--graphics', output)
     for name in ('fex-x64-echo.exe', 'fex-x64-cjk.exe'):
         (output / 'probes' / name).rename(output / name)
@@ -72,7 +87,6 @@ def finish(output, target):
     # Use a single verified binary for both paths, including after signing.
     (output / 'bin/wsd').unlink()
     os.link(path, output / 'bin/wsd')
-    (output / 'backend.json').write_text(json.dumps({'graphics': True, 'engine': 'fex-darwin'}) + '\n')
     manifest = dict(formatVersion=3, kind='runner', id='fex-darwin-x64', version='0.2.0',
                     name='FineWine FEX x64 · Darwin', root=str(target.resolve()), runner='runner.py', runnerProtocol=1)
     (output / 'runtime.json').write_text(json.dumps(manifest, indent=2) + '\n')
@@ -145,15 +159,16 @@ def package(args):
         work = Path(directory)
         output = work / 'runtime'
         with ThreadPoolExecutor(max_workers=8) as pool:
+            native_flags = ['--d3d12'] if args.d3d12 else []
             metal = pool.submit(run, sys.executable, '-IB', HERE / 'build-dxmt-native.py',
-                                '--output', work / 'dxmt') if args.build_dxmt else None
+                                '--output', work / 'dxmt', *native_flags) if args.build_dxmt or args.d3d12 else None
             source = pool.submit(run, sys.executable, '-IB', HERE / 'shared-wine.py',
                                  '--source', args.wine_source, '--output', work / 'src')
             deps = [sys.executable, '-IB', HERE / 'packages.py', '--cache', args.cache]
             headers = pool.submit(run, *deps, '--headers', '--output', work / 'dev')
             host = pool.submit(run, '/usr/bin/nice', '-n', '10', HERE / 'build-host.sh', work / 'host')
             plan = pool.submit(build_plan, work / 'FineWineRunnerPlan')
-            windows = pool.submit(probes, work / 'probes')
+            windows = pool.submit(probes, work / 'probes', args.d3d12)
             neptune = pool.submit(run, HERE / 'build-neptune.sh', '--patch-dir', PATCHES / 'neptune',
                                   '--output', work / 'neptune')
             aliases = pool.submit(run, HERE / 'export-fonts.sh', work / 'font-aliases.reg')
@@ -169,17 +184,21 @@ def package(args):
                 metal.result()
                 (work / 'dxmt/dxmt-native').replace(output / 'graphics/dxmt-native.framework/Versions/A/dxmt-native')
                 dxmt = runpy.run_path(str(HERE / 'build-dxmt-native.py'))
+                sha256 = dxmt['PREP']['sha256']
                 source = dict(commit=dxmt['DXMT'][0], headers=dxmt['DIRECTX'][0],
-                              patches=[dict(name=p, sha256=dxmt['PREP']['sha256'](REPO / 'patches/dxmt' / p))
-                                       for p in dxmt['PATCHES']])
+                              patches=[dict(name=p.name, sha256=sha256(p)) for p in dxmt['patches'](args.d3d12)])
+                if args.d3d12:
+                    source.update(d3d12Header=dxmt['D3D12_SHA'], headerAdapter=sha256(dxmt['D3D12'] / 'd3d12.h'))
                 (output / 'licenses/dxmt-source.json').write_text(json.dumps(source, indent=2) + '\n')
+        if not args.d3d12:
+            (work / 'neptune/d3d12.dll').unlink()
         (work / 'neptune').rename(output / 'windows')
         (work / 'font-aliases.reg').rename(work / 'probes/font-aliases.reg')
         (work / 'host/bin').rename(output / 'bin')
         (work / 'FineWineRunnerPlan').rename(output / 'bin/FineWineRunnerPlan')
         (work / 'host/licenses/fex-darwin').rename(output / 'licenses/fex-darwin')
         (work / 'probes').rename(output / 'probes')
-        finish(output, target)
+        finish(output, target, args.d3d12)
         runpy.run_path(str(HERE / 'prepare-display.py'))['publish'](output, target)
     print(f'Built {target}. No app or prefix was changed.')
 
@@ -189,6 +208,7 @@ def main():
     parser.add_argument('--output', type=Path, required=True, help='new directory; keep it at this path')
     parser.add_argument('--cache', type=Path, default=REPO / 'build/fex-darwin/voile-cache')
     parser.add_argument('--build-dxmt', action='store_true', help='rebuild native DXMT with the shared shader patches')
+    parser.add_argument('--d3d12', action='store_true', help='build experimental D3D12 on native DXMT (implies --build-dxmt)')
     parser.add_argument('--wine-source', type=Path, help='FineWine Wine checkout; read only',
                         default=os.getenv('WINE_SRC_DIR') or REPO / 'build/finewine-runtime-src')
     parser.add_argument('--kmdf-provider', type=Path, help='trusted local AMD64 build of Wdf01000.sys')

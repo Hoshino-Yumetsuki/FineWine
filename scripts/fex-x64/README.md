@@ -72,6 +72,25 @@ changed inputs fail the build, never select another renderer. Without the
 flag only this native graphics component comes prebuilt alongside its
 support libraries. The Windows D3D11 and DXGI libraries are always compiled.
 
+### Optional native Direct3D 12
+
+`--d3d12` implies `--build-dxmt`. It uses the same arm64 DXMT framework,
+D3D11 patches, Metal device, shader cache and window server. It additionally
+builds the existing D3D12 module and uses the D3D12 header from the pinned
+llvm-mingw toolchain. Neptune handles Win32 swap chains and latency events
+in the x64 process. Only the render server maps the native framework. No
+Vulkan driver, x86 macOS library or alternate Wine tree is involved.
+
+```sh
+RT="$PWD/build/FineWine-FEX-x64-D3D12"
+python3 -IB scripts/fex-x64/build.py --output "$RT" --d3d12
+```
+
+The D3D12 client and host are matched by hash in `backend.json`. The build
+checks the PE export names and pinned ordinals as well as both sets of native
+exports. Other builds do not install or override `d3d12.dll`. A D3D12 build
+still supports a D3D11 launcher; it does not force a game's renderer.
+
 ### Optional developer KMDF image
 
 The normal build does not bundle a provider. For a **new, dedicated** developer
@@ -92,7 +111,8 @@ for a prefix will provision the framework at its next Wine setup/update.
    FineWine data root. The manifest's `root` must still point to the build.
 2. Create a new prefix using **FineWine FEX x64 · Darwin**, target **Darwin / FEX x64**.
    In its settings, **Add FEX Programs** offers architecture, driver, GDI and
-   D3D11 probes. These are real executables, not a scan of installed programs.
+   D3D11 probes, plus **Verify D3D12 on Metal** on a `--d3d12` build.
+   These are real executables, not a scan of installed programs.
 3. Use **Run File** for one standalone AMD64 `.exe`. Only that file is staged,
    not its siblings. For software with sidecar files, install in the isolated
    C: drive and launch the vendor's normal Windows entry point. No automatic
@@ -138,8 +158,13 @@ cross-prefix interference; it is **not** a security sandbox for untrusted code.
   performance settings. The existing diagnostics panel also passes `debugLogging`
   or an explicit Wine channel list, e.g. `fixme-all,trace+service,trace+loaddll`.
   Keep logs private. Other Wine backend options do not automatically apply.
-- Graphics uses AMD64 D3D11/DXGI → Neptune → native arm64 DXMT → Metal. Choose
-  DX11 in launchers that offer it. No D3D12, x86-32 or hybrid PE fallback.
+- Graphics uses AMD64 D3D11, optional D3D12 and DXGI → Neptune → native
+  arm64 DXMT → Metal. No x86-32 or hybrid PE fallback. The experimental
+  D3D12 path currently reports feature level 11_1 and shader model 6.0.
+  A D3D12 device is not evidence of feature level 12_0, SM6.6 or ray tracing.
+  CPU-visible buffers use Neptune's synchronised mapping fallback when native
+  heap import is unavailable. Do not infer game support from a successful
+  probe or from a launcher with its DX11 option unchecked.
   WebView2 uses the original FineWine 0015/0191 in kernelbase; the runner
   does not append a second set of switches. A child
   surface uses the Wine root's generation and the sender's buffers. One overlay
@@ -165,6 +190,8 @@ python3 -IB tests/runtime/fex-x64-cross.py "$RT"
 python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/shared"
 # With --build-dxmt and an available output device (silent WASAPI data):
 python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/bridges" --only-bridges
+# On a --d3d12 build, in addition to smoke's two visible swap chains:
+python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/d3d12" --only-d3d12
 python3 -IB tests/runtime/fex-x64-display.py "$RT"
 FINEWINE_TEST_FEX_X64="$RT" FINEWINE_RUN_FEX_X64_TESTS=1 \
     swift test --package-path finewine-app --filter 'FEXRunnerTests|RunnerTests|RunnerPresentationTests'
@@ -177,7 +204,12 @@ mappings. The SCM-loaded test driver must first acquire, contend for and release
 a guarded mutex, then return an actual 20-byte buffered IOCTL reply and stop.
 Smoke also tests GDI, D3D11 shader execution and pixel readback, real compositor
 events, CJK, UTF-8 arguments, full DWORD exit codes and simultaneous isolated
-prefixes. Cross deliberately collides two clients' window slots and requires
+prefixes. On D3D12 builds, smoke additionally checks GPU clear/readback, COM
+device identity, rotation, resize, waitable handles and native presentation
+on both windows. `--only-d3d12` runs capability, DXIL and indirect-command
+checks. Inspect the DXIL output for skipped tests above the reported shader
+model; a passing run requires actual SM6.0 texture, null, constant and
+64-bit compute results. Cross deliberately collides two clients' window slots and requires
 new visible frames after a move, followed by detach before host destruction.
 Display changes the same disposable prefix repeatedly and compares the actual
 Windows mode, work area, DPI and refresh rate with Cocoa's primary screen.

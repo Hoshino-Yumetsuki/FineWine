@@ -54,6 +54,12 @@ BRIDGES = {
 }
 
 
+# D3D12 presentation is checked separately by Smoke against native wsd
+# events. These existing programs exercise GPU work, not just DLL loading.
+D3D12 = {name: (('-ld3d12', '-ldxgi', '-ldxguid', '-luuid', '-ld3dcompiler_47'), rb'ok')
+         for name in ('d3d12-caps', 'd3d12-dxil-draw', 'd3d12-execute-indirect')}
+
+
 def build(smoke, home, probes):
     # Keep at most two GCC drivers alive. Each owns a group so a timeout or
     # interrupt can also stop its assembler/linker before HOME is removed.
@@ -111,6 +117,10 @@ def exercise(smoke, home, probes):
         if marker is not None:
             smoke.require(name, re.fullmatch(re.escape(name.encode()) + rb': ' + marker, last),
                           f'missing success marker in stdout: {output[-512:]!r}')
+        if name == 'd3d12-dxil-draw':
+            for point in (b'draw, texture', b'draw, null', b'draw, constant', b'compute, int64'):
+                smoke.require(name, any(line.startswith(point + b' (') and line.endswith(b': ok') for line in lines),
+                              f'no successful SM6.0 result for {point!r}')
         print(f'[{name}] PASS', flush=True)
     return skipped
 
@@ -119,10 +129,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('root', type=Path, help='packaged runtime containing runner.py')
     parser.add_argument('--work', type=Path, required=True, help='new directory outside the runtime for logs')
-    parser.add_argument('--bridges', action='store_true', help='also exercise network, WASAPI and patched DXMT RGB32')
-    parser.add_argument('--only-bridges', action='store_true', help='exercise only those three platform probes')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--bridges', action='store_true', help='also exercise network, WASAPI and patched DXMT RGB32')
+    group.add_argument('--only-d3d12', action='store_true', help='only capabilities, SM6.0 draw/compute and ExecuteIndirect')
+    group.add_argument('--only-bridges', action='store_true', help='exercise only those three platform probes')
     args = parser.parse_args()
     probes = BRIDGES if args.only_bridges else ({**PROBES, **BRIDGES} if args.bridges else PROBES)
+    if args.only_d3d12:
+        probes = D3D12
     root = args.root.resolve(strict=True)
     if not (root / 'runner.py').is_file():
         parser.error('missing runner.py')

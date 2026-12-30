@@ -93,7 +93,12 @@ if [ -f /request/input.exe ]; then
 fi
 if [ -n "${VTEST_SOCKET_NAME:-}" ]; then
     cp /opt/neptune/d3d11.dll /opt/neptune/dxgi.dll windows/system32/
-    export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;d3d11,dxgi=n"
+    if [ -f /opt/neptune/d3d12.dll ]; then
+        cp /opt/neptune/d3d12.dll windows/system32/
+        export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;d3d11,dxgi,d3d12=n"
+    else
+        export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;d3d11,dxgi=n"
+    fi
 fi
 
 # Inspect the actual executable maps of the isolated process family. A Wine

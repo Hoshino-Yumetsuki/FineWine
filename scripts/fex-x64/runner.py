@@ -33,6 +33,8 @@ PROGRAMS = {
     'display': ('Verify Cocoa display', SYSTEM + 'fex-x64-window.exe', ()),
     'd3d11': ('Verify D3D11 on Metal', SYSTEM + 'fex-x64-d3d.exe', ()),
 }
+if (ROOT / 'windows/d3d12.dll').is_file() and (ROOT / 'probes/fex-x64-d3d12.exe').is_file():
+    PROGRAMS['d3d12'] = ('Verify D3D12 on Metal', SYSTEM + 'fex-x64-d3d12.exe', ('rate',))
 
 
 TOOLS = {

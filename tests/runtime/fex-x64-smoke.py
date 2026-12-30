@@ -48,9 +48,12 @@ class Smoke:
             'driver': b'OrchardFexProbe: PASS',
         }
         backend = root / 'backend.json'
-        if backend.is_file() and json.loads(backend.read_bytes()).get('graphics') is True:
+        info = json.loads(backend.read_bytes()) if backend.is_file() else {}
+        if info.get('graphics') is True:
             self.probes['display'] = b'fex-x64-window: PASS'
             self.probes['d3d11'] = b'fex-x64-d3d: PASS'
+            if info.get('d3d12'):
+                self.probes['d3d12'] = b'd3d12-clear: ok'
         self.work = work
         self.jobs = {}
         tmp = home / 'tmp'
@@ -156,6 +159,11 @@ class Smoke:
                     two_frames.add(match[2])
 
         self.require(tag, shown, 'missing wsd window shown by macOS')
+        if tag == 'd3d12':
+            # These flip-model windows have no GDI base layer. Both the
+            # resized and waitable chain must reach the native compositor.
+            self.require(tag, len(shown & two_frames) >= 2, 'expected at least two shown frames on each D3D12 window')
+            return
         self.require(tag, shown & presented, 'no shown wsd window with presented >= 1')
         if tag == 'd3d11':
             self.require(tag, shown & presented & two_frames,
@@ -181,7 +189,7 @@ class Smoke:
             self.require(key, marker in output.splitlines(), f'missing {marker!r} in stdout: {output[-512:]!r}')
             if key == 'architecture':
                 self.check_fex_mappings()
-            elif key in ('display', 'd3d11'):
+            elif key in ('display', 'd3d11', 'd3d12'):
                 self.check_graphics(key)
 
         # Exercise file-based fonts, GDI and DirectWrite in an isolated prefix.
