@@ -318,6 +318,7 @@ def verify(root, graphics=False):
             check_file(tools, 'fexdarwin-run', 'fex')
             if graphics:
                 check_file(tools, 'wsd', 'fex')
+                check_file(tools, 'FineWineRunnerPlan', 'fex')
         if graphics:
             check_graphics(base)
         with directory(base, WINE) as wine, directory(wine, 'lib/wine') as lib:

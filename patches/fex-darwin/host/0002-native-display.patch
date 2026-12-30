@@ -1,0 +1,179 @@
+wsd: apply FineWine pixel density, usable screen geometry and workspace changes
+
+Use the winemac header from runtime 0282. Cocoa and Win32 share a screen
+origin; only global CoreGraphics operations keep the physical top edge.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -32,6 +32,7 @@
+ #include <stdatomic.h>
+ #include "wsd_protocol.h"
+ #include "finewine-surface.h"
++#include "finewine_display.h"
+
+ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+@@ -42,6 +43,7 @@
+ static id<MTLRenderPipelineState> g_pipe;
+ static BOOL g_exit_on_disconnect;
+ typedef struct { double x, y; } WsdScale; /* pixels per point on each axis, see scale_at() */
++static BOOL g_retina = YES;
+ static int g_render_percent = 100; /* --render-percent, 1 to 100 (PROTOCOL.md, "Render percent") */
+ static uint32_t g_mode_width_px, g_mode_height_px; /* SET_DISPLAY_MODE: the size a game switched the display to, 0: that side is not lowered */
+ static __weak id g_mode_owner;          /* the client that set it, which takes it back when it goes (a WsdClient) */
+@@ -645,10 +647,10 @@
+   BOOL lowered = g_render_percent < 100 || moded;
+   NSScreen *primary = (!w || lowered) ? primary_screen() : nil;
+   double s = w ? w.backingScaleFactor : primary.backingScaleFactor;
+-  s = s > 0 ? s : 1.0;
++  if (!g_retina || s <= 0) s = 1.0;
+   WsdScale r = {s, s};
+   if (lowered) {
+-    NSSize pt = primary.frame.size;
++    NSSize pt = finewine_screen_frame(primary).size;
+     if (g_render_percent < 100) {
+       double min_scale = MAX(640.0 / pt.width, 480.0 / pt.height);
+       r.x = r.y = MIN(s, MAX(s * g_render_percent / 100.0, min_scale));
+@@ -666,13 +668,14 @@
+ static struct wsd_hello_reply display_info(void) {
+   NSScreen *sc = primary_screen();
+   WsdScale s = backing_scale_xy(nil), n = scale_at(nil, NO);
+-  NSRect vf = sc.visibleFrame; /* without the menu bar and the Dock */
+-  struct wsd_hello_reply r = {WSD_PROTOCOL_VERSION, getpid(), (uint32_t)lround(sc.frame.size.width * s.x),
+-                              (uint32_t)lround(sc.frame.size.height * s.y), (uint32_t)sc.maximumFramesPerSecond,
+-                              (uint32_t)lround(s.x * 1000), (int32_t)lround((vf.origin.x - sc.frame.origin.x) * s.x),
+-                              (int32_t)lround((NSMaxY(sc.frame) - NSMaxY(vf)) * s.y),
++  NSRect frame = finewine_screen_frame(sc);
++  NSRect vf = NSIntersectionRect(frame, sc.visibleFrame);
++  struct wsd_hello_reply r = {WSD_PROTOCOL_VERSION, getpid(), (uint32_t)lround(frame.size.width * s.x),
++                              (uint32_t)lround(frame.size.height * s.y), (uint32_t)sc.maximumFramesPerSecond,
++                              (uint32_t)lround(s.x * 1000), (int32_t)lround((vf.origin.x - frame.origin.x) * s.x),
++                              (int32_t)lround((NSMaxY(frame) - NSMaxY(vf)) * s.y),
+                               (uint32_t)lround(vf.size.width * s.x), (uint32_t)lround(vf.size.height * s.y),
+-                              (uint32_t)lround(sc.frame.size.width * n.x), (uint32_t)lround(sc.frame.size.height * n.y)};
++                              (uint32_t)lround(frame.size.width * n.x), (uint32_t)lround(frame.size.height * n.y)};
+   return r;
+ }
+ static struct wsd_hello_reply g_display; /* the screen the clients were last told of */
+@@ -1087,7 +1090,7 @@
+   NSWindow *w = self.window;
+   WsdScale s = backing_scale_xy(w);
+   NSRect content = [w contentRectForFrameRect:w.frame];
+-  double top = NSMaxY(primary_screen().frame);
++  double top = NSMaxY(finewine_screen_frame(primary_screen()));
+   struct wsd_window_frame f = {self.windowId, WSD_FRAME_MOVE | WSD_FRAME_SIZE, (int32_t)lround(content.origin.x * s.x),
+                                (int32_t)lround((top - NSMaxY(content)) * s.y), (uint32_t)lround(content.size.width * s.x),
+                                (uint32_t)lround(content.size.height * s.y)};
+@@ -1318,7 +1321,7 @@
+   NSRect content = [w contentRectForFrameRect:w.frame];
+   if (f->flags & WSD_FRAME_SIZE) content.size = NSMakeSize(f->width / s.x, f->height / s.y);
+   if (f->flags & WSD_FRAME_MOVE) {
+-    double top = NSMaxY(primary_screen().frame);
++    double top = NSMaxY(finewine_screen_frame(primary_screen()));
+     content.origin = NSMakePoint(f->x / s.x, top - f->y / s.y - content.size.height);
+   } else {
+     content.origin.y += [w contentRectForFrameRect:w.frame].size.height - content.size.height; /* keep the top edge */
+@@ -1360,7 +1363,7 @@
+ /* A fullscreen window keeps covering its screen when that screen changes (resolution, scale). The client hears of the
+  * size in pixels when the frame moved, or when the scale did (rescaled): the same points are other pixels then. */
+ - (void)fitScreen:(BOOL)rescaled {
+-  NSRect want = (self.window.screen ?: primary_screen()).frame;
++  NSRect want = finewine_screen_frame(self.window.screen ?: primary_screen());
+   if (!self.fullscreen) return;
+   BOOL moved = !NSEqualRects(self.window.frame, want);
+   if (moved) {
+@@ -1377,7 +1380,7 @@
+   if (self.fullscreen || self.window.miniaturized) return;
+   NSWindow *w = self.window;
+   NSRect content = [w contentRectForFrameRect:w.frame];
+-  double top = NSMaxY(primary_screen().frame);
++  double top = NSMaxY(finewine_screen_frame(primary_screen()));
+   struct wsd_window_frame f = {self.windowId, WSD_FRAME_MOVE | WSD_FRAME_SIZE, (int32_t)lround(content.origin.x * old.x),
+                                (int32_t)lround((top - NSMaxY(content)) * old.y), (uint32_t)lround(content.size.width * old.x),
+                                (uint32_t)lround(content.size.height * old.y)};
+@@ -1392,7 +1395,7 @@
+     self.savedFrame = w.frame;
+     self.savedStyle = w.styleMask;
+     w.styleMask = NSWindowStyleMaskBorderless;
+-    [w setFrame:w.screen ? w.screen.frame : primary_screen().frame display:YES];
++    [w setFrame:finewine_screen_frame(w.screen ?: primary_screen()) display:YES];
+     @try {
+       NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+     } @catch (NSException *ex) {
+@@ -1474,7 +1477,7 @@
+  * with the scale alone, a warp into a window showing a frame taller than its view came back lower (a 1418 px high
+  * frame in a 1359 px view, as Killing Floor's: a warp to y=709 comes back as 740). Elsewhere, the screen's scale. */
+ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
+-  double top = NSMaxY(primary_screen().frame);
++  double top = NSMaxY(finewine_screen_frame(primary_screen()));
+   for (NSWindow *nw in NSApp.orderedWindows) {
+     if (![nw isKindOfClass:WsdNSWindow.class]) continue;
+     WsdWindow *w = (WsdWindow *)nw.delegate;
+@@ -1493,7 +1496,8 @@
+       return [w screenPointForPixel:NSMakePoint(cx, cy)];
+   }
+   WsdScale s = backing_scale_xy(nil);
+-  return CGPointMake(x / s.x, y / s.y);
++  /* CGWarpMouseCursorPosition, unlike Wine, uses the complete physical screen. */
++  return CGPointMake(x / s.x, y / s.y + finewine_camera_inset(primary_screen()));
+ }
+
+ @implementation WsdClient
+@@ -2048,7 +2052,7 @@
+     NSWindow *nw = best.window;
+     if (m->kind == 4) {
+       /* the AppKit calls behind the title bar, its buttons and the Dock: the delegate sees what a user does */
+-      double top = NSMaxY(primary_screen().frame);
++      double top = NSMaxY(finewine_screen_frame(primary_screen()));
+       NSRect f = nw.frame;
+       switch (m->a) {
+       case WSD_DEBUG_WINDOW_MOVE: [nw setFrameTopLeftPoint:NSMakePoint(m->b, top - m->reserved)]; break;
+@@ -2398,13 +2402,14 @@
+
+ /* The screen with the menu bar changed (resolution, scale, a screen plugged in or out): fullscreen windows take the
+  * new frame and the clients hear of it (EV_DISPLAY), as Wine's Mac driver tells Wine
+- * (-applicationDidChangeScreenParameters:). A work area alone (the Dock shown or hidden) is not news: the client
+- * gives the game the whole screen. */
++ * (-applicationDidChangeScreenParameters:). Include changes to the Dock and menu bar. */
+ static BOOL screens_changed(void) {
+   struct wsd_hello_reply r = display_info();
+   BOOL rescaled = r.backing_scale_x1000 != g_display.backing_scale_x1000 ||
+                   r.display_width_px != g_display.display_width_px || r.display_height_px != g_display.display_height_px;
+   BOOL changed = rescaled || r.max_refresh_hz != g_display.max_refresh_hz ||
++                 r.work_x != g_display.work_x || r.work_y != g_display.work_y ||
++                 r.work_width != g_display.work_width || r.work_height != g_display.work_height ||
+                  r.native_width_px != g_display.native_width_px || r.native_height_px != g_display.native_height_px;
+   g_display = r; /* fitScreen already needs the new size to place the overlay and send EV_RESIZE */
+   for (WsdClient *c in g_clients)
+@@ -2422,7 +2427,7 @@
+  * waits for it. */
+ static void set_display_mode(WsdClient *client, uint32_t width, uint32_t height) {
+   WsdScale base = scale_at(nil, NO);
+-  NSSize pt = primary_screen().frame.size;
++  NSSize pt = finewine_screen_frame(primary_screen()).size;
+   uint32_t native_w = (uint32_t)lround(pt.width * base.x), native_h = (uint32_t)lround(pt.height * base.y);
+   uint32_t want_w = width && width < native_w ? width : 0, want_h = height && height < native_h ? height : 0;
+   WsdScale old = backing_scale_xy(nil);
+@@ -2654,6 +2659,7 @@
+     const char *dir = NULL, *render_percent = NULL;
+     for (int i = 1; i < argc; i++) {
+       if (!strcmp(argv[i], "--dir") && i + 1 < argc) dir = argv[++i];
++      else if (!strcmp(argv[i], "--no-retina")) g_retina = NO;
+       else if (!strcmp(argv[i], "--exit-on-disconnect")) g_exit_on_disconnect = YES;
+       else if (!strcmp(argv[i], "--render-percent")) /* a following option is not its value */
+         render_percent = i + 1 < argc && strncmp(argv[i + 1], "--", 2) ? argv[++i] : "(no value)";
+@@ -2778,6 +2784,11 @@
+     LOG("render percent: requested %s, applied %d; the screen's scale %.3f reaches the clients as %.3f (desktop %ux%u px)",
+         render_percent ?: "none", g_render_percent, primary_screen().backingScaleFactor, backing_scale(nil),
+         shown.display_width_px, shown.display_height_px);
++    NSScreen *screen = primary_screen();
++    LOG("FineWine display: points=%.0fx%.0f backing=%.3f retina=%d render=%d desktop=%ux%u work=%d,%d %ux%u inset=%d hz=%u",
++        screen.frame.size.width, screen.frame.size.height, screen.backingScaleFactor, g_retina, g_render_percent,
++        shown.display_width_px, shown.display_height_px, shown.work_x, shown.work_y, shown.work_width, shown.work_height,
++        finewine_camera_inset(screen), shown.max_refresh_hz);
+     [NSApp run];
+   }
+   return 0;

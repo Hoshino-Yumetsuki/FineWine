@@ -99,7 +99,7 @@ def parse(command, words, args):
 
 
 def installation():
-    for name in ('bin/fexdarwin-run', 'bin/wsd', 'run-fex', 'probes/wine-session.sh', 'verify-images.py',
+    for name in ('bin/fexdarwin-run', 'bin/wsd', 'bin/FineWineRunnerPlan', 'run-fex', 'probes/wine-session.sh', 'verify-images.py',
                  'sysroot/bin/sh', 'opt/wine-devel/bin/wine', 'opt/wine-devel/bin/wineserver'):
         path = ROOT / name
         if name not in ('sysroot/bin/sh', 'opt/wine-devel/bin/wine') and path.resolve() != path:
@@ -418,26 +418,22 @@ def claim(prefix, state):
 
 
 def options(command, args, settings):
-    # Only forward settings with a corresponding FEXCore implementation.
-    # Do not parse arbitrary host variables or inject flags by application name.
+    # The app and CLI must use one decoder and one settings policy. Only the
+    # explicit projection made by FineWineCore crosses the FEX host boundary.
     if not isinstance(settings, dict):
         raise Failure('refused', 'invalid prefix settings')
-    result = {key: settings.get(key) is True for key in
-              ('fastX87', 'translateSingleBlocks', 'checkRewrittenCode')}
-    # Reuse FineWine's per-prefix Wine channel field, never the launching
-    # shell's environment. Only Wine's channel syntax goes into --env.
-    channels = settings.get('debugChannels', '')
-    if not isinstance(channels, str) or len(channels) > 1024:
-        raise Failure('refused', 'invalid Wine debug channel list')
-    if channels in ('', '-all') and settings.get('debugLogging') is True:
-        channels = '+timestamp,+pid,err+all,fixme+all,warn+threadname,+loaddll'
-    if channels:
-        if not all(re.fullmatch(r'(?:trace|warn|err|fixme)?[+-][a-zA-Z0-9_]+', token)
-                   for token in channels.split(',')):
-            raise Failure('refused', 'invalid Wine debug channel list')
-        result['debugChannels'] = channels
+    env = {k: os.environ[k] for k in ('HOME', 'TMPDIR') if k in os.environ}
+    try:
+        plan = subprocess.run([ROOT / 'bin/FineWineRunnerPlan'], env=env, cwd=ROOT, timeout=10,
+                              input=json.dumps(settings, allow_nan=False).encode(), capture_output=True)
+    except subprocess.TimeoutExpired as exc:
+        raise Failure('runner', 'FineWineCore launch plan timed out') from exc
+    if plan.returncode:
+        if plan.returncode == 126:
+            raise Failure('refused', plan.stderr.decode('utf-8', 'replace').strip())
+        raise Failure('runner', 'cannot prepare FineWineCore launch plan')
+    result = json.loads(plan.stdout)
     key = args.app_key if command == 'launch' else None
-    result['compactBlockRecords'] = settings.get('compactBlockRecords', True) is True
     result['probe'] = key in PROGRAMS
     result['graphics'] = key not in ('architecture', 'driver') and not (
         command == 'launch' and args.path and args.path.casefold() == (SYSTEM + 'cmd.exe').casefold())
@@ -489,7 +485,7 @@ def launch(command, args, prefix, state, waiters, config):
 
 def query(command, args):
     if command == 'hello':
-        return {'protocol': 1, 'runner': RUNTIME, 'version': '1.0', 'features': ['fex.darwin.v1']}
+        return {'protocol': 1, 'runner': RUNTIME, 'version': '1.0', 'features': ['fex.darwin.v1', 'fex.display.v1']}
     if command == 'targets':
         return {'targets': [{'id': TARGET, 'name': 'Darwin / FEX x64', 'state': 'stopped'}]}
     prefix, state, _ = prefix_state(args)

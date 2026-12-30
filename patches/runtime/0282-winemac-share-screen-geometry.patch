@@ -1,0 +1,78 @@
+winemac: share the native camera inset with the Darwin FEX display server
+
+Extract the existing 0025/0181 calculation. The in-process driver retains
+its fullscreen mode gate. The external Cocoa presenter builds the same header
+for its screen, work area, window positions and pointer origin.
+
+Generated-by: LLM
+
+diff --git a/dlls/winemac.drv/cocoa_display.m b/dlls/winemac.drv/cocoa_display.m
+--- a/dlls/winemac.drv/cocoa_display.m
++++ b/dlls/winemac.drv/cocoa_display.m
+@@ -882,24 +882,12 @@
+  */
+ extern int macdrv_finewine_fullscreen_mode(void);   /* cocoa_window.m; 2 is "a Space of its own" */
+
++#include "finewine_display.h"
++
+ static int finewine_screen_top_inset(NSScreen* screen)
+ {
+-    int inset = 0;
+-
+     if (macdrv_finewine_fullscreen_mode() != 2) return 0;
+-    if (getenv("FINEWINE_KEEP_CAMERA_ROWS")) return 0;
+-    if (@available(macOS 12.0, *))
+-    {
+-        CGFloat housing = screen.safeAreaInsets.top;
+-        if (housing > 0)
+-        {
+-            /* The Space starts one point below the housing. The desktop menu bar
+-             * can extend farther down and changes when entering full screen. */
+-            inset = (int)ceil(housing + 1);
+-            if (inset >= NSHeight(screen.frame) / 2) inset = 0;
+-        }
+-    }
+-    return inset;
++    return finewine_camera_inset(screen);
+ }
+
+ int macdrv_finewine_display_top_inset(CGDirectDisplayID display_id)
+diff --git a/dlls/winemac.drv/finewine_display.h b/dlls/winemac.drv/finewine_display.h
+new file mode 100644
+--- /dev/null
++++ b/dlls/winemac.drv/finewine_display.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later
++ * Common to Wine's Mac driver and the FEX native Cocoa display server.
++ * AppKit coordinates start at the bottom left. Keep this frame's origin:
++ * the missing camera rows are at the top, not the bottom.
++ */
++#ifndef FINEWINE_DISPLAY_H
++#define FINEWINE_DISPLAY_H
++
++static inline int finewine_camera_inset(NSScreen *screen)
++{
++    int inset = 0;
++
++    if (getenv("FINEWINE_KEEP_CAMERA_ROWS")) return 0;
++    if (@available(macOS 12.0, *))
++    {
++        CGFloat housing = screen.safeAreaInsets.top;
++        if (housing > 0)
++        {
++            /* The Space starts one point below the housing. The desktop menu bar
++             * can extend farther down and changes when entering full screen. */
++            inset = (int)ceil(housing + 1);
++            if (inset >= NSHeight(screen.frame) / 2) inset = 0;
++        }
++    }
++    return inset;
++}
++static inline NSRect finewine_screen_frame(NSScreen *screen)
++{
++    NSRect frame = screen.frame;
++    frame.size.height -= finewine_camera_inset(screen);
++    return frame;
++}
++
++#endif

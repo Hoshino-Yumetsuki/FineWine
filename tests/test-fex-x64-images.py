@@ -298,7 +298,7 @@ class LayoutTests(unittest.TestCase):
 
     def graphics(self):
         files = {
-            'bin/wsd': macho(),
+            'bin/wsd': macho(), 'bin/FineWineRunnerPlan': macho(),
             'graphics/bin/virgl_test_server': macho(),
             'graphics/libexec/virgl_render_server': macho(),
             'graphics/lib/libepoxy.0.dylib': macho(kind=6),
@@ -311,7 +311,7 @@ class LayoutTests(unittest.TestCase):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-            if path.name in ('wsd', 'virgl_test_server', 'virgl_render_server'):
+            if path.name in ('wsd', 'FineWineRunnerPlan', 'virgl_test_server', 'virgl_render_server'):
                 path.chmod(0o755)
         return files
 

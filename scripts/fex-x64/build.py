@@ -79,6 +79,17 @@ def finish(output, target):
     run(output / 'runner.py', 'hello')
 
 
+def build_plan(output):
+    # Build the very same FineWineCore as the app. No Python reimplementation
+    # of prefix defaults, FEX options, debug policy or Retina DPI rules.
+    args = ['/usr/bin/swift', 'build', '--jobs', '3', '--package-path', REPO / 'finewine-app',
+            '--configuration', 'release', '--product', 'FineWineRunnerPlan']
+    run(*args)
+    path = Path(subprocess.check_output([*args, '--show-bin-path'], text=True).strip()) / 'FineWineRunnerPlan'
+    runpy.run_path(str(HERE / 'verify-images.py'))['macho'](path.read_bytes())
+    shutil.copy(path, output)
+
+
 def build_kernel(output):
     exports = ['KeAcquireGuardedMutex', 'KeAcquireGuardedMutexUnsafe', 'KeReleaseGuardedMutex',
                'KeReleaseGuardedMutexUnsafe', 'KeTryToAcquireGuardedMutex']
@@ -97,8 +108,9 @@ def package(args):
         work = Path(directory)
         output = work / 'runtime'
         # Only the Unix display driver needs the staged ELF libraries.
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=5) as pool:
             host = pool.submit(run, '/usr/bin/nice', '-n', '10', HERE / 'build-host.sh', work / 'host')
+            plan = pool.submit(build_plan, work / 'FineWineRunnerPlan')
             windows = pool.submit(probes, work / 'probes')
             kernel = pool.submit(build_kernel, work / 'kernel')
             neptune = pool.submit(run, HERE / 'build-neptune.sh', '--patch-dir', PATCHES / 'neptune',
@@ -107,6 +119,7 @@ def package(args):
             run(sys.executable, '-IB', HERE / 'packages.py', '--cache', args.cache, '--output', output)
             run('/usr/bin/nice', '-n', '10', HERE / 'build-display-drivers.sh', '--runtime', output,
                 '--patch-dir', PATCHES / 'wine', '--output', work / 'drivers')
+            plan.result()
             windows.result()
             kernel.result()
             aliases.result()
@@ -118,6 +131,7 @@ def package(args):
         (work / 'drivers/wineobelisk.so').replace(output / 'opt/wine-devel/lib/wine/x86_64-unix/wineobelisk.so')
         (work / 'font-aliases.reg').rename(work / 'probes/font-aliases.reg')
         (work / 'host/bin').rename(output / 'bin')
+        (work / 'FineWineRunnerPlan').rename(output / 'bin/FineWineRunnerPlan')
         (work / 'host/licenses/fex-darwin').rename(output / 'licenses/fex-darwin')
         (work / 'probes').rename(output / 'probes')
         finish(output, target)

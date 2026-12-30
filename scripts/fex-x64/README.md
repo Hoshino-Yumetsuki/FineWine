@@ -87,6 +87,12 @@ cross-prefix interference; it is **not** a security sandbox for untrusted code.
 
 ## Reuse and limits
 
+- The app and the runner's `FineWineRunnerPlan` link the same FineWineCore.
+  On runners advertising `fex.display.v1`, the existing Retina, automatic or
+  manual DPI and fixed render-size controls apply to the primary screen. The
+  Cocoa presenter and FineWine's Mac driver share the 0025/0181 camera geometry
+  via 0282. This does not enable multiple displays, automatic MetalFX or the
+  native driver's full-screen Spaces.
 - FineWine FEX patch 0008, compact block records (default on), `fastX87`,
   `checkRewrittenCode` and `translateSingleBlocks` come from the existing
   performance settings. The existing diagnostics panel also passes `debugLogging`
@@ -117,12 +123,13 @@ for test in tests/test-fex-x64-*.py tests/runtime/fex-x64-cross-test.py; do
 done
 python3 -IB tests/runtime/fex-x64-smoke.py "$RT"
 python3 -IB tests/runtime/fex-x64-cross.py "$RT"
+python3 -IB tests/runtime/fex-x64-display.py "$RT"
 FINEWINE_TEST_FEX_X64="$RT" FINEWINE_RUN_FEX_X64_TESTS=1 \
     swift test --package-path finewine-app --filter 'FEXRunnerTests|RunnerTests|RunnerPresentationTests'
 ```
 
 The graphical checks need a visible, unlocked desktop. Use `--work NEW_DIR` on
-smoke/cross to preserve only logs and result records. Smoke checks live images
+smoke/cross/display to preserve only logs and result records. Smoke checks live images
 of the main process, child, `services.exe`, `winedevice.exe` and FEX-hosted Unix
 mappings. The SCM-loaded test driver must first acquire, contend for and release
 a guarded mutex, then return an actual 20-byte buffered IOCTL reply and stop.
@@ -130,3 +137,5 @@ Smoke also tests GDI, D3D11 shader execution and pixel readback, real compositor
 events, CJK, UTF-8 arguments, full DWORD exit codes and simultaneous isolated
 prefixes. Cross deliberately collides two clients' window slots and requires
 new visible frames after a move, followed by detach before host destruction.
+Display changes the same disposable prefix repeatedly and compares the actual
+Windows mode, work area, DPI and refresh rate with Cocoa's primary screen.

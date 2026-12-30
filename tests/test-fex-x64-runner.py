@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline runner tests. Only dummy helpers run; no FEX, Cocoa, or Wine."""
+"""Offline runner tests. Use dummy process helpers, never FEX or Wine."""
 
 import io
 import json
@@ -95,12 +95,22 @@ class RunnerTests(unittest.TestCase):
         self.home.mkdir()
         self.runner = self.root / 'runner.py'
         shutil.copy(RUNNER, self.runner)
-        self.assets = ('bin/fexdarwin-run', 'bin/wsd', 'probes/wine-session.sh', 'verify-images.py',
+        self.assets = ('bin/fexdarwin-run', 'bin/wsd', 'bin/FineWineRunnerPlan', 'probes/wine-session.sh', 'verify-images.py',
                        'sysroot/bin/sh', 'opt/wine-devel/bin/wine', 'opt/wine-devel/bin/wineserver')
         for name in self.assets:
             item = self.root / name
             item.parent.mkdir(parents=True, exist_ok=True)
             item.touch(mode=0o700)
+        plan = self.root / 'bin/FineWineRunnerPlan'
+        plan.write_text('#!' + sys.executable + '\n' + r'''
+import json, sys, os
+settings = json.load(sys.stdin)
+assert set(os.environ).isdisjoint({'WINEPREFIX','WINEDEBUG','DYLD_LIBRARY_PATH','PATH'})
+if settings.get('bad'):
+    print('invalid FineWine prefix settings', file=sys.stderr)
+    sys.exit(126)
+print(json.dumps({'plan': settings.get('testID', 'default')}))
+''')
         backend = self.root / 'run-fex'
         backend.write_text('#!' + sys.executable + '\n' + FAKE_BACKEND)
         backend.chmod(0o700)
@@ -144,7 +154,8 @@ class RunnerTests(unittest.TestCase):
 
     def test_queries_are_offline(self):
         hello = self.query('hello')
-        self.assertEqual((hello['protocol'], hello['runner'], hello['features']), (1, RUNTIME, ['fex.darwin.v1']))
+        self.assertEqual((hello['protocol'], hello['runner'], hello['features']),
+                         (1, RUNTIME, ['fex.darwin.v1', 'fex.display.v1']))
         self.assertEqual([t['id'] for t in self.query('targets')['targets']], ['x64'])
         self.assertTrue(self.query('check')['ok'])
         programs = self.query('programs', '--icons', self.base / 'icons')['programs']
@@ -331,33 +342,22 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len({c['request'] for c in calls}), len(calls))
         self.assertTrue(all(c['cwd'] == '' and not Path(c['request']).exists() for c in calls))
 
-    def test_fex_options_are_typed_and_isolated(self):
-        self.write_prefix(self.prefix, settings={'fastX87': True, 'translateSingleBlocks': True,
-                                                'checkRewrittenCode': 'yes', 'unknown': 'ignored', 'compactBlockRecords': False})
+    def test_planner_receives_only_its_own_prefix_settings(self):
+        self.write_prefix(self.prefix, settings={'testID': 'first', 'unknown': 'not transported'})
         self.call('launch', '--app-key', 'architecture')
         other = self.base / 'other'
-        self.write_prefix(other, id=str(uuid.uuid4()), settings={'checkRewrittenCode': True})
+        self.write_prefix(other, id=str(uuid.uuid4()), settings={'testID': 'second'})
         self.call('launch', '--app-key', 'driver', prefix=other)
         a, b = self.calls()
-        self.assertEqual(a['settings'], dict(fastX87=True, translateSingleBlocks=True,
-                                             checkRewrittenCode=False, compactBlockRecords=False, graphics=False, probe=True))
-        self.assertFalse(b['settings']['fastX87'])
-        self.assertTrue(b['settings']['compactBlockRecords'])
-        self.assertTrue(b['settings']['checkRewrittenCode'])
+        self.assertEqual(a['settings'], dict(plan='first', graphics=False, probe=True))
+        self.assertEqual(b['settings'], dict(plan='second', graphics=False, probe=True))
         self.assertNotEqual(a['state'], b['state'])
 
-    def test_diagnostics_are_typed_and_prefix_local(self):
-        channels = 'fixme-all,trace+service,trace+driverinit,trace+loaddll'
-        for settings, expected in [({'debugChannels': channels}, channels),
-                                   ({'debugChannels': '-all'}, '-all'),
-                                   ({'debugLogging': True}, '+timestamp,+pid,err+all,fixme+all,warn+threadname,+loaddll')]:
-            self.write_prefix(self.prefix, settings=settings)
-            self.call('launch', '--app-key', 'driver')
-            self.assertEqual(self.calls()[-1]['settings']['debugChannels'], expected)
-        for invalid in (42, ['-all'], '+dll\n', '+dll,', '+dll;echo', '+dll=foo', '++dll', '+' + 'a' * 1024):
-            self.write_prefix(self.prefix, settings={'debugChannels': invalid})
-            self.call('launch', '--app-key', 'driver', status=126)
-        self.assertEqual(len(self.calls()), 3)
+    def test_bad_settings_never_reach_the_engine(self):
+        self.write_prefix(self.prefix, settings={'bad': True})
+        self.call('launch', '--app-key', 'driver', status=126)
+        self.assertFalse((self.root / 'calls').exists())
+        self.assertFalse(self.state.exists())
 
     def test_graphical_probes_and_tools_are_explicit(self):
         self.call('launch', '--app-key', 'display')

@@ -129,7 +129,13 @@ grep -qx 'HAS_CLANG_PRESERVE_ALL:INTERNAL=1' "$core/CMakeCache.txt" || die 'FEX 
 # the exported copy, never to the upstream working tree or FineWine itself.
 here=$(cd -P -- "$(dirname -- "$0")" && pwd)
 cp "$here/finewine-surface.h" "$src/wsd/"
-/usr/bin/git -C "$src" apply -p1 "$here/../../patches/fex-darwin/host/0001-child-surfaces.patch"
+# Extract only the shared header added to the standard Wine patch series.
+/usr/bin/git -C "$src" apply --include='dlls/winemac.drv/finewine_display.h' \
+    "$here/../../patches/runtime/0282-winemac-share-screen-geometry.patch"
+cp "$src/dlls/winemac.drv/finewine_display.h" "$src/wsd/"
+for patch in "$here"/../../patches/fex-darwin/host/*.patch; do
+    /usr/bin/git -C "$src" apply -p1 "$patch"
+done
 
 # Upstream wsd/build.sh writes bin/wsd beside its sources. Run it only on the
 # private snapshot, with Apple's clang and codesign, not the caller's checkout.

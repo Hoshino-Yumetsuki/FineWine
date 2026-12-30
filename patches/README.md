@@ -637,6 +637,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0279` | ntdll, server: resolve child opens on managed object-only drive letters | FineWine |
 | `0280` | ntoskrnl, server: pair object callbacks with local kernel handle creation, not reference lookup | FineWine |
 | `0281` | ntdll, server: distinguish submitted path forms and collected device CREATE results on request | FineWine |
+| [`0282`](runtime/0282-winemac-share-screen-geometry.patch) | winemac and the native FEX presenter: use the same camera inset and full-screen frame | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 

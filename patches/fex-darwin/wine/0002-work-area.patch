@@ -1,0 +1,61 @@
+wineobelisk: honor the WSD work area without shrinking the fullscreen monitor.
+
+Clip the menu bar and Dock insets in the same display snapshot as the current
+mode. Keep the full monitor for fullscreen windows and fall back to it for
+missing or disjoint work areas.
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -1076,31 +1076,37 @@
+                                                      {1440,900}, {1600,900}, {1680,1050}, {1920,1080}, {1920,1200},
+                                                      {2560,1080}, {2560,1440}, {2560,1600}, {3440,1440} };
+     struct pci_id pci_id = { 0 };
+     struct gdi_monitor monitor = { 0 };
++    struct wsd_hello_reply display;
+     DEVMODEW current = { .dmSize = sizeof(current) }, modes[ARRAY_SIZE(extra) + 2];
+     UINT i, count = 0, hz, width, height, native_width, native_height;
+
+     pthread_mutex_lock( &display_lock );
+-    hz = hello.max_refresh_hz ? hello.max_refresh_hz : 60;
+-    width = hello.display_width_px;
+-    height = hello.display_height_px;
++    display = hello;
++    pthread_mutex_unlock( &display_lock );
++
++    hz = display.max_refresh_hz ? display.max_refresh_hz : 60;
++    width = display.display_width_px;
++    height = display.display_height_px;
+     /* The modes are those of the screen as it is without the mode a game chose (OBELISK_ChangeDisplaySettings); a wsd
+      * from before the display mode tells no native size, its screen is always that one. */
+-    native_width = hello.native_width_px ? hello.native_width_px : width;
+-    native_height = hello.native_height_px ? hello.native_height_px : height;
+-    pthread_mutex_unlock( &display_lock );
+-
+-    if (!width || !height) return STATUS_NOT_IMPLEMENTED;
++    native_width = display.native_width_px ? display.native_width_px : width;
++    native_height = display.native_height_px ? display.native_height_px : height;
++
++    if (!width || !height || width > MAXLONG || height > MAXLONG) return STATUS_NOT_IMPLEMENTED;
+
+     manager->add_gpu( NULL, &pci_id, NULL, param );
+     manager->add_source( "wsd", DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE,
+                          NtUserGetSystemDpiForProcess( NULL ), param );
+     SetRect( &monitor.rc_monitor, 0, 0, width, height );
+-    /* The whole screen, not wsd's work area: Rocket League places its borderless window from the work area (at y 60
+-     * under a 30 px menu bar), which then no longer covers the screen and is not fullscreen. AppKit keeps a title
+-     * bar below the menu bar by itself (WSD_EV_FRAME). */
+-    monitor.rc_work = monitor.rc_monitor;
++    /* WSD already uses top-left pixels in the current mode. Widen the signed origins before adding
++     * unsigned extents, then clip to the monitor. Older servers report an empty work area. */
++    monitor.rc_work.left = max( monitor.rc_monitor.left, display.work_x );
++    monitor.rc_work.top = max( monitor.rc_monitor.top, display.work_y );
++    monitor.rc_work.right = min( monitor.rc_monitor.right, (INT64)display.work_x + display.work_width );
++    monitor.rc_work.bottom = min( monitor.rc_monitor.bottom, (INT64)display.work_y + display.work_height );
++    if (IsRectEmpty( &monitor.rc_work )) monitor.rc_work = monitor.rc_monitor;
+     manager->add_monitor( &monitor, param );
+
+     current.dmFields = DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT |
+                        DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY | DM_POSITION;
