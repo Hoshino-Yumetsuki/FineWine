@@ -149,6 +149,17 @@ int main(void)
     CHECK(readback(context, back, staging, cyan));
     CHECK(IDXGISwapChain_Present(chain, 0, 0));
 
+    /* Submit more distinct frames after the two pixel-checked frames. The
+     * Cocoa overlay can be attached after the first show diagnostic; the
+     * supervisor also requires at least two real compositor completions. */
+    for (UINT i = 0; i < 10; ++i)
+    {
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+        Sleep(35);
+        ID3D11DeviceContext_ClearRenderTargetView(context, target, clear);
+        if (i & 1) ID3D11DeviceContext_Draw(context, 3, 0);
+        CHECK(IDXGISwapChain_Present(chain, 1, 0));
+    }
     /* wsd observes presentation separately. Keep the window alive for its show+1s log. */
     start = GetTickCount();
     while (IsWindowVisible(window) && GetTickCount() - start < 1100)
@@ -157,7 +168,7 @@ int main(void)
         Sleep(20);
     }
     CHECK(ID3D11Device_GetDeviceRemovedReason(device));
-    fprintf(stderr, "fex-x64-d3d: clear + draw, two full %ux%u back-buffer readbacks, Present=S_OK twice\n",
+    fprintf(stderr, "fex-x64-d3d: clear + draw, two full %ux%u back-buffer readbacks, 12 successful Present calls\n",
             WIDTH, HEIGHT);
     ok = 1;
 done:
