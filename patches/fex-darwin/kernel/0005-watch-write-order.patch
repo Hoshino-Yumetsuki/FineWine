@@ -41,11 +41,10 @@ diff --git a/lkd/src/mm/lkd_mm_watch.h b/lkd/src/mm/lkd_mm_watch.h
 diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
 --- a/lkd/src/mm/watch.c
 +++ b/lkd/src/mm/watch.c
-@@ -37,6 +37,19 @@
- static uint64_t wbits_bytes;
+@@ -38,6 +38,19 @@
  static pthread_mutex_t wlk;
  static int wlk_ready;
-+
+ 
 +/* Keep every alias protected while the engine drops its translations. A compiler
 + * may watch the same bytes again between callbacks or before we regain wlk.
 + * In that case leave the whole group armed and let the store fault again.
@@ -58,9 +57,10 @@ diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
 +};
 +static struct watch_drop *drops;
 +static _Atomic int dropping;
- 
++
  static void wlk_init(void)
  {
+     pthread_mutexattr_t a;
 @@ -53,6 +66,8 @@
  void mm_watch_fork_child(void)
  {
@@ -70,7 +70,7 @@ diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
      wlk_ready = 1;
  }
  
-@@ -229,6 +244,13 @@
+@@ -229,9 +244,18 @@
  
  #define MAX_ALIASES 16
  
@@ -84,7 +84,12 @@ diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
  /* Watch lock held. */
  static void watch_page(lkd_mm *mm, uint64_t p)
  {
-@@ -241,7 +263,10 @@
++    /* A new view can reuse an address still listed in another object's drop. */
++    keep_watch(p);
+     if (set_bit(p)) return;
+     mm_host_protect(p, mm_hps, wanted_prot(mm, p));
+ }
+@@ -241,7 +265,10 @@
  {
      uint64_t al[MAX_ALIASES];
      int n = mm_alias_pages(mm, p, al, MAX_ALIASES), any = 0;
@@ -96,7 +101,7 @@ diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
      if (any) watch_page(mm, p);
  }
  
-@@ -339,8 +364,10 @@
+@@ -339,8 +366,10 @@
      } else {
          for (int i = 0; i < n; i++) {
              uint64_t qe = sh[i].hi;
@@ -108,7 +113,7 @@ diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
          }
      }
      mm_watch_unlock();
-@@ -354,15 +381,18 @@
+@@ -354,12 +383,12 @@
      uint64_t end = gva + len;
      if (end < gva || !in_window(gva) || end > mm_win.g_hi) return -LX_EFAULT;
      uint64_t p0 = HP_DOWN(gva), pe = HP_UP(end);
@@ -122,20 +127,11 @@ diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
 +        if (mm_watched(p)) { keep_watch(p); continue; }
          uint64_t al[MAX_ALIASES];
          int n = mm_alias_pages(mm, p, al, MAX_ALIASES);   /* p itself, and every view of the same bytes */
--        for (int i = 0; i < n; i++) watch_page(mm, al[i]);
-+        for (int i = 0; i < n; i++) {
-+            keep_watch(al[i]);
-+            watch_page(mm, al[i]);
-+        }
-     }
-     mm_watch_unlock();
-     return 0;
-@@ -380,6 +410,24 @@
-             KERN_SUCCESS || a > (mach_vm_address_t)(uintptr_t)mm_h(p))
-         return -1;
+         for (int i = 0; i < n; i++) watch_page(mm, al[i]);
+@@ -382,6 +411,24 @@
      return info.protection & (VM_PROT_READ | VM_PROT_WRITE);
-+}
-+
+ }
+ 
 +/* Enter and return with wlk held. Never wait for the compiler under wlk:
 + * it takes this lock while holding the engine's shared invalidation lock.
 + * Overlapping writers may each flush; neither can open a page before a
@@ -152,10 +148,12 @@ diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
 +    while (*link != &d) link = &(*link)->next;
 +    *link = d.next;
 +    return !d.rearmed;
- }
- 
++}
++
  /* Unwatch the host page of gva: invalidate its translations (watch lock NOT held), then restore the
-@@ -398,27 +446,27 @@
+  * protection. need_vma_write: the guest VMA at gva must allow the write (a guest store); 0 for FOLL_FORCE
+  * writes of LKD itself. Returns 0 when the write is not allowed, 2 when this call found the page watched
+@@ -398,27 +445,27 @@
          mrw_rdunlock(&mm->vlock);
          if (!ok) return 0;
      }

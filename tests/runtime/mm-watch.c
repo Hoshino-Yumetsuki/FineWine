@@ -146,7 +146,7 @@ static void aliases(void)
 /* Run a competing operation while the first invalidation is still in the
  * engine. The worker finishes before we record the callback: no sleeps or
  * concurrent access to the recording fake. Inspect the actual VM rights. */
-enum overlap { NONE, WRITER, REWATCH, NEW_VIEW };
+enum overlap { NONE, WRITER, REWATCH, NEW_VIEW, REPLACE_VIEW };
 static enum overlap overlap;
 static uint64_t writer, alias, code;
 static unsigned early_writes;
@@ -176,6 +176,7 @@ static void during_invalidation(uint64_t addr, uint64_t len)
     fake_engine_ops.invalidate_code(addr, len);
     if (action == REWATCH) watch(code, 1);
     if (action == NEW_VIEW) map_at(alias + MiB, HP, RW, SH, reopened, 0);
+    if (action == REPLACE_VIEW) map_at(alias, HP, RW, SH, other, 0);
 }
 
 static void ordering(void)
@@ -191,7 +192,7 @@ static void ordering(void)
     CHECK(invalidated(code) && (protection(writer) & VM_PROT_WRITE));
     teardown();
 
-    for (enum overlap action = REWATCH; action <= NEW_VIEW; action++) {
+    for (enum overlap action = REWATCH; action <= REPLACE_VIEW; action++) {
         setup();
         writer = start;
         code = writer + MiB;
@@ -200,10 +201,28 @@ static void ordering(void)
         map_at(code, HP, RX, SH, file, 0);
         map_at(alias, HP, RW, SH, reopened, 0);
         watch(code, 1);
+        if (action == REPLACE_VIEW) {
+            map_at(alias + MiB, HP, RX, SH, other, 0);
+            watch(alias + MiB, 1);
+        }
         fake_engine_reset();
         overlap = action;
         CHECK(lkd_mm_code_write_fault(writer) == 1);
         CHECK(invalidated(code));
+        if (action == REPLACE_VIEW) {
+            /* The old flush must not reopen a new view of unrelated translated bytes. */
+            CHECK(lkd_mm_code_watched(alias) && protection(alias) == VM_PROT_READ);
+            fake_engine_reset();
+            CHECK(lkd_mm_code_write_fault(alias) == 1);
+            CHECK(invalidated(alias + MiB) && !invalidated(code));
+            CHECK(protection(alias) & VM_PROT_WRITE);
+            *(volatile uint8_t *)lkd_g2h(alias) = 92;
+            CHECK(*(volatile uint8_t *)lkd_g2h(alias + MiB) == 92);
+            CHECK(lkd_mm_code_write_fault(writer) == 1);
+            CHECK(invalidated(code) && !lkd_mm_code_watched(writer));
+            teardown();
+            continue;
+        }
         CHECK(protection(writer) == VM_PROT_READ && protection(alias) == VM_PROT_READ);
         if (action == NEW_VIEW) CHECK(protection(alias + MiB) == VM_PROT_READ);
         fake_engine_reset();
@@ -217,7 +236,7 @@ static void ordering(void)
     }
     alarm(0);
     CHECK(!early_writes);
-    puts("mm-watch: overlapping writer, retranslation and late view PASS");
+    puts("mm-watch: overlapping writer, retranslation, late and replacement views PASS");
 }
 
 static void holes(void)
