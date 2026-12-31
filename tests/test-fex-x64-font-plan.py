@@ -40,6 +40,28 @@ class FontPlan(unittest.TestCase):
         link.unlink()
         self.assertTrue((self.request('repair') / 'fonts.reg').is_file())
 
+    def test_initial_palette_only_for_absent_prefix_and_never_part_of_font_stamp(self):
+        home = self.root / 'empty'
+        home.mkdir()
+        palette = self.aliases.read_bytes() + r'[HKEY_CURRENT_USER\Control Panel\Colors]'.encode('utf-16le')
+        stamps = []
+        for attempt in ('first', 'second'):
+            out = self.root / attempt
+            out.mkdir()
+            plan(home, out, self.aliases, self.fonts, initial_colors=palette)
+            reg = (out / 'fonts.reg').read_bytes().decode('utf-16')
+            self.assertEqual('Control Panel' in reg, attempt == 'first')
+            stamps.append((out / 'font-id').read_bytes())
+            (home / 'prefix').mkdir(exist_ok=True)
+        self.assertEqual(*stamps)
+
+    def test_system_font_is_an_optional_read_only_mac_source(self):
+        font = self.fonts / 'SFNS.ttf'
+        font.touch(mode=0o644)
+        self.assertIn(str(font), (self.request() / 'fonts.list').read_text().splitlines())
+        (self.windows / font.name).write_bytes(b'local')
+        self.assertNotIn(str(font), (self.request('again') / 'fonts.list').read_text().splitlines())
+
     def test_regular_public_fonts_only(self):
         (self.fonts / 'STHeiti Link.ttc').symlink_to(self.aliases)
         (self.fonts / 'STHeiti Broken.ttc').symlink_to(self.root / 'not-present')

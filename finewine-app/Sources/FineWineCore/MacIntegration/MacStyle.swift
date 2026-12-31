@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 
 /// The parts of the Mac's look that Windows controls are made to follow.
 public struct MacAppearance: Codable, Equatable, Sendable {
@@ -25,6 +26,24 @@ public struct MacAppearance: Codable, Equatable, Sendable {
                   accentGreen: try c.decode(Int.self, forKey: .accentGreen),
                   accentBlue: try c.decode(Int.self, forKey: .accentBlue),
                   displayScale: try c.decodeIfPresent(Double.self, forKey: .displayScale) ?? 2)
+    }
+
+    /// Resolve AppKit's dynamic colors identically for the app and the standalone runner.
+    @MainActor public static func resolve(_ appearance: NSAppearance, displayScale: Double) -> MacAppearance {
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        var accent = MacAppearance.standard
+        // Resolve the dynamic accent colour under the app's own appearance.
+        appearance.performAsCurrentDrawingAppearance {
+            if let rgb = NSColor.controlAccentColor.usingColorSpace(.sRGB) {
+                accent = MacAppearance(isDark: isDark,
+                                       accentRed: Int((rgb.redComponent * 255).rounded()),
+                                       accentGreen: Int((rgb.greenComponent * 255).rounded()),
+                                       accentBlue: Int((rgb.blueComponent * 255).rounded()))
+            }
+        }
+        accent.isDark = isDark
+        accent.displayScale = displayScale
+        return accent
     }
 
     /// macOS's default blue accent in light mode.
@@ -124,18 +143,28 @@ public enum MacStyle {
         return bytes
     }
 
-    /// The edits that style a prefix for `appearance`.
-    public static func registryEdits(for appearance: MacAppearance) -> [RegistryEdit] {
+    /// System colours only. This does not reset fonts or window metrics.
+    static func colorEdits(for appearance: MacAppearance) -> [RegistryEdit] {
         var edits: [RegistryEdit] = []
         for (name, rgb) in colors(for: appearance).sorted(by: { $0.key < $1.key }) {
             edits.append(.string(colorsKey, name, "\(rgb.0) \(rgb.1) \(rgb.2)"))
         }
+        return edits
+    }
+
+    static func themeEdit(for appearance: MacAppearance) -> RegistryEdit {
+        // Wine's built-in theme only exists in a light version.
+        .string(themeKey, "ThemeActive", appearance.isDark ? "0" : "1")
+    }
+
+    /// The edits that style a prefix for `appearance`.
+    public static func registryEdits(for appearance: MacAppearance) -> [RegistryEdit] {
+        var edits = colorEdits(for: appearance)
         edits += wineFontEdits()
         // Smooth text, greyscale rather than coloured sub-pixels, as macOS does.
         edits.append(.string(desktopKey, "FontSmoothing", "2"))
         edits.append(.dword(desktopKey, "FontSmoothingType", 1))
-        // Wine's built-in theme only exists in a light version.
-        edits.append(.string(themeKey, "ThemeActive", appearance.isDark ? "0" : "1"))
+        edits.append(themeEdit(for: appearance))
         return edits
     }
 

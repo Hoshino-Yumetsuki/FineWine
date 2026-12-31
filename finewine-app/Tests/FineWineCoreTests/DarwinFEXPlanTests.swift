@@ -2,6 +2,33 @@ import XCTest
 @testable import FineWineCore
 
 final class DarwinFEXPlanTests: XCTestCase {
+    func testInitialPaletteSharesOnlyWineColorsAndThemeWithNativeWine() throws {
+        var settings = PrefixSettings()
+        let dpi = settings.dpiEdit(displayScale: 2)
+        let dpiOnly = RegistryFile.data([dpi])
+        XCTAssertEqual(try DarwinFEXPlan(settings: settings, displayScale: 2).registry, dpiOnly)
+        for dark in [false, true] {
+            let appearance = MacAppearance(isDark: dark, accentRed: 9, accentGreen: 81, accentBlue: 201)
+            let plan = try DarwinFEXPlan(settings: settings, displayScale: 2, initialAppearance: appearance)
+            let palette = MacStyle.registryEdits(for: appearance).filter {
+                $0.key == MacStyle.colorsKey || ($0.key == MacStyle.themeKey && $0.name == "ThemeActive")
+            }
+            XCTAssertEqual(plan.registry, dpiOnly)
+            XCTAssertEqual(plan.initialColors, RegistryFile.data(palette))
+            XCTAssertTrue(palette.allSatisfy { if case .setString = $0.action { return true }; return false })
+            XCTAssertTrue(palette.contains(.string(MacStyle.colorsKey, "ButtonFace", dark ? "50 50 50" : "236 236 236")))
+            XCTAssertTrue(palette.contains(.string(MacStyle.colorsKey, "InfoWindow", dark ? "60 60 60" : "246 246 246")))
+            XCTAssertTrue(palette.contains(.string(MacStyle.colorsKey, "Hilight", "9 81 201")))
+            XCTAssertTrue(palette.contains(.string(MacStyle.themeKey, "ThemeActive", dark ? "0" : "1")))
+        }
+        settings.macAppearance = false
+        settings.macSystemFont = false
+        let off = try DarwinFEXPlan(settings: settings, displayScale: 2, initialAppearance: .standard)
+        XCTAssertEqual(off.registry, dpiOnly)
+        XCTAssertNil(off.initialColors)
+        XCTAssertFalse(off.macSystemFont)
+    }
+
     func testCommonDPIAndBackwardCompatibility() throws {
         for (json, backing, dpi) in [("{}", 2.0, 192), ("{}", 1.0, 96),
                                       (#"{"retinaMode":false}"#, 2.0, 96),
@@ -48,6 +75,52 @@ final class DarwinFEXPlanTests: XCTestCase {
         XCTAssertFalse(changed.roundedWindows)
         XCTAssertEqual(changed.fex, defaults.fex)
         XCTAssertEqual(changed.dpi, defaults.dpi)
+    }
+
+    func testNativeMenuPlanUsesPrefixSwitchesAndOnlyTheDropdownOptOut() throws {
+        var settings = try JSONDecoder().decode(PrefixSettings.self, from: Data("{}".utf8))
+        let defaults = try DarwinFEXPlan(settings: settings, displayScale: 1)
+        XCTAssertTrue(defaults.macMenus && defaults.macMenuBar && defaults.macDropdowns)
+        settings.environment = ["FINEWINE_MAC_MENUS", "FINEWINE_MAC_MENU_BAR", "FINEWINE_MENU_ANSWER",
+                                "FINEWINE_MENU_ANSWER_DELAY", "FINEWINE_MAC_DROPDOWNS"].map {
+            EnvironmentVariable(name: $0, value: "unwanted")
+        }
+        for menus in [false, true] {
+            for bar in [false, true] {
+                settings.macMenus = menus
+                settings.macMenuBar = bar
+                let saved = try JSONDecoder().decode(PrefixSettings.self, from: JSONEncoder().encode(settings))
+                let plan = try DarwinFEXPlan(settings: saved, displayScale: 1)
+                let data = try JSONEncoder().encode(plan)
+                let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                XCTAssertEqual(wire["macMenus"] as? Bool, menus)
+                XCTAssertEqual(wire["macMenuBar"] as? Bool, bar)
+                XCTAssertEqual(wire["macDropdowns"] as? Bool, true)
+                XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("unwanted"))
+            }
+        }
+        for value in ["0", "1", "0 ", ""] {
+            settings.environment.append(EnvironmentVariable(name: "FINEWINE_MAC_DROPDOWNS", value: value))
+            let plan = try DarwinFEXPlan(settings: settings, displayScale: 1)
+            XCTAssertEqual(plan.macDropdowns, value != "0")
+        }
+    }
+
+    func testNativeProgressUsesOnlyThePrefixSwitch() throws {
+        var settings = try JSONDecoder().decode(PrefixSettings.self, from: Data("{}".utf8))
+        XCTAssertTrue(try DarwinFEXPlan(settings: settings, displayScale: 1).macProgressPanels)
+        settings.environment = [EnvironmentVariable(name: "FINEWINE_NATIVE_PROGRESS", value: "0"),
+                                EnvironmentVariable(name: "FINEWINE_WINEBOOT_WAIT", value: "0")]
+        for enabled in [true, false] {
+            settings.macProgressPanels = enabled
+            let saved = try JSONDecoder().decode(PrefixSettings.self, from: JSONEncoder().encode(settings))
+            let plan = try DarwinFEXPlan(settings: saved, displayScale: 1)
+            let data = try JSONEncoder().encode(plan)
+            let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(wire["macProgressPanels"] as? Bool, enabled)
+            XCTAssertTrue(plan.macMenus && plan.macMenuBar && plan.macDropdowns)
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("FINEWINE_"))
+        }
     }
 
     func testFullScreenModeUsesPrefixPolicyAndWireSpelling() throws {

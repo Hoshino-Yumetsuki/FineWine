@@ -269,21 +269,8 @@ final class AppModel: ObservableObject {
 
     /// The Mac's current look: light or dark, and the accent colour.
     var currentAppearance: MacAppearance {
-        let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        var accent = MacAppearance.standard
-        // Resolve the dynamic accent colour under the app's own appearance.
-        NSApp.effectiveAppearance.performAsCurrentDrawingAppearance {
-            if let rgb = NSColor.controlAccentColor.usingColorSpace(.sRGB) {
-                accent = MacAppearance(isDark: isDark,
-                                       accentRed: Int((rgb.redComponent * 255).rounded()),
-                                       accentGreen: Int((rgb.greenComponent * 255).rounded()),
-                                       accentBlue: Int((rgb.blueComponent * 255).rounded()))
-            }
-        }
-        accent.isDark = isDark
         // The sharpest attached display decides: a window dragged onto it should not look soft.
-        accent.displayScale = Double(NSScreen.screens.map(\.backingScaleFactor).max() ?? 2)
-        return accent
+        MacAppearance.resolve(NSApp.effectiveAppearance, displayScale: NSScreen.screens.map(\.backingScaleFactor).max() ?? 2)
     }
 
     // MARK: State

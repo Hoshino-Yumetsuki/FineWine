@@ -11,6 +11,9 @@ extension RunnerHello {
         case fullScreenModes = "fex.fullscreen.v1"
         case shaderOverlay = "fex.shader-overlay.v1"
         case metalFX = "fex.metalfx.v1"
+        case nativeMenus = "fex.native-menus.v1"
+        case nativeProgress = "fex.native-progress.v1"
+        case nativeFont = "fex.native-font.v1"
     }
 
     public var isDarwinFEX: Bool {
@@ -32,16 +35,23 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
     public let fullScreenMode: FullScreenMode
     public let roundedWindows: Bool
     public let macStyleIcons: Bool
+    public let macMenus: Bool
+    public let macMenuBar: Bool
+    public let macDropdowns: Bool
+    public let macProgressPanels: Bool
+    public let macSystemFont: Bool
     public let metalFXUpscaling: Bool
     public let tuneShaderCompilation: Bool
     public let renderPercent: Int
     public let dpi: Int
     public let registry: Data
+    public let initialColors: Data?
     public let debugChannels: String
     public let fex: [String]
     public let locale: [String: String]
 
-    public init(settings: PrefixSettings, displayScale: Double) throws {
+    /// Pass an appearance only when seeding a new prefix. These colours are prefix-wide.
+    public init(settings: PrefixSettings, displayScale: Double, initialAppearance: MacAppearance? = nil) throws {
         guard displayScale.isFinite, displayScale > 0,
               settings.automaticDPI || PrefixSettings.dpiRange.contains(settings.dpi) else {
             throw FineWineError("invalid display scale or manual DPI")
@@ -51,12 +61,25 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
         fullScreenMode = settings.fullScreenMode
         roundedWindows = settings.roundedWindows
         macStyleIcons = settings.macStyleIcons
+        macProgressPanels = settings.macProgressPanels
+        macSystemFont = settings.macSystemFont
+        macMenus = settings.macMenus
+        macMenuBar = settings.macMenuBar
+        // Drop-down lists have a documented prefix override, not a separate switch.
+        // Only the last exact "0" opts out. Never pass the supplied string to the guest.
+        macDropdowns = settings.environment.last { $0.name == "FINEWINE_MAC_DROPDOWNS" }?.value != "0"
         metalFXUpscaling = settings.metalFXUpscaling
         tuneShaderCompilation = settings.tuneShaderCompilation
         // WSD scales the D3D picture at presentation, independently of the guest desktop size.
         renderPercent = settings.renderScaleForBackend(automaticUpscaling: false) ?? 100
         dpi = settings.effectiveDPI(displayScale: displayScale)
         registry = RegistryFile.data([settings.dpiEdit(displayScale: displayScale)])
+        if settings.macAppearance, let initialAppearance {
+            initialColors = RegistryFile.data(MacStyle.colorEdits(for: initialAppearance) +
+                                               [MacStyle.themeEdit(for: initialAppearance)])
+        } else {
+            initialColors = nil
+        }
         debugChannels = settings.defaultWineDebugChannels
         guard debugChannels.utf8.count <= 1024,
               debugChannels.range(of: #"\A(?:(?:trace|warn|err|fixme)?[+-][a-zA-Z0-9_]+)(?:,(?:trace|warn|err|fixme)?[+-][a-zA-Z0-9_]+)*\z"#,

@@ -271,6 +271,47 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         component(app, b'old app')
         self.assertEqual(active(), set())
 
+    def test_native_ui_requires_the_correct_display_plan_and_wine_clients(self):
+        release = runpy.run_path(str(RUNNER.with_name('build.py')))
+        metadata = runpy.run_path(str(RUNNER))
+        menu, progress, font = 'fex.native-menus.v1', 'fex.native-progress.v1', 'fex.native-font.v1'
+        wine = self.root / metadata['WINE_LIB']
+        for group in metadata['NATIVE_UI'].values():
+            for path in group:
+                (wine / path).parent.mkdir(exist_ok=True, parents=True)
+                (wine / path).write_bytes(path.encode())
+                (wine / path).chmod(0o644)
+        host = self.root / 'bin/wsd'
+        app = self.root / 'FineWine FEX Display.app/Contents/MacOS/wsd'
+        app.parent.mkdir(parents=True)
+        host.write_bytes(b'signed')
+        shutil.copy(host, app)
+        release['graphics_manifest'](self.root, False, signed_display=host)
+        record = self.root / 'backend.json'
+        info = json.loads(record.read_text())
+        info['presentation']['shaderIPC'] = 'a' * 64  # missing renderer must not drop independent capabilities
+        record.write_text(json.dumps(info))
+
+        def active():
+            return set(self.query('hello')['features']) & {menu, progress, font}
+
+        self.assertEqual(active(), {menu, progress, font})
+        for path, expected in [('x86_64-windows/browseui.dll', {menu, font}), ('x86_64-windows/wineboot.exe', {menu, font}),
+                               ('x86_64-unix/win32u.so', {progress}), ('x86_64-windows/user32.dll', {progress}),
+                               ('x86_64-windows/comctl32_v6.dll', {progress, font}), ('x86_64-unix/wineobelisk.so', {font})]:
+            client = wine / path
+            client.write_bytes(b'unmatched')
+            self.assertEqual(active(), expected)
+            client.unlink()
+            self.assertEqual(active(), expected)
+            client.write_bytes(path.encode())
+        app.write_bytes(b'old')
+        self.assertEqual(active(), set())
+        shutil.copy(host, app)
+        (self.root / 'bin/FineWineRunnerPlan').write_bytes(b'old')
+        self.assertEqual(active(), set())
+        self.assertFalse(self.state_root.exists())
+
     def test_shader_counters_are_fresh_private_and_supervised(self):
         from unittest.mock import patch
         import struct

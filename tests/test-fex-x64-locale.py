@@ -40,6 +40,7 @@ class LocaleTransport(unittest.TestCase):
         options = runpy.run_path(str(HERE / 'runner.py'))['options']
         expected = dict(HOME=str(self.root), TMPDIR=str(self.root), LANG='fr_CA.UTF-8', LC_ALL='de_DE.UTF-8')
         shell = dict(expected, LOCPATH='/outside', LC_CTYPE='UTF-8', LC_MESSAGES='da_DK', WINEPREFIX='/elsewhere',
+                     FINEWINE_MAC_MENUS='0', FINEWINE_MENU_ANSWER='3/1', FINEWINE_NATIVE_PROGRESS='0',
                      FINEWINE_FULLSCREEN='exclusive', TZ='America/New_York', TZDIR='/outside')
         settings = dict(nonUnicodeLanguage='japanese')
         locale = dict(LANG=expected['LANG'], LC_CTYPE='ja_JP.UTF-8')
@@ -68,6 +69,13 @@ class LocaleTransport(unittest.TestCase):
              redirect_stderr(io.StringIO()):
             self.session(state, request, scratch, 0)
         return [call.args[:2] for call in process.call_args_list]
+
+    def test_only_an_explicit_font_opt_out_changes_wine_ui(self):
+        for setting in (True, False, 0, '0', None):
+            with self.subTest(setting=setting), patch.dict(os.environ, FINEWINE_MAC_FONT='0'):
+                (cmd, env), = self.launch(macSystemFont=setting)
+                self.assertEqual('FINEWINE_MAC_FONT=0' in cmd, setting is False)
+                self.assertNotIn('FINEWINE_MAC_FONT', env)
 
     def test_launch_binds_distinct_names_read_only_before_wineboot(self):
         locale = dict(LANG='fr_CA.UTF-8', LC_CTYPE='ja_JP.UTF-8', LC_MESSAGES='fr_CA.UTF-8')
@@ -155,6 +163,45 @@ class LocaleTransport(unittest.TestCase):
                     else:
                         self.assertNotIn('FINEWINE_FULLSCREEN', env)
                     self.assertFalse(any(str(arg).startswith('FINEWINE_FULLSCREEN=') for arg in cmd))
+
+    def test_progress_opt_out_is_independent_and_does_not_change_wineboot(self):
+        progress, wait, menus = 'FINEWINE_NATIVE_PROGRESS', 'FINEWINE_WINEBOOT_WAIT', 'FINEWINE_MAC_MENUS'
+        shell = {progress: '0', wait: '0', menus: '0'}
+        cases = [({}, []), (dict(macProgressPanels=True), []), (dict(macProgressPanels='0'), []),
+                 (dict(macProgressPanels=False), [progress]),
+                 (dict(macProgressPanels=True, macMenus=False), [menus]),
+                 (dict(macProgressPanels=False, macMenus=False), [progress, menus])]
+        for options, disabled in cases:
+            with self.subTest(options=options), patch.dict(os.environ, shell):
+                processes = self.launch(graphics=True, environment=shell, **options)
+                for _, env in processes:
+                    self.assertTrue(shell.keys().isdisjoint(env))
+                cmd, _ = processes[-1]
+                guest = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '--env']
+                self.assertCountEqual([v for v in guest if v.partition('=')[0] in shell],
+                                      [key + '=0' for key in disabled])
+
+    def test_menu_opt_outs_are_guest_only_and_never_inherit_answers(self):
+        menus, bar, lists = 'FINEWINE_MAC_MENUS', 'FINEWINE_MAC_MENU_BAR', 'FINEWINE_MAC_DROPDOWNS'
+        shell = {key: 'host-value' for key in (menus, bar, lists, 'FINEWINE_MENU_ANSWER', 'FINEWINE_MENU_ANSWER_DELAY')}
+        cases = [({}, []),  # Old Swift plan.
+                 (dict(macMenus=True, macMenuBar=True, macDropdowns=True), []),
+                 (dict(macMenus=False, macMenuBar=True), [menus]),
+                 (dict(macMenus=False, macMenuBar=False, macDropdowns=False), [menus]),
+                 (dict(macMenus=True, macMenuBar=False), [bar]),
+                 (dict(macMenus=True, macDropdowns=False), [lists]),
+                 (dict(macMenus=True, macMenuBar=False, macDropdowns=False), [bar, lists]),
+                 (dict(macMenus=0, macMenuBar='0', macDropdowns='host-value'), [])]
+        for options, disabled in cases:
+            with self.subTest(options=options), patch.dict(os.environ, shell):
+                processes = self.launch(graphics=True, environment=shell, **options)
+                for _, env in processes:
+                    self.assertTrue(shell.keys().isdisjoint(env))
+                cmd, _ = processes[-1]
+                self.assertEqual(cmd[0].name, 'fexdarwin-run')
+                guest = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '--env']
+                self.assertCountEqual([v for v in guest if v.partition('=')[0] in shell],
+                                      [key + '=0' for key in disabled])
 
     def test_native_shader_activity_and_effects_are_not_guest_environment(self):
         channel = 'finewine.shaderoverlay.DualDev'

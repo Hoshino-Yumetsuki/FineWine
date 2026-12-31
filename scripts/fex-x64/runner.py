@@ -541,18 +541,33 @@ def launch(command, args, prefix, state, waiters, config):
                         os.unlink(CONTROL)
 
 
-def component_matches(name, expected):
+# The same list drives the build receipt and run-time verification. Paths are
+# fixed here, never read from a manifest supplied by a prefix or application.
+WINE_LIB = 'opt/wine-devel/lib/wine/'
+NATIVE_UI = {
+    'fex.native-font.v1': ('x86_64-unix/win32u.so', 'x86_64-windows/user32.dll'),
+    'fex.native-menus.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-unix/win32u.so',
+                            'x86_64-windows/user32.dll', 'x86_64-windows/comctl32_v6.dll'),
+    'fex.native-progress.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv',
+                               'x86_64-windows/wineboot.exe', 'x86_64-windows/browseui.dll'),
+}
+
+
+def component_matches(name, expected, *, executable=True):
     if not isinstance(expected, str) or not re.fullmatch('[0-9a-f]{64}', expected):
         return False
     path = ROOT / name
-    with directory(path.parent) as base, regular_file(path.name, dir_fd=base) as image:
-        info = os.fstat(image.fileno())
-        if not info.st_size or not info.st_mode & 0o111:
-            return False
-        digest = hashlib.sha256()
-        for block in iter(lambda: image.read(65536), b''):
-            digest.update(block)
-        return digest.hexdigest() == expected
+    try:
+        with directory(path.parent) as base, regular_file(path.name, dir_fd=base) as image:
+            info = os.fstat(image.fileno())
+            if not info.st_size or (executable and not info.st_mode & 0o111):
+                return False
+            digest = hashlib.sha256()
+            for block in iter(lambda: image.read(65536), b''):
+                digest.update(block)
+            return digest.hexdigest() == expected
+    except (OSError, ValueError):
+        return False
 
 
 def verified_display():
@@ -576,15 +591,19 @@ def supports_fullscreen():
 def presentation_features(record):
     # Unlike WSD scaling, the capsule also needs an instrumented native
     # renderer. A stock DXMT framework has the exact same on-disk name.
+    if not isinstance(record, dict) or not component_matches('bin/FineWineRunnerPlan', record.get('plan')):
+        return []
     features = []
-    try:
-        if isinstance(record, dict) and component_matches('bin/FineWineRunnerPlan', record.get('plan')):
-            if record.get('metalFX') is True:
-                features.append('fex.metalfx.v1')
-            if component_matches('graphics/dxmt-native.framework/Versions/A/dxmt-native', record.get('shaderIPC')):
-                features.append('fex.shader-overlay.v1')
-    except (OSError, ValueError):
-        pass
+    if record.get('metalFX') is True:
+        features.append('fex.metalfx.v1')
+    if component_matches('graphics/dxmt-native.framework/Versions/A/dxmt-native', record.get('shaderIPC')):
+        features.append('fex.shader-overlay.v1')
+    ui = record.get('nativeUI')
+    if isinstance(ui, dict):
+        for feature, images in NATIVE_UI.items():
+            # Wine loads guest images as data, including 0644 PE files.
+            if all(component_matches(WINE_LIB + path, ui.get(path), executable=False) for path in images):
+                features.append(feature)
     return features
 
 

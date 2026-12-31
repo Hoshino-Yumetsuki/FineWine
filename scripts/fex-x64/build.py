@@ -63,6 +63,13 @@ def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=Fal
         config['fullscreen'] = hashlib.sha256(signed_display.read_bytes()).hexdigest()
         config['presentation'] = {'plan': hashlib.sha256((output / 'bin/FineWineRunnerPlan').read_bytes()).hexdigest(),
                                   'metalFX': True}
+        runner = runpy.run_path(str(HERE / 'runner.py'))
+        wine = output / runner['WINE_LIB']
+        if wine.is_dir():
+            images = sorted({path for group in runner['NATIVE_UI'].values() for path in group})
+            config['presentation']['nativeUI'] = {
+                path: hashlib.sha256((wine / path).read_bytes()).hexdigest() for path in images
+            }
         if shader_activity:
             dxmt = output / 'graphics/dxmt-native.framework/Versions/A/dxmt-native'
             config['presentation']['shaderIPC'] = hashlib.sha256(dxmt.read_bytes()).hexdigest()

@@ -27,7 +27,9 @@ BRIDGE = runpy.run_path(str(HERE / 'wine12-display.py'))
 WDM = runpy.run_path(str(HERE / 'driver-series.py'))
 MENU = runpy.run_path(str(HERE / 'native-menu-series.py'))
 PROGRESS = runpy.run_path(str(HERE / 'native-progress-series.py'))
-ADAPTERS = {'driver-series.py': WDM, 'native-menu-series.py': MENU, 'native-progress-series.py': PROGRESS}
+FONT = runpy.run_path(str(HERE / 'native-font-series.py'))
+ADAPTERS = {'driver-series.py': WDM, 'native-menu-series.py': MENU, 'native-progress-series.py': PROGRESS,
+            'native-font-series.py': FONT}
 git = PREP['git']
 
 # This is a selection, not an application order. The native build owns the
@@ -43,13 +45,14 @@ PORTABLE = {
     'diagnostics': '0093 0251 0275 0276',
     'native menus': ' '.join(MENU['SERIES']),
     'native progress': ' '.join(PROGRESS['SERIES']),
+    'native fonts': ' '.join(FONT['SERIES']),
 }
 # 0053 supplies context to 0161. Its nested wait path is specific to WoW64 children.
 # Only the LFH prerequisite and PE-side synchronization belong in this ABI.
 # Do not import the rest of 0058 or the Mach-only Unix parts of 0161/0174.
 # Share 0192's validated source-alpha and position-only flags, not the
 # winemac Objective-C implementation. The FEX presenter consumes them in WSD.
-FILES = {**MENU['FILES'], **PROGRESS['FILES'],
+FILES = {**MENU['FILES'], **PROGRESS['FILES'], **FONT['FILES'],
          '0058': 'dlls/ntdll/heap.c', '0161': 'dlls/ntdll/sync.c', '0174': 'dlls/ntdll/sync.c',
          '0184': 'dlls/win32u/window.c',
          '0192': ('dlls/win32u/window.c', 'include/wine/gdi_driver.h')}
