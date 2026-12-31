@@ -150,11 +150,25 @@ These are compatibility tests, not validation of a third-party service.
 `TokenSource` still depends on the underlying Wine query. `TokenIntegrityLevel`
 returns `STATUS_NOT_SUPPORTED` rather than reporting a fixed high label.
 
-**Resume here:** the candidate runner has been staged, not bundled into a
-new app or deployed to the existing isolated game prefix. Keep the previous
-bundle and offline rollback copy. Package the isolated build first, verify
-its signature and kernel bytes, then use normal Wine bootstrap while the
-prefix is idle. Confirm the installed kernel matches before trying the
-original launcher. Record launcher page errors, driver-host errors, actual
-swapchain API and the login screen separately. Do not infer success from
-an unchecked DX11 option or from the absence of an error dialog.
+### Deployment check: `68d3d49`
+
+The standard and DualDev bundles passed strict deep ad hoc signature checks
+and selected their own packaged FEX runner. Nine payload hashes matched
+between the two bundles, including the kernel, Wine INF, supervisor, display,
+FEX executable and DXMT. The isolated bundle's token fixture ran in a fresh
+test prefix and its driver host exited with code 0.
+
+For the existing isolated game prefix, the runner first reported no active
+launch. Its registry files, owner, kernel and launcher matched the offline
+backup. A headless `cmd.exe /d /c exit 0` through the new runner triggered
+Wine's INF update. Exit status, readiness and the new timestamp were checked
+separately from the actual installed kernel: the SHA-256 prefix changed from
+`eb246b73620b` to `3a45298af5a4` and the bytes matched the bundled image.
+The launcher executable was unchanged. This is not a clean bill of health
+for all setup actions: the x64-only build still logged a missing SysWOW64
+helper and headless window creation errors during bootstrap.
+
+The original launcher displayed the existing game directory and an update
+button on its 2560×1520 surface. That is not evidence of a running game,
+an active third-party driver, or a D3D12 swapchain. Continue from the official
+launcher and verify those outcomes separately after the update.
