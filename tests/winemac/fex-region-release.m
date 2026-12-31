@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
- * A rejected region still owes its producer a reusable swapchain image.
+ * Each presenter owns an independent mailbox and buffer namespace.
  * Keep the window off screen and the display link stopped: all replies here
  * come synchronously from request handling, not from drawable completion. */
 #import <Cocoa/Cocoa.h>
@@ -29,10 +29,10 @@ static void pump(NSTimeInterval seconds) __attribute__((unused));
         ++errors;
     }
 }
-- (void)expectError:(int)code dropped:(const struct wsd_present *)image
+- (void)expectRequest:(uint32_t)type error:(int)code dropped:(const struct wsd_present *)image
 {
     CHECK(errors == (code != 0));
-    if (code) CHECK(error.request_type == WSD_PRESENT_REGION && error.code == code);
+    if (code) CHECK(error.request_type == type && error.code == code);
     CHECK(releases == (image != NULL));
     if (image) {
         CHECK(!releaseEvent.shown && releaseEvent.buffer_id == image->buffer_id);
@@ -40,15 +40,14 @@ static void pump(NSTimeInterval seconds) __attribute__((unused));
     }
     errors = releases = 0;
 }
+- (void)expectDrop:(const struct wsd_present *)image
+{
+    [self expectRequest:0 error:0 dropped:image];
+}
 @end
 
-static RegionClient *producer(uint32_t bufferId)
+static void attach_image(RegionClient *client, uint32_t bufferId)
 {
-    RegionClient *client = [RegionClient new];
-    client.windows = [NSMutableDictionary dictionary];
-    client.buffers = [NSMutableDictionary dictionary];
-    [g_clients addObject:client];
-
     /* Give the real attachment path a page of shared memory, not a file. */
     char name[32];
     snprintf(name, sizeof(name), "/fw-region-%d", getpid());
@@ -60,18 +59,62 @@ static RegionClient *producer(uint32_t bufferId)
     client.fdQueue = [NSMutableArray arrayWithObject:@(fd)];
     REQUEST(client, WSD_BUFFER_ATTACH, attach);
     CHECK(client.buffers[@(bufferId)].texture);
-    [client expectError:0 dropped:NULL];
+    [client expectDrop:NULL];
+}
+
+static RegionClient *producer(uint32_t bufferId)
+{
+    RegionClient *client = [RegionClient new];
+    client.fd = -1;
+    client.windows = [NSMutableDictionary dictionary];
+    client.buffers = [NSMutableDictionary dictionary];
+    [g_clients addObject:client];
+    attach_image(client, bufferId);
     return client;
 }
 
 static void check_child(WsdWindow *root, WsdWindow *plane, RegionClient *client, const struct fw_child *child)
 {
     const struct wsd_present_region *r = &child->region;
-    [client expectError:0 dropped:NULL];
-    CHECK(root.overlay == plane && plane.client == client && plane.childId == r->present.window_id);
+    [client expectDrop:NULL];
+    CHECK(plane && [root childPlane:r->present.window_id] == plane && plane.client == client);
     CHECK(plane.pendingBuffer == client.buffers[@(r->present.buffer_id)] && plane.pendingSerial == r->present.serial);
-    CHECK(NSEqualRects(root.overlayPx, NSMakeRect(r->x, r->y, r->width, r->height)));
-    CHECK(!plane.layer.hidden && plane.layer.superlayer == root.view.layer);
+    CHECK(NSEqualRects(plane.overlayPx, NSMakeRect(r->x, r->y, r->width, r->height)));
+    CHECK(plane.layer.hidden == !child->visible && plane.layer.superlayer == root.view.layer);
+    WsdScale s = [root clientScale];
+    CGRect frame = plane.layer.frame;
+    CHECK(CGRectGetMinX(frame) * s.x == r->x);
+    CHECK((root.view.bounds.size.height - CGRectGetMaxY(frame)) * s.y == r->y);
+    CHECK(frame.size.width * s.x == r->width && frame.size.height * s.y == r->height);
+}
+
+static void check_limit(WsdWindow *root, RegionClient *owner, struct fw_child child)
+{
+    RegionClient *clients[WSD_MAX_WINDOWS + 1];
+    const uint32_t first = child.region.present.window_id;
+    child.op = FW_CHILD_PRESENT;
+    for (unsigned i = 0; i <= WSD_MAX_WINDOWS; ++i) {
+        clients[i] = producer(child.region.present.buffer_id);
+        child.region.present.window_id = first + i;
+        REQUEST(clients[i], FW_WSD_CHILD, child);
+        if (i < WSD_MAX_WINDOWS) check_child(root, [root childPlane:first + i], clients[i], &child);
+    }
+    RegionClient *last = clients[WSD_MAX_WINDOWS];
+    [last expectRequest:FW_WSD_CHILD error:-ENOSPC dropped:&child.region.present];
+    CHECK(![root childPlane:child.region.present.window_id]);
+    struct fw_child detach = child;
+    detach.op = FW_CHILD_DETACH;
+    detach.region.present.window_id = first;
+    REQUEST(clients[0], FW_WSD_CHILD, detach);
+    [clients[0] expectDrop:&detach.region.present];
+    REQUEST(last, FW_WSD_CHILD, child);
+    check_child(root, [root childPlane:child.region.present.window_id], last, &child);
+
+    struct wsd_window destroy = {root.windowId};
+    REQUEST(owner, WSD_WINDOW_DESTROY, destroy);
+    CHECK(!root.childPlanes.count && !root.window);
+    [clients[0] expectDrop:NULL];
+    for (unsigned i = 1; i <= WSD_MAX_WINDOWS; ++i) [clients[i] expectDrop:&child.region.present];
 }
 
 int main(void)
@@ -96,57 +139,116 @@ int main(void)
             .op = FW_CHILD_PRESENT, .visible = 1
         };
         REQUEST(owner, FW_WSD_EXPORT, child.target);
-        [owner expectError:0 dropped:NULL];
+        [owner expectDrop:NULL];
         REQUEST(presenter, FW_WSD_CHILD, child);
-        WsdWindow *plane = root.overlay;
+        WsdWindow *plane = [root childPlane:child.region.present.window_id];
         check_child(root, plane, presenter, &child);
+
+        /* A different socket cannot move, detach or take over this HWND, even
+         * with an identically numbered image. The root slot alone is not a key. */
+        RegionClient *other = producer(9);
+        struct fw_child sibling = child;
+        sibling.region.x = 80;
+        sibling.region.present.serial = 61;
+        REQUEST(other, FW_WSD_CHILD, sibling);
+        [other expectRequest:FW_WSD_CHILD error:-EBUSY dropped:&sibling.region.present];
+        sibling.op = FW_CHILD_LAYOUT;
+        REQUEST(other, FW_WSD_CHILD, sibling);
+        sibling.op = FW_CHILD_DETACH;
+        REQUEST(other, FW_WSD_CHILD, sibling);
+        [other expectDrop:NULL];
+        check_child(root, plane, presenter, &child);
+        sibling.op = FW_CHILD_PRESENT;
+        ++sibling.region.present.window_id;
+        ++sibling.target.cookie;
+        REQUEST(other, FW_WSD_CHILD, sibling);
+        [other expectRequest:FW_WSD_CHILD error:-ENOENT dropped:&sibling.region.present];
+        --sibling.target.cookie;
+        REQUEST(other, FW_WSD_CHILD, sibling);
+        WsdWindow *second = [root childPlane:sibling.region.present.window_id];
+        check_child(root, second, other, &sibling);
+        CHECK(second != plane && second.pendingBuffer != plane.pendingBuffer);
+
+        child.op = FW_CHILD_LAYOUT;
+        child.visible = 0;
+        REQUEST(presenter, FW_WSD_CHILD, child);
+        check_child(root, plane, presenter, &child);
+        check_child(root, second, other, &sibling);
+        child.visible = 1;
+        child.region.y += 8;
+        child.region.width -= 16;
+        REQUEST(presenter, FW_WSD_CHILD, child);
+        [root.window setContentSize:NSMakeSize(200, 140)];
+        [root sendResize];
+        check_child(root, plane, presenter, &child);
+        check_child(root, second, other, &sibling);
+
+        attach_image(presenter, 10);
+        struct wsd_present replaced = child.region.present;
+        child.op = FW_CHILD_PRESENT;
+        child.region.present.buffer_id = 10;
+        ++child.region.present.serial;
+        REQUEST(presenter, FW_WSD_CHILD, child);
+        [presenter expectDrop:&replaced];
+        check_child(root, plane, presenter, &child);
+        check_child(root, second, other, &sibling);
 
         struct wsd_present_region region = {
             .present = { .window_id = 1, .buffer_id = 7, .serial = 0x10000002a },
             .x = 10, .y = 20, .width = 96, .height = 80
         };
         REQUEST(owner, WSD_PRESENT_REGION, region);
-        [owner expectError:-EBUSY dropped:&region.present];
+        [owner expectDrop:NULL];
+        CHECK(root.overlay.client == owner && !root.overlay.childId);
+        CHECK(root.overlay.pendingBuffer == owner.buffers[@7] && root.overlay.pendingSerial == region.present.serial);
+        NSArray *layers = root.view.layer.sublayers;
+        CHECK([layers indexOfObjectIdenticalTo:root.overlay.layer] < [layers indexOfObjectIdenticalTo:plane.layer]);
+        CHECK([layers indexOfObjectIdenticalTo:plane.layer] < [layers indexOfObjectIdenticalTo:second.layer]);
         check_child(root, plane, presenter, &child);
 
         struct wsd_present_region invalid = region;
         invalid.present.buffer_id = 9; /* attached only on the other connection */
         REQUEST(owner, WSD_PRESENT_REGION, invalid);
-        [owner expectError:-EBUSY dropped:NULL];
+        [owner expectRequest:WSD_PRESENT_REGION error:-ENOENT dropped:NULL];
+        CHECK(root.overlay.pendingSerial == region.present.serial);
         check_child(root, plane, presenter, &child);
         struct wsd_present_region remove = region;
         remove.width = remove.height = 0; /* even a valid buffer ID must be ignored */
         REQUEST(owner, WSD_PRESENT_REGION, remove);
-        [owner expectError:-EBUSY dropped:NULL];
+        [owner expectDrop:&region.present];
+        CHECK(!root.overlay);
+        check_child(root, second, other, &sibling);
+        [other close];
+        [other expectDrop:&sibling.region.present];
+        CHECK(!second.layer.superlayer && ![root childPlane:sibling.region.present.window_id]);
         check_child(root, plane, presenter, &child);
 
         child.op = FW_CHILD_DETACH;
         REQUEST(presenter, FW_WSD_CHILD, child);
-        [presenter expectError:0 dropped:&child.region.present];
-        CHECK(!root.overlay);
-        [owner expectError:0 dropped:NULL];
+        [presenter expectDrop:&child.region.present];
+        CHECK(!root.childPlanes.count && !plane.layer.superlayer);
+        [owner expectDrop:NULL];
         REQUEST(owner, WSD_PRESENT_REGION, invalid);
-        [owner expectError:-ENOENT dropped:NULL];
+        [owner expectRequest:WSD_PRESENT_REGION error:-ENOENT dropped:NULL];
         CHECK(!root.overlay);
 
         ++region.present.serial;
         REQUEST(owner, WSD_PRESENT_REGION, region);
-        [owner expectError:0 dropped:NULL];
+        [owner expectDrop:NULL];
         CHECK(root.overlay.client == owner && !root.overlay.childId);
         CHECK(root.overlay.pendingBuffer == owner.buffers[@7] && root.overlay.pendingSerial == region.present.serial);
         REQUEST(owner, WSD_PRESENT_REGION, remove);
-        [owner expectError:0 dropped:&region.present];
+        [owner expectDrop:&region.present];
         CHECK(!root.overlay);
 
-        struct wsd_window destroy = {1};
-        REQUEST(owner, WSD_WINDOW_DESTROY, destroy);
-        [owner expectError:0 dropped:NULL];
+        check_limit(root, owner, child);
+        [owner expectDrop:NULL];
         CHECK(!owner.windows[@1] && owner.buffers[@7].texture);
         ++region.present.serial;
         REQUEST(owner, WSD_PRESENT_REGION, region);
-        [owner expectError:-ENOENT dropped:&region.present];
-        [presenter expectError:0 dropped:NULL];
-        puts("region-release: contested and stale images returned, child preserved, plane reclaimed");
+        [owner expectRequest:WSD_PRESENT_REGION error:-ENOENT dropped:&region.present];
+        [presenter expectDrop:NULL];
+        puts("region-release: independent children, stable layout, ownership, limits and releases passed");
         return 0;
     }
 }

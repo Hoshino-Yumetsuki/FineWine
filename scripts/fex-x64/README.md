@@ -311,7 +311,8 @@ stale metadata hides the control; the digest does not select the mode.
 - `fex.metal-hud.v1` exposes the initial HUD setting (off by default). In WSD,
   **Window → Metal HUD** or **Control-Command-H** toggles it for the current
   session, including newly created layers. WSD shows it on
-  the overlay when present, not on both layers. Only WSD gets the HUD settings.
+  the frontmost visible child, otherwise on the root's D3D region or base
+  layer. Only WSD gets the HUD settings.
   Its frame timings are presentation metrics, not the total GPU cost in the
   separate rendering server.
   Cocoa localizes the application and Window menus from Wine's menu resources
@@ -321,8 +322,10 @@ stale metadata hides the control; the digest does not select the mode.
   windows, owned popups and shaped or per-pixel-alpha windows alone. A
   resizable window with a client-drawn caption can keep its own frame.
 - A D3D child surface uses the Wine root's generation and the sender's buffers.
-  One overlay per root is supported. A successful Present is not proof that a
-  frame was shown. Layered windows reuse 0192's `win32u` source-alpha and
+  A root can display its own D3D region and up to 16 child surfaces at once.
+  Children stay above that region in attachment order; the protocol does not
+  carry Win32 sibling z-order. A successful Present is not proof that a frame
+  was shown. Layered windows reuse 0192's `win32u` source-alpha and
   position-only flags. WSD applies constant opacity once to the whole native
   window, preserves premultiplied per-pixel alpha only when requested, and uses
   Wine's shape mask for color-keyed GDI pixels. Normal D3D surfaces remain opaque.

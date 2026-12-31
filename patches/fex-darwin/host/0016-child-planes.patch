@@ -1,0 +1,325 @@
+wsd: give each child presenter its own Metal plane
+
+One browser root can host several independently rendered children. Track
+each HWND within its exported generation, keeping its mailbox, producer,
+geometry and visibility separate from its siblings and the root region.
+An unrelated socket cannot evict a live child or steal its submissions.
+
+Test: tests/winemac/run-fex-region-release.sh, tests/runtime/fex-x64-child-planes.c
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -250,16 +250,17 @@
+ /* visible as the client sees it: on screen, and no hide waiting */
+ @property(readonly) BOOL shown;
+ @property NSRect clipPx;
+-/* when the window last showed a new frame on either plane, and whether it has held the pointer without one for
++/* when the window last showed a new frame on any plane, and whether it has held the pointer without one for
+  * STALL_NS since (the pointer and the cursor are then the user's) */
+ @property uint64_t shownNs;
+ @property BOOL stalled;
+-/* overlay plane (PRESENT_REGION, e.g. a D3D swapchain in the client area): a WsdWindow without an NSWindow of its
+- * own, whose layer is a sublayer of the view's layer */
++/* The root's own PRESENT_REGION is below its independent child swapchains.
++ * Each plane has its own rectangle, layer and mailbox but shares the NSWindow. */
+ @property(strong) WsdWindow *overlay;
++@property(strong) NSMutableArray<WsdWindow *> *childPlanes;
+ @property BOOL isOverlay, sourceAlpha;
+ @property(weak) WsdWindow *base; /* an overlay's window */
+-/* the overlay plane was removed and the base plane has shown no frame since (-pointerScale) */
++/* the last plane was removed and the base has shown no frame since (-pointerScale) */
+ @property BOOL overlayGone;
+ @property NSRect overlayPx;
+ @property NSRect savedFrame;
+@@ -1078,17 +1079,22 @@
+ }
+ /* A Win32 client rectangle can stay the same while its position in the layer changes. The origin in
+  * AppKit depends on the view height, and moving between screens can change the scale without a resize. */
+-- (void)layoutOverlay {
+-  CAMetalLayer *layer = self.overlay.layer;
+-  if (!layer) return;
+-  WsdScale s = [self clientScale];
++- (void)layoutPlane {
++  WsdWindow *root = self.base;
++  CAMetalLayer *layer = self.layer;
++  WsdScale s = [root clientScale];
+   NSRect px = self.overlayPx;
+-  CGRect frame = CGRectMake(px.origin.x / s.x, self.view.bounds.size.height - NSMaxY(px) / s.y,
++  CGRect frame = CGRectMake(px.origin.x / s.x, root.view.bounds.size.height - NSMaxY(px) / s.y,
+                             px.size.width / s.x, px.size.height / s.y);
+-  if (layer.superlayer == self.view.layer && CGRectEqualToRect(layer.frame, frame) && layer.contentsScale == s.x) return;
++  if (layer.superlayer == root.view.layer && CGRectEqualToRect(layer.frame, frame) && layer.contentsScale == s.x) return;
+   [CATransaction begin];
+   [CATransaction setDisableActions:YES];
+-  if (layer.superlayer != self.view.layer) [self.view.layer addSublayer:layer];
++  if (layer.superlayer != root.view.layer) {
++    /* No z-order is carried on the wire. Keep sibling attachment order stable
++     * across layout, hide/show and presents, regardless of frame rate. */
++    if (self.childId) [root.view.layer addSublayer:layer];
++    else [root.view.layer insertSublayer:layer atIndex:0];
++  }
+   layer.contentsScale = s.x;
+   layer.frame = frame;
+   [CATransaction commit];
+@@ -1099,7 +1105,8 @@
+   if (!NSEqualRects(self.view.frame, client)) self.view.frame = client;
+   self.layer.contentsScale = [self clientScale].x;
+   [self updateAppearance];
+-  [self layoutOverlay];
++  [self.overlay layoutPlane];
++  for (WsdWindow *plane in self.childPlanes) [plane layoutPlane];
+   NSSize sz = self.view.bounds.size;
+   WsdScale s = [self clientScale];
+   struct wsd_ev_resize r = {self.windowId, (uint32_t)lround(sz.width * s.x), (uint32_t)lround(sz.height * s.y),
+@@ -1119,7 +1126,7 @@
+   WsdScale s = [self clientScale];
+   WsdBuffer *b = self.lastBuffer;
+   NSSize v = self.view.bounds.size;
+-  if (!b || self.overlay || self.overlayGone || v.width < 1 || v.height < 1) return s;
++  if (!b || self.overlay || self.childPlanes.count || self.overlayGone || v.width < 1 || v.height < 1) return s;
+   if (fabs(b.width - v.width * s.x) < 1 && fabs(b.height - v.height * s.y) < 1) return s;
+   return (WsdScale){b.width / v.width, b.height / v.height};
+ }
+@@ -1331,6 +1338,7 @@
+   self.keyed = keyed;
+   [self.layer applyWindowAlpha:source || keyed];
+   [self.overlay.layer applyWindowAlpha:source];
++  for (WsdWindow *plane in self.childPlanes) [plane.layer applyWindowAlpha:source];
+   self.window.alphaValue = alpha / 255.0;
+   [self updateAppearance];
+   [CATransaction commit];
+@@ -1406,11 +1414,16 @@
+ - (void)logState:(const char *)when {
+   NSWindow *w = self.window;
+   NSRect f = w.frame;
++  uint32_t shown = self.overlay.nPresented, zero = self.overlay.nZero;
++  for (WsdWindow *plane in self.childPlanes) {
++    shown += plane.nPresented;
++    zero += plane.nZero;
++  }
+   LOG("window %u [%s]: visible=%d occlusion_visible=%d on_active_space=%d key=%d app_active=%d screen='%s' "
+       "frame=(%.0f,%.0f %.0fx%.0f) level=%ld presented=%u presented_zero=%u overlay_presented=%u overlay_zero=%u",
+       self.windowId, when, w.visible, (w.occlusionState & NSWindowOcclusionStateVisible) != 0, w.onActiveSpace,
+       w.keyWindow, NSApp.active, w.screen.localizedName.UTF8String ?: "(none)", f.origin.x, f.origin.y,
+-      f.size.width, f.size.height, (long)w.level, self.nPresented, self.nZero, self.overlay.nPresented, self.overlay.nZero);
++      f.size.width, f.size.height, (long)w.level, self.nPresented, self.nZero, shown, zero);
+ }
+ 
+ - (void)releaseBuffer:(WsdBuffer *)b serial:(uint64_t)serial shown:(BOOL)shown {
+@@ -1442,9 +1455,15 @@
+ /* Display-link tick: encode the latest pending frame, if any. */
+ - (void)tick:(CADisplayLink *)link {
+   [self tickPlane];
+-  WsdWindow *o = self.overlay;
+-  if (o) {
+-    o.availableTick = !o.layer.hidden && self.shown;
++  if (!self.overlay && !self.childPlanes.count) return;
++  BOOL shown = self.shown;
++  WsdWindow *region = self.overlay;
++  if (region) {
++    region.availableTick = shown;
++    if (shown) [region tickPlane];
++  }
++  for (WsdWindow *o in self.childPlanes) {
++    o.availableTick = shown && !o.layer.hidden;
+     if (o.availableTick) [o tickPlane];
+   }
+ }
+@@ -1812,40 +1831,70 @@
+   [self logState:on ? "fullscreen-on" : "fullscreen-off"];
+ }
+ 
+-- (void)removeOverlay {
+-  WsdWindow *o = self.overlay;
++- (void)updateMetalHUD {
++  WsdWindow *front = self.overlay ?: self;
++  for (WsdWindow *plane in self.childPlanes)
++    if (!plane.layer.hidden) front = plane;
++  FWMacSetMetalHUD(self.layer, g_metal_hud && front == self);
++  if (self.overlay) FWMacSetMetalHUD(self.overlay.layer, g_metal_hud && front == self.overlay);
++  for (WsdWindow *plane in self.childPlanes) FWMacSetMetalHUD(plane.layer, g_metal_hud && front == plane);
++}
++
++- (WsdWindow *)childPlane:(uint32_t)child {
++  for (WsdWindow *plane in self.childPlanes)
++    if (plane.childId == child) return plane;
++  return nil;
++}
++
++- (void)removePlane:(WsdWindow *)o {
+   if (!o) return;
+   if (o.childId) LOG("window %u: child %u detached after %u shown", self.windowId, o.childId, o.nPresented);
+-  if (o.pendingBuffer) [o releaseBuffer:o.pendingBuffer serial:o.pendingSerial shown:NO];
++  /* Unlink before the release: a failed socket write can synchronously close the client. */
++  if (o.childId) [self.childPlanes removeObjectIdenticalTo:o];
++  else self.overlay = nil;
++  WsdBuffer *pending = o.pendingBuffer;
+   o.pendingBuffer = nil;
+   o.lastBuffer = nil;
+   [o.layer removeFromSuperlayer];
+-  self.overlay = nil;
+-  FWMacSetMetalHUD(self.layer, g_metal_hud);
+-  self.overlayGone = YES;
++  if (!self.overlay && !self.childPlanes.count) self.overlayGone = YES;
++  if (g_metal_hud) [self updateMetalHUD];
++  if (pending) [o releaseBuffer:pending serial:o.pendingSerial shown:NO];
+ }
+ 
+-/* Places the overlay plane at a rectangle of the content view given in pixels (top-left origin). */
++- (void)removeOverlay {
++  [self removePlane:self.overlay];
++}
++
++- (WsdWindow *)newPlaneForChild:(uint32_t)child client:(WsdClient *)client {
++  WsdWindow *o = [WsdWindow new];
++  o.isOverlay = YES;
++  o.base = self;
++  o.childId = child;
++  o.windowId = child ?: self.windowId;
++  o.client = client;
++  o.window = self.window;
++  o.layer = make_metal_layer();
++  [o.layer applyWindowAlpha:self.sourceAlpha];
++  if (child) {
++    if (!self.childPlanes) self.childPlanes = [NSMutableArray array];
++    [self.childPlanes addObject:o];
++  } else self.overlay = o;
++  if (g_metal_hud) [self updateMetalHUD];
++  LOG("window %u: overlay plane created", self.windowId);
++  return o;
++}
++
++/* Content-view pixels, top-left origin. Only the affected plane moves. */
++- (void)placePlane:(NSRect)px {
++  if (NSEqualRects(px, self.overlayPx) && self.layer.superlayer) return;
++  self.overlayPx = px;
++  [self layoutPlane];
++  LOG("window %u: overlay at px (%.0f,%.0f %.0fx%.0f)", self.base.windowId, px.origin.x, px.origin.y, px.size.width, px.size.height);
++}
++
+ - (WsdWindow *)overlayAt:(NSRect)px {
+-  WsdWindow *o = self.overlay;
+-  if (!o) {
+-    o = [WsdWindow new];
+-    o.isOverlay = YES;
+-    o.base = self;
+-    o.windowId = self.windowId;
+-    o.client = self.client;
+-    o.window = self.window;
+-    o.layer = make_metal_layer();
+-    [o.layer applyWindowAlpha:self.sourceAlpha];
+-    FWMacSetMetalHUD(self.layer, NO);
+-    self.overlay = o;
+-    LOG("window %u: overlay plane created", self.windowId);
+-  }
+-  if (!NSEqualRects(px, self.overlayPx) || !o.layer.superlayer) {
+-    self.overlayPx = px;
+-    [self layoutOverlay];
+-    LOG("window %u: overlay at px (%.0f,%.0f %.0fx%.0f)", self.windowId, px.origin.x, px.origin.y, px.size.width, px.size.height);
+-  }
++  WsdWindow *o = self.overlay ?: [self newPlaneForChild:0 client:self.client];
++  [o placePlane:px];
+   return o;
+ }
+ 
+@@ -1862,6 +1911,7 @@
+         [w resolveOwner];
+       }
+   [self removeOverlay];
++  while (self.childPlanes.count) [self removePlane:self.childPlanes.lastObject];
+   if (self.pendingBuffer) [self releaseBuffer:self.pendingBuffer serial:self.pendingSerial shown:NO];
+   self.pendingBuffer = nil;
+   [self.link invalidate];
+@@ -1960,7 +2010,10 @@
+   self.dead = YES;
+   for (WsdClient *host in g_clients.allObjects)
+     for (WsdWindow *w in host.windows.allValues)
+-      if (w.overlay.childId && w.overlay.client == self) [w removeOverlay];
++      for (NSUInteger i = w.childPlanes.count; i; --i) {
++        WsdWindow *plane = w.childPlanes[i - 1];
++        if (plane.client == self) [w removePlane:plane];
++      }
+   for (WsdWindow *w in self.windows.allValues) [w destroy];
+   [self.windows removeAllObjects];
+   [self.buffers removeAllObjects]; /* textures die after in-flight command buffers release them */
+@@ -2593,31 +2646,41 @@
+     /* Only the owner exports a generation. Never match by slot alone, never
+      * route input or any other operation across connections. */
+     WsdWindow *w = exported_window(m->target);
+-    BOOL owns = w.overlay && w.overlay.client == self && w.overlay.childId == child;
++    WsdWindow *o = [w childPlane:child];
++    BOOL owns = o && o.client == self;
+     if (m->op == FW_CHILD_DETACH) {
+-      if (owns) [w removeOverlay];
++      if (owns) [w removePlane:o];
+       break;
+     }
+     if (m->op == FW_CHILD_LAYOUT && !owns) break;
+     WsdBuffer *b = m->op == FW_CHILD_PRESENT ? self.buffers[@(r->present.buffer_id)] : nil;
+     if (m->op == FW_CHILD_PRESENT && !b) { [self error:type code:-ENOENT]; break; }
+-    if (!w || (w.overlay && !owns)) {
+-      /* The parent closed first, or another surface owns its one plane. */
++    /* A live HWND cannot transfer to another socket. Bound child resources
++     * per root, independently of the owner's own region. */
++    int error = 0;
++    if (!w) error = -ENOENT;
++    else if (o && !owns) error = -EBUSY;
++    else if (!o && w.childPlanes.count >= WSD_MAX_WINDOWS) error = -ENOSPC;
++    if (error) {
+       if (b) {
+         struct wsd_ev_release drop = {b.bufferId, 0, r->present.serial};
+         [self send:WSD_EV_RELEASE payload:&drop len:sizeof(drop) extra:nil];
+       }
+-      [self error:type code:w ? -EBUSY : -ENOENT];
++      [self error:type code:error];
+       break;
+     }
+-    WsdWindow *o = [w overlayAt:NSMakeRect(r->x, r->y, r->width, r->height)];
++    if (!o) o = [w newPlaneForChild:child client:self];
++    [o placePlane:NSMakeRect(r->x, r->y, r->width, r->height)];
+     if (!owns) {
+-      o.client = self;
+-      o.childId = o.windowId = child;
+       LOG("window %u: child %u attached, owner %d presenter %d", w.windowId, child, w.client.pid, self.pid);
+     }
+     if (o.layer.hidden == !!m->visible) {
++      [CATransaction begin];
++      [CATransaction setDisableActions:YES];
+       o.layer.hidden = !m->visible;
++      [CATransaction commit];
++      o.availableTick = NO;
++      if (g_metal_hud) [w updateMetalHUD];
+       LOG("window %u: child %u visible %u", w.windowId, child, m->visible);
+     }
+     if (b) [o enqueue:b present:&r->present];
+@@ -2628,13 +2691,13 @@
+     WsdWindow *w = self.windows[@(m->present.window_id)];
+     BOOL image = m->width && m->height;
+     WsdBuffer *b = image ? self.buffers[@(m->present.buffer_id)] : nil;
+-    if (!w || w.overlay.childId) {
++    if (!w) {
+       /* A refused image never reaches enqueue. Only its sender can reuse it. */
+       if (b && m->present.window_id && n == sizeof(*m)) {
+         struct wsd_ev_release drop = {b.bufferId, 0, m->present.serial};
+         [self send:WSD_EV_RELEASE payload:&drop len:sizeof(drop) extra:nil];
+       }
+-      [self error:type code:w ? -EBUSY : -ENOENT];
++      [self error:type code:-ENOENT];
+       break;
+     }
+     if (!image) { [w removeOverlay]; break; }
+@@ -2961,10 +3024,7 @@
+ - (void)toggleMetalHUD:(NSMenuItem *)sender {
+   g_metal_hud = !g_metal_hud;
+   for (WsdClient *c in g_clients)
+-    for (WsdWindow *window in c.windows.allValues) {
+-      FWMacSetMetalHUD(window.layer, g_metal_hud && !window.overlay);
+-      if (window.overlay) FWMacSetMetalHUD(window.overlay.layer, g_metal_hud);
+-    }
++    for (WsdWindow *window in c.windows.allValues) [window updateMetalHUD];
+   sender.state = g_metal_hud ? NSControlStateValueOn : NSControlStateValueOff;
+ }
+ - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
