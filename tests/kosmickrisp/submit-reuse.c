@@ -6,11 +6,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "util/list.h"
+#include "util/u_atomic.h"
 
 typedef void mtl_buffer, mtl_heap;
 struct set { unsigned updates, committed, commits, requests; };
 struct kk_device {
    struct { pthread_mutex_t mutex; struct set *handle; bool dirty; } residency_set;
+   uint32_t extra_upload_bos;
 };
 #define simple_mtx_lock pthread_mutex_lock
 #define simple_mtx_unlock pthread_mutex_unlock
@@ -27,10 +29,15 @@ static void mtl_residency_set_request_residency(struct set *s)
 }
 
 struct kk_cmd_bo { void *bo; struct list_head link; };
-struct kk_cmd_pool { struct list_head free_bos; unsigned num_free_bos, idle_bos; };
+struct kk_cmd_pool {
+   struct list_head free_bos;
+   unsigned num_free_bos, idle_bos;
+   struct kk_device *device;
+};
+#define kk_cmd_pool_device(pool) ((pool)->device)
 typedef int VkResult;
 #define VK_SUCCESS 0
-static unsigned created, destroyed;
+static _Atomic unsigned created, destroyed;
 static int kk_cmd_bo_create(struct kk_cmd_pool *pool, struct kk_cmd_bo **out)
 {
    *out = calloc(1, sizeof(**out));
@@ -85,6 +92,53 @@ static unsigned post_burst(struct kk_cmd_pool *pool)
    return count;
 }
 
+static void *burst(void *arg)
+{
+   frame(arg, KK_CMD_POOL_BO_MAX + 1);
+   return NULL;
+}
+
+static void competing_pools(void)
+{
+   struct kk_device dev = {0};
+   struct kk_cmd_pool pools[4] = {0};
+   pthread_t workers[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      pools[i].device = &dev;
+      list_inithead(&pools[i].free_bos);
+      assert(!pthread_create(&workers[i], NULL, burst, &pools[i]));
+   }
+   unsigned retained = 0;
+   for (unsigned i = 0; i < 4; ++i) {
+      assert(!pthread_join(workers[i], NULL));
+      assert(pools[i].num_free_bos >= KK_CMD_POOL_BO_BASE);
+      assert(pools[i].num_free_bos <= KK_CMD_POOL_BO_MAX);
+      retained += pools[i].num_free_bos;
+   }
+   assert(retained == 4 * KK_CMD_POOL_BO_BASE + KK_DEVICE_BO_EXTRA);
+   assert(dev.extra_upload_bos == KK_DEVICE_BO_EXTRA);
+
+   /* Ordinary reuse, a cold sweep and trim must each return their charges. */
+   for (unsigned i = 0; i < 4; ++i) {
+      unsigned before = created;
+      frame(&pools[i], pools[i].num_free_bos);
+      assert(created == before);
+      kk_cmd_pool_sweep_uploads(&pools[i]);
+      frame(&pools[i], 4);
+      kk_cmd_pool_sweep_uploads(&pools[i]);
+   }
+   unsigned extra = 0;
+   for (unsigned i = 0; i < 4; ++i)
+      if (pools[i].num_free_bos > KK_CMD_POOL_BO_BASE)
+         extra += pools[i].num_free_bos - KK_CMD_POOL_BO_BASE;
+   assert(extra < KK_DEVICE_BO_EXTRA && dev.extra_upload_bos == extra);
+   for (unsigned i = 0; i < 4; ++i)
+      kk_cmd_pool_destroy_bos(&pools[i]);
+   assert(!dev.extra_upload_bos && created == destroyed);
+   printf("competing pools: %u retained, %u surplus after sweep, all released\n",
+          retained, extra);
+}
+
 static void *submit(void *p)
 {
    for (int i = 0; i < 1024; i++)
@@ -94,7 +148,9 @@ static void *submit(void *p)
 
 int main(void)
 {
-   struct kk_cmd_pool pool = {0};
+   competing_pools();
+   struct kk_device uploads = {0};
+   struct kk_cmd_pool pool = { .device = &uploads };
    list_inithead(&pool.free_bos);
    for (int i = 0; i < 3; i++) {
       frame(&pool, KK_CMD_POOL_BO_MAX);
@@ -106,8 +162,12 @@ int main(void)
    unsigned fresh = created - before;
    frame(&pool, KK_CMD_POOL_BO_MAX + 2);
    unsigned retained = created - destroyed;
+   unsigned warm = created;
+   for (unsigned i = 0; i < 20; ++i)
+      frame(&pool, KK_CMD_POOL_BO_MAX);
+   assert(created == warm);
    kk_cmd_pool_destroy_bos(&pool);
-   assert(created == destroyed);
+   assert(!uploads.extra_upload_bos && created == destroyed);
 
    struct set set = {0};
    struct kk_device dev = { .residency_set = {PTHREAD_MUTEX_INITIALIZER, &set, true} };

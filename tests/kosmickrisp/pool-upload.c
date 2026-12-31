@@ -83,12 +83,12 @@ int main(int argc, char **argv)
    DEVICE(vkBeginCommandBuffer) DEVICE(vkCmdUpdateBuffer) DEVICE(vkEndCommandBuffer)
    DEVICE(vkResetCommandPool) DEVICE(vkTrimCommandPool) DEVICE(vkDestroyCommandPool)
    DEVICE(vkDestroyBuffer) DEVICE(vkFreeMemory) DEVICE(vkDestroyDevice)
-   /* The first update shares a BO with the dispatch roots. The remaining
-    * 31 updates occupy 16 BOs, with the last half still open at reset. */
-   enum { chunks = 32, frames = 20, expected = 1 + chunks / 2 };
+   /* One update shares a BO with the dispatch roots. Test both an ordinary
+    * recording and a burst above the old 32-BO retention limit. */
+   enum { max_chunks = 80, frames = 20 };
    static uint32_t data[16384];
    VkBufferCreateInfo b = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-      .size = sizeof(data) * chunks, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+      .size = sizeof(data) * max_chunks, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT };
    VkBuffer buffer;
    CHECK(vkCreateBuffer(dev, &b, NULL, &buffer));
    VkMemoryRequirements req;
@@ -100,8 +100,10 @@ int main(int argc, char **argv)
    CHECK(vkBindBufferMemory(dev, buffer, mem, 0));
 
    int failed = 0;
-   for (int trial = 0; trial < 2; trial++) {
-      struct counts counts = { .fill = trial ? 0 : 0xa5 };
+   for (int trial = 0; trial < 4; trial++) {
+      unsigned chunks = trial < 2 ? 32 : max_chunks;
+      unsigned expected = 0;
+      struct counts counts = { .fill = (trial & 1) ? 0 : 0xa5 };
       VkAllocationCallbacks cb = { .pUserData = &counts, .pfnAllocation = allocate,
          .pfnReallocation = resize, .pfnFree = release };
       VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
@@ -119,6 +121,12 @@ int main(int argc, char **argv)
          for (unsigned i = 0; i < chunks; i++)
             vkCmdUpdateBuffer(cmd, buffer, sizeof(data) * i, sizeof(data), data);
          CHECK(vkEndCommandBuffer(cmd));
+         if (!n) {
+            /* The meta-dispatch roots can span additional BOs. A burst must
+             * cross the old cap, then reuse its actual first-frame footprint. */
+            expected = counts.created - start;
+            failed |= chunks == 32 ? expected != 17 : expected <= 32 || expected >= chunks;
+         }
          if (n == frames - 1) {
             CHECK(vkResetCommandPool(dev, pool, VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT));
             printf("pool-upload: fill=%02x, %u creations/%d recordings, %u retained after release\n",

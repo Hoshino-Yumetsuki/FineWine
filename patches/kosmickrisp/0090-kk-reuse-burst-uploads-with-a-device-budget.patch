@@ -1,0 +1,143 @@
+kk: keep recurring upload bursts within a shared device allowance
+
+A stream of constant-buffer changes exhausts the 32 free uploads in a
+pool well before a 10k-draw frame ends. The next reset then destroys
+most of the heaps, so the following frame must allocate them again.
+
+Keep small pools independent. Count only free uploads over the original
+base against the shared cap. The counter lives on the zero-initialized
+device, not on the allocator-supplied pool. Reuse, cold-tail retirement,
+trim and teardown release the same charges. There is no cross-pool BO
+transfer or change to command-buffer lifetime.
+
+Checks: tests/kosmickrisp/run-submit-reuse.sh, pool-upload.c and trim-upload.c.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.h b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.h
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.h
+@@ -16,7 +16,11 @@
+ #include "util/u_dynarray.h"
+ 
+ #define KK_CMD_BO_SIZE     (1024 * 128)
+-#define KK_CMD_POOL_BO_MAX 32
++/* The original 4 MiB per pool, plus at most 28 MiB more per pool
++ * from a device-wide 64 MiB surplus for larger recordings. */
++#define KK_CMD_POOL_BO_BASE    32
++#define KK_CMD_POOL_BO_MAX    256
++#define KK_DEVICE_BO_EXTRA    512
+ 
+ /* FineWine: a Metal command allocator keeps the high-water size of its command
+  * heaps across resets. One that recorded a huge command buffer (millions of
+diff --git a/src/kosmickrisp/vulkan/kk_device.h b/src/kosmickrisp/vulkan/kk_device.h
+--- a/src/kosmickrisp/vulkan/kk_device.h
++++ b/src/kosmickrisp/vulkan/kk_device.h
+@@ -165,6 +165,7 @@
+    uint64_t trim_pending_B; /* atomic, charged through completion */
+    bool trim_pressure_only;
+    int64_t trim_pressure_ns; /* monotonic time of last submission under pressure */
++   uint32_t extra_upload_bos; /* atomic: cached uploads above each pool's base */
+ 
+    struct {
+       bool enabled;
+diff --git a/src/kosmickrisp/vulkan/kk_cmd_pool.c b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+--- a/src/kosmickrisp/vulkan/kk_cmd_pool.c
++++ b/src/kosmickrisp/vulkan/kk_cmd_pool.c
+@@ -55,29 +55,50 @@
+    vk_free(&pool->vk.alloc, bo);
+ }
+ 
++/* Pools are externally synchronized. Only free BOs in excess of the
++ * per-pool base compete for space across pools on the same device. */
++static bool
++kk_cmd_pool_cache_bo(struct kk_cmd_pool *pool)
++{
++   if (pool->num_free_bos < KK_CMD_POOL_BO_BASE)
++      return true;
++   if (pool->num_free_bos >= KK_CMD_POOL_BO_MAX)
++      return false;
++
++   struct kk_device *dev = kk_cmd_pool_device(pool);
++   if (p_atomic_inc_return(&dev->extra_upload_bos) <= KK_DEVICE_BO_EXTRA)
++      return true;
++   p_atomic_dec(&dev->extra_upload_bos);
++   return false;
++}
++
+ static void
++kk_cmd_pool_unlink_bo(struct kk_cmd_pool *pool, struct kk_cmd_bo *bo)
++{
++   list_del(&bo->link);
++   if (pool->num_free_bos-- > KK_CMD_POOL_BO_BASE)
++      p_atomic_dec(&kk_cmd_pool_device(pool)->extra_upload_bos);
++}
++
++static void
+ kk_cmd_pool_destroy_bos(struct kk_cmd_pool *pool)
+ {
+-   list_for_each_entry_safe(struct kk_cmd_bo, bo, &pool->free_bos, link)
++   list_for_each_entry_safe(struct kk_cmd_bo, bo, &pool->free_bos, link) {
++      kk_cmd_pool_unlink_bo(pool, bo);
+       kk_cmd_bo_destroy(pool, bo);
+-
+-   list_inithead(&pool->free_bos);
+-   pool->num_free_bos = 0;
++   }
+    pool->idle_bos = 0;
+ }
+ 
+ VkResult
+ kk_cmd_pool_alloc_bo(struct kk_cmd_pool *pool, struct kk_cmd_bo **bo_out)
+ {
+-   struct kk_cmd_bo *bo = NULL;
+    if (!list_is_empty(&pool->free_bos)) {
+-      bo = list_first_entry(&pool->free_bos, struct kk_cmd_bo, link);
+-      if (--pool->num_free_bos < pool->idle_bos)
++      struct kk_cmd_bo *bo =
++         list_first_entry(&pool->free_bos, struct kk_cmd_bo, link);
++      kk_cmd_pool_unlink_bo(pool, bo);
++      if (pool->num_free_bos < pool->idle_bos)
+          pool->idle_bos = pool->num_free_bos;
+-   }
+-
+-   if (bo) {
+-      list_del(&bo->link);
+       *bo_out = bo;
+       return VK_SUCCESS;
+    }
+@@ -88,9 +109,11 @@
+ void
+ kk_cmd_pool_free_bo_list(struct kk_cmd_pool *pool, struct list_head *bos)
+ {
++   bool full = false;
+    list_for_each_entry_safe(struct kk_cmd_bo, bo, bos, link) {
+       list_del(&bo->link);
+-      if (pool->num_free_bos >= KK_CMD_POOL_BO_MAX) {
++      if (full || !kk_cmd_pool_cache_bo(pool)) {
++         full = true;
+          kk_cmd_bo_destroy(pool, bo);
+       } else {
+          /* Prefer the just-written set over rotating through cold heaps
+@@ -165,16 +188,16 @@
+ 
+ /* 0073 takes and returns BOs at the front. The low-water count is
+  * therefore a suffix that stayed idle for the entire sweep interval.
+- * Keep four spare, and release at most two per sweep rather than
+- * making the first small frame pay for destroying the whole burst. */
++ * Keep four spare. Drain a cold burst by at most 1 MiB per sweep,
++ * then return to the two-BO limit for ordinary frames. */
+ static void
+ kk_cmd_pool_sweep_uploads(struct kk_cmd_pool *pool)
+ {
+-   for (unsigned i = 0; i < 2 && pool->idle_bos > 4; ++i) {
++   const unsigned limit = pool->idle_bos > KK_CMD_POOL_BO_BASE ? 8 : 2;
++   for (unsigned i = 0; i < limit && pool->idle_bos > 4; ++i) {
+       struct kk_cmd_bo *bo =
+          list_last_entry(&pool->free_bos, struct kk_cmd_bo, link);
+-      list_del(&bo->link);
+-      pool->num_free_bos--;
++      kk_cmd_pool_unlink_bo(pool, bo);
+       pool->idle_bos--;
+       kk_cmd_bo_destroy(pool, bo);
+    }

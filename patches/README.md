@@ -2313,6 +2313,7 @@ user's decision). See [37-kosmickrisp-and-vkd3d-proton.md](../docs/project-infor
 | `0086` | share large Metal libraries across concurrent and repeated requests | FineWine |
 | `0087` | keep colliding stages and overlap two cold graphics libraries | FineWine |
 | `0088` | bound live UMA budget headroom and release the host port after each query | FineWine |
+| `0090` | reuse burst upload buffers within a shared 64 MiB surplus across command pools | FineWine |
 
 - `0001-kk-transform-feedback.patch`: VK_EXT_transform_feedback, which vkd3d-proton will not
   create a device without ("Lacking support for transform feedback") and Direct3D stream
@@ -2852,7 +2853,7 @@ Each patch says how it was checked; all four are FineWine's own.
 - `0068`: initialize the free upload count even when the allocator returns nonzero
   storage. A successful `VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT` reset frees
   cached upload buffers, including those just returned by the reset. Ordinary resets
-  still reuse up to 32 buffers. `tests/kosmickrisp/pool-upload.c` checks both reset
+  reused up to 32 buffers before `0090`. `tests/kosmickrisp/pool-upload.c` checks both reset
   modes with zero-filled and nonzero allocations. It counts allocations, not RSS.
 - `0069`: for an expired nonzero deadline, check the shared event before a zero-ms
   Metal wait. A pending event can return timeout or device loss immediately. A ready
@@ -3020,6 +3021,13 @@ Each patch says how it was checked; all four are FineWine's own.
   DXMT's DXGI budget is separate. `tests/kosmickrisp/memory-budget.c` checks allocation, free and port
   references. Run `sh tests/kosmickrisp/memory-headroom.sh <patched-mesa>` to check
   the arithmetic without putting the machine under pressure.
+- `0090`: ordinary resets keep the first 32 idle upload buffers per pool as before.
+  For repeated large recordings, pools can share another 512 idle 128 KiB buffers
+  per device, up to 256 total per pool. The budget counts only the extra cached
+  buffers, not active uploads or total GPU memory. Active pools shed up to eight
+  cold buffers per sweep after a burst. Explicit trim and release still drop all
+  idle buffers. `run-submit-reuse.sh` races four pools for the budget;
+  `pool-upload.c` checks ordinary and burst reuse with the real driver.
 
 ## `vkd3d-proton/` — Direct3D 12 on KosmicKrisp
 
