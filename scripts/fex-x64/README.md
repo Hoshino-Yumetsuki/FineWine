@@ -342,6 +342,39 @@ stale metadata hides the control; the digest does not select the mode.
   Window position, process and title never imply ownership. Unowned topmost
   windows retain their usual behavior.
 
+### Wine menus, progress and dialog style
+
+The FEX display host uses AppKit, not an extra Wine menu window. Check the
+**Appearance** troubleshooting group of the selected prefix. The runner
+advertises `fex.native-menus.v1`, `fex.native-progress.v1` and
+`fex.native-font.v1` independently and only with the matching display, plan
+and guest images. Rebuild both sides, not just the Swift app or `wsd`.
+
+- The menu bar follows the active window or its Win32 owner. The guest
+  supplies snapshots from shared patches 0107/0112; AppKit displays their
+  titles, shortcuts and icons. Opening a menu asks the window thread to
+  run `WM_INITMENUPOPUP`. The command comes from that thread's own snapshot.
+  Popups and supported combo lists use the same renderer. An owner-drawn
+  popup can fall back to Wine. Menu tracking releases cursor capture.
+- Wineboot uses FineWine's icon and the localized text of its own wait
+  dialog in a native progress panel. Shell `IProgressDialog` updates and
+  cancellation use the same panel. The classic dialog is the fallback if
+  native progress is disabled or the host cannot confirm presentation.
+  A missing capability, timeout or disconnect must not count as success.
+  A normal graphical launch does **not** turn off wineboot's wait window.
+- The first Wine initialization of a new FEX prefix seeds FineWine's Mac
+  colors when enabled. Later font/DPI repairs never overwrite that palette.
+  The 0137 projection selects the system font for Wine's own templates and
+  builtins, not the game's private dialogs. `SFNS.ttf` is optional, read
+  from the system binding, and never distributed in the bundle.
+- Cursor hiding is client-local. A background window, title bar, covered
+  view or inactive Space cannot own it. Relative capture additionally needs
+  a real clip or fullscreen request; hiding alone is not confinement.
+
+These are individual bridges. Other dialog families (including native file
+panels, alerts and Mono/Gecko prompts), arbitrary third-party controls and
+full IME support are not implied by the three features.
+
 ### Renderer activity and performance
 
 `fex.shader-overlay.v1` requires matching WSD, launcher plan and instrumented
@@ -521,6 +554,8 @@ and region China, the corresponding automatic result is `0804 0804 0804 0804 936
 
 ```sh
 python3 -IB tests/runtime/fex-x64-smoke.py "$RT"
+# Two new graphical prefixes with native progress enabled and disabled.
+python3 -IB tests/runtime/fex-x64-native-ui.py "$RT" --fonts
 python3 -IB tests/runtime/fex-x64-cross.py "$RT"
 python3 -IB tests/runtime/fex-x64-display.py "$RT"
 python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/shared"
