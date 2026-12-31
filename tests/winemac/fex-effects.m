@@ -75,13 +75,7 @@ int main(void)
         g_queue = [g_dev newCommandQueue];
         CHECK([MTLFXSpatialScalerDescriptor supportsDevice:g_dev]);
         NSError *error = nil;
-        id<MTLLibrary> lib = [g_dev newLibraryWithSource:kShader options:nil error:&error];
-        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = [lib newFunctionWithName:@"vmain"];
-        pd.fragmentFunction = [lib newFunctionWithName:@"fmain"];
-        pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        g_pipe = lib ? [g_dev newRenderPipelineStateWithDescriptor:pd error:&error] : nil;
-        CHECK(g_pipe);
+        CHECK(create_pipelines(&error));
         g_display = display_info();
         TestClient *client = [TestClient new];
         client.windows = [NSMutableDictionary dictionary];
