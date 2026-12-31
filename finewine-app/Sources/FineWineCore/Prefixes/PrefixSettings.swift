@@ -1174,22 +1174,32 @@ public struct PrefixRegistrySnapshot: Equatable, Sendable {
     /// Reads `user.reg` and `system.reg` from a prefix. Missing files give an empty snapshot.
     public static func read(prefix: URL) -> PrefixRegistrySnapshot {
         var snapshot = PrefixRegistrySnapshot()
-        if let user = try? WineRegistryReader(contentsOf: prefix.appendingPathComponent("user.reg")) {
-            snapshot.windowsVersion = user.string(key: #"Software\Wine"#, name: "Version")
-            for (name, value) in user.values(key: #"Software\Wine\DllOverrides"#) {
+        let wine = #"Software\Wine"#
+        let overrides = #"Software\Wine\DllOverrides"#
+        let driver = #"Software\Wine\Mac Driver"#
+        let desktop = #"Control Panel\Desktop"#
+        let explorer = #"Software\Wine\Explorer"#
+        let desktops = #"Software\Wine\Explorer\Desktops"#
+        if let user = try? WineRegistryReader(contentsOf: prefix.appendingPathComponent("user.reg"), selecting: [
+            wine: ["Version"], overrides: [], driver: ["RetinaMode"], desktop: ["LogPixels"],
+            explorer: ["Desktop"], desktops: ["Default"]
+        ]) {
+            snapshot.windowsVersion = user.string(key: wine, name: "Version")
+            for (name, value) in user.values(key: overrides) {
                 if case .string(let order) = value { snapshot.dllOverrides[name] = order }
             }
-            snapshot.retinaMode = user.string(key: #"Software\Wine\Mac Driver"#, name: "RetinaMode").map {
+            snapshot.retinaMode = user.string(key: driver, name: "RetinaMode").map {
                 $0.lowercased().hasPrefix("y")
             }
-            snapshot.dpi = user.dword(key: #"Control Panel\Desktop"#, name: "LogPixels").map(Int.init)
-            if user.string(key: #"Software\Wine\Explorer"#, name: "Desktop") != nil {
-                snapshot.virtualDesktop = user.string(key: #"Software\Wine\Explorer\Desktops"#, name: "Default")
+            snapshot.dpi = user.dword(key: desktop, name: "LogPixels").map(Int.init)
+            if user.string(key: explorer, name: "Desktop") != nil {
+                snapshot.virtualDesktop = user.string(key: desktops, name: "Default")
             }
         }
-        if let system = try? WineRegistryReader(contentsOf: prefix.appendingPathComponent("system.reg")) {
-            snapshot.windowsBuild = system.string(key: #"Software\Microsoft\Windows NT\CurrentVersion"#,
-                                                  name: "CurrentBuild")
+        let version = #"Software\Microsoft\Windows NT\CurrentVersion"#
+        if let system = try? WineRegistryReader(contentsOf: prefix.appendingPathComponent("system.reg"),
+                                                selecting: [version: ["CurrentBuild"]]) {
+            snapshot.windowsBuild = system.string(key: version, name: "CurrentBuild")
         }
         return snapshot
     }

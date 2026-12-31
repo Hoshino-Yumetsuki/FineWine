@@ -115,22 +115,86 @@ public struct WineRegistryReader: Sendable {
     public init(text: String) {
         var current: String?
         for rawLine in text.split(omittingEmptySubsequences: true, whereSeparator: { $0 == "\n" || $0 == "\r\n" }) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("[") {
-                guard let close = line.lastIndex(of: "]") else { current = nil; continue }
-                let raw = String(line[line.index(after: line.startIndex)..<close])
-                current = Self.unescape(raw).lowercased()
-                if keys[current!] == nil { keys[current!] = [:] }
-            } else if let key = current, line.hasPrefix("\"") || line.hasPrefix("@") {
-                guard let (name, rest) = Self.splitNameValue(line) else { continue }
-                keys[key, default: [:]][name.lowercased()] = Self.parseValue(rest)
-            }
+            readLine(rawLine, current: &current)
         }
     }
 
     public init(contentsOf url: URL) throws {
         let data = try Data(contentsOf: url)
         self.init(text: String(decoding: data, as: UTF8.self))
+    }
+
+    /// Read just the named values in each key. An empty set requests the whole key.
+    init(contentsOf url: URL, selecting fields: [String: Set<String>]) throws {
+        var selection: [String: Set<String>] = [:]
+        var widths: Set<Int> = []
+        for (path, names) in fields {
+            let key = path.lowercased()
+            selection[key] = Set(names.map { $0.lowercased() })
+            widths.insert(key.utf8.reduce(0) { $0 + ($1 == UInt8(ascii: "\\") ? 0 : 1) })
+        }
+
+        let data = try Data(contentsOf: url)
+        data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            var current: String?
+            var remaining = bytes[...]
+            while !remaining.isEmpty {
+                let end = remaining.firstIndex(of: 10) ?? remaining.endIndex
+                var line = remaining[..<end].drop { $0 == 32 || $0 == 9 }
+                remaining = remaining[end...].dropFirst()
+                guard let first = line.first else { continue }
+                // Even a selected key can contain large blobs. If the first '=' is inside
+                // a quoted name, splitNameValue fails and the full line is parsed below.
+                if let current, let names = selection[current], !names.isEmpty,
+                   first == UInt8(ascii: "\"") || first == UInt8(ascii: "@"),
+                   let separator = line.firstIndex(of: UInt8(ascii: "=")),
+                   let (name, _) = Self.splitNameValue(String(decoding: line[...separator], as: UTF8.self)),
+                   !names.contains(name.lowercased()) { continue }
+                if first == UInt8(ascii: "[") {
+                    if !Self.couldMatch(line, widths: widths) {
+                        current = nil
+                        continue
+                    }
+                } else if current == nil && first < 128 {
+                    continue
+                }
+                if end != bytes.endIndex && line.last == 13 { line = line.dropLast() }
+                let text = String(decoding: line, as: UTF8.self)
+                readLine(text[...], current: &current, selection: selection)
+            }
+        }
+    }
+
+    // For ASCII keys, unescaping preserves the number of non-backslash bytes. Reject most
+    // headers without allocating strings. Leave Unicode, including whitespace, to the parser.
+    private static func couldMatch(_ line: Slice<UnsafeRawBufferPointer>, widths: Set<Int>) -> Bool {
+        var width = 0
+        var keyWidth = -1
+        for byte in line.dropFirst() {
+            if byte >= 128 { return true }
+            if byte == UInt8(ascii: "]") { keyWidth = width }
+            if byte != UInt8(ascii: "\\") { width += 1 }
+        }
+        return widths.contains(keyWidth)
+    }
+
+    private mutating func readLine(_ rawLine: Substring, current: inout String?,
+                                   selection: [String: Set<String>]? = nil) {
+        let line = rawLine.trimmingCharacters(in: .whitespaces)
+        if line.hasPrefix("[") {
+            current = nil
+            guard let close = line.lastIndex(of: "]") else { return }
+            let raw = String(line[line.index(after: line.startIndex)..<close])
+            let key = Self.unescape(raw).lowercased()
+            if let selection, selection[key] == nil { return }
+            current = key
+            if keys[key] == nil { keys[key] = [:] }
+        } else if let key = current, line.hasPrefix("\"") || line.hasPrefix("@") {
+            guard let (name, rest) = Self.splitNameValue(line) else { return }
+            let field = name.lowercased()
+            if let names = selection?[key], !names.isEmpty, !names.contains(field) { return }
+            keys[key, default: [:]][field] = Self.parseValue(String(rest))
+        }
     }
 
     /// `key` is relative to the hive the file holds, e.g. `Software\Wine\DllOverrides`.
@@ -155,8 +219,8 @@ public struct WineRegistryReader: Sendable {
 
     public func hasKey(_ key: String) -> Bool { keys[key.lowercased()] != nil }
 
-    private static func splitNameValue(_ line: String) -> (String, String)? {
-        if line.hasPrefix("@=") { return ("@", String(line.dropFirst(2))) }
+    private static func splitNameValue(_ line: String) -> (String, Substring)? {
+        if line.hasPrefix("@=") { return ("@", line.dropFirst(2)) }
         // Find the closing quote of the name, skipping escaped characters.
         var index = line.index(after: line.startIndex)
         var name = ""
@@ -176,7 +240,7 @@ public struct WineRegistryReader: Sendable {
         guard index < line.endIndex else { return nil }
         let afterQuote = line.index(after: index)
         guard afterQuote < line.endIndex, line[afterQuote] == "=" else { return nil }
-        return (name, String(line[line.index(after: afterQuote)...]))
+        return (name, line[line.index(after: afterQuote)...])
     }
 
     private static func parseValue(_ text: String) -> Value {
