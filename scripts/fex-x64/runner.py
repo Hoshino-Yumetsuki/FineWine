@@ -479,6 +479,9 @@ def launch(command, args, prefix, state, waiters, config):
     name, argv, cwd = program(command, args)
     # Give Cocoa a display name, not the executable path, command line or
     # the text of a document window. Do not rename the signed app bundle.
+    if config['graphics'] and not config['probe'] and command != 'run-file':
+        # Stable input for a one-way, prefix-scoped bundle ID, not a label.
+        config['programIdentity'] = argv[0]
     if config['graphics'] and not config['probe'] and 'programName' not in config:
         label = PureWindowsPath(name).stem
         if label and len(label) <= 128 and label.isprintable():

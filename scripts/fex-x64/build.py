@@ -72,11 +72,11 @@ def finish(output, target, d3d12, wine_source):
     run(sys.executable, '-IB', HERE / 'verify-images.py', '--graphics', output)
     for name in ('fex-x64-echo.exe', 'fex-x64-cjk.exe'):
         (output / 'probes' / name).rename(output / name)
-    for name in ('runner.py', 'run-fex', 'verify-images.py', 'packages.lock.json'):
+    for name in ('runner.py', 'run-fex', 'verify-images.py', 'display-identity.py', 'packages.lock.json'):
         shutil.copy(HERE / name, output)
     shutil.copy(HERE / 'wine-session.sh', output / 'probes')
-    # Give the native Cocoa window server one fixed identity. No per-launch
-    # application bundles or signatures, and no changes to FineWine.app.
+    # Sealed template. Its internal path stays compatible with older verifiers;
+    # run-fex launches a separately named copy for each user program.
     app = output / 'FineWine FEX Display.app'
     path = app / 'Contents/MacOS/wsd'
     path.parent.mkdir(parents=True)
@@ -85,7 +85,7 @@ def finish(output, target, d3d12, wine_source):
     # build machine's preferred language. Cocoa negotiates the .lproj files.
     menus = runpy.run_path(str(HERE / 'menu-resources.py'))
     menus['generate'](wine_source, app / 'Contents/Resources')
-    info = dict(CFBundleIdentifier='org.finewine.fex-darwin.display', CFBundleName='FineWine FEX Display',
+    info = dict(CFBundleIdentifier='org.finewine.fex-darwin.display', CFBundleName='FineWine',
                 CFBundleExecutable='wsd', CFBundlePackageType='APPL', CFBundleVersion='1',
                 CFBundleShortVersionString='0.1.0', CFBundleDevelopmentRegion='en', NSHighResolutionCapable=True)
     (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))

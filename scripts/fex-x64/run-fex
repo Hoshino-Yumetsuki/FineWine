@@ -213,6 +213,11 @@ def diagnostics():
 def spawn_graphics(stack, env, scratch, cache, options):
     graphics = ROOT / 'graphics'
     wsd = display_executable(ROOT)
+    if options.get('programName') or options.get('programIdentity'):
+        # cache.parent is the runner-owned state, not HOME or the guest's
+        # writable socket directory. The signed template stays immutable.
+        identity = runpy.run_path(str(ROOT / 'display-identity.py'))
+        wsd = identity['named_display'](stack, wsd, cache.parent, options)
     log = stack.enter_context(diagnostics()) if options['probe'] else sys.stderr
     command = [wsd, '--dir', scratch, '--render-percent', str(options['renderPercent'])]
     if not options['retinaMode']:
@@ -228,8 +233,10 @@ def spawn_graphics(stack, env, scratch, cache, options):
         if mode not in ('space', 'borderless', 'exclusive'):
             fail('invalid FineWineCore full-screen mode')
         display_env['FINEWINE_FULLSCREEN'] = mode
-    if options.get('programName'):
-        display_env['FINEWINE_PROGRAM_NAME'] = options['programName']
+    if options.get('programName') or options.get('programIdentity'):
+        display_env['FINEWINE_PROGRAM_NAME'] = wsd.parents[2].stem
+    if options.get('macStyleIcons') is False:
+        display_env['FINEWINE_MAC_ICONS'] = '0'
     display = stack.enter_context(process(command, display_env, scratch, log, log))
     dxmt = str(graphics / 'dxmt-native.framework/Versions/A/dxmt-native')
     graphics_env = dict(env, NPT_BACKEND='dxmt', DXMT_SHADER_CACHE_PATH=str(cache),
