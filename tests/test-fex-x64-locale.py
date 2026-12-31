@@ -93,6 +93,28 @@ class LocaleTransport(unittest.TestCase):
                         self.assertNotIn('FINEWINE_FULLSCREEN', env)
                     self.assertFalse(any(str(arg).startswith('FINEWINE_FULLSCREEN=') for arg in cmd))
 
+    def test_native_shader_activity_and_effects_are_not_guest_environment(self):
+        channel = 'finewine.shaderoverlay.DualDev'
+        options = dict(graphics=True, shaderFile='.shader-123test', shaderOverlay='detailed', shaderNotify=channel,
+                       metalFXUpscaling=True, macStyleIcons=False, tuneShaderCompilation=True)
+        display, renderer, guest = self.launch(**options)
+        self.assertEqual(display[1]['FINEWINE_METALFX_AUTO'], '1')
+        self.assertEqual(display[1]['FINEWINE_MAC_ICONS'], '0')
+        self.assertEqual(display[1]['FINEWINE_SHADER_OVERLAY'], 'detailed')
+        self.assertEqual(display[1]['FINEWINE_SHADER_NOTIFY'], channel)
+        self.assertNotIn('FW_DXMT_MAX_CONCURRENT_COMPILATION', display[1])
+        self.assertEqual(renderer[1]['FW_DXMT_MAX_CONCURRENT_COMPILATION'], '1')
+        self.assertEqual(display[1]['FINEWINE_SHADER_ACTIVITY'], str(self.root/'state'/options['shaderFile']))
+        self.assertEqual(display[1]['FINEWINE_SHADER_ACTIVITY'], renderer[1]['FINEWINE_SHADER_ACTIVITY'])
+        for key in ('FINEWINE_SHADER_NOTIFY', 'FINEWINE_SHADER_OVERLAY', 'FINEWINE_METALFX_AUTO', 'FINEWINE_MAC_ICONS'):
+            self.assertNotIn(key, renderer[1])
+        for key in ('FINEWINE_SHADER_', 'FINEWINE_METALFX_AUTO', 'FW_DXMT_', 'FINEWINE_MAC_ICONS', '.shader-'):
+            self.assertNotIn(key, str(guest))
+        for change in (dict(shaderFile='../outside'), dict(shaderFile='.shader-a/b'), dict(shaderOverlay='bad'),
+                       dict(shaderNotify='not.ours')):
+            with self.assertRaisesRegex(ValueError, 'shader activity plan'):
+                self.launch(**dict(options, **change))
+
     def test_malformed_fullscreen_plan_never_reaches_wsd(self):
         for mode in ('', 'Space', 'other', 'exclusive\n', None, True, []):
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'full-screen mode'):

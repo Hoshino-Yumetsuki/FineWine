@@ -237,13 +237,30 @@ def spawn_graphics(stack, env, scratch, cache, options):
         display_env['FINEWINE_PROGRAM_NAME'] = wsd.parents[2].stem
     if options.get('macStyleIcons') is False:
         display_env['FINEWINE_MAC_ICONS'] = '0'
-    display = stack.enter_context(process(command, display_env, scratch, log, log))
+    if 'metalFXUpscaling' in options:
+        display_env['FINEWINE_METALFX_AUTO'] = '1' if options['metalFXUpscaling'] else '0'
     dxmt = str(graphics / 'dxmt-native.framework/Versions/A/dxmt-native')
     graphics_env = dict(env, NPT_BACKEND='dxmt', DXMT_SHADER_CACHE_PATH=str(cache),
                         RENDER_SERVER_EXEC_PATH=str(graphics / 'libexec/virgl_render_server'),
                         NPT_D3D11_LIBRARY_PATH=dxmt, NPT_DXGI_LIBRARY_PATH=dxmt)
     if (ROOT / 'windows/d3d12.dll').is_file():
         graphics_env['NPT_D3D12_LIBRARY_PATH'] = dxmt
+    if options.get('tuneShaderCompilation') is True:
+        graphics_env['FW_DXMT_MAX_CONCURRENT_COMPILATION'] = '1'
+    if 'shaderFile' in options:
+        name = options['shaderFile']
+        level = options.get('shaderOverlay')
+        channel = options.get('shaderNotify')
+        if (not isinstance(name, str) or not re.fullmatch(r'\.shader-[a-z0-9_]{1,64}', name) or
+                level not in ('off', 'compact', 'detailed') or
+                channel not in (None, 'finewine.shaderoverlay', 'finewine.shaderoverlay.DualDev')):
+            fail('invalid shader activity plan')
+        activity = str(cache.parent / name)
+        display_env.update(FINEWINE_SHADER_ACTIVITY=activity, FINEWINE_SHADER_OVERLAY=level)
+        if channel:
+            display_env['FINEWINE_SHADER_NOTIFY'] = channel
+        graphics_env['FINEWINE_SHADER_ACTIVITY'] = activity
+    display = stack.enter_context(process(command, display_env, scratch, log, log))
     # Embedded browsers may discard VTEST_SOCKET_NAME. Neptune's fallback
     # must resolve to the same private LKD /tmp, never the host /tmp.
     renderer = stack.enter_context(process([graphics / 'bin/virgl_test_server', '--no-virgl', '--no-fork',

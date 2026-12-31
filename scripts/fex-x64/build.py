@@ -54,11 +54,16 @@ def probes(out, d3d12=False):
         check_pe((out / dest).read_bytes())
 
 
-def graphics_manifest(output, d3d12, *, signed_display=None):
+def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=False):
     config = dict(graphics=True, engine='fex-darwin')
     if signed_display is not None:
         # Advertise the presentation modes only for the WSD that we sealed.
         config['fullscreen'] = hashlib.sha256(signed_display.read_bytes()).hexdigest()
+        config['presentation'] = {'plan': hashlib.sha256((output / 'bin/FineWineRunnerPlan').read_bytes()).hexdigest(),
+                                  'metalFX': True}
+        if shader_activity:
+            dxmt = output / 'graphics/dxmt-native.framework/Versions/A/dxmt-native'
+            config['presentation']['shaderIPC'] = hashlib.sha256(dxmt.read_bytes()).hexdigest()
     if d3d12:
         # Match the exact host and client verified at build time. The stock
         # D3D11-only framework has the same name, ID and CPU architecture.
@@ -67,7 +72,7 @@ def graphics_manifest(output, d3d12, *, signed_display=None):
     (output / 'backend.json').write_text(json.dumps(config, indent=2) + '\n')
 
 
-def finish(output, target, d3d12, wine_source):
+def finish(output, target, d3d12, wine_source, *, shader_activity=False):
     graphics_manifest(output, d3d12)
     run(sys.executable, '-IB', HERE / 'verify-images.py', '--graphics', output)
     for name in ('fex-x64-echo.exe', 'fex-x64-cjk.exe'):
@@ -94,7 +99,7 @@ def finish(output, target, d3d12, wine_source):
     # Use a single verified binary for both paths, including after signing.
     (output / 'bin/wsd').unlink()
     os.link(path, output / 'bin/wsd')
-    graphics_manifest(output, d3d12, signed_display=path)
+    graphics_manifest(output, d3d12, signed_display=path, shader_activity=shader_activity)
     manifest = dict(formatVersion=3, kind='runner', id='fex-darwin-x64', version='0.2.0',
                     name='FineWine FEX x64 · Darwin', root=str(target.resolve()), runner='runner.py', runnerProtocol=1)
     (output / 'runtime.json').write_text(json.dumps(manifest, indent=2) + '\n')
@@ -196,7 +201,7 @@ def package(args):
                 (work / 'dxmt/dxmt-native').replace(output / 'graphics/dxmt-native.framework/Versions/A/dxmt-native')
                 dxmt = runpy.run_path(str(HERE / 'build-dxmt-native.py'))
                 sha256 = dxmt['PREP']['sha256']
-                source = dict(commit=dxmt['DXMT'][0], headers=dxmt['DIRECTX'][0],
+                source = dict(commit=dxmt['DXMT'][0], headers=dxmt['DIRECTX'][0], shaderIPC=sha256(dxmt['SHADER_IPC']),
                               patches=[dict(name=p.name, sha256=sha256(p)) for p in dxmt['patches'](args.d3d12)])
                 if args.d3d12:
                     source.update(d3d12Header=dxmt['D3D12_SHA'], headerAdapter=sha256(dxmt['D3D12'] / 'd3d12.h'))
@@ -209,7 +214,7 @@ def package(args):
         (work / 'FineWineRunnerPlan').rename(output / 'bin/FineWineRunnerPlan')
         (work / 'host/licenses/fex-darwin').rename(output / 'licenses/fex-darwin')
         (work / 'probes').rename(output / 'probes')
-        finish(output, target, args.d3d12, work / 'src')
+        finish(output, target, args.d3d12, work / 'src', shader_activity=metal is not None)
         runpy.run_path(str(HERE / 'prepare-display.py'))['publish'](output, target)
     print(f'Built {target}. No app or prefix was changed.')
 

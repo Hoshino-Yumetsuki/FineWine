@@ -125,6 +125,7 @@ class MenuResources(unittest.TestCase):
             (output / 'probes' / probe).touch()
         (output / 'bin').mkdir()
         (output / 'bin/wsd').touch()
+        (output / 'bin/FineWineRunnerPlan').write_bytes(b'plan')
         finish = runpy.run_path(str(SCRIPTS / 'build.py'))['finish']
         signed = []
 

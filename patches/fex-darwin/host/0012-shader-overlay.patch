@@ -1,0 +1,29 @@
+wsd: display real renderer activity with winemac's Cocoa shader overlay.
+
+Start the read-only adapter on the main thread. No guest window, new
+Metal plane or per-present bookkeeping. Stage with stage-overlay.sh.
+
+Test: tests/winemac/run-fex-shader-overlay.sh
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -3022,6 +3022,8 @@
+   return (int)MIN(MAX(v, 1L), 100L);
+ }
+
++#import "FineWineShaderOverlay.h"
++
+ int main(int argc, char **argv) {
+   @autoreleasepool {
+     const char *dir = NULL, *render_percent = NULL;
+@@ -3120,6 +3122,7 @@
+     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+     make_menu();
+     [NSApp finishLaunching];
++    FWShaderOverlayStart();
+     /* App Nap would slow wsd down while its windows are covered and nothing plays, with the game waiting on it (its
+      * frames, its input, a match being found meanwhile); Wine's Mac driver turns it off the same way
+      * (-[WineApplicationController transformProcessToForeground:]). Idle system sleep stays allowed. */

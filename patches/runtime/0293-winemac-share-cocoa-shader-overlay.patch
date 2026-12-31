@@ -1,0 +1,320 @@
+winemac: share the shader capsule and activity policy with the native WSD host.
+
+Keep Wine's local wake/sleep protocol, window selection and notification.
+The detached ARC host supplies read-only counters, polling and a window
+adapter. Both compile the original 0098/0117/0173 Cocoa views, animation,
+burst, compact, progress, placement and stuck-guard logic.
+
+Test: tests/runtime/shader-overlay-driver.m and tests/winemac/run-fex-shader-overlay.sh
+
+Generated-by: LLM
+
+diff --git a/dlls/winemac.drv/cocoa_shaderoverlay.m b/dlls/winemac.drv/cocoa_shaderoverlay.m
+--- a/dlls/winemac.drv/cocoa_shaderoverlay.m
++++ b/dlls/winemac.drv/cocoa_shaderoverlay.m
+@@ -55,6 +55,9 @@
+  * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+  */
+
++/* WSD includes this file from its own adapter. Only winemac can link to
++ * win32u or publish a process-local wake callback to the renderer. */
++#ifndef FW_SHADER_OVERLAY_WSD
+ #import "config.h"
+ #import "macdrv.h"
+
+@@ -72,6 +75,23 @@
+
+ /* defined in win32u.so (dlls/win32u/finewine_shader.c), which this library links to */
+ extern __attribute__((visibility("default"))) struct finewine_shader_activity finewine_shader_activity;
++static const struct finewine_shader_activity* const overlay_activity = &finewine_shader_activity;
++typedef WineWindow FWOverlayWindow;
++
++static const char* overlay_notification(void) { return "finewine.shaderoverlay"; }
++static BOOL overlay_hud_shown(void) { return [[WineApplicationController sharedController] isMetalHUDShown]; }
++static BOOL overlay_transitioning(FWOverlayWindow* w) { return [w finewineInFullScreenTransition]; }
++#endif
++
++#if __has_feature(objc_arc)
++#define FWOverlayRetain(o) (o)
++#define FWOverlayRelease(o) ((void)0)
++#define FWOverlayAutorelease(o) (o)
++#else
++#define FWOverlayRetain(o) [(o) retain]
++#define FWOverlayRelease(o) [(o) release]
++#define FWOverlayAutorelease(o) [(o) autorelease]
++#endif
+
+ static const NSTimeInterval tick_interval = 0.1;    /* while a burst is on */
+ static const NSTimeInterval idle_delay = 1.5;       /* after the last change, before fading out */
+@@ -128,12 +148,14 @@
+         return self;
+     }
+
++#if !__has_feature(objc_arc)
+     - (void) dealloc
+     {
+         [fill release];
+         [track release];
+         [super dealloc];
+     }
++#endif
+
+     - (BOOL) wantsUpdateLayer { return YES; }
+     - (BOOL) isFlipped { return YES; }
+@@ -288,8 +310,6 @@
+
+
+ /* All of these belong to the main thread. */
+-static CFRunLoopSourceRef fw_src;
+-static CFRunLoopRef fw_main;
+ static FWShaderOverlayPanel* panel;
+ static FWShaderOverlayContent* content;
+ static NSTextField* label;
+@@ -297,7 +317,7 @@
+ static FWShaderOverlayProgressBar* bar;
+ static BOOL glass;                      /* the material is Liquid Glass */
+ static NSTimer* tick_timer;             /* non-nil while a burst is on */
+-static WineWindow* attached;            /* retained while the panel is its child */
++static FWOverlayWindow* attached;       /* retained while the panel is its child */
+ static uint64_t seen_started, seen_finished;
+ static int64_t seen_queued;
+ static uint64_t seen_p_started, seen_p_finished, seen_p_cached;   /* whole pipelines */
+@@ -336,6 +356,10 @@
+     return [[NSProcessInfo processInfo] systemUptime];
+ }
+
++#ifndef FW_SHADER_OVERLAY_WSD
++static CFRunLoopSourceRef fw_src;
++static CFRunLoopRef fw_main;
++
+ /* Thread-safe, allocates nothing, never blocks: a compiling thread calls this through the
+  * block's wake pointer on the first compile after the overlay went to sleep. */
+ static void fw_overlay_wake(void)
+@@ -368,25 +392,26 @@
+         return TRUE;
+     return FALSE;
+ }
++#endif
+
+ static void read_counters(uint64_t* started, uint64_t* finished, int64_t* queued)
+ {
+-    struct finewine_shader_activity* a = &finewine_shader_activity;
+-
+     /* finished first: every compile it counts had begun, so started is never below it */
+-    *finished = __atomic_load_n(&a->finished, __ATOMIC_ACQUIRE);
+-    *started = __atomic_load_n(&a->started, __ATOMIC_ACQUIRE);
+-    *queued = __atomic_load_n(&a->queued, __ATOMIC_RELAXED);
++    *finished = __atomic_load_n(&overlay_activity->finished, __ATOMIC_ACQUIRE);
++    *started = __atomic_load_n(&overlay_activity->started, __ATOMIC_ACQUIRE);
++#ifdef FW_SHADER_OVERLAY_WSD
++    *queued = 0; /* the renderer does not report a queue */
++#else
++    *queued = __atomic_load_n(&overlay_activity->queued, __ATOMIC_RELAXED);
++#endif
+     if (*started < *finished) *started = *finished;
+ }
+
+ static void read_pipelines(uint64_t* started, uint64_t* finished, uint64_t* cached)
+ {
+-    struct finewine_shader_activity* a = &finewine_shader_activity;
+-
+-    *cached = __atomic_load_n(&a->pipelines_cached, __ATOMIC_RELAXED);
+-    *finished = __atomic_load_n(&a->pipelines_finished, __ATOMIC_ACQUIRE);
+-    *started = __atomic_load_n(&a->pipelines_started, __ATOMIC_ACQUIRE);
++    *cached = __atomic_load_n(&overlay_activity->pipelines_cached, __ATOMIC_RELAXED);
++    *finished = __atomic_load_n(&overlay_activity->pipelines_finished, __ATOMIC_ACQUIRE);
++    *started = __atomic_load_n(&overlay_activity->pipelines_started, __ATOMIC_ACQUIRE);
+     if (*started < *finished) *started = *finished;
+     if (*cached > *finished) *cached = *finished;
+ }
+@@ -409,8 +434,9 @@
+     }
+     if (!registered)
+     {
++        const char* name = overlay_notification();
+         registered = TRUE;
+-        if (notify_register_check("finewine.shaderoverlay", &token) != NOTIFY_STATUS_OK)
++        if (name && *name && notify_register_check(name, &token) != NOTIFY_STATUS_OK)
+             token = NOTIFY_TOKEN_INVALID;
+     }
+     if (token != NOTIFY_TOKEN_INVALID && notify_get_state(token, &state) == NOTIFY_STATUS_OK &&
+@@ -446,8 +472,10 @@
+     return (double)(n - rate_n[oldest]) / (t - rate_t[oldest]);
+ }
+ static double shown_rate = -1;
+-
+-
++static void overlay_start_sampling(void);
++
++
++#ifndef FW_SHADER_OVERLAY_WSD
+ /***********************************************************************
+  *              macdrv_shader_overlay_start
+  *
+@@ -458,8 +486,6 @@
+ {
+     struct finewine_shader_activity* a = &finewine_shader_activity;
+     CFRunLoopSourceContext context = { 0 };
+-    uint64_t started, finished, p_started, p_finished, p_cached;
+-    int64_t queued;
+
+     if (fw_src) return;
+     context.perform = fw_overlay_perform;
+@@ -474,6 +500,14 @@
+     /* the common modes only: not WineAppWaitQueryResponseMode (see the top of this file) */
+     CFRunLoopAddSource(fw_main, fw_src, kCFRunLoopCommonModes);
+     __atomic_store_n(&a->wake, fw_overlay_wake, __ATOMIC_RELEASE);
++    overlay_start_sampling();
++}
++#endif
++
++static void overlay_start_sampling(void)
++{
++    uint64_t started, finished, p_started, p_finished, p_cached;
++    int64_t queued;
+
+     read_counters(&started, &finished, &queued);
+     read_pipelines(&p_started, &p_finished, &p_cached);
+@@ -529,7 +563,7 @@
+         [spinner setIndeterminate:YES];
+         [spinner setDisplayedWhenStopped:NO];
+
+-        label = [[NSTextField labelWithString:@""] retain];
++        label = FWOverlayRetain([NSTextField labelWithString:@""]);
+         [label setFont:[NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium]];
+         [label setTextColor:[NSColor labelColor]];
+         [label setLineBreakMode:NSLineBreakByClipping];
+@@ -548,7 +582,7 @@
+         {
+             if (![self wantsFallbackMaterial])
+             {
+-                NSGlassEffectView* g = [[[NSGlassEffectView alloc] initWithFrame:rect] autorelease];
++                NSGlassEffectView* g = FWOverlayAutorelease([[NSGlassEffectView alloc] initWithFrame:rect]);
+                 [g setStyle:NSGlassEffectViewStyleRegular];
+                 [g setCornerRadius:capsule_radius];
+                 [g setTintColor:nil];
+@@ -560,7 +594,7 @@
+         }
+         if (!glass)
+         {
+-            NSVisualEffectView* v = [[[NSVisualEffectView alloc] initWithFrame:rect] autorelease];
++            NSVisualEffectView* v = FWOverlayAutorelease([[NSVisualEffectView alloc] initWithFrame:rect]);
+             CGFloat r = capsule_radius;
+             NSImage* mask = [NSImage imageWithSize:NSMakeSize(2 * r + 1, 2 * r + 1) flipped:NO
+                                     drawingHandler:^BOOL(NSRect dst){
+@@ -588,13 +622,16 @@
+      * comes first; otherwise any such window of at least 320x200 (mtld3d compiles before its
+      * Metal view exists, and so may a Direct3D or Vulkan program early on). A console program,
+      * a program that only computes and one that draws off screen have no such window. */
+-    + (WineWindow*) chooseTarget
+-    {
++    + (FWOverlayWindow*) chooseTarget
++    {
++        CGFloat width = panel ? NSWidth([panel frame]) : initial_width;
++        NSSize need = NSMakeSize(width + 2 * edge_inset, capsule_height + 2 * edge_inset);
++#ifdef FW_SHADER_OVERLAY_WSD
++        return overlay_choose_target(NSApp.keyWindow, need);
++#else
+         WineApplicationController* controller = [WineApplicationController sharedController];
+         NSMutableArray* candidates = [NSMutableArray array];
+         WineWindow* front = [controller frontWineWindow];
+-        CGFloat width = panel ? NSWidth([panel frame]) : initial_width;
+-        NSSize need = NSMakeSize(width + 2 * edge_inset, capsule_height + 2 * edge_inset);
+         WineWindow* fallback = nil;
+
+         if (front) [candidates addObject:front];
+@@ -621,6 +658,7 @@
+                 fallback = w;
+         }
+         return fallback;
++#endif
+     }
+
+     + (void) detach
+@@ -629,7 +667,7 @@
+         [[NSNotificationCenter defaultCenter] removeObserver:self name:nil object:attached];
+         if ([panel parentWindow] == attached)
+             [attached removeChildWindow:panel];
+-        [attached release];
++        FWOverlayRelease(attached);
+         attached = nil;
+     }
+
+@@ -693,7 +731,7 @@
+
+         if (![text isEqualToString:shown_text])
+         {
+-            [shown_text release];
++            FWOverlayRelease(shown_text);
+             shown_text = [text copy];
+             [label setStringValue:text];
+         }
+@@ -746,7 +784,7 @@
+         [bar setProgress:v indeterminate:NO animated:YES];
+     }
+
+-    + (NSRect) frameOver:(WineWindow*)target
++    + (NSRect) frameOver:(FWOverlayWindow*)target
+     {
+         NSRect area = [target contentRectForFrameRect:[target frame]];
+         NSScreen* screen = [target screen];
+@@ -771,7 +809,7 @@
+                 area = [screen visibleFrame];
+         }
+         /* Metal's own HUD sits top right: go to the other corner when it is shown */
+-        if ([[WineApplicationController sharedController] isMetalHUDShown])
++        if (overlay_hud_shown())
+             x = NSMinX(area) + edge_inset;
+         else
+             x = NSMaxX(area) - edge_inset - width_floor;
+@@ -847,7 +885,7 @@
+         uint64_t started, finished, in_flight, p_started, p_finished, p_cached, p_in_flight;
+         int64_t queued, queued_pos;
+         NSTimeInterval t = now();
+-        WineWindow* target;
++        FWOverlayWindow* target;
+         BOOL busy, new_compiles, pipelines_changed;
+         int mode = overlay_mode();
+
+@@ -962,7 +1000,7 @@
+             NSString* text = [self text];
+             if (![text isEqualToString:traced])
+             {
+-                [traced release];
++                FWOverlayRelease(traced);
+                 traced = [text copy];
+                 TRACE("text %s\n", [text UTF8String]);
+             }
+@@ -980,7 +1018,7 @@
+                 logged_no_window = TRUE;
+             }
+         }
+-        else if ([target finewineInFullScreenTransition])
++        else if (overlay_transitioning(target))
+             [self takeDown];
+         else
+         {
+@@ -994,7 +1032,7 @@
+             if (target != attached || [panel parentWindow] != target)
+             {
+                 [self detach];
+-                attached = [target retain];
++                attached = FWOverlayRetain(target);
+                 if ([panel level] != [target level]) [panel setLevel:[target level]];
+                 shown_frame = [self frameOver:target];
+                 [panel setFrame:shown_frame display:NO];
+@@ -1020,12 +1058,14 @@
+             else
+             {
+                 if ([panel level] != [target level]) [panel setLevel:[target level]];
++#ifndef FW_SHADER_OVERLAY_WSD
+                 /* Wine re-adds its own child windows above (setChildWineWindows:); stay on top */
+                 if ([[target childWindows] lastObject] != panel)
+                 {
+                     [target removeChildWindow:panel];
+                     [target addChildWindow:panel ordered:NSWindowAbove];
+                 }
++#endif
+                 frame = [self frameOver:target];
+                 if (!NSEqualRects(frame, shown_frame))
+                 {

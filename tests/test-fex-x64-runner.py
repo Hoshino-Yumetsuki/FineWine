@@ -240,6 +240,62 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         self.assertFalse(self.state_root.exists())
         self.assertFalse((self.root / 'calls').exists())
 
+    def test_presentation_capabilities_require_matched_helpers(self):
+        def component(path, data):
+            f = self.root / path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(data)
+            f.chmod(0o700)
+            return hashlib.sha256(data).hexdigest()
+
+        def active():
+            return set(self.query('hello')['features']) & {'fex.metalfx.v1', 'fex.shader-overlay.v1'}
+
+        app = 'FineWine FEX Display.app/Contents/MacOS/wsd'
+        renderer = 'graphics/dxmt-native.framework/Versions/A/dxmt-native'
+        release = dict(fullscreen=component('bin/wsd', b'signed'))
+        component(app, b'signed')
+        record = self.root / 'backend.json'
+        record.write_text(json.dumps(release))
+        self.assertEqual(active(), set())
+        release['presentation'] = dict(metalFX=True, plan=component('bin/FineWineRunnerPlan', b'plan'),
+                                       shaderIPC=component(renderer, b'counters'))
+        record.write_text(json.dumps(release))
+        self.assertEqual(active(), {'fex.metalfx.v1', 'fex.shader-overlay.v1'})
+        component(renderer, b'stock')
+        self.assertEqual(active(), {'fex.metalfx.v1'})
+        component(renderer, b'counters')
+        component('bin/FineWineRunnerPlan', b'old plan')
+        self.assertEqual(active(), set())
+        component('bin/FineWineRunnerPlan', b'plan')
+        component(app, b'old app')
+        self.assertEqual(active(), set())
+
+    def test_shader_counters_are_fresh_private_and_supervised(self):
+        from unittest.mock import patch
+        import struct
+        session = runpy.run_path(str(self.runner))['shader_session']
+        settings = dict(graphics=True, tuneShaderCompilation=False)
+        with patch.dict(os.environ, FINEWINE_SHADER_OVERLAY='detailed',
+                        FINEWINE_SHADER_NOTIFY='finewine.shaderoverlay.DualDev'):
+            a, b = settings.copy(), settings.copy()
+            with session(self.home, a), session(self.home, b):
+                x, y = self.home / a['shaderFile'], self.home / b['shaderFile']
+                self.assertNotEqual(x, y)
+                self.assertEqual(x.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(a['shaderNotify'], 'finewine.shaderoverlay.DualDev')
+                self.assertEqual(a['shaderOverlay'], 'detailed')
+                x.write_bytes(b'x' * 48)
+                self.assertEqual(struct.unpack('<II5Q', y.read_bytes()), (1, 48, 0, 0, 0, 0, 0))
+            self.assertFalse(x.exists() or y.exists())
+        for level, expected in [('off', 'off'), ('bad', 'compact')]:
+            opts = settings.copy()
+            with patch.dict(os.environ, FINEWINE_SHADER_OVERLAY=level, FINEWINE_SHADER_NOTIFY='not.ours'), \
+                    session(self.home, opts):
+                self.assertEqual(opts['shaderOverlay'], expected)
+                self.assertNotIn('shaderNotify', opts)
+                self.assertEqual('shaderFile' in opts, expected != 'off')
+
     def test_optional_direct3d12_probe(self):
         self.call('launch', '--app-key', 'd3d12', status=126)
         (self.root / 'windows').mkdir(exist_ok=True)

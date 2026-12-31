@@ -15,6 +15,7 @@ import select
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -475,6 +476,29 @@ def run(command, args, prefix, state, metadata):
             reply(conn, {'stopped': 1})
 
 
+@contextmanager
+def shader_session(state, config):
+    # This supervisor survives a forced stop. Do not put writable native
+    # telemetry in the guest's /request, /tmp, or /run/obelisk mounts.
+    if not config['graphics'] or 'tuneShaderCompilation' not in config:
+        yield
+        return
+    level = os.getenv('FINEWINE_SHADER_OVERLAY', 'compact')
+    channel = os.getenv('FINEWINE_SHADER_NOTIFY')
+    config['shaderOverlay'] = level if level in ('off', 'compact', 'detailed') else 'compact'
+    if channel in ('finewine.shaderoverlay', 'finewine.shaderoverlay.DualDev'):
+        config['shaderNotify'] = channel
+    if config['shaderOverlay'] == 'off' and 'shaderNotify' not in config:
+        yield
+        return
+    with tempfile.NamedTemporaryFile(dir=state, prefix='.shader-') as activity:
+        counters = struct.Struct('<II5Q')  # FineWineShaderIPC.h, fixed-width fields only
+        activity.write(counters.pack(1, counters.size, 0, 0, 0, 0, 0))
+        activity.flush()
+        config['shaderFile'] = Path(activity.name).name
+        yield
+
+
 def launch(command, args, prefix, state, waiters, config):
     name, argv, cwd = program(command, args)
     # Give Cocoa a display name, not the executable path, command line or
@@ -490,7 +514,7 @@ def launch(command, args, prefix, state, waiters, config):
         source = regular_file(plain_path(args.file)) if command == 'run-file' else nullcontext()
     except OSError as e:
         raise Failure('refused', f'cannot open local .exe: {e}')
-    with source as exe, claim(prefix, state) as lock:
+    with source as exe, claim(prefix, state) as lock, shader_session(state, config):
         with tempfile.TemporaryDirectory(dir=state, prefix='request-') as directory:
             request = Path(directory)
             (request / 'argv').write_bytes(b''.join(arg.encode('utf-8') + b'\0' for arg in argv))
@@ -517,37 +541,59 @@ def launch(command, args, prefix, state, waiters, config):
                         os.unlink(CONTROL)
 
 
-def supports_fullscreen():
-    # Only builds with the new WSD record its post-signing digest. A copied
-    # display bundle can lose the hard link; verify both files without running it.
+def component_matches(name, expected):
+    if not isinstance(expected, str) or not re.fullmatch('[0-9a-f]{64}', expected):
+        return False
+    path = ROOT / name
+    with directory(path.parent) as base, regular_file(path.name, dir_fd=base) as image:
+        info = os.fstat(image.fileno())
+        if not info.st_size or not info.st_mode & 0o111:
+            return False
+        digest = hashlib.sha256()
+        for block in iter(lambda: image.read(65536), b''):
+            digest.update(block)
+        return digest.hexdigest() == expected
+
+
+def verified_display():
+    # A copied display bundle can lose its hard link. Verify both files.
     try:
         with regular_file(ROOT / 'backend.json') as stream:
             data = stream.read(4097)
-        if len(data) > 4096:
-            return False
-        config = json.loads(data)
-        expected = config.get('fullscreen') if isinstance(config, dict) else None
-        if not isinstance(expected, str) or not re.fullmatch('[0-9a-f]{64}', expected):
-            return False
-        for folder in ('bin', 'FineWine FEX Display.app/Contents/MacOS'):
-            with directory(ROOT / folder) as base, regular_file('wsd', dir_fd=base) as wsd:
-                info = os.fstat(wsd.fileno())
-                if not info.st_size or not info.st_mode & 0o111:
-                    return False
-                digest = hashlib.sha256()
-                for block in iter(lambda: wsd.read(65536), b''):
-                    digest.update(block)
-                if digest.hexdigest() != expected:
-                    return False
-        return True
+        config = json.loads(data) if len(data) <= 4096 else None
+        if isinstance(config, dict) and all(component_matches(name, config.get('fullscreen'))
+                for name in ('bin/wsd', 'FineWine FEX Display.app/Contents/MacOS/wsd')):
+            return config
     except (OSError, ValueError, RecursionError):
-        return False
+        pass
+    return {}
+
+
+def supports_fullscreen():
+    return bool(verified_display())
+
+
+def presentation_features(record):
+    # Unlike WSD scaling, the capsule also needs an instrumented native
+    # renderer. A stock DXMT framework has the exact same on-disk name.
+    features = []
+    try:
+        if isinstance(record, dict) and component_matches('bin/FineWineRunnerPlan', record.get('plan')):
+            if record.get('metalFX') is True:
+                features.append('fex.metalfx.v1')
+            if component_matches('graphics/dxmt-native.framework/Versions/A/dxmt-native', record.get('shaderIPC')):
+                features.append('fex.shader-overlay.v1')
+    except (OSError, ValueError):
+        pass
+    return features
 
 
 def display_features():
     features = ['fex.darwin.v1', 'fex.display.v1', 'fex.metal-hud.v1', 'fex.rounded-windows.v1', 'fex.locale.v1']
-    if supports_fullscreen():
+    config = verified_display()
+    if config:
         features.append('fex.fullscreen.v1')
+        features.extend(presentation_features(config.get('presentation')))
     if 'd3d12' in PROGRAMS:
         # A DLL name alone says nothing about the native DXMT build. Reuse
         # launch preflight without starting Wine or accessing any prefix.
