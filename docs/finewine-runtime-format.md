@@ -77,10 +77,10 @@ In `environment` values and `prefixSetup` arguments:
 
 ### What FineWine sets by itself
 
-Every process gets `WINEPREFIX` (the prefix), `WINESERVER` (the server above), `PATH` (the
-loader's folder first), `DYLD_FALLBACK_LIBRARY_PATH`, `WINEDLLOVERRIDES` and `WINEDEBUG`. From
-FineWine's own environment only `PATH`, `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `LANG`, `LC_ALL`
-and `SHELL` are passed on.
+For Wine builds launched directly, every process gets `WINEPREFIX` (the prefix), `WINESERVER`
+(the server above), `PATH` (the loader's folder first), `DYLD_FALLBACK_LIBRARY_PATH`,
+`WINEDLLOVERRIDES` and `WINEDEBUG`. From FineWine's own environment only `PATH`, `HOME`,
+`USER`, `LOGNAME`, `TMPDIR`, `LANG`, `LC_ALL` and `SHELL` are passed on.
 
 The order is: FineWine's variables, then the description's `environment`, then the prefix's
 settings and the user's own variables for that prefix. A later one replaces an earlier one. A
@@ -372,13 +372,26 @@ normative and this section only says how FineWine applies it.
 
 The [Darwin FEX x64 runner](../scripts/fex-x64/README.md) runs locally without a VM or
 Rosetta. Its ID is `fex-darwin-x64`, its only target is `x64`, and `hello` advertises
-`fex.darwin.v1`. A runner also advertising `fex.display.v1` accepts the existing Retina,
-DPI and fixed rendering scale controls for its primary display. It uses FineWineCore to
-project the supported settings from the prefix
-metadata. The app does not apply the normal Wine launch environment or expose other Wine
-capabilities on the strength of this feature. It requires a new prefix.
+`fex.darwin.v1`. It requires a new prefix. FineWineCore projects the supported settings
+from prefix metadata; the app does not apply the normal Wine launch environment.
+`fex.display.v1` enables Retina, DPI and fixed rendering scale for the primary display.
+The app then checks `fex.locale.v1`, `fex.metal-hud.v1`, `fex.rounded-windows.v1`,
+`fex.fullscreen.v1` and `fex.d3d12.v1` separately. These are `hello` features, **not**
+entries in `runtime.json`'s Wine `capabilities` list.
 
-Seemless writes this file itself, to `Runtimes/seemless/runtime.json` in FineWine's data folder,
+For `fex.fullscreen.v1`, the packager writes the lowercase SHA-256 of the **signed**
+`bin/wsd` to the `fullscreen` field of the runner's `backend.json`. `hello` requires
+both `bin/wsd` and `FineWine FEX Display.app/Contents/MacOS/wsd` to match it. A missing
+or mismatched digest withholds the feature. The digest is not a mode or a launch argument.
+The plan's `fullScreenMode` sets `FINEWINE_FULLSCREEN` for the display server (WSD) alone.
+An older plan without the field leaves it unset. `space` (the prefix default) requests an AppKit
+Space and is the only mode that reserves the camera-safe band. `borderless` and
+`exclusive` both use the full display height on the desktop. The former auto-hides the
+menu bar and Dock; the latter hides them and raises the active full-screen window above
+the menu bar. It does **not** take hardware control of the display. See
+[display and windows](../scripts/fex-x64/README.md#display-and-windows).
+
+Seemless writes its own runner manifest to `Runtimes/seemless/runtime.json` in FineWine's data folder
 when its FineWine option is turned on. FineWine offers it only when:
 
 - `formatVersion` is 3 or later (and one the app knows), `kind` is `runner`;
@@ -396,9 +409,13 @@ A prefix on a runner:
   the x64 emulator) is done by the app for it. A runner can read supported settings itself.
 - stores its execution target as `runnerTarget` (from `runner targets`),
   chosen when it is made or in its settings. Several prefixes may use the same one.
-- gets its programs from `runner programs` (Find Installed Programs opens a list to choose
-  from); such a program keeps its `runnerKey` and is started with `--app-key`, any other with
-  `--path` and its Windows path in the guest.
+- can add entries from `runner programs`. Such a program keeps its `runnerKey` and
+  starts with `--app-key`. On Darwin FEX this list contains probes, not a scan of the C: drive.
+  For software already installed in that prefix, **Add FEX Programs… → Executable (C:)**
+  accepts a Windows path such as `C:\Program Files\Example\Example.exe`. It stores a
+  program without a `runnerKey` and launches it with `--path` and `--cwd`. The optional
+  name and working directory default to the file stem and containing folder. Enter
+  the path alone, not a command line or Mac path. No files are imported.
 - starts programs with `launch … --wait tree --result <log>.result.json`, files from the Mac
   with `run-file` (`.exe` or `.msi`, subject to runner support), and Wine's tools as the runner's `tool`s (Wine
   configuration opens Seemless's VM settings, Uninstaller the guest's Installed apps page).
@@ -412,14 +429,22 @@ A prefix on a runner:
   itself is never stopped.
 - never falls back to the built-in Wine runtime when its runner is uninstalled: it says so.
 
+For a graphical FEX `launch --path`, the runner uses the valid saved name of a unique
+matching installed entry, falling back to the executable stem when possible. The shared
+[Mac host identity code](../runtime-extras/mac-host/FineWineMacIdentity.h) applies the
+running name and styles Dock icons for both WSD and `winemac.drv`. WSD gets the label
+from the runner and icon pixels from the window client, not from `runtime.json` or the
+picker's icon cache. This is an in-memory update, not a new bundle ID per program.
+
 Not done yet: Steam games in a VM (the runner's `channel.v1` and `play.v1`), and keeping a
 Wine program list aside when a prefix switches between Wine and a runner.
 
 ### Bundling Darwin FEX alongside Wine
 
-**Local development only, on Apple Silicon.** The [app build script](../finewine-app/scripts/build-app.sh)
-does not include a second runtime by default. To try both runtimes, start with a packaged
-ARM64 Wine build and a trusted [Darwin FEX build](../scripts/fex-x64/README.md#build).
+**Local development only, on Apple Silicon.** The usual [build entry point](../scripts/build-finewine.sh)
+does not include a second runtime by default. Set `FEX_RUNTIME_DIR` only with the `app`
+target, not `all` or `runtime`. This runs the [app packaging step](../finewine-app/scripts/build-app.sh)
+with an existing ARM64 Wine build and a trusted [Darwin FEX build](../scripts/fex-x64/README.md#build).
 From the repository root, adjust the two input paths and choose a **new** output directory:
 
 ```sh
@@ -427,7 +452,7 @@ RUNTIME_DIR="$PWD/build/finewine-runtime" \
 FEX_RUNTIME_DIR="$PWD/build/FineWine-FEX-x64" \
 FINEWINE_BUILD_OUT="$PWD/build/dual-runtime-dev" \
 FINEWINE_CHANNEL=dev CODESIGN_ID=- NOTARIZE=0 \
-  finewine-app/scripts/build-app.sh
+  scripts/build-finewine.sh app
 ```
 
 This writes `build/dual-runtime-dev/FineWine.app`, not the usual `finewine-app/build/FineWine.app`.
@@ -437,17 +462,23 @@ The script refuses to reuse even an empty output directory. With `FEX_RUNTIME_DI
 it also refuses `BUNDLE_RUNTIME=0`, a missing ARM64 runtime, non-dev channels, any signing
 identity other than ad hoc (`-`), and notarization.
 
-The dual developer app uses its own `.DualDev` bundle ID and does not register the
-normal app's URL or document handlers. When opened from Finder it uses
-`~/Library/Application Support/FineWine-DualDev` as its development home. `Support/`
-contains the prefix metadata and registrations; `Shortcuts/` holds generated shortcuts.
-The bundled FEX runner uses that same home for its private C: drives. The developer app
-skips automatic mounted-volume discovery and the startup migration of Documents folders.
-This is data separation, not a sandbox for untrusted software.
+Choose the app identity **at build time**. The choice applies only to dual builds:
 
-To reuse a **dedicated test home** rather than the Finder default, supply an absolute
-`FINEWINE_HOME` when executing `FineWine.app/Contents/MacOS/FineWine` directly. For
-CLI runner checks, set `HOME` to the same location. Do not point it at a live installation.
+- **Isolated (default, `FINEWINE_ISOLATED_DEVELOPMENT=1`):** the app uses
+  `io.github.stoicswe.FineWine.DualDev` and omits the normal URL and document handlers.
+  Its default home is `~/Library/Application Support/FineWine-DualDev`, with metadata
+  and registrations in `Support/`, generated shortcuts in `Shortcuts/` and the FEX
+  runner's own C: drives under that home. It skips automatic mounted-volume discovery
+  and startup migration of Documents folders. This is data separation, not a sandbox.
+- **Normal identity (opt in with `FINEWINE_ISOLATED_DEVELOPMENT=0`):** add this setting
+  to the command above and use another new output directory. The app shares the regular
+  `io.github.stoicswe.FineWine` ID, URL and document handlers and default user data,
+  including prefixes and registrations. A separate output directory does not isolate
+  those data. Both modes have the same local signing and packaging restrictions.
+
+An absolute `FINEWINE_HOME` supplied when starting the app executable overrides the
+default data location, not the bundle identity or handlers. For CLI checks set `HOME`
+to the same home FineWine passes to FEX. Use a dedicated test home for experiments.
 
 The script checks both inputs and their copies, including the ARM64 executables, native
 signatures, `verify-images.py --graphics` and `runner.py hello`. It then signs and verifies

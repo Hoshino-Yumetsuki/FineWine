@@ -107,18 +107,31 @@ change D3D11 filtering.
 
 ### Optional local app bundle
 
-To include a verified runner alongside the normal ARM64 Wine runtime, use
-`finewine-app/scripts/build-app.sh` with `FEX_RUNTIME_DIR="$RT"`,
-`RUNTIME_DIR` pointing to the ARM64 runtime and `FINEWINE_BUILD_OUT` set to
-a **new absolute directory** under an existing private parent outside both
-inputs. This is for local `dev` builds only (ad-hoc signing, no notarization).
-The build verifies the inputs and the copy in
-`Contents/Resources/Runners/fex-darwin-x64`, leaving `runtime.json` unchanged.
-Packaging does not register a runner in the user's data root or change the
-default ARM64 Wine runtime. The local dual app has its own bundle ID and
-uses `~/Library/Application Support/FineWine-DualDev` by default. An absolute
-`FINEWINE_HOME` selects a different test home. It does not take over regular
-FineWine document handlers or scan mounted volumes for other prefixes.
+Use the existing `scripts/build-finewine.sh app` entry point with two prebuilt
+runtimes. `FEX_RUNTIME_DIR` opts into a dual build; the wrapper rejects it for
+`all` and `runtime`. From the repository root, with `RT` set as above:
+
+```sh
+RUNTIME_DIR="$PWD/build/finewine-runtime" FEX_RUNTIME_DIR="${RT:?set RT to the FEX build}" \
+FINEWINE_BUILD_OUT="$PWD/build/dual-runtime-dev" \
+FINEWINE_CHANNEL=dev CODESIGN_ID=- NOTARIZE=0 \
+  scripts/build-finewine.sh app
+```
+
+- **Isolated by default** (`FINEWINE_ISOLATED_DEVELOPMENT=1`): the `.DualDev`
+  app uses `~/Library/Application Support/FineWine-DualDev` as its home,
+  omits the normal URL and document handlers and skips automatic discovery
+  of prefixes on mounted volumes.
+- **Normal identity, explicit opt-in**: add `FINEWINE_ISOLATED_DEVELOPMENT=0`
+  to the build environment. The resulting app shares FineWine's normal bundle
+  ID, handlers and default user data, including existing prefix metadata and
+  runner registrations. A separate build directory does **not** isolate data.
+
+Both choices are local `dev` builds only, with ad-hoc signing and no notarization.
+Use a **new absolute output directory** under an existing private parent outside
+both inputs. The build verifies the runner and its copy in
+`Contents/Resources/Runners/fex-darwin-x64`.
+ARM64 Wine remains the default. See [dual build checks and runner selection](../../docs/finewine-runtime-format.md#bundling-darwin-fex-alongside-wine).
 
 ### Optional developer KMDF image
 
@@ -140,32 +153,41 @@ for a prefix will provision the framework at its next Wine setup/update.
    `runtime.json` in a new `Runtimes/fex-darwin-x64` folder under the selected
    FineWine data root. The manifest's `root` must still point to the build.
 2. Create a new prefix using **FineWine FEX x64 · Darwin**, target **Darwin / FEX x64**.
-   In its settings, **Add FEX Programs** offers architecture, driver, Cocoa display and
-   D3D11 probes, plus **Verify D3D12 on Metal** on a `--d3d12` build.
-   These are real executables, not a scan of installed programs.
-3. Use **Run File** for one standalone AMD64 `.exe`. Only that file is staged,
-   not its siblings. For software with sidecar files, install in the isolated
-   C: drive and launch the vendor's normal Windows entry point. No automatic
-   scan or import of other prefixes, their applications or their credentials.
+   In **Add FEX Programs… → Programs**, the runner offers architecture, driver,
+   Cocoa display and D3D11 probes, plus **Verify D3D12 on Metal** on a `--d3d12`
+   build. This is not a scan of installed software.
+3. **Already installed in this prefix?** In the same picker choose
+   **Executable (C:)** and type or paste an absolute Windows path such as
+   `C:\Program Files\Example\Example.exe`, without arguments. **Name** defaults
+   to the executable stem and **Start in** to its containing folder. Choose
+   **Add**, then launch the saved entry. This records a guest path; it neither
+   copies the files nor checks that the executable exists. An existing entry
+   for the same path is not overwritten.
+4. Use **Run File** for a standalone AMD64 `.exe` on the Mac. Only that file
+   is staged, not its siblings. For software with sidecar files, use the
+   installed program's path in step 3 instead.
 
-For an isolated development workspace launch the app executable with **both**
-`FINEWINE_HOME` and `HOME` set to a private absolute directory. Its app data
-root is then `$FINEWINE_HOME/Support`. The runner stores the actual C: at
+For a **custom test home**, launch the app executable with `FINEWINE_HOME`
+set to a private absolute directory. The app stores metadata under
+`$FINEWINE_HOME/Support` and passes the override as `HOME` to this runner only.
+Without an override, DualDev passes its isolated home; the normal app uses the
+account home. For CLI checks set `HOME` to the same effective home. The runner stores C: at
 `$HOME/Library/Application Support/FineWine-FEX-Darwin/<lowercase-prefix-uuid>/home/prefix/drive_c`.
-The app passes the absolute `FINEWINE_HOME` override as `HOME` to this runner
-only, even if Launch Services restored the account's original `HOME`. Use
-that same `HOME` for CLI checks. The UUID is bound to one metadata path. Moving,
-copying or deleting a metadata folder does not move, clone or erase Wine state.
+The UUID is bound to one metadata path. Moving, copying or deleting a metadata
+folder does not move, clone or erase Wine state.
 Stop the prefix before making a backup. Never reuse a UUID in another directory.
 
 ```sh
-# P is the FineWine metadata directory, not the WINEPREFIX or the C: drive.
-P="$FINEWINE_HOME/Support/Prefixes/FEX x64"
-"$RT/runner.py" check --prefix "$P" --target x64
-"$RT/runner.py" launch --prefix "$P" --target x64 --app-key architecture --wait tree
-"$RT/runner.py" launch --prefix "$P" --target x64 --app-key driver --wait tree
-"$RT/runner.py" running --prefix "$P"
-"$RT/runner.py" stop --prefix "$P" --target x64
+# Example for a custom test home. P is the metadata directory, not WINEPREFIX.
+P="${FINEWINE_HOME:?set the absolute test home used by the app}/Support/Prefixes/FEX x64"
+(
+    export HOME="$FINEWINE_HOME"
+    "$RT/runner.py" check --prefix "$P" --target x64
+    "$RT/runner.py" launch --prefix "$P" --target x64 --app-key architecture --wait tree
+    "$RT/runner.py" launch --prefix "$P" --target x64 --app-key driver --wait tree
+    "$RT/runner.py" running --prefix "$P"
+    "$RT/runner.py" stop --prefix "$P" --target x64
+)
 ```
 
 One process tree at a time per UUID; different prefixes can run concurrently.
@@ -182,8 +204,8 @@ per-prefix DXMT cache. This limits accidental cross-prefix interference; it is
 The app and `bin/FineWineRunnerPlan` link the same FineWineCore. Keep that
 helper, `runner.py` and `run-fex` from the same build. Check `"$RT/runner.py" hello`
 for the selected runner's features. After confirming `fex.darwin.v1` and
-`fex.display.v1`, FineWine checks the language, HUD, rounded-window and D3D12
-flags independently. These are not the ARM Wine driver's capabilities.
+`fex.display.v1`, FineWine checks the language, full-screen, HUD, rounded-window
+and D3D12 flags independently. These are not the ARM Wine driver's capabilities.
 
 - `fex.locale.v1` exposes **Windows → Language for non-Unicode programs**.
   Automatic respects inherited `LANG` and `LC_ALL`. With neither set, the
@@ -203,14 +225,45 @@ flags independently. These are not the ARM Wine driver's capabilities.
 
 ### Display and windows
 
-- Retina, automatic or manual DPI and fixed render size apply to the primary
-  screen. In full screen the native backdrop covers the entire display while
-  the Wine client stays within the camera-safe area, without stretching into
-  the camera band. This does not enable multiple displays, automatic MetalFX
-  or the native driver's full-screen Spaces.
-- `fex.metal-hud.v1` exposes the initial HUD setting (off by default). In the Cocoa
-  display server (WSD), **Window → Metal HUD** or **Control-Command-H** toggles
-  it for the current session, including newly created layers. WSD shows it on
+Retina, automatic or manual DPI and fixed render size apply to the primary
+screen. They do not enable multiple displays or automatic MetalFX.
+
+**Graphics → Full screen** uses the same `fullScreenMode` setting as native
+Wine. On the next graphical launch, `run-fex` passes `FINEWINE_FULLSCREEN`
+only to the Cocoa display server (WSD), not to the renderer or guest. An old
+plan without the field leaves the variable unset.
+
+| Mode | Presentation and display height |
+|---|---|
+| `space` (default) | An eligible main window enters a native AppKit Space. Only this mode reserves the camera-safe band on displays with a camera housing. |
+| `borderless` | A desktop window uses the full display height. The menu bar and Dock auto-hide and can reappear at the edge. |
+| `exclusive` | A desktop window uses the full display height, hides the Dock and menu bar and sits above the menu bar while active. This is window policy, **not** hardware display capture or exclusive GPU access. |
+
+To avoid a top strip caused by the camera inset, choose a desktop mode. Both
+use the full height for display metrics, presentation and pointer mapping.
+The desktop work area can still exclude the menu bar and Dock. WSD allows
+one primary Space window at a time; owned popups do not open their own Space.
+
+The full-screen picker requires `fex.fullscreen.v1`. After signing the display
+app, the packager records the lowercase SHA-256 of `bin/wsd` in `backend.json` as
+`fullscreen`. `hello` advertises the feature only if both `bin/wsd` and
+`FineWine FEX Display.app/Contents/MacOS/wsd` match that digest. Missing or
+stale metadata hides the control; the digest does not select the mode.
+
+### Native identity and window behavior
+
+- WSD and `winemac.drv` share the in-memory program name and Dock icon
+  handling in `runtime-extras/mac-host/FineWineMacIdentity.h`. For a graphical
+  `launch --path`, the runner prefers a unique, valid saved program name and
+  otherwise tries the executable stem, not the window title. WSD uses the
+  client's `APP_ICON` pixels for the key or eligible shown window. A windowless
+  helper cannot take over the Dock icon. This does not create a per-program
+  bundle ID or rewrite the signed display app.
+- Both hosts use `FineWineMacKeys.h` for Command-C/V/X/A/Z editing shortcuts
+  in the focused window. This is not a global remapping of Command to Control.
+- `fex.metal-hud.v1` exposes the initial HUD setting (off by default). In WSD,
+  **Window → Metal HUD** or **Control-Command-H** toggles it for the current
+  session, including newly created layers. WSD shows it on
   the overlay when present, not on both layers. Only WSD gets the HUD settings.
   Cocoa localizes the application and Window menus from Wine's menu resources
   and PO files packaged in the signed display bundle, independently of the ACP.
@@ -399,8 +452,10 @@ Smoke also tests GDI, D3D11 shader execution and pixel readback, real compositor
 events, CJK, UTF-8 arguments, full DWORD exit codes and simultaneous isolated
 prefixes. Cross deliberately collides two clients' window slots and requires
 new visible frames after a move, followed by detach before host destruction.
-Display changes the same disposable prefix repeatedly and compares the actual
-Windows mode, work area, DPI and refresh rate with Cocoa's primary screen.
+Display changes the same disposable prefix repeatedly and compares Windows
+mode, work area, DPI, camera inset and refresh rate with Cocoa's primary screen.
+Its three-mode checks require `fex.fullscreen.v1`; the reported geometry alone
+does not prove a native Space transition.
 
 `--only-text` checks GDI, DirectWrite, GDI+ and RichEdit, including offscreen
 glyph comparisons and visible child repaints with changing backgrounds and

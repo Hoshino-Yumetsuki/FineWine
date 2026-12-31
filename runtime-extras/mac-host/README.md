@@ -1,9 +1,10 @@
 # FineWine’s Mac hosts
 
-Edit [FineWineMacHost.h](FineWineMacHost.h) and [FineWineMacHost.m](FineWineMacHost.m)
+Edit [FineWineMacHost.h](FineWineMacHost.h), [FineWineMacHost.m](FineWineMacHost.m),
+[FineWineMacKeys.h](FineWineMacKeys.h) and [FineWineMacIdentity.h](FineWineMacIdentity.h)
 here, not in a build tree. `stage_mac_host` in [wine-series.sh](../../scripts/lib/wine-series.sh)
 copies them into two native arm64 builds. The hosts share source, not a
-library. Neither file goes into the AMD64 Wine guest.
+library. None of these files is linked into the AMD64 Wine guest.
 
 - **Wine (MRC).** [build-finewine-runtime.sh](../../scripts/build-finewine-runtime.sh)
   stages the files in `dlls/winemac.drv` before configure. Runtime patch
@@ -16,12 +17,21 @@ library. Neither file goes into the AMD64 Wine guest.
   [menu-resources.py](../../scripts/fex-x64/menu-resources.py) to turn Wine’s
   `winemac.rc` and PO catalogs into bundle resources before signing.
 
-Share the Metal layer’s opacity override and reset, magnification filter and
-scale, rounded-corner rules, HUD switch and common menu commands. Keep the
-choice of layer, window ownership, focus, input, menu targets and presentation
-in each host. Camera geometry comes separately from `finewine_display.h`
-(runtime `0282`). WSD’s full-screen backdrop is not a native Wine full-screen
-Space. A shared menu command does not give WSD every Wine menu or shortcut.
+### Adapter boundaries
+
+| Shared source | Native Wine / WSD | What stays in the adapter |
+| --- | --- | --- |
+| `FineWineMacHost` | 0287–0288 / 0005–0006 | Selecting the Metal layer, supplying localized labels, event targets and IPC. |
+| `FineWineMacKeys.h` | 0289 / 0007 | Wine keyboard queues or WSD key records and focus loss. Only the Mac editing chords share a policy. |
+| `FineWineMacHost` | 0290 / 0008 | Owning the window, selecting one eligible Space root, asynchronous transitions and restoring the Win32 frame. |
+| `FineWineMacIdentity.h` | 0291 / 0009 | Wine's bundle lifetime or WSD's `APP_ICON` decoding. Never rewrite the signed display app. |
+
+The screen geometry helper from `0282` is staged in both trees. The selected
+mode must be available **before** the guest asks for its display. Only `space`
+reserves the camera housing. In `exclusive` and `borderless` the client and
+its presentation planes cover the full panel. The desktop work area can still
+exclude the menu bar and Dock. Never fix a missing band by scaling only the
+Metal layer: that leaves monitor metrics and pointer coordinates inconsistent.
 
 ## Checking a change
 
@@ -36,7 +46,10 @@ WINE_SRC_DIR="$WINE_SRC" python3 -IB tests/test-fex-x64-menus.py
 
 # In a graphical macOS session, each test samples its own window.
 tests/winemac/run-metal-alpha.sh "$WINE_SRC"       # MRC: alpha and reset
-tests/winemac/run-fex-presentation.sh "$WSD_SRC"   # ARC: first frame, edges, scale and full-screen geometry
+tests/winemac/run-fex-presentation.sh "$WSD_SRC"   # ARC: first frame, edges, scale and top row
+tests/winemac/run-command-keys.sh "$WINE_SRC" "$WSD_SRC"
+# Optional: creates a real Space briefly and verifies restoration.
+FINEWINE_TEST_SPACE=1 tests/winemac/run-fex-presentation.sh "$WSD_SRC"
 ```
 
 The menu test checks resources and packaging order, not live actions. Check
