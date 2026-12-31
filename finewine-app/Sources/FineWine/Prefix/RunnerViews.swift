@@ -135,7 +135,7 @@ struct RunnerTargetPicker: View {
     }
 }
 
-/// Lists the programs offered by the runner and adds the ones chosen.
+/// Adds programs offered by the runner, or an installed executable by guest path on FEX.
 struct RunnerProgramsSheet: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var l10n = LanguageManager.shared
@@ -146,12 +146,17 @@ struct RunnerProgramsSheet: View {
     @State private var chosen: Set<String> = []
     @State private var error: String?
     @State private var target: String?
+    @State private var byPath = false
+    @State private var draft = FEXProgramDraft()
+    @State private var saveError: String?
 
     private var prefix: Prefix? { model.prefix(prefixID) }
 
     var body: some View {
         let runtime = model.runtimes.first { $0.id == prefix?.metadata.runtimeID && $0.isRunner }
         let fex = presentation.usesFEX(runtime)
+        let canAddPath = fex && prefix.map { FEXProgramDraft.supports($0.metadata) } == true
+        let entry = canAddPath && byPath ? prefix.map { draft.program(in: $0.metadata) } : nil
         VStack(alignment: .leading, spacing: 14) {
             Text(l10n.tr("runner.programs_title", prefix?.name ?? "")).font(.title2.weight(.semibold))
             if let prefix, let runtime {
@@ -160,8 +165,17 @@ struct RunnerProgramsSheet: View {
                     if new != prefix.metadata.runnerTarget { model.setRunnerTarget(new, for: prefix) }
                 }))
             }
+            if canAddPath {
+                Picker(l10n.tr("detail.add_program"), selection: $byPath) {
+                    Text(l10n.tr("detail.tab_programs")).tag(false)
+                    Text(l10n.tr("editor.executable_label") + " (C:)").tag(true)
+                }
+                .pickerStyle(.segmented).labelsHidden()
+            }
             Group {
-                if let error {
+                if let entry {
+                    pathFields(entry)
+                } else if let error {
                     let title = fex ? l10n.tr("runner.fex.programs_err") : l10n.tr("runner.programs_err")
                     Label(title + ": " + error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
@@ -197,12 +211,18 @@ struct RunnerProgramsSheet: View {
                     .fwButton()
                     .keyboardShortcut(.cancelAction)
                 Button(l10n.tr("runner.programs_add")) {
-                    if let prefix, let programs { model.addRunnerPrograms(programs.filter { chosen.contains($0.key) }, to: prefix) }
+                    if entry != nil {
+                        guard let prefix, case let .success(program) = draft.program(in: prefix.metadata) else { return }
+                        do { model.replace(try model.service.addProgram(program, to: prefix)) }
+                        catch { saveError = error.localizedDescription; return }
+                    } else if let prefix, let programs {
+                        model.addRunnerPrograms(programs.filter { chosen.contains($0.key) }, to: prefix)
+                    }
                     dismiss()
                 }
                 .fwProminentButton()
                 .keyboardShortcut(.defaultAction)
-                .disabled(chosen.isEmpty)
+                .disabled(entry.map { (try? $0.get()) == nil || model.busy[prefixID] != nil } ?? chosen.isEmpty)
             }
         }
         .padding(22)
@@ -220,6 +240,32 @@ struct RunnerProgramsSheet: View {
             case .failure(let failure):
                 error = failure.localizedDescription
             }
+        }
+    }
+
+    private func pathFields(_ entry: Result<Program, FEXProgramDraft.Problem>) -> some View {
+        let example = #"C:\Program Files\Example\Example.exe"#
+        return VStack(alignment: .leading, spacing: 12) {
+            LabeledField(l10n.tr("editor.executable_label"), text: $draft.executable, prompt: example)
+            LabeledField(l10n.tr("editor.name_label"), text: $draft.name, prompt: draft.suggestedName)
+            LabeledField(l10n.tr("editor.start_in_label"), text: $draft.workingDirectory,
+                         prompt: draft.suggestedDirectory.isEmpty ? l10n.tr("editor.start_in_prompt") : draft.suggestedDirectory)
+            if let saveError {
+                Label(l10n.tr("dialog.err_prog_add") + ": " + saveError, systemImage: "exclamationmark.triangle")
+            } else if case let .failure(problem) = entry, !draft.executable.isEmpty {
+                Label(pathHint(problem, example: example), systemImage: "exclamationmark.triangle")
+            }
+        }
+        .onChange(of: draft) { saveError = nil }
+    }
+
+    private func pathHint(_ problem: FEXProgramDraft.Problem, example: String) -> String {
+        switch problem {
+        case .unsupportedPrefix: return l10n.tr("runner.fex.targets_err")
+        case .executable: return l10n.tr("editor.executable_label") + ": " + example
+        case .name: return l10n.tr("editor.name_label") + ": " + draft.suggestedName
+        case .workingDirectory: return l10n.tr("editor.start_in_label") + ": " + draft.suggestedDirectory
+        case .alreadyAdded(let name): return l10n.tr("error.path_exists", name)
         }
     }
 }
