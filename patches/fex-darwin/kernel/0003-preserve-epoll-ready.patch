@@ -1,0 +1,459 @@
+lkd: preserve epoll readiness across short waits.
+
+On 44a589c a wait for one event can dequeue 64 knotes and discard
+all remaining EV_CLEAR edges. Bound simple reads by maxevents and
+merge knotes by watch before checking current readiness in round-robin
+order. If a full window leaves a duplex edge pending, collect up to
+one record per registered filter plus the enabled user wake. This
+coalesces read and write edges across windows without draining level
+filters indefinitely. Only the waiter that claims the same batch and
+arm can deliver an edge or disable a one-shot.
+
+Use the same scan for poll and nested epoll, without consuming ready
+items. Prune drained candidates so the kqueue can sleep. A level user
+event keeps saved edges visible and wakes waiters for poll-only arms
+that cannot signal through the host descriptor. Retry at most once
+before returning to the interruptible wait. Drop saved state on MOD,
+removal and fork rebuild, and replace either filter on mode changes.
+
+Test: tests/runtime/epoll-delivery.c
+
+Generated-by: LLM
+
+diff --git a/lkd/src/net/epoll.c b/lkd/src/net/epoll.c
+index 3702513..8cd8bbb 100644
+--- a/lkd/src/net/epoll.c
++++ b/lkd/src/net/epoll.c
+@@ -42,10 +42,12 @@ struct ep_item {
+     uint32_t events;                         /* as registered, with ERR|HUP added */
+     uint64_t data;
+     uint32_t gen;                            /* slot generation, 0 = free slot */
+-    int regs;                                /* bit 0: READ registered, bit 1: WRITE registered, bit 2: READ is edge-triggered */
++    int regs;                                /* bits 0/1: READ/WRITE registered, bits 2/3: corresponding EV_CLEAR */
+     int hfd;                                 /* wait source registered with the kqueue, -1 if none */
+     int disabled;                            /* EPOLLONESHOT fired */
+     int poll_only;                           /* must be scanned at epoll_wait entry */
++    uint64_t pending;                        /* batch that queued this candidate, zero if none */
++    int index;                               /* kevent index, valid only in that batch */
+     struct ep_item *hnext;                   /* hash chain by fd */
+ };
+ 
+@@ -59,6 +61,12 @@ struct ep {
+     uint32_t *freelist;
+     uint32_t nfree;
+     uint32_t count;
++    uint32_t duplex;                         /* watches with both READ and WRITE filters */
++    uint32_t cursor;                         /* next starting slot for round-robin delivery */
++    uint64_t batch;
++    uint32_t pending;                        /* candidates that need a wake outside the kernel */
++    uint32_t pending_duplex;                 /* pending watches with two EV_CLEAR filters */
++    int wake;                                /* level EVFILT_USER enabled */
+     struct net_kqobj kq;
+ };
+ 
+@@ -102,12 +110,65 @@ static struct ep_item *ep_alloc(struct ep *ep, uint32_t *slot)
+         }
+         *slot = ep->nslots++;
+     }
+-    it->gen = ++ep->next_gen ? ep->next_gen : (ep->next_gen = 1);
+     ep->slots[*slot] = it;
+     ep->count++;
+     return it;
+ }
+ 
++/* Reserve the wake before taking any EV_CLEAR records out of the kernel. */
++static int ep_new_kq(void)
++{
++    int kq = kqueue();
++    if (kq < 0) return -1;
++    fcntl(kq, F_SETFD, FD_CLOEXEC);
++    struct kevent kev;
++    EV_SET(&kev, 0, EVFILT_USER, EV_ADD | EV_DISABLE, 0, 0, NULL);
++    if (kevent(kq, &kev, 1, NULL, 0, NULL) < 0) {
++        int e = errno;
++        close(kq);
++        errno = e;
++        return -1;
++    }
++    return kq;
++}
++
++/* Publish only the candidates left over after a scan. Level filters
++ * remain readable themselves. A user event also wakes enclosing sets. */
++static void ep_sync_wake(struct ep *ep)
++{
++    int on = ep->pending != 0;
++    if (ep->wake == on) return;
++    struct kevent kev;
++    EV_SET(&kev, 0, EVFILT_USER, on ? EV_ENABLE : EV_DISABLE, on ? NOTE_TRIGGER : 0, 0, NULL);
++    if (kevent(ep_kq(ep->self), &kev, 1, NULL, 0, NULL) == 0) ep->wake = on;
++}
++
++static void ep_count_pending(struct ep *ep, struct ep_item *it, int delta)
++{
++    int clear = it->regs & (4 | 8);
++    if (it->poll_only || clear) ep->pending += delta;
++    if (clear == (4 | 8)) ep->pending_duplex += delta;
++}
++
++static void ep_queue(struct ep *ep, struct ep_item *it, uint64_t batch, int index)
++{
++    if (!it->pending) ep_count_pending(ep, it, 1);
++    it->pending = batch;
++    it->index = index;
++}
++
++static void ep_unqueue(struct ep *ep, struct ep_item *it)
++{
++    if (it->pending) ep_count_pending(ep, it, -1);
++    it->pending = 0;
++}
++
++static void ep_disarm(struct ep *ep, struct ep_item *it)
++{
++    ep_unqueue(ep, it);
++    if ((it->regs & 3) == 3) ep->duplex--;
++}
++
+ /* Remove an item from the table and the kqueue. */
+ static void ep_free_item(struct ep *ep, lkd_fdobj *self, struct ep_item *it)
+ {
+@@ -124,6 +185,8 @@ static void ep_free_item(struct ep *ep, lkd_fdobj *self, struct ep_item *it)
+     if (*pp) *pp = it->hnext;
+     int s = slot_of(ep, it);
+     if (s >= 0) { ep->slots[s] = NULL; ep->freelist[ep->nfree++] = (uint32_t)s; }
++    ep_disarm(ep, it);
++    ep_sync_wake(ep);
+     ep->count--;
+     free(it);
+ }
+@@ -137,6 +200,9 @@ static int wants_write(uint32_t ev) { return (ev & (LX_EPOLLOUT | LX_EPOLLWRNORM
+ static int ep_arm(lkd_fdobj *self, struct ep_item *it, uint32_t slot, int rebuild)
+ {
+     int kq = ep_kq(self);
++    struct ep *ep = self->priv;
++    ep_disarm(ep, it);
++    it->gen = ++ep->next_gen ? ep->next_gen : (ep->next_gen = 1);
+     int hfd;
+     short hev;
+     it->poll_only = 0;
+@@ -144,7 +210,7 @@ static int ep_arm(lkd_fdobj *self, struct ep_item *it, uint32_t slot, int rebuil
+         it->hfd = -1;
+         it->regs = 0;
+         it->poll_only = 1;                   /* nothing can wake us: scanned at every wait */
+-        return 0;
++        goto armed;
+     }
+     int rd = wants_read(it->events), wr = wants_write(it->events);
+     int notify_only = it->obj->notify_fd >= 0;
+@@ -153,21 +219,21 @@ static int ep_arm(lkd_fdobj *self, struct ep_item *it, uint32_t slot, int rebuil
+         if (wr) it->poll_only = 1;           /* OUT cannot be signalled by the pipe */
+     }
+     if (!rd && !wr) rd = 1;                  /* ERR|HUP only: the read filter reports EOF */
+-    uint16_t add = EV_ADD | EV_ENABLE | ((it->events & LX_EPOLLET) ? EV_CLEAR : 0);
++    uint16_t add = EV_ADD | (it->disabled ? EV_DISABLE : EV_ENABLE) | ((it->events & LX_EPOLLET) ? EV_CLEAR : 0);
+     /* A read filter that only watches for hangup (no EPOLLIN/EPOLLRDNORM: events 0, or EPOLLRDHUP alone) must not
+      * be level-triggered: while unread data sits in the host fd kqueue reports it at every wait, revents finds
+      * nothing that was asked for, and epoll_wait spins (wineserver, which sets events to 0 on busy client sockets:
+      * about 300,000 empty passes a second in a game). Edge-triggered, it wakes once per new data or at EOF. */
+-    uint16_t add_rd = add | ((it->events & (LX_EPOLLIN | LX_EPOLLRDNORM)) || notify_only ? 0 : EV_CLEAR);
++    uint16_t add_rd = add | ((it->events & (LX_EPOLLIN | LX_EPOLLRDNORM)) || (notify_only && !it->poll_only) ? 0 : EV_CLEAR);
+     uint64_t ud = udata_of(slot, it->gen);
+     struct kevent kev[2];
+     int n = 0, newregs = 0;
+     if (rd) { EV_SET(&kev[n++], hfd, EVFILT_READ, add_rd, 0, 0, (void *)(uintptr_t)ud); newregs |= 1 | ((add_rd & EV_CLEAR) ? 4 : 0); }
+-    if (wr && !notify_only) { EV_SET(&kev[n++], hfd, EVFILT_WRITE, add, 0, 0, (void *)(uintptr_t)ud); newregs |= 2; }
++    if (wr && !notify_only) { EV_SET(&kev[n++], hfd, EVFILT_WRITE, add, 0, 0, (void *)(uintptr_t)ud); newregs |= 2 | ((add & EV_CLEAR) ? 8 : 0); }
+     if (!rebuild) {
+-        /* drop filters that are no longer wanted, and a read filter whose trigger mode changes (re-added below) */
++        /* Drop unwanted filters and re-add filters whose trigger mode changes. */
+         if ((it->regs & 1) && (!(newregs & 1) || (it->regs & 4) != (newregs & 4))) { struct kevent d; EV_SET(&d, hfd, EVFILT_READ, EV_DELETE, 0, 0, 0); kevent(kq, &d, 1, NULL, 0, NULL); }
+-        if ((it->regs & 2) && !(newregs & 2)) { struct kevent d; EV_SET(&d, hfd, EVFILT_WRITE, EV_DELETE, 0, 0, 0); kevent(kq, &d, 1, NULL, 0, NULL); }
++        if ((it->regs & 2) && (!(newregs & 2) || (it->regs & 8) != (newregs & 8))) { struct kevent d; EV_SET(&d, hfd, EVFILT_WRITE, EV_DELETE, 0, 0, 0); kevent(kq, &d, 1, NULL, 0, NULL); }
+     }
+     for (int i = 0; i < n; i++) {
+         if (kevent(kq, &kev[i], 1, NULL, 0, NULL) < 0) {
+@@ -180,42 +246,30 @@ static int ep_arm(lkd_fdobj *self, struct ep_item *it, uint32_t slot, int rebuil
+     }
+     it->hfd = hfd;
+     it->regs = newregs;
++    if ((newregs & 3) == 3) ep->duplex++;
++armed:
++    /* A concurrent scan can have passed this slot, and a notify pipe
++     * cannot wake a sleeper for a newly armed EPOLLOUT interest. */
++    if (it->poll_only && !it->disabled) ep_queue(ep, it, ++ep->batch, -1);
+     return 0;
+ }
+ 
+ /* ---- object ----------------------------------------------------------------------------------- */
+ 
++struct ready;
++static int ep_collect(lkd_fdobj *eo, struct ready *out, int max, int kq_ready);
++
+ static uint32_t ep_poll(lkd_fdobj *o, uint32_t want)
+ {
+-    /* An epoll descriptor is readable when some watched item is ready (ep_eventpoll_poll). Computed by
+-     * a scan; nested sets are bounded by EP_MAX_NESTS. */
+-    struct ep *ep = EP(o);
++    /* Peek at the same candidates as epoll_wait. Discard drained ones
++     * so poll and enclosing sets can sleep on the kqueue again. */
+     (void)want;
+-    if (!ep) return 0;
+     static __thread int depth;
+-    if (depth >= EP_MAX_NESTS) return 0;
++    if (!EP(o) || depth >= EP_MAX_NESTS) return 0;
+     depth++;
+-    uint32_t r = 0;
+-    for (uint32_t i = 0;; i++) {
+-        net_lock();
+-        struct ep_item *it = NULL;
+-        while (i < ep->nslots && !(it = ep->slots[i])) i++;
+-        if (!it) { net_unlock(); break; }
+-        lkd_fdobj *ob = it->obj;
+-        uint32_t ev = it->events;
+-        int dis = it->disabled;
+-        int ok = 0;
+-        int rc = atomic_load(&ob->refs);
+-        while (rc > 0 && !atomic_compare_exchange_weak(&ob->refs, &rc, rc + 1)) { }
+-        ok = rc > 0;
+-        net_unlock();
+-        if (!ok) continue;
+-        if (!dis && (net_obj_revents(ob, ev, 0, 0) & (ev | EP_LEVEL_MASK))) r = LX_POLLIN | LX_POLLRDNORM;
+-        lkd_fdobj_put(ob);
+-        if (r) break;
+-    }
++    int ready = ep_collect(o, NULL, 1, 0);
+     depth--;
+-    return r;
++    return ready ? LX_POLLIN | LX_POLLRDNORM : 0;
+ }
+ 
+ static void ep_release(lkd_fdobj *o)
+@@ -274,14 +328,15 @@ const lkd_fd_ops net_epoll_ops = {
+ static void ep_rebuild(lkd_fdobj *o)
+ {
+     struct ep *ep = o->priv;
+-    int kq = kqueue();
++    int kq = ep_new_kq();
+     if (kq < 0) return;
+-    fcntl(kq, F_SETFD, FD_CLOEXEC);
+     o->host_fd = kq;                          /* the inherited number is dead (EBADF, MESURE) */
++    ep->wake = 0;
+     for (uint32_t i = 0; i < ep->nslots; i++) {
+         struct ep_item *it = ep->slots[i];
+         if (it) ep_arm(o, it, i, 1);
+     }
++    ep_sync_wake(ep);
+ }
+ 
+ void net_epoll_forget_object(lkd_fdobj *o)
+@@ -303,9 +358,8 @@ static int64_t do_create(lkd_task *t, int flags)
+     if (flags & ~LX_EPOLL_CLOEXEC) return -LX_EINVAL;
+     struct ep *ep = calloc(1, sizeof *ep);
+     if (!ep) return -LX_ENOMEM;
+-    int kq = kqueue();
++    int kq = ep_new_kq();
+     if (kq < 0) { free(ep); return LKD_HOST_ERR(); }
+-    fcntl(kq, F_SETFD, FD_CLOEXEC);
+     lkd_fdobj *o = lkd_fdobj_new(LKD_FD_EPOLL, &net_epoll_ops, kq, LX_O_RDWR, ep);
+     if (!o) { close(kq); free(ep); return -LX_ENOMEM; }
+     ep->self = o;
+@@ -429,6 +483,7 @@ LKD_SYSCALL(epoll_ctl)
+     default:
+         r = -LX_EINVAL;
+     }
++    ep_sync_wake(ep);
+     net_unlock();
+ out:
+     lkd_fdobj_put(o);
+@@ -440,94 +495,122 @@ out:
+ 
+ struct ready { uint32_t events; uint64_t data; };
+ 
+-/* One pass: collect up to max ready events into out (host memory). Returns the count. kq_ready: the kqueue was just
+- * seen readable. */
+-static int ep_collect(lkd_fdobj *eo, struct ready *out, int max, int kq_ready)
++static void ep_disable(struct ep *ep, struct ep_item *it)
+ {
+-    struct ep *ep = eo->priv;
+-    int n = 0;
+-    struct kevent kev[EP_KEV_BATCH];
+-    struct { uint32_t slot, gen; } cand[EP_KEV_BATCH + 1];
++    it->disabled = 1;
++    struct kevent d[2];
++    int nd = 0;
++    if (it->regs & 1) EV_SET(&d[nd++], it->hfd, EVFILT_READ, EV_DISABLE, 0, 0, 0);
++    if (it->regs & 2) EV_SET(&d[nd++], it->hfd, EVFILT_WRITE, EV_DISABLE, 0, 0, 0);
++    for (int i = 0; i < nd; i++) kevent(ep_kq(ep->self), &d[i], 1, NULL, 0, NULL);
++}
+ 
+-    /* 1. items the wait source cannot signal completely */
+-    net_lock();
+-    for (uint32_t i = 0; i < ep->nslots && n < max; i++) {
++/* net_lock held on entry and return. With no output buffer, leave the
++ * first ready item queued, including one-shot watches. */
++static int ep_scan(struct ep *ep, struct ready *out, int max, const struct kevent *kev, uint64_t batch)
++{
++    int n = 0;
++    uint32_t limit = ep->nslots, i = ep->cursor;
++    for (uint32_t left = limit; left && n < max; left--, i++) {
++        if (i == limit) i = 0;
+         struct ep_item *it = ep->slots[i];
+-        if (!it || !it->poll_only || it->disabled) continue;
++        if (!it || it->disabled || (!it->pending && !it->poll_only)) continue;
+         lkd_fdobj *ob = it->obj;
+-        uint32_t ev = it->events, flags = ev;
+-        uint64_t data = it->data;
++        uint32_t ev = it->events, gen = it->gen;
++        uint64_t pending = it->pending;
++        int k = it->index;
+         int rc = atomic_load(&ob->refs);
+         while (rc > 0 && !atomic_compare_exchange_weak(&ob->refs, &rc, rc + 1)) { }
+-        if (rc <= 0) continue;
++        if (rc <= 0) { ep_unqueue(ep, it); continue; }
+         net_unlock();
+-        uint32_t r = net_obj_revents(ob, ev, 0, 0) & (ev | EP_LEVEL_MASK);
++        uint32_t r;
++        /* Only a fresh pipe knote can replace poll(). Saved candidates
++         * must be checked again, even if the pipe was readable before. */
++        if (out && pending == batch && ob->kind == LKD_FD_PIPE && kev[k].filter == EVFILT_READ &&
++            (kev[k].data > 0 || (kev[k].flags & EV_EOF)) && (atomic_load(&ob->status_flags) & LX_O_ACCMODE) == LX_O_RDONLY)
++            r = lkd_pipe_events(ob, (kev[k].data > 0 ? POLLIN : 0) | (kev[k].flags & EV_EOF ? POLLHUP : 0));
++        else
++            r = net_obj_revents(ob, ev, 0, 0);
++        r &= ev | EP_LEVEL_MASK;
+         lkd_fdobj_put(ob);
+         net_lock();
+-        if (!r) continue;
++
++        /* Claim only the candidate we probed. Another waiter may have
++         * consumed it or merged a fresh edge while the lock was dropped. */
++        it = ep->slots[i];
++        if (!it || it->gen != gen || it->disabled || it->pending != pending) continue;
++        if (!r) { ep_unqueue(ep, it); continue; }
++        /* A poll-only level has no kernel filter to keep it readable
++         * for the next waiter. The next scan rechecks the condition. */
++        if (!out || (it->poll_only && !(ev & (LX_EPOLLET | LX_EPOLLONESHOT)))) {
++            if (!pending) ep_queue(ep, it, ++ep->batch, -1);
++            if (!out) return 1;
++        } else {
++            ep_unqueue(ep, it);
++        }
++        if (ev & LX_EPOLLONESHOT) ep_disable(ep, it);
+         out[n].events = r;
+-        out[n].data = data;
++        out[n].data = it->data;
+         n++;
+-        if (flags & LX_EPOLLONESHOT) {
+-            struct ep_item *cur = i < ep->nslots ? ep->slots[i] : NULL;
+-            if (cur == it) it->disabled = 1;
+-        }
++        ep->cursor = i + 1 == limit ? 0 : i + 1;
+     }
+-    net_unlock();
+-    if (n >= max) return n;
++    return n;
++}
+ 
+-    /* 2. kqueue candidates */
++/* Give each refill its own batch: only the last window's pipe indices
++ * still refer to the scratch buffer when ep_scan runs. */
++static int ep_fetch(struct ep *ep, struct kevent *kev, int size, int kq_ready)
++{
+     struct timespec zero = { 0, 0 };
+-    int kq = ep_kq(eo);
+-    int kn = kq_ready ? kevent(kq, NULL, 0, kev, EP_KEV_BATCH, &zero) : lkd_kevent0(kq, kev, EP_KEV_BATCH);
+-    if (kn <= 0) return n;
+-    for (int k = 0; k < kn && n < max; k++) {
+-        if (kev[k].flags & EV_ERROR) continue;
++    int kq = ep_kq(ep->self);
++    uint64_t batch = ++ep->batch;
++    int kn = kq_ready ? kevent(kq, NULL, 0, kev, size, &zero) : lkd_kevent0(kq, kev, size);
++    for (int k = 0; k < kn; k++) {
++        if ((kev[k].flags & EV_ERROR) || kev[k].filter == EVFILT_USER) continue;
+         uint64_t ud = (uint64_t)(uintptr_t)kev[k].udata;
+         uint32_t slot = (uint32_t)ud, gen = (uint32_t)(ud >> 32);
+-        int dup = 0;
+-        for (int j = 0; j < k; j++) if (cand[j].slot == slot && cand[j].gen == gen) dup = 1;
+-        cand[k].slot = slot;
+-        cand[k].gen = gen;
+-        if (dup) continue;
+-        net_lock();
+         struct ep_item *it = slot < ep->nslots ? ep->slots[slot] : NULL;
+-        if (!it || it->gen != gen || it->disabled || it->poll_only) { net_unlock(); continue; }
+-        lkd_fdobj *ob = it->obj;
+-        uint32_t ev = it->events;
+-        uint64_t data = it->data;
+-        int rc = atomic_load(&ob->refs);
+-        while (rc > 0 && !atomic_compare_exchange_weak(&ob->refs, &rc, rc + 1)) { }
+-        net_unlock();
+-        if (rc <= 0) continue;
+-        uint32_t r;
+-        /* The read end of a pipe: kevent just told what poll() would, the bytes there and whether the writers are gone.
+-         * wineserver's requests come through such pipes. */
+-        if (ob->kind == LKD_FD_PIPE && kev[k].filter == EVFILT_READ && (kev[k].data > 0 || (kev[k].flags & EV_EOF)) &&
+-            (atomic_load(&ob->status_flags) & LX_O_ACCMODE) == LX_O_RDONLY)
+-            r = lkd_pipe_events(ob, (kev[k].data > 0 ? POLLIN : 0) | (kev[k].flags & EV_EOF ? POLLHUP : 0));
+-        else
+-            r = net_obj_revents(ob, ev, 0, 0);
+-        r &= ev | EP_LEVEL_MASK;
+-        lkd_fdobj_put(ob);
+-        if (!r) continue;
+-        out[n].events = r;
+-        out[n].data = data;
+-        n++;
+-        if (ev & LX_EPOLLONESHOT) {
+-            net_lock();
+-            struct ep_item *cur = slot < ep->nslots ? ep->slots[slot] : NULL;
+-            if (cur && cur->gen == gen) {
+-                cur->disabled = 1;
+-                struct kevent d[2];
+-                int nd = 0;
+-                if (cur->regs & 1) EV_SET(&d[nd++], cur->hfd, EVFILT_READ, EV_DISABLE, 0, 0, 0);
+-                if (cur->regs & 2) EV_SET(&d[nd++], cur->hfd, EVFILT_WRITE, EV_DISABLE, 0, 0, 0);
+-                for (int i = 0; i < nd; i++) kevent(ep_kq(eo), &d[i], 1, NULL, 0, NULL);
++        if (!it || it->gen != gen || it->disabled) continue;
++        /* Re-reading a level filter must not invalidate another
++         * waiter's probe. An EV_CLEAR record represents a new edge. */
++        if (!it->pending || (kev[k].flags & EV_CLEAR)) ep_queue(ep, it, batch, k);
++    }
++    return kn;
++}
++
++/* Fold fresh knotes into the saved candidates before reporting any of
++ * them. In particular, a write to an already queued duplex socket is
++ * covered by the combined mask, not a second report on the next wait. */
++static int ep_collect(lkd_fdobj *eo, struct ready *out, int max, int kq_ready)
++{
++    struct ep *ep = eo->priv;
++    struct kevent kev[EP_KEV_BATCH];
++    int n = 0;
++    net_lock();
++    for (int pass = 0; pass < 2; pass++) {
++        /* Leave excess events in the kernel for simple short waits.
++         * A peek, a saved edge or a pair of filters needs the full window. */
++        int size = EP_KEV_BATCH;
++        if (!pass && out && !ep->duplex && !ep->pending && max < size) size = max;
++        int kn = ep_fetch(ep, kev, size, kq_ready);
++        if (kn == EP_KEV_BATCH && ep->pending_duplex) {
++            /* The other edge may be behind a full window. Sweep at most
++             * one record per registered filter plus the enabled user wake.
++             * Level filters and new edges can keep refilling the queue. */
++            int64_t left = (int64_t)ep->count + ep->duplex + ep->wake - kn;
++            while (left > 0) {
++                int want = left < EP_KEV_BATCH ? (int)left : EP_KEV_BATCH;
++                if (ep_fetch(ep, kev, want, 1) < want) break;
++                left -= want;
+             }
+-            net_unlock();
+         }
++        n = ep_scan(ep, out, max, kev, ep->batch);
++        /* Retry a full but filtered short read, or work queued during a
++         * probe. Further changes leave a wake for the interruptible wait. */
++        if (n || (!ep->pending && (kn < size || size == EP_KEV_BATCH))) break;
+     }
++    ep_sync_wake(ep);
++    net_unlock();
+     return n;
+ }
+ 
