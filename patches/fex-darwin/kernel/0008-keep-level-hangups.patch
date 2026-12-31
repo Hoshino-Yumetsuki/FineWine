@@ -1,0 +1,28 @@
+epoll: retain level hangups behind an edge-triggered host filter
+
+A watch without an input interest uses EV_CLEAR to avoid waking on
+unread data. Recheck a reported hangup or error on later waits rather
+than consuming it like a guest edge. Preserve one-shot and ET delivery.
+
+Test: tests/runtime/epoll-delivery.c
+
+Generated-by: LLM
+
+diff --git a/lkd/src/net/epoll.c b/lkd/src/net/epoll.c
+--- a/lkd/src/net/epoll.c
++++ b/lkd/src/net/epoll.c
+@@ -540,9 +540,11 @@
+         it = ep->slots[i];
+         if (!it || it->gen != gen || it->disabled || it->pending != pending) continue;
+         if (!r) { ep_unqueue(ep, it); continue; }
+-        /* A poll-only level has no kernel filter to keep it readable
+-         * for the next waiter. The next scan rechecks the condition. */
+-        if (!out || (it->poll_only && !(ev & (LX_EPOLLET | LX_EPOLLONESHOT)))) {
++        /* A poll-only watch has no level filter. Hangup-only reads use
++         * EV_CLEAR to avoid spinning on unrequested data. Keep an actual
++         * hangup/error pending too, and recheck it on the next scan. */
++        int keep_level = it->poll_only || ((it->regs & 4) && (r & (EP_LEVEL_MASK | LX_EPOLLRDHUP)));
++        if (!out || (keep_level && !(ev & (LX_EPOLLET | LX_EPOLLONESHOT)))) {
+             if (!pending) ep_queue(ep, it, ++ep->batch, -1);
+             if (!out) return 1;
+         } else {

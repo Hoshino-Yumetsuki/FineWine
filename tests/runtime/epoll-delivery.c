@@ -158,6 +158,40 @@ static void saved_drain(bool nested)
     teardown();
 }
 
+static void hangup_level(uint32_t interest)
+{
+    const uint32_t expected = interest ? EPOLLRDHUP : EPOLLHUP;
+    setup(1);
+    int outer = nest();
+    watch(EPOLL_CTL_ADD, interest);
+    fill();
+    quiet("unrequested input");
+    check_poll("unrequested input", ep, false);
+    check_poll("nested unrequested input", outer, false);
+    drain();
+
+    if (interest) CALL(shutdown, pairs[0][1], SHUT_WR);
+    else CALL(shutdown, pairs[0][0], SHUT_RDWR);
+    take_one("first hangup", expected);
+    check_poll("nested level hangup", outer, true);
+    check_poll("level hangup", ep, true);
+    take_one("repeated hangup", expected);
+
+    watch(EPOLL_CTL_MOD, interest | EPOLLONESHOT);
+    take_one("one-shot hangup", expected);
+    quiet("disabled hangup");
+    watch(EPOLL_CTL_MOD, interest | EPOLLET);
+    take_one("edge hangup", expected);
+    quiet("consumed hangup edge");
+    watch(EPOLL_CTL_MOD, interest);
+    take_one("level hangup after MOD", expected);
+    watch(EPOLL_CTL_DEL, 0);
+    check_poll("nested hangup after DEL", outer, false);
+    quiet("hangup after DEL");
+    CALL(close, outer);
+    teardown();
+}
+
 int main(void)
 {
     const uint32_t both = EPOLLIN | EPOLLOUT;
@@ -222,6 +256,8 @@ int main(void)
     quiet("duplex re-add delivered");
     teardown();
 
+    hangup_level(0);
+    hangup_level(EPOLLRDHUP);
     saved_drain(false);
     saved_drain(true);
 
