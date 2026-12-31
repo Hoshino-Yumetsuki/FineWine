@@ -1,0 +1,142 @@
+ARM64EC: read Wine's shared data without faulting in x64 syscall stubs
+
+Local patch. FEX does not accept AI-written code: do not send upstream.
+Generated-by: LLM
+
+Wine's x64 stubs test bit 0 at 0x7ffe0308 before SYSCALL or INT 2E.
+On macOS that address faults on every invocation. Ask runtime 0292 once
+for the page used to service such faults. Translate absolute, in-page
+TEST, MOV and MOVZX reads to ordinary loads from the same live mapping.
+Keep effective addresses, RMW operands and stores in guest space. Never
+save the process's mapping in a persistent translation. No change to the
+stub, conditional branch, exception dispatch or ARM64EC entry thunks.
+
+Test: tests/runtime/arm64ec-dispatch.c and the thread alert cases in
+tests/runtime/bench.c sync-detail, with and without runtime 0292.
+
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -22,6 +22,7 @@
+ #include <FEXCore/IR/IR.h>
+ #include <FEXCore/Utils/EnumUtils.h>
+ #include <FEXCore/Utils/LogManager.h>
++#include <FEXCore/Utils/TypeDefines.h>
+ 
+ #include <FEXHeaderUtils/BitUtils.h>
+ 
+@@ -972,13 +973,13 @@
+ void OpDispatchBuilder::TESTOp(OpcodeArgs, uint32_t SrcIndex, bool DestRAX) {
+   // TEST is an instruction that does an AND between the sources
+   // Result isn't stored in result, only writes to flags
+-  Ref Src = LoadSourceGPR(Op, Op->Src[SrcIndex], Op->Flags, {.AllowUpperGarbage = true});
++  Ref Src = LoadSourceGPR(Op, Op->Src[SrcIndex], Op->Flags, {.AllowUpperGarbage = true, .ReadOnly = true});
+   Ref Dest {};
+   if (DestRAX) {
+     Dest = LoadGPRRegister(X86State::REG_RAX, OpSizeFromSrc(Op), 0, true);
+   } else {
+-    Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true});
++    Dest = LoadSourceGPR(Op, Op->Dest, Op->Flags, {.AllowUpperGarbage = true, .ReadOnly = true});
+   }
+ 
+   const auto Size = OpSizeFromDst(Op);
+   LOGMAN_THROW_A_FMT(Size >= IR::OpSize::i8Bit && Size <= IR::OpSize::i64Bit, "Invalid size");
+@@ -1080,7 +1081,7 @@
+ }
+ 
+ void OpDispatchBuilder::MOVZXOp(OpcodeArgs) {
+-  Ref Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags);
++  Ref Src = LoadSourceGPR(Op, Op->Src[0], Op->Flags, {.ReadOnly = true});
+   // Store result implicitly zero extends
+   StoreResultGPR(Op, Src);
+ }
+@@ -4541,7 +4542,7 @@
+ 
+ Ref OpDispatchBuilder::LoadSource_WithOpSize(RegClass Class, const X86Tables::DecodedOp& Op, const X86Tables::DecodedOperand& Operand,
+                                              IR::OpSize OpSize, uint32_t Flags, const LoadSourceOptions& Options) {
+-  auto [Align, LoadData, ForceLoad, AccessType, AllowUpperGarbage] = Options;
++  auto [Align, LoadData, ForceLoad, AccessType, AllowUpperGarbage, ReadOnly] = Options;
+   AddressMode A = DecodeAddress(Op, Operand, AccessType, true /* IsLoad */);
+ 
+   Ref Result {};
+@@ -4576,6 +4577,18 @@
+ 
+   const bool ShouldLoad = (IsOperandMem(Operand, true) && LoadData) || ForceLoad;
+   if (ShouldLoad) {
++#ifdef ARCHITECTURE_arm64ec
++    // Wine services reads at 0x7ffe0000 from a read-only page above 4 GB on macOS.
++    // Translate only a complete, known load, never an address or the read half of an RMW.
++    // In particular, keep the live byte test and branch in x64 syscall stubs.
++    if (ReadOnly && A.AddrSize == OpSize::i64Bit && !A.Base && !A.Index && !A.Segment) {
++      const uint64_t Offset = static_cast<uint64_t>(A.Offset) - 0x7ffe0000ULL;
++      if (Offset <= Utils::FEX_PAGE_SIZE - OpSizeToSize(OpSize) && CTX->SyscallHandler->UserSharedData &&
++          !CTX->RequiresRelocatableConstants() && !CTX->DiskCache.IsReadingDiskCache()) {
++        A.Offset = CTX->SyscallHandler->UserSharedData + Offset;
++      }
++    }
++#endif
+     if (OpSize == OpSize::f80Bit) {
+       Ref MemSrc = LoadEffectiveAddress(this, A, GetGPROpSize(), true);
+       if (CTX->HostFeatures.SupportsSVE()) {
+@@ -4783,7 +4796,7 @@
+ void OpDispatchBuilder::MOVGPROp(OpcodeArgs, uint32_t SrcIndex) {
+   // StoreResult will store with the same size as the input, so we allow upper
+   // garbage on the input. The zero extension would be pointless.
+-  Ref Src = LoadSourceGPR(Op, Op->Src[SrcIndex], Op->Flags, {.Align = OpSize::i8Bit, .AllowUpperGarbage = true});
++  Ref Src = LoadSourceGPR(Op, Op->Src[SrcIndex], Op->Flags, {.Align = OpSize::i8Bit, .AllowUpperGarbage = true, .ReadOnly = true});
+   StoreResultGPR(Op, Src, OpSize::i8Bit);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -114,6 +114,9 @@ struct LoadSourceOptions {
+   // or 56 bits depending on the operating mode).
+   // If true, no zero-extension occurs.
+   bool AllowUpperGarbage = false;
++
++  // Opt in only for pure memory reads, not for the load part of a read-modify-write.
++  bool ReadOnly = false;
+ };
+ 
+ struct DispatchTableEntry {
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -34,6 +34,11 @@ class SyscallHandler {
+ public:
+   virtual ~SyscallHandler() = default;
+ 
++#ifdef ARCHITECTURE_arm64ec
++  // Optional process-lifetime host mapping of the x64 shared data page.
++  uint64_t UserSharedData {};
++#endif
++
+   virtual void HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) = 0;
+ 
+   virtual void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {}
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -800,6 +800,10 @@ NTSTATUS ProcessInit() {
+   const auto NtDll = GetModuleHandleW(L"ntdll.dll");
+   // FineWine: the first name stays when a prefix hides Wine's own exports from programs.
+   const bool IsWine = GetProcAddress(NtDll, "__finewine_get_version") || GetProcAddress(NtDll, "wine_get_version");
++  uint64_t SharedData {};
++  if (IsWine && !NtQueryVirtualMemory(NtCurrentProcess(), nullptr, MemoryFineWineSharedData, &SharedData, sizeof(SharedData), nullptr)) {
++    SyscallHandler->UserSharedData = SharedData;
++  }
+   HasCodeCRC = IsWine && !NtQueryVirtualMemory(NtCurrentProcess(), nullptr, MemoryFineWineCodeCRC, nullptr, 0, nullptr);
+   if (HasCodeCRC && NtQueryVirtualMemory(NtCurrentProcess(), nullptr, MemoryFineWineMixedRead, &MixedPageHints, sizeof(MixedPageHints), nullptr)) {
+     MixedPageHints = nullptr;
+diff --git a/Source/Windows/include/winternl.h b/Source/Windows/include/winternl.h
+--- a/Source/Windows/include/winternl.h
++++ b/Source/Windows/include/winternl.h
+@@ -486,6 +486,7 @@ typedef enum _MEMORY_INFORMATION_CLASS {
+   MemoryFineWineCodeCRC = 0x4657,
+   MemoryFineWineMixedRead = 0x4659,
+   MemoryFineWineJit = 0x465a,
++  MemoryFineWineSharedData = 0x465b,
+ } MEMORY_INFORMATION_CLASS;
+ 
+ #define SystemEmulationBasicInformation (SYSTEM_INFORMATION_CLASS)62

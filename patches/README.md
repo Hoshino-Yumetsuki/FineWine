@@ -1771,6 +1771,7 @@ in both precision modes.
 | `0023` | specialize repeated x64 scalar and vector reads on mixed host pages |
 | `0024` | code buffers writable and executable at once on macOS (MAP_JIT through runtime 0170, write scopes around every code-buffer write; `FEX_JITBUFFERS=0` turns it off) |
 | `0025` | retain colliding hot x64 load sites in the checked-read table |
+| [`0026`](fex/0026-arm64ec-syscall-dispatch.patch) | avoid a host page fault on the shared data read in x64 system call stubs, with [runtime 0292](runtime/0292-ntdll-arm64ec-syscall-dispatch.patch) |
 
 - `0001-arm64ec-read-the-teb-from-thread-specific-data-on-macos.patch` replaces FEX's ten reads
   of the TEB through x18 with the thread-specific data lookup the runtime uses.
@@ -1897,6 +1898,15 @@ in both precision modes.
   eight loads at guest addresses with identical old indices, cools one and checks
   updated data. Compare the timed loop with counters off, then compare `read` and
   `hit` with `FINEWINE_MIXED_STATS=1`. This is a collision test, not a frame-time test.
+- `0026`: before choosing `syscall` or `int 0x2e`, Wine's x64 stubs test a byte
+  at `0x7ffe0308`. With runtime `0292`, FEX translates absolute `TEST`, `MOV`
+  and `MOVZX` reads wholly inside the shared page to loads from the same live
+  data that Wine's signal handler reads. The guest still tests the byte, takes
+  the branch and enters Wine through the original syscall path. Older runtimes
+  and persistent translations keep the original loads. The runtime test
+  `arm64ec-dispatch.c` compares absolute and indirect reads and checks guest
+  addresses on faults. To measure the difference, compare the thread alert
+  cases in `tests/runtime/bench.c sync-detail` with and without the pair.
 
 ## `dxmt/` — Direct3D 10 and 11 on Metal
 

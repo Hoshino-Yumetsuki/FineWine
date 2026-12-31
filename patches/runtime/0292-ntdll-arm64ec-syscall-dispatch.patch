@@ -1,0 +1,51 @@
+ntdll: report the live shared data mapping to ARM64EC translators
+
+An x64 syscall stub reads KUSER_SHARED_DATA.SystemCall before selecting
+SYSCALL or INT 2E. The guest address is below macOS's 4 GB limit, so even
+this single byte normally costs a signal. Give FEX the address used by
+emulate_shared_data_read, not a snapshot. virtual_map_user_shared_data
+maps this page read-only for the life of the process. No mapping, page
+protection, guest stub or syscall handler changes.
+
+Test: tests/runtime/arm64ec-dispatch.c (live page, query errors and
+protection faults) and tests/runtime/bench.c sync-detail with FEX 0026.
+
+Generated-by: LLM
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -7575,6 +7575,22 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
+         case MemoryFineWineJit:
+             if (process != GetCurrentProcess()) return STATUS_INVALID_HANDLE;
+             return query_jit( (ULONG_PTR)addr, buffer, len );
++        case MemoryFineWineSharedData:
++            if (process != GetCurrentProcess()) return STATUS_INVALID_HANDLE;
++            if (!is_arm64ec()) return STATUS_NOT_SUPPORTED;
++            if (addr || !buffer || len != sizeof(user_shared_data)) return STATUS_INVALID_PARAMETER;
++            /* Read-only backing for the x64 page at 0x7ffe0000, also used by the signal handler. */
++            __TRY
++            {
++                memcpy( buffer, &user_shared_data, sizeof(user_shared_data) );
++                if (res_len) *res_len = sizeof(user_shared_data);
++            }
++            __EXCEPT
++            {
++                return STATUS_ACCESS_VIOLATION;
++            }
++            __ENDTRY
++            return STATUS_SUCCESS;
+ #endif
+ 
+         case MemoryWineLoadUnixLib:
+diff --git a/include/winternl.h b/include/winternl.h
+--- a/include/winternl.h
++++ b/include/winternl.h
+@@ -2442,6 +2442,7 @@ typedef enum _MEMORY_INFORMATION_CLASS {
+     MemoryFineWineCodeCRC = 0x4657,
+     MemoryFineWineMixedRead = 0x4659,
+     MemoryFineWineJit = 0x465a,
++    MemoryFineWineSharedData = 0x465b,
+ #endif
+ } MEMORY_INFORMATION_CLASS;
+ 
