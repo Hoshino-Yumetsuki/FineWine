@@ -294,7 +294,9 @@ jobs:
           if-no-files-found: ignore
 
   # The same patched MoltenVK for CrossOver ARM, which replaces its stock 1.2.10 (aarch64 build).
+  # Only the patcher uses it, so it is built only with the patcher.
   moltenvk-arm:
+    if: ${{ inputs.build_patcher_app != false }}
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 30
     env:
@@ -350,9 +352,11 @@ jobs:
   # The ARM payload: ntoskrnl.exe, rundll32.exe, wdfldr.sys and nsi.dll built from patches/ARM on the upstream
   # Wine release CrossOver ARM is based on (ARM_WINE_TAG in build-wine-arm.sh), plus the
   # launcher-alpha library and the arm64 MoltenVK. See patches/README.md and docs 19.
+  # Like the arm64 MoltenVK, built only with the patcher, the one thing that ships it.
   build-wine-arm:
     name: ARM payload (macOS ${{ inputs.runner || 'xcode-27' }})
     needs: moltenvk-arm
+    if: ${{ inputs.build_patcher_app != false }}
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 120
     env:

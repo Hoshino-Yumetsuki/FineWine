@@ -10,17 +10,17 @@
 #      (.github/scripts/nightly-components.sh says which files those are). So a change to
 #      the app alone builds the app alone, a change to the patcher alone the patcher alone,
 #      and one that failed to build is tried again the next night, because the snapshot it
-#      is compared with is still the old one. Each is also compared with the newest published
+#      is compared with is still the old one. The app is also compared with the newest published
 #      release (the highest `release/<version>` branch with a `<version>` tag): when main
 #      has no build-affecting changes since that release, it is not built, because the
-#      release already ships it. A manual dispatch builds what it is asked for
+#      release already ships it. The patcher is not: nightlies are the only builds with it. A manual dispatch builds what it is asked for
 #      (both by default). Days without changes produce no build and no release.
 #   2. `build`    — the patcher: the build-wine reusable workflow (fresh build at HEAD).
 #      `finewine` — the app: build-finewine-full.yml, in parallel.
 #      Each runs only when `changes` asked for it.
 #   3. `release` — download the artifacts of whatever was built and succeeded, and publish
-#      them as a NEW GitHub PRE-release on every run, tagged `nightly_<CrossOver version>.<UTC date>_<sha>`
-#      (e.g. `nightly_26.3.0.20260925_55ae553e…`). Each snapshot keeps its own assets and
+#      them as a NEW GitHub PRE-release on every run, tagged `nightly_<UTC date>_<sha>`
+#      (e.g. `nightly_20261230_49828bfb…`). Each snapshot keeps its own assets and
 #      notes — nothing is replaced, moved, or deleted — and the newest prerelease sorts to
 #      the top of the Releases page.
 #
@@ -100,10 +100,13 @@ jobs:
           # dispatches included, so release notes and the Bluesky thread only ever list commits
           # newer than the last published nightly (never "the last N commits of main").
           #
-          # Tags are `nightly_<cxver>.<UTC YYYYMMDD>_<sha>` (the date part is fixed width, so
-          # lexical order == chronological order); also match the transitional
-          # `nightly-YYYYMMDD-HHMM` format in case it ever shipped.
-          LATEST="$(git for-each-ref 'refs/tags/nightly_*' 'refs/tags/nightly-*' --sort=-refname --count=1 --format='%(refname:short)')"
+          # Tags are `nightly_<UTC YYYYMMDD>_<sha>`. Until 2026-12-30 they had the CrossOver
+          # version before the date (`nightly_26.3.0.20261230_<sha>`), which sorts after every
+          # new tag by name, so they are ordered by the date in them, then by commit date.
+          # Also matches the transitional `nightly-YYYYMMDD-HHMM` format in case it ever shipped.
+          LATEST="$(git for-each-ref 'refs/tags/nightly_*' 'refs/tags/nightly-*' --format='%(creatordate:unix) %(refname:short)' \
+            | sed -nE 's/^([0-9]+) (nightly[_-]([0-9.]+\.)?([0-9]{8})[_-].*)$/\4 \1 \2/p' \
+            | sort -k1,1n -k2,2n | tail -n1 | cut -d' ' -f3)"
           if [ -n "$LATEST" ]; then
             BASE="$(git rev-parse "${LATEST}^{}")"
             echo "baseline ($LATEST): $BASE"
@@ -146,9 +149,9 @@ jobs:
 
           # The newest full release: the highest release/<version> branch whose release was
           # published (release.yml tags it <version> at the commit it built). A branch whose
-          # release failed or is still building has no tag yet and is passed over. Both apps
-          # ship in every release, so neither is built again for a nightly when main has no
-          # build-affecting changes since that release.
+          # release failed or is still building has no tag yet and is passed over. FineWine.app
+          # ships in every release, so it is not built again for a nightly when main has no
+          # build-affecting changes since that release. The patcher is only in nightlies.
           RELEASE_BASE=""
           while read -r branch; do
             [ -n "$branch" ] || continue
@@ -168,11 +171,12 @@ jobs:
             printf '%s\n' "$changed" | .github/scripts/nightly-components.sh | sed -n "s/^$component=//p"
           }
           needs_build() { # component, nightly baseline commit -> true|false
-            # Built only when it changed since the last nightly that carries it AND since the
-            # newest release: what a release already shipped is not built again as a nightly.
+            # Built only when it changed since the last nightly that carries it AND, for the
+            # app, since the newest release: what a release already shipped is not built again
+            # as a nightly. Releases do not carry the patcher, so they say nothing about it.
             local component="$1"
             [ "$(changed_since "$component" "$2")" = true ] || { echo false; return; }
-            if [ -n "$RELEASE_BASE" ] && [ "$(changed_since "$component" "$RELEASE_BASE")" != true ]; then
+            if [ "$component" = app ] && [ -n "$RELEASE_BASE" ] && [ "$(changed_since "$component" "$RELEASE_BASE")" != true ]; then
               echo "$component: no changes since the newest release" >&2
               echo false; return
             fi
@@ -393,12 +397,11 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # Tag and title share one stamp: <CrossOver version>.<UTC build date>_<full commit>.
-          # e.g. tag     nightly_26.3.0.20260925_55ae553e8eb4f14645c8479bdd044b3f9751b2f7
-          #      title   Endfield FW 26.3.0.20260925_55ae553e8eb4f14645c8479bdd044b3f9751b2f7
-          # The date part is fixed width, so tags sort lexically in chronological order
-          # (the change gate's baseline lookup relies on this).
-          STAMP="${CX_VER}.$(date -u +%Y%m%d)_${{ github.sha }}"
+          # Tag and title share one stamp: <UTC build date>_<full commit>.
+          # e.g. tag     nightly_20261230_49828bfb1319cb060c28c87ed15fd23a25a4690b
+          #      title   Endfield FW 20261230_49828bfb1319cb060c28c87ed15fd23a25a4690b
+          # The change gate's baseline lookup reads the date from the tag.
+          STAMP="$(date -u +%Y%m%d)_${{ github.sha }}"
           TAG="nightly_${STAMP}"
           TITLE="Endfield FW ${STAMP}"
           echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
@@ -408,7 +411,7 @@ jobs:
           echo "NIGHTLY_VERSION=${STAMP%_*}_${GITHUB_SHA:0:8}" >> "$GITHUB_ENV"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            # Same version+date+commit: a re-run of this exact snapshot (failed-job re-run,
+            # Same date+commit: a re-run of this exact snapshot (failed-job re-run,
             # double dispatch). Published releases are immutable, so keep what's there.
             echo "created=false" >> "$GITHUB_OUTPUT"
             echo "release $TAG already exists (re-run of the same snapshot) -> keeping it"

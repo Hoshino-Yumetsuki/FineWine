@@ -1,8 +1,8 @@
 # beta.yml — beta pre-releases, built from `beta/*` branches.
 #
-# A beta is built like a nightly (the same build-wine reusable workflow, the same patcher
-# assets) but from a branch someone pushed on purpose, and it is numbered instead of being
-# stamped with a commit. It also carries FineWine.app with its Wine runtime inside, built from
+# A beta is built like a nightly (the same reusable workflows, but without FineWine
+# Patcher.app, which only nightlies carry) from a branch someone pushed on purpose, and it is
+# numbered instead of being stamped with a commit. It also carries FineWine.app with its Wine runtime inside, built from
 # source by build-finewine-full.yml: the app a user downloads, unzips and runs. It does not
 # touch the nightlies:
 #   - its tags are `beta_<UTC date>.<number>`, which the nightly's "what changed since the last
@@ -17,12 +17,12 @@
 #   1. `plan`    — gives the build its number: one more than the highest number among the
 #      existing `beta_*` tags, counted across all beta branches and all dates. A commit that
 #      already has a beta keeps that beta's number (a re-run does not publish a second one).
-#   2. `build`    — the build-wine reusable workflow at the pushed commit (the patcher and
-#      its Wine modules), and beside it
+#   2. `build`    — the build-wine reusable workflow at the pushed commit (the patched
+#      Wine modules for CrossOver), and beside it
 #      `finewine` — build-finewine-full.yml (FineWine.app with its runtime; hours).
 #      If either fails nothing is published and the number is not used up.
-#   3. `release` — publishes FineWine.app's zip and the `patcher-app` and `wine-modules`
-#      artifacts as a new GitHub pre-release:
+#   3. `release` — publishes FineWine.app's zip and the `wine-modules` artifact as a new
+#      GitHub pre-release:
 #          title  Endfield FW <UTC date as YYYYMMDD> Beta <number>     e.g. Endfield FW 20261115 Beta 3
 #          tag    beta_<YYYYMMDD>.<number>                             e.g. beta_20261115.3
 #
@@ -136,9 +136,7 @@ jobs:
     with:
       cx_version: "26.3.0"
       runner: "xcode-27" # keep in step with nightly.yml
-      build_patcher_app: true
-      # What the patcher reports as its version, so a beta can be told from a nightly or a release.
-      app_version: beta-${{ needs.plan.outputs.number }}
+      build_patcher_app: false # the patcher ships in nightlies only (nightly.yml)
 
   finewine:
     name: Beta FineWine.app
@@ -147,7 +145,7 @@ jobs:
     uses: ./.github/workflows/build-finewine-full.yml
     with:
       runner: "xcode-27"
-      # The app reports the beta it was released as, like the patcher.
+      # The app reports the beta it was released as.
       app_version: beta-${{ needs.plan.outputs.number }}
       # The app's update check starts on the Beta channel in a beta build.
       channel: "beta"
@@ -162,6 +160,9 @@ jobs:
   release:
     name: Beta pre-release
     needs: [plan, build, finewine]
+    # Spelled out because the patcher's jobs inside `build` are skipped, and a skipped job
+    # earlier in the chain can otherwise skip this one too.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.finewine.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -221,11 +222,10 @@ jobs:
           | Asset | What it is |
           |---|---|
           | `FineWine-…zip` | **FineWine.app** — the menu bar app with its own Wine runtime inside. Unzip it, move it to Applications and open it (right-click → Open the first time: it is ad-hoc signed). Needs an Apple silicon Mac on macOS 26 or later; it does not need CrossOver or Rosetta. |
-          | `finewine-patcher-…zip` | **FineWine Patcher.app** — patches a copy of your CrossOver @@CX_VER@@ with the anti-cheat Wine modules and a patched MoltenVK (open it and follow the UI) |
           | `finewine-wine-modules-…zip` | The three patched Wine modules alone — for `scripts/swap-into-crossover.sh` users |
           | `SHA256SUMS.txt` | SHA-256 checksums of the assets |
 
-          The patcher and the Wine modules require CrossOver **@@CX_VER@@** (the Wine ABI must match), Apple silicon, macOS 15+ and Rosetta 2.
+          The Wine modules require CrossOver **@@CX_VER@@** (the Wine ABI must match), Apple silicon, macOS 15+ and Rosetta 2.
 
           ### Commits in this beta
 
@@ -237,7 +237,7 @@ jobs:
 
           - Built on the `xcode-27` GitHub runner image (macOS 27.0 / Xcode 27.0; x86_64 Wine output under Rosetta).
           - FineWine.app's runtime is built from source by `scripts/build-finewine.sh`: upstream Wine with this repo's `patches/runtime`, FEX with `patches/fex`, DXMT with `patches/dxmt` and MoltenVK with `patches/moltenvk`, each at the revision its build script pins, all at `@@SHA@@`. The runtime's own checks are not run in CI.
-          - CrossOver Wine source (for the patcher): [crossover-sources-@@CX_VER@@.tar.gz](https://media.codeweavers.com/pub/crossover/source/crossover-sources-@@CX_VER@@.tar.gz) + this repo's `patches/` at `@@SHA@@`.
+          - CrossOver Wine source (for the Wine modules): [crossover-sources-@@CX_VER@@.tar.gz](https://media.codeweavers.com/pub/crossover/source/crossover-sources-@@CX_VER@@.tar.gz) + this repo's `patches/` at `@@SHA@@`.
           - The patched Wine modules are **LGPL-2.1-or-later**; the bundled MoltenVK is **Apache-2.0**. The complete corresponding source is the CrossOver tarball above, the pinned MoltenVK revision, and this repo's `patches/` (see `patcher-app/README.md`).
           """
           # The template lives inside the workflow's literal block scalar, so strip the
@@ -294,7 +294,7 @@ jobs:
           | Tag | %TAG% (pre-release) |
           | Branch | `%BRANCH%` |
           | Commit | `%SHA%` |
-          | Assets | FineWine.app zip · Patcher.app zip · modules zip · SHA256SUMS.txt |
+          | Assets | FineWine.app zip · modules zip · SHA256SUMS.txt |
           | URL | %RELEASE_URL% |
           EOT
           sed -i \

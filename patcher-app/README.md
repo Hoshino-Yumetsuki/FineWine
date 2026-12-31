@@ -484,7 +484,7 @@ MVK_ARCH=aarch64 ./scripts/build-moltenvk.sh all
 | `PAYLOAD_DIR` | `build/wine-build64` | where the Wine modules come from: the `build-wine.sh` output tree or a flat directory with the modules. If it is missing, `dist/endfield-wine-modules` or the modules archive of a GitHub release is used |
 | `MOLTENVK_DIR` | `build/moltenvk-out` | where `libMoltenVK.dylib` comes from (a copy inside `PAYLOAD_DIR` also works) |
 | `ARM_PAYLOAD_DIR` | `build/wine-arm-payload` | the ARM payload; absent means an x64-only build |
-| `VERSION` | `1.1.0` | `CFBundleShortVersionString` (the release workflow sets it) |
+| `VERSION` | `1.1.0` | `CFBundleShortVersionString` (the nightly workflow sets it) |
 | `CODESIGN_ID` | `-` (ad-hoc) | a real signing identity, for notarizable builds |
 | `ALLOW_MISSING_PAYLOAD=1` | off | a payload-less smoke-test build that refuses to patch |
 

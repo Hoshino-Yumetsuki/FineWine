@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate human-readable release notes for a full Endfield FineWine release.
+"""Generate human-readable release notes for a full FineWine release.
 
 Reuses the same LLM backend as the wiki generator (OpenRouter, via the
 OPENROUTER_API_KEY repo secret and the `ai.model` set in .git-wiki-builder.yml)
@@ -40,7 +40,7 @@ DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_MODEL = "openrouter/free"
 
 SYSTEM_PROMPT = (
-    "You write release notes for a macOS application called FineWine Patcher. "
+    "You write release notes for a macOS application called FineWine. "
     "Produce concise, factual, human-readable Markdown. Use only the information "
     "given to you — never invent features, versions, file names, or bug numbers. "
     "Prefer describing user-visible effects over internal implementation details. "
@@ -140,9 +140,10 @@ def build_prompt(*, version: str, previous: str, commits: str, changed: str) -> 
         f"since the previous release {previous}" if previous else "for the initial release"
     )
     parts = [
-        f"Project: FineWine Patcher — a macOS app that patches a copy of CrossOver "
-        f"(CodeWeavers) so Arknights: Endfield runs on Apple Silicon. It bundles patched "
-        f"Wine modules and a patched MoltenVK.",
+        "Project: FineWine — a macOS menu bar app with its own Wine runtime that runs Windows "
+        "games on Apple Silicon, without CrossOver or Rosetta. The same repository holds "
+        "FineWine Patcher, a separate app that patches a copy of CrossOver (CodeWeavers) for "
+        "Arknights: Endfield and is published in nightly builds only.",
         f"Write the release notes {since}. New version: {version}.",
         "",
         "Commits:",
@@ -193,14 +194,11 @@ def compose(
             f"stay on this release's runtime after FineWine is updated. |",
         ]
     out += [
-        f"| `FineWine.Patcher.app.zip` | **FineWine Patcher.app** — patches a copy of your "
-        f"CrossOver {cx_ver} with the anti-cheat Wine modules and a patched MoltenVK "
-        f"(open it and follow the UI). |",
         f"| `endfield-wine-modules.tar.gz` | The patched Wine modules + MoltenVK, for "
         f"`scripts/apply-modules.sh` / `scripts/swap-into-crossover.sh` users. |",
         "| `SHA256SUMS.txt` | SHA-256 checksums of the assets. |",
         "",
-        f"**The patcher and the modules require:** a licensed CrossOver **{cx_ver}** (the Wine ABI must match) · "
+        f"**The Wine modules require:** a licensed CrossOver **{cx_ver}** (the Wine ABI must match) · "
         f"Apple Silicon · macOS 15+ · Rosetta 2.",
         "",
     ]

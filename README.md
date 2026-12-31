@@ -85,7 +85,7 @@ How to build it, how the patches work, and the licences and upstream projects of
    ```bash
    softwareupdate --install-rosetta --agree-to-license
    ```
-2. Download the newest **FineWine Patcher** from the [releases page](https://github.com/stoicswe/Endfield_FineWine/releases) and open it.
+2. Download the newest **FineWine Patcher** (`finewine-patcher-….zip`) from the [releases page](https://github.com/stoicswe/Endfield_FineWine/releases) and open it. Only nightly pre-releases carry it, and only those where the patcher changed, so it may not be in the newest one.
 3. Choose **Automated Setup…**. It:
    - creates the patched copy, `/Applications/CrossOver_Endfield_Patch.app`;
    - optionally installs Apple's GPTK4 / D3DMetal 4 from a copy you download yourself;
