@@ -3,7 +3,8 @@
  * The same frame as bench-d3d11.c: 10,000 small triangles, each with its own constants (a
  * constant buffer view into one big upload buffer), recorded into a command list and
  * executed. The path measured is the game's code, Wine's vkd3d, MoltenVK and Metal.
- * Prints milliseconds per frame. Run by scripts/bench-finewine-runtime.sh. */
+ * Prints milliseconds per frame. Run by scripts/bench-finewine-runtime.sh.
+ * Pass "descriptors" to time CPU descriptor copies instead, without submitting GPU work. */
 #define COBJMACROS
 #define WIDL_C_INLINE_WRAPPERS
 #include <windows.h>
@@ -29,7 +30,88 @@ static ID3D12Resource *buffer(ID3D12Device *device, D3D12_HEAP_TYPE heap, UINT64
     return r;
 }
 
-int main(void)
+static void report_copies(const char *name, double ms, UINT descriptors, UINT per_call)
+{
+    double ns = ms * 1e6 / descriptors;
+    printf("%-34s %9.2f ns/descriptor  %9.2f ns/call  (%u calls)\n",
+            name, ns, ns * per_call, descriptors / per_call);
+}
+
+static int bench_descriptors(ID3D12Device *device)
+{
+    const D3D12_DESCRIPTOR_HEAP_TYPE type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    D3D12_DESCRIPTOR_HEAP_DESC hd = { type, 128 };
+    ID3D12DescriptorHeap *cpu_heap, *visible_heap;
+    ID3D12Resource *texture, *raw;
+    HRESULT hr;
+
+    hr = ID3D12Device_CreateDescriptorHeap(device, &hd, &IID_ID3D12DescriptorHeap, (void **)&cpu_heap); CHECK(hr, "CreateDescriptorHeap (CPU)");
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    hr = ID3D12Device_CreateDescriptorHeap(device, &hd, &IID_ID3D12DescriptorHeap, (void **)&visible_heap); CHECK(hr, "CreateDescriptorHeap (visible)");
+
+    D3D12_HEAP_PROPERTIES hp = { D3D12_HEAP_TYPE_DEFAULT };
+    D3D12_RESOURCE_DESC rd = {0};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; rd.Width = rd.Height = 4; rd.DepthOrArraySize = 64;
+    rd.MipLevels = 1; rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; rd.SampleDesc.Count = 1;
+    hr = ID3D12Device_CreateCommittedResource(device, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, NULL, &IID_ID3D12Resource, (void **)&texture); CHECK(hr, "CreateCommittedResource (texture)");
+    raw = buffer(device, D3D12_HEAP_TYPE_DEFAULT, 64 * 16, D3D12_RESOURCE_STATE_COMMON);
+    if (!raw) { printf("bench-d3d12: could not create the raw buffer\n"); return 1; }
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC tex_view = {0}, raw_view = {0};
+    tex_view.Shader4ComponentMapping = raw_view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    tex_view.Format = rd.Format; tex_view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    tex_view.Texture2DArray.MipLevels = tex_view.Texture2DArray.ArraySize = 1;
+    raw_view.Format = DXGI_FORMAT_R32_TYPELESS; raw_view.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    raw_view.Buffer.NumElements = 4; raw_view.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+
+    UINT stride = ID3D12Device_GetDescriptorHandleIncrementSize(device, type);
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(cpu_heap);
+    D3D12_CPU_DESCRIPTOR_HANDLE visible = ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(visible_heap);
+    D3D12_CPU_DESCRIPTOR_HANDLE src[128], from[4], to[4];
+    for (UINT i = 0; i < 128; i++) src[i].ptr = cpu.ptr + i * stride;
+    for (UINT i = 0; i < 64; i++) {
+        tex_view.Texture2DArray.FirstArraySlice = i;
+        raw_view.Buffer.FirstElement = i * 4;
+        ID3D12Device_CreateShaderResourceView(device, texture, &tex_view, src[i]);
+        ID3D12Device_CreateShaderResourceView(device, raw, &raw_view, src[64 + i]);
+    }
+
+    /* Both bulk cases copy 32 texture and 32 raw views. Leave 16-slot gaps in both heaps. */
+    const UINT sizes[4] = { 16, 16, 16, 16 };
+    for (UINT i = 0; i < 4; i++) {
+        from[i] = src[i * 32];
+        to[i].ptr = visible.ptr + i * 32 * stride;
+    }
+
+    for (UINT pass = 0; pass < 2; pass++) {
+        const UINT n = pass ? 65536 : 4096; /* Warm up all four paths before timing. */
+        double t0 = now_ms();
+        for (UINT i = 0; i < n; i++)
+            ID3D12Device_CopyDescriptorsSimple(device, 1, visible, src[i & 63], type);
+        double t1 = now_ms();
+        for (UINT i = 0; i < n; i++)
+            ID3D12Device_CopyDescriptorsSimple(device, 1, visible, src[64 + (i & 63)], type);
+        double t2 = now_ms();
+        for (UINT i = 0; i < n / 64; i++)
+            ID3D12Device_CopyDescriptorsSimple(device, 64, visible, src[32], type);
+        double t3 = now_ms();
+        for (UINT i = 0; i < n / 64; i++)
+            ID3D12Device_CopyDescriptors(device, 4, to, sizes, 4, from, sizes, type);
+        double t4 = now_ms();
+        if (!pass) continue;
+        report_copies("D3D12 CopyDescriptorsSimple tex", t1 - t0, n, 1);
+        report_copies("D3D12 CopyDescriptorsSimple raw", t2 - t1, n, 1);
+        report_copies("D3D12 CopyDescriptorsSimple 64", t3 - t2, n, 64);
+        report_copies("D3D12 CopyDescriptors 4x16", t4 - t3, n, 64);
+    }
+    ID3D12DescriptorHeap_Release(visible_heap);
+    ID3D12DescriptorHeap_Release(cpu_heap);
+    ID3D12Resource_Release(raw);
+    ID3D12Resource_Release(texture);
+    return 0;
+}
+
+int main(int argc, char **argv)
 {
     enum { SIZE = 1024, DRAWS = 10000, FRAMES = 30, SLOT = 256 };
     static const float verts[6] = { -1, -1, 1, -1, 0, 1 }, clear[4] = { 0, 0, 0, 1 };
@@ -39,6 +121,11 @@ int main(void)
     setvbuf(stdout, NULL, _IONBF, 0);
 
     hr = D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&device); CHECK(hr, "D3D12CreateDevice");
+    if (argc == 2 && !strcmp(argv[1], "descriptors")) {
+        int result = bench_descriptors(device);
+        ID3D12Device_Release(device);
+        return result;
+    }
     D3D12_COMMAND_QUEUE_DESC qd = { D3D12_COMMAND_LIST_TYPE_DIRECT };
     hr = ID3D12Device_CreateCommandQueue(device, &qd, &IID_ID3D12CommandQueue, (void **)&queue); CHECK(hr, "CreateCommandQueue");
     hr = ID3D12Device_CreateCommandAllocator(device, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void **)&alloc); CHECK(hr, "CreateCommandAllocator");

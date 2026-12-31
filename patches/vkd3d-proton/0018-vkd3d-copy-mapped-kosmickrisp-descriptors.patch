@@ -1,0 +1,162 @@
+vkd3d: Use mapped copies for matching KosmicKrisp descriptor layouts.
+
+Use the existing typed copy templates for legacy descriptor sets. Check
+both layouts and both mappings, and leave Vulkan copies in place when
+the mapping extension, template or either pointer is absent. Keep the
+VK_EXT_descriptor_buffer path independent.
+
+Test: tests/runtime/d3d12-descriptor-copy.c and bench-d3d12.c descriptors
+with and without VKD3D_DISABLE_EXTENSIONS=VK_VALVE_descriptor_set_host_mapping.
+
+Generated-by: LLM
+
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -171,6 +171,7 @@
+     VK_EXTENSION(NV_SHADER_ATOMIC_FLOAT16_VECTOR, NV_shader_atomic_float16_vector),
+     /* VALVE extensions */
+     VK_EXTENSION(VALVE_MUTABLE_DESCRIPTOR_TYPE, VALVE_mutable_descriptor_type),
++    VK_EXTENSION(VALVE_DESCRIPTOR_SET_HOST_MAPPING, VALVE_descriptor_set_host_mapping),
+     VK_EXTENSION(VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT, VALVE_shader_mixed_float_dot_product),
+     VK_EXTENSION(VALVE_BUFFER_DEVICE_ADDRESS_ALLOCATION_ALIGNMENT, VALVE_buffer_device_address_allocation_alignment),
+     /* MESA extensions */
+@@ -1357,6 +1358,13 @@
+     {
+         info->mutable_descriptor_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT;
+         vk_prepend_struct(&info->features2, &info->mutable_descriptor_features);
++    }
++
++    if (vulkan_info->VALVE_descriptor_set_host_mapping)
++    {
++        info->descriptor_set_host_mapping_features.sType =
++                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_SET_HOST_MAPPING_FEATURES_VALVE;
++        vk_prepend_struct(&info->features2, &info->descriptor_set_host_mapping_features);
+     }
+ 
+     if (vulkan_info->EXT_image_view_min_lod)
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -5007,7 +5007,7 @@
+          * it seems. */
+         binding = src.types->single_binding;
+ 
+-        if (src.heap->sets[binding.set].copy_template_single)
++        if (src.heap->sets[binding.set].copy_template_single && dst.heap->sets[binding.set].mapped_set)
+         {
+             src.heap->sets[binding.set].copy_template_single(
+                     dst.heap->sets[binding.set].mapped_set,
+@@ -5036,9 +5036,10 @@
+             set_info_index = vkd3d_bitmask_iter32(&set_mask);
+             set_info = &device->bindless_state.legacy.set_info[set_info_index];
+ 
+-            if (set_info->host_copy_template_single)
++            if (src.heap->sets[set_info->set_index].copy_template_single &&
++                    dst.heap->sets[set_info->set_index].mapped_set)
+             {
+-                set_info->host_copy_template_single(
++                src.heap->sets[set_info->set_index].copy_template_single(
+                         dst.heap->sets[set_info->set_index].mapped_set,
+                         src.heap->sets[set_info->set_index].mapped_set,
+                         dst.offset, src.offset);
+@@ -5110,9 +5111,9 @@
+         set_info_index = vkd3d_bitmask_iter32(&set_info_mask);
+         set_info = &device->bindless_state.legacy.set_info[set_info_index];
+ 
+-        if (set_info->host_copy_template)
++        if (src.heap->sets[set_info->set_index].copy_template && dst.heap->sets[set_info->set_index].mapped_set)
+         {
+-            set_info->host_copy_template(
++            src.heap->sets[set_info->set_index].copy_template(
+                     dst.heap->sets[set_info->set_index].mapped_set,
+                     src.heap->sets[set_info->set_index].mapped_set,
+                     dst.offset, src.offset, count);
+diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
+--- a/libs/vkd3d/state.c
++++ b/libs/vkd3d/state.c
+@@ -7497,7 +7497,45 @@
+ 
+     return max_size;
+ }
++
++static void vkd3d_bindless_init_host_mapping(struct d3d12_device *device,
++        struct vkd3d_bindless_set_info *set_info)
++{
++    const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
++    VkDescriptorSetBindingReferenceVALVE ref = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_BINDING_REFERENCE_VALVE};
++    VkDescriptorSetLayoutHostMappingInfoVALVE host = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_HOST_MAPPING_INFO_VALVE};
++    VkDescriptorSetLayoutHostMappingInfoVALVE visible = host;
+ 
++    if (device->device_info.vulkan_1_2_properties.driverID != VK_DRIVER_ID_MESA_KOSMICKRISP ||
++            !device->device_info.descriptor_set_host_mapping_features.descriptorSetHostMapping ||
++            !vk_procs->vkGetDescriptorSetLayoutHostMappingInfoVALVE || !vk_procs->vkGetDescriptorSetHostMappingVALVE)
++        return;
++
++    /* CPU and shader-visible heaps share one pair of copy templates. */
++    ref.binding = set_info->binding_index;
++    ref.descriptorSetLayout = set_info->vk_set_layout;
++    VK_CALL(vkGetDescriptorSetLayoutHostMappingInfoVALVE(device->vk_device, &ref, &visible));
++    ref.descriptorSetLayout = set_info->vk_host_set_layout;
++    VK_CALL(vkGetDescriptorSetLayoutHostMappingInfoVALVE(device->vk_device, &ref, &host));
++    if (!visible.descriptorSize || visible.descriptorSize != host.descriptorSize ||
++            visible.descriptorOffset != host.descriptorOffset)
++        return;
++
++    set_info->host_copy_template = vkd3d_bindless_find_copy_template(host.descriptorSize);
++    set_info->host_copy_template_single = vkd3d_bindless_find_copy_template_single(host.descriptorSize);
++    if (!set_info->host_copy_template || !set_info->host_copy_template_single)
++    {
++        set_info->host_copy_template = NULL;
++        set_info->host_copy_template_single = NULL;
++        return;
++    }
++
++    set_info->host_mapping_offset = host.descriptorOffset;
++    set_info->host_mapping_descriptor_size = host.descriptorSize;
++    INFO("KosmicKrisp: host-mapped descriptor copies for binding %u, stride %u.\n",
++            ref.binding, host.descriptorSize);
++}
++
+ static HRESULT vkd3d_bindless_state_add_binding(struct vkd3d_bindless_state *bindless_state,
+         struct d3d12_device *device, uint32_t flags,
+         VkDescriptorType vk_descriptor_type, VkDescriptorType vk_init_null_descriptor_type)
+@@ -7623,7 +7661,10 @@
+ 
+     if ((vr = VK_CALL(vkCreateDescriptorSetLayout(device->vk_device,
+             &vk_set_layout_info, NULL, &set_info->vk_set_layout))) < 0)
++    {
+         ERR("Failed to create descriptor set layout, vr %d.\n", vr);
++        return hresult_from_vk_result(vr);
++    }
+ 
+     /* If we're able, we should implement descriptor copies with functions we roll ourselves. */
+     if (d3d12_device_uses_descriptor_buffers(device))
+@@ -7671,6 +7712,8 @@
+         if ((vr = VK_CALL(vkCreateDescriptorSetLayout(device->vk_device,
+                 &vk_set_layout_info, NULL, &set_info->vk_host_set_layout))) < 0)
+             ERR("Failed to create descriptor set layout, vr %d.\n", vr);
++        else
++            vkd3d_bindless_init_host_mapping(device, set_info);
+     }
+ 
+     bindless_state->legacy.set_count++;
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -230,6 +230,7 @@
+     bool NV_shader_atomic_float16_vector;
+     /* VALVE extensions */
+     bool VALVE_mutable_descriptor_type;
++    bool VALVE_descriptor_set_host_mapping;
+     bool VALVE_shader_mixed_float_dot_product;
+     bool VALVE_buffer_device_address_allocation_alignment;
+     /* MESA extensions */
+@@ -5425,6 +5426,7 @@
+     VkPhysicalDevicePresentIdFeaturesKHR present_id_features;
+     VkPhysicalDevicePresentWaitFeaturesKHR present_wait_features;
+     VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptor_buffer_features;
++    VkPhysicalDeviceDescriptorSetHostMappingFeaturesVALVE descriptor_set_host_mapping_features;
+     VkPhysicalDevicePipelineLibraryGroupHandlesFeaturesEXT pipeline_library_group_handles_features;
+     VkPhysicalDeviceImageSlicedViewOf3DFeaturesEXT image_sliced_view_of_3d_features;
+     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT graphics_pipeline_library_features;
