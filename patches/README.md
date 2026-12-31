@@ -639,6 +639,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | `0281` | ntdll, server: distinguish submitted path forms and collected device CREATE results on request | FineWine |
 | [`0282`](runtime/0282-winemac-share-screen-geometry.patch) | winemac and the native FEX presenter: use the same camera inset and full-screen frame | FineWine |
 | [`0283`](runtime/0283-ntoskrnl-process-open-system-threads.patch) | ntoskrnl: kernel process opens use Ob callbacks; system threads use System PID 4; AMD64 `PsGetContextThread` thunk (FEX x64) | FineWine, dw-proton `dac7007ad0ab` |
+| [`0294`](runtime/0294-ntdll-wow64-fixed-section-address.patch) | ntdll: let 32-bit programs map a file at a chosen address while enforcing guest address limits | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -1725,6 +1726,11 @@ input-method ones:
   reports bounded spelling classes and the delegated open result without
   names or handle values. `FINEWINE_DEVICE_OPEN=1` now distinguishes `claim`
   from `handoff`. No new protocol. [Trace verification](../scripts/README.md#driver-io-traces).
+- `0294-ntdll-wow64-fixed-section-address.patch`: a 32-bit program could not
+  map a view back at the address it had just released. `NtMapViewOfSection`
+  compared the 32-bit address mask with the Mac address of the window from
+  `0043`. Check the offset within that window instead. `suite32.c` checks
+  accepted and rejected masks and leading-zero counts.
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:
