@@ -264,6 +264,12 @@ does not append another set of switches.
   performance settings. The existing diagnostics panel also passes `debugLogging`
   or an explicit Wine channel list, e.g. `fixme-all,trace+service,trace+loaddll`.
   Keep logs private. Other Wine backend options do not automatically apply.
+- The Darwin runner uses LKD syscalls, not FEX's Linux thunk ABI. The
+  `patches/fex-darwin/core` series runs before compiling FEXCore. It treats
+  `0F 3E` and `0F 3F` as invalid guest instructions, without fetching a
+  private thunk payload or interpreting a guest address as a host pointer.
+  The shared suite tests the Windows exception code, fault RIP and resumed
+  arithmetic for both encodings and a standard `UD2` control.
 - Graphics uses AMD64 D3D11, optional D3D12 and DXGI → Neptune → native
   arm64 DXMT → Metal. No x86-32 or hybrid PE fallback. The experimental
   D3D12 path currently reports feature level 11_1 and shader model 6.0.

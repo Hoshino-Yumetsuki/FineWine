@@ -5,6 +5,7 @@
 import os
 from pathlib import Path
 import platform
+import re
 import runpy
 import shutil
 from string import Template
@@ -24,6 +25,9 @@ GENERATOR = 'FEXCore/Scripts/config_generator.py'
 INTERFACE = 'FEXCore/Source/Interface/'
 CORE = INTERFACE + 'Core/'
 BRANCH = CORE + 'JIT/BranchOps.cpp'
+DECODER = CORE + 'X86Tables/SecondaryTables.cpp'
+DISPATCH = CORE + 'OpcodeDispatcher/SecondaryTables.h'
+RESERVED = REPO / 'patches/fex-darwin/core/0001-reserved-guest-opcodes.patch'
 GIT_ENV = dict(PATH='/usr/bin:/bin', GIT_ALLOW_PROTOCOL='', GIT_NO_LAZY_FETCH='1',
                GIT_NO_REPLACE_OBJECTS='1', GIT_OPTIONAL_LOCKS='0', GIT_CONFIG_GLOBAL=os.devnull)
 
@@ -36,11 +40,11 @@ class PatchTests(unittest.TestCase):
         self.root = self.work / 'FEX snapshot'
         self.root.mkdir()
 
-    def snapshot(self):
+    def snapshot(self, *extra):
         if not (FEX / '.git').exists() and 'FEX_DARWIN_SOURCE' not in os.environ:
             self.skipTest('need the pinned local voile-lkd/fex checkout')
         data = subprocess.check_output(['/usr/bin/git', '-C', FEX, 'archive', '--format=tar', PIN, '--',
-                                        *TOOL['INPUTS'], BRANCH, GENERATOR], env=GIT_ENV, timeout=20)
+                                        *TOOL['INPUTS'], BRANCH, GENERATOR, *extra], env=GIT_ENV, timeout=20)
         subprocess.run(['/usr/bin/tar', '-xf', '-'], input=data, cwd=self.root, check=True, timeout=10)
 
     def apply(self, error=None, script=SCRIPT):
@@ -56,7 +60,7 @@ class PatchTests(unittest.TestCase):
         return {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
 
     def test_only_the_two_pinned_patches(self):
-        self.assertEqual(set(TOOL['PATCHES']), {'0008', '0019'})
+        self.assertEqual(list(TOOL['PATCHES']), ['0008', '0019'])
         for number, digest in TOOL['PATCHES'].items():
             patch, = PATCHES.glob(f'{number}-*.patch')
             TOOL['checked_text'](patch, digest)
@@ -114,6 +118,58 @@ class PatchTests(unittest.TestCase):
             subprocess.run(['/usr/bin/git', 'apply', *flags, patch], env=GIT_ENV, cwd=self.root,
                            check=True, timeout=10)
         self.assertEqual((self.root / CORE / 'Frontend.cpp').read_bytes(), before[CORE + 'Frontend.cpp'])
+
+    def secondary_tables(self, platform_macro):
+        # Keep the real conditional directives, but omit includes so no generated
+        # headers or target SDK are needed. -undef removes the build host's macros.
+        source = '\n'.join((self.root / path).read_text() for path in (DECODER, DISPATCH))
+        source = re.sub(r'(?m)^[ \t]*#[ \t]*(?:include\b|pragma once).*$', '', source)
+        cpp = shutil.which('clang++') or 'c++'
+        output = subprocess.check_output([cpp, '-E', '-P', '-undef', '-nostdinc', '-x', 'c++',
+                                          '-D' + platform_macro, '-'], input=source, text=True,
+                                         cwd=self.work, timeout=10)
+
+        def slots(name):
+            table = re.search(r'\b' + name + r'\s*\[\s*\]\s*=\s*\{(.*?)\}\s*;', output, re.S)
+            self.assertIsNotNone(table, name)
+            # Both arrays encode {first opcode, count, payload}. Expand ranges so
+            # a single invalid entry cannot stand in for two reserved opcodes.
+            entries = {}
+            body = ''.join(table[1].split()).rstrip(',')
+            for row in re.split(r'(?<=\}),(?=\{)', body):
+                start, count, payload = row[1:-1].split(',', 2)
+                first = int(start, 0)
+                for op in range(first, first + int(count, 0)):
+                    self.assertNotIn(op, entries, f'{name}: overlapping opcode {op:#x}')
+                    entries[op] = payload
+            return entries
+
+        return slots('TwoByteOpTable'), slots('OpDispatch_TwoByteOpTable')
+
+    def test_reserved_guest_opcodes_after_cache_patches(self):
+        self.snapshot(DECODER, DISPATCH)
+        self.apply()  # The same 0008, 0019 sequence as build-host.sh.
+        linux = self.secondary_tables('__linux__')
+        win32 = self.secondary_tables('_WIN32')
+        cmd = ['/usr/bin/git', 'apply', '-p1', '--whitespace=error-all', '--verbose']
+        for flags in (['--check'], []):
+            result = subprocess.run([*cmd, *flags, RESERVED], cwd=self.root, env=GIT_ENV,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn('offset', result.stderr)
+
+        self.assertEqual(self.secondary_tables('__linux__'), linux)
+        self.assertEqual(self.secondary_tables('_WIN32'), win32)
+        self.assertIn('sizeof(IR::SHA256Sum)', linux[0][0x3f])
+        decoder, dispatch = self.secondary_tables('__APPLE__')
+        for op, mnemonic, handler in ((0x3e, 'CALLBACKRET', 'CallbackReturnOp'), (0x3f, 'ALTINST', 'ThunkOp')):
+            with self.subTest(opcode=hex(op)):
+                self.assertIn(f'"{mnemonic}",TYPE_INST,', linux[0][op])
+                self.assertEqual(linux[1][op], '&OpDispatchBuilder::' + handler)
+                self.assertNotIn(op, win32[0])
+                self.assertNotIn(op, win32[1])
+                self.assertEqual(decoder[op], 'X86InstInfo{"",TYPE_INVALID,FLAGS_NO_OVERLAY,0}')
+                self.assertNotIn(op, dispatch)
 
     def test_real_config_generator_exposes_the_host_option(self):
         self.snapshot()

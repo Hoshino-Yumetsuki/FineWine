@@ -1,0 +1,35 @@
+FEXCore: keep the Linux callback and thunk encodings out of the Darwin decoder.
+
+This runner has no FEX thunk handler or callback ABI. Interpreting 0f 3f
+as ALTINST makes the decoder look for a nonexistent 32-byte operand, and
+ThunkOp then reads the guest PC directly as a host pointer. Neither that
+read nor a callback return is a valid operation in this host. Classify both
+reserved encodings at decode time so a normal guest #UD is delivered at
+the offending instruction, including when decoding ahead of execution.
+Do not change the Linux thunk tables or how the Darwin syscall bridge works.
+
+Generated-by: LLM
+
+diff --git a/FEXCore/Source/Interface/Core/X86Tables/SecondaryTables.cpp b/FEXCore/Source/Interface/Core/X86Tables/SecondaryTables.cpp
+--- a/FEXCore/Source/Interface/Core/X86Tables/SecondaryTables.cpp
++++ b/FEXCore/Source/Interface/Core/X86Tables/SecondaryTables.cpp
+@@ -297,5 +297,8 @@
+     {0xFF, 1, X86InstInfo{"UD0",      TYPE_INST, FLAGS_BLOCK_END,                                                                                           0}},
+ 
+-#ifndef _WIN32
++#if defined(__APPLE__)
++    // Darwin has no FEX thunk or callback ABI. Consume only the opcode.
++    {0x3E, 2, X86InstInfo{"", TYPE_INVALID, FLAGS_NO_OVERLAY, 0}},
++#elif !defined(_WIN32)
+     // FEX reserved instructions
+     // Unused x86 encoding instruction.
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher/SecondaryTables.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher/SecondaryTables.h
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher/SecondaryTables.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher/SecondaryTables.h
+@@ -144,5 +144,5 @@
+   {0xFE, 1, &OpDispatchBuilder::Bind<&OpDispatchBuilder::VectorALUOp, IR::OP_VADD, OpSize::i32Bit>},
+ 
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__APPLE__)
+   // FEX reserved instructions
+   {0x3E, 1, &OpDispatchBuilder::CallbackReturnOp},

@@ -28,6 +28,7 @@ BUILD_TIMEOUT = 60
 # original probe reports errors by exit code and has no success message.
 PROBES = {
     'decommit': ((), rb'ok'),
+    'fex-x64-invalid-instruction': ((), rb'PASS \(ud2\+reserved\+callback\)'),
     'heap-lfh': ((), None),
     'richedit-utf8': (('-luser32',), rb'ok'),
     'dualstack-sockopt': (('-lws2_32',), rb'ok'),
@@ -273,6 +274,8 @@ def exercise(smoke, home, probes):
         # finish waits for the tree and checks both the CLI status and the
         # complete DWORD result. Only then may the next file use this prefix.
         args = ('--many',) if name == 'd3d12-timestamps' else ()
+        if name == 'fex-x64-invalid-instruction':
+            args = ('--all',)
         if name == 'fex-x64-window-edges':
             args = ('--background', '--hold-ms', '500')
         smoke.start(name, 'run-file', 'A', '--file', home / f'{name}.exe', args=args)

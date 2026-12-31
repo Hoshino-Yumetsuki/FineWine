@@ -94,7 +94,12 @@ done
 
 # Reuse the per-page cache from the regular FineWine FEX build, but keep
 # the Darwin fork's allocation and invalidation rules. Never patch the source checkout.
-"$python" -IB "$(dirname "$0")/apply-finewine-cache.py" "$src/fex"
+here=$(cd -P -- "$(dirname -- "$0")" && pwd)
+"$python" -IB "$here/apply-finewine-cache.py" "$src/fex"
+# Core changes must precede the compiler, not the later WSD-only patch pass.
+for patch in "$here"/../../patches/fex-darwin/core/*.patch; do
+    /usr/bin/git -C "$src/fex" apply -p1 "$patch"
+done
 
 unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CMAKE_TOOLCHAIN_FILE CMAKE_PREFIX_PATH
 export CMAKE_BUILD_PARALLEL_LEVEL=4
@@ -127,7 +132,6 @@ grep -qx 'HAS_CLANG_PRESERVE_ALL:INTERNAL=1' "$core/CMakeCache.txt" || die 'FEX 
 
 # Use the same child-surface protocol as the x64 Wine user driver. Apply to
 # the exported copy, never to the upstream working tree or FineWine itself.
-here=$(cd -P -- "$(dirname -- "$0")" && pwd)
 cp "$here/finewine-surface.h" "$src/wsd/"
 REPO=$(cd -P -- "$here/../.." && pwd)
 . "$here/../lib/wine-series.sh"
