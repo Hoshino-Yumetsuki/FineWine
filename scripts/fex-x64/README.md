@@ -169,6 +169,10 @@ cross-prefix interference; it is **not** a security sandbox for untrusted code.
   does not append a second set of switches. A child
   surface uses the Wine root's generation and the sender's buffers. One overlay
   per root is supported. A successful Present is not proof that a frame was shown.
+  Layered windows reuse 0192's `win32u` source-alpha and position-only flags.
+  WSD applies constant opacity once to the whole native window, preserves
+  premultiplied per-pixel alpha only when requested, and uses Wine's shape
+  mask for color-keyed GDI pixels. Normal D3D surfaces remain opaque.
 - The same `CJKFonts.swift` and `RegistryFile` that FineWine uses generate
   aliases. Only public system fonts are linked from a read-only binding. This
   implements 0193's file-loader contract on the Linux ABI, where CoreText is

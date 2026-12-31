@@ -1,0 +1,34 @@
+win32u: keep internal surface refresh errors out of successful style updates.
+
+A previous extended style of zero is valid. An internal query for the
+attributes of a newly layered window can return ERROR_INVALID_WINDOW_HANDLE
+until the first image is supplied. Preserve last error after a successful
+style update rather than making that zero look like a failed SetWindowLong.
+Leave all validation and server failures intact.
+
+Test: tests/runtime/fex-x64-layered.c (clear and restore WS_EX_LAYERED).
+
+Generated-by: LLM
+
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 7a047bd..ee8f8b9 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -1680,11 +1680,17 @@ static LONG_PTR set_window_long_internal( HWND hwnd, INT offset, UINT size,
+
+     if (offset == GWL_STYLE || offset == GWL_EXSTYLE)
+     {
++        /* A previous style of zero is a valid result. Refreshing a new
++         * layered window may probe for attributes that do not exist yet.
++         * Do not leak an internal query's error through SetWindowLong. */
++        DWORD error = RtlGetLastWin32Error();
++
+         style.styleOld = retval;
+         style.styleNew = newval;
+         user_driver->pSetWindowStyle( hwnd, offset, &style );
+         if (made_visible || layered) update_window_state( hwnd );
+         send_message( hwnd, WM_STYLECHANGED, offset, (LPARAM)&style );
++        RtlSetLastWin32Error( error );
+     }
+
+     if (offset == GWLP_WNDPROC) return (ULONG_PTR)get_window_proc( (WNDPROC)retval, old_ansi, ansi );

@@ -23,7 +23,7 @@ class DriverSeriesTests(unittest.TestCase):
 
     def test_shared_series(self):
         numbers = [int(p.name[:4]) for p in self.queue if p.parent == BUILD['RUNTIME']]
-        self.assertEqual([n for n in numbers if n >= 197], [n for n in range(197, 286) if n not in (205, 269, 282)])
+        self.assertEqual([n for n in numbers if n >= 197], [n for n in range(197, 287) if n not in (205, 269, 282)])
         self.assertNotIn(150, numbers)
         self.assertEqual(set(self.patches), WDM['REBASE'] | {'0012'})
         # Include kernel-mode DriverInit return address, without placeholder MmCopyMemory.

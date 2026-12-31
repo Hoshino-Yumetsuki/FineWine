@@ -28,6 +28,7 @@ class WineSources(unittest.TestCase):
         self.assertTrue({'0029', '0062', '0063', '0078', '0161', '0185', '0191', '0218', '0223', '0256'} <= groups)
         self.assertFalse({'0001', '0014', '0099', '0150', '0155'} & groups)
         self.assertEqual(MODULE['FILES']['0058'], 'dlls/ntdll/heap.c')
+        self.assertEqual(MODULE['FILES']['0192'], ('dlls/win32u/window.c', 'include/wine/gdi_driver.h'))
         self.assertEqual(MODULE['BRIDGE']['DRIVERS'], ('dlls/wineobelisk.drv', 'dlls/wineobeliskaudio.drv', 'dlls/nptunix'))
 
     def test_missing_duplicate_or_unreviewed_filenames_fail_closed(self):
@@ -87,6 +88,12 @@ class WineSources(unittest.TestCase):
             for path in info['modules']:
                 self.assertTrue((src / path / 'Makefile.in').is_file())
             self.assertTrue((src / 'dlls/wineobelisk.drv/finewine-surface.h').is_file())
+            alpha = next(rec for rec in info['shared'] if rec['path'].startswith('runtime/0192-'))
+            self.assertEqual(alpha['only'], list(MODULE['FILES']['0192']))
+            for flag in ('WINE_ULW_SRC_ALPHA', 'WINE_ULW_KEEP_ALPHA'):
+                self.assertIn(flag, (src / 'include/wine/gdi_driver.h').read_text())
+                self.assertIn(flag, (src / 'dlls/win32u/window.c').read_text())
+                self.assertNotIn(flag, (src / 'dlls/winemac.drv/window.c').read_text())
         self.assertEqual(before, git(repo, 'status', '--porcelain'))
 
 

@@ -1,0 +1,72 @@
+WSD: composite source alpha on the base and its Metal child plane.
+
+Use the same validated source-alpha distinction as runtime 0192. Clear the
+background only for a source with alpha or color-keyed GDI. Apply a global
+alpha once at NSWindow level. Changes affect already attached child planes
+as well as future ones. Other GDI and swapchain windows stay opaque.
+
+Test: tests/runtime/fex-x64-layered.c and fex-x64-cross.py.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+index e74b17d..c9082da 100644
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -222,7 +222,7 @@ static void probe_frame(WsdBuffer *b, uint64_t client_ns, uint64_t rx_ns) {
+ /* overlay plane (PRESENT_REGION, e.g. a D3D swapchain in the client area): a WsdWindow without an NSWindow of its
+  * own, whose layer is a sublayer of the view's layer */
+ @property(strong) WsdWindow *overlay;
+-@property BOOL isOverlay;
++@property BOOL isOverlay, sourceAlpha;
+ @property(weak) WsdWindow *base; /* an overlay's window */
+ /* the overlay plane was removed and the base plane has shown no frame since (-pointerScale) */
+ @property BOOL overlayGone;
+@@ -1130,7 +1130,31 @@ static CAMetalLayer *make_metal_layer(void) {
+   [self sendEvent:WSD_EV_ZOOM payload:&w len:sizeof(w) extra:nil];
+   return NO;
+ }
++/* Use 0192's source-alpha decision for local and cross-process Metal
++ * planes. A color key masks only the GDI image; constant opacity belongs
++ * on the whole NSWindow, never on each layer as well. */
++static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
++  layer.opaque = !transparent;
++  layer.backgroundColor = transparent ? nil : CGColorGetConstantColor(kCGColorBlack);
++}
++- (void)applyComposition:(uint32_t)style {
++  BOOL layered = (style & FW_WSD_LAYERED) != 0;
++  BOOL source = layered && (style & FW_WSD_SRC_ALPHA);
++  BOOL keyed = layered && (style & FW_WSD_COLOR_KEY);
++  unsigned alpha = layered ? (style & FW_WSD_ALPHA_MASK) >> FW_WSD_ALPHA_SHIFT : 255;
++  [CATransaction begin];
++  [CATransaction setDisableActions:YES];
++  self.sourceAlpha = source;
++  self.window.opaque = !source && !keyed && alpha == 255;
++  self.window.backgroundColor = source || keyed ? NSColor.clearColor : NSColor.blackColor;
++  set_plane_alpha(self.layer, source || keyed);
++  if (self.overlay) set_plane_alpha(self.overlay.layer, source);
++  self.window.alphaValue = alpha / 255.0;
++  [CATransaction commit];
++  LOG("window %u composition: layered=%d alpha=%u source=%d key=%d", self.windowId, layered, alpha, source, keyed);
++}
+ - (void)setStyle:(uint32_t)style {
++  [self applyComposition:style];
+   NSWindowStyleMask mask = style_mask(style);
+   NSWindow *w = self.window;
+   ((WsdNSWindow *)w).noActivate = (style & WSD_STYLE_NOACTIVATE) != 0;
+@@ -1437,6 +1461,7 @@ static CAMetalLayer *make_metal_layer(void) {
+     o.client = self.client;
+     o.window = self.window;
+     o.layer = make_metal_layer();
++    set_plane_alpha(o.layer, self.sourceAlpha);
+     self.overlay = o;
+     LOG("window %u: overlay plane created", self.windowId);
+   }
+@@ -1622,6 +1647,7 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
+   w.view.wantsLayer = YES;
+   w.layer = (CAMetalLayer *)w.view.layer;
+   w.window.contentView = w.view;
++  if (c->style & FW_WSD_LAYERED) [w applyComposition:c->style];
+   /* the cursor the client set shows over the content (-cursorUpdate:) */
+   [w.view addTrackingArea:[[NSTrackingArea alloc]
+                               initWithRect:NSZeroRect

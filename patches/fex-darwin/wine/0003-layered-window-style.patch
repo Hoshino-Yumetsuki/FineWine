@@ -1,0 +1,170 @@
+wineobelisk: carry layered-window mode through the existing WSD style word.
+
+Use the same window.c driver flags as winemac in runtime 0192, including
+position-only calls. Preserve the GDI fast path outside per-pixel or keyed
+windows. Copy the premultiplied source without applying opacity twice and
+honor win32u's MSB-first shape. Do not infer transparency from pixel color.
+
+Test: tests/runtime/fex-x64-layered.c and fex-x64-cross.py.
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+index ef8e72a..8fff646 100644
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -80,6 +80,7 @@ struct obelisk_win
+     BOOL  minimized; /* in the Dock */
+     BOOL  external;  /* a D3D swapchain (nptunix) presents into this window, GDI flushes are not shown */
+     UINT  style;     /* WSD_STYLE_* frame of the wsd window */
++    UINT  ulw_style; /* last UpdateLayeredWindow mode, including before first show */
+     UINT  width, height;
+     int   x, y;      /* last position sent to wsd */
+     RECT  window;    /* window rect in screen coordinates */
+@@ -232,6 +233,7 @@ static struct obelisk_win *alloc_win( HWND hwnd )
+         if (windows[i].hwnd) continue;
+         memset( &windows[i], 0, sizeof(windows[i]) );
+         windows[i].hwnd = hwnd;
++        windows[i].ulw_style = 255u << FW_WSD_ALPHA_SHIFT;
+         return &windows[i];
+     }
+     WARN( "more than %u top-level windows, %p not shown\n", WSD_MAX_WINDOWS, hwnd );
+@@ -373,12 +375,35 @@ static void obelisk_surface_set_clip( struct window_surface *surface, const RECT
+ {
+ }
+
++/* The DIB high byte is reserved for GDI, but holds premultiplied alpha
++ * for UpdateLayeredWindow. win32u already folded the region and color key
++ * into its MSB-first shape. Never change the application's surface. */
++static void copy_layered_row( UINT32 *dst, const UINT32 *src, UINT width, UINT x0,
++                              const BYTE *mask, BOOL per_pixel )
++{
++    UINT x;
++
++    for (x = 0; x < width; x++)
++    {
++        UINT32 pixel = src[x];
++        if (mask && !(mask[(x0 + x) / 8] & (0x80 >> ((x0 + x) & 7)))) pixel = 0;
++        else if (!per_pixel) pixel |= 0xff000000;
++        else
++        {
++            UINT a = pixel >> 24;
++            pixel = (a << 24) | (min( (pixel >> 16) & 255, a ) << 16) |
++                    (min( (pixel >> 8) & 255, a ) << 8) | min( pixel & 255, a );
++        }
++        dst[x] = pixel;
++    }
++}
++
+ static BOOL obelisk_surface_flush( struct window_surface *surface, const RECT *rect, const RECT *dirty,
+                                 const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
+                                 const BITMAPINFO *shape_info, const void *shape_bits )
+ {
+     UINT surf_width = color_info->bmiHeader.biWidth, surf_height = abs( color_info->bmiHeader.biHeight );
+-    UINT src_stride = surf_width * 4, width, height, y, i;
++    UINT width, height, y, i;
+     int x0, y0;
+     struct obelisk_buffer *buf = NULL;
+     struct obelisk_win *win;
+@@ -407,10 +432,18 @@ static BOOL obelisk_surface_flush( struct window_surface *surface, const RECT *r
+     if (!buf) goto done;  /* both buffers in flight, retried on the next flush */
+
+     for (y = 0; y < height; y++)
+-        memcpy( (char *)buf->bits + y * buf->stride,
+-                (const char *)color_bits + (y + y0) * src_stride + x0 * 4, width * 4 );
+-    if (shape_bits)  /* opaque everywhere for now, wsd ignores alpha */
+-        TRACE( "window shape ignored\n" );
++    {
++        const UINT32 *src = (const UINT32 *)color_bits + (y + y0) * surf_width + x0;
++        UINT32 *dst = (UINT32 *)((BYTE *)buf->bits + y * buf->stride);
++
++        if (win->style & (FW_WSD_SRC_ALPHA | FW_WSD_COLOR_KEY))
++        {
++            const BYTE *mask = shape_bits;
++            if (mask) mask += (y + y0) * (shape_info->bmiHeader.biSizeImage / surf_height);
++            copy_layered_row( dst, src, width, x0, mask, !!(win->style & FW_WSD_SRC_ALPHA) );
++        }
++        else memcpy( dst, src, width * 4 );
++    }
+
+     present.window_id = win_id( win );
+     present.buffer_id = buf->id;
+@@ -581,6 +614,32 @@ done:
+     return ret;
+ }
+
++static void set_frame_style( struct obelisk_win *win, UINT frame )
++{
++    struct wsd_window_flag msg = { win_id( win ), frame };
++    if (win->created && frame != win->style &&
++        wsd_send( WSD_WINDOW_SET_STYLE, &msg, sizeof(msg), NULL, 0, -1 )) win->style = frame;
++}
++
++static void OBELISK_UpdateLayeredWindow( HWND hwnd, BYTE alpha, UINT flags )
++{
++    struct obelisk_win *win;
++    UINT mode = ((flags & ULW_ALPHA) ? (UINT)alpha : 255u) << FW_WSD_ALPHA_SHIFT;
++
++    if ((flags & WINE_ULW_KEEP_ALPHA) || !is_toplevel( hwnd )) return;
++    if (flags & WINE_ULW_SRC_ALPHA) mode |= FW_WSD_SRC_ALPHA;
++    if (flags & ULW_COLORKEY) mode |= FW_WSD_COLOR_KEY;
++    pthread_mutex_lock( &win_lock );
++    /* A hidden popup may be populated before the first WINDOW_SHOW. */
++    if ((win = get_win( hwnd )) || (win = alloc_win( hwnd )))
++    {
++        win->ulw_style = mode;
++        set_frame_style( win, (win->style & ~(FW_WSD_ALPHA_MASK | FW_WSD_SRC_ALPHA | FW_WSD_COLOR_KEY)) |
++                              FW_WSD_LAYERED | mode );
++    }
++    pthread_mutex_unlock( &win_lock );
++}
++
+ static void OBELISK_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+                                    const struct window_rects *rects, struct window_surface *surface )
+ {
+@@ -591,9 +650,13 @@ static void OBELISK_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_h
+     UINT width = rects->visible.right - rects->visible.left, height = rects->visible.bottom - rects->visible.top;
+     UINT frame = frame_style( style, ex_style ), id;
+     struct obelisk_win *win = NULL;
++    DWORD flags = 0;
++    BYTE alpha = 255;
+
+     update_children( hwnd, FALSE );
+     if (!is_toplevel( hwnd )) return;
++    if ((ex_style & WS_EX_LAYERED) && !NtUserGetLayeredWindowAttributes( hwnd, NULL, &alpha, &flags ))
++        flags = 0;
+     TRACE( "hwnd %p rects %s flags %08x visible %u fullscreen %u\n", hwnd, debugstr_window_rects( rects ),
+            swp_flags, visible, fullscreen );
+
+@@ -616,11 +679,20 @@ static void OBELISK_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_h
+         wsd_send( WSD_WINDOW_MINIMIZE, &(struct wsd_window_flag){ win_id( win ), 0 }, sizeof(struct wsd_window_flag), NULL, 0, -1 );
+         win->minimized = FALSE;
+     }
+-    if (win->created && frame != win->style)
++    /* SetLayeredWindowAttributes updates win32u state before WindowPosChanged.
++     * Unlike UpdateLayeredWindow, its global alpha survives hide and show. */
++    if (ex_style & WS_EX_LAYERED)
+     {
+-        wsd_send( WSD_WINDOW_SET_STYLE, &(struct wsd_window_flag){ win_id( win ), frame }, sizeof(struct wsd_window_flag), NULL, 0, -1 );
+-        win->style = frame;
++        frame |= FW_WSD_LAYERED;
++        if (!flags) frame |= win->ulw_style;
++        else
++        {
++            frame |= ((flags & LWA_ALPHA) ? (UINT)alpha : 255u) << FW_WSD_ALPHA_SHIFT;
++            if (flags & LWA_COLORKEY) frame |= FW_WSD_COLOR_KEY;
++        }
+     }
++    else win->ulw_style = 255u << FW_WSD_ALPHA_SHIFT;
++    set_frame_style( win, frame );
+     win->window = rects->window;
+     win->visible = rects->visible;
+     win->client = rects->client;
+@@ -1641,6 +1713,7 @@ static const struct user_driver_funcs obeliskdrv_funcs =
+     .pSetWindowText = OBELISK_SetWindowText,
+     .pSystemParametersInfo = OBELISK_SystemParametersInfo,
+     .pUpdateDisplayDevices = OBELISK_UpdateDisplayDevices,
++    .pUpdateLayeredWindow = OBELISK_UpdateLayeredWindow,
+     .pWindowMessage = OBELISK_WindowMessage,
+     .pWindowPosChanged = OBELISK_WindowPosChanged,
+     .pWindowPosChanging = OBELISK_WindowPosChanging,

@@ -35,14 +35,17 @@ PORTABLE = {
     'heap, synchronization and timers': '0016 0053 0058 0062 0161 0174 0179 0185 0222 0236',
     'network and credentials': '0021 0063 0064 0075 0119',
     'text, controls and applications': '0015 0029 0065 0066 0122 0129 0162 0191 0223 0285',
-    'graphics, audio and media': '0067 0068 0073 0074 0078 0079 0082 0083 0090 0121 0124 0274',
+    'graphics, audio and media': '0067 0068 0073 0074 0078 0079 0082 0083 0090 0121 0124 0192 0274 0286',
     'device and service interfaces': '0069 0241 0256',
     'diagnostics': '0093 0251 0275 0276',
 }
 # 0053 supplies context to 0161, but its WoW64-only branch cannot run here.
 # Only the LFH prerequisite and PE-side synchronization belong in this ABI.
 # Do not import the rest of 0058 or the Mach-only Unix parts of 0161/0174.
-FILES = {'0058': 'dlls/ntdll/heap.c', '0161': 'dlls/ntdll/sync.c', '0174': 'dlls/ntdll/sync.c'}
+# Share 0192's validated source-alpha and position-only flags, not the
+# winemac Objective-C implementation. The FEX presenter consumes them in WSD.
+FILES = {'0058': 'dlls/ntdll/heap.c', '0161': 'dlls/ntdll/sync.c', '0174': 'dlls/ntdll/sync.c',
+         '0192': ('dlls/win32u/window.c', 'include/wine/gdi_driver.h')}
 
 
 def common(script, **paths):
@@ -95,9 +98,11 @@ def apply(src, patches):
         selected = FILES.get(number) if p.parent == RUNTIME else None
         args = []
         if selected:
-            if f'+++ b/{selected}\n' not in p.read_text():
-                raise ValueError(f'missing {selected} in {p.name}')
-            args = ['--include=' + selected]
+            body = p.read_text()
+            for file in (selected,) if isinstance(selected, str) else selected:
+                if f'+++ b/{file}\n' not in body:
+                    raise ValueError(f'missing {file} in {p.name}')
+                args.append('--include=' + file)
         if p.parent == RUNTIME and number in WDM['EXCLUDE']:
             args.append('--exclude=' + WDM['EXCLUDE'][number])
         if WDM['required'](p):

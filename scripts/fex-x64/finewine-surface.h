@@ -6,6 +6,16 @@
 #ifndef FINEWINE_SURFACE_H
 #define FINEWINE_SURFACE_H
 
+/* Private high bits of wsd_window_create.style / WSD_WINDOW_SET_STYLE.
+ * The low WSD_STYLE_* bits and all on-wire structure sizes are unchanged.
+ * Layered GDI buffers are premultiplied BGRA. Opacity scales the entire
+ * window, including any child presentation plane, exactly once. */
+#define FW_WSD_LAYERED       (1u << 8)
+#define FW_WSD_SRC_ALPHA     (1u << 9)  /* 0192: validated AC_SRC_ALPHA */
+#define FW_WSD_COLOR_KEY     (1u << 10) /* GDI plane only */
+#define FW_WSD_ALPHA_SHIFT   16
+#define FW_WSD_ALPHA_MASK    (0xffu << FW_WSD_ALPHA_SHIFT)
+
 enum { FW_WSD_EXPORT = 0x46570001, FW_WSD_CHILD };
 enum { FW_CHILD_PRESENT = 1, FW_CHILD_LAYOUT, FW_CHILD_DETACH };
 
