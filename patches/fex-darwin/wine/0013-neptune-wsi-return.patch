@@ -1,0 +1,89 @@
+nptunix: return the swapchain image when local submission fails.
+
+Neptune increments image_inflight before queueing the present. Its Wine
+worker ignores the result and only the drain thread decrements that count.
+Return a live pool image through drain if attachment, frame tracking or
+send failed. A RELEASE inside send may already have returned the image.
+Keep the failure result and do not report a presentation.
+
+Generated-by: LLM
+
+diff --git a/dlls/nptunix/npt_unix_wsi_wsd.c b/dlls/nptunix/npt_unix_wsi_wsd.c
+index 2b1adc3..163cf8f 100644
+--- a/dlls/nptunix/npt_unix_wsi_wsd.c
++++ b/dlls/nptunix/npt_unix_wsi_wsd.c
+@@ -67,7 +67,7 @@ struct wsi_state {
+    uint32_t num_images;
+    uint32_t width, height;
+    uint32_t buffer_ids[NPT_WSI_MAX_IMAGES];
+-   uint32_t released[NPT_WSI_MAX_IMAGES];   /* EV_RELEASE count not yet reported by drain */
++   uint32_t released[NPT_WSI_MAX_IMAGES];   /* image returns not yet reported by drain */
+    uint64_t presents;
+    uint32_t in_flight;          /* neither PRESENTED nor RELEASE(shown=0) yet */
+    struct wsi_frame *frames;
+@@ -179,8 +179,16 @@ static void forget_frame(struct wsi_state *s, struct wsi_frame *f)
+    *f = s->frames[--s->count];
+ }
+ 
+-/* Only RELEASE returns a buffer to the producer. An unshown mailbox replacement
+- * will never get PRESENTED; a GPU-read release still needs its presentation event. */
++/* The producer charges the image before queuing work and ignores the present
++ * result. Only drain returns it, even if submission fails locally. Under g_lock. */
++static void return_image(struct wsi_state *s, uint32_t image)
++{
++   s->released[image]++;
++   pthread_cond_broadcast(&s->waits->release);
++}
++
++/* For a submitted frame RELEASE, not PRESENTED, returns the image. An unshown
++ * replacement will never get PRESENTED; a GPU read still needs that event. */
+ static void on_release(unsigned int buffer_id, unsigned int shown, uint64_t serial)
+ {
+    struct wsi_state *s;
+@@ -189,13 +197,12 @@ static void on_release(unsigned int buffer_id, unsigned int shown, uint64_t seri
+    pthread_mutex_lock(&g_lock);
+    if ((s = state_of_buffer(buffer_id, &i)) && (f = frame_of(s, buffer_id, serial)) && !f->released) {
+       f->released = true;
+-      s->released[i]++;
+       if (!shown && !f->retired) {
+          s->stat_dropped++;
+          retire_frame(s, f);
+       }
+       if (f->retired) forget_frame(s, f);
+-      pthread_cond_broadcast(&s->waits->release);
++      return_image(s, i);
+    }
+    pthread_mutex_unlock(&g_lock);
+ }
+@@ -472,6 +479,8 @@ NTSTATUS npt_do_wsi_present(void *args)
+    if (p->image_index >= s->num_images || !s->buffer_ids[p->image_index]) {
+       fprintf(stderr, "neptune unixlib wsi (wsd): present of image %u ignored (%u images)\n",
+               p->image_index, s->num_images);
++      /* Init can succeed even if BUFFER_ATTACH failed for this pool image. */
++      if (p->image_index < s->num_images) return_image(s, p->image_index);
+       goto done;
+    }
+ 
+@@ -493,7 +502,11 @@ NTSTATUS npt_do_wsi_present(void *args)
+    }
+    r.present.serial = p_next_serial();
+    pthread_mutex_lock(&g_lock);
+-   if (s->handle != p->wsi || s->closing || !track_frame(s, &r.present)) goto done;
++   if (s->handle != p->wsi || s->closing) goto done;
++   if (!track_frame(s, &r.present)) {
++      return_image(s, p->image_index);
++      goto done;
++   }
+    s->sending++;
+    pthread_mutex_unlock(&g_lock);
+    r.present.client_time_ns = now_ns();
+@@ -508,7 +521,9 @@ NTSTATUS npt_do_wsi_present(void *args)
+    }
+    if (!sent) {
+       struct wsi_frame *f = frame_of(s, r.present.buffer_id, r.present.serial);
++      /* A synchronous RELEASE may have marked or already removed this serial. */
+       if (f) {
++         if (!f->released) return_image(s, p->image_index);
+          if (!f->retired) retire_frame(s, f);
+          forget_frame(s, f);
+       }
