@@ -1,0 +1,28 @@
+net: preserve stream read EOF with queued data
+
+Peeking at an unread byte hides a peer's write shutdown until the
+queue drains. On Darwin, poll for input alone to detect receive EOF
+without treating a local write shutdown as a read hangup.
+
+Test: tests/runtime/epoll-delivery.c
+
+Generated-by: LLM
+
+diff --git a/lkd/src/net/socket.c b/lkd/src/net/socket.c
+--- a/lkd/src/net/socket.c
++++ b/lkd/src/net/socket.c
+@@ -97,9 +97,11 @@
+             else if (s == 0) r |= LX_POLLOUT | LX_POLLWRNORM;   /* host reports HUP instead of OUT after a peer SHUT_WR */
+         }
+         if (!rcv_shut) {
+-            char c;
+-            ssize_t s = recv(hfd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+-            if (s == 0) rcv_shut = 1;
++            /* On Darwin, a POLLIN-only poll reports POLLHUP for receive EOF
++             * even with queued data, but not for a local SHUT_WR alone. */
++            p.events = POLLIN;
++            if (lkd_poll0(&p, 1) < 0) return LX_POLLERR;
++            if (p.revents & POLLHUP) rcv_shut = 1;
+         }
+     } else if (!(h & (POLLIN | POLLOUT))) {
+         /* nothing reported: a stream socket that is neither connected nor connecting is TCP_CLOSE:
