@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Exercise native progress and menu bars on a packaged x64 FEX runtime.
 
-Usage: python3 -IB tests/runtime/fex-x64-native-ui.py ROOT [--fonts] [--work NEW_DIR]
+Usage: python3 -IB tests/runtime/fex-x64-native-ui.py ROOT [--fonts] [--upgrade-from OLD_ROOT] [--work NEW_DIR]
 Shows transient windows, without input automation. Only logs and JSON results
 survive with --work; the two first boots use Smoke's disposable HOME.
 """
@@ -87,7 +87,23 @@ def check_fonts(smoke, exe):
     print(f'[fonts] unchanged: {own.decode()}; Wine dialog: System Font -> MS Shell Dlg', flush=True)
 
 
-def run(smoke, home, *, fonts=False):
+def initialize_legacy(smoke, home, previous):
+    # A real upgrade, not a modified .update-timestamp: both packages use the
+    # same disposable UUID and the previous version must show classic Wine.
+    runner = smoke.runner
+    try:
+        smoke.runner = previous / 'runner.py'
+        smoke.start('legacy', 'run-file', 'A', '--file', home / 'native-wine-ui.exe', args=('progress',))
+        output = smoke.finish('legacy').splitlines()
+        log = smoke.log('legacy', 'stderr').read_bytes()
+        smoke.require('legacy', output == [b'dialog'] and re.search(rb'wsd: window [0-9]+ shown by macOS', log),
+                      'expected a classic graphical runner as the upgrade baseline')
+        check_progress(log, False)
+    finally:
+        smoke.runner = runner
+
+
+def run(smoke, home, *, fonts=False, previous=None):
     cc = compiler()
     for name, libs in [('native-wine-ui', ['-lole32', '-luuid', '-lshell32', '-lgdi32']), ('native-menus', [])]:
         subprocess.run([cc, '-O1', '-municode', '-o', home / (name + '.exe'), HERE / (name + '.c'),
@@ -104,6 +120,9 @@ def run(smoke, home, *, fonts=False):
         prefix = home / 'Library/Application Support/FineWine-FEX-Darwin' / meta['id'] / 'home/prefix'
         if prefix.exists():
             raise RuntimeError(f'{tag}: expected an uninitialized prefix')
+        upgrading = key == 'A' and previous is not None
+        if upgrading:
+            initialize_legacy(smoke, home, previous)
         smoke.start(tag, 'run-file', key, '--file', home / 'native-wine-ui.exe', args=('progress',))
         output = smoke.finish(tag).splitlines()
         log = smoke.log(tag, 'stderr').read_bytes()
@@ -111,12 +130,17 @@ def run(smoke, home, *, fonts=False):
                       'missing first graphical bootstrap')
         smoke.require(tag, output == [expected], f'expected {expected!r}, got {output!r}')
         check_progress(log, key == 'A')
-        print(f'[{tag}] fresh graphical prefix {key}: {expected.decode()}, progress events verified', flush=True)
+        classic = re.findall(rb'wsd: window [0-9]+ shown by macOS', log)
+        smoke.require(tag, not classic if key == 'A' else len(classic) >= 2,
+                      f'unexpected number of classic windows: {len(classic)}')
+        phase = 'upgraded' if upgrading else 'fresh'
+        print(f'[{tag}] {phase} graphical prefix {key}: {expected.decode()}, progress events verified', flush=True)
 
     smoke.start('menubar', 'run-file', 'A', '--file', home / 'native-menus.exe', args=('menubar',))
     output = smoke.finish('menubar').splitlines()
     smoke.require('menubar', output == [b'native-menus menubar: ok'], f'unexpected stdout: {output!r}')
     log = smoke.log('menubar', 'stderr').read_bytes()
+    smoke.require('menubar', not PROGRESS.search(log), 'unnecessary progress panel on subsequent launch')
     smoke.require('menubar', b'wsd: native menu type=0 items=2' in log.splitlines(),
                   'WSD did not publish the two-item native menu bar')
     if fonts:
@@ -126,6 +150,7 @@ def run(smoke, home, *, fonts=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('runtime_root', type=Path)
+    parser.add_argument('--upgrade-from', type=Path, help='trusted older FEX runner with classic Wine progress')
     parser.add_argument('--fonts', action='store_true',
                         help='also verify 0137 dialog font isolation and opt-out; requires SFNS.ttf')
     parser.add_argument('--work', type=Path, help='new directory for logs and JSON results')
@@ -133,6 +158,11 @@ def main():
     root = args.runtime_root.resolve(strict=True)
     if not (root / 'runner.py').is_file() or json.loads((root / 'backend.json').read_bytes()).get('graphics') is not True:
         parser.error('expected a packaged graphical FEX runtime')
+    previous = args.upgrade_from.resolve(strict=True) if args.upgrade_from else None
+    if previous:
+        inf = Path('opt/wine-devel/share/wine/wine.inf')
+        if not (previous / 'runner.py').is_file() or int((previous / inf).stat().st_mtime) == int((root / inf).stat().st_mtime):
+            parser.error('--upgrade-from requires a runner with a different wine.inf timestamp')
     if args.fonts:
         require_sfns()
     os.umask(0o077)
@@ -141,7 +171,7 @@ def main():
             work = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='fex-native-ui-'))).resolve()
         else:
             work = args.work.absolute()
-            if work.resolve().is_relative_to(root):
+            if work.resolve().is_relative_to(root) or (previous and work.resolve().is_relative_to(previous)):
                 parser.error('--work must be outside the runtime')
             work.mkdir(mode=0o700, exist_ok=False)
             print(f'Logs: {work}', flush=True)
@@ -150,7 +180,7 @@ def main():
         for sig in (signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, signal.default_int_handler)
         try:
-            run(smoke, home, fonts=args.fonts)
+            run(smoke, home, fonts=args.fonts, previous=previous)
         finally:
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 signal.signal(sig, signal.SIG_IGN)

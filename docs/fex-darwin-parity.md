@@ -25,6 +25,35 @@ baseline; later fixes need their own acceptance evidence.
 | Audio and controllers | Partial | The Obelisk audio driver feeds WSD CoreAudio rings, not `winecoreaudio.drv`. Endpoint and playback probes do not verify device switching, matching device periods or DualSense-specific audio and trigger effects. |
 | Synchronization and compiler | Different implementation | Shared PE synchronization portions of 0161/0174, timer and heap patches, Darwin FEX cache/decoder changes. ARM-only Mach MSync, 32-bit and mixed-page optimizations are not settings to forward blindly. |
 
+## Native UI checkpoint after fork integration through #33
+
+The table above is historical. The updated AMD64 export selects 148 shared
+patches and 23 platform patches. The source receipt also covers the four
+projection scripts and four staged driver headers. The ARM and FEX builds
+share the Wine front ends and AppKit renderers, not guest binaries.
+
+- On fresh graphical prefixes the default wineboot progress UI and the
+  shell progress probe each produced a visible Cocoa panel and a matching
+  end event. No classic WSD window was shown. Opting out showed both Wine
+  dialogs. Updating an isolated prefix created with the older 0295 runner
+  also took the native path, without a repeated update on the next launch.
+- The 0137 font test selected `System Font` for a built-in shell dialog and
+  `MS Shell Dlg` with the feature disabled. The application's own template,
+  selected face and measured dialog units were identical between the two.
+  New FEX prefixes can use `MacStyle` colors; existing colors are not reset.
+- The live menu probe returned commands 301 (File → New), 101 (context
+  menu) and 303 (File → Exit). The native menu tests also exercise stale
+  window generations, late fragments, reopening and disabled items.
+- The 0020/0021 Metal replay preserved the static first pixel after
+  occlusion and producer overwrite: seven submissions, eight draws, seven
+  releases and seven reports. The first successful retry armed the pointer
+  stall timer. Detach discarded the retry image without changing pointer
+  scale. The cursor ownership harness used simulated capture, not a game.
+
+See the [runner checks](../scripts/fex-x64/README.md#graphics-text-and-window-checks)
+for reproduction. These results do not establish native alerts or file
+pickers, complete input-method support, or game-specific frame rates.
+
 ## Frame evidence before changes
 
 One earlier isolated session, main game surface `3024×1964`, display 120 Hz,

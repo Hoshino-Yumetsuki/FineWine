@@ -556,6 +556,9 @@ and region China, the corresponding automatic result is `0804 0804 0804 0804 936
 python3 -IB tests/runtime/fex-x64-smoke.py "$RT"
 # Two new graphical prefixes with native progress enabled and disabled.
 python3 -IB tests/runtime/fex-x64-native-ui.py "$RT" --fonts
+# Optional: exercise a real wine.inf upgrade on the same temporary UUID.
+# OLD_RT must be a trusted FEX build from before native progress support.
+python3 -IB tests/runtime/fex-x64-native-ui.py "$RT" --fonts --upgrade-from "$OLD_RT"
 python3 -IB tests/runtime/fex-x64-cross.py "$RT"
 python3 -IB tests/runtime/fex-x64-display.py "$RT"
 python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/shared"
