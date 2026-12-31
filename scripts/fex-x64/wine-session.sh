@@ -93,12 +93,18 @@ if [ -f /request/input.exe ]; then
 fi
 if [ -n "${VTEST_SOCKET_NAME:-}" ]; then
     cp /opt/neptune/d3d11.dll /opt/neptune/dxgi.dll windows/system32/
+    graphics=d3d11,dxgi
     if [ -f /opt/neptune/d3d12.dll ]; then
         cp /opt/neptune/d3d12.dll windows/system32/
-        export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;d3d11,dxgi,d3d12=n"
-    else
-        export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;d3d11,dxgi=n"
+        graphics=$graphics,d3d12
     fi
+    # The override also reaches WoW64 children. Neptune ships only AMD64
+    # DLLs, so let helpers load Wine's 32-bit DLLs when there is no native one.
+    order=n
+    if [ -d /opt/wine/lib/wine/i386-windows ]; then
+        order=n,b
+    fi
+    export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;$graphics=$order"
 fi
 
 # Inspect the actual executable maps of the isolated process family. A Wine
