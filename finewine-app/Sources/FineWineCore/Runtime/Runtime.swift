@@ -257,10 +257,12 @@ public extension Array where Element == WineRuntime {
     /// brings a built-in runtime with a new id (finewine-11.21-1 became finewine-12.0-rc1-1),
     /// and prefixes made with the old one go on with the new one; so does a prefix whose
     /// runtime was removed or is on a drive that is not connected. The prefix keeps the id it
-    /// names, so it goes back to that runtime when it is there again.
+    /// names, so it goes back to that runtime when it is there again. A missing
+    /// FEX runner has no Wine prefix to open; a runner is never a Wine fallback.
     func runtime(forPrefixRuntimeID id: String?) -> WineRuntime? {
+        if id == RuntimeStore.fexRunnerID { return first { $0.id == id && $0.isRunner } }
         if let id, let own = first(where: { $0.id == id }) { return own }
-        return first { $0.kind == .bundled }
+        return first { $0.kind == .bundled && !$0.isRunner }
     }
 }
 
@@ -428,7 +430,15 @@ public struct WineRuntime: Equatable, Identifiable, Sendable {
         if let kind = manifest.kind, kind != "wine", kind != "runner" {
             return [tr("runtime_problem.unknown_kind", kind)]
         }
-        if isRunner { return runnerProblems() }
+        if isRunner {
+            let problems = runnerProblems()
+            guard problems.isEmpty, kind == .bundled, id == RuntimeStore.fexRunnerID else { return problems }
+            // runnerProblems has already populated the shared hello cache.
+            guard let hello = runnerHello, hello.runner == id, hello.has("fex.darwin.v1") else {
+                return [tr("runtime_problem.runner_no_hello", id)]
+            }
+            return []
+        }
         if let named = manifest.root, !named.isEmpty {
             guard named.hasPrefix("/") || named.hasPrefix("~/") else { return [tr("runtime_problem.bad_path", named)] }
             var isDir: ObjCBool = false
@@ -619,6 +629,8 @@ public struct WineRuntime: Equatable, Identifiable, Sendable {
 /// Finds, adds and removes runtimes.
 public struct RuntimeStore {
     public static let manifestName = "runtime.json"
+    static let fexRunnerID = "fex-darwin-x64"
+    static let fexTarget = "x64"
 
     /// The folder of the runtime built into the app, inside its Resources.
     public static let bundledFolderName = "Runtime"
@@ -639,27 +651,80 @@ public struct RuntimeStore {
         self.volumes = volumes
     }
 
-    /// The runtime built into the app.
+    static func bundledWineManifest(in root: URL) -> RuntimeManifest? {
+        guard let manifest = readManifest(in: root), !manifest.isRunner, manifest.id != fexRunnerID else { return nil }
+        return manifest
+    }
+
+    /// Only the built-in Wine can be the default or replace an older Wine.
     public var bundled: WineRuntime? {
-        guard let root = bundledRoot, let manifest = Self.readManifest(in: root) else { return nil }
+        guard let root = bundledRoot, let manifest = Self.bundledWineManifest(in: root) else { return nil }
         return WineRuntime(manifest: manifest, root: root, kind: .bundled)
     }
 
-    /// The built-in runtime first, then managed ones, then external ones, each sorted by name.
-    /// The first usable one is what a new prefix gets. An installed runtime with the built-in
-    /// one's id is left out: the one in the app is the one that is used.
+    /// Only the fixed sibling of the app's Runtime is relocatable. Never search
+    /// beside an installed Wine, follow a link, or execute a runner during discovery.
+    private func bundledFEX(beside wine: WineRuntime) -> WineRuntime? {
+        let root = wine.folder
+        let resources = root.deletingLastPathComponent()
+        let contents = resources.deletingLastPathComponent()
+        let app = contents.deletingLastPathComponent()
+        guard root.isFileURL, root.lastPathComponent == Self.bundledFolderName, wine.root.path == root.path,
+              resources.lastPathComponent == "Resources", contents.lastPathComponent == "Contents",
+              app.pathExtension == "app" else { return nil }
+
+        let runners = resources.appendingPathComponent("Runners", isDirectory: true)
+        let folder = runners.appendingPathComponent(Self.fexRunnerID, isDirectory: true)
+        let executable = folder.appendingPathComponent("runner.py")
+        func type(_ url: URL) -> FileAttributeType? {
+            (try? fm.attributesOfItem(atPath: url.path))?[.type] as? FileAttributeType
+        }
+        guard [app, contents, resources, root, runners, folder].allSatisfy({ type($0) == .typeDirectory }),
+              type(root.appendingPathComponent(Self.manifestName)) == .typeRegular,
+              type(folder.appendingPathComponent(Self.manifestName)) == .typeRegular,
+              type(executable) == .typeRegular, fm.isExecutableFile(atPath: executable.path),
+              var manifest = Self.readManifest(in: folder), manifest.id == Self.fexRunnerID,
+              manifest.formatVersion == 3, manifest.isRunner, manifest.runner == "runner.py",
+              manifest.runnerProtocol == RuntimeManifest.runnerProtocolVersion,
+              manifest.declaredWineKeys.isEmpty, manifest.capabilities?.isEmpty != false else { return nil }
+        // The new-prefix picker takes the first usable entry. Do not advertise
+        // this optional companion as a standalone substitute for missing Wine.
+        guard wine.isUsable else { return nil }
+        // An absolute build-time root may still exist after the app moves. It
+        // must never select that other copy, or be rewritten in a signed app.
+        manifest.root = folder.path
+        return WineRuntime(manifest: manifest, root: folder, kind: .bundled)
+    }
+
+    /// Built-in Wine wins its ID. A managed or registered FEX runner wins while
+    /// its manifest identifies it, even if the executable is unusable. External
+    /// registrations store only paths: an offline folder gets an inferred ID
+    /// and does not hide bundled FEX until its manifest is readable again.
     public func list() -> [WineRuntime] {
         let all = listInstalled()
-        guard let bundled else { return all }
-        return [bundled] + all.filter { $0.id != bundled.id }
+        guard let wine = bundled else { return all }
+        var builtIn = [wine]
+        if !all.contains(where: { $0.id == Self.fexRunnerID }), let runner = bundledFEX(beside: wine) {
+            builtIn.append(runner)
+        }
+        return builtIn + all.filter { $0.id != wine.id }
     }
 
     private func listInstalled() -> [WineRuntime] {
+        // Keep a single FEX ID, managed first, then the first explicit
+        // registration. A newly mounted drive is not a user registration.
+        var hasFEX = false
+        func includeRegistration(_ manifest: RuntimeManifest) -> Bool {
+            guard manifest.id == Self.fexRunnerID else { return true }
+            guard manifest.isRunner, !hasFEX else { return false }
+            hasFEX = true
+            return true
+        }
         var managed: [WineRuntime] = []
         var seenPaths = Set<String>()
         let dirs = (try? fm.contentsOfDirectory(at: paths.runtimes, includingPropertiesForKeys: nil)) ?? []
-        for dir in dirs {
-            guard let manifest = Self.readManifest(in: dir) else { continue }
+        for dir in dirs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            guard let manifest = Self.readManifest(in: dir), includeRegistration(manifest) else { continue }
             managed.append(WineRuntime(manifest: manifest, root: dir, kind: .managed))
             seenPaths.insert(dir.resolvingSymlinksInPath().path)
         }
@@ -669,6 +734,7 @@ public struct RuntimeStore {
             let resPath = root.resolvingSymlinksInPath().path
             guard !seenPaths.contains(resPath) else { continue }
             let manifest = Self.readManifest(in: root) ?? Self.inferredManifest(for: root)
+            guard includeRegistration(manifest) else { continue }
             externalMap[resPath] = WineRuntime(manifest: manifest, root: root, kind: .external)
             seenPaths.insert(resPath)
         }
@@ -682,6 +748,7 @@ public struct RuntimeStore {
                 let resPath = sub.resolvingSymlinksInPath().path
                 if !seenPaths.contains(resPath) {
                     if let manifest = Self.readManifest(in: sub) {
+                        if manifest.id == Self.fexRunnerID { continue }
                         externalMap[resPath] = WineRuntime(manifest: manifest, root: sub, kind: .external)
                         seenPaths.insert(resPath)
                     }

@@ -116,7 +116,7 @@ public enum RuntimeCatalog {
 public extension RuntimeStore {
     /// The built-in runtime of an app bundle, if it has one.
     static func bundledManifest(ofApp app: URL) -> RuntimeManifest? {
-        readManifest(in: app.appendingPathComponent("Contents/Resources/\(bundledFolderName)", isDirectory: true))
+        bundledWineManifest(in: app.appendingPathComponent("Contents/Resources/\(bundledFolderName)", isDirectory: true))
     }
 
     /// Keeps the runtime inside `oldApp` when FineWine is replaced by `newApp`: when the new app
@@ -127,7 +127,7 @@ public extension RuntimeStore {
     @discardableResult
     func keepBuiltInRuntime(ofReplacedApp oldApp: URL, newApp: URL) throws -> WineRuntime? {
         let oldRoot = oldApp.appendingPathComponent("Contents/Resources/\(Self.bundledFolderName)", isDirectory: true)
-        guard let old = Self.readManifest(in: oldRoot), Self.isSafeIdentifier(old.id) else { return nil }
+        guard let old = Self.bundledWineManifest(in: oldRoot), Self.isSafeIdentifier(old.id) else { return nil }
         if let new = Self.bundledManifest(ofApp: newApp), new.id == old.id { return nil }
         let fm = FileManager.default
         let destination = paths.runtimes.appendingPathComponent(old.id, isDirectory: true)
@@ -166,7 +166,7 @@ public enum RuntimeUpgrade {
     /// runtime than the app's, is left alone.
     public static func offer(for prefix: PrefixMetadata, among runtimes: [WineRuntime]) -> WineRuntime? {
         guard !prefix.neverAskToUpgradeRuntime,
-              let builtIn = runtimes.first(where: { $0.kind == .bundled }), builtIn.isUsable,
+              let builtIn = runtimes.first(where: { $0.kind == .bundled && !$0.isRunner }), builtIn.isUsable,
               let id = prefix.runtimeID, id != builtIn.id,
               let current = runtimes.first(where: { $0.id == id }),
               current.isFineWineBuild, builtIn.isFineWineBuild,

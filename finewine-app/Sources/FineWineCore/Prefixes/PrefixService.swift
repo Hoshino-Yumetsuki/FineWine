@@ -56,7 +56,7 @@ public struct PrefixService {
         // A prefix with no runtime, or whose runtime is gone, uses the one built into the app.
         let chosen = prefix.metadata.runtimeID.flatMap { runtimes.runtime(id: $0) }
         // A prefix that was on a runner has no Wine in it: it never falls back to Wine.
-        if chosen == nil, prefix.metadata.looksLikeRunnerPrefix {
+        if chosen == nil, prefix.metadata.looksLikeRunnerPrefix || prefix.metadata.runtimeID == RuntimeStore.fexRunnerID {
             throw FineWineError(tr("runner.err_runtime_gone", prefix.name, prefix.metadata.runtimeID ?? ""))
         }
         guard let runtime = chosen ?? runtimes.bundled else {
@@ -64,6 +64,7 @@ public struct PrefixService {
                 ? "“\(prefix.name)” has no runtime chosen. Pick one in its settings."
                 : "The runtime “\(prefix.name)” uses is no longer installed. Pick another in its settings.")
         }
+        try validateFEXTarget(prefix.metadata.runnerTarget, for: runtime)
         let problems = runtime.problems()
         guard problems.isEmpty else {
             throw FineWineError(tr("error.runtime_cant_use", runtime.name, problems.joined(separator: " ")))
@@ -88,6 +89,12 @@ public struct PrefixService {
 
     // MARK: Prefix lifecycle
 
+    private func validateFEXTarget(_ target: String?, for runtime: WineRuntime) throws {
+        if runtime.id == RuntimeStore.fexRunnerID, !runtime.isRunner || target != RuntimeStore.fexTarget {
+            throw FineWineError(tr("runner.fex.targets_err") + ": " + RuntimeStore.fexTarget)
+        }
+    }
+
     /// Creates a prefix, has Wine set it up, and applies its settings. If Wine fails, the
     /// half-made prefix is removed so the name can be used again.
     public func createPrefix(name: String, runtime: WineRuntime, profile: SettingsProfile? = nil,
@@ -95,9 +102,16 @@ public struct PrefixService {
                              appearance: MacAppearance? = nil,
                              runnerTarget: String? = nil,
                              progress: (@Sendable (String) -> Void)? = nil) throws -> Prefix {
+        try validateFEXTarget(runnerTarget, for: runtime)
         let problems = runtime.problems()
         guard problems.isEmpty else {
             throw FineWineError(tr("error.runtime_cant_use", runtime.name, problems.joined(separator: " ")))
+        }
+        if runtime.kind == .bundled, runtime.id == RuntimeStore.fexRunnerID {
+            let targets = try runnerTargets(for: runtime)
+            guard targets.count == 1, targets[0].id == RuntimeStore.fexTarget, targets[0].isAvailable else {
+                throw FineWineError(tr("runner.fex.targets_err") + ": " + RuntimeStore.fexTarget)
+            }
         }
         var prefix = try prefixes.create(name: name, runtimeID: runtime.id, profile: profile, place: place)
         // A prefix on a runner is only FineWine's folder: its programs run in the target, which
