@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Offline Darwin arm64 watch regressions and optional paired benchmark for kernel/0002 and 0005.
+"""Offline Darwin arm64 watch regressions and optional paired benchmark for shared mappings.
 
 python3 -IB tests/runtime/mm-watch.py --pairs 15
 Uses the pinned Git object (never the checkout's files) and two independent
@@ -22,7 +22,9 @@ ROOT = Path(__file__).resolve().parents[2]
 LOCAL = ROOT / 'build/fex-darwin'
 PIN = '44a589cadcc783cbbeb66e929f9bbbad3ad3adf0'
 PATCHES = [ROOT / 'patches/fex-darwin/kernel' / name for name in (
-    '0002-index-shared-watch-spans.patch', '0005-watch-write-order.patch')]
+    '0002-index-shared-watch-spans.patch', '0004-invalidate-shared-remap-growth.patch',
+    '0005-watch-write-order.patch', '0006-publish-protected-watches.patch',
+    '0007-inherit-shared-remap-watches.patch', '0009-rollback-unprotected-aliases.patch')]
 SOURCE = Path(__file__).with_suffix('.c').resolve()
 CASES = ('watch', 'shpart', 'vma', 'guard', 'map', 'shm', 'file', 'fork', 'window')
 
@@ -43,7 +45,7 @@ def build(folder, archive, patched, cases):
     if patched:
         run(folder, '/usr/bin/git', 'init', '-q', '--template=')
         for patch in PATCHES:
-            run(folder, '/usr/bin/git', 'apply', '--whitespace=error', '-p1', patch)
+            run(folder, '/usr/bin/git', 'apply', '--whitespace=error', '--include=lkd/**', '-p1', patch)
     run(folder, 'cmake', '-G', 'Ninja', '-S', 'lkd', '-B', 'build', '-DCMAKE_BUILD_TYPE=Release',
         '-DCMAKE_OSX_ARCHITECTURES=arm64', '-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0',
         '-DCMAKE_C_COMPILER=/usr/bin/clang', log='configure.log')
@@ -60,10 +62,11 @@ def build(folder, archive, patched, cases):
         checks.append(case + ': ' + run(folder, f'./build/tests/test_mm_{case}', log=case + '.log').splitlines()[-1])
     if patched:
         checks.append(run(folder, './mm-watch', '--order', log='order.log').strip())
-        # Fail placement growth only in vma.c. The ordinary A/B libraries remain untouched.
+        # Interpose allocation and host protection only in the fault-test archive.
         run(folder, *cc, '-Drealloc=mm_watch_realloc', '-c', 'lkd/src/mm/vma.c', '-o', 'vma.c.o')
+        run(folder, *cc, '-Dmm_host_protect=mm_watch_protect', '-c', 'lkd/src/mm/watch.c', '-o', 'watch.c.o')
         shutil.copyfile(folder / library, folder / 'fault.a')
-        run(folder, '/usr/bin/ar', '-r', 'fault.a', 'vma.c.o')
+        run(folder, '/usr/bin/ar', '-r', 'fault.a', 'vma.c.o', 'watch.c.o')
         run(folder, *cc, '-DMM_WATCH_FAULTS', SOURCE, support, '-Wl,-force_load,fault.a', '-o', 'fault-test')
         checks.append(run(folder, './fault-test', log='fault.log').strip())
     (folder / 'checks.log').write_text('\n'.join(checks) + '\n')

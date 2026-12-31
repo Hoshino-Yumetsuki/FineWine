@@ -1,0 +1,274 @@
+mm: roll back an alias that cannot inherit existing code watches
+
+A store through a new shared view can change translated code without a
+fault if the view gains write access before it inherits existing watches.
+Map new pages without write access and hold the watch lock while copying
+permissions from a moved view and applying the watches.
+
+If watch setup or the final protection change fails, unmap the new mmap
+or mremap destination before it can merge. For in-place growth, restore
+the old end and clean up the added pages without allocating a VMA.
+
+Test: tests/runtime/mm-watch.py
+
+Generated-by: LLM
+
+diff --git a/lkd/src/mm/mm_priv.h b/lkd/src/mm/mm_priv.h
+--- a/lkd/src/mm/mm_priv.h
++++ b/lkd/src/mm/mm_priv.h
+@@ -309,6 +309,7 @@
+     const char *label; uint8_t lkind;
+     int fixed, noreplace;
+ };
++int mm_insert_mapping(lkd_mm *mm, mm_vma *v, struct mm_inval *iv); /* consumes v, including on error */
+ int64_t mm_map_locked(lkd_mm *mm, struct mm_mapreq *rq, struct mm_inval *iv);
+ int mm_unmap_locked(lkd_mm *mm, uint64_t start, uint64_t end, struct mm_inval *iv);
+ int mm_protect_locked(lkd_mm *mm, uint64_t start, uint64_t end, uint32_t prot, struct mm_inval *iv);
+@@ -352,7 +353,7 @@
+ /* Host pages of this process that map the same bytes of a shared object as host page p, p included (at
+  * most cap). VMA read lock taken inside. */
+ int mm_alias_pages(lkd_mm *mm, uint64_t p, uint64_t *out, int cap);
+-void mm_watch_alias_sync(lkd_mm *mm, uint64_t s, uint64_t e); /* new shared VMA: inherit the watch of its aliases */
++int mm_watch_alias_sync(lkd_mm *mm, uint64_t s, uint64_t e); /* on failure the new range must be removed */
+ int mm_unwatch_for_write(lkd_mm *mm, uint64_t gva, int need_vma_write, struct mm_inval *iv); /* iv NULL: invalidate now */
+ void mm_remote_stop(void);
+ int mm_remote_start(void);
+diff --git a/lkd/src/mm/mm.c b/lkd/src/mm/mm.c
+--- a/lkd/src/mm/mm.c
++++ b/lkd/src/mm/mm.c
+@@ -711,7 +711,8 @@
+ static int host_map_shared(const struct mm_mapreq *rq)
+ {
+     uint64_t p = HP_DOWN(rq->addr), len = HP_UP(rq->addr + rq->len) - p;
+-    int hp = mm_host_prot_of(rq->prot);
++    /* Do not expose a writer before inheriting the existing code watches. */
++    int hp = mm_host_prot_of(rq->prot) & ~PROT_WRITE;
+     void *want = mm_h(p), *r;
+     if (rq->bk->kind == MB_SHANON)
+         r = mmap(want, len, hp, MAP_SHARED | MAP_ANON | MAP_FIXED, -1, 0);
+@@ -723,6 +724,24 @@
+         return (int)e;
+     }
+     return 0;
++}
++
++/* mmap and the destination of mremap. Shared pages enter without new
++ * write access, under the watch lock. An error must undo the whole view
++ * before any merge: removing exactly this VMA needs no split/allocation. */
++int mm_insert_mapping(lkd_mm *mm, mm_vma *v, struct mm_inval *iv)
++{
++    uint64_t s = v->start, e = v->end;
++    mm_wlock_range(mm, s, e);
++    vt_insert(&mm->vt, v);
++    mm_wunlock_range(mm, s, e);
++    if (v->bk && v->bk->kind == MB_SYSV) mm_shm_attach_vma(v);
++    if (v->vflags & VF_LOCKED) mm->locked_bytes += e - s;
++    if (!(v->vflags & VF_HOSTSHARED)) return 0;
++    int r = mm_watch_alias_sync(mm, s, e);
++    if (!r) r = mm_host_refresh(mm, s, e);
++    if (r) mm_unmap_locked(mm, s, e, iv);
++    return r;
+ }
+ 
+ int64_t mm_map_locked(lkd_mm *mm, struct mm_mapreq *rq, struct mm_inval *iv)
+@@ -764,11 +783,11 @@
+     int r = mm_unmap_locked(mm, s, e, iv);
+     if (r) { mm_vma_free(nv); return r; }
+ 
++    mm_watch_lock();
+     if (hostshared) {
+         r = host_map_shared(rq);
+-        if (r) { mm_vma_free(nv); return r; }
++        if (r) { mm_watch_unlock(); mm_vma_free(nv); return r; }
+     } else {
+-        mm_watch_lock(); /* the pages written below must not lose PROT_WRITE meanwhile */
+         int direct = direct_ok(rq);
+         /* Interior host pages of the new range hold no other VMA (I1: fresh zero memory), so per-page work
+          * is limited to the pages with file data and the two boundary pages: a huge anonymous or
+@@ -820,22 +839,21 @@
+             return r;
+         }
+     }
+-    mm_wlock_range(mm, nv->start, nv->end);
+-    vt_insert(&mm->vt, nv);
+-    mm_wunlock_range(mm, nv->start, nv->end);
++    r = mm_insert_mapping(mm, nv, iv);
++    if (r) { mm_watch_unlock(); return r; }
+     mm->map_gen++;
+-    if (hostshared) mm_watch_alias_sync(mm, s, e);   /* another view of these bytes holds translated code */
+-    if (nv->bk && nv->bk->kind == MB_SYSV) mm_shm_attach_vma(nv);
+-    if (nv->vflags & VF_LOCKED) {
+-        mm->locked_bytes += e - s;
++    if (hostshared) mm_watch_unlock();
++    if (nv->vflags & VF_LOCKED) {
+         if (!(nv->vflags & VF_LOCKONFAULT) && (rq->prot & (LX_PROT_READ | LX_PROT_WRITE | LX_PROT_EXEC))) {
+-            mm_host_refresh(mm, s, e);
++            if (!hostshared) mm_host_refresh(mm, s, e);
+             mlock(mm_h(HP_DOWN(s)), HP_UP(e) - HP_DOWN(s)); /* populate and wire; MAP_LOCKED failures are not reported by Linux either */
+         }
+     }
+     mm_merge_around(mm, s, e);
+-    mm_host_refresh(mm, s, e);
+-    if (!hostshared) mm_watch_unlock();
++    if (!hostshared) {
++        mm_host_refresh(mm, s, e);
++        mm_watch_unlock();
++    }
+     if (rq->prot & LX_PROT_EXEC) mm_inval_add(iv, s, e);
+     return (int64_t)s;
+ }
+diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
+--- a/lkd/src/mm/watch.c
++++ b/lkd/src/mm/watch.c
+@@ -277,7 +277,7 @@
+ }
+ 
+ /* Watch lock held. */
+-static void alias_sync_page(lkd_mm *mm, uint64_t p)
++static int alias_sync_page(lkd_mm *mm, uint64_t p)
+ {
+     uint64_t al[MAX_ALIASES];
+     int n = mm_alias_pages(mm, p, al, MAX_ALIASES), any = 0;
+@@ -285,7 +285,7 @@
+         keep_watch(al[i]); /* a new view is inheriting this watch */
+         any = 1;
+     }
+-    if (any) watch_pages(mm, &p, 1);
++    return any ? watch_pages(mm, &p, 1) : 0;
+ }
+ 
+ #define MAX_VIEWS 32
+@@ -343,18 +343,18 @@
+  * VMAs and keep the page-by-page lookup. The old loop walked every VMA for every host page: a 4 GiB view
+  * cost 13.6 s in a process with 2,000 mappings (witness w32), with the watch lock held all along, which
+  * stalled every thread that translated code meanwhile. */
+-void mm_watch_alias_sync(lkd_mm *mm, uint64_t s, uint64_t e)
++int mm_watch_alias_sync(lkd_mm *mm, uint64_t s, uint64_t e)
+ {
+-    if (!wbits) return;
++    if (!wbits) return 0;
++    int rc = 0;
+     uint64_t is = HP_UP(s), ie = HP_DOWN(e);
+     mm_watch_lock();
+     if (is >= ie) {
+-        for (uint64_t p = HP_DOWN(s); p < HP_UP(e); p += mm_hps) alias_sync_page(mm, p);
+-        mm_watch_unlock();
+-        return;
++        for (uint64_t p = HP_DOWN(s); p < HP_UP(e) && !rc; p += mm_hps) rc = alias_sync_page(mm, p);
++        goto out;
+     }
+-    if (s < is) alias_sync_page(mm, HP_DOWN(s));
+-    if (ie < e) alias_sync_page(mm, ie);
++    if (s < is && (rc = alias_sync_page(mm, HP_DOWN(s)))) goto out;
++    if (ie < e && (rc = alias_sync_page(mm, ie))) goto out;
+     struct alias_span sh[MAX_VIEWS];
+     int n = 0, slow = 0;
+     mrw_rdlock(&mm->vlock);
+@@ -378,18 +378,20 @@
+     }
+     mrw_rdunlock(&mm->vlock);
+     if (slow) {
+-        for (uint64_t p = is; p < ie; p += mm_hps) alias_sync_page(mm, p);
++        for (uint64_t p = is; p < ie && !rc; p += mm_hps) rc = alias_sync_page(mm, p);
+     } else {
+         for (int i = 0; i < n; i++) {
+             uint64_t qe = sh[i].hi;
+             for (uint64_t q = mm_next_watched(sh[i].lo, qe); q < qe; q = mm_next_watched(q + mm_hps, qe)) {
+                 keep_watch(q);
+                 uint64_t p = q - sh[i].shift;
+-                watch_pages(mm, &p, 1);
++                if ((rc = watch_pages(mm, &p, 1))) goto out;
+             }
+         }
+     }
++out:
+     mm_watch_unlock();
++    return rc;
+ }
+ 
+ int lkd_mm_watch_code(uint64_t gva, uint64_t len)
+diff --git a/lkd/src/mm/remap.c b/lkd/src/mm/remap.c
+--- a/lkd/src/mm/remap.c
++++ b/lkd/src/mm/remap.c
+@@ -67,16 +67,26 @@
+         if (HP_UP(e) > HP_UP(s)) {
+             /* file: map the additional host pages of the file */
+             uint64_t hs = HP_UP(s), off = v->pgoff + v->bk->hbias + (hs - v->start);
+-            void *p = mmap(mm_h(hs), HP_UP(e) - hs, mm_host_prot_of(v->prot), MAP_SHARED | MAP_FIXED, v->bk->host_fd, (off_t)off);
++            void *p = mmap(mm_h(hs), HP_UP(e) - hs, mm_host_prot_of(v->prot) & ~PROT_WRITE,
++                           MAP_SHARED | MAP_FIXED, v->bk->host_fd, (off_t)off);
+             if (p == MAP_FAILED) { int64_t r = LKD_HOST_ERR(); mm_host_reset(hs, HP_UP(e) - hs); return (int)r; }
+         }
++        mm_watch_lock();
+         mm_wlock_range(mm, v->start, e);
+         vt_set_end(&mm->vt, v, e);
+         mm_wunlock_range(mm, v->start, e);
++        int r = mm_watch_alias_sync(mm, s, e);
++        if (!r) r = mm_host_refresh(mm, s, e);
++        if (r) {
++            /* Restore the old end directly: splitting can itself need memory. */
++            mm_wlock_range(mm, v->start, e);
++            vt_set_end(&mm->vt, v, s);
++            mm_wunlock_range(mm, v->start, e);
++            mm_host_cleanup(mm, s, e);
++        }
++        mm_watch_unlock();
++        if (r) return r;
+         if (v->vflags & VF_LOCKED) mm->locked_bytes += delta;
+-        /* The extension may expose a writable view of code in another mapping. */
+-        mm_watch_alias_sync(mm, s, e);
+-        mm_host_refresh(mm, s, e);
+         if (v->prot & LX_PROT_EXEC) mm_inval_add(iv, s, e);
+         return 0;
+     }
+@@ -161,11 +171,14 @@
+     if (nv->bk) nv->pgoff = v->pgoff + (addr - v->start);
+     int r;
+     if (hs) {
++        /* The moved prefix inherits the source host permissions. Serialize
++         * that snapshot with watch changes until the new view is armed. */
++        mm_watch_lock();
+         r = move_shared(addr, nw, old_len > new_len ? new_len : old_len);
+         if (!r && v->bk->kind == MB_FILE && HP_UP(nw + new_len) > HP_UP(nw + old_len)) {
+             uint64_t hsx = HP_UP(nw + old_len), off = nv->pgoff + v->bk->hbias + (hsx - nw);
+-            void *p = mmap(mm_h(hsx), HP_UP(nw + new_len) - hsx, mm_host_prot_of(v->prot), MAP_SHARED | MAP_FIXED,
+-                           v->bk->host_fd, (off_t)off);
++            void *p = mmap(mm_h(hsx), HP_UP(nw + new_len) - hsx, mm_host_prot_of(v->prot) & ~PROT_WRITE,
++                           MAP_SHARED | MAP_FIXED, v->bk->host_fd, (off_t)off);
+             if (p == MAP_FAILED) r = (int)LKD_HOST_ERR();
+         }
+     } else {
+@@ -182,19 +195,15 @@
+     if (r) {
+         mm_host_cleanup(mm, nw, nw + new_len); /* no VMA there: resets or zeroes the touched host pages */
+         mm_host_refresh(mm, addr, addr + old_len);
++        if (hs) mm_watch_unlock();
+         mm_vma_free(nv);
+         return r;
+     }
+-    mm_wlock_range(mm, nv->start, nv->end);
+-    vt_insert(&mm->vt, nv);
+-    mm_wunlock_range(mm, nv->start, nv->end);
+-    if (nv->bk && nv->bk->kind == MB_SYSV) mm_shm_attach_vma(nv);
+-    /* Like mmap, inherit watches after insertion and before refreshing host
+-     * protections. The moved prefix needs them too, not just the new tail. */
+-    if (hs) mm_watch_alias_sync(mm, nw, nw + new_len);
++    r = mm_insert_mapping(mm, nv, iv);
++    if (hs) mm_watch_unlock();
++    if (r) return r;
+     if (nv->vflags & VF_LOCKED) {
+-        mm->locked_bytes += new_len;
+-        mm_host_refresh(mm, nw, nw + new_len);
++        if (!hs) mm_host_refresh(mm, nw, nw + new_len);
+         mlock(mm_h(HP_DOWN(nw)), HP_UP(nw + new_len) - HP_DOWN(nw));
+     }
+     if (v->prot & LX_PROT_EXEC) {
+@@ -224,7 +233,7 @@
+         mm_unmap_locked(mm, addr, addr + old_len, iv);
+     }
+     mm_merge_around(mm, nw, nw + new_len);
+-    mm_host_refresh(mm, nw, nw + new_len);
++    if (!hs) mm_host_refresh(mm, nw, nw + new_len);
+     return (int64_t)nw;
+ }
+ 
