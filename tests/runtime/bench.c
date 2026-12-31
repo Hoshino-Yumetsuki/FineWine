@@ -5,8 +5,8 @@
  * reference), a Windows ARM64 program (Wine alone) and a Windows x64 program (Wine and FEX).
  * The CPU tests are the same code everywhere; the Windows-only ones time system calls and
  * synchronisation. Prints one line per test, in milliseconds; lower is better.
- * Windows also has opt-in sync-detail, wait-any, wait-any-timed and wait-all groups
- * with per-operation and CPU times.
+ * Windows also has opt-in sync-detail, wait-any, wait-any-timed, wait-all and
+ * data-reads [threads] groups with per-operation and CPU times.
  * Run by scripts/bench-finewine-runtime.sh. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -513,6 +513,138 @@ static void bench_sync_detail(void)
         sync_check(CloseHandle(mutexes[i]), "CloseHandle mutex");
 }
 
+/* Measure data-only operations with an idle guest thread population. */
+enum { DATA_THREADS = 256, DATA_WARMUP = 64, DATA_OPS = 2048, DATA_SIZE = 4096 };
+struct data_gate { HANDLE ready, stop; };
+
+THREAD_FN(data_worker)
+{
+    const struct data_gate *gate = arg;
+    /* One semaphore credit per worker, even when several arrive together. */
+    return SignalObjectAndWait(gate->ready, gate->stop, 30000, FALSE);
+}
+
+/* Share a timeout across the whole group, including groups larger than WaitAll allows. */
+static BOOL data_wait(HANDLE handle, ULONGLONG deadline)
+{
+    ULONGLONG now = GetTickCount64();
+    return WaitForSingleObject(handle, now < deadline ? (DWORD)(deadline - now) : 0) == WAIT_OBJECT_0;
+}
+
+static const char *data_views(HANDLE mapping, const BYTE *pattern)
+{
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        unsigned count = pass ? DATA_OPS : DATA_WARMUP;
+        struct sync_stamp start = sync_start();
+        for (unsigned i = 0; i < count; ++i) {
+            const BYTE *view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, DATA_SIZE);
+            if (!view) return "MapViewOfFile failed";
+            int mismatch = memcmp(view, pattern, DATA_SIZE);
+            if (!UnmapViewOfFile(view)) return "UnmapViewOfFile failed";
+            if (mismatch) return "incorrect MapViewOfFile contents";
+        }
+        if (pass) sync_report("MapViewOfFile/check/unmap (4 KiB)", start, count);
+    }
+    return NULL;
+}
+
+static const char *data_cases(HANDLE file)
+{
+    BYTE pattern[DATA_SIZE], buf[DATA_SIZE];
+    DWORD n;
+    for (unsigned i = 0; i < DATA_SIZE; ++i) pattern[i] = (BYTE)(i ^ (i >> 8));
+    if (!WriteFile(file, pattern, DATA_SIZE, &n, NULL) || n != DATA_SIZE)
+        return "could not write the 4 KiB test block";
+
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        unsigned count = pass ? DATA_OPS : DATA_WARMUP;
+        struct sync_stamp start = sync_start();
+        for (unsigned i = 0; i < count; ++i) {
+            buf[0] = 0xff; /* A stale buffer must not pass as another successful read. */
+            if (SetFilePointer(file, 0, NULL, FILE_BEGIN) != 0) return "SetFilePointer failed";
+            if (!ReadFile(file, buf, DATA_SIZE, &n, NULL)) return "ReadFile failed";
+            if (n != DATA_SIZE || memcmp(buf, pattern, DATA_SIZE)) return "incorrect ReadFile result";
+        }
+        if (pass) sync_report("seek + ReadFile + check (4 KiB)", start, count);
+
+        start = sync_start();
+        for (unsigned i = 0; i < count; ++i) {
+            BYTE *page = VirtualAlloc(NULL, DATA_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!page) return "VirtualAlloc failed";
+            *(volatile BYTE *)page = 1;
+            if (!VirtualFree(page, 0, MEM_RELEASE)) return "VirtualFree failed";
+        }
+        if (pass) sync_report("VirtualAlloc/touch/free (4 KiB)", start, count);
+    }
+
+    HANDLE mapping = CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!mapping) return "CreateFileMappingW failed";
+    const char *error = data_views(mapping, pattern);
+    if (!CloseHandle(mapping)) return "cannot close file mapping";
+    return error;
+}
+
+static int bench_data_reads(int argc, char **argv)
+{
+    const char *arg = argc > 2 ? argv[2] : "0", *error = NULL;
+    char *end;
+    unsigned long count = strtoul(arg, &end, 10);
+    HANDLE workers[DATA_THREADS], file;
+    struct data_gate gate;
+    unsigned started = 0;
+    WCHAR dir[MAX_PATH], path[MAX_PATH];
+    ULONGLONG deadline;
+    if (argc > 3 || *arg < '0' || *arg > '9' || *end || count > DATA_THREADS) {
+        fprintf(stderr, "usage: %s data-reads [threads (0-%u)]\n", argv[0], (unsigned)DATA_THREADS);
+        return EXIT_FAILURE;
+    }
+
+    /* A nonzero unique ID requests only a name. CREATE_NEW owns creation exclusively. */
+    DWORD len = GetTempPathW(ARRAYSIZE(dir), dir);
+    if (!len || len > MAX_PATH - 14 || !GetTempFileNameW(dir, L"fwd", GetCurrentProcessId() | 1, path)) {
+        fprintf(stderr, "data-reads: cannot get a temporary file name\n");
+        return EXIT_FAILURE;
+    }
+    file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        fprintf(stderr, "data-reads: CreateFileW failed (error %lu)\n", GetLastError());
+        return EXIT_FAILURE;
+    }
+
+    gate.ready = CreateSemaphoreW(NULL, 0, DATA_THREADS, NULL);
+    gate.stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!gate.ready || !gate.stop) { error = "cannot create worker gates"; goto done; }
+    for (; started < count; ++started) {
+        workers[started] = start_thread(data_worker, &gate);
+        if (!workers[started]) { error = "CreateThread failed"; goto done; }
+    }
+    deadline = GetTickCount64() + SYNC_TIMEOUT_MS;
+    for (unsigned i = 0; i < started; ++i) {
+        if (!data_wait(gate.ready, deadline)) { error = "workers did not become ready"; goto done; }
+    }
+    printf("data-reads: %u parked threads\n", started);
+    error = data_cases(file);
+
+done:
+    if (started && !SetEvent(gate.stop)) error = "cannot release workers";
+    if (!CloseHandle(file)) error = "cannot close temporary file";
+    deadline = GetTickCount64() + SYNC_TIMEOUT_MS;
+    for (unsigned i = 0; i < started; ++i) {
+        DWORD code;
+        if (!data_wait(workers[i], deadline)) {
+            /* Do not close the shared gates while a worker can still use them. */
+            fprintf(stderr, "data-reads: worker did not exit\n");
+            exit(EXIT_FAILURE);
+        }
+        if (!GetExitCodeThread(workers[i], &code) || code != WAIT_OBJECT_0) error = "worker wait failed";
+        if (!CloseHandle(workers[i])) error = "cannot close worker handle";
+    }
+    if (gate.stop && !CloseHandle(gate.stop)) error = "cannot close stop event";
+    if (gate.ready && !CloseHandle(gate.ready)) error = "cannot close ready semaphore";
+    if (error) fprintf(stderr, "data-reads: %s\n", error);
+    return error ? EXIT_FAILURE : EXIT_SUCCESS;
+}
+
 /* Calls into Windows: timers a game reads every frame, and calls that have to reach Wine's
  * Unix side or its server. */
 static void bench_system(void)
@@ -573,6 +705,7 @@ int main(int argc, char **argv)
     if (only && !strcmp(only, "wait-any")) bench_multi(FALSE, 0);
     if (only && !strcmp(only, "wait-any-timed")) bench_multi(FALSE, SYNC_TIMEOUT_MS);
     if (only && !strcmp(only, "wait-all")) bench_multi(TRUE, 0);
+    if (only && !strcmp(only, "data-reads")) return bench_data_reads(argc, argv);
 #endif
     return 0;
 }

@@ -353,6 +353,14 @@ Only point `FINEWINE_TEST_DRIVER_DIR` at trusted, self-built images. The test cr
 | `bench-finewine-runtime.sh` | Measures where the time goes: builds `tests/runtime/bench.c` (CPU, memory, atomics, Windows system calls and synchronisation) natively, for Rosetta, and as ARM64 and x64 Windows programs, plus the Direct3D 11 and 12 draw-call benchmarks, and prints one table. `WINEMSYNC=0` measures without MSync. Results and what was done about them are in [`docs/project-information/22-performance.md`](../docs/project-information/22-performance.md). | Working |
 | `bench-frames.sh` | A/B frame times, 1% lows, live shader hitches and anti-cheat-safe observation: runs `tests/runtime/bench-frames.c` (Direct3D 11, off-screen or real `--present` swap chain, optional mid-loop `--hitch` shaders and `--warm` cold-vs-warm cache pass) across two FineWine runtimes (`--baseline` / `--candidate`), two env configs (`--env-a` / `--env-b`), or CrossOver (`--crossover APP`), with `%` deltas and `--no-mem` for jitter-free 1% lows. `--observe PID [SECONDS]` samples a running process's memory footprint, swap/compressor growth, CPU % and Apple GPU utilization (`IOAccelerator` Device/Renderer/Tiler %) with an automatic bottleneck summary (safe with anti-cheats). | Working |
 
+`test-finewine-runtime.sh` checks that reads, frees and remaps invalidate
+translated code on two threads. It runs on x64 and 32-bit Windows when the
+matching FEX runtime and llvm-mingw compiler are available. To measure the
+cost of data-only operations, run the Windows build of `tests/runtime/bench.c`
+with `data-reads [threads]` (0–256 parked threads, default 0). Compare the same
+architecture and thread count across runtimes. These timings do not measure
+frame rate.
+
 ## Diagnostics and playing
 
 | Script | Purpose | Status |

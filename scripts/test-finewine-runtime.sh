@@ -22,6 +22,8 @@
 #      and preserves mixed pages, write tracking and shared views (tests/runtime/mem-reset-pages.c)
 #   4d. never runs x86 code in its old form after a program rewrote it without notice
 #      (tests/runtime/code-rewrite-silent.c)
+#   4d1. checks that reads, frees and remaps invalidate cached code on two threads
+#      on x64 and 32-bit Windows (tests/runtime/fex-data-reads.c)
 #   4e. with FINEWINE_TEST_VCRUNTIME140=/path/to/vcruntime140.dll, loads Wine's msvcp140 with
 #      Microsoft's local x64 vcruntime140 in a separate prefix (tests/runtime/mixed-vcruntime.sh)
 #   4f. catches and rethrows x64 Microsoft C++ exceptions, including FH4 frames with BBT flags
@@ -277,6 +279,27 @@ else
   echo "  - repeated MEM_RESET skipped: needs FEX and an x64 MinGW compiler"
 fi
 
+# Without inline instruction checks a stale translation cannot be hidden by
+# re-reading the original code. Keep each mode local to the Wine process.
+check_fex_data_reads() {
+  local arch="$1" cc="$2" target="$WORK/fex-data-reads-$1" smc log out st
+  if ! "$cc" -O2 -Wl,--nxcompat -o "$target.exe" "$REPO/tests/runtime/fex-data-reads.c" >"$target-build.log" 2>&1; then
+    fail "could not build tests/runtime/fex-data-reads.c for $arch"; tail -n 3 "$target-build.log"
+    return
+  fi
+  for smc in default none; do
+    log="$target-$smc.log"
+    out="$(if [ "$smc" = none ]; then export FEX_SMCCHECKS=none; else unset FEX_SMCCHECKS; fi
+           perl -e 'alarm 30; exec @ARGV or die $!' "$RT/bin/wine" "$target.exe" </dev/null 2>"$log" | tr -d '\r')"
+    st=$?
+    if [ "$st" = 0 ] && [ "$out" = "fex-data-reads: ok" ]; then
+      pass "$arch: reads, frees and remaps invalidate cached code on both threads ($smc SMC)"
+    else
+      fail "$arch: file and view invalidation ($smc SMC) exited $st: $out"; tail -n 5 "$log"
+    fi
+  done
+}
+
 # Other x64 programs translated by FEX need the llvm-mingw toolchain from scripts/build-fex.sh.
 if [ ! -f "$RT/lib/wine/aarch64-windows/xtajit64.dll.winestub" ]; then
   echo "  - x64 checks skipped: FEX is not installed in this runtime (scripts/build-fex.sh all)"
@@ -372,6 +395,7 @@ else
   else
     fail "could not build tests/runtime/code-remap.c"; tail -n 3 "$WORK/code-remap-build.log"
   fi
+  check_fex_data_reads x64 "$MINGW"
   # An instruction that begins in executable memory and runs into a page that is not must name
   # that page in its access violation, as Windows does: protectors decrypt the page it names.
   # FEX named the instruction's start when the decode stopped early, and Silver Palace faulted on
@@ -2171,6 +2195,7 @@ if [ ! -f "$RT/lib/wine/aarch64-windows/xtajit.dll" ] || [ ! -f "$RT/lib/wine/i3
 elif [ ! -x "$MINGW32" ]; then
   echo "  - 32-bit checks skipped: no llvm-mingw in build/ (scripts/build-fex.sh toolchain)"
 elif "$MINGW32" -O1 -o "$WORK/suite32.exe" "$REPO/tests/runtime/suite32.c" -luser32 -lgdi32 -ladvapi32 >"$WORK/suite32-build.log" 2>&1; then
+  check_fex_data_reads 32-bit "$MINGW32"
   if [ -f "$WINEPREFIX/drive_c/windows/syswow64/kernel32.dll" ]; then
     pass "a new prefix gets its 32-bit system folder ($(ls "$WINEPREFIX/drive_c/windows/syswow64" | wc -l | tr -d ' ') files)"
   else fail "a new prefix has no 32-bit system folder (syswow64)"; fi
