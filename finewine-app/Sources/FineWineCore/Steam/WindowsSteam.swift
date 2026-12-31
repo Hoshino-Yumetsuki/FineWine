@@ -1,6 +1,12 @@
 import Foundation
 import Darwin
 
+extension Program {
+    var windowsSteamAppID: String? {
+        isCommand ? nil : WindowsSteam.appID(windowsPath: windowsPath, arguments: arguments)
+    }
+}
+
 /// Games installed by the Windows client inside a prefix, not by the Mac Steam client.
 enum WindowsSteam {
     static func appID(windowsPath: String, arguments: [String]) -> String? {
