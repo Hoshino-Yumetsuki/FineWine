@@ -85,8 +85,25 @@ calling convention changes.
   detailed, nonactivation, fade, HUD placement, and no compact burst on hits.
 - The packaged AMD64 process, child, SCM, driver, window, CJK and D3D smoke
   probes passed. All seven D3D12 checks and the cross-process child-surface
-  readback/presentation test passed. The original launcher reached its update
-  page. This build has no same-version in-game performance result yet.
+  readback/presentation test passed. After the user updated the game, the
+  original launcher reached the in-game patch assembly screen. The Metal HUD
+  was visible on both surfaces. A 3024×1964 HUD sample read 33.49 FPS; this
+  is neither gameplay nor evidence that the game selected D3D12.
+
+During a 75-sample interval of patch assembly, system GPU utilization was at
+least 95% in 72 samples (median 99%). The translation count stayed at 11.
+Over the matching log interval, 43 batches of 60 presents had median batch
+means of 26.595 ms between frames, 23.911 ms waiting on fences and 2.217 ms
+in pacing. In 21 batches of 120 shown frames, WSD queue and acquire medians
+were 0.368 and 0.629 ms. This identifies where the pipeline was waiting, not
+which process used the GPU or how much frame time x64 translation cost.
+
+The same run logged a missing `SeQueryInformationToken` implementation in
+the driver host. Later, WSD received SIGTERM with a window still open and
+signalled the supervisor back. The resulting status 143 was a separate
+cleanup problem. Another launcher session showed a WebView access violation
+without the driver error. None of these observations establishes a single
+cause for all launcher or game errors.
 
 ### Performance evidence and limits
 
@@ -112,3 +129,32 @@ of the present queue. An extra RSS stress test also showed intermittent
 failures on the baseline. Native IME, file panels, tray and notifications,
 full pipeline archives, and the other partial items above remain distinct
 work. Reproduction commands are in the [runner guide](../scripts/fex-x64/README.md).
+
+## Checkpoint: shared token queries, 2026-12-31
+
+`e9e52ee` separates orderly WSD shutdown from a user force quit. `f74ff3f`
+adds runtime patch 0295 to both source series; the two replays produced the
+same `SeQueryInformationToken` implementation. The updated kernel compiled
+for i386, ARM64, ARM64EC and AMD64. Only the plain AMD64 kernel was linked
+and exercised in this test. The Darwin candidate used 141 shared and 16
+platform patches. This does not upgrade the bundled ARM 3.5.2 payload.
+
+The same [self-built driver](../tests/runtime/driver-token.h) from `4bb4330`
+ran in two fresh prefixes. The earlier runner aborted on the unimplemented
+export and the service reported 1053. On 0295 the driver checked fixed and
+variable records against Wine's own Zw query, independent allocation and
+freeing, the session DWORD, and failure statuses. The service stopped, the
+host exited with code 0 and the controller deleted the service. The work-item
+control, AMD64 smoke tests and all seven standalone D3D12 checks passed.
+These are compatibility tests, not validation of a third-party service.
+`TokenSource` still depends on the underlying Wine query. `TokenIntegrityLevel`
+returns `STATUS_NOT_SUPPORTED` rather than reporting a fixed high label.
+
+**Resume here:** the candidate runner has been staged, not bundled into a
+new app or deployed to the existing isolated game prefix. Keep the previous
+bundle and offline rollback copy. Package the isolated build first, verify
+its signature and kernel bytes, then use normal Wine bootstrap while the
+prefix is idle. Confirm the installed kernel matches before trying the
+original launcher. Record launcher page errors, driver-host errors, actual
+swapchain API and the login screen separately. Do not infer success from
+an unchecked DX11 option or from the absence of an error dialog.
