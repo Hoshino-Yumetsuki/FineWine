@@ -1,0 +1,150 @@
+riched20: use existing GDI font links for simple missing-glyph runs.
+
+A successful ScriptShape can still contain the default missing glyph.
+Use Uniscribe's character-output mode for simple 1:1 runs in that case,
+so existing GDI links apply at measurement and drawing time. Preserve
+complex shaping, caret clusters, RTL, surrogate pairs and explicit fonts.
+Respect the host's WS_EX_TRANSPARENT at creation and on style changes,
+including background erase, formatting margins and windowless notifications.
+
+Test: tests/runtime/fex-x64-richtext.c.
+
+Generated-by: LLM
+
+diff --git a/dlls/riched20/txthost.c b/dlls/riched20/txthost.c
+index 8ae8043..3221fb5 100644
+--- a/dlls/riched20/txthost.c
++++ b/dlls/riched20/txthost.c
+@@ -30,6 +30,7 @@
+ #include "rtf.h"
+
+ WINE_DEFAULT_DEBUG_CHANNEL(richedit);
++WINE_DECLARE_DEBUG_CHANNEL(richedit_style);
+
+ struct host
+ {
+@@ -402,7 +403,9 @@ COLORREF __thiscall ITextHostImpl_TxGetSysColor( ITextHost2 *iface, int index )
+ DEFINE_THISCALL_WRAPPER(ITextHostImpl_TxGetBackStyle,8)
+ HRESULT __thiscall ITextHostImpl_TxGetBackStyle( ITextHost2 *iface, TXTBACKSTYLE *style )
+ {
+-    *style = TXTBACK_OPAQUE;
++    struct host *host = impl_from_ITextHost( iface );
++    *style = (GetWindowLongW( host->window, GWL_EXSTYLE ) & WS_EX_TRANSPARENT) ? TXTBACK_TRANSPARENT : TXTBACK_OPAQUE;
++    TRACE_(richedit_style)( "window %p transparent %d\n", host->window, *style == TXTBACK_TRANSPARENT );
+     return S_OK;
+ }
+
+@@ -1163,12 +1166,22 @@ static LRESULT RichEditWndProc_common( HWND hwnd, UINT msg, WPARAM wparam,
+         else host->defer_release = 1;
+         return 0;
+
++    case WM_STYLECHANGED:
++        if ((INT)wparam == GWL_EXSTYLE)
++        {
++            const STYLESTRUCT *style = (const STYLESTRUCT *)lparam;
++            if ((style->styleOld ^ style->styleNew) & WS_EX_TRANSPARENT)
++                ITextServices_OnTxPropertyBitsChange( host->text_srv, TXTBIT_BACKSTYLECHANGE, 0 );
++        }
++        break;
++
+     case WM_ERASEBKGND:
+     {
+         HDC hdc = (HDC)wparam;
+         RECT rc;
+         HBRUSH brush;
+
++        if (GetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_TRANSPARENT) return 1;
+         if (GetUpdateRect( hwnd, &rc, TRUE ))
+         {
+             brush = CreateSolidBrush( ITextHost_TxGetSysColor( &host->ITextHost_iface, COLOR_WINDOW ) );
+@@ -1334,6 +1347,10 @@ static LRESULT RichEditWndProc_common( HWND hwnd, UINT msg, WPARAM wparam,
+         brush = CreateSolidBrush( ITextHost_TxGetSysColor( &host->ITextHost_iface, COLOR_WINDOW ) );
+         old_brush = SelectObject( hdc, brush );
+
++        /* Keep the formatting margins transparent too. */
++        if (GetWindowLongW( hwnd, GWL_EXSTYLE ) & WS_EX_TRANSPARENT)
++            IntersectRect( &update, &update, &client );
++
+         /* Erase area outside of the formatting rectangle */
+         if (update.top < client.top)
+         {
+@@ -1386,6 +1403,7 @@ static LRESULT RichEditWndProc_common( HWND hwnd, UINT msg, WPARAM wparam,
+         res = ITextHost_TxGetSysColor( &host->ITextHost_iface, COLOR_WINDOW );
+         host->use_back_colour = !wparam;
+         if (host->use_back_colour) host->back_colour = lparam;
++        TRACE_(richedit_style)( "window %p explicit background %u\n", hwnd, host->use_back_colour );
+         InvalidateRect( hwnd, NULL, TRUE );
+         break;
+
+diff --git a/dlls/riched20/txtsrv.c b/dlls/riched20/txtsrv.c
+index 5c63b3d..8cdd5e5 100644
+--- a/dlls/riched20/txtsrv.c
++++ b/dlls/riched20/txtsrv.c
+@@ -459,6 +459,17 @@ HRESULT __thiscall fnTextSrv_OnTxPropertyBitsChange( ITextServices *iface, DWORD
+         if (SUCCEEDED( hr )) repaint = TRUE;
+     }
+
++    if (mask & TXTBIT_BACKSTYLECHANGE)
++    {
++        TXTBACKSTYLE style;
++        if (ITextHost_TxGetBackStyle( services->editor->texthost, &style ) == S_OK &&
++            services->editor->back_style != style)
++        {
++            services->editor->back_style = style;
++            ITextHost_TxInvalidateRect( services->editor->texthost, NULL, TRUE );
++        }
++    }
++
+     if (mask & TXTBIT_USEPASSWORD)
+     {
+         if (bits & TXTBIT_USEPASSWORD) ITextHost_TxGetPasswordChar( services->editor->texthost, &services->editor->password_char );
+diff --git a/dlls/riched20/wrap.c b/dlls/riched20/wrap.c
+index a4d638a..8d1db6f 100644
+--- a/dlls/riched20/wrap.c
++++ b/dlls/riched20/wrap.c
+@@ -61,6 +61,33 @@ static BOOL get_run_glyph_buffers( ME_Run *run )
+     return TRUE;
+ }
+
++/* ScriptShape may succeed with the primary face's missing glyph. For a
++ * simple LTR run use the same character-output mode as Uniscribe SSA_LINK,
++ * so both placement and drawing can use GDI's existing linked fonts. Do not
++ * replace a shaped cluster, a surrogate pair or a bidirectional run. */
++static BOOL needs_font_link( HDC dc, ME_Run *run )
++{
++    const SCRIPT_PROPERTIES **props;
++    SCRIPT_FONTPROPERTIES font = { .cBytes = sizeof(font) };
++    const WCHAR *text = get_text( run, 0 );
++    int count, i;
++    BOOL missing = FALSE;
++
++    if (run->script_analysis.fRTL || run->script_analysis.fNoGlyphIndex || run->len != run->num_glyphs ||
++        (run->nFlags & MERF_NOTEXT)) return FALSE;
++    if (FAILED( ScriptGetProperties( &props, &count ) ) || run->script_analysis.eScript >= count ||
++        props[run->script_analysis.eScript]->fComplex || props[run->script_analysis.eScript]->fControl)
++        return FALSE;
++    if (FAILED( ScriptGetFontProperties( dc, &run->style->script_cache, &font ) )) return FALSE;
++    for (i = 0; i < run->len; ++i)
++    {
++        if (run->clusters[i] != i || run->vis_attrs[i].fDiacritic || run->vis_attrs[i].fZeroWidth ||
++            IS_HIGH_SURROGATE( text[i] ) || IS_LOW_SURROGATE( text[i] )) return FALSE;
++        if (run->glyphs[i] == font.wgDefault) missing = TRUE;
++    }
++    return missing;
++}
++
+ static HRESULT shape_run( ME_Context *c, ME_Run *run )
+ {
+     HRESULT hr;
+@@ -85,6 +112,11 @@ static HRESULT shape_run( ME_Context *c, ME_Run *run )
+     {
+         hr = ScriptShape( c->hDC, &run->style->script_cache, get_text( run, 0 ), run->len, run->max_glyphs,
+                           &run->script_analysis, run->glyphs, run->clusters, run->vis_attrs, &run->num_glyphs );
++        if (hr == S_OK && needs_font_link( c->hDC, run ))
++        {
++            run->script_analysis.fNoGlyphIndex = TRUE;
++            continue;
++        }
+         if (hr != E_OUTOFMEMORY) break;
+         if (run->max_glyphs > 10 * run->len) break; /* something has clearly gone wrong */
+         run->max_glyphs *= 2;

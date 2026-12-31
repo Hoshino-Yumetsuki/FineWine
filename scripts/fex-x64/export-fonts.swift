@@ -10,8 +10,8 @@ enum ExportFonts {
 
     static func main() {
         guard CommandLine.arguments.count == 2 else { fail("expected an output .reg path") }
-        // This Wine doesn't have FineWine's wine.inf patch 0029. Export the English
-        // names as well as the localized names normally written by the app.
+        // Reuse the same ordered CJK candidates as 0029 and the app. Include
+        // both sets of aliases for existing prefixes as well as new ones.
         let key = CJKFonts.replacementsKey
         var edits = CJKFonts.registryEdits()
         let replacements = CJKFonts.replacements

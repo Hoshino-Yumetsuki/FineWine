@@ -170,8 +170,12 @@ cross-prefix interference; it is **not** a security sandbox for untrusted code.
   surface uses the Wine root's generation and the sender's buffers. One overlay
   per root is supported. A successful Present is not proof that a frame was shown.
 - The same `CJKFonts.swift` and `RegistryFile` that FineWine uses generate
-  aliases. Only public system fonts are linked from a read-only binding. The
-  tests check glyph coverage, not locale-perfect glyph selection. Initial and
+  aliases. Only public system fonts are linked from a read-only binding. This
+  implements 0193's file-loader contract on the Linux ABI, where CoreText is
+  unavailable. RichEdit (0285) reuses the GDI links from 0029 when a simple
+  run would otherwise paint missing glyphs. It also honors the text host’s
+  transparent background. No launcher text or fixed fallback face is matched.
+  Tests check glyph coverage, not locale-perfect glyph selection. Initial and
   updated Wine setup excludes Mono/Gecko downloads only for the bootstrap;
   ordinary .NET apps retain Wine's `mscoree`.
 - `ntoskrnl.exe` uses the same guarded mutex implementation (0218), not a
@@ -188,6 +192,7 @@ done
 python3 -IB tests/runtime/fex-x64-smoke.py "$RT"
 python3 -IB tests/runtime/fex-x64-cross.py "$RT"
 python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/shared"
+python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/text" --only-text
 # With --build-dxmt and an available output device (silent WASAPI data):
 python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/bridges" --only-bridges
 # On a --d3d12 build, in addition to smoke's two visible swap chains:

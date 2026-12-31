@@ -34,7 +34,7 @@ PORTABLE = {
     'loader, files and processes': '0006 0013 0123 0127 0141 0163 0164 0166 0234 0240 0268',
     'heap, synchronization and timers': '0016 0053 0058 0062 0161 0174 0179 0185 0222 0236',
     'network and credentials': '0021 0063 0064 0075 0119',
-    'text, controls and applications': '0015 0029 0065 0066 0122 0129 0162 0191 0223',
+    'text, controls and applications': '0015 0029 0065 0066 0122 0129 0162 0191 0223 0285',
     'graphics, audio and media': '0067 0068 0073 0074 0078 0079 0082 0083 0090 0121 0124 0274',
     'device and service interfaces': '0069 0241 0256',
     'diagnostics': '0093 0251 0275 0276',

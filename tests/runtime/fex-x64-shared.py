@@ -45,6 +45,15 @@ PROBES = {
 }
 
 
+# Render actual glyphs, not only the requested face or the primary font's cmap.
+TEXT = {
+    'richedit-utf8': PROBES['richedit-utf8'],
+    'fex-x64-richtext': (('-lgdi32', '-luser32'), rb'failures=0'),
+    'fex-x64-font-fallback': (('-lgdi32', '-ldwrite', '-luuid'), rb'ok \(suspect rows=0\)'),
+    'fex-x64-gdiplus': (('-lgdiplus',), rb'tested=[1-9]\d* unavailable=\d+ default-suspect=0 errors=0 exit=0'),
+}
+
+
 # Extra native bridge checks are explicit, since RGB32 requires the shared
 # DXMT build and WASAPI needs an available default render endpoint.
 BRIDGES = {
@@ -145,11 +154,14 @@ def main():
     group.add_argument('--bridges', action='store_true', help='also exercise network, WASAPI, DXMT RGB32, D3D11 layouts and fences')
     group.add_argument('--only-d3d12', action='store_true',
                        help='only D3D12 levels, SM6.0 draw/compute, indirect commands, timestamps and guards')
+    group.add_argument('--only-text', action='store_true', help='check GDI, GDI+, DirectWrite and RichEdit fallback')
     group.add_argument('--only-bridges', action='store_true', help='exercise only the platform probes')
     args = parser.parse_args()
     probes = BRIDGES if args.only_bridges else ({**PROBES, **BRIDGES} if args.bridges else PROBES)
     if args.only_d3d12:
         probes = D3D12
+    if args.only_text:
+        probes = TEXT
     root = args.root.resolve(strict=True)
     if not (root / 'runner.py').is_file():
         parser.error('missing runner.py')
