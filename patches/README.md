@@ -1725,6 +1725,11 @@ input-method ones:
   reports bounded spelling classes and the delegated open result without
   names or handle values. `FINEWINE_DEVICE_OPEN=1` now distinguishes `claim`
   from `handoff`. No new protocol. [Trace verification](../scripts/README.md#driver-io-traces).
+- `0296-winemac-limit-opaque-surface-copies-to-pending-damage.patch`: for an
+  opaque window, convert the current and previous repaint from the latest
+  bitmap. This keeps both alternating IOSurfaces up to date without copying
+  an entire window for a small edit. Startup, masks and per-pixel alpha still
+  use full copies. `tests/winemac/run-surface-damage.sh` checks both buffers.
 
 Dropped in the move to Wine 12.0-rc1 because upstream has them (doc 54): `0104` (msi: x64 custom
 actions in an x64/ARM64EC custom action server on ARM64; upstream a1e2ee08) and `0125` (win32u:

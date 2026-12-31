@@ -1,0 +1,122 @@
+winemac: update the damaged part of an opaque window surface
+
+A small GDI update, such as a browser animation, converted the entire DIB on
+every flush. The back buffer is two frames old. Convert the last two updates
+from the current bitmap, merging overlapping rectangles but not the empty
+space between distant paints. Preserve the original row strides and pass only
+this frame's dirty rectangle to the view.
+
+Start with two full conversions, and keep the full path for per-pixel alpha,
+shape masks and transitions out of them. No change to Metal presentation.
+
+Test: tests/winemac/run-surface-damage.sh compares every pixel after each
+buffer swap, including transitions to and from masked and alpha windows.
+
+Generated-by: LLM
+
+diff --git a/dlls/winemac.drv/surface.c b/dlls/winemac.drv/surface.c
+--- a/dlls/winemac.drv/surface.c
++++ b/dlls/winemac.drv/surface.c
+@@ -48,6 +48,7 @@
+     IOSurfaceRef            front_buffer;
+     IOSurfaceRef            back_buffer;
+     vImage_Buffer           shape_mask;
++    RECT                    last_dirty;
+ };
+ 
+ static struct macdrv_window_surface *get_mac_surface(struct window_surface *surface);
+@@ -115,17 +116,22 @@
+     }
+ }
+ 
+-/***********************************************************************
+- *              macdrv_surface_flush
+- */
+-static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
+-                                 const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
+-                                 const BITMAPINFO *shape_info, const void *shape_bits)
++static void copy_opaque_rect(vImage_Buffer src, vImage_Buffer dst, const RECT *rect)
+ {
+-    struct macdrv_window_surface *surface = get_mac_surface(window_surface);
++    src.data = (BYTE *)src.data + rect->top * src.rowBytes + rect->left * sizeof(DWORD);
++    dst.data = (BYTE *)dst.data + rect->top * dst.rowBytes + rect->left * sizeof(DWORD);
++    src.width = dst.width = rect->right - rect->left;
++    src.height = dst.height = rect->bottom - rect->top;
++    vImageOverwriteChannelsWithScalar_ARGB8888(255, &src, &dst, 0x1, kvImageNoFlags);
++}
++
++static void update_io_surface(struct macdrv_window_surface *surface, const RECT *dirty,
++                              const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
++                              const BITMAPINFO *shape_info, const void *shape_bits)
++{
++    struct window_surface *window_surface = &surface->header;
+     IOSurfaceRef io_surface = surface->back_buffer;
+     bool use_alpha = !!window_surface->alpha_mask;
+-    struct macdrv_win_data *data;
+     vImage_Buffer src = {
+         .data = (void *)color_bits,
+         .height = IOSurfaceGetHeight(io_surface),
+@@ -138,6 +144,7 @@
+         .width = src.width,
+         .rowBytes = IOSurfaceGetBytesPerRow(io_surface),
+     };
++    RECT next_dirty = {0};
+ 
+     if (shape_changed && shape_bits) update_shape(&surface->shape_mask, shape_info, shape_bits);
+ 
+@@ -158,7 +165,28 @@
+     }
+     else if (!shape_bits)
+     {
+-        vImageOverwriteChannelsWithScalar_ARGB8888(255, &src, &dst, 0x1, kvImageNoFlags);
++        const RECT *last = &surface->last_dirty;
++        RECT area = {0, 0, src.width, src.height}, overlap;
++
++        /* This buffer was displayed two flushes ago. Read both updates from
++         * the current DIB, but do not convert the gap between distant paints.
++         * Empty history means startup or a non-opaque predecessor. Paint
++         * in full and pass the full rectangle on to the other buffer. */
++        if (!shape_changed && last->right)
++        {
++            next_dirty = area = *dirty;
++            if (!intersect_rect(&overlap, last, dirty))
++                copy_opaque_rect(src, dst, last);
++            else
++            {
++                area.left = min(last->left, dirty->left);
++                area.top = min(last->top, dirty->top);
++                area.right = max(last->right, dirty->right);
++                area.bottom = max(last->bottom, dirty->bottom);
++            }
++        }
++        else next_dirty = area;
++        copy_opaque_rect(src, dst, &area);
+     }
+     else
+     {
+@@ -167,10 +195,24 @@
+     }
+     IOSurfaceUnlock(io_surface, 0, NULL);
+ 
++    surface->last_dirty = next_dirty;
+     surface->back_buffer = surface->front_buffer;
+     surface->front_buffer = io_surface;
+-    macdrv_window_set_io_surface(surface->window, io_surface, cgrect_from_rect(*rect), cgrect_from_rect(*dirty));
++}
+ 
++/***********************************************************************
++ *              macdrv_surface_flush
++ */
++static BOOL macdrv_surface_flush(struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
++                                 const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
++                                 const BITMAPINFO *shape_info, const void *shape_bits)
++{
++    struct macdrv_window_surface *surface = get_mac_surface(window_surface);
++    struct macdrv_win_data *data;
++
++    update_io_surface(surface, dirty, color_info, color_bits, shape_changed, shape_info, shape_bits);
++    macdrv_window_set_io_surface(surface->window, surface->front_buffer, cgrect_from_rect(*rect), cgrect_from_rect(*dirty));
++
+     if (shape_changed) macdrv_window_shape_changed(surface->window, !!shape_bits);
+ 
+     /* The window may have been previously drawn with client_surface, for example, when the window
