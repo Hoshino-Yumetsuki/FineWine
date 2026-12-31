@@ -1,0 +1,80 @@
+kk: Expose the host mapping and byte layout of descriptor sets.
+
+The CPU mapping used by descriptor writes already lives as long as the
+set. Expose it via VK_VALVE_descriptor_set_host_mapping. Let clients
+query the actual stride, including mutable descriptors; do not advertise
+a copy width for immutable samplers or dynamic buffers.
+
+Test: tests/runtime/d3d12-descriptor-copy.c with vkd3d-proton 0018.
+
+Generated-by: LLM
+
+diff --git a/src/kosmickrisp/vulkan/kk_physical_device.c b/src/kosmickrisp/vulkan/kk_physical_device.c
+--- a/src/kosmickrisp/vulkan/kk_physical_device.c
++++ b/src/kosmickrisp/vulkan/kk_physical_device.c
+@@ -229,6 +229,8 @@
+ 
+       .AMD_shader_image_load_store_lod = true,
+       .AMD_buffer_marker = true,
++
++      .VALVE_descriptor_set_host_mapping = true,
+    };
+ }
+ 
+@@ -382,6 +384,9 @@
+       /* VK_EXT_mutable_descriptor_type */
+       .mutableDescriptorType = true,
+ 
++      /* VK_VALVE_descriptor_set_host_mapping */
++      .descriptorSetHostMapping = true,
++
+       /* VK_KHR_maintenance7 */
+       .maintenance7 = true,
+ 
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set.c b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set.c
+@@ -282,6 +282,14 @@
+ {
+    assert(set->layout->binding[binding].stride == 1);
+    write_desc(set, binding, offset, info->pData, info->dataSize);
++}
++
++VKAPI_ATTR void VKAPI_CALL
++kk_GetDescriptorSetHostMappingVALVE(VkDevice device, VkDescriptorSet descriptorSet,
++                                    void **ppData)
++{
++   VK_FROM_HANDLE(kk_descriptor_set, set, descriptorSet);
++   *ppData = set->mapped_ptr;
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
+diff --git a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+--- a/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
++++ b/src/kosmickrisp/vulkan/kk_descriptor_set_layout.c
+@@ -356,6 +356,25 @@
+ }
+ 
+ VKAPI_ATTR void VKAPI_CALL
++kk_GetDescriptorSetLayoutHostMappingInfoVALVE(
++   VkDevice device, const VkDescriptorSetBindingReferenceVALVE *pBindingReference,
++   VkDescriptorSetLayoutHostMappingInfoVALVE *pHostMapping)
++{
++   VK_FROM_HANDLE(kk_descriptor_set_layout, layout,
++                  pBindingReference->descriptorSetLayout);
++   const uint32_t b = pBindingReference->binding;
++
++   pHostMapping->descriptorOffset = 0;
++   pHostMapping->descriptorSize = 0;
++   if (b >= layout->binding_count || layout->binding[b].immutable_samplers)
++      return;
++
++   /* Dynamic buffers live outside the mapped storage and have zero stride. */
++   pHostMapping->descriptorOffset = layout->binding[b].offset;
++   pHostMapping->descriptorSize = layout->binding[b].stride;
++}
++
++VKAPI_ATTR void VKAPI_CALL
+ kk_GetDescriptorSetLayoutSupport(
+    VkDevice device, const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
+    VkDescriptorSetLayoutSupport *pSupport)

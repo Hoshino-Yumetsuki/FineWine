@@ -80,7 +80,7 @@ other projects named above. As derivative works, the Wine patches (`x64/stage1-m
 | `gldirect` | MIT (Siliconium's patch) | Siliconium |
 | `mtld3d` | Zlib, like mtld3d | FineWine's own |
 | `kosmickrisp` | MIT, like Mesa | 0001-0003, 0006-0016, 0022-0023 from Mach9 (github.com/athei/mesa); the rest FineWine's own |
-| `vkd3d-proton` | LGPL-2.1-or-later, like vkd3d-proton | 0001-0008 from Mach9 (github.com/athei/vkd3d-proton, Alexander Theißen); 0009-0017 FineWine's own |
+| `vkd3d-proton` | LGPL-2.1-or-later, like vkd3d-proton | 0001-0008 from Mach9 (github.com/athei/vkd3d-proton, Alexander Theißen); 0009-0018 FineWine's own |
 
 This directory does not contain Wine or any other upstream project itself — only diffs to be
 applied to source trees you fetch separately (the build scripts do that).
@@ -2324,6 +2324,7 @@ user's decision). See [37-kosmickrisp-and-vkd3d-proton.md](../docs/project-infor
 | `0086` | share large Metal libraries across concurrent and repeated requests | FineWine |
 | `0087` | keep colliding stages and overlap two cold graphics libraries | FineWine |
 | `0088` | bound live UMA budget headroom and release the host port after each query | FineWine |
+| `0089` | expose the host mapping and byte layout of descriptor sets | FineWine |
 
 - `0001-kk-transform-feedback.patch`: VK_EXT_transform_feedback, which vkd3d-proton will not
   create a device without ("Lacking support for transform feedback") and Direct3D stream
@@ -3031,6 +3032,10 @@ Each patch says how it was checked; all four are FineWine's own.
   DXMT's DXGI budget is separate. `tests/kosmickrisp/memory-budget.c` checks allocation, free and port
   references. Run `sh tests/kosmickrisp/memory-headroom.sh <patched-mesa>` to check
   the arithmetic without putting the machine under pressure.
+- `0089`: `VK_VALVE_descriptor_set_host_mapping` exposes the pool's existing CPU
+  mapping for the set's lifetime. Return the layout's stride and offset for each
+  copyable binding, not a hardcoded Metal descriptor size. An immutable sampler
+  or a dynamic buffer cannot be copied this way.
 
 ## `vkd3d-proton/` — Direct3D 12 on KosmicKrisp
 
@@ -3041,7 +3046,7 @@ KosmicKrisp: `d3d12.dll` and `d3d12core.dll` in the runtime's `lib/vkd3d-proton`
 that folder comes first on `WINEDLLPATH`. Wine's DXGI presents its swap chains (runtime patch
 0096). Patches 0001 to 0008 are the eight commits of Mach9's vkd3d-proton
 (github.com/athei/vkd3d-proton, branch `macos-patched`, by Alexander Theißen; LGPL 2.1 or
-later, as vkd3d-proton), applied with no change to the code; 0009 to 0017 are FineWine's.
+later, as vkd3d-proton), applied with no change to the code; 0009 to 0018 are FineWine's.
 
 | Patch | What it does | Origin |
 |---|---|---|
@@ -3062,6 +3067,7 @@ later, as vkd3d-proton), applied with no change to the code; 0009 to 0017 are Fi
 | `0015` | align heaps on Metal drivers to 64 KiB | FineWine |
 | `0016` | preserve Unicode cache paths and executable names | FineWine |
 | `0017` | distinguish slow graphics PSO creation from variants needed at draw time | FineWine |
+| `0018` | copy descriptors directly when both KosmicKrisp heap layouts match | FineWine |
 
 - `0001-vkd3d-null-descriptors-are-written-with-a-type-each-mutable-set-can-hold.patch`: a
   null descriptor was written with the type asked for into every bindless set, also into sets
@@ -3151,6 +3157,12 @@ later, as vkd3d-proton), applied with no change to the code; 0009 to 0017 are Fi
   sampling interval and rounding; discard comparisons across sleep or where
   multiple calls fit. `python3 -I tests/vkd3d-proton/pipeline-provenance.py
   <patched-vkd3d-proton>` checks the wrappers with a fake clock and Vulkan call.
+- `0018`: use the existing copy templates if KosmicKrisp `0089` reports the
+  same nonzero stride and offset for both layouts and both heaps are mapped.
+  Otherwise use Vulkan copies. Compare `tests/runtime/bench-d3d12.c` in
+  `descriptors` mode with and without
+  `VKD3D_DISABLE_EXTENSIONS=VK_VALVE_descriptor_set_host_mapping`. Run
+  `tests/runtime/d3d12-descriptor-copy.c` in both modes for GPU readback.
 
 ## `spike-32bit/` — not applied
 
