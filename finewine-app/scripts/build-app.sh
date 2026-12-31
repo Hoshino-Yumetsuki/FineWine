@@ -24,7 +24,9 @@
 #                 never reuse it. Unset keeps the usual finewine-app/build/FineWine.app.
 #   FEX_RUNTIME_DIR  optional trusted local FEX build, alongside the ARM64 runtime.
 #                 Requires FINEWINE_BUILD_OUT, channel dev, ad-hoc signing and no notarization.
-#                 Uses a separate DualDev identity without URL or document handlers.
+#   FINEWINE_ISOLATED_DEVELOPMENT  only with FEX_RUNTIME_DIR: 1 (default) builds DualDev
+#                 without handlers. Explicit 0 uses FineWine's normal identity, handlers
+#                 and data directories. It still requires a new, local dev output.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"          # finewine-app/
@@ -40,6 +42,7 @@ FINEWINE_BUILD_DATE="${FINEWINE_BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 CODESIGN_ID="${CODESIGN_ID:--}"
 RUNTIME_DIR="${RUNTIME_DIR:-${HERE%/*}/build/finewine-runtime}"
 FEX_RUNTIME_DIR="${FEX_RUNTIME_DIR:-}"
+ISOLATED_DEVELOPMENT=0
 OUT="${FINEWINE_BUILD_OUT-$HERE/build}"
 APP="$OUT/$APP_NAME.app"
 
@@ -56,7 +59,11 @@ if [[ -n "$FEX_RUNTIME_DIR" ]]; then
   [[ "$FEX_RUNTIME_DIR" = /* ]] || FEX_RUNTIME_DIR="$PWD/$FEX_RUNTIME_DIR"
   [[ "$RUNTIME_DIR" = /* ]] || RUNTIME_DIR="$PWD/$RUNTIME_DIR"
   BUNDLE_RUNTIME=required
-  BUNDLE_ID="io.github.stoicswe.FineWine.DualDev"
+  case "${FINEWINE_ISOLATED_DEVELOPMENT:-1}" in
+    1) ISOLATED_DEVELOPMENT=1; BUNDLE_ID="io.github.stoicswe.FineWine.DualDev" ;;
+    0) echo "  ! This dual-runtime app shares FineWine's identity, handlers and default user data." >&2 ;;
+    *) die "FINEWINE_ISOLATED_DEVELOPMENT must be 0 or 1" ;;
+  esac
 fi
 
 # Fail before building, then recheck and reserve the new leaf immediately
@@ -305,7 +312,7 @@ $ICON_PLIST
 	<string>public.app-category.utilities</string>
 PLIST
   # Keep URL, document and type registrations exclusive to the regular app.
-  if [[ -n "$FEX_RUNTIME_DIR" ]]; then
+  if [[ "$ISOLATED_DEVELOPMENT" = 1 ]]; then
     cat <<'PLIST'
 	<key>FineWineIsolatedDevelopment</key>
 	<true/>

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise a temporary copy of build-app.sh. Never build Swift or start Wine/FEX."""
+"""Exercise temporary copies of both app build entry points. Never build Swift or start Wine/FEX."""
 
 import json
 import os
@@ -37,6 +37,10 @@ class BundleTests(unittest.TestCase):
         self.build = self.here / 'scripts/build-app.sh'
         self.build.parent.mkdir(parents=True)
         shutil.copy(REPO / 'finewine-app/scripts/build-app.sh', self.build)
+        self.wrapper = self.root / 'scripts/build-finewine.sh'
+        self.wrapper.parent.mkdir()
+        shutil.copy(REPO / 'scripts/build-finewine.sh', self.wrapper)
+        script(self.tools / 'xcodebuild', 'test "$1" = -version')
         verifier = self.root / 'scripts/fex-x64/verify-images.py'
         verifier.parent.mkdir(parents=True)
         shutil.copy(FEX / verifier.name, verifier)
@@ -84,9 +88,10 @@ class BundleTests(unittest.TestCase):
                         SKIP_TESTS='1', FINEWINE_COMMIT='test', FEX_RUNTIME_DIR=str(self.fex),
                         FINEWINE_BUILD_OUT=str(self.out))
 
-    def invoke(self, *, success=False, **options):
+    def invoke(self, *, success=False, target=None, **options):
         env = {k: str(v) for k, v in {**self.env, **options}.items() if v is not None}
-        result = subprocess.run(['/bin/bash', self.build], cwd=self.root, env=env, stdout=subprocess.PIPE,
+        command = [self.build] if target is None else [self.wrapper, target]
+        result = subprocess.run(['/bin/bash', *command], cwd=self.root, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, timeout=30)
         self.assertEqual(result.returncode == 0, success, result.stdout)
         if 'FINEWINE_BUILD_OUT' in env or 'FEX_RUNTIME_DIR' in env:
@@ -109,7 +114,7 @@ class BundleTests(unittest.TestCase):
         for key, ext in [('UTExportedTypeDeclarations', 'finewine'), ('UTImportedTypeDeclarations', 'msi')]:
             self.assertEqual(info[key][0]['UTTypeTagSpecification']['public.filename-extension'], [ext])
 
-    def test_only_fex_changes_identity_and_removes_handlers(self):
+    def test_dual_defaults_to_isolated_identity_without_handlers(self):
         self.invoke(success=True, FEX_RUNTIME_DIR='', FINEWINE_BUILD_DATE='2026-01-01T00:00:00Z')
         plain = plistlib.loads((self.out / 'FineWine.app/Contents/Info.plist').read_bytes())
         self.assertEqual(plain['CFBundleIdentifier'], APP_ID)
@@ -124,6 +129,39 @@ class BundleTests(unittest.TestCase):
             del plain[key]
         plain.update(CFBundleIdentifier=APP_ID + '.DualDev', FineWineIsolatedDevelopment=True)
         self.assertEqual(info, plain)
+
+    def test_app_entry_opt_in_preserves_normal_identity_and_both_runtimes(self):
+        # Compare the entire plist, including the finewine:// and document registrations.
+        options = dict(target='app', success=True, FINEWINE_VERSION='1.2.3', FINEWINE_BUILD_DATE='2026-01-01T00:00:00Z')
+        self.invoke(**options, FEX_RUNTIME_DIR=None)
+        plain = plistlib.loads((self.out / 'FineWine.app/Contents/Info.plist').read_bytes())
+        self.assertEqual(plain['CFBundleIdentifier'], APP_ID)
+        self.assertEqual(plain['CFBundleVersion'], '1.2.3')
+        arm = self.arm.rename(self.root / 'custom ARM runtime')
+        original = {p: p.read_bytes() for p in (arm / 'runtime.json', self.manifest)}
+        for out in (self.root / 'normal dual 1', self.root / 'normal dual 2'):
+            output = self.invoke(**options, FINEWINE_ISOLATED_DEVELOPMENT='0', RUNTIME_DIR=arm, FINEWINE_BUILD_OUT=out)
+            app = out / 'FineWine.app'
+            self.assertEqual(output.splitlines()[-1].strip(), str(app))
+            self.assertEqual(plistlib.loads((app / 'Contents/Info.plist').read_bytes()), plain)
+            resources = app / 'Contents/Resources'
+            self.assertEqual((resources / 'Runtime/runtime.json').read_bytes(), original[arm / 'runtime.json'])
+            self.assertEqual((resources / 'Runners' / RUNNER / 'runtime.json').read_bytes(), original[self.manifest])
+            self.assertEqual(output.count('Verified ARM64 wsd'), 2)
+            self.assertIn('--verify --deep --strict ' + str(app), (self.root / 'sign.log').read_text())
+            self.assertIn('FINEWINE_BUILD_OUT', self.invoke(target='app', FINEWINE_ISOLATED_DEVELOPMENT='0',
+                                                           RUNTIME_DIR=arm, FINEWINE_BUILD_OUT=out))
+        for path, data in original.items():
+            self.assertEqual(path.read_bytes(), data)
+
+    def test_dual_mode_requires_an_explicit_switch_and_app_target(self):
+        for value in ('false', '00', 'yes', '2'):
+            with self.subTest(value=value):
+                self.assertIn('FINEWINE_ISOLATED_DEVELOPMENT', self.invoke(FINEWINE_ISOLATED_DEVELOPMENT=value))
+        for target in ('all', 'runtime'):
+            self.assertIn('FEX_RUNTIME_DIR', self.invoke(target=target, FINEWINE_ISOLATED_DEVELOPMENT='0'))
+        self.assertFalse((self.root / 'swift.log').exists())
+        self.assertFalse(self.out.exists())
 
     def test_default_never_removes_through_a_link(self):
         build = self.default.parent
@@ -153,8 +191,9 @@ class BundleTests(unittest.TestCase):
         for options in (dict(CODESIGN_ID='Developer ID Application: Example'), dict(NOTARIZE='1'),
                         dict(FINEWINE_CHANNEL='release'), dict(FINEWINE_CHANNEL='nightly'), dict(BUNDLE_RUNTIME='0'),
                         dict(FINEWINE_BUILD_OUT=None), dict(FINEWINE_BUILD_OUT='')):
-            with self.subTest(options=options):
-                self.assertIn('FEX_RUNTIME_DIR', self.invoke(**options))
+            for mode in (None, '0'):
+                with self.subTest(options=options, mode=mode):
+                    self.assertIn('FEX_RUNTIME_DIR', self.invoke(**options, FINEWINE_ISOLATED_DEVELOPMENT=mode))
         self.assertFalse(self.out.exists())
         self.assertFalse((self.root / 'swift.log').exists())
 

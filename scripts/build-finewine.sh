@@ -46,6 +46,10 @@
 #                   release, beta and nightly builds use KOSMICKRISP=1.
 #   FINEWINE_VERSION, CODESIGN_ID, NOTARIZE, ICON_VARIANT
 #                                                 for FineWine.app, as in its build-app.sh
+#   app only: RUNTIME_DIR and FEX_RUNTIME_DIR select two existing local builds.
+#   FINEWINE_BUILD_OUT must name a new absolute directory for each dual build.
+#   FINEWINE_ISOLATED_DEVELOPMENT=0 opts into FineWine's normal identity and user
+#   data instead of DualDev. Both modes are dev-only, ad hoc and not notarized.
 #   JOBS, WINE_TAG, RUNTIME_VERSION               for the runtime, as in its script
 #   DEVELOPER_DIR   the Xcode to use; found in /Applications when xcode-select points at the
 #                   command line tools
@@ -58,6 +62,12 @@ case "$TARGET" in
   all|runtime|app) ;;
   *) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
+
+# Steps 1-7 can replace the packaged Wine runtime before the app checks run.
+if [[ -n "${FEX_RUNTIME_DIR:-}" && "$TARGET" != app ]]; then
+  echo "ERROR: FEX_RUNTIME_DIR requires 'scripts/build-finewine.sh app' with prebuilt runtimes" >&2
+  exit 2
+fi
 
 log(){ printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 started=$(date +%s)
@@ -176,4 +186,4 @@ fi
 
 log "Built in $(( ($(date +%s) - started) / 60 )) min"
 [ "$TARGET" = "app" ]     || echo "  $REPO/build/finewine-runtime   (add it in FineWine: Settings > Add Runtime…)"
-[ "$TARGET" = "runtime" ] || echo "  $REPO/finewine-app/build/FineWine.app"
+[ "$TARGET" = "runtime" ] || echo "  ${FINEWINE_BUILD_OUT:-$REPO/finewine-app/build}/FineWine.app"
