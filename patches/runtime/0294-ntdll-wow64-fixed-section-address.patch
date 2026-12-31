@@ -1,0 +1,40 @@
+ntdll: check a WOW64 section address against ZeroBits in guest space
+
+A 32-bit MapViewOfFileEx at the address just returned by MapViewOfFile
+failed with ERROR_INVALID_PARAMETER. The WOW64 thunk adds the window
+base from 0043 to the address but passes a 32-bit ZeroBits mask. Even
+an otherwise unconstrained mapping has the default WOW64 mask.
+
+Check the offset only for an address in the active window and a 32-bit
+constraint. Keep the host address for mapping and the original limit for
+checking the whole extent. Native 64-bit masks are unchanged.
+
+Test: tests/runtime/suite32.c (fixed views, leading-zero counts and masks).
+
+Generated-by: LLM
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -7745,11 +7745,16 @@ NTSTATUS WINAPI NtMapViewOfSection( HANDLE handle, HANDLE process, PVOID *addr_ptr
+         return STATUS_INVALID_PARAMETER_4;
+ 
+-    /* If both addr_ptr and zero_bits are passed, they have match */
+-    if (zero_bits && zero_bits < 32 && ((UINT_PTR)*addr_ptr >> (32 - zero_bits)))
+-        return STATUS_INVALID_PARAMETER_4;
+-    if (zero_bits >= 32 && ((UINT_PTR)*addr_ptr & ~zero_bits))
+-        return STATUS_INVALID_PARAMETER_4;
++    if (zero_bits)
++    {
++        UINT_PTR addr = (UINT_PTR)*addr_ptr;
++
++        /* The WOW64 thunk rebases pointers, but ZeroBits describes the guest address.
++         * Leave the actual mapping and its range checks in host space. */
++        if (wow_window_active && zero_bits < limit_4g && addr - wow_base < limit_4g) addr -= wow_base;
++        if (zero_bits < 32 && (addr >> (32 - zero_bits))) return STATUS_INVALID_PARAMETER_4;
++        if (zero_bits >= 32 && (addr & ~zero_bits)) return STATUS_INVALID_PARAMETER_4;
++    }
+ 
+     if (!is_win64 && !is_wow64())
+     {
+         if (zero_bits >= 32) return STATUS_INVALID_PARAMETER_4;

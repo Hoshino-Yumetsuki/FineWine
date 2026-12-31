@@ -103,6 +103,37 @@ static void test_exceptions(void)
 }
 
 /* ---- memory ---- */
+static void test_fixed_view( HANDLE map, char *base )
+{
+    LONG (WINAPI *map_view)( HANDLE, HANDLE, void **, ULONG_PTR, SIZE_T, LARGE_INTEGER *,
+                            SIZE_T *, ULONG, ULONG, ULONG );
+    const struct { ULONG_PTR bits; LONG status; const char *what; } cases[] =
+    {
+        { 1, 0, "a matching leading-zero count" },
+        { (ULONG_PTR)base | 0xffff, 0, "a matching mask" },
+        { 21, (LONG)0xc00000f2, "a count excluding the address" }, /* STATUS_INVALID_PARAMETER_4 */
+        { (ULONG_PTR)base - 1, (LONG)0xc00000f2, "a mask excluding the address" }
+    };
+    unsigned int i;
+    char *p = MapViewOfFileEx( map, FILE_MAP_READ, 0, 0, 0, base );
+
+    check( p == base && !strcmp( p, "mapped" ), "memory: a view returns at its previous address" );
+    if (p) UnmapViewOfFile( p );
+    map_view = (void *)GetProcAddress( GetModuleHandleA( "ntdll.dll" ), "NtMapViewOfSection" );
+    check( map_view != NULL, "memory: NtMapViewOfSection is available" );
+    if (!map_view) return;
+    for (i = 0; i < ARRAYSIZE(cases); i++)
+    {
+        void *addr = base;
+        SIZE_T size = 0x10000;
+        LONG status = map_view( map, GetCurrentProcess(), &addr, cases[i].bits, 0, NULL,
+                                &size, 2 /* ViewUnmap */, 0, PAGE_READONLY );
+        check( status == cases[i].status && (status || (addr == base && !strcmp( addr, "mapped" ))),
+               cases[i].what );
+        if (!status) UnmapViewOfFile( addr );
+    }
+}
+
 static void test_memory(void)
 {
     MEMORY_BASIC_INFORMATION info;
@@ -134,7 +165,13 @@ static void test_memory(void)
     map = CreateFileMappingA( INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x10000, NULL );
     p = map ? MapViewOfFile( map, FILE_MAP_ALL_ACCESS, 0, 0, 0 ) : NULL;
     check( p != NULL, "memory: file mapping" );
-    if (p) { strcpy( p, "mapped" ); check( !strcmp( p, "mapped" ), "memory: file mapping written" ); UnmapViewOfFile( p ); }
+    if (p)
+    {
+        strcpy( p, "mapped" );
+        check( !strcmp( p, "mapped" ), "memory: file mapping written" );
+        if (UnmapViewOfFile( p )) test_fixed_view( map, p );
+        else check( 0, "memory: unmap before reusing a view" );
+    }
     if (map) CloseHandle( map );
 
     check( VirtualQuery( &stack_var, &info, sizeof(info) ) && (char *)info.BaseAddress <= (char *)&stack_var, "memory: the stack is queryable" );
