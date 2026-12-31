@@ -1,0 +1,559 @@
+WSD: scope the mouse to the active input view, not the display host.
+
+A window requests visibility and relative motion. Only the active, live,
+uncovered key view under the pointer may apply them. Use the transparent
+view cursor instead of a process-wide hide count. Release on exit, focus
+loss, menu tracking and teardown; keep the request for a valid return.
+
+Call fw_cursor_menu_tracking(YES/NO) on the main thread for each balanced
+menu begin/end. An older guest's zero window ID means its current key window.
+
+After 0016-child-planes (#28); before native menus.
+
+Test: tests/winemac/run-fex-cursor.sh /prepared/wsd /prepared/wine
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -55,8 +55,6 @@
+ static uint32_t g_mode_width_px, g_mode_height_px; /* SET_DISPLAY_MODE: the size a game switched the display to, 0: that side is not lowered */
+ static __weak id g_mode_owner;          /* the client that set it, which takes it back when it goes (a WsdClient) */
++static void fw_cursor_menu_tracking(BOOL tracking) __attribute__((unused));
+ static BOOL g_injecting;       /* set while DEBUG_INJECT feeds synthetic events */
+-static BOOL g_relative_global; /* CGAssociateMouseAndMouseCursorPosition(false) in effect */
+-static BOOL g_cursor_hide_wanted; /* the client asked for no cursor (WSD_CURSOR_VISIBLE 0) */
+-static int g_cursor_hidden;       /* [NSCursor hide] in effect */
+ static NSMutableSet *g_clients;
+ static BOOL g_caps_told;           /* the Caps Lock state the clients were brought to (-syncCapsLock:) */
+@@ -73,5 +71,4 @@
+ static CGPoint g_warp_jump;
+ static uint64_t g_hide_gen;        /* the generation of the last -hideSoon, never 0 */
+-static NSCursor *g_cursor;         /* the cursor over the windows (CURSOR_SET), nil for the arrow */
+ static BOOL g_ever_active;         /* wsd has been the active app since it started */
+ static BOOL g_terminate_pending;   /* a logout, restart or shutdown waits for the clients to leave */
+@@ -80,16 +77,4 @@
+ /* A window holding the pointer that shows no new frame for this long gives it back (see -checkStalled:). */
+ #define STALL_NS (5 * NSEC_PER_SEC)
+-
+-static void restore_input_state(void) {
+-  if (g_relative_global) {
+-    CGAssociateMouseAndMouseCursorPosition(true);
+-    g_relative_global = NO;
+-  }
+-  g_cursor_hide_wanted = NO;
+-  while (g_cursor_hidden > 0) {
+-    [NSCursor unhide];
+-    g_cursor_hidden--;
+-  }
+-}
+
+ static NSString *const kShader =
+@@ -240,4 +225,5 @@
+ @property uint32_t statEarly, statStalls, statLateArrivals;
+ @property BOOL relative, clip, fullscreen, transitioning;
++@property BOOL cursorHidden, miniaturizing;
+ /* fullscreen is the Win32 request. AppKit completes a Space asynchronously. */
+ @property BOOL spaceEntering, spaceExiting, spaceSuppressed, restorePending;
+@@ -591,4 +577,5 @@
+ @property(strong) NSMutableDictionary<NSNumber *, WsdAudio *> *audio;
+ @property(strong) NSMutableDictionary<NSNumber *, NSCursor *> *cursors; /* CURSOR_DEFINE */
++@property(strong) NSCursor *cursor; /* CURSOR_SET is local to this socket */
+ @property(strong) NSArray *pendingIconImages; /* APP_ICON before the first eligible window */
+ @property(strong) NSImage *programIcon;
+@@ -600,16 +587,4 @@
+ @end
+ static void set_display_mode(WsdClient *client, uint32_t width, uint32_t height);
+-
+-/* The cursor is hidden while the client asks for it, unless one of its windows stopped showing frames. */
+-static void apply_cursor(void);
+-static void sync_cursor(void) {
+-  BOOL hide = g_cursor_hide_wanted;
+-  for (WsdClient *c in g_clients)
+-    for (WsdWindow *w in c.windows.allValues)
+-      if (w.stalled) hide = NO;
+-  if (hide && !g_cursor_hidden) { [NSCursor hide]; g_cursor_hidden = 1; }
+-  if (!hide && g_cursor_hidden) { [NSCursor unhide]; g_cursor_hidden = 0; }
+-  apply_cursor();
+-}
+
+ /* Obelisk's game overlay (its Shift+Tab panel over the game, not an overlay plane) is not an app the user left wsd
+@@ -761,17 +736,8 @@
+ }
+
+-static BOOL pointer_over_content(void) {
+-  NSPoint p = NSEvent.mouseLocation;
+-  NSWindow *w = [NSApp windowWithWindowNumber:[NSWindow windowNumberAtPoint:p belowWindowWithWindowNumber:0]];
+-  if (![w isKindOfClass:WsdNSWindow.class]) return NO;
+-  WsdView *view = ((WsdWindow *)w.delegate).view;
+-  return view && NSPointInRect([view convertPoint:[w convertPointFromScreen:p] fromView:nil], view.bounds);
+-}
+-
+-/* While wsd hides the cursor its windows show an empty one: macOS shows the cursor again by itself (Dock, menu bar,
+- * Mission Control, screenshots) with the hide still counted. */
+-static NSCursor *shown_cursor(void) {
++/* A transparent shape in the view's tracking area, not an application-wide
++ * hide count. AppKit remains free to draw its own cursor outside the view. */
++static NSCursor *empty_cursor(void) {
+   static NSCursor *empty;
+-  if (!g_cursor_hidden) return g_cursor ?: NSCursor.arrowCursor;
+   if (!empty) {
+     NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:1 pixelsHigh:1
+@@ -786,22 +752,95 @@
+ }
+
+-/* Shows the cursor at once when the pointer is over the content of one of wsd's windows; anywhere else it comes with
+- * the next -cursorUpdate:, when the pointer enters a window. */
+-static void apply_cursor(void) {
+-  if (NSApp.active && pointer_over_content()) [shown_cursor() set];
+-}
+-
+-/* CGCursorIsVisible() always answers 1, so redo the empty cursor and the hide (count kept at one) on moves over wsd's
+- * windows, on activation and on key; never over another app's window. The pointer is looked up at most every 100 ms:
+- * that asks the window server, and moves come up to a thousand times a second. */
+-static void reassert_cursor_hide(void) {
++/* Only the applied state is shared. A queued request belongs to a specific
++ * WsdWindow, not to a numeric slot that another connection can also use. */
++static WsdWindow *g_cursor_owner;
++static NSCursor *g_applied_cursor;
++static BOOL g_relative_global, g_cursor_resigning;
++static unsigned g_cursor_menu_depth;
++
++static WsdWindow *cursor_key_window(void) {
++  NSWindow *key = NSApp.keyWindow;
++  if (![key isKindOfClass:WsdNSWindow.class]) return nil;
++  WsdWindow *w = (WsdWindow *)key.delegate;
++  if (!w || w.window != key || w.client.dead || w.client.windows[@(w.windowId)] != w) return nil;
++  return w;
++}
++
++static BOOL cursor_enabled(WsdWindow *w) {
++  NSWindow *key = w.window;
++  return w && !g_cursor_menu_depth && !g_cursor_resigning && NSApp.active && !NSApp.hidden &&
++         key == NSApp.keyWindow && key.keyWindow && key.canBecomeKeyWindow && !key.ignoresMouseEvents &&
++         key.alphaValue > 0 && w.shown && !w.minimizedOut && !w.miniaturizing && !key.miniaturized &&
++         !w.stalled && key.onActiveSpace && (key.occlusionState & NSWindowOcclusionStateVisible);
++}
++
++/* Mere containment in the frame includes title bars and covered pixels.
++ * Use the actual frontmost window, including other processes and popups. */
++static BOOL cursor_hits(WsdWindow *w, NSPoint p) {
++  WsdView *view = w.view;
++  if (!view || view.window != w.window || view.hiddenOrHasHiddenAncestor) return NO;
++  NSPoint local = [view convertPoint:[w.window convertPointFromScreen:p] fromView:nil];
++  return NSPointInRect(local, view.visibleRect) &&
++         [NSWindow windowNumberAtPoint:p belowWindowWithWindowNumber:0] == w.window.windowNumber;
++}
++
++static CGError cursor_capture(BOOL take) {
++  if (take == g_relative_global) return kCGErrorSuccess;
++  CGError error = CGAssociateMouseAndMouseCursorPosition(!take);
++  if (error == kCGErrorSuccess) g_relative_global = take;
++  else LOG("mouse association %d failed (%d)", !take, error);
++  return error;
++}
++
++static void restore_input_state(void) {
++  cursor_capture(NO);
++  g_cursor_owner = nil;
++  g_warp_time = 0;
++  g_warp_jump = CGPointZero;
++  if (g_applied_cursor && NSCursor.currentCursor == g_applied_cursor) [NSCursor.arrowCursor set];
++  g_applied_cursor = nil;
++}
++
++static CGError sync_cursor(void);
++/* Main thread. Balance nested menu tracking; never restore an old snapshot. */
++static void fw_cursor_menu_tracking(BOOL tracking) {
++  if (tracking) {
++    if (!g_cursor_menu_depth++) restore_input_state();
++  } else if (g_cursor_menu_depth && !--g_cursor_menu_depth) sync_cursor();
++}
++
++static CGError sync_cursor(void) {
++  WsdWindow *w = cursor_key_window();
++  if (!cursor_enabled(w) || !cursor_hits(w, NSEvent.mouseLocation)) w = nil;
++  if (w != g_cursor_owner) restore_input_state();
++  g_cursor_owner = w;
++  CGError error = cursor_capture(w.relative);
++  if (w) {
++    g_applied_cursor = w.cursorHidden ? empty_cursor() : (w.client.cursor ?: NSCursor.arrowCursor);
++    [g_applied_cursor set];
++  }
++  return error;
++}
++
++/* Entry/exit is immediate, including while dragging. Rate-limit the fallback
++ * hit test for high-frequency devices, not focus or ownership changes. */
++static void cursor_motion(WsdWindow *w, NSEvent *event) {
+   static uint64_t last;
++  if (!w || g_injecting || !(w.cursorHidden || w.relative || w.clip || g_warp_time)) return;
+   uint64_t now = now_ns();
+-  if (!g_cursor_hidden || !NSApp.active || now - last < 100 * NSEC_PER_MSEC) return;
+-  last = now;
+-  if (!pointer_over_content()) return;
+-  [shown_cursor() set];
+-  [NSCursor unhide];
+-  [NSCursor hide];
++  if ((g_cursor_owner == w && (!cursor_enabled(w) ||
++       !NSPointInRect([w.view convertPoint:event.locationInWindow fromView:nil], w.view.visibleRect))) ||
++      now - last >= 100 * NSEC_PER_MSEC) {
++    last = now;
++    sync_cursor();
++  }
++}
++
++/* Both the real pointer and its destination must be in the same input view.
++ * A delayed SetCursorPos after a dialog opened must not drag it back. */
++static BOOL cursor_can_warp(WsdWindow *w, CGPoint to) {
++  return w && w == g_cursor_owner && w == cursor_key_window() && cursor_enabled(w) &&
++         !w.relative && !g_relative_global && cursor_hits(w, NSEvent.mouseLocation) &&
++         cursor_hits(w, NSMakePoint(to.x, NSMaxY(primary_screen().frame) - to.y));
+ }
+
+@@ -960,12 +999,18 @@
+ - (void)motion:(NSEvent *)e {
+   WsdWindow *w = self.ww;
+-  if (self.window.keyWindow) reassert_cursor_hide();
++  cursor_motion(w, e);
++  BOOL owns = w && w == g_cursor_owner;
++  if (g_cursor_menu_depth) return;
+   CGPoint jump = CGPointZero; /* g_warp_jump, when this is the first move after the warp */
+-  if (e.timestamp > g_warp_time) {
++  if (owns && !g_injecting && g_warp_time) {
++    /* Pre-warp events belong to the previous position even when a game
++     * switched to relative mode immediately after centering the pointer. */
++    if (e.timestamp <= g_warp_time) return;
+     jump = g_warp_jump;
+     g_warp_jump = CGPointZero;
++    g_warp_time = 0;
+   }
+   if (w.relative) {
+-    if (w.stalled) return; /* the user's pointer, not the game's camera: a stopped game would get it all at once */
++    if (w.stalled || (!g_injecting && (!owns || !g_relative_global))) return;
+     double dx = e.deltaX, dy = e.deltaY;
+     if (fabs(dx - jump.x) + fabs(dy - jump.y) < fabs(dx) + fabs(dy)) { /* never for a zero jump */
+@@ -979,9 +1024,4 @@
+     return;
+   }
+-  /* the mouse moves macOS queued before a CURSOR_WARP still carry the place the pointer left */
+-  if (g_warp_time) {
+-    if (e.timestamp <= g_warp_time) return;
+-    g_warp_time = 0;
+-  }
+   struct wsd_ev_motion m = {w.windowId, [self synth], 0, 0, [self evNs:e]};
+   [self pixelPoint:e x:&m.x y:&m.y];
+@@ -989,5 +1029,5 @@
+    * began in the game (a held fire button) still sent moves here, and the pointer was warped back into the game
+    * while the user was in another app (Killing Floor, windowed, in a map). */
+-  if (w.clip && NSApp.active && self.window.isKeyWindow) {
++  if (w.clip && cursor_enabled(w) && (owns || g_injecting)) {
+     NSRect c = w.clipPx;
+     float cx = fminf(fmaxf(m.x, c.origin.x), c.origin.x + c.size.width - 1);
+@@ -995,8 +1035,8 @@
+     if (cx != m.x || cy != m.y) {
+       m.flags |= 1; /* clamped */
+-      if (!g_injecting && !w.stalled) {
+-        /* Real pointer left the clip rect: warp it back. */
+-        CGWarpMouseCursorPosition([w screenPointForPixel:NSMakePoint(cx, cy)]);
+-        CGAssociateMouseAndMouseCursorPosition(true);
++      if (!g_injecting) {
++        /* Never pull a drag back from a title bar, another client or the desktop. */
++        CGPoint to = [w screenPointForPixel:NSMakePoint(cx, cy)];
++        if (cursor_can_warp(w, to)) CGWarpMouseCursorPosition(to);
+       }
+       m.x = cx;
+@@ -1010,5 +1050,7 @@
+ - (void)rightMouseDragged:(NSEvent *)e { [self motion:e]; }
+ - (void)otherMouseDragged:(NSEvent *)e { [self motion:e]; }
+-- (void)cursorUpdate:(NSEvent *)e { [shown_cursor() set]; }
++- (void)cursorUpdate:(NSEvent *)e { sync_cursor(); }
++- (void)mouseEntered:(NSEvent *)e { sync_cursor(); }
++- (void)mouseExited:(NSEvent *)e { sync_cursor(); }
+ - (void)scrollWheel:(NSEvent *)e {
+   uint32_t flags = e.hasPreciseScrollingDeltas ? WSD_WHEEL_PRECISE : 0;
+@@ -1188,27 +1230,12 @@
+ - (void)windowDidBecomeKey:(NSNotification *)n {
+   [self.client updateAppIcon];
+-  /* the window is key: a relative-mode window takes the pointer once it shows frames, whether it held it before or
+-   * its request came while the window was not key (see WSD_RELATIVE_MOUSE) */
+-  if (self.relative && !g_relative_global && !self.stalled) {
+-    CGError e = CGAssociateMouseAndMouseCursorPosition(false);
+-    g_relative_global = (e == kCGErrorSuccess);
+-    LOG("window %u: focus back, relative mouse resumed (%d)", self.windowId, e);
+-  }
+   struct wsd_window_flag f = {self.windowId, 1};
+   [self sendEvent:WSD_EV_FOCUS payload:&f len:sizeof(f) extra:nil];
+   [self pressHeldModifiers];
+   [self syncCapsLock:(NSEvent.modifierFlags & NSEventModifierFlagCapsLock) != 0];
+-  reassert_cursor_hide();
++  sync_cursor();
+ }
+ - (void)windowDidResignKey:(NSNotification *)n {
+-  g_warp_jump = CGPointZero; /* the next moves are no longer this window's */
+-  /* The pointer disassociation is global: leaving the window (Cmd+Tab, another app, a notification) must give the
+-   * user their cursor back at once, whatever the game does with the focus event (2026-10-03 session: the cursor
+-   * stayed captured and the user had to kill wsd). */
+-  if (self.relative && g_relative_global) {
+-    CGAssociateMouseAndMouseCursorPosition(true);
+-    g_relative_global = NO;
+-    LOG("window %u: focus lost, relative mouse suspended", self.windowId);
+-  }
++  if (self == g_cursor_owner) restore_input_state();
+   [self releaseHeldKeys];
+   struct wsd_window_flag f = {self.windowId, 0};
+@@ -1222,8 +1249,4 @@
+   if (self.stalled || !self.shownNs || now - self.shownNs < STALL_NS || (!self.relative && !self.clip)) return;
+   self.stalled = YES;
+-  if (self.relative && g_relative_global) {
+-    CGAssociateMouseAndMouseCursorPosition(true);
+-    g_relative_global = NO;
+-  }
+   sync_cursor();
+   LOG("window %u: no frame shown for %.1f s, pointer and cursor given back", self.windowId,
+@@ -1235,17 +1258,9 @@
+   if (!self.stalled) return;
+   self.stalled = NO;
+-  CGError e = kCGErrorSuccess;
+-  BOOL take = self.relative && !g_relative_global && self.window.keyWindow;
+-  if (take) {
+-    e = CGAssociateMouseAndMouseCursorPosition(false);
+-    g_relative_global = (e == kCGErrorSuccess);
+-  }
+   sync_cursor();
+-  if (take)
+-    LOG("window %u: frames shown again after %.1f s, relative mouse resumed (%d)", self.windowId, gap / 1e9, e);
+-  else
+-    LOG("window %u: frames shown again after %.1f s", self.windowId, gap / 1e9);
++  LOG("window %u: frames shown again after %.1f s", self.windowId, gap / 1e9);
+ }
+ - (void)windowDidResize:(NSNotification *)n {
++  sync_cursor();
+   if (self.transitioning || self.spaceEntering || self.spaceExiting) return;
+   [self sendResize];
+@@ -1270,12 +1285,20 @@
+ }
+ - (void)windowDidMove:(NSNotification *)n {
++  sync_cursor();
+   [self sendFrame];
+ }
+ - (void)windowDidChangeOcclusionState:(NSNotification *)n {
++  sync_cursor();
+   BOOL shown = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+   LOG("window %u %s", self.windowId, shown ? "shown by macOS" : "not shown by macOS: its frames wait");
+ }
+ /* Also sent after WINDOW_MINIMIZE (the animation ends later): the client ignores a state it already has. */
++- (void)windowWillMiniaturize:(NSNotification *)n {
++  self.miniaturizing = YES;
++  sync_cursor();
++}
+ - (void)windowDidMiniaturize:(NSNotification *)n {
++  self.miniaturizing = NO;
++  sync_cursor();
+   struct wsd_window_flag f = {self.windowId, 1};
+   [self sendEvent:WSD_EV_MINIMIZE payload:&f len:sizeof(f) extra:nil];
+@@ -1285,4 +1308,5 @@
+    * Only the user's own Dock restore unconditionally requests the key. */
+   WsdNSWindow *window = (WsdNSWindow *)self.window;
++  self.miniaturizing = NO;
+   BOOL user = !window.clientRestore;
+   window.clientRestore = NO;
+@@ -1304,4 +1328,5 @@
+   adjust_levels(NSApp.active);
+   [self updateSpace];
++  sync_cursor();
+ }
+ /* The client maximizes and restores the window itself (Win32 SC_MAXIMIZE) and then sets its frame. */
+@@ -1352,4 +1377,5 @@
+   NSWindow *w = self.window;
+   ((WsdNSWindow *)w).noActivate = (style & WSD_STYLE_NOACTIVATE) != 0;
++  sync_cursor();
+   if (self.topmost != !!(style & WSD_STYLE_TOPMOST)) {
+     self.topmost = !self.topmost;
+@@ -1376,4 +1402,5 @@
+   uint64_t gen = ++g_hide_gen;
+   self.pendingHide = gen;
++  sync_cursor();
+   __weak WsdWindow *ww = self;
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, HIDE_DELAY_NS), dispatch_get_main_queue(), ^{
+@@ -1384,6 +1411,7 @@
+ - (void)hideNow {
+   [self syncFamily]; /* detach before orderOut can hide a still-visible owned window */
++  [self.window orderOut:nil];
+   self.pendingHide = 0;
+-  [self.window orderOut:nil];
++  sync_cursor();
+   [self updateSpace];
+   adjust_levels(NSApp.active);
+@@ -1401,4 +1429,5 @@
+     else {
+       self.minimizedOut = YES;
++      sync_cursor();
+       [w orderOut:nil];
+       adjust_levels(NSApp.active);
+@@ -1837,4 +1866,5 @@
+   if (g_space_window != self) [self applyWindowMode];
+   [self updateSpace];
++  sync_cursor();
+   [self logState:on ? "fullscreen-on" : "fullscreen-off"];
+ }
+@@ -1925,15 +1955,11 @@
+   [self.link invalidate];
+   self.link = nil;
+-  self.stalled = NO;
+-  if (self.relative) {
+-    restore_input_state();
+-    self.relative = NO;
+-  }
+-  sync_cursor();
+   self.window.delegate = nil;
++  if (self == g_cursor_owner) restore_input_state();
+   [self.window orderOut:nil];
+   [self.window close];
+   self.window = nil;
+   adjust_levels(NSApp.active);
++  sync_cursor();
+ }
+ @end
+@@ -2031,8 +2057,5 @@
+   }
+   [self.audio removeAllObjects];
+-  if (g_cursor && [self.cursors.allValues containsObject:g_cursor]) {
+-    g_cursor = nil;
+-    apply_cursor();
+-  }
++  self.cursor = nil;
+   [self.cursors removeAllObjects];
+   if (self.displayAssertion) {
+@@ -2102,5 +2125,7 @@
+   [w.view addTrackingArea:[[NSTrackingArea alloc]
+                               initWithRect:NSZeroRect
+-                                   options:NSTrackingCursorUpdate | NSTrackingActiveInActiveApp | NSTrackingInVisibleRect
++                                   options:NSTrackingCursorUpdate | NSTrackingMouseEnteredAndExited |
++                                           NSTrackingEnabledDuringMouseDrag | NSTrackingActiveInActiveApp |
++                                           NSTrackingInVisibleRect
+                                      owner:w.view
+                                   userInfo:nil]];
+@@ -2203,7 +2228,7 @@
+   NSCursor *old = self.cursors[@(c->cursor_id)];
+   self.cursors[@(c->cursor_id)] = cursor;
+-  if (old && g_cursor == old) {
+-    g_cursor = cursor;
+-    apply_cursor();
++  if (old && self.cursor == old) {
++    self.cursor = cursor;
++    if (g_cursor_owner.client == self) sync_cursor();
+   }
+ }
+@@ -2408,6 +2433,10 @@
+   case WSD_CURSOR_VISIBLE: {
+     NEED(wsd_window_flag);
+-    g_cursor_hide_wanted = !m->value;
+-    sync_cursor();
++    /* Older drivers send zero. Bind that request to this socket's key
++     * window now, never to the next window that happens to gain focus. */
++    WsdWindow *w = m->window_id ? [self win:m->window_id req:type] : cursor_key_window();
++    if (w.client != self) break;
++    w.cursorHidden = !m->value;
++    if (w == g_cursor_owner || w.window.keyWindow) sync_cursor();
+     break;
+   }
+@@ -2418,4 +2447,5 @@
+     w.clip = m->enable && m->width && m->height;
+     w.clipPx = NSMakeRect(m->x, m->y, m->width, m->height);
++    if (w == g_cursor_owner || w.window.keyWindow) sync_cursor();
+     break;
+   }
+@@ -2424,20 +2454,8 @@
+     WsdWindow *w = [self win:m->window_id req:type];
+     if (!w) break;
+-    BOOL on = m->value != 0;
+-    /* The pointer belongs to the game only while its window is key and shows frames, since disassociating it is
+-     * global: a request made before waits, and -windowDidBecomeKey: or the next frame shown takes the pointer. */
+-    if (on && (w.stalled || !w.window.keyWindow)) {
+-      w.relative = YES;
+-      LOG("client %d: relative mouse on, waiting for %s", self.pid,
+-          !w.stalled ? "the window to be key" : w.window.keyWindow ? "a frame" : "a frame and the window to be key");
+-      break;
+-    }
+-    if (on != w.relative) {
+-      CGError e = CGAssociateMouseAndMouseCursorPosition(!on);
+-      LOG("client %d: relative mouse %s -> CGAssociateMouseAndMouseCursorPosition(%d) = %d", self.pid,
+-          on ? "on" : "off", !on, e);
+-      if (e != kCGErrorSuccess) { [self error:type code:e]; break; }
+-      w.relative = on;
+-      g_relative_global = on;
++    w.relative = m->value != 0;
++    if (w == g_cursor_owner || w.window.keyWindow) {
++      CGError error = sync_cursor();
++      if (error != kCGErrorSuccess) [self error:type code:error];
+     }
+     break;
+@@ -2798,11 +2816,8 @@
+   case WSD_CURSOR_WARP: {
+     NEED(wsd_cursor_pos);
+-    /* SetCursorPos, only while wsd is the active app (a game behind another app must not move the user's pointer) and
+-     * outside relative mode (the pointer stands still there and the game reads deltas). As in Wine's Mac driver
+-     * (-[WineApplicationController setCursorPosition:]), without the 0.25 s after a warp during which macOS keeps the
+-     * pointer still, then the mouse moves already queued are dropped (-motion:). In a window, the pixel is the one
+-     * its moves report (warp_point). */
+-    if (!NSApp.active || g_relative_global) break;
++    WsdWindow *w = cursor_key_window();
++    if (g_injecting || w.client != self || !cursor_enabled(w) || w.relative) break;
+     CGPoint to = warp_point(self, m->x, m->y);
++    if (!cursor_can_warp(w, to)) break;
+     CGEventRef now_ev = CGEventCreate(NULL);
+     CGPoint from = now_ev ? CGEventGetLocation(now_ev) : to;
+@@ -2814,7 +2829,6 @@
+     g_warp_time = NSProcessInfo.processInfo.systemUptime;
+     CGPoint jump = CGPointMake(to.x - from.x, to.y - from.y);
+-    BOOL keep = fabs(jump.x) + fabs(jump.y) >= 1 && [NSApp.keyWindow isKindOfClass:WsdNSWindow.class];
++    BOOL keep = fabs(jump.x) + fabs(jump.y) >= 1;
+     g_warp_jump = keep ? jump : CGPointZero;
+-    CGAssociateMouseAndMouseCursorPosition(true);
+     break;
+   }
+@@ -2828,6 +2842,6 @@
+     NSCursor *c = m->cursor >= WSD_CURSOR_FIRST_DEFINED ? self.cursors[@(m->cursor)] : system_cursor(m->cursor);
+     if (!c) { [self error:type code:-ENOENT]; break; }
+-    g_cursor = c;
+-    apply_cursor();
++    self.cursor = c;
++    if (g_cursor_owner.client == self) sync_cursor();
+     break;
+   }
+@@ -3069,4 +3083,6 @@
+  * once wsd is active again. They stay up under Obelisk's game overlay (see OVERLAY_NOTIFICATION). */
+ - (void)applicationWillResignActive:(NSNotification *)n {
++  g_cursor_resigning = YES;
++  restore_input_state();
+   g_under_overlay = covered_by_overlay();
+   NSWindow *key = NSApp.keyWindow;
+@@ -3084,4 +3100,6 @@
+   if (!g_under_overlay) tell_deactivated();
+ }
++- (void)applicationWillHide:(NSNotification *)n { restore_input_state(); }
++- (void)applicationDidUnhide:(NSNotification *)n { sync_cursor(); }
+ - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)flag {
+   unminimize_if_none_visible();
+@@ -3107,5 +3125,6 @@
+   adjust_levels(YES);
+   if (last.shown) [last logState:"owner-active"];
+-  reassert_cursor_hide();
++  g_cursor_resigning = NO;
++  sync_cursor();
+ }
+ @end
+@@ -3299,4 +3318,5 @@
+                                                             usingBlock:^(NSNotification *note) {
+       adjust_levels(NSApp.active);
++      sync_cursor();
+     }];
+
+@@ -3334,4 +3354,5 @@
+       for (WsdClient *c in g_clients)
+         for (WsdWindow *w in c.windows.allValues) [w checkStalled:now];
++      if (g_relative_global || g_cursor_owner.cursorHidden) sync_cursor();
+     });
+     dispatch_resume(stall_timer);

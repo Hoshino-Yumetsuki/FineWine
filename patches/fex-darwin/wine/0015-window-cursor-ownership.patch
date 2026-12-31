@@ -1,0 +1,277 @@
+wineobelisk: bind visibility and mouse requests to their actual window.
+
+Use the existing wsd_window_flag window_id for CURSOR_VISIBLE. A process
+can have multiple top-level windows; one window's cached visibility must
+not suppress another's request. Bind clip, relative and warp state to the
+same slot under win_lock. A reset must release the old clip even if Wine
+already changed foreground. Keep the hidden fullscreen fallback.
+
+After 0009-gdi-surface-damage; before 0016-native-menus.
+
+Test: tests/winemac/run-fex-cursor.sh /prepared/wsd /prepared/wine
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -86,6 +86,13 @@
+ };
+
++struct obelisk_cursor
++{
++    BOOL hidden, clipped, relative;
++    UINT64 warp_ns;
++};
++
+ struct obelisk_win
+ {
++    struct obelisk_cursor cursor;  /* win_lock held, reset on slot reuse */
+     HWND  hwnd;      /* 0 when the slot is free */
+     BOOL  created;   /* wsd window exists */
+@@ -121,5 +128,4 @@
+ static pthread_cond_t display_cond = PTHREAD_COND_INITIALIZER; /* display_lock held: display_serial moved */
+ static UINT64 display_serial;  /* display_lock held: counts the EV_DISPLAY, and the rejections of SET_DISPLAY_MODE */
+-static BOOL cursor_visible = TRUE;
+ static const WCHAR obelisk_window_propW[] = {'_','_','w','i','n','e','_','o','b','e','l','i','s','k','_','w','i','n','d','o','w',0};
+ static void (*release_listener)( UINT buffer_id, UINT shown, UINT64 serial );
+@@ -127,8 +133,5 @@
+ static BOOL debug_injected;  /* WINE_OBELISK_DEBUG_INJECT already sent */
+ static BOOL wsd_send( UINT type, const void *payload, UINT len, const void *extra, UINT extra_len, int fd );
+-static UINT relative_window;  /* wsd window in relative mouse mode, 0 when none */
+-static BOOL clip_active;
+ static float relative_rest_x, relative_rest_y;  /* fractions of a pixel not sent yet */
+-static UINT64 last_warp_ns;  /* last warp (SetCursorPos, end of relative mode): older wsd moves carry the old place */
+
+ static BOOL latency_trace;
+@@ -271,6 +274,4 @@
+     if (win->created)
+         wsd_send( WSD_WINDOW_DESTROY, &(struct wsd_window){ win_id( win ) }, sizeof(struct wsd_window), NULL, 0, -1 );
+-    /* wsd leaves relative mode with its window, whose id the next window created may get */
+-    if (win_id( win ) == relative_window) relative_window = 0;
+     memset( win, 0, sizeof(*win) );
+ }
+@@ -348,40 +349,39 @@
+ }
+
+-/* win_lock released: a shown, unminimized fullscreen window, where a hidden cursor means a captured mouse */
+-static BOOL fullscreen_shown( UINT window_id )
++/* Keep requests on their originating window. Only WSD knows which one
++ * actually has the Mac pointer. A full-display clip can arrive as no clip,
++ * so preserve the fullscreen fallback. Called with win_lock held. */
++static BOOL update_relative_mouse( struct obelisk_win *win )
++{
++    BOOL want = win->shown && !win->minimized && win->cursor.hidden && (win->cursor.clipped || win->fullscreen);
++    struct wsd_window_flag req = { win_id( win ), want };
++
++    if (want == win->cursor.relative || !wsd_send( WSD_RELATIVE_MOUSE, &req, sizeof(req), NULL, 0, -1 )) return FALSE;
++    win->cursor.relative = want;
++    /* Resync the absolute pointer on a real unlock, not on hide/minimize. */
++    return !want && win->shown && !win->minimized;
++}
++
++static BOOL warp_cursor( HWND hwnd, INT x, INT y )
+ {
+     struct obelisk_win *win;
+-    BOOL ret;
++    struct wsd_cursor_pos pos = { x, y };
++    BOOL ret = TRUE;
++
++    if (!hwnd || hwnd != NtUserGetForegroundWindow()) return TRUE;
+     pthread_mutex_lock( &win_lock );
+-    ret = (win = get_win_by_id( window_id )) && win->created && win->shown && win->fullscreen && !win->minimized;
++    if ((win = get_win( hwnd )) && win->created && win->shown && !win->minimized && !win->cursor.relative)
++    {
++        UINT64 now = now_ns();
++        if ((ret = wsd_send( WSD_CURSOR_WARP, &pos, sizeof(pos), NULL, 0, -1 ))) win->cursor.warp_ns = now;
++    }
+     pthread_mutex_unlock( &win_lock );
+     return ret;
+ }
+
+-/* win_lock released. Relative (raw delta) mouse while the game hides the cursor and confines it to its window, or
+- * hides it over a fullscreen window, like a captured mouse on Windows, as winewayland.drv locks the pointer
+- * (wayland_pointer_update_constraint); absolute otherwise. A clip of the whole screen reaches the driver as no clip
+- * (win32u input.c): without the fullscreen case, a game that hides its cursor there (HELLDIVERS 2) was relative only
+- * during win32u's own clip after a button press, and each return to absolute mode gave it the deltas of that time
+- * back as one jump. Leaving relative mode warps the Mac pointer to Wine's cursor, which followed the deltas while the
+- * pointer stood still, as winewayland.drv gives Wine's cursor to the locked pointer as its position hint: the first
+- * absolute move then carries no offset. */
+-static void update_relative_mouse( UINT window_id )
+-{
+-    UINT want = (!cursor_visible && (clip_active || fullscreen_shown( window_id ))) ? window_id : 0;
++static void warp_after_relative( HWND hwnd )
++{
+     POINT pos;
+-    if (want == relative_window) return;
+-    if (relative_window)
+-        wsd_send( WSD_RELATIVE_MOUSE, &(struct wsd_window_flag){ relative_window, 0 }, sizeof(struct wsd_window_flag), NULL, 0, -1 );
+-    if (want)
+-        wsd_send( WSD_RELATIVE_MOUSE, &(struct wsd_window_flag){ want, 1 }, sizeof(struct wsd_window_flag), NULL, 0, -1 );
+-    TRACE( "relative mouse window %u -> %u\n", relative_window, want );
+-    relative_window = want;
+-    if (!want && NtUserGetCursorPos( &pos ))
+-    {
+-        __atomic_store_n( &last_warp_ns, now_ns(), __ATOMIC_RELAXED );
+-        TRACE( "warp to %d,%d, the cursor after relative mode\n", (int)pos.x, (int)pos.y );
+-        wsd_send( WSD_CURSOR_WARP, &(struct wsd_cursor_pos){ pos.x, pos.y }, sizeof(struct wsd_cursor_pos), NULL, 0, -1 );
+-    }
++    if (hwnd == NtUserGetForegroundWindow() && NtUserGetCursorPos( &pos )) warp_cursor( hwnd, pos.x, pos.y );
+ }
+
+@@ -766,5 +766,6 @@
+     BOOL fullscreen = !!(swp_flags & WINE_SWP_FULLSCREEN);
+     UINT width = rects->visible.right - rects->visible.left, height = rects->visible.bottom - rects->visible.top;
+-    UINT frame = frame_style( style, ex_style ), id;
++    UINT frame = frame_style( style, ex_style );
++    BOOL warp;
+     struct obelisk_win *win = NULL;
+     DWORD flags = 0;
+@@ -888,9 +889,7 @@
+     }
+ done:
+-    id = win ? win_id( win ) : 0;
++    warp = win && win->created && update_relative_mouse( win );
+     pthread_mutex_unlock( &win_lock );
+-    /* shown, fullscreen or minimized changed, also by the user (WSD_EV_MINIMIZE posts WM_SYSCOMMAND): relative mouse
+-     * mode follows (update_relative_mouse) */
+-    if (id && hwnd == NtUserGetForegroundWindow()) update_relative_mouse( id );
++    if (warp) warp_after_relative( hwnd );
+ }
+
+@@ -1190,5 +1189,9 @@
+ static void OBELISK_SetCursor( HWND hwnd, HCURSOR cursor )
+ {
+-    BOOL visible = cursor != 0;
++    struct obelisk_win *win;
++    BOOL hidden = !cursor, warp = FALSE;
++    HWND root = hwnd ? NtUserGetAncestor( hwnd, GA_ROOT ) : NtUserGetForegroundWindow();
++
++    if (!root) return;
+
+     if (cursor)
+@@ -1203,25 +1206,23 @@
+         pthread_mutex_unlock( &cursor_lock );
+     }
+-    if (visible == cursor_visible) return;
+-    cursor_visible = visible;
+-    wsd_send( WSD_CURSOR_VISIBLE, &(struct wsd_window_flag){ 0, visible }, sizeof(struct wsd_window_flag), NULL, 0, -1 );
+-    {
+-        struct obelisk_win *win;
+-        UINT id = 0;
+-        pthread_mutex_lock( &win_lock );
+-        if ((win = get_win( NtUserGetForegroundWindow() )) && win->created) id = win_id( win );
+-        pthread_mutex_unlock( &win_lock );
+-        update_relative_mouse( id );
+-    }
+-}
+-
+-/* SetCursorPos and the moves of SendInput: the Mac pointer follows (winemac.drv's SetCursorPos). In relative mode
+- * the pointer stands still and the game reads deltas. */
++    /* WM_WINE_SETCURSOR names the window under the pointer (often a
++     * child), not necessarily the application foreground window. */
++    pthread_mutex_lock( &win_lock );
++    if ((win = get_win( root )) && win->created && hidden != win->cursor.hidden)
++    {
++        struct wsd_window_flag req = { win_id( win ), !hidden };
++        if (wsd_send( WSD_CURSOR_VISIBLE, &req, sizeof(req), NULL, 0, -1 ))
++        {
++            win->cursor.hidden = hidden;
++            warp = update_relative_mouse( win );
++        }
++    }
++    pthread_mutex_unlock( &win_lock );
++    if (warp) warp_after_relative( root );
++}
++
+ static BOOL OBELISK_SetCursorPos( INT x, INT y )
+ {
+-    if (relative_window) return TRUE;
+-    __atomic_store_n( &last_warp_ns, now_ns(), __ATOMIC_RELAXED );
+-    TRACE( "warp to %d,%d\n", x, y );
+-    return wsd_send( WSD_CURSOR_WARP, &(struct wsd_cursor_pos){ x, y }, sizeof(struct wsd_cursor_pos), NULL, 0, -1 );
++    return warp_cursor( NtUserGetForegroundWindow(), x, y );
+ }
+
+@@ -1231,11 +1232,20 @@
+     struct wsd_cursor_clip req = { 0 };
+     struct obelisk_win *win;
++    BOOL warp = FALSE;
++    UINT i;
+
+     pthread_mutex_lock( &win_lock );
+-    if (!(win = get_win( foreground )) || !win->created)
+-    {
+-        pthread_mutex_unlock( &win_lock );
+-        return TRUE;
+-    }
++    /* Wine has one clip. A reset can arrive after the foreground changed
++     * or moved to a different process. Release its actual previous owner. */
++    for (i = 0; i < WSD_MAX_WINDOWS; ++i)
++    {
++        struct obelisk_win *old = &windows[i];
++        struct wsd_cursor_clip clear = { i + 1 };
++        if (!old->cursor.clipped || old->hwnd == foreground) continue;
++        if (!wsd_send( WSD_CURSOR_CLIP, &clear, sizeof(clear), NULL, 0, -1 )) continue;
++        old->cursor.clipped = FALSE;
++        update_relative_mouse( old );  /* never warp to the old foreground */
++    }
++    if (!foreground || !(win = get_win( foreground )) || !win->created) goto done;
+     req.window_id = win_id( win );
+     if (clip && !reset)
+@@ -1256,8 +1266,12 @@
+         }
+     }
++    if (wsd_send( WSD_CURSOR_CLIP, &req, sizeof(req), NULL, 0, -1 ))
++    {
++        win->cursor.clipped = req.enable;
++        warp = update_relative_mouse( win );
++    }
++done:
+     pthread_mutex_unlock( &win_lock );
+-    wsd_send( WSD_CURSOR_CLIP, &req, sizeof(req), NULL, 0, -1 );
+-    clip_active = req.enable;
+-    update_relative_mouse( req.window_id );
++    if (warp) warp_after_relative( foreground );
+     return TRUE;
+ }
+@@ -1513,4 +1527,5 @@
+     HWND hwnd = 0;
+     RECT visible = { 0 };
++    struct obelisk_cursor cursor = { 0 };
+
+     if (hdr->type != WSD_EV_RELEASE && hdr->type != WSD_EV_PRESENTED && hdr->type != WSD_EV_ERROR &&
+@@ -1522,4 +1537,5 @@
+             hwnd = win->hwnd;
+             visible = win->visible;
++            cursor = win->cursor;
+         }
+         pthread_mutex_unlock( &win_lock );
+@@ -1577,5 +1593,5 @@
+         const struct wsd_ev_motion *ev = (const void *)payload;
+         /* sent before the last SetCursorPos: Wine's cursor would go back where the game moved it from */
+-        if (ev->time_ns <= __atomic_load_n( &last_warp_ns, __ATOMIC_RELAXED )) break;
++        if (ev->time_ns <= cursor.warp_ns) break;
+         if (hwnd) send_mouse( hwnd, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                               visible.left + (int)ev->x, visible.top + (int)ev->y, 0 );
+@@ -1613,5 +1629,5 @@
+         if (!ev->down) flags <<= 1;
+         /* in relative mode the Mac pointer stands still where the game's cursor is not */
+-        if (relative_window != ev->window_id)
++        if (!cursor.relative)
+             send_mouse( hwnd, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                         visible.left + (int)ev->x, visible.top + (int)ev->y, 0 );
+@@ -1626,5 +1642,5 @@
+         if (!hwnd) break;
+         /* the game hides the cursor or holds it in a rectangle */
+-        if (clip_active || !cursor_visible)
++        if (cursor.clipped || cursor.hidden)
+         {
+             if (!hold_scroll( &held_scroll, ev, &wheel_x, &wheel_y )) break;
+@@ -1641,4 +1657,6 @@
+     {
+         const struct wsd_window_flag *ev = (const void *)payload;
++        relative_rest_x = relative_rest_y = 0;
++        held_scroll = (struct held_scroll){ 0 };
+         TRACE( "focus %u hwnd %p\n", ev->value, hwnd );
+         if (hwnd && ev->value) NtUserPostMessage( hwnd, WM_OBELISK_TAKE_FOCUS, 0, 0 );
