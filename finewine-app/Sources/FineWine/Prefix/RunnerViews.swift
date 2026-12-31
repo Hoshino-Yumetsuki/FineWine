@@ -43,8 +43,7 @@ enum RunnerSettings: Equatable, Sendable {
 }
 
 extension WineRuntime {
-    fileprivate static let darwinFEXID = "fex-darwin-x64"
-    fileprivate var isFEXCandidate: Bool { isRunner && id == Self.darwinFEXID }
+    fileprivate var isFEXCandidate: Bool { isRunner && id == RuntimeStore.fexRunnerID }
 
     var runnerSettings: RunnerSettings {
         guard isFEXCandidate else { return .standard }
@@ -64,12 +63,12 @@ struct RunnerPresentation: DynamicProperty {
 
     /// A missing FEX runner must not silently select bundled Wine in the settings picker.
     static func configurationRuntimeID(_ id: String?, in runtimes: [WineRuntime]) -> String? {
-        if id == WineRuntime.darwinFEXID { return id }
+        if id == RuntimeStore.fexRunnerID { return id }
         return runtimes.runtime(forPrefixRuntimeID: id)?.id ?? id
     }
 
     func settings(for runtime: WineRuntime?, selectedID: String? = nil) -> RunnerSettings {
-        guard let runtime else { return selectedID == WineRuntime.darwinFEXID ? .unconfirmedFEX : .standard }
+        guard let runtime else { return selectedID == RuntimeStore.fexRunnerID ? .unconfirmedFEX : .standard }
         guard runtime.isFEXCandidate else { return .standard }
         guard let confirmed, confirmed.runtime == runtime else { return .unconfirmedFEX }
         return confirmed.settings

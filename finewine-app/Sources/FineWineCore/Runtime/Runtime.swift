@@ -629,7 +629,8 @@ public struct WineRuntime: Equatable, Identifiable, Sendable {
 /// Finds, adds and removes runtimes.
 public struct RuntimeStore {
     public static let manifestName = "runtime.json"
-    static let fexRunnerID = "fex-darwin-x64"
+    /// Stable metadata identity, not an assertion about an installed runner’s capabilities.
+    public static let fexRunnerID = "fex-darwin-x64"
     static let fexTarget = "x64"
 
     /// The folder of the runtime built into the app, inside its Resources.

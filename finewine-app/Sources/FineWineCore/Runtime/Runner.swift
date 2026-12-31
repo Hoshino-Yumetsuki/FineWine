@@ -320,7 +320,7 @@ public struct RunnerClient: Sendable {
     /// change HOME for another runner that uses it to find its own data.
     func processEnvironment(from source: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         var environment = Self.environment(from: source)
-        if runtimeID == "fex-darwin-x64", let base = source[FineWinePaths.homeOverrideVariable], base.hasPrefix("/") {
+        if runtimeID == RuntimeStore.fexRunnerID, let base = source[FineWinePaths.homeOverrideVariable], base.hasPrefix("/") {
             environment["HOME"] = URL(fileURLWithPath: base, isDirectory: true).standardizedFileURL.path
         }
         return environment

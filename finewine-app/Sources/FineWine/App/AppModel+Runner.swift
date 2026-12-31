@@ -19,7 +19,7 @@ extension AppModel {
     func isOnRunner(_ prefix: Prefix) -> Bool {
         guard let id = prefix.metadata.runtimeID else { return false }
         if let runtime = runtimes.first(where: { $0.id == id }) { return runtime.isRunner }
-        return prefix.metadata.runnerTarget != nil || prefix.metadata.programs.contains { $0.runnerKey != nil }
+        return prefix.metadata.looksLikeRunnerPrefix
     }
 
     /// Usable Wine runtimes only: for what needs Wine (a prefix made for an opened file, a bottle).

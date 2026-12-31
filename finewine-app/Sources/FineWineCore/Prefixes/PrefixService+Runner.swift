@@ -60,7 +60,9 @@ extension WineTool {
 extension PrefixMetadata {
     /// Whether what is stored says the prefix was on a runner, for when its runner runtime is
     /// not installed any more: such a prefix must not fall back to Wine.
-    var looksLikeRunnerPrefix: Bool { runnerTarget != nil || programs.contains { $0.runnerKey != nil } }
+    public var looksLikeRunnerPrefix: Bool {
+        runtimeID == RuntimeStore.fexRunnerID || runnerTarget != nil || programs.contains { $0.runnerKey != nil }
+    }
 }
 
 extension PrefixService {

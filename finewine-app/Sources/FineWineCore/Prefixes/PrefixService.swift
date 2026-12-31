@@ -56,7 +56,7 @@ public struct PrefixService {
         // A prefix with no runtime, or whose runtime is gone, uses the one built into the app.
         let chosen = prefix.metadata.runtimeID.flatMap { runtimes.runtime(id: $0) }
         // A prefix that was on a runner has no Wine in it: it never falls back to Wine.
-        if chosen == nil, prefix.metadata.looksLikeRunnerPrefix || prefix.metadata.runtimeID == RuntimeStore.fexRunnerID {
+        if chosen == nil, prefix.metadata.looksLikeRunnerPrefix {
             throw FineWineError(tr("runner.err_runtime_gone", prefix.name, prefix.metadata.runtimeID ?? ""))
         }
         guard let runtime = chosen ?? runtimes.bundled else {

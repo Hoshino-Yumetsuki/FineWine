@@ -232,6 +232,10 @@ final class BundledFEXTests: XCTestCase {
         let service = PrefixService(paths: sandbox.paths, runner: RecordingRunner(), runtimes: store)
         var prefix = Prefix(metadata: PrefixMetadata(name: "X64", runtimeID: id), directory: sandbox.root)
         XCTAssertNil(store.list().runtime(forPrefixRuntimeID: id))
+        // Missing metadata must not reclassify a known runner as a broken Wine installation.
+        XCTAssertTrue(service.isOnRunner(prefix))
+        XCTAssertThrowsError(try service.runnerSetup(for: prefix))
+        XCTAssertEqual(PrefixHealth().check(prefix, runtime: store.bundled).map(\.kind), [.runnerNotChecked])
         XCTAssertThrowsError(try service.runtime(for: prefix))
         prefix.metadata.runnerTarget = "x64"
         XCTAssertThrowsError(try service.runtime(for: prefix))
