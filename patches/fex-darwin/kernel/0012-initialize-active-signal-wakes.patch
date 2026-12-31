@@ -1,0 +1,50 @@
+sig: skip clearing unused wake slots on signal mask changes
+
+Both mask setters start with an empty wake set. Initialize only the task
+count and self-kick flag. The wake code reads only the slots filled as
+it adds tasks, so there is no need to clear all 512 pointers.
+
+Test: tests/runtime/signal-mask-cost.c
+
+Generated-by: LLM
+
+diff --git a/lkd/src/sig/sig_priv.h b/lkd/src/sig/sig_priv.h
+--- a/lkd/src/sig/sig_priv.h
++++ b/lkd/src/sig/sig_priv.h
+@@ -91,6 +91,13 @@
+ #define SIG_WAKESET_MAX 512
+ struct sig_wakeset { int n; int kick_self; lkd_task *t[SIG_WAKESET_MAX]; };
+ 
++/* Add and run only read t[0..n), so an empty set need not clear the task array. */
++static inline void sig_wakeset_init(struct sig_wakeset *ws)
++{
++    ws->n = 0;
++    ws->kick_self = 0;
++}
++
+ /* ---- futex.c: shared sleepers and the robust spin lock, for ntsync.c ------------------------------
+  * A shared sleeper lives in the family's futex.shm: any process of the family can wake it by index, and
+  * signals to its task ring it. sig_shared_sleep returns 1 woken, 0 deadline (lkd_host_mono_ns domain,
+diff --git a/lkd/src/sig/deliver.c b/lkd/src/sig/deliver.c
+--- a/lkd/src/sig/deliver.c
++++ b/lkd/src/sig/deliver.c
+@@ -33,7 +33,8 @@
+ void lkd_sig_set_mask(lkd_task *t, uint64_t mask)
+ {
+     struct lkd_sigproc *sp = sig_proc(t->proc);
+-    struct sig_wakeset ws = { 0 };
++    struct sig_wakeset ws;
++    sig_wakeset_init(&ws);
+     sig_lock(sp);
+     sig_set_blocked_locked(t, sp, mask, &ws);
+     sig_unlock(sp);
+@@ -43,7 +44,8 @@
+ void lkd_sig_set_temp_mask(lkd_task *t, uint64_t mask)
+ {
+     struct lkd_sigproc *sp = sig_proc(t->proc);
+-    struct sig_wakeset ws = { 0 };
++    struct sig_wakeset ws;
++    sig_wakeset_init(&ws);
+     sig_lock(sp);
+     if (!t->restore_sigmask) t->saved_sigmask = atomic_load(&t->sigmask);
+     t->restore_sigmask = 1;
