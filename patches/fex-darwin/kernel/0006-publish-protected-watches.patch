@@ -1,0 +1,145 @@
+lkd: finish protecting all writable aliases before publishing a code watch.
+
+A compiler reusing the bitmap without the watch lock could see a bit
+before the first mprotect, or before the last writable view was armed.
+Release-publish only after the group is protected. If protection fails,
+restore writable views without exposing a partially armed group.
+
+The Darwin frontend checks the published watch on each page of a cached
+range. If arming failed, fall back to instruction validation instead of
+assuming that an unprotected page is stable. Uncached steps do not rearm.
+
+Generated-by: LLM
+
+diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
+--- a/lkd/src/mm/watch.c
++++ b/lkd/src/mm/watch.c
+@@ -1,7 +1,7 @@
+ /* watch.c: host pages that hold translated guest code (FEX "mtrack" self-modifying-code detection).
+  * Owner: mm.
+  *
+- * The engine calls lkd_mm_watch_code() for every range it translated. From then on the host page (16 KiB)
++ * The engine calls lkd_mm_watch_code() before reading code to translate. From then on the host page (16 KiB)
+  * of that range has no PROT_WRITE, even when the guest VMA is writable. The first write faults; the
+  * engine's SIGSEGV/SIGBUS handler (and LKD's own copies) call lkd_mm_code_write_fault(), which drops
+  * the translations of the host page through ops->invalidate_code, clears the watch and makes the page
+@@ -103,10 +103,10 @@
+     return (atomic_load_explicit(&wbits[i >> 6], memory_order_acquire) >> (i & 63)) & 1;
+ }
+ 
+-static int set_bit(uint64_t p)
++static void set_bit(uint64_t p)
+ {
+     uint64_t i = idx(p), m = 1ull << (i & 63);
+-    return (atomic_fetch_or(&wbits[i >> 6], m) & m) != 0;
++    atomic_fetch_or_explicit(&wbits[i >> 6], m, memory_order_release);
+ }
+ 
+ int mm_unwatch_bit(uint64_t p)
+@@ -251,13 +251,29 @@
+             if (d->pages[i] == p) { d->rearmed = 1; break; }
+ }
+ 
+-/* Watch lock held. */
+-static void watch_page(lkd_mm *mm, uint64_t p)
++/* The idempotent compiler fast path reads the bitmap without taking wlk.
++ * No bit in a new group may be visible until every writable view has
++ * lost write permission, including the last one. Watch lock held. */
++static int watch_pages(lkd_mm *mm, uint64_t *pages, int n)
+ {
+-    /* A new view can reuse an address still listed in another object's drop. */
+-    keep_watch(p);
+-    if (set_bit(p)) return;
+-    mm_host_protect(p, mm_hps, wanted_prot(mm, p));
++    int fresh = 0;
++    for (int i = 0; i < n; i++) {
++        uint64_t p = pages[i];
++        /* A view can reuse an address in another object's pending drop. */
++        keep_watch(p);
++        if (mm_watched(p)) continue;
++        int rc = mm_host_protect(p, mm_hps, wanted_prot(mm, p) & ~PROT_WRITE);
++        if (rc) {
++            for (int j = 0; j < fresh; j++) {
++                int prot = wanted_prot(mm, pages[j]);
++                if (prot & PROT_WRITE) mm_host_protect(pages[j], mm_hps, prot);
++            }
++            return rc;
++        }
++        pages[fresh++] = p;
++    }
++    for (int i = 0; i < fresh; i++) set_bit(pages[i]);
++    return 0;
+ }
+ 
+ /* Watch lock held. */
+@@ -269,7 +285,7 @@
+         keep_watch(al[i]); /* a new view is inheriting this watch */
+         any = 1;
+     }
+-    if (any) watch_page(mm, p);
++    if (any) watch_pages(mm, &p, 1);
+ }
+ 
+ #define MAX_VIEWS 32
+@@ -368,7 +384,8 @@
+             uint64_t qe = sh[i].hi;
+             for (uint64_t q = mm_next_watched(sh[i].lo, qe); q < qe; q = mm_next_watched(q + mm_hps, qe)) {
+                 keep_watch(q);
+-                watch_page(mm, q - sh[i].shift);
++                uint64_t p = q - sh[i].shift;
++                watch_pages(mm, &p, 1);
+             }
+         }
+     }
+@@ -391,7 +408,8 @@
+         if (mm_watched(p)) { keep_watch(p); continue; }
+         uint64_t al[MAX_ALIASES];
+         int n = mm_alias_pages(mm, p, al, MAX_ALIASES);   /* p itself, and every view of the same bytes */
+-        for (int i = 0; i < n; i++) watch_page(mm, al[i]);
++        int rc = watch_pages(mm, al, n);
++        if (rc) { mm_watch_unlock(); return rc; }
+     }
+     mm_watch_unlock();
+     return 0;
+diff --git a/fexdarwin/include/DarwinSyscallHandler.h b/fexdarwin/include/DarwinSyscallHandler.h
+--- a/fexdarwin/include/DarwinSyscallHandler.h
++++ b/fexdarwin/include/DarwinSyscallHandler.h
+@@ -14,7 +14,7 @@
+ public:
+   void HandleSyscall(FEXCore::Core::CpuStateFrame* Frame) override;
+   void MarkGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
+-  bool NeedsCodeValidation(uint64_t Start, uint64_t Length) override;
++  bool NeedsCodeValidation(uint64_t Start, uint64_t Length, bool RequireWatch) override;
+   void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
+   FEXCore::HLE::ExecutableRangeInfo QueryGuestExecutableRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Address) override;
+   std::optional<FEXCore::ExecutableFileSectionInfo> LookupExecutableFileSection(FEXCore::Core::InternalThreadState* Thread, uint64_t GuestAddr) override {
+diff --git a/fexdarwin/src/DarwinSyscallHandler.cpp b/fexdarwin/src/DarwinSyscallHandler.cpp
+--- a/fexdarwin/src/DarwinSyscallHandler.cpp
++++ b/fexdarwin/src/DarwinSyscallHandler.cpp
+@@ -198,6 +198,7 @@
+ 
+ extern "C" int fexdarwin_lkd_vma_at(uint64_t gva, uint64_t* start, uint64_t* end, uint32_t* prot);
+ extern "C" int fexdarwin_lkd_watch_code(uint64_t gva, uint64_t len);
++extern "C" int fexdarwin_lkd_code_watched(uint64_t gva);
+ extern "C" void fexdarwin_lkd_guard_close_all(void);
+ 
+ extern "C" int fexdarwin_lkd_guard_aliases(uint64_t gva, const void* alias[4], const uint64_t** gen, uint64_t* gen_now);
+@@ -266,8 +267,16 @@
+   }
+ }
+ 
+-bool DarwinSyscallHandler::NeedsCodeValidation(uint64_t Start, uint64_t Length) {
+-  return LkdEnabled() && CodeValidation::Validated(Start, Length);
++bool DarwinSyscallHandler::NeedsCodeValidation(uint64_t Start, uint64_t Length, bool RequireWatch) {
++  if (!LkdEnabled()) return false;
++  if (CodeValidation::Validated(Start, Length)) return true;
++  // A failed watch leaves the page unarmed. A single step deliberately runs without rearming it.
++  if (RequireWatch) {
++    for (uint64_t P = Start & FEXCore::Utils::FEX_HOST_PAGE_MASK; P < Start + Length; P += FEXCore::Utils::FEX_HOST_PAGE_SIZE) {
++      if (!fexdarwin_lkd_code_watched(P)) return true;
++    }
++  }
++  return false;
+ }
+ 
+ void DarwinSyscallHandler::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {

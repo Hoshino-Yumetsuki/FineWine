@@ -1,0 +1,812 @@
+FEXCore: watch guest code before decoding or reviving a translation.
+
+A store to a page first reached through a multiblock branch could run
+between decode and the first write watch. The JIT would publish stale
+code, and a later hash could associate it with the new bytes.
+
+Under the shared invalidation lock, arm each page before the first read
+and check for a transition to instruction validation after marking it.
+Use the actual bytes consumed by the decoder for validation, including
+immediates and partial fetches. Do not rearm an uncached single step or
+cacheability probe. Keep page-to-entry invalidation records independent
+of watch installation.
+
+Re-arm candidates before hashing. Do not reuse snapshots that depend on
+per-instruction checks or guarded views. For the optional disk cache,
+cover masked relocation fields too, read through the guest base, and
+exclude entries made with the old ordering. SMC=none still opts out of
+write tracking.
+
+Generated-by: LLM
+
+diff --git a/FEXCore/Source/Interface/Core/CodeCache.cpp b/FEXCore/Source/Interface/Core/CodeCache.cpp
+--- a/FEXCore/Source/Interface/Core/CodeCache.cpp
++++ b/FEXCore/Source/Interface/Core/CodeCache.cpp
+@@ -5,6 +5,7 @@
+ #include "FEXCore/Utils/TypeDefines.h"
+ #include "FEXCore/fextl/memory.h"
+ #include <FEXCore/Utils/Profiler.h>
++#include <FEXCore/Utils/GuestBase.h>
+ #include <FEXCore/Utils/SpinWaitLock.h>
+ 
+ #include <Interface/Context/Context.h>
+@@ -531,7 +532,7 @@
+ 
+ static inline int64_t ReadLiveGuestData(uint64_t SiteAddress, uint8_t ValueSize) {
+   uint64_t Raw = 0;
+-  memcpy(&Raw, reinterpret_cast<const void*>(SiteAddress), ValueSize);
++  memcpy(&Raw, G2H(SiteAddress), ValueSize);
+   // manual sign-extension from guest live bytes
+   if (ValueSize == 1) {
+     return (int8_t)Raw;
+@@ -559,7 +560,7 @@
+ }
+ 
+ static inline void ApplyPatchableCRCMoveRelocation(uint64_t SiteAddress, uint8_t ValueSize, uint8_t RegisterIndex, CPU::Arm64Emitter& Emitter) {
+-  const uint64_t Target = FEXCore::Utils::crc32(reinterpret_cast<const uint8_t*>(SiteAddress), ValueSize);
++  const uint64_t Target = FEXCore::Utils::crc32(static_cast<const uint8_t*>(G2H(SiteAddress)), ValueSize);
+   Emitter.LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Register(RegisterIndex), Target, CPU::Arm64Emitter::PadType::DOPAD);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -30,7 +30,6 @@
+ #include "Interface/IR/RegisterAllocationData.h"
+ #include "Utils/Allocator.h"
+ #include "Utils/Allocator/HostAllocator.h"
+-#include "Utils/crc32.h"
+ #include <FEXCore/Utils/GuestBase.h>
+ #include <FEXCore/Utils/SpinWaitLock.h>
+ #include "Utils/variable_length_integer.h"
+@@ -69,6 +68,7 @@
+ #include <functional>
+ #include <mutex>
+ #include <queue>
++#include <ranges>
+ #include <shared_mutex>
+ #include <signal.h>
+ #include <stdio.h>
+@@ -590,16 +590,7 @@
+     const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+     const auto& CodeBlocks = BlockInfo->Blocks;
+ 
+-    // Pages whose writes the frontend does not track (SyscallHandler::NeedsCodeValidation): their instructions are
+-    // checked before they run, as with SMCChecks=full.
+-    fextl::vector<uint64_t> ValidatedPages;
+-    if (Config.SMCChecks == FEXCore::Config::CONFIG_SMC_MTRACK) {
+-      for (auto CodePage : BlockInfo->CodePages) {
+-        if (SyscallHandler->NeedsCodeValidation(CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+-          ValidatedPages.push_back(CodePage);
+-        }
+-      }
+-    }
++    const auto& ValidatedPages = BlockInfo->ValidatedPages;
+ 
+     Thread->OpDispatcher->BeginFunction(GuestRIP, &CodeBlocks, BlockInfo->TotalInstructionCount, BlockInfo->Is64BitMode,
+                                         AreMonoHacksActive() && MonoBackpatcherBlock.load(std::memory_order_relaxed) == GuestRIP);
+@@ -694,29 +685,17 @@
+ 
+         const bool ValidateInst = Config.SMCChecks == FEXCore::Config::CONFIG_SMC_FULL || Block.ForceFullSMCDetection ||
+                                   std::any_of(ValidatedPages.begin(), ValidatedPages.end(), [&](uint64_t Page) {
+-                                    return InstAddress < Page + FEXCore::Utils::FEX_PAGE_SIZE && InstAddress + DecodedInfo->InstSize > Page;
++                                    return InstAddress < Page + FEXCore::Utils::FEX_PAGE_SIZE && InstAddress + DecodedInfo->ValidationSize > Page;
+                                   });
+ 
+-        // An instruction with no decoded bytes (fetch from a non-executable address, invalid or unimplemented
+-        // instruction) has nothing to check and raises its fault. A check of zero bytes compared the CRC with a register
+-        // it never computed: the block removed itself and was rebuilt in a loop, and the fault never came.
+-        if (ValidateInst && DecodedInfo->InstSize) {
+-          auto ExistingCodePtr = reinterpret_cast<uint8_t*>(Block.Entry + BlockInstructionsLength);
++        // A fault before the first byte has no CRC to check. A failed decode may still have read
++        // a prefix or invalid opcode that a subsequent store can change into a valid instruction.
++        if (ValidateInst && DecodedInfo->ValidationSize) {
+           auto InstAddressReg = Thread->OpDispatcher->_EntrypointOffset(GPRSize, InstAddress - GuestRIP);
+-
+-          // The CRC is computed on the host copy of the guest code (ValidateCode adds the guest base in the JIT too).
+-          // Darwin port: through the decoder's views of a guarded host page, as the decoder read these bytes.
+-          uint8_t InstBytes[16];
+-          for (uint64_t i = 0; i < DecodedInfo->InstSize && i < sizeof(InstBytes); ++i) {
+-            const uint64_t ByteAddress = Block.Entry + BlockInstructionsLength + i;
+-            const uint8_t* Guarded = Thread->FrontendDecoder->GuardedByte(ByteAddress);
+-            InstBytes[i] = Guarded ? *Guarded : *static_cast<const uint8_t*>(FEXCore::G2H(ByteAddress));
+-          }
+-          auto Value = FEXCore::Utils::crc32(InstBytes, DecodedInfo->InstSize);
+           auto CRC = WantsDiskCachePatching ?
+-                       Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, Value, (int64_t)ExistingCodePtr, DecodedInfo->InstSize) :
+-                       Thread->OpDispatcher->Constant(Value);
+-          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, DecodedInfo->InstSize);
++                       Thread->OpDispatcher->_PatchableGuestCRC(IR::OpSize::i64Bit, DecodedInfo->CRC, InstAddress, DecodedInfo->ValidationSize) :
++                       Thread->OpDispatcher->Constant(DecodedInfo->CRC);
++          auto CodeChanged = Thread->OpDispatcher->_ValidateCode(CRC, InstAddressReg, DecodedInfo->ValidationSize);
+ 
+           auto InvalidateCodeCond = Thread->OpDispatcher->CondJump(CodeChanged);
+ 
+@@ -942,32 +921,11 @@
+ } // namespace
+ 
+ // Darwin port: ReviveTranslations (GuestToHostMap::CompiledUnit in LookupCache.h).
+-static bool UnitNeedsValidation(FEXCore::HLE::SyscallHandler* Handler, const fextl::vector<uint64_t>& CodePages) {
+-  for (auto Page : CodePages) {
+-    if (Handler->NeedsCodeValidation(Page, FEXCore::Utils::FEX_PAGE_SIZE)) {
+-      return true;
+-    }
+-  }
+-  return false;
+-}
+-
+-static uint64_t HashGuestRanges(FEXCore::Core::InternalThreadState* Thread, FEXCore::HLE::SyscallHandler* Handler,
+-                                const fextl::vector<std::pair<uint64_t, uint64_t>>& Ranges) {
++static uint64_t HashGuestRanges(const fextl::vector<std::pair<uint64_t, uint64_t>>& Ranges) {
+   // Chained: each range is hashed with the hash of the ranges before it as the seed.
+   uint64_t Hash = 0;
+   for (const auto& [Start, Size] : Ranges) {
+-    if (Handler->CanReadGuestCode(Start, Size)) {
+-      Hash = XXH3_64bits_withSeed(FEXCore::G2H(Start), Size, Hash);
+-      continue;
+-    }
+-    // Darwin port: a guarded host page. Through the decoder's views, as it read these bytes: reading the page opens it
+-    // for every thread, which then read the 4 KiB pieces the guest forbids.
+-    fextl::vector<uint8_t> Bytes(Size);
+-    for (uint64_t i = 0; i < Size; ++i) {
+-      const uint8_t* Guarded = Thread->FrontendDecoder->GuardedByte(Start + i);
+-      Bytes[i] = Guarded ? *Guarded : *static_cast<const uint8_t*>(FEXCore::G2H(Start + i));
+-    }
+-    Hash = XXH3_64bits_withSeed(Bytes.data(), Size, Hash);
++    Hash = XXH3_64bits_withSeed(FEXCore::G2H(Start), Size, Hash);
+   }
+   return Hash;
+ }
+@@ -1001,7 +959,21 @@
+   }
+ 
+   const bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
+-  if (Config.ReviveTranslations) {
++  const bool Revive = Config.ReviveTranslations && Config.SMCChecks != FEXCore::Config::CONFIG_SMC_FULL;
++  const uint64_t InvalidationsBefore = CodeInvalidations.Requests.load(std::memory_order_acquire);
++  const auto Touched = [&](const auto& Pages) {
++    if (CodeInvalidations.Requests.load(std::memory_order_acquire) == InvalidationsBefore) {
++      return false;
++    }
++    for (const auto Page : Pages) {
++      const auto Base = Page & FEXCore::Utils::FEX_HOST_PAGE_MASK;
++      if (CodeInvalidations.MayHaveTouched(InvalidationsBefore, Base, Base + FEXCore::Utils::FEX_HOST_PAGE_SIZE)) {
++        return true;
++      }
++    }
++    return false;
++  };
++  if (Revive) {
+     // A unit an invalidation dropped, whose guest bytes are back unchanged (and still executable): map it again.
+     std::optional<GuestToHostMap::CompiledUnit> Dead;
+     {
+@@ -1011,24 +983,18 @@
+         Dead = It->second;
+       }
+     }
+-    // A translation made without byte checks must not come back to a page that left write tracking: no write fault
+-    // would drop it any more (and the reverse would only cost time, but is refused alike).
+-    bool Executable = Dead.has_value() && UnitNeedsValidation(SyscallHandler, Dead->CodePages) == Dead->Validated;
+-    // Executable, and readable without opening a guarded host page: opening one lets other threads read its 4 KiB pages
+-    // that the guest forbids (THEIA's encrypted code) without the fault the packer waits for.
++    // Only watched units are retained in mtrack mode. Re-arm every page before hashing,
++    // outside the lookup lock. A single newly validated page rules out the whole unit.
++    bool Executable = Dead.has_value();
+     for (size_t i = 0; Executable && i < Dead->CodePages.size(); i++) {
+-      Executable = SyscallHandler->QueryGuestExecutableRange(Thread, Dead->CodePages[i]).Size != 0 &&
+-                   SyscallHandler->CanReadGuestCode(Dead->CodePages[i], FEXCore::Utils::FEX_PAGE_SIZE);
++      const auto Page = Dead->CodePages[i];
++      Executable = SyscallHandler->QueryGuestExecutableRange(Thread, Page).Size != 0 &&
++                   Thread->FrontendDecoder->PrepareCachedCode(Page, FEXCore::Utils::FEX_PAGE_SIZE);
+     }
+-    if (Executable && HashGuestRanges(Thread, SyscallHandler, Dead->Ranges) == Dead->Hash) {
++    if (Executable && !Touched(Dead->CodePages) && HashGuestRanges(Dead->Ranges) == Dead->Hash && !Touched(Dead->CodePages)) {
++      auto EntryPoints = std::views::keys(Dead->Entries);
+       for (auto CodePage : Dead->CodePages) {
+-        fextl::set<uint64_t> Entries;
+-        for (const auto& [Guest, Host] : Dead->Entries) {
+-          Entries.insert(Guest);
+-        }
+-        if (Thread->LookupCache->AddBlockExecutableRange(Thread, Entries, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+-          SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+-        }
++        Thread->LookupCache->AddBlockExecutableRange(Thread, EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+       }
+       uintptr_t HostCode = 0;
+       fextl::vector<std::pair<uint64_t, void*>> Entries;
+@@ -1045,10 +1011,8 @@
+       }
+     }
+   }
+-  // Invalidations asked for from here on may have changed the bytes this compilation decodes.
+-  const uint64_t InvalidationsBefore = CodeInvalidations.Requests.load(std::memory_order_acquire);
+ 
+-  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst);
++  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, MaxInst, true);
+ 
+   std::optional<ExecutableFileSectionInfo> Region = SyscallHandler->LookupExecutableFileSection(Thread, GuestRIP);
+   std::optional<DiskCache::CodeHitData> Hit;
+@@ -1056,13 +1020,14 @@
+   {
+     FEXCORE_PROFILE_ACCUMULATION(Thread, AccumulatedDiskCacheLookupTime);
+     Hit = DiskCache.Lookup(Thread, Region, GuestRIP, DiskCacheGuestCodeKey);
++    if (Hit && Touched(Hit->GuestPages)) {
++      Hit.reset();
++    }
+     if (Hit && !DiskCache.IsValidating()) {
+       auto LoadedCode = Thread->CPUBackend->LoadCachedCode(Hit->HostCode);
+       if (LoadedCode.BlockBegin) {
+         for (auto& CodePage : Hit->GuestPages) {
+-          if (Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+-            SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+-          }
++          Thread->LookupCache->AddBlockExecutableRange(Thread, Hit->EntryPointRIPs, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+         }
+ 
+         LOGMAN_THROW_A_FMT(Hit->EntryPointRIPs.size() == Hit->EntryPointHostOffsets.size(), "Mismatched Disk Cache entrypoint pairs!");
+@@ -1148,31 +1113,26 @@
+   }
+ 
+   fextl::vector<uint64_t> CodePages;
++  const auto* BlockInfo = NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
+ 
+-  if (NeedsAddGuestCodeRanges) {
+-    // Track in the guest to host map all entrypoints for all pages the compiled block touches, if any page didn't previously
+-    // contain code, inform the frontend so it can setup SMC detection.
+-    auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
++  if (BlockInfo) {
++    // The decoder has already armed the watches. Record all entrypoints before releasing the shared lock.
+     CodePages.reserve(BlockInfo->CodePages.size());
+     CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
+     for (auto CodePage : BlockInfo->CodePages) {
+-      if (Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+-        SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+-      }
++      Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+     }
+   }
+ 
+   // Disk Cache
+   if (!CodeCache.IsGeneratingCache) {
+-    if (DiskCacheGuestCodeKey) {
++    if (DiskCacheGuestCodeKey && BlockInfo && BlockInfo->CanHashCode) {
+       std::span<const FEXCore::CPU::Relocation> Relocations;
+       if (DebugData && DebugData->Relocations) {
+         Relocations = *DebugData->Relocations;
+       }
+-      std::span<const uint8_t> GuestCode = {reinterpret_cast<const uint8_t*>(StartAddr), Length};
+-      const Frontend::Decoder::DecodedBlockInformation* BlockInfo =
+-        NeedsAddGuestCodeRanges ? Thread->FrontendDecoder->GetDecodedBlockInfo() : nullptr;
+-      DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo);
++      std::span<const uint8_t> GuestCode = {static_cast<const uint8_t*>(FEXCore::G2H(StartAddr)), Length};
++      DiskCache.Store(Thread, Region, GuestRIP, *DiskCacheGuestCodeKey, GuestCode, CompiledCode, Relocations, BlockInfo, InvalidationsBefore);
+     }
+ 
+     if (CodeMapWriter && Region && Region->FileStartVA != 0) {
+@@ -1190,10 +1150,8 @@
+     Thread->LookupCache->AddBlockMappings(Thread, Entries, CodePages);
+   }
+ 
+-  if (Config.ReviveTranslations && NeedsAddGuestCodeRanges) {
+-    auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+-    GuestToHostMap::CompiledUnit Unit {
+-      .CodePages = CodePages, .Hash = 0, .MaxInst = MaxInst, .TF = TFSet, .Validated = UnitNeedsValidation(SyscallHandler, CodePages)};
++  if (Revive && BlockInfo && BlockInfo->CanHashCode && !Touched(CodePages)) {
++    GuestToHostMap::CompiledUnit Unit {.CodePages = std::move(CodePages), .Hash = 0, .MaxInst = MaxInst, .TF = TFSet};
+     for (auto [GuestAddr, HostAddr] : CompiledCode.EntryPoints) {
+       Unit.Entries.emplace_back(GuestAddr, reinterpret_cast<uint64_t>(HostAddr));
+     }
+@@ -1208,15 +1166,21 @@
+         Unit.Ranges.emplace_back(Block.Entry, Block.Size);
+       }
+     }
+-    Unit.Hash = HashGuestRanges(Thread, SyscallHandler, Unit.Ranges);
+-    // Kept only if no invalidation of its pages was asked for since before the decoder ran: the bytes hashed are the
+-    // ones decoded.
+-    bool Touched = Faulting || Unit.Ranges.empty();
+-    for (size_t i = 0; !Touched && i < Unit.CodePages.size(); i++) {
+-      Touched = CodeInvalidations.MayHaveTouched(InvalidationsBefore, Unit.CodePages[i] & ~(FEXCore::Utils::FEX_HOST_PAGE_SIZE - 1),
+-                                                 (Unit.CodePages[i] | (FEXCore::Utils::FEX_HOST_PAGE_SIZE - 1)) + 1);
++    // Protection can change while the backend compiles. Never hash through a newly guarded page.
++    bool Readable = !Faulting && !Unit.Ranges.empty();
++    uint64_t LastPage = ~0ULL;
++    for (auto Page : Unit.CodePages) {
++      const auto Base = Page & FEXCore::Utils::FEX_HOST_PAGE_MASK;
++      if (Base != LastPage && !SyscallHandler->CanReadGuestCode(Base, FEXCore::Utils::FEX_HOST_PAGE_SIZE)) {
++        Readable = false;
++        break;
++      }
++      LastPage = Base;
+     }
+-    if (!Touched) {
++    if (Readable) {
++      Unit.Hash = HashGuestRanges(Unit.Ranges);
++    }
++    if (Readable && !Touched(Unit.CodePages)) {
+       auto lk = Thread->LookupCache->AcquireWriteLock();
+       Thread->LookupCache->Shared->Units.insert_or_assign(GuestRIP, std::move(Unit));
+     }
+@@ -1243,7 +1207,7 @@
+   // Invalidate might take a unique lock on this, to guarantee that during invalidation no code gets compiled
+   auto lk = GuardSignalDeferringSection<std::shared_lock>(CodeInvalidationMutex, Thread);
+ 
+-  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 1);
++  Thread->FrontendDecoder->SetupDecodeInstructionsAtEntry(Thread, GuestRIP, 1, false);
+   auto [CompiledCode, DebugData, StartAddr, Length, _] = CompileCode(Thread, GuestRIP, 1);
+   auto CodePtr = CompiledCode.EntryPoints[GuestRIP];
+   if (CodePtr == nullptr) {
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.cpp b/FEXCore/Source/Interface/Core/DiskCache.cpp
+--- a/FEXCore/Source/Interface/Core/DiskCache.cpp
++++ b/FEXCore/Source/Interface/Core/DiskCache.cpp
+@@ -6,6 +6,7 @@
+ #include "Interface/Context/Context.h"
+ 
+ #include <FEXCore/Config/Config.h>
++#include <FEXCore/Core/CodeInvalidation.h>
+ #include <FEXCore/Core/DiskCache.h>
+ #include <FEXCore/Core/DiskCacheFileMapper.h>
+ #include <FEXCore/fextl/memory.h>
+@@ -13,6 +14,7 @@
+ #include <FEXCore/HLE/SyscallHandler.h>
+ #include <FEXCore/Utils/File.h>
+ #include <FEXCore/Utils/FileUtils.h>
++#include <FEXCore/Utils/GuestBase.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/Profiler.h>
+ #include <FEXCore/Utils/TypeDefines.h>
+@@ -552,7 +554,7 @@
+ 
+   std::optional<CodeHitData> DiskCache::Lookup(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region,
+                                                uint64_t GuestRIP, std::optional<uint64_t>& GuestCodeKey) {
+-    if (!IsReadingDiskCache()) {
++    if (!IsReadingDiskCache() || CTX->Config.SMCChecks == Config::CONFIG_SMC_FULL) {
+       return std::nullopt;
+     }
+     if (Region && Region->FileStartVA) {
+@@ -567,6 +569,9 @@
+       }
+       Thread->FrontendDecoder->DecodeLoop(reinterpret_cast<const uint8_t*>(GuestRIP), AnonPrefixGuestBytes);
+       const auto* BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
++      if (!BlockInfo->CanHashCode) {
++        return std::nullopt;
++      }
+ 
+       XXH3_state_t HashState;
+       XXH3_64bits_reset(&HashState);
+@@ -577,11 +582,11 @@
+         uint64_t HashStart = SubBlock.Entry;
+         // skip over masked in-block data and data/etc gaps between blocks
+         for (auto& DataMask : SubBlock.DataMasks) {
+-          XXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart), DataMask.FieldAddress - HashStart);
++          XXH3_64bits_update(&HashState, G2H(HashStart), DataMask.FieldAddress - HashStart);
+           HashStart = DataMask.FieldAddress + DataMask.ValueSize;
+         }
+         if (HashStart != SubBlock.Entry + SubBlock.Size) {
+-          XXH3_64bits_update(&HashState, reinterpret_cast<const uint8_t*>(HashStart), SubBlock.Size - (HashStart - SubBlock.Entry));
++          XXH3_64bits_update(&HashState, G2H(HashStart), SubBlock.Size - (HashStart - SubBlock.Entry));
+         }
+       }
+       GuestCodeKey = XXH3_64bits_digest(&HashState);
+@@ -602,6 +607,8 @@
+       MakeLookupKey(Thread, *GuestCodeKey, RangeInfo.Writable, GuestRIP == CTX->GetMonoBackPatcherBlock().load(std::memory_order_relaxed));
+ 
+     XXH128_hash_t LiveGuestHash;
++    const auto* LiveGuest = static_cast<const uint8_t*>(G2H(GuestRIP));
++    uint64_t PreparedSize = 0;
+     uint64_t LastFootprintHashed = 0;
+     bool FirstHash = true; // 0 is probably a valid footprint hash so we need an extra bit there
+     bool TriedMainEntry = false;
+@@ -692,6 +699,15 @@
+         continue;
+       }
+ 
++      // A masked operand can extend onto a page not covered by the hashed extents.
++      // Protect the whole executable span, including relocation reads, once per lookup.
++      if (EntryUnderReview->GuestSize > PreparedSize) {
++        if (!Thread->FrontendDecoder->PrepareCachedCode(GuestRIP + PreparedSize, EntryUnderReview->GuestSize - PreparedSize)) {
++          return std::nullopt;
++        }
++        PreparedSize = EntryUnderReview->GuestSize;
++      }
++
+       // if (Entry.GuestExtents.size()) {
+       //   LogMan::Msg::IFmt("lookup! length {:d}", Entry.GuestSize);
+       //   for(uint32_t i = 0; i < Entry.GuestExtents.size(); i+=2 ) {
+@@ -705,7 +721,7 @@
+           XXH3_state_t HashState;
+           XXH3_128bits_reset(&HashState);
+           for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
+-            XXH3_128bits_update(&HashState, reinterpret_cast<uint8_t*>(GuestRIP) + Entry.GuestExtents[i], Entry.GuestExtents[i + 1]);
++            XXH3_128bits_update(&HashState, LiveGuest + Entry.GuestExtents[i], Entry.GuestExtents[i + 1]);
+           }
+           LiveGuestHash = XXH3_128bits_digest(&HashState);
+           LastFootprintHashed = CurrentFootprint;
+@@ -719,7 +735,6 @@
+           fextl::vector<uint8_t> GuestCode(Entry.GuestSize);
+           if (Entry.Size >= Entry.GuestSize && Entry.DB && Entry.DB->ReadCacheBlob(Entry.Offset + Entry.Size - Entry.GuestSize, GuestCode)) {
+             const uint8_t* CachedGuest = GuestCode.data();
+-            const uint8_t* LiveGuest = reinterpret_cast<const uint8_t*>(GuestRIP);
+             uint64_t DiffCount = 0;
+             uint64_t DiffOffset = 0;
+             for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
+@@ -765,14 +780,8 @@
+     IndexEntry& Entry = *EntryUnderReview;
+ 
+     fextl::vector<uint64_t> GuestPages;
+-    for (uint32_t i = 0; i < Entry.GuestExtents.size(); i += 2) {
+-      uint64_t FirstPage = (Entry.GuestExtents[i] + GuestRIP) & Utils::FEX_PAGE_MASK;
+-      uint64_t LastPage = (Entry.GuestExtents[i] + GuestRIP + Entry.GuestExtents[i + 1] - 1) & Utils::FEX_PAGE_MASK;
+-      for (uint64_t Page = FirstPage; Page <= LastPage; Page += Utils::FEX_PAGE_SIZE) {
+-        if (GuestPages.size() == 0 || Page != GuestPages.back()) {
+-          GuestPages.push_back(Page);
+-        }
+-      }
++    for (uint64_t Page = GuestRIP & Utils::FEX_PAGE_MASK; Page < GuestRIP + Entry.GuestSize; Page += Utils::FEX_PAGE_SIZE) {
++      GuestPages.push_back(Page);
+     }
+ 
+     // this seems to be a full hit, pull from disk and check the entry is big enough to have everything (except GuestCode)
+@@ -980,11 +989,14 @@
+ 
+   bool DiskCache::Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP,
+                         uint64_t GuestCodeKey, std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
+-                        std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo) {
++                        std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo,
++                        uint64_t InvalidationsBefore) {
+     if (!IsWritingDiskCache()) {
+       return false;
+     }
+-    if (!DecodedBlockInfo) {
++    const auto Start = GuestRIP & Utils::FEX_HOST_PAGE_MASK;
++    const auto End = (GuestRIP + GuestCode.size() + Utils::FEX_HOST_PAGE_SIZE - 1) & Utils::FEX_HOST_PAGE_MASK;
++    if (!DecodedBlockInfo || Context::CodeInvalidations.MayHaveTouched(InvalidationsBefore, Start, End)) {
+       return false;
+     }
+     // check for any reloc targets outside of our jurisdiction
+@@ -1173,11 +1185,23 @@
+     //     LogMan::Msg::IFmt("extent {} {}", ExactGuestCodeExtents[i], ExactGuestCodeExtents[i]+ExactGuestCodeExtents[i+1]);
+     //   }
+     // }
++    // Hash the same bytes that readers will see. Never read gaps between decoded blocks.
++    auto* Snapshot = BlobData + GuestCodeOffset;
++    for (const auto& Block : DecodedBlockInfo->Blocks) {
++      if (!CTX->SyscallHandler->CanReadGuestCode(Block.Entry, Block.Size)) {
++        return false;
++      }
++      const auto Offset = Block.Entry - GuestRIP;
++      memcpy(Snapshot + Offset, GuestCode.data() + Offset, Block.Size);
++    }
++    if (Context::CodeInvalidations.MayHaveTouched(InvalidationsBefore, Start, End)) {
++      return false;
++    }
+     {
+       XXH3_state_t HashState;
+       XXH3_128bits_reset(&HashState);
+       for (uint32_t i = 0; i < ExactGuestCodeExtents.size(); i += 2) {
+-        XXH3_128bits_update(&HashState, GuestCode.data() + ExactGuestCodeExtents[i], ExactGuestCodeExtents[i + 1]);
++        XXH3_128bits_update(&HashState, Snapshot + ExactGuestCodeExtents[i], ExactGuestCodeExtents[i + 1]);
+       }
+       Header.GuestHash = XXH3_128bits_digest(&HashState);
+     }
+@@ -1221,8 +1245,6 @@
+       }
+     }
+ 
+-    memcpy(BlobData + GuestCodeOffset, GuestCode.data(), GuestCode.size());
+-
+     MesaFOZ::foz_payload_key Key = {};
+     {
+       XXH3_state_t HashState;
+diff --git a/FEXCore/Source/Interface/Core/DiskCache.h b/FEXCore/Source/Interface/Core/DiskCache.h
+--- a/FEXCore/Source/Interface/Core/DiskCache.h
++++ b/FEXCore/Source/Interface/Core/DiskCache.h
+@@ -197,7 +197,8 @@
+                   std::optional<ExecutableFileSectionInfo> Region);
+     bool Store(Core::InternalThreadState* Thread, std::optional<ExecutableFileSectionInfo> Region, uint64_t GuestRIP, uint64_t GuestCodeKey,
+                std::span<const uint8_t> GuestCode, const CPU::CPUBackend::CompiledCode& CompiledCode,
+-               std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo);
++               std::span<const FEXCore::CPU::Relocation> Relocations, const Frontend::Decoder::DecodedBlockInformation* DecodedBlockInfo,
++               uint64_t InvalidationsBefore);
+ 
+     bool IsWritingDiskCache() const {
+       return WritingDiskCache;
+@@ -254,7 +255,7 @@
+   // The current version of the diskcache.
+   // This must be changed any time codegen changes occur!
+   // Be aware of the impact of changing this frequently!
+-  static constexpr uint16_t FormatVersion = 53;
++  static constexpr uint16_t FormatVersion = 54;
+ 
+   static constexpr uint32_t LOOKUP_KEY_MAX_BUCKET_DEPTH = 500;
+ 
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -12,6 +12,7 @@
+ #include "Interface/Core/OpcodeDispatcher.h"
+ #include "Interface/Core/X86Tables/X86Tables.h"
+ #include "Interface/Core/LookupCache.h"
++#include "Utils/crc32.h"
+ 
+ #include <array>
+ #include <algorithm>
+@@ -89,6 +90,33 @@
+   }
+ }
+ 
++// The host can switch a page to per-instruction validation instead of arming a watch.
++// Ask *after* marking: a transition during MarkGuestExecutableRange must not look like
++// a successful watch. Later transitions invalidate under the exclusive lock.
++bool Decoder::PrepareCode(uint64_t Start, uint64_t Length, bool TrackWrites) const {
++  if (CTX->Config.SMCChecks != Config::CONFIG_SMC_MTRACK) {
++    return CTX->Config.SMCChecks == Config::CONFIG_SMC_NONE;
++  }
++  if (TrackWrites) {
++    CTX->SyscallHandler->MarkGuestExecutableRange(Thread, Start, Length);
++  }
++  return !CTX->SyscallHandler->NeedsCodeValidation(Start, Length, TrackWrites);
++}
++
++bool Decoder::PrepareCachedCode(uint64_t Start, uint64_t Length) const {
++  return CTX->SyscallHandler->CanReadGuestCode(Start, Length) && PrepareCode(Start, Length, true);
++}
++
++void Decoder::AddCodePage(uint64_t Page) {
++  CurrentCodePage = Page;
++  if (BlockInfo.CodePages.insert(Page).second && CTX->Config.SMCChecks == Config::CONFIG_SMC_MTRACK &&
++      !PrepareCode(Page, Utils::FEX_PAGE_SIZE, CacheBlock)) {
++    BlockInfo.ValidatedPages.push_back(Page);
++    BlockInfo.CanHashCode = false;
++    CaptureCRC = true;
++  }
++}
++
+ int32_t Decoder::CheckRangeExecutable(uint64_t Address, uint64_t Size) {
+   // Check for wraparound
+   if (Address + Size < Address) {
+@@ -151,6 +179,8 @@
+   if (Page != GuardPage) {
+     GuardPage = Page;
+     GuardActive = CTX->SyscallHandler->GuardedCodeViews(Page, GuardViews);
++    // A guarded store can use another view. Do not pair the decoded code with a later read.
++    BlockInfo.CanHashCode &= !GuardActive;
+   }
+   if (!GuardActive) {
+     return nullptr;
+@@ -179,28 +209,25 @@
+   LastFieldReadOffset = (uint8_t)InstructionSize;
+   LastFieldReadSize = Size;
+   auto ReadableSize = CheckRangeExecutable(Address, Size);
+-  if (ReadableSize == Size) {
++  if (ReadableSize == Size && InstructionSize + Size <= MAX_INST_SIZE) {
+     // Byte by byte: the field may straddle two 4 KiB pieces, only one of which has a view.
+     auto* ResBytes = reinterpret_cast<uint8_t*>(&Res);
+     for (uint8_t i = 0; i < Size; ++i) {
+       const uint8_t* Guarded = GuardedByte(Address + i);
+       ResBytes[i] = Guarded ? *Guarded : InstStream.AdjustedInstStream[InstructionSize + i];
+     }
++    if (CaptureCRC) {
++      // Keep the raw operand, not its sign-extended or relocated value.
++      memcpy(Instruction.data() + InstructionSize, &Res, Size);
++    }
++    InstructionSize += Size;
+   } else {
+     HitNonExecutableRange = true;
+-    // See PeekByte, this specific case may cause some executable memory to read as 0 but it doesn't matter as the entire instruction will be rolled back anyway.
+-    Res = 0;
+-  }
+-
+-  // Skip the number of decoded bytes regardless to get instruction size.
+-  // Even partially decoded instruction.
+-#if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+-  for (size_t i = 0; i < std::abs(ReadableSize); ++i) {
+-    ReadByte();
++    // Preserve the readable prefix for both the fetch fault offset and its validation.
++    for (int32_t i = 0; i < std::abs(ReadableSize); ++i) {
++      ReadByte();
++    }
+   }
+-#else
+-  SkipBytes(std::abs(ReadableSize));
+-#endif
+ 
+   if (Relocations) {
+     uint32_t SectionOffset = static_cast<uint32_t>(Address - SectionMinAddress);
+@@ -1445,7 +1472,7 @@
+ }
+ 
+ bool Decoder::CheckIfCacheable(FEXCore::Core::InternalThreadState& Thread, const uint8_t* InstStream, uint64_t PC, uint64_t MaxInst) {
+-  SetupDecodeInstructionsAtEntry(&Thread, PC, MaxInst);
++  SetupDecodeInstructionsAtEntry(&Thread, PC, MaxInst, false);
+   DecodeLoop(InstStream);
+   bool Uncacheable = HitBadRelocation;
+   DelayedDisownBuffer();
+@@ -1660,6 +1687,14 @@
+ 
+       auto OpMinPage = OpAddress & FEXCore::Utils::FEX_PAGE_MASK;
+       auto OpMaxPage = OpMaxAddress & FEXCore::Utils::FEX_PAGE_MASK;
++
++      // Cover even the lookahead and an operand that straddles a page before the first read.
++      if (OpMinPage != CurrentCodePage) {
++        AddCodePage(OpMinPage);
++      }
++      if (OpMaxPage != CurrentCodePage) {
++        AddCodePage(OpMaxPage);
++      }
+ 
+       if (!EntryBlock && OpMinPage == OpMaxPage && PeekByte(0).value_or(0) == 0 && PeekByte(1).value_or(0) == 0) [[unlikely]] {
+         // End the multiblock early if we hit 2 consecutive null bytes (add [rax], al) in the same page with the
+@@ -1667,16 +1702,6 @@
+         break;
+       }
+ 
+-      if (OpMinPage != CurrentCodePage) {
+-        CurrentCodePage = OpMinPage;
+-        BlockInfo.CodePages.insert(CurrentCodePage);
+-      }
+-
+-      if (OpMaxPage != CurrentCodePage) {
+-        CurrentCodePage = OpMaxPage;
+-        BlockInfo.CodePages.insert(CurrentCodePage);
+-      }
+-
+       LastFieldReadSize = 0;
+       BlockIt->BlockStatus = DecodeInstruction(OpAddress);
+       if (HitBadRelocation) {
+@@ -1696,6 +1721,12 @@
+         break;
+       }
+ 
++      // The decoder buffer is reused by the next instruction. CRC the bytes consumed here,
++      // not a second fetch during IR generation. Mono can request checks at the end of a block.
++      if (CaptureCRC && InstructionSize && InstructionSize <= MAX_INST_SIZE) {
++        DecodeInst->ValidationSize = InstructionSize;
++        DecodeInst->CRC = Utils::crc32(Instruction.data(), InstructionSize);
++      }
+       EraseBlock = false; // Block contains at least one valid instruction, so unset erase
+       ++TotalInstructions;
+       ++DecodedSize;
+@@ -1759,6 +1790,7 @@
+           // NOTE: This will invalidate BlockIt, this is fine as we immediately break from the loop and EraseBlock cannot be true
+           if (CTX->AreMonoHacksActive() && IsBranchMonoTailcall(BlockIt->NumInstructions)) {
+             BlockIt->ForceFullSMCDetection = true;
++            BlockInfo.CanHashCode = false;
+           }
+           BranchTargetInMultiblockRange();
+         }
+@@ -1820,7 +1852,7 @@
+   }
+ }
+ 
+-void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst) {
++void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool CacheBlock) {
+   FEXCORE_PROFILE_SCOPED("DecodeInstructions");
+   BlockInfo.TotalInstructionCount = 0;
+   BlockInfo.Blocks.clear();
+@@ -1869,10 +1901,13 @@
+   // Entry is a jump target
+   BlocksToDecode = {PC};
+ 
+-  CurrentCodePage = PC & FEXCore::Utils::FEX_PAGE_MASK;
++  this->CacheBlock = CacheBlock;
++  CurrentCodePage = ~0ULL;
++  BlockInfo.CodePages.clear();
++  BlockInfo.ValidatedPages.clear();
++  BlockInfo.CanHashCode = CTX->Config.SMCChecks != Config::CONFIG_SMC_FULL;
++  CaptureCRC = !BlockInfo.CanHashCode || CTX->AreMonoHacksActive();
+ 
+-  BlockInfo.CodePages = {CurrentCodePage};
+-
+   EntryBlock = true;
+   FinalInstruction = false;
+ }
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -62,17 +62,19 @@
+     fextl::vector<DecodedBlocks> Blocks;
+     fextl::set<uint64_t> EntryPoints;
+     fextl::set<uint64_t> CodePages; // Start addresses of all pages touching the block
++    fextl::vector<uint64_t> ValidatedPages;
++    bool CanHashCode {}; // The bytes can be read again for a cache key while the invalidation lock is held.
+   };
+ 
+   Decoder(FEXCore::Core::InternalThreadState* Thread);
+   bool CheckIfCacheable(FEXCore::Core::InternalThreadState&, const uint8_t* InstStream, uint64_t PC, uint64_t MaxInst);
+ 
+-  void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst);
++  void SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState* Thread, uint64_t PC, uint64_t MaxInst, bool CacheBlock);
+   void DecodeLoop(const uint8_t* InstStream, uint64_t GuestPause = 0);
+-  // Darwin port: where the byte of guest code at Address is read without opening a guarded host page, nullptr for the
+-  // guest's own memory (SyscallHandler::GuardedCodeViews).
+-  const uint8_t* GuardedByte(uint64_t Address);
+ 
++  // Called under the shared code invalidation lock, before reading a candidate translation's guest bytes.
++  bool PrepareCachedCode(uint64_t Start, uint64_t Length) const;
++
+   const DecodedBlockInformation* GetDecodedBlockInfo() const {
+     return &BlockInfo;
+   }
+@@ -129,19 +131,21 @@
+   void DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block);
+   void PruneInlinedBranchDataMasks();
+ 
++  bool PrepareCode(uint64_t Start, uint64_t Length, bool TrackWrites) const;
++  void AddCodePage(uint64_t Page);
++
+   // Check for the number of bytes that are able to be decoded as executable
+   // Size: Returns Size if able to decode all bytes.
+   // Negative: Number of bytes that failed to decode.
+   int32_t CheckRangeExecutable(uint64_t Address, uint64_t Size);
+ 
++  // Darwin port: where the byte of guest code at Address is read without opening a guarded host page, nullptr for the
++  // guest's own memory (SyscallHandler::GuardedCodeViews).
++  const uint8_t* GuardedByte(uint64_t Address);
+   uint8_t ReadByte();
+   std::optional<uint8_t> PeekByte(uint8_t Offset);
+   std::pair<uint64_t, bool> ReadData(uint8_t Size);
+ 
+-  void SkipBytes(uint8_t Size) {
+-    InstructionSize += Size;
+-  }
+-
+   DecodedBlockStatus NormalOp(const FEXCore::X86Tables::X86InstInfo* Info, uint16_t Op, DecodedHeader Options = {});
+   DecodedBlockStatus NormalOpHeader(const FEXCore::X86Tables::X86InstInfo* Info, uint16_t Op);
+ 
+@@ -153,6 +157,8 @@
+   size_t DecodedSize {};
+   uint64_t TotalInstructions {};
+   uint64_t CurrentCodePage {};
++  bool CacheBlock {};
++  bool CaptureCRC {};
+   bool EntryBlock {};
+   bool FinalInstruction {};
+   uint64_t MaxInst {};
+@@ -205,8 +211,8 @@
+ 
+   static constexpr size_t MAX_INST_SIZE = 15;
+   uint8_t InstructionSize {};
+-  // Contains the full decoded instruction, unless it is a `Thunk` instruction.
+-  std::array<uint8_t, MAX_INST_SIZE> Instruction;
++  // Raw bytes consumed by the decoder, including operand fields when capturing the CRC.
++  alignas(uint64_t) std::array<uint8_t, MAX_INST_SIZE> Instruction;
+   uint8_t LastEscapePrefix {};
+   FEXCore::X86Tables::DecodedInst* DecodeInst;
+ 
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -104,7 +104,6 @@
+     uint64_t Hash;
+     uint64_t MaxInst;
+     bool TF;
+-    bool Validated; // compiled with per-instruction byte checks (SyscallHandler::NeedsCodeValidation)
+   };
+   fextl::robin_map<uint64_t, CompiledUnit> Units;
+ 
+diff --git a/FEXCore/Source/Interface/Core/X86Tables/X86Tables.h b/FEXCore/Source/Interface/Core/X86Tables/X86Tables.h
+--- a/FEXCore/Source/Interface/Core/X86Tables/X86Tables.h
++++ b/FEXCore/Source/Interface/Core/X86Tables/X86Tables.h
+@@ -241,6 +241,8 @@
+   uint8_t SIB;
+   uint8_t InstSize;
+   int8_t REXIndex;
++  uint8_t ValidationSize; // Bytes actually read, even when a decode error resets InstSize.
++  uint32_t CRC;
+ };
+ 
+ union ModRMDecoded {
+diff --git a/FEXCore/include/FEXCore/HLE/SyscallHandler.h b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+--- a/FEXCore/include/FEXCore/HLE/SyscallHandler.h
++++ b/FEXCore/include/FEXCore/HLE/SyscallHandler.h
+@@ -36,8 +36,8 @@
+   // With SMCChecks=mtrack: guest code in [Start, Start + Length) whose writes the frontend does not track. Translations
+   // check the bytes of each instruction there before running it, as SMCChecks=full does for all code. Asked while
+   // compiling (code invalidation mutex held shared): a frontend that starts answering true for a range must
+-  // invalidate the range afterwards.
+-  virtual bool NeedsCodeValidation(uint64_t Start, uint64_t Length) {
++  // invalidate the range afterwards. A cached translation must also fall back when its write watch could not be armed.
++  virtual bool NeedsCodeValidation(uint64_t Start, uint64_t Length, bool RequireWatch) {
+     return false;
+   }
+   virtual void InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {}

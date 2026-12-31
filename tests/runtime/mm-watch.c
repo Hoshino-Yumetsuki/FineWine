@@ -151,6 +151,45 @@ static enum overlap overlap;
 static uint64_t writer, alias, code;
 static unsigned early_writes;
 
+#ifdef MM_WATCH_FAULTS
+/* Observe the exact instant another compiler could take the lock-free path.
+ * Protect real mappings, refusing the last protection in the rollback case. */
+static int arming, arm_calls, refuse_last;
+int mm_watch_protect(uint64_t addr, uint64_t len, int prot)
+{
+    if (arming && !(prot & VM_PROT_WRITE)) {
+        CHECK(!lkd_mm_code_watched(code) && !lkd_mm_code_watched(writer) && !lkd_mm_code_watched(alias));
+        if (++arm_calls == 3 && refuse_last) return -LX_ENOMEM;
+    }
+    return mm_host_protect(addr, len, prot);
+}
+
+static void publication(void)
+{
+    setup();
+    code = start;
+    writer = code + MiB;
+    alias = writer + MiB;
+    map_at(code, HP, RX, SH, file, 0);
+    map_at(writer, HP, RW, SH, reopened, 0);
+    map_at(alias, HP, RW, SH, file, 0);
+    arming = refuse_last = 1;
+    CHECK(lkd_mm_watch_code(code, 1) == -LX_ENOMEM && arm_calls == 3);
+    CHECK(!lkd_mm_code_watched(code) && !lkd_mm_code_watched(writer) && !lkd_mm_code_watched(alias));
+    CHECK((protection(writer) & VM_PROT_WRITE) && (protection(alias) & VM_PROT_WRITE));
+    arm_calls = refuse_last = 0;
+    watch(code, 1);
+    watch(writer, 1);
+    CHECK(arm_calls == 3);
+    arming = 0;
+    CHECK(lkd_mm_code_watched(code) && lkd_mm_code_watched(writer) && lkd_mm_code_watched(alias));
+    CHECK(protection(writer) == VM_PROT_READ && protection(alias) == VM_PROT_READ);
+    CHECK(lkd_mm_code_write_fault(alias) == 1 && invalidated(code));
+    teardown();
+    puts("mm-watch: publish only after all protections succeed PASS");
+}
+#endif
+
 static void *second_writer(void *unused)
 {
     CHECK(lkd_mm_code_write_fault(writer + 8) == 1);
@@ -496,6 +535,7 @@ int main(int argc, char **argv)
         window_edges();
         other_backings();
 #ifdef MM_WATCH_FAULTS
+        publication();
         missing_index();
         recycled_backing();
 #endif
