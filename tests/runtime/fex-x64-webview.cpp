@@ -75,9 +75,12 @@ static HWND window;
 static ICoreWebView2Controller *controller;
 static ICoreWebView2 *view;
 static ICoreWebView2Environment8 *env8;
+static EventRegistrationToken browser_token{}, process_list_token{};
+static bool browser_subscribed, process_list_subscribed;
 static ULONGLONG started, round_start, first_beat, last_beat;
-static unsigned round_id, round_beats, total_beats, completed, failures, renderer_av;
-static unsigned mode, frames, renderers, renderer_exits;
+static unsigned round_id, round_beats, total_beats, completed, failures;
+static unsigned mode, frames, renderers, renderer_exits, renderer_open_failed, renderer_read_failed;
+static bool renderer_av_page, renderer_av_shutdown;
 static bool loaded, failed, closing, browser_exited;
 
 static void note(const char *fmt, ...)
@@ -124,6 +127,14 @@ template<class I, class A, class B> static I *handler(HRESULT (*fn)(A, B))
 struct Process { DWORD pid; COREWEBVIEW2_PROCESS_KIND kind; HANDLE handle; };
 static std::vector<Process> processes;
 
+// Flags, not counts: ProcessFailed and the process handle can report the same AV.
+static void renderer_fault()
+{
+    if (closing) renderer_av_shutdown = true;
+    else renderer_av_page = true;
+    failed = true;
+}
+
 // Only observe processes reported by this private WebView2 environment.
 static HRESULT process_list(ICoreWebView2Environment *, IUnknown *)
 {
@@ -144,30 +155,54 @@ static HRESULT process_list(ICoreWebView2Environment *, IUnknown *)
         for (auto &p : processes) if (p.pid == (DWORD)pid) known = true;
         if (known) continue;
         HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        DWORD error = h ? ERROR_SUCCESS : GetLastError();
         note("process kind=%d pid=%d watch=%d", (int)kind, pid, !!h);
-        if (kind == COREWEBVIEW2_PROCESS_KIND_RENDERER) ++renderers;
+        if (kind == COREWEBVIEW2_PROCESS_KIND_RENDERER)
+        {
+            ++renderers;
+            if (!h)
+            {
+                ++renderer_open_failed;
+                note("renderer evidence=insufficient pid=%d OpenProcess error=%lu closing=%d", pid, error, closing);
+            }
+        }
         processes.push_back({(DWORD)pid, kind, h});
     }
     list->Release();
     return S_OK;
 }
 
-static void exits()
+// Return only renderers still observable, never a PID whose handle could not be opened.
+static unsigned exits()
 {
+    unsigned pending = 0;
     for (auto &p : processes)
     {
-        if (!p.handle || WaitForSingleObject(p.handle, 0) != WAIT_OBJECT_0) continue;
-        DWORD code = 0;
-        BOOL available = GetExitCodeProcess(p.handle, &code);
-        note("exit kind=%d pid=%lu available=%d code=0x%08lx closing=%d", (int)p.kind, p.pid, available, code, closing);
-        if (available && p.kind == COREWEBVIEW2_PROCESS_KIND_RENDERER) ++renderer_exits;
-        if (available && code == EXCEPTION_ACCESS_VIOLATION && p.kind == COREWEBVIEW2_PROCESS_KIND_RENDERER)
-            renderer_av = 1;
-        if (available && code && (p.kind == COREWEBVIEW2_PROCESS_KIND_RENDERER ||
-                                  p.kind == COREWEBVIEW2_PROCESS_KIND_BROWSER)) failed = true;
+        if (!p.handle) continue;
+        bool renderer = p.kind == COREWEBVIEW2_PROCESS_KIND_RENDERER;
+        DWORD wait = WaitForSingleObject(p.handle, 0), code;
+        if (wait == WAIT_TIMEOUT)
+        {
+            if (renderer) ++pending;
+            continue;
+        }
+        if (wait != WAIT_OBJECT_0 || !GetExitCodeProcess(p.handle, &code))
+        {
+            if (renderer) ++renderer_read_failed;
+            note("process evidence=insufficient kind=%d pid=%lu %s error=%lu closing=%d", (int)p.kind, p.pid,
+                 wait == WAIT_OBJECT_0 ? "GetExitCodeProcess" : "WaitForSingleObject", GetLastError(), closing);
+        }
+        else
+        {
+            note("exit kind=%d pid=%lu available=1 code=0x%08lx closing=%d", (int)p.kind, p.pid, code, closing);
+            if (renderer) ++renderer_exits;
+            if (renderer && code == EXCEPTION_ACCESS_VIOLATION) renderer_fault();
+            if (code && (renderer || p.kind == COREWEBVIEW2_PROCESS_KIND_BROWSER)) failed = true;
+        }
         CloseHandle(p.handle);
         p.handle = nullptr;
     }
+    return pending;
 }
 
 static HRESULT process_failed(ICoreWebView2 *, ICoreWebView2ProcessFailedEventArgs *args)
@@ -188,7 +223,7 @@ static HRESULT process_failed(ICoreWebView2 *, ICoreWebView2ProcessFailedEventAr
          have_kind ? (int)kind : -1, have_reason ? (int)reason : -1, have_code, (DWORD)code, round_id, round_beats, closing);
     if (have_kind && have_code && (DWORD)code == EXCEPTION_ACCESS_VIOLATION &&
         (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED ||
-         kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED)) renderer_av = 1;
+         kind == COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED)) renderer_fault();
     ++failures;
     failed = true;
     return S_OK;
@@ -278,13 +313,12 @@ static HRESULT have_environment(HRESULT hr, ICoreWebView2Environment *env)
         if (swscanf(version, L"%u.%u.%u.%u", &a, &b, &c, &d) == 4) note("runtime=%u.%u.%u.%u", a, b, c, d);
         CoTaskMemFree(version);
     }
-    EventRegistrationToken token{};
     if (SUCCEEDED(env->QueryInterface(IID_PPV_ARGS(&env8))))
     {
-        check("subscribe-browser-exit", env8->add_BrowserProcessExited(
-            handler<ICoreWebView2BrowserProcessExitedEventHandler>(browser_exit), &token));
-        check("subscribe-process-list", env8->add_ProcessInfosChanged(
-            handler<ICoreWebView2ProcessInfosChangedEventHandler>(process_list), &token));
+        browser_subscribed = check("subscribe-browser-exit", env8->add_BrowserProcessExited(
+            handler<ICoreWebView2BrowserProcessExitedEventHandler>(browser_exit), &browser_token));
+        process_list_subscribed = check("subscribe-process-list", env8->add_ProcessInfosChanged(
+            handler<ICoreWebView2ProcessInfosChangedEventHandler>(process_list), &process_list_token));
     }
     else note("process-list-unavailable");
     check("CreateController", env->CreateCoreWebView2Controller(window,
@@ -304,8 +338,9 @@ static LRESULT CALLBACK proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static void pump()
+static unsigned pump(DWORD wait_ms = 25)
 {
+    MsgWaitForMultipleObjectsEx(0, nullptr, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     MSG msg;
     for (int i = 0; i < 64 && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE); ++i)
     {
@@ -313,8 +348,7 @@ static void pump()
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
-    exits();
-    MsgWaitForMultipleObjectsEx(0, nullptr, 25, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    return exits();
 }
 
 int wmain(int argc, wchar_t **argv)
@@ -372,20 +406,42 @@ int wmain(int argc, wchar_t **argv)
         else if (now - round_start > seconds * 1000 + 15000) { note("round-timeout"); failed = true; }
     }
     if (failed) for (ULONGLONG end = GetTickCount64() + 1500; GetTickCount64() < end;) pump();
+    // Sample the last page before Close can synchronously deliver failure events.
+    if (controller) process_list(nullptr, nullptr);
+    exits();
     bool live = completed == rounds && !failed;
     note("page-loop completed=%u/%u heartbeats=%u result=%s", completed, rounds, total_beats, live ? "PASS" : "FAIL");
     closing = true;
+    const ULONGLONG deadline = GetTickCount64() + 18000;
     if (controller) check("Close", controller->Close());
     if (view) { view->Release(); view = nullptr; }
     if (controller) { controller->Release(); controller = nullptr; }
-    for (ULONGLONG end = GetTickCount64() + 18000; env8 && !browser_exited && GetTickCount64() < end;) pump();
-    exits();
+    // The browser callback and renderer handles may complete in either order.
+    // Keep both subscriptions alive, even on failure, under one shutdown deadline.
+    unsigned pending = exits();
+    while ((browser_subscribed && !browser_exited) || pending)
+    {
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) break;
+        pending = pump(deadline - now < 25 ? (DWORD)(deadline - now) : 25);
+    }
+    if (!browser_exited || pending)
+        note("shutdown incomplete browser-exit-event=%d pending-renderers=%u", browser_exited, pending);
+    if (process_list_subscribed)
+        check("unsubscribe-process-list", env8->remove_ProcessInfosChanged(process_list_token));
+    if (browser_subscribed)
+        check("unsubscribe-browser-exit", env8->remove_BrowserProcessExited(browser_token));
     for (auto &p : processes) if (p.handle) CloseHandle(p.handle);
     if (env8) { env8->Release(); env8 = nullptr; }
     DestroyWindow(window);
     CoUninitialize();
     note("renderer-exits=%u/%u browser-exit-event=%d", renderer_exits, renderers, browser_exited);
-    bool ok = live && !failed && !renderer_av && browser_exited && renderers && renderer_exits == renderers;
+    bool evidence = renderers && !renderer_open_failed && !renderer_read_failed && renderer_exits == renderers;
+    note("renderer evidence=%s open-failed=%u read-failed=%u pending=%u renderer_AV_page=%d renderer_AV_shutdown=%d",
+         evidence ? "complete" : "insufficient", renderer_open_failed, renderer_read_failed, pending,
+         renderer_av_page, renderer_av_shutdown);
+    unsigned renderer_av = renderer_av_page || renderer_av_shutdown;
+    bool ok = live && !failed && !renderer_av && browser_exited && evidence;
     note("summary completed=%u/%u heartbeats=%u ProcessFailed=%u renderer_AV=%u browser_exit=%d result=%s",
          completed, rounds, total_beats, failures, renderer_av, browser_exited, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
