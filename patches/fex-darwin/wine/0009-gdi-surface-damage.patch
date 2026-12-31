@@ -1,0 +1,203 @@
+wineobelisk: copy only outstanding opaque GDI damage into each slot
+
+WSD may hold either shared buffer while new frames reuse the other.
+Track missed paints separately, using the present serial to identify
+which DIB wrote each buffer. A new allocation, crop or surface, and the
+first update after a skipped or layered flush, require a full copy.
+Keep the wire format, in-flight ownership and release retry unchanged.
+
+Test: tests/winemac/run-obelisk-damage.sh
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -69,6 +69,20 @@
+     size_t map_size;
+     UINT  width, height, stride;
+     BOOL  busy;      /* presented, no EV_RELEASE yet */
++    UINT64 serial;   /* last opaque image written into this allocation */
++};
++
++struct obelisk_damage
++{
++    RECT view;                    /* visible crop in DIB coordinates */
++    UINT64 serial[NB_BUFFERS];    /* last image this surface wrote to each slot */
++    RECT pending[NB_BUFFERS];     /* paints since that image */
++};
++
++struct obelisk_surface
++{
++    struct window_surface header;
++    struct obelisk_damage damage;
+ };
+ 
+ struct obelisk_win
+@@ -398,7 +412,88 @@
+                     (min( (pixel >> 8) & 255, a ) << 8) | min( pixel & 255, a );
+         }
+         dst[x] = pixel;
++    }
++}
++
++static void copy_opaque_rect( struct obelisk_buffer *buf, const RECT *view, const RECT *area,
++                              const UINT32 *bits, UINT pitch )
++{
++    const UINT32 *src = bits + area->top * pitch + area->left;
++    BYTE *dst = (BYTE *)buf->bits + (area->top - view->top) * buf->stride +
++                (area->left - view->left) * sizeof(*src);
++    UINT bytes = (area->right - area->left) * sizeof(*src);
++    int y;
++
++    if (bytes == buf->stride && bytes == pitch * sizeof(*src))
++    {
++        memcpy( dst, src, (size_t)bytes * (area->bottom - area->top) );
++        return;
++    }
++    for (y = 0; y < area->bottom - area->top; ++y)
++        memcpy( dst + (size_t)y * buf->stride, src + (size_t)y * pitch, bytes );
++}
++
++static void add_damage( RECT *bounds, const RECT *area )
++{
++    if (IsRectEmpty( bounds )) *bounds = *area;
++    else
++    {
++        bounds->left = min( bounds->left, area->left );
++        bounds->top = min( bounds->top, area->top );
++        bounds->right = max( bounds->right, area->right );
++        bounds->bottom = max( bounds->bottom, area->bottom );
++    }
++}
++
++static void update_gdi_buffer( struct obelisk_damage *damage, struct obelisk_buffer *buf,
++                               UINT index, UINT64 serial, UINT style, const RECT *view, const RECT *dirty,
++                               const BITMAPINFO *info, const UINT32 *bits, BOOL shape_changed,
++                               const BITMAPINFO *shape_info, const BYTE *mask )
++{
++    RECT area = { max( view->left, dirty->left ), max( view->top, dirty->top ),
++                  min( view->right, dirty->right ), min( view->bottom, dirty->bottom ) };
++    RECT *missed = &damage->pending[index];
++    UINT pitch = info->bmiHeader.biWidth, i;
++
++    if (style & (FW_WSD_SRC_ALPHA | FW_WSD_COLOR_KEY))
++    {
++        UINT stride = mask ? shape_info->bmiHeader.biSizeImage / abs( info->bmiHeader.biHeight ) : 0;
++        memset( damage, 0, sizeof(*damage) );
++        buf->serial = 0;
++        for (i = 0; i < buf->height; ++i)
++        {
++            const UINT32 *src = bits + (i + view->top) * pitch + view->left;
++            UINT32 *dst = (UINT32 *)((BYTE *)buf->bits + i * buf->stride);
++            copy_layered_row( dst, src, buf->width, view->left, mask ? mask + (i + view->top) * stride : NULL,
++                              !!(style & FW_WSD_SRC_ALPHA) );
++        }
++        return;
+     }
++
++    if (shape_changed || mask || !EqualRect( view, &damage->view ))
++    {
++        memset( damage, 0, sizeof(*damage) );
++        damage->view = *view;
++    }
++    /* WSD may hold either slot for many paints. Accumulate its bounds
++     * without writing through a buffer that the host is still reading. */
++    if (!IsRectEmpty( &area ))
++        for (i = 0; i < NB_BUFFERS; ++i)
++            if (i != index && damage->serial[i]) add_damage( &damage->pending[i], &area );
++
++    /* A new allocation, or a different surface using the same HWND, has
++     * no matching image. Always read missing pixels from the current DIB. */
++    if (!buf->serial || buf->serial != damage->serial[index]) area = *view;
++    else if (!IsRectEmpty( missed ))
++    {
++        if (area.left < missed->right && area.right > missed->left &&
++            area.top < missed->bottom && area.bottom > missed->top)
++            add_damage( &area, missed );
++        else copy_opaque_rect( buf, view, missed, bits, pitch );
++    }
++    if (!IsRectEmpty( &area )) copy_opaque_rect( buf, view, &area, bits, pitch );
++    SetRectEmpty( missed );
++    damage->serial[index] = buf->serial = serial;
+ }
+ 
+ static BOOL obelisk_surface_flush( struct window_surface *surface, const RECT *rect, const RECT *dirty,
+@@ -406,7 +501,9 @@
+                                 const BITMAPINFO *shape_info, const void *shape_bits )
+ {
+     UINT surf_width = color_info->bmiHeader.biWidth, surf_height = abs( color_info->bmiHeader.biHeight );
+-    UINT width, height, y, i;
++    struct obelisk_damage *damage = &((struct obelisk_surface *)surface)->damage;
++    UINT width, height, i;
++    RECT view;
+     int x0, y0;
+     struct obelisk_buffer *buf = NULL;
+     struct obelisk_win *win;
+@@ -415,7 +512,7 @@
+ 
+     pthread_mutex_lock( &win_lock );
+     if (!(win = get_win( surface->hwnd )) || !win->created) goto done;  /* stays dirty until shown */
+-    if (win->external || win->minimized) { ret = TRUE; goto done; }  /* nothing to show */
++    if (win->external || win->minimized) goto skipped;
+ 
+     /* The surface is usually larger than the window (Wine rounds it up); present exactly the visible window:
+      * rect is the surface position relative to the visible rect, so the window starts at (-left, -top). */
+@@ -423,7 +520,7 @@
+     y0 = max( 0, -rect->top );
+     width = min( win->width, surf_width - min( (UINT)x0, surf_width ));
+     height = min( win->height, surf_height - min( (UINT)y0, surf_height ));
+-    if (!width || !height) { ret = TRUE; goto done; }
++    if (!width || !height) goto skipped;
+ 
+     for (i = 0; i < NB_BUFFERS; i++)
+     {
+@@ -437,23 +534,12 @@
+     win->flush_blocked = !buf;
+     if (!buf) goto done;
+ 
+-    for (y = 0; y < height; y++)
+-    {
+-        const UINT32 *src = (const UINT32 *)color_bits + (y + y0) * surf_width + x0;
+-        UINT32 *dst = (UINT32 *)((BYTE *)buf->bits + y * buf->stride);
+-
+-        if (win->style & (FW_WSD_SRC_ALPHA | FW_WSD_COLOR_KEY))
+-        {
+-            const BYTE *mask = shape_bits;
+-            if (mask) mask += (y + y0) * (shape_info->bmiHeader.biSizeImage / surf_height);
+-            copy_layered_row( dst, src, width, x0, mask, !!(win->style & FW_WSD_SRC_ALPHA) );
+-        }
+-        else memcpy( dst, src, width * 4 );
+-    }
+-
++    SetRect( &view, x0, y0, x0 + width, y0 + height );
+     present.window_id = win_id( win );
+     present.buffer_id = buf->id;
+     present.serial = __atomic_add_fetch( &present_serial, 1, __ATOMIC_SEQ_CST );
++    update_gdi_buffer( damage, buf, i, present.serial, win->style, &view, dirty, color_info,
++                       color_bits, shape_changed, shape_info, shape_bits );
+     present.client_time_ns = now_ns();
+     buf->busy = TRUE;
+     if (!(ret = wsd_send( WSD_PRESENT, &present, sizeof(present), NULL, 0, -1 ))) buf->busy = FALSE;
+@@ -463,6 +549,12 @@
+         debug_injected = TRUE;
+         wsd_send( WSD_DEBUG_INJECT, &(struct wsd_window_flag){ win_id( win ), 1 }, sizeof(struct wsd_window_flag), NULL, 0, -1 );
+     }
++    goto done;
++
++skipped:
++    /* Success clears win32u's dirty bounds without updating either copy. */
++    memset( damage, 0, sizeof(*damage) );
++    ret = TRUE;
+ done:
+     pthread_mutex_unlock( &win_lock );
+     return ret;
+@@ -474,7 +566,7 @@
+ 
+ static const struct window_surface_funcs obelisk_surface_funcs =
+ {
+-    .size = sizeof(struct window_surface),
++    .size = sizeof(struct obelisk_surface),
+     .set_clip = obelisk_surface_set_clip,
+     .flush = obelisk_surface_flush,
+     .destroy = obelisk_surface_destroy
