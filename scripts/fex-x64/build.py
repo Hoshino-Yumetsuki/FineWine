@@ -54,8 +54,10 @@ def probes(out, d3d12=False):
         check_pe((out / dest).read_bytes())
 
 
-def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=False):
+def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=False, wow64=False):
     config = dict(graphics=True, engine='fex-darwin')
+    if wow64:
+        config['wow64'] = True
     if signed_display is not None:
         # Advertise the presentation modes only for the WSD that we sealed.
         config['fullscreen'] = hashlib.sha256(signed_display.read_bytes()).hexdigest()
@@ -72,8 +74,8 @@ def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=Fal
     (output / 'backend.json').write_text(json.dumps(config, indent=2) + '\n')
 
 
-def finish(output, target, d3d12, wine_source, *, shader_activity=False):
-    graphics_manifest(output, d3d12)
+def finish(output, target, d3d12, wine_source, *, shader_activity=False, wow64=False):
+    graphics_manifest(output, d3d12, wow64=wow64)
     run(sys.executable, '-IB', HERE / 'verify-images.py', '--graphics', output)
     for name in ('fex-x64-echo.exe', 'fex-x64-cjk.exe'):
         (output / 'probes' / name).rename(output / name)
@@ -99,7 +101,7 @@ def finish(output, target, d3d12, wine_source, *, shader_activity=False):
     # Use a single verified binary for both paths, including after signing.
     (output / 'bin/wsd').unlink()
     os.link(path, output / 'bin/wsd')
-    graphics_manifest(output, d3d12, signed_display=path, shader_activity=shader_activity)
+    graphics_manifest(output, d3d12, signed_display=path, shader_activity=shader_activity, wow64=wow64)
     manifest = dict(formatVersion=3, kind='runner', id='fex-darwin-x64', version='0.2.0',
                     name='FineWine FEX x64 · Darwin', root=str(target.resolve()), runner='runner.py', runnerProtocol=1)
     (output / 'runtime.json').write_text(json.dumps(manifest, indent=2) + '\n')
@@ -117,11 +119,12 @@ def build_plan(output):
     shutil.copy(path, output)
 
 
-def build_wine(work, output, driver_fixtures=False):
+def build_wine(work, output, driver_fixtures=False, *, wow64=False):
     # No Wine binaries in the dependency archive. Rebuild server, loader,
     # Windows DLLs, Unix modules and drivers together from one source export.
     run(HERE / 'compile-wine.sh', '--source', work / 'src', '--runtime', output,
-        '--dev', work / 'dev', '--output', work / 'wine', *(['--driver-fixtures'] if driver_fixtures else []))
+        '--dev', work / 'dev', '--output', work / 'wine', *(['--driver-fixtures'] if driver_fixtures else []),
+        *(['--wow64'] if wow64 else []))
     (work / 'wine/opt').rename(output / 'opt')
     if driver_fixtures:
         # Not a probe mount. Only the isolated test harness stages these files.
@@ -191,7 +194,7 @@ def package(args):
             run(*deps, '--output', output)
             source.result()
             headers.result()
-            build_wine(work, output, args.driver_fixtures)
+            build_wine(work, output, args.driver_fixtures, wow64=args.wow64)
             if args.kmdf_provider:
                 stage_kmdf(output, args.kmdf_provider, args.kmdf_sha256)
             for task in (host, windows, aliases, neptune, plan):
@@ -214,7 +217,7 @@ def package(args):
         (work / 'FineWineRunnerPlan').rename(output / 'bin/FineWineRunnerPlan')
         (work / 'host/licenses/fex-darwin').rename(output / 'licenses/fex-darwin')
         (work / 'probes').rename(output / 'probes')
-        finish(output, target, args.d3d12, work / 'src', shader_activity=metal is not None)
+        finish(output, target, args.d3d12, work / 'src', shader_activity=metal is not None, wow64=args.wow64)
         runpy.run_path(str(HERE / 'prepare-display.py'))['publish'](output, target)
     print(f'Built {target}. No app or prefix was changed.')
 
@@ -225,6 +228,7 @@ def main():
     parser.add_argument('--cache', type=Path, default=REPO / 'build/fex-darwin/voile-cache')
     parser.add_argument('--build-dxmt', action='store_true', help='rebuild native DXMT with the shared shader patches')
     parser.add_argument('--d3d12', action='store_true', help='build experimental D3D12 on native DXMT (implies --build-dxmt)')
+    parser.add_argument('--wow64', action='store_true', help='build i386 Windows modules for 32-bit children of x64 apps')
     parser.add_argument('--wine-source', type=Path, help='FineWine Wine checkout; read only',
                         default=os.getenv('WINE_SRC_DIR') or REPO / 'build/finewine-runtime-src')
     parser.add_argument('--driver-fixtures', action='store_true',

@@ -11,7 +11,7 @@ native arm64 `fexdarwin-run` translates x86-64 user code with FEXCore, including
 the x86-64 ELF Wine loader, wineserver and Unix libraries. LKD implements the
 Linux system-call ABI inside macOS processes. There is no booted Linux kernel,
 virtual disk, VM, Hypervisor.framework, Rosetta fallback or ARM64EC PE runtime.
-The Windows side is AMD64 only. Wine's `winedevice.exe` hosts drivers **in
+The primary Windows program is AMD64. Wine's `winedevice.exe` hosts drivers **in
 user mode**, not in the macOS kernel. An x64 `.sys` mapping alone is not a
 successful DriverEntry, a working Windows kernel or a protection guarantee.
 
@@ -73,6 +73,25 @@ local DXMT/DirectX checkouts, LLVM 15, zstd and Metal tools. Missing or
 changed inputs fail the build, never select another renderer. Without the
 flag only this native graphics component comes prebuilt alongside its
 support libraries. The Windows D3D11 and DXGI libraries are always compiled.
+
+### Optional 32-bit Windows children
+
+Add `--wow64` when building a new runner for an x64 program that starts
+32-bit Windows helpers. Use a fresh prefix so Wine installs the 32-bit
+system DLLs. The default build remains AMD64-only. The option adds the
+i386 Windows modules and uses Wine's WoW64 transitions in the same
+x86-64 Unix process architecture. It does not add a 32-bit Unix loader,
+32-bit Neptune graphics or a second launch target. Direct launches and
+`run-file` still require AMD64 executables.
+
+To exercise both processes, install `i686-w64-mingw32-gcc` alongside the
+x64 compiler and run:
+
+```sh
+RT="$PWD/build/FineWine-FEX-x64-WoW64"
+python3 -IB scripts/fex-x64/build.py --output "$RT" --wow64
+python3 -IB tests/runtime/fex-x64-wow64.py "$RT" --work "$(mktemp -d)/logs"
+```
 
 ### Optional native Direct3D 12
 

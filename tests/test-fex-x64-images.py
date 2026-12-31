@@ -63,6 +63,16 @@ def pe(machine=0x8664):
     return data
 
 
+def pe32():
+    data = pe(0x14c)
+    pack_into('<H', data, OPT, 0x10b)
+    pack_into('<II', data, OPT + 24, 0x2000, 0x400000)
+    pack_into('<I', data, OPT + 92, 16)
+    pack_into('<II', data, OPT + 176, 0x1040, 144)
+    pack_into('<I', data, CONFIG, 144)
+    return data
+
+
 def relocated(version, symbol, by_va=False):
     data = pe()
     if by_va:
@@ -155,6 +165,27 @@ class ImageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'PE32'):
             images.pe(data)
 
+    def test_wow64_machine_load_config_and_relocations(self):
+        for data, reason in [(pe(), 'i386'), (pe(0x14c), 'PE32'), (pe32()[:-1], 'section')]:
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                images.check_image('extra.dll', images.WOW64, data)
+        data = pe32()
+        pack_into('<I', data, CONFIG + 124, 0x400100)
+        with self.assertRaisesRegex(ValueError, 'CHPE'):
+            images.check_image('extra.dll', images.WOW64, data)
+        for version in (1, 2):
+            data = pe32()
+            if version == 1:
+                pack_into('<I', data, CONFIG + 120, 0x403020)
+                record = pack('<II', 6, 0)
+            else:
+                pack_into('<IH', data, CONFIG + 136, 0x20, 2)
+                record = pack('<IIIII', 20, 0, 6, 0, 0)
+            pack_into('<II', data, DVRT, version, len(record))
+            data[DVRT + 8:DVRT + 8 + len(record)] = record
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, 'ARM64X'):
+                images.check_image('extra.dll', images.WOW64, data)
+
     def test_chpe_even_with_amd64_header(self):
         data = pe()
         pack_into('<Q', data, CONFIG + 200, 1 << 32)
@@ -221,6 +252,34 @@ class LayoutTests(unittest.TestCase):
                 with self.subTest(name=name), self.assertRaisesRegex(ValueError, name):
                     images.verify(self.root)
                 missing.rename(path)
+
+    def test_wow64_needs_explicit_build_and_both_windows_architectures(self):
+        child = self.windows.parent / 'i386-windows'
+        child.mkdir()
+        for name in images.WOW64_PE:
+            (child / name).write_bytes(pe32())
+        with self.assertRaisesRegex(ValueError, 'i386-windows'):
+            images.verify(self.root)
+        manifest = runpy.run_path(str(REPO / 'scripts/fex-x64/build.py'))['graphics_manifest']
+        manifest(self.root, False, wow64=True)
+        with self.assertRaisesRegex(ValueError, 'wow64cpu.dll'):
+            images.verify(self.root)
+        for name in images.WOW64_HOST:
+            (self.windows / name).write_bytes(pe())
+        images.verify(self.root)
+        for name, data, reason in [(child / 'ntdll.dll', pe(), 'i386'),
+                                   (self.windows / 'wow64.dll', pe32(), 'AMD64')]:
+            original = name.read_bytes()
+            name.write_bytes(data)
+            with self.subTest(path=name), self.assertRaisesRegex(ValueError, reason):
+                images.verify(self.root)
+            name.write_bytes(original)
+        (child / 'kernel32.dll').unlink()
+        with self.assertRaisesRegex(ValueError, 'kernel32.dll'):
+            images.verify(self.root)
+        (child.parent / 'i386-unix').mkdir()
+        with self.assertRaisesRegex(ValueError, 'i386-unix'):
+            images.verify(self.root)
 
     def test_required_files_are_parsed_not_just_present(self):
         for path, bad, reason in [
