@@ -10,6 +10,7 @@
 typedef uint32_t CAContextID;
 /* Remote HWND lookup is exercised by the two-process DXMT test. */
 static __attribute__((unused)) bool macdrv_remote_metal_alpha(void *hwnd) { abort(); }
+#import "FineWineMacHost.h"
 #include "layer.inc"
 
 @interface WineWindow : NSWindow

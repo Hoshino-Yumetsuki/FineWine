@@ -118,6 +118,7 @@ cmd_apply(){
     git -C "$SRC" apply "$f" || die "patch failed: $f"
     n=$((n+1))
   done < <(patch_series)
+  stage_mac_host "$SRC/dlls/winemac.drv"
   finish_wine_sources
   echo "applied $n patches"
   # The bridge to the Mac's Steam is two more modules in the Wine tree (see

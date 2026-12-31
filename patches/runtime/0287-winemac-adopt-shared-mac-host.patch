@@ -1,0 +1,175 @@
+winemac: use the common FineWineMacHost presentation policy.
+
+Keep the driver-specific remote layer notifications, Wine objects, style
+flags and controller in winemac. Build the same Metal alpha policy,
+window corners, sampling and HUD implementation in both native hosts.
+Sources are staged by scripts/lib/wine-series.sh before configuration.
+
+Generated-by: LLM
+
+diff --git a/dlls/winemac.drv/Makefile.in b/dlls/winemac.drv/Makefile.in
+index 7a97387..c69b16f 100644
+--- a/dlls/winemac.drv/Makefile.in
++++ b/dlls/winemac.drv/Makefile.in
+@@ -37,6 +37,7 @@ SOURCES = \
+ 	cocoa_shaderoverlay.m \
+ 	cocoa_status_item.m \
+ 	cocoa_window.m \
++	FineWineMacHost.m \
+ 	display.c \
+ 	dllmain.c \
+ 	event.c \
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index eff5d6c..1353950 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -30,6 +30,7 @@
+ #import "cocoa_cursorclipping.h"
+ #import "cocoa_event.h"
+ #import "cocoa_window.h"
++#import "FineWineMacHost.h"
+
+ #pragma GCC diagnostic ignored "-Wdeclaration-after-statement"
+
+@@ -1672,8 +1673,7 @@ static void apply_metal_hud(CALayer *layer, BOOL show)
+     {
+         if ([layer isKindOfClass:[CAMetalLayer class]])
+         {
+-            if (@available(macOS 13.0, *))
+-                ((CAMetalLayer *)layer).developerHUDProperties = show ? @{ @"mode": @"default" } : @{ @"mode": @"off" };
++            FWMacSetMetalHUD((CAMetalLayer *)layer, show);
+         }
+         for (CALayer *sub in [[layer.sublayers copy] autorelease])
+             apply_metal_hud(sub, show);
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index f1d5f9d..597c250 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -30,6 +30,7 @@
+ #include <stdatomic.h>
+
+ #import "cocoa_window.h"
++#import "FineWineMacHost.h"
+
+ #import "cocoa_app.h"
+ #import "cocoa_event.h"
+@@ -266,13 +267,11 @@ - (void) updateCompositesAlpha;
+ /* FineWine: a Metal layer that stays see-through where its picture is, when its window is one
+  * Windows would have composited (see macdrv_window_composite_alpha). DXMT declares every
+  * layer opaque; it cannot know. */
+-@interface WineMetalLayer : CAMetalLayer
++@interface WineMetalLayer : FWMacMetalLayer
+ {
+-    BOOL compositesAlpha, presenterTransparent;
+     CAContextID remoteID;
+     int alphaToken;
+ }
+-    - (void) applyWindowAlpha:(BOOL)composite;
+     - (void) followWindow:(void*)hwnd contextId:(CAContextID)contextId;
+ @end
+
+@@ -284,32 +283,11 @@ - (void) followWindow:(void*)hwnd contextId:(CAContextID)contextId;
+ }
+
+ @implementation WineMetalLayer
+-    /* The presenter may set opaque again on resize or a colour space change.
+-     * Remember its preference so ending the override also works for Vulkan. */
+-    - (void) setOpaque:(BOOL)opaque
+-    {
+-        @synchronized(self)
+-        {
+-            presenterTransparent = !opaque;
+-            [super setOpaque:opaque && !compositesAlpha];
+-        }
+-    }
+-
+     - (void) applyWindowAlpha:(BOOL)composite
+     {
+-        @synchronized(self)
+-        {
+-            CGColorRef color = CGColorGetConstantColor(composite ? kCGColorClear : kCGColorBlack);
+-            if (compositesAlpha == composite && self.backgroundColor == color) return;
+-            compositesAlpha = composite;
+-            [CATransaction begin];
+-            [CATransaction setDisableActions:YES];
+-            self.backgroundColor = color;
+-            [super setOpaque:!composite && !presenterTransparent];
+-            [CATransaction commit];
+-            TRACE("Metal layer %p composite %d opaque %d background alpha %g\n", self, composite,
+-                  self.opaque, CGColorGetAlpha(self.backgroundColor));
+-        }
++        [super applyWindowAlpha:composite];
++        TRACE("Metal layer %p composite %d opaque %d background alpha %g\n", self, composite,
++              self.opaque, CGColorGetAlpha(self.backgroundColor));
+     }
+
+     /* Subscribe before sampling to cover a host changing mode during attachment.
+@@ -1106,16 +1084,14 @@ - (CALayer*) makeBackingLayer
+     {
+         WineMetalLayer *layer = [WineMetalLayer layer];
+         layer.device = _device;
+-        layer.framebufferOnly = YES;
+-        layer.magnificationFilter = kCAFilterNearest;
++        FWMacConfigureMetal(layer, retina_on ? 2.0 : 1.0);
+         [layer applyWindowAlpha:NO];
+-        layer.contentsScale = retina_on ? 2.0 : 1.0;
+         /* FineWine: a new layer starts with Metal's overlay as the user last left it. */
+         if (@available(macOS 13.0, *))
+         {
+             WineApplicationController* controller = [WineApplicationController sharedController];
+             if ([controller isMetalHUDAvailable])
+-                layer.developerHUDProperties = [controller isMetalHUDShown] ? @{ @"mode": @"default" } : @{ @"mode": @"off" };
++                FWMacSetMetalHUD(layer, [controller isMetalHUDShown]);
+         }
+         return layer;
+     }
+@@ -2355,36 +2331,11 @@ - (void) setDisabled:(BOOL)newValue
+         }
+     }
+
+-    /* FineWine: Windows programs that draw their own title bar (launchers, most games' windows)
+-     * get a borderless Mac window, which has square corners where every Mac window's are round.
+-     * Such a window is given round corners, unless it is not really an app window:
+-     *   - one with a Mac title bar is rounded by macOS already;
+-     *   - a full-screen one, or one covering its screen, has no corners to round;
+-     *   - a small one is a menu, a tooltip or a splash image;
+-     *   - one with a shape or per-pixel transparency of its own already looks as its program
+-     *     wants.
+-     * FINEWINE_ROUNDED_WINDOWS=0 turns it off. */
+     - (BOOL) wine_wantsRoundedCorners
+     {
+-        static int enabled = -1;
+         WineContentView* view = self.contentView;
+-        NSRect frame = self.frame;
+-        NSScreen* screen = self.screen;
+-
+-        if (enabled < 0)
+-        {
+-            const char* setting = getenv("FINEWINE_ROUNDED_WINDOWS");
+-            enabled = !(setting && setting[0] == '0');
+-        }
+-        if (!enabled) return NO;
+-        if ([self styleMask] & (NSWindowStyleMaskTitled | NSWindowStyleMaskFullScreen)) return NO;
+-        if (fullscreen || autoFullScreen) return NO;
+-        if (NSWidth(frame) < 280 || NSHeight(frame) < 180) return NO;
+-        if (screen && NSWidth(frame) >= NSWidth(screen.frame) && NSHeight(frame) >= NSHeight(screen.frame) - 40) return NO;
+-        if ([self level] > NSFloatingWindowLevel) return NO;
+-        if (view.layer.mask || [view hasShape] || self.usePerPixelAlpha) return NO;
+-        if (self.compositesAlpha) return NO;   /* such a window draws its own shape */
+-        return YES;
++        return FWMacWantsRoundedCorners(self, fullscreen || autoFullScreen,
++                                        [view hasShape] || self.usePerPixelAlpha || self.compositesAlpha);
+     }
+
+     - (void) wine_updateRoundedCorners
+@@ -2394,9 +2345,7 @@ - (void) wine_updateRoundedCorners
+
+         if (!layer || want == roundedCorners) return;
+         roundedCorners = want;
+-        layer.cornerRadius = want ? 12 : 0;
+-        layer.cornerCurve = kCACornerCurveContinuous;
+-        layer.masksToBounds = want;
++        FWMacSetRoundedCorners(layer, want);
+         [self checkTransparency];
+         [self invalidateShadow];
+     }

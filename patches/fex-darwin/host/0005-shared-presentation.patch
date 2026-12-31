@@ -1,0 +1,293 @@
+wsd: use FineWineMacHost and preserve source pixels from the first present.
+
+Use a separate client view for the shared camera-safe area. A full-screen
+window covers the desktop behind it, without stretching the Wine client.
+Keep presentation options while any fullscreen sibling is still shown.
+
+Test: tests/winemac/run-fex-presentation.sh, tests/runtime/fex-x64-window-edges.c.
+
+Generated-by: LLM
+
+diff --git a/wsd/build.sh b/wsd/build.sh
+index 82ff55d..9a81704 100755
+--- a/wsd/build.sh
++++ b/wsd/build.sh
+@@ -3,7 +3,7 @@
+ set -eu
+ S=$(cd "$(dirname "$0")" && pwd)
+ mkdir -p "$S/bin"
+-clang -arch arm64 -fobjc-arc -O2 -Wall -Wno-deprecated-declarations -o "$S/bin/wsd" "$S/wsd.m" \
++clang -arch arm64 -fobjc-arc -O2 -Wall -Wno-deprecated-declarations -o "$S/bin/wsd" "$S/wsd.m" "$S/FineWineMacHost.m" \
+   -framework Cocoa -framework Metal -framework QuartzCore -framework Carbon -framework AudioToolbox -framework CoreAudio -framework IOKit
+ codesign -s - -f "$S/bin/wsd"
+ codesign -d --entitlements - "$S/bin/wsd" 2>&1 | tail -2
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+index c11d93d..2b926d5 100644
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -33,6 +33,7 @@
+ #include "wsd_protocol.h"
+ #include "finewine-surface.h"
+ #include "finewine_display.h"
++#import "FineWineMacHost.h"
+
+ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+@@ -43,7 +44,7 @@ static id<MTLCommandQueue> g_queue;
+ static id<MTLRenderPipelineState> g_pipe;
+ static BOOL g_exit_on_disconnect;
+ typedef struct { double x, y; } WsdScale; /* pixels per point on each axis, see scale_at() */
+-static BOOL g_retina = YES;
++static BOOL g_retina = YES, g_metal_hud;
+ static int g_render_percent = 100; /* --render-percent, 1 to 100 (PROTOCOL.md, "Render percent") */
+ static uint32_t g_mode_width_px, g_mode_height_px; /* SET_DISPLAY_MODE: the size a game switched the display to, 0: that side is not lowered */
+ static __weak id g_mode_owner;          /* the client that set it, which takes it back when it goes (a WsdClient) */
+@@ -93,8 +94,7 @@ static NSString *const kShader =
+      "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
+      "  VO o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); o.uv = float2(p.x, 1.0 - p.y); return o; }\n"
+      "fragment float4 fmain(VO in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+-     "  constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+-     "  return t.sample(s, in.uv); }\n";
++     "  return t.read(uint2(in.pos.xy)); }\n";
+
+ @class WsdClient;
+
+@@ -201,7 +201,9 @@ static void probe_frame(WsdBuffer *b, uint64_t client_ns, uint64_t rx_ns) {
+ @property(weak) WsdClient *client;
+ @property(strong) NSWindow *window;
+ @property(strong) WsdView *view;
+-@property(strong) CAMetalLayer *layer;
++@property(strong) FWMacMetalLayer *layer;
++@property BOOL keyed, rounded;
++- (void)updateAppearance;
+ @property(strong) CADisplayLink *link;
+ /* pending (mailbox) frame */
+ @property(strong) WsdBuffer *pendingBuffer;
+@@ -605,9 +607,20 @@ static BOOL covered_by_overlay(void) {
+ static void adjust_levels(BOOL active) {
+   if (g_under_overlay) active = YES;
+   NSMutableDictionary<NSNumber *, WsdWindow *> *byNumber = [NSMutableDictionary dictionary];
++  BOOL fullscreen = NO;
+   for (WsdClient *c in g_clients)
+-    for (WsdWindow *w in c.windows.allValues)
++    for (WsdWindow *w in c.windows.allValues) {
+       if (w.window) byNumber[@(w.window.windowNumber)] = w;
++      if (w.fullscreen && w.shown && !w.window.miniaturized) fullscreen = YES;
++    }
++  /* A fullscreen mask closing must not bring back the menu bar while
++   * the game underneath still owns the display. */
++  NSApplicationPresentationOptions options = fullscreen ?
++      NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar : NSApplicationPresentationDefault;
++  if (NSApp.presentationOptions != options) {
++    @try { NSApp.presentationOptions = options; }
++    @catch (NSException *ex) { LOG("presentationOptions refused: %s", ex.reason.UTF8String); }
++  }
+   NSMutableArray<WsdWindow *> *order = [NSMutableArray array]; /* front to back, the floating windows first */
+   NSUInteger floating = 0;
+   for (NSNumber *n in [NSWindow windowNumbersWithOptions:0]) {
+@@ -720,7 +733,9 @@ static NSCursor *system_cursor(uint32_t cursor) {
+ static BOOL pointer_over_content(void) {
+   NSPoint p = NSEvent.mouseLocation;
+   NSWindow *w = [NSApp windowWithWindowNumber:[NSWindow windowNumberAtPoint:p belowWindowWithWindowNumber:0]];
+-  return [w isKindOfClass:WsdNSWindow.class] && NSPointInRect([w convertPointFromScreen:p], w.contentView.frame);
++  if (![w isKindOfClass:WsdNSWindow.class]) return NO;
++  WsdView *view = ((WsdWindow *)w.delegate).view;
++  return view && NSPointInRect([view convertPoint:[w convertPointFromScreen:p] fromView:nil], view.bounds);
+ }
+
+ /* While wsd hides the cursor its windows show an empty one: macOS shows the cursor again by itself (Dock, menu bar,
+@@ -764,7 +779,8 @@ static void reassert_cursor_hide(void) {
+  * (the client draws any frame itself). */
+ static NSWindowStyleMask style_mask(uint32_t style) {
+   NSWindowStyleMask mask = 0;
+-  if (style & WSD_STYLE_BORDERLESS) return NSWindowStyleMaskBorderless;
++  if (style & WSD_STYLE_BORDERLESS)
++    return (style & WSD_STYLE_RESIZABLE) ? NSWindowStyleMaskResizable : NSWindowStyleMaskBorderless;
+   if (style & WSD_STYLE_TITLED) mask |= NSWindowStyleMaskTitled;
+   if (style & WSD_STYLE_CLOSABLE) mask |= NSWindowStyleMaskClosable;
+   if (style & WSD_STYLE_RESIZABLE) mask |= NSWindowStyleMaskResizable;
+@@ -774,8 +790,8 @@ static NSWindowStyleMask style_mask(uint32_t style) {
+
+ /* ---------------------------------------------------------------- view and input */
+
+-static CAMetalLayer *make_metal_layer(void) {
+-  CAMetalLayer *l = [CAMetalLayer layer];
++static FWMacMetalLayer *make_metal_layer(void) {
++  FWMacMetalLayer *l = [FWMacMetalLayer layer];
+   l.device = g_dev;
+   l.pixelFormat = MTLPixelFormatBGRA8Unorm;
+   /* Clients write sRGB-encoded pixels (Win32 GDI, D3D swapchains in UNORM): tag the layer as sRGB so the window
+@@ -786,8 +802,9 @@ static CAMetalLayer *make_metal_layer(void) {
+   /* Opaque and black: Win32 GDI never writes alpha (its pixels have alpha 0), and a window shown before its first
+    * frame must not let the window's grey background through (2026-10-03: Rocket League's startup window). */
+   l.opaque = YES;
+-  l.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+-  l.framebufferOnly = YES;
++  [l applyWindowAlpha:NO];
++  FWMacConfigureMetal(l, backing_scale(nil));
++  FWMacSetMetalHUD(l, g_metal_hud);
+   l.maximumDrawableCount = 3;
+   l.displaySyncEnabled = YES;
+   l.allowsNextDrawableTimeout = YES;
+@@ -959,6 +976,7 @@ static CAMetalLayer *make_metal_layer(void) {
+   }
+   if (owner == self.popupOwner) return;
+   self.popupOwner = owner;
++  [self updateAppearance];
+   [self syncParent];
+   LOG("client %d: popup %u owner %u client %d", self.client.pid, self.windowId, owner.windowId, owner.client.pid);
+   if (self.shown) adjust_levels(NSApp.active);
+@@ -992,6 +1010,11 @@ static CAMetalLayer *make_metal_layer(void) {
+   [CATransaction commit];
+ }
+ - (void)sendResize {
++  NSRect client = self.window.contentView.bounds;
++  if (self.fullscreen) client.size = finewine_screen_frame(self.window.screen ?: primary_screen()).size;
++  if (!NSEqualRects(self.view.frame, client)) self.view.frame = client;
++  self.layer.contentsScale = [self clientScale].x;
++  [self updateAppearance];
+   [self layoutOverlay];
+   NSSize sz = self.view.bounds.size;
+   WsdScale s = [self clientScale];
+@@ -1197,9 +1220,19 @@ static CAMetalLayer *make_metal_layer(void) {
+ /* Use 0192's source-alpha decision for local and cross-process Metal
+  * planes. A color key masks only the GDI image; constant opacity belongs
+  * on the whole NSWindow, never on each layer as well. */
+-static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
+-  layer.opaque = !transparent;
+-  layer.backgroundColor = transparent ? nil : CGColorGetConstantColor(kCGColorBlack);
++- (void)updateAppearance {
++  BOOL shape = self.sourceAlpha || self.keyed;
++  BOOL rounded = FWMacWantsRoundedCorners(self.window, self.fullscreen, shape || self.popupOwner != nil);
++  if (rounded != self.rounded) {
++    self.rounded = rounded;
++    FWMacSetRoundedCorners(self.layer, rounded);
++    [self.window invalidateShadow];
++  }
++  /* App-drawn frames, transparent overlays and fullscreen surfaces must not
++   * acquire an additional native rim or a shadow under their clear pixels. */
++  self.window.hasShadow = rounded || (self.window.styleMask & NSWindowStyleMaskTitled);
++  self.window.opaque = !rounded && !shape && self.window.alphaValue == 1.0;
++  self.window.backgroundColor = rounded || shape ? NSColor.clearColor : NSColor.blackColor;
+ }
+ - (void)applyComposition:(uint32_t)style {
+   BOOL layered = (style & FW_WSD_LAYERED) != 0;
+@@ -1209,11 +1242,11 @@ static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
+   [CATransaction begin];
+   [CATransaction setDisableActions:YES];
+   self.sourceAlpha = source;
+-  self.window.opaque = !source && !keyed && alpha == 255;
+-  self.window.backgroundColor = source || keyed ? NSColor.clearColor : NSColor.blackColor;
+-  set_plane_alpha(self.layer, source || keyed);
+-  if (self.overlay) set_plane_alpha(self.overlay.layer, source);
++  self.keyed = keyed;
++  [self.layer applyWindowAlpha:source || keyed];
++  [self.overlay.layer applyWindowAlpha:source];
+   self.window.alphaValue = alpha / 255.0;
++  [self updateAppearance];
+   [CATransaction commit];
+   LOG("window %u composition: layered=%d alpha=%u source=%d key=%d", self.windowId, layered, alpha, source, keyed);
+ }
+@@ -1236,6 +1269,7 @@ static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
+   [w setFrame:[w frameRectForContentRect:content] display:YES];
+   [w makeFirstResponder:self.view];
+   self.transitioning = NO;
++  [self updateAppearance];
+   LOG("window %u style 0x%x", self.windowId, style);
+ }
+ /* A hide a show follows within HIDE_DELAY_NS does not reach macOS. A game that changes its window's style hides
+@@ -1327,12 +1361,14 @@ static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
+    * again, Obelisk issue #14). The frame stays pending until the window shows again; a newer one still replaces it. */
+   if (!(self.window.occlusionState & NSWindowOcclusionStateVisible)) return;
+   uint64_t tick_ns = now_ns();
++  /* A popup may submit only one image. Size its drawable BEFORE acquisition,
++   * or the first frame is filtered down to points and magnified again. */
++  CGSize want = CGSizeMake(b.width, b.height);
++  if (!CGSizeEqualToSize(self.layer.drawableSize, want)) self.layer.drawableSize = want;
+   id<CAMetalDrawable> d = [self.layer nextDrawable];
+-  if (!d) return; /* keep it pending */
++  if (!d || d.texture.width != b.width || d.texture.height != b.height) return; /* keep it pending */
+   if (redisplay) self.redisplay = NO;
+   else { self.pendingBuffer = nil; self.lastBuffer = b; self.redisplayTries = 0; self.overlayGone = NO; }
+-  CGSize want = CGSizeMake(b.width, b.height);
+-  if (!CGSizeEqualToSize(self.layer.drawableSize, want)) self.layer.drawableSize = want;
+
+   MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+   rp.colorAttachments[0].texture = d.texture;
+@@ -1468,7 +1504,7 @@ static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
+ /* A fullscreen window keeps covering its screen when that screen changes (resolution, scale). The client hears of the
+  * size in pixels when the frame moved, or when the scale did (rescaled): the same points are other pixels then. */
+ - (void)fitScreen:(BOOL)rescaled {
+-  NSRect want = finewine_screen_frame(self.window.screen ?: primary_screen());
++  NSRect want = (self.window.screen ?: primary_screen()).frame;
+   if (!self.fullscreen) return;
+   BOOL moved = !NSEqualRects(self.window.frame, want);
+   if (moved) {
+@@ -1500,16 +1536,10 @@ static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
+     self.savedFrame = w.frame;
+     self.savedStyle = w.styleMask;
+     w.styleMask = NSWindowStyleMaskBorderless;
+-    [w setFrame:finewine_screen_frame(w.screen ?: primary_screen()) display:YES];
+-    @try {
+-      NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
+-    } @catch (NSException *ex) {
+-      LOG("presentationOptions refused: %s", ex.reason.UTF8String);
+-    }
++    [w setFrame:(w.screen ?: primary_screen()).frame display:YES];
+   } else {
+     w.styleMask = self.savedStyle;
+     [w setFrame:self.savedFrame display:YES];
+-    NSApp.presentationOptions = NSApplicationPresentationDefault;
+   }
+   [w makeFirstResponder:self.view];
+   self.transitioning = NO;
+@@ -1528,6 +1558,7 @@ static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
+   o.lastBuffer = nil;
+   [o.layer removeFromSuperlayer];
+   self.overlay = nil;
++  FWMacSetMetalHUD(self.layer, g_metal_hud);
+   self.overlayGone = YES;
+ }
+
+@@ -1542,7 +1573,8 @@ static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
+     o.client = self.client;
+     o.window = self.window;
+     o.layer = make_metal_layer();
+-    set_plane_alpha(o.layer, self.sourceAlpha);
++    [o.layer applyWindowAlpha:self.sourceAlpha];
++    FWMacSetMetalHUD(self.layer, NO);
+     self.overlay = o;
+     LOG("window %u: overlay plane created", self.windowId);
+   }
+@@ -1576,7 +1608,6 @@ static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
+     self.relative = NO;
+   }
+   sync_cursor();
+-  if (self.fullscreen) NSApp.presentationOptions = NSApplicationPresentationDefault;
+   self.window.delegate = nil;
+   [self.window orderOut:nil];
+   [self.window close];
+@@ -1736,9 +1767,13 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
+   w.view = [[WsdView alloc] initWithFrame:NSMakeRect(0, 0, r.size.width, r.size.height)];
+   w.view.owner = w;
+   w.view.wantsLayer = YES;
+-  w.layer = (CAMetalLayer *)w.view.layer;
+-  w.window.contentView = w.view;
++  w.layer = (FWMacMetalLayer *)w.view.layer;
++  /* Keep a native backdrop separate from the Wine client. A screen with
++   * a camera has an extra band above the usable full-screen rectangle. */
++  w.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
++  [w.window.contentView addSubview:w.view];
+   if (c->style & FW_WSD_LAYERED) [w applyComposition:c->style];
++  else [w updateAppearance];
+   /* the cursor the client set shows over the content (-cursorUpdate:) */
+   [w.view addTrackingArea:[[NSTrackingArea alloc]
+                               initWithRect:NSZeroRect
+@@ -2818,6 +2853,7 @@ int main(int argc, char **argv) {
+     if (render_percent) g_render_percent = parse_render_percent(render_percent);
+     g_probe_enabled = getenv("WSD_LATENCY_PROBE") != NULL;
+
++    g_metal_hud = getenv("FINEWINE_METAL_HUD") && atoi(getenv("FINEWINE_METAL_HUD")) != 0;
+     g_dev = MTLCreateSystemDefaultDevice();
+     g_queue = [g_dev newCommandQueue];
+     g_audio_queue = dispatch_queue_create("wsd.audio", DISPATCH_QUEUE_SERIAL);

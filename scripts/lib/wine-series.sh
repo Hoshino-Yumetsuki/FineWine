@@ -41,6 +41,15 @@ place_finewine_icon(){
   echo "Wine's logo is FineWine's icon"
 }
 
+# Both native hosts compile the same Objective-C sources. This stage is
+# deliberately separate from the AMD64 guest source export.
+stage_mac_host(){
+  local source="$REPO/runtime-extras/mac-host" dest="$1" name
+  for name in FineWineMacHost.h FineWineMacHost.m; do
+    cp "$source/$name" "$dest/$name" || return 1
+  done
+}
+
 finish_wine_sources(){
   # Generate protocol consumers from the exact series each target applied.
   ( cd "$SRC" && perl tools/make_requests )

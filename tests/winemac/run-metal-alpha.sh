@@ -13,5 +13,6 @@ awk '/^    - \(BOOL\) compositesMetalAlpha$/{p=1} p{print} p && /^    }/{exit}' 
 awk '/^@implementation WineMetalView$/{view=1} view && /^    - \(void\) updateCompositesAlpha$/{p=1}
      p{print} p && /^    }/{exit}' "$SRC" > "$WORK/view.inc"
 clang -fno-objc-arc -Wall -Werror -framework Cocoa -framework Metal -framework QuartzCore \
-    -I "$WORK" "$REPO/tests/winemac/metal-alpha.m" -o "$WORK/check"
+    -I "$WORK" -I "$(dirname "$SRC")" "$(dirname "$SRC")/FineWineMacHost.m" \
+    "$REPO/tests/winemac/metal-alpha.m" -o "$WORK/check"
 "$WORK/check"

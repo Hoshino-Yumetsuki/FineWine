@@ -129,6 +129,9 @@ grep -qx 'HAS_CLANG_PRESERVE_ALL:INTERNAL=1' "$core/CMakeCache.txt" || die 'FEX 
 # the exported copy, never to the upstream working tree or FineWine itself.
 here=$(cd -P -- "$(dirname -- "$0")" && pwd)
 cp "$here/finewine-surface.h" "$src/wsd/"
+REPO=$(cd -P -- "$here/../.." && pwd)
+. "$here/../lib/wine-series.sh"
+stage_mac_host "$src/wsd"
 # Extract only the shared header added to the standard Wine patch series.
 /usr/bin/git -C "$src" apply --include='dlls/winemac.drv/finewine_display.h' \
     "$here/../../patches/runtime/0282-winemac-share-screen-geometry.patch"
