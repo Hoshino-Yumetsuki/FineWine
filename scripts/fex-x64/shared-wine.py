@@ -31,7 +31,7 @@ git = PREP['git']
 # order. Never auto-apply a new patch solely because `git apply` accepts it:
 # e.g. the ARM64EC/Apple, MSync, WoW64 and graphics ABIs are not this target's.
 PORTABLE = {
-    'loader, files and processes': '0006 0013 0123 0127 0141 0163 0164 0166 0234 0240 0268',
+    'loader, files and processes': '0006 0013 0123 0127 0141 0163 0164 0166 0234 0240 0268 0297',
     'heap, synchronization and timers': '0016 0053 0058 0062 0161 0174 0179 0185 0222 0236',
     'network and credentials': '0021 0063 0064 0075 0119',
     'text, controls and applications': '0015 0029 0065 0066 0122 0129 0162 0191 0223 0285',

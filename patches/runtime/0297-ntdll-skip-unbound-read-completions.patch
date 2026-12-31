@@ -1,0 +1,202 @@
+ntdll, server: Skip empty completion requests on cached overlapped file reads.
+
+Return a generation hint with the existing fd lookup. Check the shared
+generation after the read, not before it: another process can associate a
+completion port through an inherited or duplicated handle. A bind invalidates
+all aliases before returning. Bucket collisions, saturated counters, large
+handle values and unavailable mappings fall back to the server. Clear the
+hint on cache eviction so a bound duplicate can safely reuse the handle.
+
+Regenerate the server protocol and restart wineserver with the matching
+ntdll. Exercise late binding and handle reuse in file-read-completion.c.
+
+Generated-by: LLM
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -6702,7 +6702,7 @@
+     ret_status = async_read && type == FD_TYPE_FILE && (status == STATUS_SUCCESS || status == STATUS_END_OF_FILE)
+             ? STATUS_PENDING : status;
+ 
+-    if (send_completion && async_read)
++    if (send_completion && async_read && (type != FD_TYPE_FILE || needs_close || !server_file_unbound( handle )))
+         add_completion( handle, cvalue, status, total, ret_status == STATUS_PENDING );
+     return ret_status;
+ }
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1055,15 +1055,53 @@
+ 
+ static union fd_cache_entry *fd_cache[FD_CACHE_ENTRIES];
+ static union fd_cache_entry fd_cache_initial_block[FD_CACHE_BLOCK_SIZE];
++static UINT64 read_hints[FD_CACHE_BLOCK_SIZE];
++static const session_shm_t *read_session;
+ 
+ static inline unsigned int handle_to_index( HANDLE handle, unsigned int *entry )
+ {
+     unsigned int idx = (wine_server_obj_handle(handle) >> 2) - 1;
+     *entry = idx / FD_CACHE_BLOCK_SIZE;
+     return idx % FD_CACHE_BLOCK_SIZE;
++}
++
++/* Map once, outside fd_cache_mutex. The session lives as long as wineserver. */
++static void map_read_session(void)
++{
++    static const WCHAR nameW[] =
++    {
++        '\\','K','e','r','n','e','l','O','b','j','e','c','t','s','\\',
++        '_','_','w','i','n','e','_','s','e','s','s','i','o','n',0
++    };
++    UNICODE_STRING name = RTL_CONSTANT_STRING( nameW );
++    OBJECT_ATTRIBUTES attr = { sizeof(attr), 0, &name };
++    int fd, needs_close;
++    HANDLE section;
++
++    if (NtOpenSection( &section, SECTION_MAP_READ, &attr )) return;
++    if (!server_get_unix_fd( section, 0, &fd, &needs_close, NULL, NULL ))
++    {
++        void *ptr = mmap( NULL, sizeof(*read_session), PROT_READ, MAP_SHARED, fd, 0 );
++        if (ptr != MAP_FAILED) read_session = ptr;
++        if (needs_close) close( fd );
++    }
++    NtClose( section );
+ }
+ 
++/* Check at completion time: another process can bind the port during pread(). */
++BOOL server_file_unbound( HANDLE handle )
++{
++    static pthread_once_t once = PTHREAD_ONCE_INIT;
++    unsigned int entry, idx = handle_to_index( handle, &entry );
++    UINT64 hint;
+ 
++    if (entry || !(hint = __atomic_load_n( &read_hints[idx], __ATOMIC_ACQUIRE ))) return FALSE;
++    pthread_once( &once, map_read_session );
++    return read_session && __atomic_load_n( &read_session->file_completion_epoch[(UINT)hint - 1],
++                                            __ATOMIC_ACQUIRE ) == (UINT)(hint >> 32);
++}
++
++
+ /***********************************************************************
+  *           add_fd_to_cache
+  *
+@@ -1141,6 +1179,7 @@
+     {
+         union fd_cache_entry cache;
+         cache.data = interlocked_xchg64( &fd_cache[entry][idx].data, 0 );
++        if (!entry && cache.s.type == FD_TYPE_FILE) __atomic_store_n( &read_hints[idx], 0, __ATOMIC_RELEASE );
+         if (cache.s.type != FD_TYPE_INVALID) fd = cache.s.fd - 1;
+     }
+ 
+@@ -1186,6 +1225,11 @@
+                     *needs_close = (!reply->cacheable ||
+                                     !add_fd_to_cache( handle, fd, reply->type,
+                                                       reply->access, reply->options ));
++                    if (!*needs_close && reply->read_hint)
++                    {
++                        unsigned int entry, idx = handle_to_index( handle, &entry );
++                        if (!entry) __atomic_store_n( &read_hints[idx], reply->read_hint, __ATOMIC_RELEASE );
++                    }
+                 }
+                 else ret = STATUS_TOO_MANY_OPENED_FILES;
+             }
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -266,6 +266,7 @@
+                                               union apc_result *result );
+ extern int server_get_unix_fd( HANDLE handle, unsigned int wanted_access, int *unix_fd,
+                                int *needs_close, enum server_fd_type *type, unsigned int *options );
++extern BOOL server_file_unbound( HANDLE handle );
+ extern int wine_server_receive_fd( obj_handle_t *handle );
+ extern void process_exit_wrapper( int status ) DECLSPEC_NORETURN;
+ extern void server_init_process( struct thread_data *data );
+diff --git a/server/fd.c b/server/fd.c
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3002,12 +3002,29 @@
+ {
+     *p_key = fd->comp_key;
+     return fd->completion ? (struct completion *)grab_object( fd->completion ) : NULL;
++}
++
++/* All aliases of an fd share its poll index. A bucket collision or index reuse
++ * can invalidate an unrelated hint, but can never make a stale one valid. */
++static unsigned int completion_bucket( const struct fd *fd )
++{
++    return fd->poll_index % ARRAY_SIZE(shared_session->file_completion_epoch);
+ }
+ 
++static void invalidate_read_hint( struct fd *fd )
++{
++    volatile unsigned int *epoch;
++
++    if (!fd->completion || !shared_session || fd->poll_index < 0) return;
++    epoch = &shared_session->file_completion_epoch[completion_bucket( fd )];
++    if (*epoch != UINT_MAX) __atomic_store_n( epoch, *epoch + 1, __ATOMIC_RELEASE );
++}
++
+ void fd_copy_completion( struct fd *src, struct fd *dst )
+ {
+     assert( !dst->completion );
+     dst->completion = fd_get_completion( src, &dst->comp_key );
++    invalidate_read_hint( dst );
+     dst->comp_flags = src->comp_flags;
+ }
+ 
+@@ -3181,6 +3198,13 @@
+             reply->type = fd->fd_ops->get_fd_type( fd );
+             reply->options = fd->options;
+             reply->access = get_handle_access( current->process, req->handle );
++            if (reply->type == FD_TYPE_FILE && fd->cacheable && is_fd_overlapped( fd ) &&
++                !fd->completion && shared_session && fd->poll_index >= 0)
++            {
++                unsigned int bucket = completion_bucket( fd );
++                unsigned int epoch = shared_session->file_completion_epoch[bucket];
++                if (epoch != UINT_MAX) reply->read_hint = ((UINT64)epoch << 32) | (bucket + 1);
++            }
+             send_client_fd( current->process, unix_fd, req->handle );
+         }
+         release_object( fd );
+@@ -3305,6 +3329,7 @@
+         {
+             fd->completion = get_completion_obj( current->process, req->chandle, IO_COMPLETION_MODIFY_STATE );
+             fd->comp_key = req->ckey;
++            invalidate_read_hint( fd );
+             set_fd_signaled( fd, 1 );
+         }
+         else set_error( STATUS_INVALID_PARAMETER );
+diff --git a/server/protocol.def b/server/protocol.def
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1159,6 +1159,7 @@
+ typedef volatile struct
+ {
+     struct user_entry user_entries[MAX_USER_HANDLES];
++    unsigned int file_completion_epoch[4096];
+ } session_shm_t;
+ 
+ /****************************************************************/
+@@ -1730,6 +1731,7 @@
+     int          cacheable;     /* can fd be cached in the client? */
+     unsigned int access;        /* file access rights */
+     unsigned int options;       /* file open options */
++    unsigned __int64 read_hint; /* unbound file: epoch and one-based bucket, or zero */
+ @END
+ enum server_fd_type
+ {
+diff --git a/tools/make_requests b/tools/make_requests
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -327,8 +327,8 @@
+         if (/^\#define SERVER_PROTOCOL_VERSION (\d+)/) { $protocol = $1; last; }
+     }
+     close SERVER_PROT;
+-    # Driver handle creation metadata requires protocol 1011.
+-    return $protocol < 1010 ? 1010 : $protocol;
++    # File completion hints require protocol 1012.
++    return $protocol < 1011 ? 1011 : $protocol;
+ }
+ 
+ ### Retrieve the list of status and errors used in the server
