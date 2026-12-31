@@ -1,0 +1,23 @@
+lkd: invalidate the executable tail of a shared mapping grown in place.
+
+An instruction fetch in a gap can leave a translated fault at that
+address. In-place growth of a host-shared mapping bypasses mm_map_locked,
+so the fault can survive a successful mremap. Queue just the newly
+executable guest range for the existing post-unlock flush, including
+when growth stays within a host page.
+
+Test: tests/runtime/mapping-lifecycle.c
+
+Generated-by: LLM
+
+diff --git a/lkd/src/mm/remap.c b/lkd/src/mm/remap.c
+--- a/lkd/src/mm/remap.c
++++ b/lkd/src/mm/remap.c
+@@ -75,6 +75,7 @@ static int expand(lkd_mm *mm, mm_vma *v, uint64_t delta, struct mm_inval *iv)
+         mm_wunlock_range(mm, v->start, e);
+         if (v->vflags & VF_LOCKED) mm->locked_bytes += delta;
+         mm_host_refresh(mm, s, e);
++        if (v->prot & LX_PROT_EXEC) mm_inval_add(iv, s, e);
+         return 0;
+     }
+     struct mm_mapreq rq = {
