@@ -51,7 +51,7 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
     private var keys: [String] {
         switch self {
         case .general: return ["app.default", "app.none", "config.build_number_detail", "config.build_number_label", "config.nonunicode_detail", "config.nonunicode_label", "config.runtime_label", "config.runtime_upgrade_ask_again", "config.runtime_upgrade_off_detail", "config.runtime_upgrade_off_label", "config.win_version_label", "config.windows_card", "profile.card", "profile.card_footnote", "profile.delete", "profile.detach", "profile.export", "profile.import", "profile.label", "profile.manage", "profile.no_profiles", "profile.none", "profile.rename", "profile.save_new", "profile.update"]
-        case .graphics: return ["config.auto_dpi_desc_normal", "config.auto_dpi_desc_retina", "config.auto_dpi_title", "config.d3d12_label", "config.d3d9_label", "config.direct3d_label", "config.dlss_metalfx_dxmt_desc", "config.dlss_metalfx_general_desc", "config.dlss_metalfx_title", "config.fullscreen_detail", "config.fullscreen_label", "config.game_fixes_desc", "config.game_fixes_title", "config.game_mode_desc", "config.game_mode_title", "config.graphics_card", "config.height_label", "config.hide_wine_desc", "config.hide_wine_title", "config.hoyoverse_steam_desc", "config.hoyoverse_steam_title", "config.metal_hud_desc", "config.metal_hud_title", "config.metalfx_upscale_desc", "config.metalfx_upscale_title", "config.retina_metalfx_action", "config.retina_metalfx_hint", "config.native_display_mode_desc", "config.native_display_mode_title", "config.pipeline_archive_desc", "config.pipeline_archive_title", "config.render_size_desc", "config.render_size_title", "config.report_nvidia_desc", "config.report_nvidia_title", "config.restore_gamma_desc", "config.restore_gamma_title", "config.retina_desc", "config.retina_desc_scaled", "config.retina_title", "config.rounded_windows_desc", "config.rounded_windows_title", "config.screen_dpi_detail", "config.screen_dpi_label", "config.skip_unreal_setup_desc", "config.skip_unreal_setup_title", "config.star_rail_desc", "config.star_rail_title", "config.start_wine_ahead_desc", "config.start_wine_ahead_title", "config.trust_finewine_nvngx_desc", "config.trust_finewine_nvngx_title", "config.tune_compile_desc", "config.tune_compile_title", "config.virtual_desktop_desc", "config.virtual_desktop_title", "config.vulkan_driver_detail", "config.vulkan_driver_label", "config.width_label", "shadercache.card", "shadercache.inherit", "app.default", "shadercache.limits", "shadercache.legacy", "shadercache.archive_limit", "shadercache.mesa_limit", "shadercache.presets", "shadercache.unlimited", "shadercache.clear", "shadercache.clear_all", "shadercache.clear_all_message", "shadercache.clear_all_title", "shadercache.footnote", "shadercache.none", "shadercache.running", "shadercache.shared_header", "shadercache.show", "shadercache.total"]
+        case .graphics: return ["config.ace_callbacks_desc", "config.ace_callbacks_title", "config.auto_dpi_desc_normal", "config.auto_dpi_desc_retina", "config.auto_dpi_title", "config.d3d12_label", "config.d3d9_label", "config.direct3d_label", "config.dlss_metalfx_dxmt_desc", "config.dlss_metalfx_general_desc", "config.dlss_metalfx_title", "config.fullscreen_detail", "config.fullscreen_label", "config.game_fixes_desc", "config.game_fixes_title", "config.game_mode_desc", "config.game_mode_title", "config.graphics_card", "config.height_label", "config.hide_wine_desc", "config.hide_wine_title", "config.hoyoverse_steam_desc", "config.hoyoverse_steam_title", "config.metal_hud_desc", "config.metal_hud_title", "config.metalfx_upscale_desc", "config.metalfx_upscale_title", "config.retina_metalfx_action", "config.retina_metalfx_hint", "config.native_display_mode_desc", "config.native_display_mode_title", "config.pipeline_archive_desc", "config.pipeline_archive_title", "config.render_size_desc", "config.render_size_title", "config.report_nvidia_desc", "config.report_nvidia_title", "config.restore_gamma_desc", "config.restore_gamma_title", "config.retina_desc", "config.retina_desc_scaled", "config.retina_title", "config.rounded_windows_desc", "config.rounded_windows_title", "config.screen_dpi_detail", "config.screen_dpi_label", "config.skip_unreal_setup_desc", "config.skip_unreal_setup_title", "config.star_rail_desc", "config.star_rail_title", "config.start_wine_ahead_desc", "config.start_wine_ahead_title", "config.trust_finewine_nvngx_desc", "config.trust_finewine_nvngx_title", "config.tune_compile_desc", "config.tune_compile_title", "config.virtual_desktop_desc", "config.virtual_desktop_title", "config.vulkan_driver_detail", "config.vulkan_driver_label", "config.width_label", "shadercache.card", "shadercache.inherit", "app.default", "shadercache.limits", "shadercache.legacy", "shadercache.archive_limit", "shadercache.mesa_limit", "shadercache.presets", "shadercache.unlimited", "shadercache.clear", "shadercache.clear_all", "shadercache.clear_all_message", "shadercache.clear_all_title", "shadercache.footnote", "shadercache.none", "shadercache.running", "shadercache.shared_header", "shadercache.show", "shadercache.total"]
         case .performance: return ["config.audio_period_desc", "config.audio_period_title", "config.compact_records_desc", "config.compact_records_title", "config.fast_x87_desc", "config.fast_x87_title", "config.hide_hypervisor_desc", "config.hide_hypervisor_title", "config.perf_card", "config.sync_detail", "config.sync_label", "config.zero_pages_desc", "config.zero_pages_title"]
         case .appearance: return ["config.appearance_card", "config.appearance_footnote", "config.live_controls_desc", "config.live_controls_title", "config.mac_appearance_desc", "config.mac_appearance_title", "config.mac_file_dialogs_desc", "config.mac_file_dialogs_title", "config.mac_font_desc", "config.mac_font_title", "config.mac_icons_desc", "config.mac_icons_title", "config.mac_menu_bar_desc", "config.mac_menu_bar_title", "config.mac_menus_desc", "config.mac_menus_title", "config.mac_message_boxes_desc", "config.mac_message_boxes_title", "config.mac_pickers_desc", "config.mac_pickers_title", "config.mac_progress_desc", "config.mac_progress_title", "config.mac_shell_desc", "config.mac_shell_title", "config.native_troubleshooting_desc", "config.native_troubleshooting_title"]
         case .folders: return ["config.folder_keep_desc", "config.folder_keep_title", "config.folders_card", "config.folders_footnote"]
@@ -64,15 +64,22 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
     /// A nil list hides the category, including from search. Keep the runner's
     /// program launcher and log tools without advertising Wine-only settings.
     private func visibleKeys(for runner: RunnerSettings) -> [String]? {
-        guard runner != .standard else { return keys }
+        if runner.showsWineSettings { return keys }
         switch self {
         case .general:
-            let common = keys.filter { $0.hasPrefix("profile.") || $0.hasPrefix("config.runtime_") }
+            let common = keys.filter {
+                $0.hasPrefix("profile.") || $0.hasPrefix("config.runtime_") ||
+                    (runner.showsLanguage && $0.hasPrefix("config.nonunicode_"))
+            }
             return common + (runner.usesFEX ? ["runner.fex.target_label", "runner.fex.target_help", "runner.fex.programs_button"] : [])
         case .graphics:
-            guard runner == .fexDisplay else { return nil }
-            return ["config.retina_title", "config.retina_desc", "config.auto_dpi_title", "config.auto_dpi_desc_normal",
-                    "config.auto_dpi_desc_retina", "config.screen_dpi_label", "config.screen_dpi_detail", "config.render_size_title"]
+            guard let status = runner.fexD3D12StatusKey else { return nil }
+            var visible = ["config.d3d12_label", status, "config.retina_title", "config.retina_desc",
+                           "config.auto_dpi_title", "config.auto_dpi_desc_normal", "config.auto_dpi_desc_retina",
+                           "config.screen_dpi_label", "config.screen_dpi_detail", "config.render_size_title"]
+            if runner.showsRoundedWindows { visible += ["config.rounded_windows_title", "config.rounded_windows_desc"] }
+            if runner.showsMetalHUD { visible += ["config.metal_hud_title", "runner.fex.metal_hud_desc"] }
+            return visible
         case .performance:
             guard runner.usesFEX else { return nil }
             return ["config.compact_records_title", "config.compact_records_desc", "config.fast_x87_title",
@@ -90,6 +97,10 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
         guard let visibleKeys = visibleKeys(for: runner) else { return false }
         let needle = search.trimmingCharacters(in: .whitespaces)
         if needle.isEmpty || title.localizedCaseInsensitiveContains(needle) { return true }
+        if self == .graphics {
+            if ["DX12", "D3D12"].contains(where: { $0.localizedCaseInsensitiveContains(needle) }) { return true }
+            if runner.showsMetalHUD && "Metal HUD".localizedCaseInsensitiveContains(needle) { return true }
+        }
         return visibleKeys.contains { tr($0).localizedCaseInsensitiveContains(needle) }
     }
 }
@@ -118,7 +129,7 @@ struct ConfigurationTab: View {
         self.prefix = prefix
         self.search = search
         _draft = State(initialValue: prefix.metadata.settings)
-        _runtimeID = State(initialValue: AppModel.shared.runtime(for: prefix)?.id ?? prefix.metadata.runtimeID)
+        _runtimeID = State(initialValue: RunnerPresentation.configurationRuntimeID(prefix.metadata.runtimeID, in: AppModel.shared.runtimes))
         _profileID = State(initialValue: prefix.metadata.profileID)
         _desktopEnabled = State(initialValue: prefix.metadata.settings.virtualDesktop != nil)
         _desktopWidth = State(initialValue: prefix.metadata.settings.virtualDesktop?.width ?? 1920)
@@ -127,7 +138,7 @@ struct ConfigurationTab: View {
 
     /// The draft with the virtual desktop fields folded in.
     private var edited: PrefixSettings {
-        guard runner == .standard else { return draft }
+        guard runner.showsWineSettings else { return draft }
         var settings = draft
         settings.virtualDesktop = desktopEnabled ? VirtualDesktop(width: desktopWidth, height: desktopHeight) : nil
         return settings
@@ -141,9 +152,9 @@ struct ConfigurationTab: View {
 
     private var selectedRuntime: WineRuntime? { model.runtimes.first { $0.id == runtimeID } }
 
-    /// The runtime the prefix starts with now: its own, or the built-in one when its own is gone.
-    /// The picker starts there, and only choosing another one is a change to apply.
-    private var startingRuntimeID: String? { model.runtime(for: prefix)?.id ?? prefix.metadata.runtimeID }
+    private var startingRuntimeID: String? {
+        RunnerPresentation.configurationRuntimeID(prefix.metadata.runtimeID, in: model.runtimes)
+    }
 
     /// Whether the chosen runtime is without a FineWine feature: its settings are greyed out,
     /// as nothing in that runtime would act on them.
@@ -156,7 +167,7 @@ struct ConfigurationTab: View {
         return l10n.tr("config.runtime_limited", runtime.name)
     }
 
-    private var runner: RunnerSettings { presentation.settings(for: selectedRuntime) }
+    private var runner: RunnerSettings { presentation.settings(for: selectedRuntime, selectedID: runtimeID) }
     private var fex: Bool { runner.usesFEX }
     private var categories: [ConfigCategory] {
         let mode = runner
@@ -309,7 +320,7 @@ struct ConfigurationTab: View {
     @ViewBuilder private var generalCards: some View {
         profileCard
 
-        if runner == .standard, let note = limitedRuntimeNote {
+        if runner.showsWineSettings, let note = limitedRuntimeNote {
             Label(note, systemImage: "info.circle")
                 .font(.callout).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -317,7 +328,7 @@ struct ConfigurationTab: View {
         }
 
         Card(title: l10n.tr("config.windows_card"), symbol: "macwindow") {
-            if runner == .standard {
+            if runner.showsWineSettings {
                 Row(label: l10n.tr("config.win_version_label")) {
                     Picker(l10n.tr("config.win_version_label"), selection: $draft.windowsVersion) {
                         ForEach(WindowsVersion.allCases, id: \.self) { Text($0.displayName).tag($0) }
@@ -331,6 +342,8 @@ struct ConfigurationTab: View {
                         .frame(width: 110)
                 }
                 Divider()
+            }
+            if runner.showsLanguage {
                 Row(label: l10n.tr("config.nonunicode_label"), detail: l10n.tr("config.nonunicode_detail")) {
                     Picker(l10n.tr("config.nonunicode_label"), selection: $draft.nonUnicodeLanguage) {
                         ForEach(NonUnicodeLanguage.allCases, id: \.self) { Text($0.displayName).tag($0) }
@@ -341,7 +354,7 @@ struct ConfigurationTab: View {
             }
             Row(label: l10n.tr("config.runtime_label")) {
                 Picker(l10n.tr("config.runtime_label"), selection: $runtimeID) {
-                    if selectedRuntime == nil { Text(l10n.tr("app.none")).tag(String?.none) }
+                    if selectedRuntime == nil { Text(runtimeID ?? l10n.tr("app.none")).tag(runtimeID) }
                     ForEach(model.runtimes) { Text($0.name).tag(Optional($0.id)) }
                 }
                 .labelsHidden().fixedSize()
@@ -384,7 +397,7 @@ struct ConfigurationTab: View {
             Text(fex ? l10n.tr("config.retina_desc") : retinaDescription())
         }
         Divider()
-        if !fex {
+        if runner.showsWineSettings {
             Toggle(isOn: $draft.metalFXUpscaling) {
                 Text(l10n.tr("config.metalfx_upscale_title"))
                 Text(l10n.tr("config.metalfx_upscale_desc"))
@@ -451,8 +464,14 @@ struct ConfigurationTab: View {
     }
 
     @ViewBuilder private var graphicsCards: some View {
-        Card(title: l10n.tr("config.graphics_card"), symbol: "display", footnote: fex ? nil : graphicsNote) {
-            if !fex {
+        Card(title: l10n.tr("config.graphics_card"), symbol: "display", footnote: runner.showsWineSettings ? graphicsNote : nil) {
+            if let status = runner.fexD3D12StatusKey {
+                Row(label: l10n.tr("config.d3d12_label")) {
+                    Text(l10n.tr(status)).foregroundStyle(.secondary)
+                }
+                Divider()
+            }
+            if runner.showsWineSettings {
                 Row(label: l10n.tr("config.direct3d_label"), detail: GraphicsBackend.scopeNote) {
                     Picker(l10n.tr("config.direct3d_label"), selection: $draft.graphicsBackend) {
                         ForEach(GraphicsBackend.allCases, id: \.self) { backend in
@@ -465,7 +484,7 @@ struct ConfigurationTab: View {
                 Divider()
             }
             displayControls
-            if !fex {
+            if runner.showsWineSettings {
                 Divider()
                 Toggle(isOn: $desktopEnabled) {
                     Text(l10n.tr("config.virtual_desktop_title"))
@@ -556,11 +575,16 @@ struct ConfigurationTab: View {
                     Text(l10n.tr("config.native_display_mode_desc"))
                 }
                 .disabled(lacks(.nativeDisplayMode))
+            }
+            if runner.showsRoundedWindows {
+                if fex { Divider() }
                 Toggle(isOn: $draft.roundedWindows) {
                     Text(l10n.tr("config.rounded_windows_title"))
                     Text(l10n.tr("config.rounded_windows_desc"))
                 }
-                .disabled(lacks(.roundedWindows))
+                .disabled(runner.showsWineSettings && lacks(.roundedWindows))
+            }
+            if runner.showsWineSettings {
                 Toggle(isOn: $draft.restoreGamma) {
                     Text(l10n.tr("config.restore_gamma_title"))
                     Text(l10n.tr("config.restore_gamma_desc"))
@@ -600,16 +624,18 @@ struct ConfigurationTab: View {
                     Text(l10n.tr("config.ace_callbacks_desc"))
                 }
                 .disabled(lacks(.aceCallbacks))
+            }
+            if runner.showsMetalHUD {
                 Divider()
                 Toggle(isOn: $draft.metalHUD) {
                     Text(l10n.tr("config.metal_hud_title"))
-                    Text(l10n.tr("config.metal_hud_desc"))
+                    Text(fex ? l10n.tr("runner.fex.metal_hud_desc") : l10n.tr("config.metal_hud_desc"))
                 }
-                .disabled(lacks(.metalHUD))
+                .disabled(runner.showsWineSettings && lacks(.metalHUD))
             }
         }
 
-        if !fex {
+        if runner.showsWineSettings {
             ShaderOverlayCard(showsScope: true)
 
             ShaderCacheCard(prefix: prefix, settings: $draft, runtime: selectedRuntime)
@@ -625,10 +651,10 @@ struct ConfigurationTab: View {
             if category == .graphics { graphicsCards }
 
             if category == .performance {
-            if !fex { PerformanceReportingCard(prefix: prefix, settings: edited) }
+            if runner.showsWineSettings { PerformanceReportingCard(prefix: prefix, settings: edited) }
 
             Card(title: l10n.tr("config.perf_card"), symbol: "speedometer", footnote: fex ? nil : syncNote) {
-                if !fex {
+                if runner.showsWineSettings {
                     Row(label: l10n.tr("config.sync_label"), detail: l10n.tr("config.sync_detail")) {
                         Picker(l10n.tr("config.sync_label"), selection: $draft.syncMode) {
                             ForEach(SyncMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
@@ -672,7 +698,7 @@ struct ConfigurationTab: View {
                     }
                 }
                 .disabled(!fex && lacks(.emulator))
-                if !fex {
+                if runner.showsWineSettings {
                     Divider()
                     Toggle(isOn: $draft.matchAudioDevicePeriod) {
                         Text(l10n.tr("config.audio_period_title"))
@@ -786,7 +812,7 @@ struct ConfigurationTab: View {
             dualSenseCard
             }
 
-            if category == .advanced && runner == .standard {
+            if category == .advanced && runner.showsWineSettings {
             if !model.isOnRunner(prefix) {
                 HStack(spacing: 12) {
                     Image(systemName: "shippingbox").foregroundStyle(Look.accent)
@@ -855,7 +881,7 @@ struct ConfigurationTab: View {
 
             if category == .diagnostics {
             PrefixDiagnosticsCard(prefix: prefix)
-            if !fex { HangSnapshotCard(prefix: prefix) }
+            if runner.showsWineSettings { HangSnapshotCard(prefix: prefix) }
 
             Card(title: l10n.tr("config.debug_card"), symbol: "ladybug",
                  footnote: l10n.tr("config.debug_footnote")) {
@@ -865,9 +891,9 @@ struct ConfigurationTab: View {
                 Divider()
                 Toggle(isOn: $draft.debugLogging) {
                     Text(l10n.tr("config.debug_logging_title"))
-                    if !fex { Text(l10n.tr("config.debug_logging_desc")) }
+                    if runner.showsWineSettings { Text(l10n.tr("config.debug_logging_desc")) }
                 }
-                if !fex {
+                if runner.showsWineSettings {
                     Divider()
                     Toggle(isOn: $draft.streamlineLog) {
                         Text(l10n.tr("config.streamline_log_title"))
@@ -1105,9 +1131,9 @@ extension RunnerSettings {
     func renderDimensions(_ percent: Int, points: CGSize, backingScale: Double,
                           retina: Bool, cameraHeight: Double = 0) -> CGSize {
         var size = points
-        let scale = self == .fexDisplay && !retina ? 1 : backingScale
+        let scale = displayFeatures != nil && !retina ? 1 : backingScale
         var pixelsPerPoint = scale * Double(percent) / 100
-        if self == .fexDisplay {
+        if displayFeatures != nil {
             let inset = ceil(cameraHeight + 1)
             if cameraHeight > 0, inset < size.height / 2 { size.height -= inset }
             pixelsPerPoint = min(scale, max(pixelsPerPoint, 640 / size.width, 480 / size.height))

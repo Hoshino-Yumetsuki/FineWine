@@ -155,7 +155,7 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
     def test_queries_are_offline(self):
         hello = self.query('hello')
         self.assertEqual((hello['protocol'], hello['runner'], hello['features']),
-                         (1, RUNTIME, ['fex.darwin.v1', 'fex.display.v1']))
+                         (1, RUNTIME, ['fex.darwin.v1', 'fex.display.v1', 'fex.metal-hud.v1', 'fex.rounded-windows.v1', 'fex.locale.v1']))
         self.assertEqual([t['id'] for t in self.query('targets')['targets']], ['x64'])
         self.assertTrue(self.query('check')['ok'])
         programs = self.query('programs', '--icons', self.base / 'icons')['programs']
@@ -179,12 +179,25 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         self.assertTrue(answer['reason'])
         self.call('launch', '--app-key', 'architecture', status=126, **kwargs)
 
+    def test_display_label_is_not_a_window_title_path_or_command_line(self):
+        self.call('launch', '--path', r'C:\Programs\示例 App.exe', '--arg', 'not part of the name')
+        self.call('tool', '--tool', 'notepad')
+        app, tool = self.calls()
+        self.assertEqual(app['settings']['programName'], '示例 App')
+        self.assertEqual(tool['settings']['programName'], 'notepad')
+
     def test_optional_direct3d12_probe(self):
         self.call('launch', '--app-key', 'd3d12', status=126)
         (self.root / 'windows').mkdir(exist_ok=True)
         (self.root / 'windows/d3d12.dll').touch()
         self.assertNotIn('d3d12', [p['key'] for p in self.query('programs')['programs']])
         (self.root / 'probes/fex-x64-d3d12.exe').touch()
+        self.assertNotIn('fex.d3d12.v1', self.query('hello')['features'])
+        verifier = self.root / 'verify-images.py'
+        verifier.write_text("def check_graphics(base): raise ValueError('wrong pair')\n")
+        self.assertNotIn('fex.d3d12.v1', self.query('hello')['features'])
+        verifier.write_text('def check_graphics(base): return True\n')
+        self.assertIn('fex.d3d12.v1', self.query('hello')['features'])
         self.assertIn('d3d12', [p['key'] for p in self.query('programs')['programs']])
         self.call('launch', '--app-key', 'd3d12')
         call, = self.calls()

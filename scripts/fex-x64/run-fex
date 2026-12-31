@@ -10,6 +10,7 @@ import mmap
 import os
 from pathlib import Path
 import platform
+import re
 import runpy
 import signal
 import stat
@@ -151,6 +152,26 @@ def prepare_fonts(home, request, aliases, system=SYSTEM_FONTS, *, display=b''):
     (request / 'font-id').write_bytes(stamp)
 
 
+def prepare_locale(locale, bindings):
+    # The Linux ABI ships glibc's C.utf8 tables, not a locale archive. Without
+    # named data setlocale(LC_ALL, "") fails and Wine silently uses English.
+    # Reuse those tables read-only under the requested names for this launch;
+    # Wine itself gets LCIDs, code pages and regional data from locale.nls.
+    allowed = {'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES'}
+    if not isinstance(locale, dict) or 'LANG' not in locale or locale.keys() - allowed:
+        fail('invalid or missing FineWineCore locale plan')
+    data = ROOT / 'sysroot/usr/lib/locale/C.utf8'
+    if data.resolve() != data or not all((data / p).is_file() for p in ('LC_CTYPE', 'LC_MESSAGES/SYS_LC_MESSAGES')):
+        fail('missing guest UTF-8 locale data')
+    for name in locale.values():
+        # A name becomes part of an LKD mount point. Never allow paths, mount
+        # separators, control characters or arbitrary environment keys here.
+        if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{1,15}\.UTF-8(?:@[a-z]{1,32})?', name):
+            fail('invalid guest locale name')
+        bindings['/usr/lib/locale/' + name] = data
+    return locale
+
+
 def host_path(directory):
     # Semicolons separate LKD bindings and a terminal ':ro' changes the mode.
     if ';' in str(directory) or str(directory).endswith(':ro'):
@@ -196,7 +217,14 @@ def spawn_graphics(stack, env, scratch, cache, options):
     command = [wsd, '--dir', scratch, '--render-percent', str(options['renderPercent'])]
     if not options['retinaMode']:
         command.append('--no-retina')
-    display = stack.enter_context(process(command, env, scratch, log, log))
+    # Only WSD owns AppKit and the presentation layers. Do not inherit these
+    # settings from the shell or enable another HUD in the renderer/guest.
+    display_env = dict(env, MTL_HUD_ENABLED='1',
+                       FINEWINE_METAL_HUD='1' if options['metalHUD'] else '0',
+                       FINEWINE_ROUNDED_WINDOWS='1' if options['roundedWindows'] else '0')
+    if options.get('programName'):
+        display_env['FINEWINE_PROGRAM_NAME'] = options['programName']
+    display = stack.enter_context(process(command, display_env, scratch, log, log))
     dxmt = str(graphics / 'dxmt-native.framework/Versions/A/dxmt-native')
     graphics_env = dict(env, NPT_BACKEND='dxmt', DXMT_SHADER_CACHE_PATH=str(cache),
                         RENDER_SERVER_EXEC_PATH=str(graphics / 'libexec/virgl_render_server'),
@@ -243,10 +271,11 @@ def session(state, request, scratch, lock):
     print('fex-darwin-x64: native arm64 FEXCore; options:', ' '.join(fex[3:]) or 'defaults', file=sys.stderr)
     bindings = {str(SYSTEM_FONTS): SYSTEM_FONTS, '/home/user': home, '/opt/wine': ROOT / 'opt/wine-devel', '/request': request,
                 '/result': result, '/opt/finewine': ROOT / 'probes', '/opt/neptune': ROOT / 'windows'}
-    variables = {'HOME': '/home/user', 'USER': 'user', 'LOGNAME': 'user', 'LANG': 'en_US.UTF-8',
+    variables = {'HOME': '/home/user', 'USER': 'user', 'LOGNAME': 'user',
                  'PATH': '/opt/wine/bin:/usr/bin:/bin', 'WINEARCH': 'win64', 'WINEPREFIX': '/home/user/prefix',
                  'WINEDEBUG': options['debugChannels'],
                  'WINEDLLOVERRIDES': 'winemenubuilder.exe=d;winedbg.exe=d'}
+    variables.update(prepare_locale(options.get('locale'), bindings))
     with ExitStack() as stack:
         helpers = []
         if options['graphics']:

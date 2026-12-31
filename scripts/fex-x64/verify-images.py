@@ -337,6 +337,7 @@ def check_graphics(base):
                 check_file(probes, 'fex-x64-d3d12.exe', WINDOWS)
         elif any(name.lower() == 'd3d12.dll' for name in os.listdir(windows)):
             raise ValueError('d3d12.dll without matching native D3D12 build record')
+    return bool(pair)
 
 
 def verify(root, graphics=False):

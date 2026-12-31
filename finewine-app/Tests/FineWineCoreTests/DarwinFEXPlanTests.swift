@@ -36,6 +36,20 @@ final class DarwinFEXPlanTests: XCTestCase {
         }
     }
 
+    func testNativeWindowPreferencesAreSharedWithoutForwardingEnvironment() throws {
+        var settings = PrefixSettings()
+        let defaults = try DarwinFEXPlan(settings: settings, displayScale: 2)
+        XCTAssertFalse(defaults.metalHUD)
+        XCTAssertTrue(defaults.roundedWindows)
+        settings.metalHUD = true
+        settings.roundedWindows = false
+        let changed = try DarwinFEXPlan(settings: settings, displayScale: 2)
+        XCTAssertTrue(changed.metalHUD)
+        XCTAssertFalse(changed.roundedWindows)
+        XCTAssertEqual(changed.fex, defaults.fex)
+        XCTAssertEqual(changed.dpi, defaults.dpi)
+    }
+
     func testManualScaleDoesNotGrantMetalFXOrAlterNativeSettings() throws {
         var settings = PrefixSettings()
         XCTAssertEqual(try DarwinFEXPlan(settings: settings, displayScale: 2).renderPercent, 100)

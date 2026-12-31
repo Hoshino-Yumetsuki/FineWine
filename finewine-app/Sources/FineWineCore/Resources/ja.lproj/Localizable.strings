@@ -1540,6 +1540,9 @@
 "runner.fex.programs_loading" = "FEX アプリの一覧を読み込み中…";
 "runner.fex.programs_err" = "FEX アプリの一覧を取得できませんでした";
 "runner.fex.fast_x87_desc" = "x87 の浮動小数点演算に 80 ビットではなく 64 ビットの精度を使います。高速化する場合がありますが、まれに描画が乱れることがあります。";
+"runner.fex.d3d12_dxmt" = "DXMT で利用可能（実験的）";
+"runner.fex.d3d12_unreported" = "このランタイムは対応を明示していません";
+"runner.fex.metal_hud_desc" = "FEX ウィンドウに Metal HUD を表示し、フレームレートと GPU の統計情報を確認できます。";
 "runner.pill" = "ランナー";
 "runner.programs_add" = "追加";
 "runner.programs_button" = "仮想マシンからアプリを追加…";

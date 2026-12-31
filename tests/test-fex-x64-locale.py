@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
+"""Offline tests. Set FINEWINE_RUNNER_PLAN to the built Swift helper to also test macOS policy."""
+
+import io
+import json
+import os
+import runpy
+import subprocess
+import tempfile
+import unittest
+import uuid
+from contextlib import nullcontext, redirect_stderr
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+HERE = Path(__file__).resolve().parents[1] / 'scripts/fex-x64'
+PLAN = os.getenv('FINEWINE_RUNNER_PLAN')
+
+
+class LocaleTransport(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.data = self.root / 'sysroot/usr/lib/locale/C.utf8'
+        (self.data / 'LC_MESSAGES').mkdir(parents=True)
+        (self.data / 'LC_MESSAGES/SYS_LC_MESSAGES').touch()
+        (self.data / 'LC_CTYPE').touch()
+        self.session = runpy.run_path(str(HERE / 'run-fex'))['session']
+        self.session.__globals__['ROOT'] = self.root
+        self.prepare = self.session.__globals__['prepare_locale']
+
+    def test_runner_passes_only_native_inherited_locale_to_plan(self):
+        options = runpy.run_path(str(HERE / 'runner.py'))['options']
+        expected = dict(HOME=str(self.root), TMPDIR=str(self.root), LANG='fr_CA.UTF-8', LC_ALL='de_DE.UTF-8')
+        shell = dict(expected, LOCPATH='/outside', LC_CTYPE='UTF-8', LC_MESSAGES='da_DK', WINEPREFIX='/elsewhere')
+        settings = dict(nonUnicodeLanguage='japanese')
+        locale = dict(LANG=expected['LANG'], LC_CTYPE='ja_JP.UTF-8')
+        with patch.dict(os.environ, shell, clear=True), patch.object(subprocess, 'run') as run:
+            run.return_value = SimpleNamespace(returncode=0, stdout=json.dumps({'locale': locale}))
+            config = options('tool', SimpleNamespace(), settings)
+        self.assertEqual(run.call_args.kwargs['env'], expected)
+        self.assertEqual(json.loads(run.call_args.kwargs['input']), settings)
+        self.assertEqual(config['locale'], locale)
+
+    def test_launch_binds_distinct_names_read_only_before_wineboot(self):
+        state, request, scratch = [self.root / leaf for leaf in ('state', 'request', 'scratch')]
+        for folder in (state, request, scratch):
+            folder.mkdir(mode=0o700)
+        locale = dict(LANG='fr_CA.UTF-8', LC_CTYPE='ja_JP.UTF-8', LC_MESSAGES='fr_CA.UTF-8')
+        config = dict(locale=locale, graphics=False, registry='', fex=[], dpi=96, retinaMode=False,
+                      renderPercent=100, debugChannels='-all', probe=True)
+        (request / 'options').write_text(json.dumps(config))
+        engine = SimpleNamespace(poll=lambda: 0, returncode=0)
+        process = Mock(return_value=nullcontext(engine))
+        with patch.object(runpy, 'run_path', return_value={'verify': lambda *a, **kw: None}), \
+             patch.dict(self.session.__globals__, prepare_fonts=lambda *a, **kw: None,
+                        publish_exit=lambda *a: None, process=process), \
+             patch.dict(os.environ, LANG='it_IT.UTF-8', LC_ALL='en_GB.UTF-8'), \
+             redirect_stderr(io.StringIO()):
+            self.session(state, request, scratch, 0)
+        process.assert_called_once()
+        cmd, env, _, _ = process.call_args.args
+        variables = [cmd[i + 1] for i, flag in enumerate(cmd) if flag == '--env']
+        self.assertEqual({v for v in variables if v.startswith(('LANG=', 'LC_', 'LOCPATH='))},
+                         {f'{k}={v}' for k, v in locale.items()})
+        self.assertFalse(set(env).intersection(locale))
+        binds = [b for b in env['FEXDARWIN_BIND'].split(';') if b.startswith('/usr/lib/locale/')]
+        self.assertCountEqual(binds, [f'/usr/lib/locale/{v}={self.data}:ro' for v in set(locale.values())])
+        self.assertEqual(cmd[-2:], ['/bin/sh', '/opt/finewine/wine-session.sh'])
+        self.assertEqual(list(self.data.parent.iterdir()), [self.data])
+
+    def test_untrusted_mount_names_and_environment_are_refused(self):
+        for bad in (None, [], {}, {'LANG': 'en_US.UTF-8', 'LOCPATH': 'de_DE.UTF-8'},
+                    *({'LANG': v} for v in (None, '', '../en.UTF-8', 'en;X=Y.UTF-8', 'x:ro', 'en.UTF-8\n', 'a' * 100))):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.prepare(bad, {})
+
+    def test_missing_guest_data_cannot_silently_fall_back_to_english(self):
+        (self.data / 'LC_CTYPE').unlink()
+        with self.assertRaisesRegex(ValueError, 'locale data'):
+            self.prepare({'LANG': 'de_DE.UTF-8'}, {})
+
+
+@unittest.skipUnless(PLAN, 'set FINEWINE_RUNNER_PLAN to a native FineWineRunnerPlan')
+class NativeLocalePolicy(unittest.TestCase):
+    def plan(self, settings, status=0, **env):
+        with tempfile.TemporaryDirectory() as home:
+            result = subprocess.run([PLAN], env=dict(HOME=home, TMPDIR=home, **env), capture_output=True,
+                                    input=json.dumps(settings).encode(), timeout=10)
+        self.assertEqual(result.returncode, status, result.stderr)
+        if not status:
+            return json.loads(result.stdout)['locale']
+
+    def test_automatic_with_redirected_home_and_no_shell_locale(self):
+        auto = self.plan({})
+        self.assertRegex(auto['LANG'], r'^[a-z]{2,3}(?:_[A-Z0-9]{2,3})?\.UTF-8$')
+        self.assertIn('LC_MESSAGES', auto)
+        self.assertEqual(self.plan({'nonUnicodeLanguage': 'automatic'}), auto)
+        self.assertEqual(self.plan({}, LANG='UTF-8'), auto)
+        self.assertEqual(self.plan({}, LANG='C'), auto)
+        self.assertEqual(self.plan({'nonUnicodeLanguage': 'chineseSimplified'}), dict(auto, LC_CTYPE='zh_CN.UTF-8'))
+
+    def test_non_unicode_language_changes_system_not_ui(self):
+        shell = dict(LANG='fr_CA.UTF-8', LC_ALL='de_DE.UTF-8')
+        self.assertEqual(self.plan({}, **shell), shell)
+        for key, code in [('chineseSimplified', 'zh_CN'), ('chineseTraditional', 'zh_TW'), ('japanese', 'ja_JP'),
+                          ('korean', 'ko_KR'), ('english', 'en_US')]:
+            with self.subTest(key=key):
+                self.assertEqual(self.plan({'nonUnicodeLanguage': key}, **shell),
+                                 dict(LANG=shell['LANG'], LC_CTYPE=code + '.UTF-8'))
+
+    def test_only_explicit_locale_overrides_win_in_order(self):
+        entries = [('LC_CTYPE', 'it_IT'), ('LC_MESSAGES', 'sr-Latn-RS'), ('LANG', 'nl_NL.utf8'),
+                   ('LOCPATH', '/outside'), ('LC_CTYPE', 'ko_KR'), ('LC_ALL', 'fr_CA'), ('WINEDEBUG', 'unrelated')]
+        settings = dict(nonUnicodeLanguage='japanese', environment=[
+            dict(id=str(uuid.uuid4()), name=k, value=v) for k, v in entries])
+        self.assertEqual(self.plan(settings, LC_ALL='en_US.UTF-8'),
+                         dict(LANG='nl_NL.UTF-8', LC_CTYPE='ko_KR.UTF-8', LC_MESSAGES='sr-Latn-RS.UTF-8',
+                              LC_ALL='fr_CA.UTF-8'))
+        settings['environment'][0]['value'] = 'en_US;not-used'
+        settings['environment'] = settings['environment'][:1]
+        self.plan(settings, status=126)
+
+
+if __name__ == '__main__':
+    unittest.main()

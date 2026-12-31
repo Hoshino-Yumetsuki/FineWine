@@ -1541,6 +1541,9 @@
 "runner.fex.programs_loading" = "جارٍ تحميل قائمة برامج FEX…";
 "runner.fex.programs_err" = "تعذّر عرض قائمة برامج FEX";
 "runner.fex.fast_x87_desc" = "استخدام دقة 64 بت بدلًا من 80 بت في حسابات x87. قد يزيد ذلك السرعة، لكنه قد يسبب أخطاء نادرة في عرض الرسومات.";
+"runner.fex.d3d12_dxmt" = "متاح عبر DXMT (تجريبي)";
+"runner.fex.d3d12_unreported" = "لم تُعلن بيئة التشغيل عن دعمه";
+"runner.fex.metal_hud_desc" = "اعرض معدل الإطارات وإحصاءات وحدة معالجة الرسومات في لوحة Metal HUD في نافذة FEX.";
 "runner.pill" = "مشغّل";
 "runner.programs_add" = "إضافة";
 "runner.programs_button" = "إضافة برامج من الآلة الافتراضية…";

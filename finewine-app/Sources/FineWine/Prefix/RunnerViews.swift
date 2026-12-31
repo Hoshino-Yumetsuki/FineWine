@@ -1,14 +1,36 @@
 import FineWineCore
 import SwiftUI
 
-/// Presentation only: neither FEX feature grants Wine's `.emulator` or `.upscaling`.
-enum RunnerSettings: Sendable {
-    case standard, unconfirmedFEX, fex, fexDisplay
+/// Runner features describe the whole prefix, not capabilities of the ARM Wine driver.
+enum RunnerSettings: Equatable, Sendable {
+    enum DisplayFeature: String, CaseIterable, Sendable {
+        case d3d12 = "fex.d3d12.v1"
+        case metalHUD = "fex.metal-hud.v1"
+        case roundedWindows = "fex.rounded-windows.v1"
+        case locale = "fex.locale.v1"
+    }
 
-    var usesFEX: Bool { self == .fex || self == .fexDisplay }
+    case standard, unconfirmedFEX, fex, fexDisplay(Set<DisplayFeature>)
+
+    var displayFeatures: Set<DisplayFeature>? {
+        guard case let .fexDisplay(features) = self else { return nil }
+        return features
+    }
+
+    var usesFEX: Bool { self == .fex || displayFeatures != nil }
+    var showsWineSettings: Bool { self == .standard }
+    var showsLanguage: Bool { showsWineSettings || displayFeatures?.contains(.locale) == true }
+    var showsMetalHUD: Bool { showsWineSettings || displayFeatures?.contains(.metalHUD) == true }
+    var showsRoundedWindows: Bool { showsWineSettings || displayFeatures?.contains(.roundedWindows) == true }
+
+    /// The FEX payload supplies DXMT, not a choice of Wine's vkd3d backends.
+    var fexD3D12StatusKey: String? {
+        guard let displayFeatures else { return nil }
+        return displayFeatures.contains(.d3d12) ? "runner.fex.d3d12_dxmt" : "runner.fex.d3d12_unreported"
+    }
 
     func allowsRenderSize(for settings: PrefixSettings, supportsUpscaling: Bool) -> Bool {
-        self == .fexDisplay || (self == .standard && supportsUpscaling && !settings.metalFXUpscaling)
+        displayFeatures != nil || (showsWineSettings && supportsUpscaling && !settings.metalFXUpscaling)
     }
 
     func renderScale(for settings: PrefixSettings) -> Int? {
@@ -21,13 +43,16 @@ enum RunnerSettings: Sendable {
 }
 
 extension WineRuntime {
-    fileprivate var isFEXCandidate: Bool { isRunner && id == "fex-darwin-x64" }
+    fileprivate static let darwinFEXID = "fex-darwin-x64"
+    fileprivate var isFEXCandidate: Bool { isRunner && id == Self.darwinFEXID }
 
     var runnerSettings: RunnerSettings {
         guard isFEXCandidate else { return .standard }
-        guard manifest.runnerProtocol == 1, let hello = runnerHello, hello.protocol == 1,
+        guard manifest.runnerProtocol == RuntimeManifest.runnerProtocolVersion, let hello = runnerHello,
+              hello.protocol == manifest.runnerProtocol, hello.runner == id,
               hello.has("fex.darwin.v1") else { return .unconfirmedFEX }
-        return hello.has("fex.display.v1") ? .fexDisplay : .fex
+        guard hello.has("fex.display.v1") else { return .fex }
+        return .fexDisplay(Set(RunnerSettings.DisplayFeature.allCases.filter { hello.has($0.rawValue) }))
     }
 
     var isFEXDarwinRunner: Bool { runnerSettings.usesFEX }
@@ -37,8 +62,15 @@ extension WineRuntime {
 struct RunnerPresentation: DynamicProperty {
     @State private var confirmed: (runtime: WineRuntime, settings: RunnerSettings)?
 
-    func settings(for runtime: WineRuntime?) -> RunnerSettings {
-        guard let runtime, runtime.isFEXCandidate else { return .standard }
+    /// A missing FEX runner must not silently select bundled Wine in the settings picker.
+    static func configurationRuntimeID(_ id: String?, in runtimes: [WineRuntime]) -> String? {
+        if id == WineRuntime.darwinFEXID { return id }
+        return runtimes.runtime(forPrefixRuntimeID: id)?.id ?? id
+    }
+
+    func settings(for runtime: WineRuntime?, selectedID: String? = nil) -> RunnerSettings {
+        guard let runtime else { return selectedID == WineRuntime.darwinFEXID ? .unconfirmedFEX : .standard }
+        guard runtime.isFEXCandidate else { return .standard }
         guard let confirmed, confirmed.runtime == runtime else { return .unconfirmedFEX }
         return confirmed.settings
     }

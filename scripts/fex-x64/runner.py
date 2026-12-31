@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import runpy
 import select
 import signal
 import socket
@@ -424,7 +425,8 @@ def options(command, args, settings):
     # explicit projection made by FineWineCore crosses the FEX host boundary.
     if not isinstance(settings, dict):
         raise Failure('refused', 'invalid prefix settings')
-    env = {k: os.environ[k] for k in ('HOME', 'TMPDIR') if k in os.environ}
+    # FineWineCore merges the same two inherited locale variables as LaunchPlanner.
+    env = {k: os.environ[k] for k in ('HOME', 'TMPDIR', 'LANG', 'LC_ALL') if k in os.environ}
     try:
         plan = subprocess.run([ROOT / 'bin/FineWineRunnerPlan'], env=env, cwd=ROOT, timeout=10,
                               input=json.dumps(settings, allow_nan=False).encode(), capture_output=True)
@@ -454,6 +456,12 @@ def run(command, args, prefix, state, settings):
 
 def launch(command, args, prefix, state, waiters, config):
     name, argv, cwd = program(command, args)
+    # Give Cocoa a display name, not the executable path, command line or
+    # the text of a document window. Do not rename the signed app bundle.
+    if config['graphics'] and not config['probe']:
+        label = PureWindowsPath(name).stem
+        if label and len(label) <= 128 and label.isprintable():
+            config['programName'] = label
     try:
         source = regular_file(plain_path(args.file)) if command == 'run-file' else nullcontext()
     except OSError as e:
@@ -485,9 +493,23 @@ def launch(command, args, prefix, state, waiters, config):
                         os.unlink(CONTROL)
 
 
+def display_features():
+    features = ['fex.darwin.v1', 'fex.display.v1', 'fex.metal-hud.v1', 'fex.rounded-windows.v1', 'fex.locale.v1']
+    if 'd3d12' in PROGRAMS:
+        # A DLL name alone says nothing about the native DXMT build. Reuse
+        # launch preflight without starting Wine or accessing any prefix.
+        try:
+            with directory(ROOT) as base:
+                if runpy.run_path(str(ROOT / 'verify-images.py'))['check_graphics'](base):
+                    features.append('fex.d3d12.v1')
+        except (OSError, KeyError, ValueError):
+            pass  # launch still fails closed with the precise image error
+    return features
+
+
 def query(command, args):
     if command == 'hello':
-        return {'protocol': 1, 'runner': RUNTIME, 'version': '1.0', 'features': ['fex.darwin.v1', 'fex.display.v1']}
+        return {'protocol': 1, 'runner': RUNTIME, 'version': '1.1', 'features': display_features()}
     if command == 'targets':
         return {'targets': [{'id': TARGET, 'name': 'Darwin / FEX x64', 'state': 'stopped'}]}
     prefix, state, _ = prefix_state(args)

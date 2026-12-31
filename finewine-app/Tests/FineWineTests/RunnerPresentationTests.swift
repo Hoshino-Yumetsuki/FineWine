@@ -15,13 +15,13 @@ final class RunnerPresentationTests: XCTestCase {
     }
 
     // Exercise the same cached hello as the UI without an installed runtime or a launch.
-    private func runtime(features: [String], protocolVersion: Int = 1) throws -> WineRuntime {
+    private func runtime(features: [String], protocolVersion: Int = 1, helloID: String? = nil) throws -> WineRuntime {
         let id = "fex-darwin-x64"
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         addTeardownBlock { try FileManager.default.removeItem(at: folder) }
         let executable = folder.appendingPathComponent("runner")
-        let hello = RunnerHello(protocol: protocolVersion, runner: id, features: features)
+        let hello = RunnerHello(protocol: protocolVersion, runner: helloID ?? id, features: features)
         try JSONEncoder().encode(hello).write(to: folder.appendingPathComponent("hello.json"))
         let script = #"""
         #!/bin/sh
@@ -41,7 +41,7 @@ final class RunnerPresentationTests: XCTestCase {
     func testFEXRequiresAnExplicitFeatureOnTheDarwinRunner() throws {
         var fex = try runtime(features: ["play.v1", "fex.darwin.v1", "fex.display.v1"])
         XCTAssertTrue(fex.isFEXDarwinRunner)
-        XCTAssertEqual(fex.runnerSettings, .fexDisplay)
+        XCTAssertEqual(fex.runnerSettings, .fexDisplay([]))
         XCTAssertFalse(fex.supports(.emulator))
         XCTAssertFalse(fex.supports(.upscaling))
         XCTAssertTrue(fex.capabilities.isEmpty)
@@ -57,27 +57,120 @@ final class RunnerPresentationTests: XCTestCase {
         XCTAssertFalse(try runtime(features: []).isFEXDarwinRunner)
         XCTAssertFalse(try runtime(features: ["fex.darwin.v10"]).isFEXDarwinRunner)
         XCTAssertFalse(try runtime(features: ["fex.darwin.v1", "fex.display.v1"], protocolVersion: 2).isFEXDarwinRunner)
+        XCTAssertEqual(try runtime(features: ["fex.darwin.v1", "fex.display.v1"], helloID: "other").runnerSettings,
+                       .unconfirmedFEX)
+    }
+
+    func testMissingFEXRunnerDoesNotExposeTheBundledWineSettings() {
+        let bundled = WineRuntime(manifest: RuntimeManifest(id: "wine", name: "Wine", version: "1", wineVersion: "12"),
+                                  root: FileManager.default.temporaryDirectory, kind: .bundled)
+        let id = RunnerPresentation.configurationRuntimeID("fex-darwin-x64", in: [bundled])
+        XCTAssertEqual(id, "fex-darwin-x64")
+        XCTAssertEqual(RunnerPresentation().settings(for: nil, selectedID: id), .unconfirmedFEX)
+        XCTAssertEqual(RunnerPresentation.configurationRuntimeID("old-wine", in: [bundled]), bundled.id)
+        XCTAssertEqual(RunnerPresentation.configurationRuntimeID(nil, in: [bundled]), bundled.id)
     }
 
     func testDisplayRequiresBothExactFeatures() throws {
         XCTAssertEqual(try runtime(features: ["fex.display.v1"]).runnerSettings, .unconfirmedFEX)
         XCTAssertEqual(try runtime(features: ["fex.darwin.v1"]).runnerSettings, .fex)
         XCTAssertEqual(try runtime(features: ["fex.darwin.v1", "fex.display.v10"]).runnerSettings, .fex)
+        let extras = ["fex.d3d12.v1", "fex.metal-hud.v1", "fex.rounded-windows.v1"]
+        XCTAssertEqual(try runtime(features: ["fex.darwin.v1"] + extras).runnerSettings, .fex)
+        XCTAssertEqual(try runtime(features: ["fex.display.v1"] + extras).runnerSettings, .unconfirmedFEX)
+        XCTAssertEqual(try runtime(features: ["fex.darwin.v1", "fex.display.v1"] + extras.map { $0 + "0" }).runnerSettings,
+                       .fexDisplay([]))
         for runner in [RunnerSettings.unconfirmedFEX, .fex] {
             XCTAssertFalse(ConfigCategory.graphics.matches("", runner: runner))
             XCTAssertFalse(ConfigCategory.graphics.matches(tr("config.retina_title"), runner: runner))
         }
         XCTAssertTrue(ConfigCategory.graphics.matches("", runner: .standard))
         for key in ["config.retina_title", "config.auto_dpi_title", "config.screen_dpi_label", "config.render_size_title"] {
-            XCTAssertTrue(ConfigCategory.graphics.matches(tr(key), runner: .fexDisplay), key)
+            XCTAssertTrue(ConfigCategory.graphics.matches(tr(key), runner: .fexDisplay([])), key)
         }
         for key in ["config.metalfx_upscale_title", "config.dlss_metalfx_title", "config.native_display_mode_title"] {
-            XCTAssertFalse(ConfigCategory.graphics.matches(tr(key), runner: .fexDisplay), key)
+            XCTAssertFalse(ConfigCategory.graphics.matches(tr(key), runner: .fexDisplay([])), key)
+        }
+    }
+
+    func testFEXGraphicsFeaturesAreIndependentAndSearchableOnlyWhenShown() throws {
+        for dx12 in [false, true] {
+            for hud in [false, true] {
+                for rounded in [false, true] {
+                    var features = ["fex.darwin.v1", "fex.display.v1"]
+                    if dx12 { features.append("fex.d3d12.v1") }
+                    if hud { features.append("fex.metal-hud.v1") }
+                    if rounded { features.append("fex.rounded-windows.v1") }
+                    let runtime = try runtime(features: features)
+                    let runner = runtime.runnerSettings
+                    let graphics = ConfigCategory.graphics
+                    XCTAssertTrue(runtime.capabilities.isEmpty)
+                    XCTAssertTrue(runner.usesFEX)
+                    XCTAssertFalse(runner.showsWineSettings)
+                    XCTAssertEqual(runner.fexD3D12StatusKey, dx12 ? "runner.fex.d3d12_dxmt" : "runner.fex.d3d12_unreported")
+                    XCTAssertTrue(graphics.matches("DX12", runner: runner))
+                    XCTAssertTrue(graphics.matches(tr("config.d3d12_label"), runner: runner))
+                    XCTAssertEqual(graphics.matches("DXMT", runner: runner), dx12)
+                    XCTAssertFalse(graphics.matches("vkd3d", runner: runner))
+                    XCTAssertEqual(runner.showsMetalHUD, hud)
+                    XCTAssertEqual(graphics.matches(tr("config.metal_hud_title"), runner: runner), hud)
+                    XCTAssertEqual(graphics.matches(tr("runner.fex.metal_hud_desc"), runner: runner), hud)
+                    XCTAssertFalse(graphics.matches(tr("config.metal_hud_desc"), runner: runner))
+                    XCTAssertEqual(runner.showsRoundedWindows, rounded)
+                    XCTAssertEqual(graphics.matches(tr("config.rounded_windows_title"), runner: runner), rounded)
+                    XCTAssertEqual(graphics.matches(tr("config.rounded_windows_desc"), runner: runner), rounded)
+                    XCTAssertTrue(graphics.matches(tr("config.retina_title"), runner: runner))
+                }
+            }
+        }
+    }
+
+    func testLanguagePickerRequiresNegotiatedLocaleSupport() throws {
+        let ready = try runtime(features: ["fex.darwin.v1", "fex.display.v1", "fex.locale.v1"]).runnerSettings
+        XCTAssertTrue(ready.showsLanguage)
+        XCTAssertTrue(RunnerSettings.standard.showsLanguage)
+        XCTAssertTrue(ConfigCategory.general.matches(tr("config.nonunicode_label"), runner: ready))
+        for older in [RunnerSettings.unconfirmedFEX, .fex, .fexDisplay([])] {
+            XCTAssertFalse(older.showsLanguage)
+            XCTAssertFalse(ConfigCategory.general.matches(tr("config.nonunicode_label"), runner: older))
+        }
+    }
+
+    func testWholePrefixFEXDoesNotOfferWineOnlyControls() {
+        let wineOnly = ["config.ace_callbacks_title", "config.d3d9_label", "config.vulkan_driver_label",
+                        "config.game_mode_title", "config.fullscreen_label", "config.virtual_desktop_title"]
+        for mode in [RunnerSettings.unconfirmedFEX, .fex, .fexDisplay([]), .fexDisplay([.metalHUD, .d3d12, .roundedWindows])] {
+            XCTAssertFalse(mode.showsWineSettings)
+            for key in wineOnly {
+                XCTAssertFalse(ConfigCategory.graphics.matches(tr(key), runner: mode), key)
+            }
+        }
+        XCTAssertTrue(RunnerSettings.standard.showsWineSettings)
+        XCTAssertNil(RunnerSettings.standard.fexD3D12StatusKey)
+        for key in wineOnly + ["config.metal_hud_title", "config.metal_hud_desc", "config.rounded_windows_title"] {
+            XCTAssertTrue(ConfigCategory.graphics.matches(tr(key), runner: .standard), key)
+        }
+    }
+
+    func testFEXStatusAndHUDCopyInEachShippedLanguage() throws {
+        let available = try XCTUnwrap(RunnerSettings.fexDisplay([.d3d12]).fexD3D12StatusKey)
+        let unreported = try XCTUnwrap(RunnerSettings.fexDisplay([]).fexD3D12StatusKey)
+        for language in AppLanguage.allCases where language != .system {
+            let code = language.rawValue
+            let status = LanguageManager.shared.tr(available, language: code)
+            let fallback = LanguageManager.shared.tr(unreported, language: code)
+            let hud = LanguageManager.shared.tr("runner.fex.metal_hud_desc", language: code)
+            XCTAssertTrue(status.contains("DXMT"), code)
+            XCTAssertFalse(status.localizedCaseInsensitiveContains("vkd3d"), code)
+            XCTAssertNotEqual(fallback, unreported, code)
+            XCTAssertFalse(fallback.contains("DXMT"), code)
+            XCTAssertTrue(hud.contains("Metal") && hud.contains("HUD"), code)
+            XCTAssertFalse(hud.contains("F12"), code)
         }
     }
 
     func testSearchFindsTheFEXControlsAndUsesTheRunnerLabelsOnlyForFEX() {
-        for runner in [RunnerSettings.fex, .fexDisplay] {
+        for runner in [RunnerSettings.fex, .fexDisplay([])] {
             for key in ["config.compact_records_title", "config.fast_x87_title", "config.check_code_title",
                         "config.single_blocks_title", "runner.fex.fast_x87_desc"] {
                 XCTAssertTrue(ConfigCategory.performance.matches(tr(key), runner: runner), key)
@@ -97,25 +190,26 @@ final class RunnerPresentationTests: XCTestCase {
     }
 
     func testFixedRenderSizeIgnoresButPreservesAutomaticUpscaling() {
+        let display = RunnerSettings.fexDisplay([.d3d12, .roundedWindows, .metalHUD])
         var draft = PrefixSettings()
         draft.metalFXUpscaling = true
         draft.renderScale = 75
-        XCTAssertTrue(RunnerSettings.fexDisplay.allowsRenderSize(for: draft, supportsUpscaling: false))
+        XCTAssertTrue(display.allowsRenderSize(for: draft, supportsUpscaling: false))
         XCTAssertFalse(RunnerSettings.standard.allowsRenderSize(for: draft, supportsUpscaling: true))
         XCTAssertFalse(RunnerSettings.fex.allowsRenderSize(for: draft, supportsUpscaling: false))
-        XCTAssertNil(RunnerSettings.fexDisplay.renderScale(for: draft))
+        XCTAssertNil(display.renderScale(for: draft))
         draft.renderSizeEnabled = true
-        XCTAssertEqual(RunnerSettings.fexDisplay.renderScale(for: draft), 75)
+        XCTAssertEqual(display.renderScale(for: draft), 75)
         XCTAssertNil(RunnerSettings.fex.renderScale(for: draft))
         XCTAssertNil(RunnerSettings.standard.renderScale(for: draft))
         XCTAssertTrue(draft.metalFXUpscaling)
         draft.renderScale = 10
-        XCTAssertEqual(RunnerSettings.fexDisplay.renderScale(for: draft), PrefixSettings.renderScaleRange.lowerBound)
+        XCTAssertEqual(display.renderScale(for: draft), PrefixSettings.renderScaleRange.lowerBound)
         draft.metalFXUpscaling = false
         draft.renderScale = 120
         XCTAssertTrue(RunnerSettings.standard.allowsRenderSize(for: draft, supportsUpscaling: true))
         XCTAssertFalse(RunnerSettings.standard.allowsRenderSize(for: draft, supportsUpscaling: false))
-        XCTAssertEqual(RunnerSettings.fexDisplay.renderScale(for: draft), PrefixSettings.renderScaleRange.upperBound)
+        XCTAssertEqual(display.renderScale(for: draft), PrefixSettings.renderScaleRange.upperBound)
         XCTAssertEqual(RunnerSettings.standard.renderScale(for: draft), draft.effectiveRenderScale)
     }
 
@@ -125,7 +219,7 @@ final class RunnerPresentationTests: XCTestCase {
         draft.renderScale = 75
         draft.retinaMode = true
         draft.automaticDPI = true
-        let display = RunnerSettings.fexDisplay
+        let display = RunnerSettings.fexDisplay([])
         let percent = try XCTUnwrap(display.renderScale(for: draft))
         let points = CGSize(width: 1728, height: 1117)
         XCTAssertEqual(display.renderDimensions(percent, points: points, backingScale: 2, retina: draft.retinaMode, cameraHeight: 37),
@@ -154,12 +248,20 @@ final class RunnerPresentationTests: XCTestCase {
         metadata.settings.renderSizeEnabled = true
         metadata.settings.renderScale = 80
         metadata.settings.metalFXUpscaling = true
+        metadata.settings.direct3D12Backend = .vkd3dProton
+        metadata.settings.aceKernelCallbacks = false
+        metadata.settings.metalHUD = true
+        metadata.settings.roundedWindows = false
         metadata.settings.debugChannels = "err+all"
         try store.save(Prefix(metadata: metadata, directory: folder))
         let saved = try XCTUnwrap(store.load(directory: folder)).metadata.settings
         XCTAssertEqual(saved, metadata.settings)
+        XCTAssertEqual(saved.direct3D12Backend, .vkd3dProton)
+        XCTAssertFalse(saved.aceKernelCallbacks)
+        XCTAssertTrue(saved.metalHUD)
+        XCTAssertFalse(saved.roundedWindows)
         XCTAssertEqual(saved.effectiveDPI(displayScale: 2), 144)
-        XCTAssertEqual(RunnerSettings.fexDisplay.renderScale(for: saved), 80)
+        XCTAssertEqual(RunnerSettings.fexDisplay([]).renderScale(for: saved), 80)
         XCTAssertNil(saved.effectiveRenderScale)
     }
 }

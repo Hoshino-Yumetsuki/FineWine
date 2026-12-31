@@ -1556,6 +1556,9 @@
 "runner.fex.programs_loading" = "正在加载 FEX 程序列表…";
 "runner.fex.programs_err" = "无法列出 FEX 程序";
 "runner.fex.fast_x87_desc" = "将 x87 浮点运算的精度从 80 位降至 64 位。速度可能更快，但偶尔会出现画面错误。";
+"runner.fex.d3d12_dxmt" = "可用（DXMT，实验性）";
+"runner.fex.d3d12_unreported" = "该运行时未声明支持";
+"runner.fex.metal_hud_desc" = "在 FEX 窗口中显示 Metal HUD，查看帧率和 GPU 统计信息。";
 "runner.pill" = "运行器";
 "runner.programs_add" = "添加";
 "runner.programs_button" = "从虚拟机添加程序…";

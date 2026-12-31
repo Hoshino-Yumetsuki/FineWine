@@ -2,15 +2,18 @@
 import Foundation
 
 /// A narrow projection of the app's launch policy for the process runner.
-/// The helper never forwards the user's environment, Wine version or architecture
+/// The helper never forwards arbitrary environment, Wine version or architecture
 /// controls to the native launcher. The same decoder handles old prefix metadata.
 public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
     public let retinaMode: Bool
+    public let metalHUD: Bool
+    public let roundedWindows: Bool
     public let renderPercent: Int
     public let dpi: Int
     public let registry: Data
     public let debugChannels: String
     public let fex: [String]
+    public let locale: [String: String]
 
     public init(settings: PrefixSettings, displayScale: Double) throws {
         guard displayScale.isFinite, displayScale > 0,
@@ -18,6 +21,8 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
             throw FineWineError("invalid display scale or manual DPI")
         }
         retinaMode = settings.retinaMode
+        metalHUD = settings.metalHUD
+        roundedWindows = settings.roundedWindows
         renderPercent = settings.renderScaleForBackend(automaticUpscaling: false) ?? 100
         dpi = settings.effectiveDPI(displayScale: displayScale)
         registry = RegistryFile.data([settings.dpiEdit(displayScale: displayScale)])
@@ -30,6 +35,52 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
         fex = settings.fexCompilerOptions.flatMap { name, value in
             if name == "FEX_SMCCHECKS" { return ["--smc=\(value)"] }
             return ["--fex-config", "\(name.dropFirst(4))=\(value)"]
+        }
+        locale = try Self.wineLocale(settings)
+    }
+
+    private static func wineLocale(_ settings: PrefixSettings) throws -> [String: String] {
+        // Same precedence as LaunchPlanner: drop inherited LC_ALL for a manual
+        // code page, then apply PrefixSettings (including explicit overrides last).
+        let keys: Set<String> = ["LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES"]
+        var env = ProcessInfo.processInfo.environment.filter {
+            keys.contains($0.key) && LaunchPlanner.inheritedVariables.contains($0.key) && !$0.value.isEmpty
+        }
+        if settings.nonUnicodeLanguage.unixLocale != nil { env.removeValue(forKey: "LC_ALL") }
+        for (key, value) in settings.environmentVariables(supporting: []) where keys.contains(key) {
+            env[key] = value.isEmpty ? nil : value
+        }
+
+        // Linux ntdll lacks Wine's __APPLE__ fallback. The current language and
+        // region select the system LCID; the first preferred language selects UI.
+        // A bare Darwin encoding names no language. Wine also looks up the Mac
+        // defaults for setlocale() == "C" when LC_ALL wasn't explicitly set.
+        env = env.filter { !["UTF-8", "UTF8"].contains($0.value.uppercased()) }
+        if env["LC_ALL"] == nil, env["LANG"] == "C" { env.removeValue(forKey: "LANG") }
+        if env["LANG"] == nil {
+            let current = Locale.current
+            let region = current.region?.identifier
+            let system = [current.language.languageCode?.identifier, region].compactMap { $0 }.joined(separator: "_")
+            env["LANG"] = env["LC_ALL"] ?? system
+            if env["LC_ALL"] == nil, env["LC_MESSAGES"] == nil, let first = Locale.preferredLanguages.first {
+                let ui = Locale.Components(identifier: first).languageComponents
+                env["LC_MESSAGES"] = [ui.languageCode?.identifier, ui.script?.identifier, ui.region?.identifier ?? region]
+                    .compactMap { $0 }.joined(separator: "-")
+            }
+        }
+        return try env.mapValues { value in
+            // Wine uses the name for NLS. The guest Unix filesystem always uses UTF-8.
+            guard value.utf8.count <= 64,
+                  value.range(of: #"\A(?:C|POSIX|[A-Za-z]{2,3}(?:[-_][A-Za-z]{4})?(?:[-_](?:[A-Za-z]{2}|[0-9]{3}))?)(?:\.[A-Za-z0-9_-]+)?(?:@[a-z]{1,32})?\z"#,
+                              options: .regularExpression) != nil else {
+                throw FineWineError("invalid Wine locale")
+            }
+            let parts = value.split(separator: "@")
+            let name = String(parts[0].prefix { $0 != "." })
+            if name == "C" || name == "POSIX" { return "en_US.UTF-8" }
+            let tag = name.split(whereSeparator: { $0 == "-" || $0 == "_" })
+            let separator = tag.count > 1 && tag[1].count == 4 ? "-" : "_"
+            return tag.joined(separator: separator) + ".UTF-8" + (parts.count == 2 ? "@" + parts[1] : "")
         }
     }
 }

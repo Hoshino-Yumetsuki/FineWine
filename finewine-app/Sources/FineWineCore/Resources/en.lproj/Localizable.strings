@@ -597,6 +597,9 @@
 "runner.fex.programs_loading" = "Loading FEX programs…";
 "runner.fex.programs_err" = "Couldn’t list FEX programs";
 "runner.fex.fast_x87_desc" = "Use 64-bit precision instead of 80-bit for x87 calculations. This can be faster but may cause rendering errors.";
+"runner.fex.d3d12_dxmt" = "Available via DXMT (experimental)";
+"runner.fex.d3d12_unreported" = "Not reported by this runtime";
+"runner.fex.metal_hud_desc" = "Show the Metal HUD with frame rate and GPU statistics for the FEX window.";
 "runner.pill" = "Runner";
 "runner.target_label" = "Virtual machine";
 "runner.target_none" = "Choose…";
