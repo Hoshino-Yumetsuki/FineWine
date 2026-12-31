@@ -54,9 +54,10 @@ RT="$PWD/build/FineWine-FEX-x64"
 python3 -IB scripts/fex-x64/build.py --output "$RT"
 ```
 
-Use a new directory and keep it at that absolute path. `FEX_DARWIN_SOURCE`
-can point to the exact `voile-lkd` checkout with its pinned FEX submodules to
-avoid the host source download. `LLVM_MINGW` can name a native UCRT toolchain.
+For a standalone runner, use a new directory and keep it at that absolute path.
+`FEX_DARWIN_SOURCE` can point to the exact `voile-lkd` checkout with its pinned
+FEX submodules to avoid the host source download. `LLVM_MINGW` can name a
+native UCRT toolchain.
 Bison is taken from `build/fex-darwin/nt-build-lab/bison/bin/bison` if present,
 otherwise `/opt/homebrew/opt/bison/bin/bison`. Override with `BISON_ROOT` and
 `HOST_FREETYPE` for other native installations. The five pinned Debian
@@ -86,10 +87,35 @@ RT="$PWD/build/FineWine-FEX-x64-D3D12"
 python3 -IB scripts/fex-x64/build.py --output "$RT" --d3d12
 ```
 
-The D3D12 client and host are matched by hash in `backend.json`. The build
-checks the PE export names and pinned ordinals as well as both sets of native
-exports. Other builds do not install or override the Neptune `d3d12.dll`. A D3D12 build
+The build checks PE exports and pinned ordinals as well as both sets of native
+exports. `runner.py hello` advertises `fex.d3d12.v1` only when the graphics
+preflight verifies the native DXMT and AMD64 `d3d12.dll` hashes in `backend.json`
+and the D3D12 probe image. This is a **package check**, not a GPU capability
+query. FineWine shows an experimental DXMT status, not a renderer selector.
+Other builds do not install or override the Neptune `d3d12.dll`. A D3D12 build
 still supports a D3D11 launcher; it does not force a game's renderer.
+
+**Min/max filtering** requires a Metal device that reports support for
+`MTLGPUFamilyApple10`. macOS 26 alone is not sufficient. The D3D12-only DXMT
+patch `0006-d3d12-sampler-reduction.patch` carries minimum and maximum
+reduction through both static root-signature samplers and descriptor heaps.
+If Metal cannot create the sampler, DXMT rejects the static root signature
+with `DXGI_ERROR_UNSUPPORTED` or logs the error and clears the heap slot
+(`CreateSampler` returns void). It does not silently substitute a weighted
+average. This does not enable tiled resources, raise the feature level or
+change D3D11 filtering.
+
+### Optional local app bundle
+
+To include a verified runner alongside the normal ARM64 Wine runtime, use
+`finewine-app/scripts/build-app.sh` with `FEX_RUNTIME_DIR="$RT"`,
+`RUNTIME_DIR` pointing to the ARM64 runtime and `FINEWINE_BUILD_OUT` set to
+a **new absolute directory** under an existing private parent outside both
+inputs. This is for local `dev` builds only (ad-hoc signing, no notarization).
+The build verifies the inputs and the copy in
+`Contents/Resources/Runners/fex-darwin-x64`, leaving `runtime.json` unchanged.
+Packaging does not register a runner in the user's data root or change the
+default ARM64 Wine runtime.
 
 ### Optional developer KMDF image
 
@@ -106,11 +132,12 @@ for a prefix will provision the framework at its next Wine setup/update.
 
 ## Use in FineWine
 
-1. Add the runtime folder with **Add Runtime**. Alternatively place just its
+1. If the FEX runner is not already listed, add the standalone runtime folder
+   with **Add Runtime**. Alternatively place just its
    `runtime.json` in a new `Runtimes/fex-darwin-x64` folder under the selected
    FineWine data root. The manifest's `root` must still point to the build.
 2. Create a new prefix using **FineWine FEX x64 · Darwin**, target **Darwin / FEX x64**.
-   In its settings, **Add FEX Programs** offers architecture, driver, GDI and
+   In its settings, **Add FEX Programs** offers architecture, driver, Cocoa display and
    D3D11 probes, plus **Verify D3D12 on Metal** on a `--d3d12` build.
    These are real executables, not a scan of installed programs.
 3. Use **Run File** for one standalone AMD64 `.exe`. Only that file is staged,
@@ -140,18 +167,94 @@ P="$FINEWINE_HOME/Support/Prefixes/FEX x64"
 
 One process tree at a time per UUID; different prefixes can run concurrently.
 Use the runner, never launch the translation engine or helpers directly. Each
-launch has a supervisor, private process group, temporary files, shared memory,
-display and render sockets and a per-prefix DXMT cache. This limits accidental
-cross-prefix interference; it is **not** a security sandbox for untrusted code.
+launch has a supervisor, private process group, temporary files and shared
+memory. Graphical launches also use private display and render sockets and a
+per-prefix DXMT cache. This limits accidental cross-prefix interference; it is
+**not** a security sandbox for untrusted code.
 
 ## Reuse and limits
 
-- The app and the runner's `FineWineRunnerPlan` link the same FineWineCore.
-  On runners advertising `fex.display.v1`, the existing Retina, automatic or
-  manual DPI and fixed render-size controls apply to the primary screen. The
-  Cocoa presenter and FineWine's Mac driver share the 0025/0181 camera geometry
-  via 0282. This does not enable multiple displays, automatic MetalFX or the
-  native driver's full-screen Spaces.
+### Settings and language
+
+The app and `bin/FineWineRunnerPlan` link the same FineWineCore. Keep that
+helper, `runner.py` and `run-fex` from the same build. Check `"$RT/runner.py" hello`
+for the selected runner's features. After confirming `fex.darwin.v1` and
+`fex.display.v1`, FineWine checks the language, HUD, rounded-window and D3D12
+flags independently. These are not the ARM Wine driver's capabilities.
+
+- `fex.locale.v1` exposes **Windows → Language for non-Unicode programs**.
+  Automatic respects inherited `LANG` and `LC_ALL`. With neither set, the
+  Mac's current language and region select the system locale; the first
+  preferred language selects the UI. A bare `UTF-8` or `LANG=C` without
+  `LC_ALL` also falls back to the Mac's settings, even with a private `HOME`.
+- A manual choice sets `LC_CTYPE` for Wine's ANSI code page and drops inherited
+  `LC_ALL`, leaving the UI language independent. Explicit prefix variables
+  `LANG`, `LC_CTYPE`, `LC_MESSAGES` and `LC_ALL` apply last; an explicit
+  `LC_ALL` overrides the categories. Arbitrary shell variables are not forwarded.
+- Before Wine starts, `run-fex` binds the Linux ABI's `C.utf8` data read-only
+  under the selected UTF-8 names so glibc can load them. Wine uses `locale.nls`
+  for Windows locale IDs and code pages. This does not install regional Linux
+  locale databases. Stop the tree and relaunch the same FEX prefix to change
+  language; no new prefix, forced `wineboot` or registry import is required.
+  Existing Windows UI preferences can affect the result.
+
+### Display and windows
+
+- Retina, automatic or manual DPI and fixed render size apply to the primary
+  screen. In full screen the native backdrop covers the entire display while
+  the Wine client stays within the camera-safe area, without stretching into
+  the camera band. This does not enable multiple displays, automatic MetalFX
+  or the native driver's full-screen Spaces.
+- `fex.metal-hud.v1` exposes the initial HUD setting (off by default). In the Cocoa
+  display server (WSD), **Window → Metal HUD** or **Control-Command-H** toggles
+  it for the current session, including newly created layers. WSD shows it on
+  the overlay when present, not on both layers. Only WSD gets the HUD settings.
+  Cocoa localizes the application and Window menus from Wine's menu resources
+  and PO files packaged in the signed display bundle, independently of the ACP.
+- `fex.rounded-windows.v1` controls rounding for eligible borderless windows
+  (on by default). WSD leaves native title bars, small or screen-covering
+  windows, owned popups and shaped or per-pixel-alpha windows alone. A
+  resizable window with a client-drawn caption can keep its own frame.
+- A D3D child surface uses the Wine root's generation and the sender's buffers.
+  One overlay per root is supported. A successful Present is not proof that a
+  frame was shown. Layered windows reuse 0192's `win32u` source-alpha and
+  position-only flags. WSD applies constant opacity once to the whole native
+  window, preserves premultiplied per-pixel alpha only when requested, and uses
+  Wine's shape mask for color-keyed GDI pixels. Normal D3D surfaces remain opaque.
+- An owned popup is not a D3D child plane. The display driver sends the real
+  `GW_OWNER` chain through generation-checked window identities, including
+  across processes. WSD groups visible owners and popups in AppKit, detaches
+  them on minimize and restores only previously visible popups. It lowers
+  owned topmost dialogs with their fullscreen owner when switching apps.
+  Window position, process and title never imply ownership. Unowned topmost
+  windows retain their usual behavior.
+
+### Embedded WebView2 on Darwin FEX
+
+`shared-wine.py` applies shared kernelbase patches 0015/0191, then
+`patches/fex-darwin/abi12/0007-embedded-webview-compilers.patch`. The browser
+must load `msedge_elf.dll` and have the exact `--embedded-browser-webview=1`
+switch. A `--type=` child (including a renderer) is left alone. The runner
+does not append another set of switches.
+
+- The graphics defaults add `--in-process-gpu` if absent and merge
+  `ForceSWDCompWhenDCompFallbackRequired` into the last `--disable-features=`
+  list without duplicating the feature or dropping other entries.
+- **Only the FEX embedded-browser defaults** add
+  `--js-flags=--disable-optimizing-compilers`. An existing `--js-flags`
+  switch, including a bare, empty or quoted value, is preserved without
+  adding another. This asks V8 to disable optimizing compilers, not baseline
+  compilation or WebAssembly. It is **not** `--jitless`, a general FEX JIT
+  fix or a policy for native Wine, CEF or standalone browsers.
+- In the Windows browser process, `FINEWINE_CHROMIUM_FLAGS=none` opts out of
+  **all** defaults. A custom list replaces them, including the GPU defaults,
+  not the application's original arguments. An empty value uses the defaults;
+  a value of 256 or more UTF-16 code units suppresses injection. The runner
+  does not forward this variable or `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`
+  from the host shell. WebView2, not FineWine, passes switches to renderers.
+
+### Other shared behavior
+
 - FineWine FEX patches 0008 (compact block records) and 0019 (instruction
   decode length) are applied directly to the Darwin build. `fastX87`,
   `checkRewrittenCode` and `translateSingleBlocks` come from the existing
@@ -165,20 +268,6 @@ cross-prefix interference; it is **not** a security sandbox for untrusted code.
   CPU-visible buffers use Neptune's synchronised mapping fallback when native
   heap import is unavailable. Do not infer game support from a successful
   probe or from a launcher with its DX11 option unchecked.
-  WebView2 uses the original FineWine 0015/0191 in kernelbase; the runner
-  does not append a second set of switches. A child
-  surface uses the Wine root's generation and the sender's buffers. One overlay
-  per root is supported. A successful Present is not proof that a frame was shown.
-  Layered windows reuse 0192's `win32u` source-alpha and position-only flags.
-  WSD applies constant opacity once to the whole native window, preserves
-  premultiplied per-pixel alpha only when requested, and uses Wine's shape
-  mask for color-keyed GDI pixels. Normal D3D surfaces remain opaque.
-- An owned popup is not a D3D child plane. The display driver sends the real
-  `GW_OWNER` chain through the same generation-checked window identities.
-  WSD groups visible owners and popups in AppKit, keeps the popup eligible
-  for keyboard input, and lowers owned topmost dialogs with their fullscreen
-  owner when switching apps. Window position, process and title never imply
-  ownership. Unowned topmost windows retain their usual behavior.
 - The same `CJKFonts.swift` and `RegistryFile` that FineWine uses generate
   aliases. Only public system fonts are linked from a read-only binding. This
   implements 0193's file-loader contract on the Linux ABI, where CoreText is
@@ -194,42 +283,95 @@ cross-prefix interference; it is **not** a security sandbox for untrusted code.
 
 ## Reproduce the checks
 
+### Package, settings and browser arguments
+
 ```sh
+"$RT/runner.py" hello
 python3 -IB scripts/fex-x64/verify-images.py --graphics "$RT"
 for test in tests/test-fex-x64-*.py tests/runtime/fex-x64-cross-test.py; do
-    FEX_X64_TEST_ROOT="$RT" python3 -IB "$test" || exit 1
+    FEX_X64_TEST_ROOT="$RT" FINEWINE_RUNNER_PLAN="$RT/bin/FineWineRunnerPlan" \
+        python3 -IB "$test" || exit 1
 done
+python3 -IB tests/runtime/fex-x64-webview-flags.py "$RT" --work "$(mktemp -d)/flags"
+```
+
+`FINEWINE_RUNNER_PLAN` enables the native locale-policy cases, including a
+redirected `HOME`. The headless WebView2 probe builds its own AMD64
+`msedge_elf.dll`, mock browser and controller in a disposable prefix. Expect
+`fex-x64-webview-flags: PASS (26/26)` and exit code zero. It checks both
+`GetCommandLineW` and `GetCommandLineA` after import or late loading, including
+renderer and non-WebView controls, quoting, duplicate prevention, feature-list
+merging and overrides. It does **not** start WebView2, prove that a renderer
+accepted a V8 flag, measure performance or verify presentation.
+
+To check Windows rather than just the launch plan, use a **new disposable**
+FEX prefix (`$P` is its metadata directory, with the same private `HOME` as
+above). Start with Automatic and no explicit locale overrides:
+
+```sh
+probe="$(mktemp -d)/fex-x64-locale.exe"
+x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror tests/runtime/fex-x64-locale.c \
+    -o "$probe" -ladvapi32
+env -u LANG -u LC_ALL "$RT/runner.py" run-file --prefix "$P" --target x64 \
+    --file "$probe" --wait tree
+# After choosing Japanese for non-Unicode programs in that same test prefix:
+LANG=fr_CA.UTF-8 LC_ALL=de_DE.UTF-8 "$RT/runner.py" run-file --prefix "$P" --target x64 \
+    --file "$probe" --arg 0411 --arg 0411 --arg 0411 --arg 0c0c --arg 932 --wait tree
+```
+
+The five expected values are system and user LCIDs, system and user UI
+language IDs (hex), then ACP (decimal). The second run checks that manual
+selection beats inherited `LC_ALL` without changing the French Canadian UI.
+The registry values are diagnostic only. On a Mac with Simplified Chinese
+and region China, the corresponding automatic result is `0804 0804 0804 0804 936`.
+
+### Graphics, text and window checks
+
+```sh
 python3 -IB tests/runtime/fex-x64-smoke.py "$RT"
 python3 -IB tests/runtime/fex-x64-cross.py "$RT"
+python3 -IB tests/runtime/fex-x64-display.py "$RT"
 python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/shared"
 python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/text" --only-text
 python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/windows" --only-windows
 # With --build-dxmt and an available output device (silent WASAPI data):
 python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/bridges" --only-bridges
-# On a --d3d12 build, in addition to smoke's two visible swap chains:
+# Full D3D12 suite: --d3d12 build and Apple GPU family 10 support for MinMax.
 python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/d3d12" --only-d3d12
-python3 -IB tests/runtime/fex-x64-display.py "$RT"
 FINEWINE_TEST_FEX_X64="$RT" FINEWINE_RUN_FEX_X64_TESTS=1 \
-    swift test --package-path finewine-app --filter 'FEXRunnerTests|RunnerTests|RunnerPresentationTests'
-# Include the visible D3D12 program through PrefixService on an unlocked desktop:
+    swift test --package-path finewine-app --filter 'DarwinFEXPlanTests|FEXRunnerTests|RunnerTests|RunnerPresentationTests'
+# On a --d3d12 build, include the visible D3D12 program through PrefixService:
 FINEWINE_TEST_FEX_X64="$RT" FINEWINE_RUN_FEX_X64_TESTS=1 FINEWINE_RUN_FEX_D3D12_TESTS=1 \
     swift test --package-path finewine-app --filter FEXRunnerTests
 ```
 
-The graphical checks need a visible, unlocked desktop. Use `--work NEW_DIR` on
-smoke/cross/display/shared to preserve only logs and result records. Smoke checks live images
-of the main process, child, `services.exe`, `winedevice.exe` and FEX-hosted Unix
+The graphical checks need a visible, unlocked desktop. `--work NEW_DIR` keeps
+logs and result records, not prefixes. It is required for shared and optional
+for smoke, cross and display. Smoke checks live images of the main process,
+child, `services.exe`, `winedevice.exe` and FEX-hosted Unix
 mappings. The SCM-loaded test driver must first acquire, contend for and release
 a guarded mutex, then return an actual 20-byte buffered IOCTL reply and stop.
 Smoke also tests GDI, D3D11 shader execution and pixel readback, real compositor
 events, CJK, UTF-8 arguments, full DWORD exit codes and simultaneous isolated
-prefixes. `--only-bridges` includes a D3D11 input-layout probe with seven GPU
+prefixes. Cross deliberately collides two clients' window slots and requires
+new visible frames after a move, followed by detach before host destruction.
+Display changes the same disposable prefix repeatedly and compares the actual
+Windows mode, work area, DPI and refresh rate with Cocoa's primary screen.
+
+`--only-text` checks GDI, DirectWrite, GDI+ and RichEdit, including offscreen
+glyph comparisons and visible child repaints with changing backgrounds and
+color keys. `--only-windows` checks layered and owned windows, cross-process
+popup minimize/restore and window edges. The edge checks read Win32 client
+DCs. WSD parent traces and DC pixels do not prove final on-screen composition.
+
+`--only-bridges` includes a D3D11 input-layout probe with seven GPU
 readbacks. It distinguishes a present zero-element array for system IDs from
 a null array, verifies validation-only calls, and expects real errors for
 missing or mismatched semantics without losing the device. The D3D11 fence
 probe requires an actual local GPU signal, rejects false shared-fence success,
 and checks pixel readback and device health after each request. A host that
 lacks shared sync objects must return failure without publishing a guest ID.
+
 On D3D12 builds, smoke additionally checks GPU clear/readback, COM
 device identity, rotation, resize, waitable handles and native presentation
 on both windows. `--only-d3d12` runs capability, DXIL and indirect-command
@@ -244,11 +386,12 @@ enumeration, and destruction callback registration, cancellation and firing
 at final resource release in the guest.
 The device must resolve a real counter-sampling probe before advertising
 Direct/Compute timestamp frequency. Copy-queue timestamps and paired-clock
-calibration are not provided. Cross deliberately collides two clients' window slots and requires
-new visible frames after a move, followed by detach before host destruction.
-Display changes the same disposable prefix repeatedly and compares the actual
-Windows mode, work area, DPI and refresh rate with Cocoa's primary screen.
+calibration are not provided.
 
+For `d3d12-minmax`, `--only-d3d12` requires **nine GPU readback results**:
+linear, MINIMUM and MAXIMUM on each of static DXIL (mips 0–3), heap DXBC
+and static DXBC (both mip 0). A standalone `d3d12-minmax: ok` can hide a
+skipped DXIL path. The suite does not count a skip or duplicate as a pass.
 
 ### Service dispatcher startup
 

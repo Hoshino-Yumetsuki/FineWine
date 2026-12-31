@@ -22,6 +22,7 @@ what it always did. The app's reader is `RuntimeManifest` in
 - [What the app checks](#what-the-app-checks)
 - [CrossOver](#crossover)
 - [Runner runtimes (format 3)](#runner-runtimes-format-3)
+  - [Bundling Darwin FEX alongside Wine](#bundling-darwin-fex-alongside-wine)
 - [Limits of the format](#limits-of-the-format)
 
 ## Two ways to lay a runtime out
@@ -323,8 +324,8 @@ Put it in a folder of its own, as `runtime.json`, and add that folder in FineWin
 
 ## What the app checks
 
-A runtime is offered for new prefixes only when all of this holds; otherwise the app says which
-part failed:
+A Wine build is offered for new prefixes only when all of this holds. [Runner runtimes](#runner-runtimes-format-3)
+have separate checks.
 
 - `formatVersion` is one the app knows.
 - `root`, when given, is absolute (or `~/…`) and the folder exists.
@@ -413,6 +414,66 @@ A prefix on a runner:
 
 Not done yet: Steam games in a VM (the runner's `channel.v1` and `play.v1`), and keeping a
 Wine program list aside when a prefix switches between Wine and a runner.
+
+### Bundling Darwin FEX alongside Wine
+
+**Local development only, on Apple Silicon.** The [app build script](../finewine-app/scripts/build-app.sh)
+does not include a second runtime by default. To try both runtimes, start with a packaged
+ARM64 Wine build and a trusted [Darwin FEX build](../scripts/fex-x64/README.md#build).
+From the repository root, adjust the two input paths and choose a **new** output directory:
+
+```sh
+RUNTIME_DIR="$PWD/build/finewine-runtime" \
+FEX_RUNTIME_DIR="$PWD/build/FineWine-FEX-x64" \
+FINEWINE_BUILD_OUT="$PWD/build/dual-runtime-dev" \
+FINEWINE_CHANNEL=dev CODESIGN_ID=- NOTARIZE=0 \
+  finewine-app/scripts/build-app.sh
+```
+
+This writes `build/dual-runtime-dev/FineWine.app`, not the usual `finewine-app/build/FineWine.app`.
+`FINEWINE_BUILD_OUT` must be absolute, outside both inputs and any `.app`, with no symlinks
+or `..`. Its parent must already exist, belong to you and not be writable by group or others.
+The script refuses to reuse even an empty output directory. With `FEX_RUNTIME_DIR` set,
+it also refuses `BUNDLE_RUNTIME=0`, a missing ARM64 runtime, non-dev channels, any signing
+identity other than ad hoc (`-`), and notarization.
+
+The script checks both inputs and their copies, including the ARM64 executables, native
+signatures, `verify-images.py --graphics` and `runner.py hello`. It then signs and verifies
+the app. These checks run the supplied runner's `hello`; they do not start Wine or create
+a prefix. The two descriptions have fixed locations under `FineWine.app/Contents/Resources/`:
+
+| Description | Role |
+|---|---|
+| `Runtime/runtime.json` | The default Wine build. It comes first and wins over installed copies with the same ID. |
+| `Runners/fex-darwin-x64/runtime.json` | An optional companion, never the default or a fallback for Wine. Its executable is `runner.py` in the same directory. |
+
+A Wine prefix with no runtime ID or a missing Wine build still falls back to bundled Wine.
+Only Wine is eligible for preservation when replacing the app or for Wine upgrade offers.
+
+**Which FEX copy wins?** FineWine lists at most one runner with ID `fex-darwin-x64`:
+first a managed runner, then the first explicitly registered external runner, then the
+bundled copy. Merely mounting a volume containing this ID does not register it.
+
+- If the registered manifest still identifies the runner but its executable is missing,
+  the registration wins. FineWine reports the problem instead of switching copies.
+- External registrations store paths, not IDs. If a drive is offline and its manifest
+  cannot be read, that path no longer claims the FEX ID. The bundled copy can be used
+  until the manifest is readable again. The registration itself is unchanged.
+
+FineWine looks for the companion only beside a usable, self-contained `Runtime` in an
+app bundle. It does not scan arbitrary `Runners` subfolders or follow symlinks in this
+layout. The manifest must specify format 3, `kind: runner`, `runner: runner.py` and
+`runnerProtocol: 1`, with no Wine-only fields or nonempty `capabilities`. For this copy
+alone, FineWine sets `root` **in memory** to the runner's actual folder, even if the old
+build path still exists. Moving the app does not require editing either manifest. Managed
+and external runners still need their own valid `root`.
+
+Listing the companion does not execute it. To be usable, its `hello` must report protocol 1,
+runner `fex-darwin-x64` and feature `fex.darwin.v1`. Create a **new** prefix and select
+`x64`: `runner.py targets` must return exactly one target, `x64`, and it must be available.
+If the runner is missing or `runnerTarget` is absent or not `x64`, FineWine reports an
+error instead of using Wine. Do not reuse a Wine prefix or copy its `drive_c` into a
+runner prefix.
 
 ## Limits of the format
 
