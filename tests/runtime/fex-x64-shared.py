@@ -55,10 +55,12 @@ TEXT = {
 }
 
 
-# These probes report completion on stderr, interleaved with host diagnostics.
+# Layered and owned report on stderr; the other two probes report on stdout.
 WINDOWS = {
     'fex-x64-layered': (('-lgdi32', '-luser32'), b'complete=1 API errors=0; displayed pixels NOT verified'),
     'fex-x64-owned': (('-lgdi32', '-luser32'), b'complete=1 errors=0; host presentation not verified'),
+    'fex-x64-owner-process': (('-luser32',), b'ok child-exit=0'),
+    'fex-x64-window-edges': (('-lgdi32', '-luser32'), b'PASS'),
 }
 
 
@@ -166,7 +168,61 @@ def check_owned(smoke, name, log):
         smoke.require(name, parents == native, f'stage {stage}: WSD native parents {parents}, expected {native}')
 
 
-def check_windows(smoke, name, marker):
+def check_owner_process(smoke, name, lines):
+    ids = re.fullmatch(rb'parent=([1-9]\d*) child=([1-9]\d*) slots=1/1', lines[0])
+    smoke.require(name, ids and ids[1] != ids[2] and lines[1:-1] == [
+        b'initial iconic=0 visible=1 hidden=0',
+        b'minimized iconic=1 visible=0 hidden=0',
+        b'restored iconic=0 visible=1 hidden=0',
+    ], f'wrong cross-process popup states: {lines!r}')
+
+    # WSD client IDs are not Win32 PIDs. Resolve both endpoints from the owner
+    # records before interpreting slot 1, which exists on both connections.
+    log = smoke.log(name, 'stderr').read_bytes()
+    links = re.findall(rb'wsd: client (\d+): popup (\d+) owner (\d+) client (\d+)\b', log)
+    smoke.require(name, len(links) == 2, f'expected two WSD popup owners: {links!r}')
+    child, _, _, owner = links[0]
+    smoke.require(name, child != owner and links == [(child, slot, b'1', owner) for slot in (b'1', b'2')],
+                  f'wrong WSD owner connection: {links!r}')
+    windows = [(client, slot) for client, slot in re.findall(
+        rb'wsd: client ([1-9]\d*): window (\d+) \d+x\d+ px style ', log) if client in (owner, child)]
+    smoke.require(name, windows == [(owner, b'1'), (child, b'1'), (child, b'2')],
+                  f'missing same-slot WSD windows: {windows!r}')
+    parents = {1: [], 2: []}
+    for popup, target in re.findall(rb'wsd: client ' + child + rb': popup ([12]) native parent (\d+)\b', log):
+        trace = parents[int(popup)]
+        if not trace or trace[-1] != int(target):
+            trace.append(int(target))
+    smoke.require(name, parents == {1: [1, 0, 1], 2: [1, 0]}, f'wrong native popup restore: {parents}')
+
+
+def check_window_edges(smoke, name, lines):
+    base, shade, panel = b'Edge reference', b'Black shade', b'Keyed reference'
+    expected = [(b'1 base', [base]), (b'2 shade', [base, shade]), (b'3 key', [base, shade, panel]),
+                (b'4 key+alpha', [base, shade, panel]), (b'5 restored', [base])]
+    stages = []
+    for line in lines:
+        stage = re.fullmatch(rb'fex-x64-window-edges: \+\d+ms (.+) hold=(\d+)ms', line)
+        if stage:
+            smoke.require(name, int(stage[2]) >= 500, f'short observation: {line!r}')
+            stages.append((stage[1], []))
+        elif b'paints=' in line:
+            row = re.fullmatch(rb'  (.+) paints=[1-9]\d* solid-errors=0 checker-errors=0 ink=(\d+)/(\d+)', line)
+            smoke.require(name, stages and row, f'bad window DC readback: {line!r}')
+            ink = tuple(map(int, row.groups()[1:]))
+            smoke.require(name, ink == (0, 0) if row[1] == shade else all(ink), f'bad ink counts: {line!r}')
+            stages[-1][1].append(row[1])
+    smoke.require(name, stages == expected, f'incomplete window DC checks: {stages!r}')
+
+
+def check_windows(smoke, name, marker, lines):
+    if name in ('fex-x64-owner-process', 'fex-x64-window-edges'):
+        smoke.require(name, lines and lines[-1] == name.encode() + b': ' + marker,
+                      f'missing stdout summary: {lines[-1:]!r}')
+        if name == 'fex-x64-owner-process':
+            return check_owner_process(smoke, name, lines)
+        return check_window_edges(smoke, name, lines)
+
     log = smoke.log(name, 'stderr').read_bytes()
     prefix = name.encode() + b': '
     summaries = [line for line in log.splitlines() if line.startswith(prefix)]
@@ -217,6 +273,8 @@ def exercise(smoke, home, probes):
         # finish waits for the tree and checks both the CLI status and the
         # complete DWORD result. Only then may the next file use this prefix.
         args = ('--many',) if name == 'd3d12-timestamps' else ()
+        if name == 'fex-x64-window-edges':
+            args = ('--background', '--hold-ms', '500')
         smoke.start(name, 'run-file', 'A', '--file', home / f'{name}.exe', args=args)
         output = smoke.finish(name, 0)
         lines = output.rstrip(b'\r\n').splitlines()
@@ -228,7 +286,7 @@ def exercise(smoke, home, probes):
         # In particular, job-terminate and suspend-spin can print FAILED and
         # still return zero, so a successful process exit alone isn't enough.
         if name in WINDOWS:
-            check_windows(smoke, name, marker)
+            check_windows(smoke, name, marker, lines)
         elif marker is not None:
             smoke.require(name, re.fullmatch(re.escape(name.encode()) + rb': ' + marker, last),
                           f'missing success marker in stdout: {output[-512:]!r}')
