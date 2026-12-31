@@ -1,0 +1,244 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later
+ * Linux x86_64: compile with cc and run directly, or use FEX-Darwin.
+ * RT is the installed runner. Set work to an absolute private directory.
+ *
+ * mkdir -p "$work/home" "$work/bin" "$work/tmp" "$work/shm"
+ * zig cc -target x86_64-linux-gnu.2.35 -std=c11 -O2 -Wall -Wextra -Werror \
+ *   tests/runtime/epoll-delivery.c -o "$work/bin/epoll-delivery"
+ * env -i HOME="$work/home" PATH=/usr/bin:/bin FEXDARWIN_LKD=1 \
+ *   FEXDARWIN_ROOT="$RT/sysroot" FEXDARWIN_ROOT_RO=1 \
+ *   FEXDARWIN_BIND="/home/user=$work/bin:ro" LKD_HOST_TMP="$work/tmp" \
+ *   LKD_HOST_SHM="$work/shm" "$RT/bin/fexdarwin-run" --cwd /home/user \
+ *   --env HOME=/home/user --env USER=user --env PATH=/bin:/usr/bin \
+ *   /home/user/epoll-delivery
+ */
+#include <errno.h>
+#include <err.h>
+#include <inttypes.h>
+#include <poll.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+enum { COUNT = 11, WINDOW = 73 };
+static int ep, pairs[WINDOW][2], npairs;
+static uint64_t base;
+
+static int checked(int rc, const char *name)
+{
+    if (rc < 0) err(1, "%s", name);
+    return rc;
+}
+#define CALL(fn, ...) checked(fn(__VA_ARGS__), #fn)
+
+static void setup(int count)
+{
+    ep = CALL(epoll_create1, 0);
+    npairs = count;
+    for (int i = 0; i < npairs; i++)
+        CALL(socketpair, AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pairs[i]);
+}
+
+static void teardown(void)
+{
+    CALL(close, ep);
+    for (int i = 0; i < npairs; i++) {
+        CALL(close, pairs[i][0]);
+        CALL(close, pairs[i][1]);
+    }
+}
+
+static int nest(void)
+{
+    int outer = CALL(epoll_create1, 0);
+    struct epoll_event e = { .events = EPOLLIN, .data.fd = ep };
+    CALL(epoll_ctl, outer, EPOLL_CTL_ADD, ep, &e);
+    return outer;
+}
+
+static void watch(int op, uint32_t events)
+{
+    base += UINT64_C(1) << 32; /* Distinguish stale data after MOD. */
+    for (int i = 0; i < npairs; i++) {
+        struct epoll_event e = { .events = events, .data.u64 = base + i };
+        CALL(epoll_ctl, ep, op, pairs[i][0], &e);
+    }
+}
+
+static void fill(void)
+{
+    for (int i = 0; i < npairs; i++)
+        if (CALL(write, pairs[i][1], "x", 1) != 1) errx(1, "short write on pair %d", i);
+}
+
+static void drain(void)
+{
+    char c;
+    for (int i = 0; i < npairs; i++)
+        if (CALL(read, pairs[i][0], &c, 1) != 1 || c != 'x') errx(1, "bad read on pair %d", i);
+}
+
+static void quiet(const char *phase)
+{
+    struct epoll_event e;
+    if (CALL(epoll_wait, ep, &e, 1, 0))
+        errx(1, "%s: unexpected data=%#" PRIx64 " events=%#x", phase, e.data.u64, e.events);
+}
+
+static void check_poll(const char *phase, int fd, bool ready)
+{
+    struct pollfd p = { .fd = fd, .events = POLLIN };
+    int n = CALL(poll, &p, 1, 0);
+    if (n != ready || p.revents != (ready ? POLLIN : 0))
+        errx(1, "%s: poll returned %d revents=%#x, expected readable=%d",
+             phase, n, p.revents, ready);
+}
+
+/* All writes completed before the first wait. Leave the sockets untouched
+ * between batches so a second write cannot hide a lost edge. */
+static void collect(const char *phase, int limit, uint32_t expected)
+{
+    struct epoll_event events[WINDOW];
+    bool seen[WINDOW] = { false };
+    for (int total = 0; total < npairs; ) {
+        int n = CALL(epoll_wait, ep, events, limit, 0);
+        if (!n || n > limit)
+            errx(1, "%s: maxevents=%d returned %d after %d/%d", phase, limit, n, total, npairs);
+        for (int i = 0; i < n; i++) {
+            uint64_t id = events[i].data.u64 - base;
+            if (id >= (uint64_t)npairs || seen[id] || events[i].events != expected)
+                errx(1, "%s: invalid or duplicate data=%#" PRIx64 " events=%#x (expected %#x)",
+                     phase, events[i].data.u64, events[i].events, expected);
+            seen[id] = true;
+        }
+        total += n;
+    }
+}
+
+static void take_one(const char *phase, uint32_t expected)
+{
+    struct epoll_event e;
+    if (CALL(epoll_wait, ep, &e, 1, 0) != 1 || e.data.u64 - base >= (uint64_t)npairs ||
+        e.events != expected)
+        errx(1, "%s: expected one current event with mask %#x", phase, expected);
+}
+
+static void saved_drain(bool nested)
+{
+    const char *phase = nested ? "nested saved edge" : "direct saved edge";
+    setup(2);
+    int observer = nested ? nest() : ep;
+
+    /* Keep both filters registered, but leave no writable direction that
+     * could legitimately keep a saved event ready after the input drains. */
+    static const char filler[16384];
+    for (int i = 0; i < npairs; i++) {
+        int fd = pairs[i][0];
+        while (write(fd, filler, sizeof(filler)) > 0) {}
+        if (errno != EAGAIN) err(1, "%s: filling send buffer", phase);
+        struct pollfd p = { .fd = fd, .events = POLLOUT };
+        if (CALL(poll, &p, 1, 0)) errx(1, "%s: pair %d still writable", phase, i);
+    }
+    watch(EPOLL_CTL_ADD, EPOLLIN | EPOLLOUT | EPOLLET);
+    fill();
+    take_one(phase, EPOLLIN);
+    check_poll(phase, observer, true);
+    drain();
+    /* Observe before an inner wait can discard the undelivered edge. */
+    check_poll(phase, observer, false);
+    if (nested) {
+        struct epoll_event e;
+        if (CALL(epoll_wait, observer, &e, 1, 0))
+            errx(1, "%s: outer epoll ready after drain", phase);
+        CALL(close, observer);
+    }
+    quiet(phase);
+    teardown();
+}
+
+int main(void)
+{
+    const uint32_t both = EPOLLIN | EPOLLOUT;
+    setup(COUNT);
+
+    watch(EPOLL_CTL_ADD, EPOLLIN | EPOLLET);
+    fill();
+    collect("edge", 1, EPOLLIN);
+    quiet("unread edge");
+    drain();
+    fill();
+    collect("fresh edge", 3, EPOLLIN);
+    quiet("unread fresh edge");
+
+    /* Both directions are ready before MOD. Linux reports one combined
+     * mask per watch, even when only one result slot is available. */
+    watch(EPOLL_CTL_MOD, both | EPOLLET | EPOLLONESHOT);
+    collect("one-shot", 1, both);
+    quiet("one-shot delivered");
+    drain();
+    fill();
+    quiet("one-shot disabled on fresh input");
+    watch(EPOLL_CTL_MOD, both | EPOLLET | EPOLLONESHOT);
+    collect("one-shot rearmed", COUNT, both);
+    quiet("one-shot rearmed and delivered");
+
+    watch(EPOLL_CTL_MOD, EPOLLIN);
+    collect("level", COUNT, EPOLLIN);
+    collect("level still readable", COUNT, EPOLLIN);
+    drain();
+    quiet("level drained");
+
+    fill();
+    watch(EPOLL_CTL_MOD, both | EPOLLET);
+    collect("duplex edge", 1, both);
+    quiet("unread duplex edge");
+    fill(); /* A second write without draining must produce a new edge. */
+    collect("fresh duplex edge", 3, both);
+    quiet("unread fresh duplex edge");
+
+    /* Check nested readiness with ten events still undelivered, before
+     * replacing all watches with new data regardless of delivery order. */
+    watch(EPOLL_CTL_MOD, both | EPOLLET);
+    take_one("before MOD", both);
+    int outer = nest();
+    struct epoll_event e;
+    if (CALL(epoll_wait, outer, &e, 1, 0) != 1 || e.data.fd != ep || e.events != EPOLLIN)
+        errx(1, "nested epoll missed pending duplex edges");
+    watch(EPOLL_CTL_MOD, both | EPOLLET);
+    collect("duplex MOD while pending", 3, both);
+    quiet("duplex MOD delivered");
+
+    watch(EPOLL_CTL_MOD, both | EPOLLET);
+    take_one("before DEL", both);
+    watch(EPOLL_CTL_DEL, 0);
+    if (CALL(epoll_wait, outer, &e, 1, 0))
+        errx(1, "nested epoll still ready after DEL");
+    CALL(close, outer);
+    quiet("duplex DEL while pending");
+    watch(EPOLL_CTL_ADD, both | EPOLLET);
+    collect("duplex re-add", 1, both);
+    quiet("duplex re-add delivered");
+    teardown();
+
+    saved_drain(false);
+    saved_drain(true);
+
+    /* Queue all 73 writable watches before any input. The two directions
+     * can then fall in different 64-record host batches. */
+    setup(WINDOW);
+    watch(EPOLL_CTL_ADD, both | EPOLLET);
+    fill();
+    collect("duplex window", 17, both);
+    quiet("unread duplex window");
+    check_poll("unread duplex window", ep, false);
+    fill();
+    collect("fresh duplex window", 17, both);
+    quiet("unread fresh duplex window");
+    check_poll("unread fresh duplex window", ep, false);
+    teardown();
+
+    puts("epoll-delivery: PASS");
+    return 0;
+}
