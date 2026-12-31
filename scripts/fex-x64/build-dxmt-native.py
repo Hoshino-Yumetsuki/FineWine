@@ -92,6 +92,8 @@ def patches(d3d12):
     if d3d12:
         yield from (D3D12 / name for name in D3D12_PATCHES)
     yield NATIVE_PATCHES / '0007-shader-activity.patch'
+    if d3d12:
+        yield NATIVE_PATCHES / '0008-d3d12-shader-cache.patch'
 
 
 def stage_d3d12(src, mingw):

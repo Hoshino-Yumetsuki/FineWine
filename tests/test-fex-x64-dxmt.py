@@ -101,11 +101,12 @@ class NativeDXMT(unittest.TestCase):
             dxmt.compile_native(args, self.work, self.work / 'llvm', [])
         self.assertIn('-Denable_d3d12=true', run.call_args_list[0].args[0])
         activity = REPO / 'patches/fex-darwin/dxmt/0007-shader-activity.patch'
+        cache = activity.with_name('0008-d3d12-shader-cache.patch')
         for d3d12 in (False, True):
             series = list(dxmt.patches(d3d12))
-            self.assertEqual(series[-1], activity)
             expected = dxmt.PATCHES + (dxmt.D3D12_PATCHES if d3d12 else ())
-            self.assertEqual([p.name for p in series[:-1]], list(expected))
+            self.assertEqual([p.name for p in series[:len(expected)]], list(expected))
+            self.assertEqual(series[len(expected):], [activity, cache] if d3d12 else [activity])
 
     def stage(self, *, d3d12):
         local = dxmt.LOCAL
@@ -170,6 +171,86 @@ int main(int argc, char **argv) {
         self.assertEqual(dxmt.PREP['sha256'](include / 'dxmt_mingw_d3d12.h'), dxmt.D3D12_SHA)
         self.assertIn('WIDL_EXPLICIT_AGGREGATE_RETURNS', (include / 'd3d12.h').read_text())
         self.assertIn('MapShmLinearTexture2D', (src / 'src/d3d12/d3d12_texture.cpp').read_text())
+
+    def test_d3d12_translation_key_serializes_values_not_addresses(self):
+        # Run the staged key builder and DXMT's digest implementation, without
+        # Metal or a DB. Only the environment and cache factory are stand-ins.
+        src, _ = self.stage(d3d12=True)
+        graphics = (src / 'src/d3d12/d3d12_pipeline_graphics.cpp').read_text()
+        start = graphics.index('struct D3D12ShaderKey {')
+        end = graphics.index('\n}', graphics.index('\nD3D12ShaderCache(', start)) + 2
+        program = r'''
+#include <cassert>
+#include "d3d12.h"
+#include "dxmt_shader_cache.hpp"
+#include "sha1/sha1_util.hpp"
+#include "util_env.hpp"
+namespace dxmt {
+std::string env::getEnvVar(const char *name) {
+    const char *value = std::getenv(name);
+    return value ? value : "";
+}
+ShaderCache::ShaderCache(WMTMetalVersion) {}
+ShaderCache &ShaderCache::getInstance(WMTMetalVersion v) {
+    assert(v == WMTMetal310);
+    static ShaderCache cache(v);
+    return cache;
+}
+''' + graphics[start:end] + r'''
+}
+extern "C" void NSObject_release(obj_handle_t) { std::abort(); }
+int main(int argc, char **) {
+    using namespace dxmt;
+    char shader[] = "test-blob", copy[] = "test-blob", root[] = "root", signature[] = "root";
+    D3D12_SHADER_BYTECODE code{shader, sizeof(shader)};
+    SM50_SHADER_COMMON_DATA common{nullptr, SM50_SHADER_COMMON, SM50_SHADER_METAL_310, {}};
+    SM50_IA_INPUT_ELEMENT elem{0, 0, 4, 2, 1, 3}, moved = elem;
+    SM50_SHADER_IA_INPUT_LAYOUT_DATA ia{&common, SM50_SHADER_IA_INPUT_LAYOUT, SM50_INDEX_BUFFER_FORMAT_NONE, 1, 1, &elem};
+    SM50_SHADER_ROOT_SIGNATURE_DATA rs{&ia, SM50_SHADER_ROOT_SIGNATURE, root, sizeof(root)};
+    auto get = [&](const char *name = "vs_main", bool bypass = false) {
+        D3D12ShaderKey key{};
+        auto *cache = D3D12ShaderCache(code, reinterpret_cast<SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(&rs), name, key);
+        assert((cache == nullptr) == bypass);
+        return key.digest;
+    };
+    if (argc > 1) { get("vs_main", true); return 0; }
+    auto vs = get();
+    code.pShaderBytecode = copy; rs.bytecode = signature; ia.elements = &moved;
+    assert(vs == get() && vs != get("cs_main"));
+    copy[8]++; assert(vs != get()); copy[8]--;
+    signature[3]++; assert(vs != get()); signature[3]--;
+    common.flags = SM50_SHADER_FLAG_DEFUSE_FMA; assert(vs != get()); common.flags = {};
+    moved.step_rate++; assert(vs != get()); moved.step_rate--;
+    moved.step_function = 0; assert(vs != get()); moved.step_function = 1;
+    moved.slot++; assert(vs != get()); moved.slot--;
+    moved.reg++; assert(vs != get()); moved.reg--;
+    moved.format++; assert(vs != get()); moved.format--;
+    ia.slot_mask++; assert(vs != get()); ia.slot_mask--;
+    assert(vs == get());
+    SM50_SHADER_PSO_PIXEL_SHADER_DATA ps{&common, SM50_SHADER_PSO_PIXEL_SHADER};
+    rs.next = &ps;
+    auto pixel = get("ps_main");
+    ps.dual_source_blending = true; assert(pixel != get("ps_main")); ps.dual_source_blending = false;
+    ps.disable_depth_output = true; assert(pixel != get("ps_main")); ps.disable_depth_output = false;
+    ps.pixel_formats[7]++; assert(pixel != get("ps_main"));
+    common.metal_version = SM50_SHADER_METAL_320; get("ps_main", true);
+    common.metal_version = SM50_SHADER_METAL_310;
+    SM50_SHADER_COMPILATION_ARGUMENT_DATA extra{nullptr, SM50_SHADER_ROOT_SIGNATURE2};
+    common.next = &extra; get("ps_main", true);
+    rs.next = nullptr; get("ps_main", true);
+}
+'''
+        exe = self.work / 'keys'
+        includes = ('include', 'libs', 'include/native/windows', 'include/native/directx',
+                    'src/dxmt', 'src/airconv', 'src/util', 'src/winemetal')
+        subprocess.run(['/usr/bin/clang', '-c', 'src/util/sha1/sha1.c', '-o', 'sha1.o'], cwd=src, check=True)
+        subprocess.run(['/usr/bin/clang++', '-O2', '-std=c++20', '-DDXMT_NATIVE', *(f'-I{d}' for d in includes),
+                        'sha1.o', 'src/util/sha1/sha1_util.cpp', '-x', 'c++', '-', '-o', exe],
+                       cwd=src, input=program, text=True, check=True)
+        env = {'DXMT_SHADER_CACHE_PATH': str(self.work)}
+        subprocess.run([exe], env=env, cwd=self.work, check=True)
+        for disabled in ({}, {'DXMT_SHADER_CACHE_PATH': 'relative'}, dict(env, DXMT_SHADER_CACHE='0')):
+            subprocess.run([exe, 'bypass'], env=disabled, cwd=self.work, check=True)
 
     def test_d3d12_sampler_reduction_and_comparison_are_independent(self):
         # Run both real descriptor translators without a GPU or a DXMT library.

@@ -1,0 +1,307 @@
+native D3D12: reuse translated compute, vertex and pixel shaders within the prefix
+
+Keep bytecode validation, reflection, input layout resolution and PSO creation.
+Only skip SM50Compile when a key-bound integrity tag matches and both the
+cached library and the original named function load. No PSO hit is implied.
+The key includes the complete shader and root blob, entry, Metal target, flags
+and every resolved IA or pixel argument. Unknown arguments bypass the cache.
+Leave linked GS and tessellation paths untouched.
+
+Test: python3 -IB tests/dxmt/run-fex-shader-activity.py OUT/dxmt-native --d3d12
+
+Generated-by: LLM
+
+diff --git a/src/d3d12/d3d12_pipeline.hpp b/src/d3d12/d3d12_pipeline.hpp
+--- a/src/d3d12/d3d12_pipeline.hpp
++++ b/src/d3d12/d3d12_pipeline.hpp
+@@ -18,8 +18,15 @@
+
+ #pragma once
+ #include "airconv_public.h"
++#include "Metal.hpp"
++#include "d3d12.h"
+
+ namespace dxmt {
++
++WMT::Reference<WMT::Function> LoadD3D12Shader(
++    WMT::Device metal, const D3D12_SHADER_BYTECODE &code, sm50_shader_t shader,
++    SM50_SHADER_COMPILATION_ARGUMENT_DATA *args, const char *entry
++);
+
+ class SM50Shader {
+   sm50_shader_t sm50_shader_{};
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -39,7 +39,6 @@
+   Initialize(const D3D12_COMPUTE_PIPELINE_STATE_DESC *pDesc) {
+
+     SM50Shader shader_cs;
+-    SM50Error sm50_err;
+
+     SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
+     rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
+@@ -62,26 +61,13 @@
+
+     threadgroup_size = {ref_cs.ThreadgroupSize[0], ref_cs.ThreadgroupSize[1], ref_cs.ThreadgroupSize[2]};
+
+-    SM50ShaderBitcode cs_bitcode;
+-
+-    if (SM50Compile(shader_cs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common, "cs_main", &cs_bitcode, &sm50_err)) {
+-      ERR("Failed to compile cs shader: ", SM50GetErrorMessageString(sm50_err));
++    auto metal = device_->GetMTLDevice();
++    auto cs_func = LoadD3D12Shader(
++        metal, pDesc->CS, shader_cs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common, "cs_main"
++    );
++    if (!cs_func)
+       return E_FAIL;
+-    }
+-
+-    SM50_COMPILED_BITCODE cs_bitcode_compiled;
+-
+-    SM50GetCompiledBitcode(cs_bitcode, &cs_bitcode_compiled);
+-
+-    auto cs_data = WMT::MakeDispatchData(cs_bitcode_compiled.Data, cs_bitcode_compiled.Size);
+-
+-    auto metal = device_->GetMTLDevice();
+-
+     WMT::Reference<WMT::Error> err;
+-
+-    auto cs_lib = metal.newLibrary(cs_data, err);
+-
+-    auto cs_func = cs_lib.newFunction("cs_main");
+
+     // PSO
+     {
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -22,6 +22,10 @@
+ #include "d3d12_pipeline.hpp"
+ #include "fw_shader_activity.hpp"
+ #include "dxmt_format.hpp"
++#include "dxmt_shader_cache.hpp"
++#include "util_env.hpp"
++#include <cstdlib>
++#include <dispatch/dispatch.h>
+ #include "com/com_object.hpp"
+ #include "com/com_pointer.hpp"
+ #include "sha1/sha1_util.hpp"
+@@ -252,6 +256,161 @@
+   return S_OK;
+ }
+
++// ShaderCache already partitions by Metal version and AIRCONV revision.
++// A separate key schema and length keep D3D12 out of D3D11's two-digest namespace.
++struct D3D12ShaderKey {
++  uint8_t schema[4] = {'D', '1', '2', 1};
++  Sha1Digest digest;
++};
++static_assert(sizeof(D3D12ShaderKey) == 24);
++
++// Serialize the actual SM50Compile chain, never raw structs, pointers or padding.
++// Only independent CS/VS/PS stages use this path; linked shaders have other inputs.
++static ShaderCache *
++D3D12ShaderCache(const D3D12_SHADER_BYTECODE &code, const SM50_SHADER_COMPILATION_ARGUMENT_DATA *args,
++                 const char *entry, D3D12ShaderKey &key) {
++  static const bool enabled = env::getEnvVar("DXMT_SHADER_CACHE_PATH").starts_with("/") &&
++                              env::getEnvVar("DXMT_SHADER_CACHE") != "0";
++  if (!enabled || !code.pShaderBytecode || !code.BytecodeLength)
++    return nullptr;
++
++  Sha1HashState hash;
++  hash.update(key.schema).update(uint32_t(kDXMTShaderCacheVersion));
++  hash.update(entry, std::strlen(entry) + 1);
++  hash.update(uint64_t(code.BytecodeLength)).update(code.pShaderBytecode, code.BytecodeLength);
++  bool common = false, root = false;
++  for (auto *arg = args; arg; arg = static_cast<const SM50_SHADER_COMPILATION_ARGUMENT_DATA *>(arg->next)) {
++    hash.update(uint32_t(arg->type));
++    switch (arg->type) {
++    case SM50_SHADER_COMMON: {
++      const auto &data = *reinterpret_cast<const SM50_SHADER_COMMON_DATA *>(arg);
++      if (common || data.metal_version != SM50_SHADER_METAL_310)
++        return nullptr;
++      common = true;
++      hash.update(uint32_t(data.metal_version)).update(uint32_t(data.flags));
++      break;
++    }
++    case SM50_SHADER_ROOT_SIGNATURE: {
++      const auto &data = *reinterpret_cast<const SM50_SHADER_ROOT_SIGNATURE_DATA *>(arg);
++      if (root || !data.bytecode || !data.bytecode_length)
++        return nullptr;
++      root = true;
++      hash.update(uint64_t(data.bytecode_length)).update(data.bytecode, data.bytecode_length);
++      break;
++    }
++    case SM50_SHADER_IA_INPUT_LAYOUT: {
++      const auto &ia = *reinterpret_cast<const SM50_SHADER_IA_INPUT_LAYOUT_DATA *>(arg);
++      hash.update(uint32_t(ia.index_buffer_format)).update(ia.slot_mask).update(ia.num_elements);
++      for (uint32_t i = 0; i < ia.num_elements; ++i) {
++        const auto &e = ia.elements[i];
++        hash.update(e.reg).update(e.slot).update(e.aligned_byte_offset).update(e.format);
++        hash.update(uint32_t(e.step_function)).update(uint32_t(e.step_rate));
++      }
++      break;
++    }
++    case SM50_SHADER_PSO_PIXEL_SHADER: {
++      const auto &ps = *reinterpret_cast<const SM50_SHADER_PSO_PIXEL_SHADER_DATA *>(arg);
++      hash.update(ps.sample_mask).update(uint32_t(ps.dual_source_blending)).update(uint32_t(ps.disable_depth_output));
++      hash.update(ps.unorm_output_reg_mask).update(ps.uint_output_reg_mask).update(ps.sint_output_reg_mask);
++      hash.update(ps.pixel_formats);
++      break;
++    }
++    default:
++      return nullptr;
++    }
++  }
++  if (!root || !common)
++    return nullptr;
++  key.digest = hash.final();
++  static auto &cache = ShaderCache::getInstance(WMTMetal310);
++  return &cache;
++}
++
++// Keep Metal function names and metallib bytes identical to uncached builds.
++// Append a digest of both the key and the bytecode to each SQLite value:
++// cs_main/vs_main alone cannot distinguish two valid but interchanged rows.
++static Sha1Digest
++D3D12ShaderTag(const D3D12ShaderKey &key, const void *bytes, size_t size) {
++  Sha1HashState hash;
++  return hash.update(key).update(bytes, size).final();
++}
++
++static WMT::Reference<WMT::DispatchData>
++ReadD3D12Shader(ShaderCache &cache, const D3D12ShaderKey &key) {
++  WMT::Reference<WMT::DispatchData> row;
++  {
++    auto reader = cache.getReader();
++    if (reader)
++      row = reader->get(key);
++  }
++  if (!row)
++    return {};
++
++  const void *bytes = nullptr;
++  size_t size = 0;
++  auto data = reinterpret_cast<dispatch_data_t>(row.handle);
++  WMT::Reference<WMT::DispatchData> mapped(reinterpret_cast<obj_handle_t>(dispatch_data_create_map(data, &bytes, &size)));
++  if (!mapped || !bytes || size <= sizeof(Sha1Digest))
++    return {};
++  size -= sizeof(Sha1Digest);
++  auto tag = D3D12ShaderTag(key, bytes, size);
++  if (std::memcmp(static_cast<const uint8_t *>(bytes) + size, &tag, sizeof(tag)))
++    return {};
++  return WMT::Reference<WMT::DispatchData>(reinterpret_cast<obj_handle_t>(dispatch_data_create_subrange(data, 0, size)));
++}
++
++WMT::Reference<WMT::Function>
++LoadD3D12Shader(WMT::Device metal, const D3D12_SHADER_BYTECODE &code, sm50_shader_t shader,
++                SM50_SHADER_COMPILATION_ARGUMENT_DATA *args, const char *entry) {
++  D3D12ShaderKey key;
++  auto *cache = D3D12ShaderCache(code, args, entry, key);
++  auto load = [&](WMT::DispatchData data) -> WMT::Reference<WMT::Function> {
++    WMT::Reference<WMT::Error> error;
++    auto library = metal.newLibrary(data, error);
++    if (!library || error)
++      return {};
++    return library.newFunction(entry);
++  };
++
++  if (cache) {
++    if (auto data = ReadD3D12Shader(*cache, key)) {
++      if (auto function = load(data))
++        return function;
++    }
++  }
++
++  SM50ShaderBitcode bitcode;
++  SM50Error error;
++  if (SM50Compile(shader, args, entry, &bitcode, &error)) {
++    ERR("Failed to compile ", entry, ": ", SM50GetErrorMessageString(error));
++    return {};
++  }
++  SM50_COMPILED_BITCODE compiled;
++  SM50GetCompiledBitcode(bitcode, &compiled);
++  auto data = WMT::MakeDispatchData(compiled.Data, compiled.Size);
++  auto function = load(data);
++  if (!function) {
++    ERR("Failed to load translated function ", entry);
++    return {};
++  }
++  if (cache && compiled.Size <= SIZE_MAX - sizeof(Sha1Digest)) {
++    // Give the existing writer one contiguous, owned value. No flattening,
++    // Metal calls or hashing inside its critical section.
++    auto bytes = static_cast<uint8_t *>(std::malloc(compiled.Size + sizeof(Sha1Digest)));
++    if (bytes) {
++      auto tag = D3D12ShaderTag(key, compiled.Data, compiled.Size);
++      std::memcpy(bytes, compiled.Data, compiled.Size);
++      std::memcpy(bytes + compiled.Size, &tag, sizeof(tag));
++      WMT::Reference<WMT::DispatchData> row(reinterpret_cast<obj_handle_t>(
++          dispatch_data_create(bytes, compiled.Size + sizeof(tag), nullptr, DISPATCH_DATA_DESTRUCTOR_FREE)));
++      auto writer = cache->getWriter();
++      if (writer && row)
++        writer->set(key, row);
++    }
++  }
++  return function;
++}
++
+ class MTLD3D12GraphicsPipelineStateImpl : public MTLD3D12Pageable<MTLD3D12GraphicsPipelineState> {
+ protected:
+   MTL_SHADER_REFLECTION ref_vs;
+@@ -492,7 +651,6 @@
+     HRESULT hr;
+
+     SM50Shader shader_vs, shader_ps;
+-    SM50Error sm50_err;
+     auto metal = device_->GetMTLDevice();
+     WMT::Reference<WMT::Error> err;
+     WMT::Reference<WMT::Function> vs_func, ps_func;
+@@ -537,20 +695,11 @@
+       }
+       rootsig.next = &data_ia_layout;
+
+-      SM50ShaderBitcode vs_bitcode;
+-
+-      if (SM50Compile(
+-              shader_vs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, "vs_main", &vs_bitcode, &sm50_err
+-          )) {
+-        ERR("Failed to compile vs shader: ", SM50GetErrorMessageString(sm50_err));
++      vs_func = LoadD3D12Shader(
++          metal, pDesc->VS, shader_vs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, "vs_main"
++      );
++      if (!vs_func)
+         return E_FAIL;
+-      }
+-
+-      SM50_COMPILED_BITCODE vs_bitcode_compiled;
+-      SM50GetCompiledBitcode(vs_bitcode, &vs_bitcode_compiled);
+-      auto vs_data = WMT::MakeDispatchData(vs_bitcode_compiled.Data, vs_bitcode_compiled.Size);
+-      auto vs_lib = metal.newLibrary(vs_data, err);
+-      vs_func = vs_lib.newFunction("vs_main");
+     } else {
+       ERR("no vertex shader");
+       return E_INVALIDARG;
+@@ -600,18 +749,11 @@
+       }
+       rootsig.next = &data_ps;
+
+-      SM50ShaderBitcode ps_bitcode;
+-      if (SM50Compile(
+-              shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, ps_name.c_str(), &ps_bitcode, &sm50_err
+-          )) {
+-        ERR("Failed to compile ps shader: ", SM50GetErrorMessageString(sm50_err));
++      ps_func = LoadD3D12Shader(
++          metal, pDesc->PS, shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, ps_name.c_str()
++      );
++      if (!ps_func)
+         return E_FAIL;
+-      }
+-      SM50_COMPILED_BITCODE ps_bitcode_compiled;
+-      SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
+-      auto ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
+-      auto ps_lib = metal.newLibrary(ps_data, err);
+-      ps_func = ps_lib.newFunction(ps_name.c_str());
+     }
+
+     // PSO

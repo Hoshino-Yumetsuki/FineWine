@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Opt-in, headless Metal check of a locally built dxmt-native. No Wine, prefix or WSD.
 
-python3 -IB tests/dxmt/run-fex-shader-activity.py OUT/dxmt-native [--d3d12]
+python3 -IB tests/dxmt/run-fex-shader-activity.py OUT/dxmt-native [--d3d12 [--benchmark-against PRE_0008_IMAGE]]
 """
 import argparse
 import os
@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import runpy
 import sqlite3
+import statistics
 import struct
 import subprocess
 import tempfile
@@ -56,6 +57,7 @@ def compile_probe(work, image, d3d12):
                     *(f'-I{src / p}' for p in includes), '-I.', f'-I{HERE.parent / "runtime"}',
                     HERE / 'fex-shader-activity.cpp', 'host.o', '-framework', 'Foundation', '-framework', 'Metal',
                     '-o', 'probe'], cwd=work, check=True)
+    return exports
 
 
 def check(work, image, mode, name, expected, tune=None, **options):
@@ -68,22 +70,117 @@ def check(work, image, mode, name, expected, tune=None, **options):
     if tune is not None:
         env['FW_DXMT_MAX_CONCURRENT_COMPILATION'] = tune
     env.update(options)
-    subprocess.run([work / 'probe', image, mode], cwd=work, env=env, timeout=45, check=True)
+    output = subprocess.check_output([work / 'probe', image, mode], cwd=work, env=env, timeout=45, text=True)
     counts = COUNTERS.unpack(record.read_bytes())
-    print(name, counts[2:], flush=True)
+    print(name, counts[2:], output.strip().replace('\n', ' '), flush=True)
     if counts != (1, COUNTERS.size, *expected):
         raise RuntimeError(f'{name}: expected {expected}, got {counts}')
+    if mode.startswith('12'):
+        return float(re.search(r'pipeline-us=([0-9.]+)', output).group(1))
+
+
+def check12(work, image):
+    # Every call is a fresh process. A translated function is not a cached PSO.
+    def run(mode, name, n, **options):
+        check(work, image, mode, name, (n, n, 2, 2, 0), **options)
+
+    run('12', 'dxil', 3, tune='1')
+    run('12', 'repeat-dxil', 0, tune='0')
+    run('12', 'disabled', 3, DXMT_SHADER_CACHE='0')
+    disabled = work / 'disabled-cache'
+    run('12', 'disabled-cold', 3, DXMT_SHADER_CACHE='0', DXMT_SHADER_CACHE_PATH=str(disabled))
+    if any(disabled.glob('shaders_*.db')):
+        raise RuntimeError('disabled D3D12 cache opened a shader database')
+    run('12', 'other-directory', 3, DXMT_SHADER_CACHE_PATH=str(work / 'other-cache'))
+    run('12', 'other-directory-warm', 0, DXMT_SHADER_CACHE_PATH=str(work / 'other-cache'))
+    # Same CS and VS entry names, different bytecode or resolved inputs. The
+    # first layout uses POSITION at offset 0, the second at 16 (off screen).
+    for variant in ('root', 'cs', 'shader', 'mask', 'format', 'layout', 'layout-offset'):
+        mode = '12-' + variant
+        run(mode, mode, 3 if variant == 'root' else 1)
+        run(mode, mode + '-warm', 0)
+    run('12', 'original', 0)
+
+    # Deliberately swap in a valid CS for a different root. Checking only the
+    # generic name cs_main would silently use the wrong binding offsets.
+    db = sqlite3.connect(work / 'cache/shaders_310.db')
+    try:
+        rows = db.execute('SELECT key, value FROM cache_3202 ORDER BY rowid').fetchall()
+        if len(rows) != 12 or not all(len(k) == 24 and k[:4] == b'D12\1' for k, _ in rows):
+            raise RuntimeError('unexpected native D3D12 cache keys')
+        first, second, _ = [(k, v) for k, v in rows if b'cs_main' in v]
+        if first[1][:-20] == second[1][:-20]:
+            raise RuntimeError('swapping root slots did not change the compute shader')
+        db.execute('UPDATE cache_3202 SET value = ? WHERE key = ?', (second[1], first[0]))
+        db.commit()
+    finally:
+        db.close()
+    run('12', 'rejected-cs', 1)
+    run('12', 'repaired-cs', 0)
+    db = sqlite3.connect(work / 'cache/shaders_310.db')
+    try:
+        db.execute('UPDATE cache_3202 SET value = ? WHERE key = ?', (b'truncated', first[0]))
+        db.commit()
+    finally:
+        db.close()
+    run('12', 'truncated-cs', 1)
+    run('12', 'restored-cs', 0)
+    # DXMT's Metal 3.1 D3D11 cache uses the same SQLite table, but 40-byte keys.
+    check(work, image, '11', 'same-table-11', (1, 1, 2, 2, 1), DXMT_CONFIG='dxmt.shaderMetalVersion=310')
+    check(work, image, '11', 'same-table-11-warm', (0, 0, 2, 2, 1), DXMT_CONFIG='dxmt.shaderMetalVersion=310')
+    run('12', 'same-table-12', 0)
+    db = sqlite3.connect(work / 'cache/shaders_310.db')
+    try:
+        sizes = dict(db.execute('SELECT length(key),count(*) FROM cache_3202 GROUP BY length(key)'))
+        if sizes != {24: 12, 40: 1}:
+            raise RuntimeError(f'D3D11/12 namespace mismatch: {sizes}')
+    finally:
+        db.close()
+
+
+def benchmark(work, original, image):
+    # Alternate ordering. Each pair starts with a new, private Metal + DXMT
+    # cache directory, then reopens it from another process. No global purge.
+    timings = {}
+    builds = [('0007', original), ('0008', image)]
+    for i in range(24):
+        for label, binary in (builds if i % 2 == 0 else reversed(builds)):
+            cache = work / f'cache-{label}-{i}'
+            for phase in ('cold', 'warm', 'warm-batch'):
+                mode, pairs = ('12-batch', 32) if phase == 'warm-batch' else ('12', 1)
+                n = 0 if label == '0008' and phase != 'cold' else 3 * pairs
+                elapsed = check(work, binary, mode, f'{label}-{phase}-{i}', (n, n, 2 * pairs, 2 * pairs, 0),
+                                '1', DXMT_SHADER_CACHE_PATH=str(cache))
+                timings.setdefault((label, phase), []).append(elapsed)
+        # Upgrade a directory that has only the previous build's Metal cache.
+        elapsed = check(work, image, '12', f'0008-upgrade-{i}', (3, 3, 2, 2, 0), '1',
+                        DXMT_SHADER_CACHE_PATH=str(work / f'cache-0007-{i}'))
+        timings.setdefault(('0008', 'upgrade'), []).append(elapsed)
+    # Cold batches start independently; the first pair populates the DB and
+    # the remaining 31 must reuse exactly those three translations.
+    for i in range(24):
+        for label, binary in (builds if i % 2 == 0 else reversed(builds)):
+            n = 3 if label == '0008' else 96
+            elapsed = check(work, binary, '12-batch', f'{label}-cold-batch-{i}', (n, n, 64, 64, 0), '1',
+                            DXMT_SHADER_CACHE_PATH=str(work / f'{label}-cache-{i}'))
+            timings.setdefault((label, 'cold-batch'), []).append(elapsed)
+    for (label, phase), values in timings.items():
+        print(f'{label} {phase} n={len(values)} median={statistics.median(values):.1f} us '
+              f'range={min(values):.1f}..{max(values):.1f} us')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path)
     parser.add_argument('--d3d12', action='store_true')
+    parser.add_argument('--benchmark-against', type=Path, help='compare to a local 0007 D3D12 image')
     args = parser.parse_args()
+    if args.benchmark_against and not args.d3d12:
+        parser.error('--benchmark-against requires --d3d12')
     image = args.image.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix='dxmt-shaders-') as tmp:
         work = Path(tmp).resolve()
-        compile_probe(work, image, args.d3d12)
+        exports = compile_probe(work, image, args.d3d12)
         check(work, image, '11', 'cold', (1, 1, 2, 2, 1), '1')
         check(work, image, '11', 'warm', (0, 0, 2, 2, 1))
         check(work, image, '11', 'bypass', (1, 1, 2, 2, 1), '10', DXMT_SHADER_CACHE='0')
@@ -104,8 +201,11 @@ def main():
         check(work, image, 'draw', 'draw-cold', (2, 2, 2, 2, 1), '1')
         check(work, image, 'draw', 'draw-warm', (0, 0, 2, 2, 1))
         if args.d3d12:
-            check(work, image, '12', 'dxil', (3, 3, 2, 2, 0), '1')
-            check(work, image, '12', 'repeat-dxil', (3, 3, 2, 2, 0), '0')
+            check12(work, image)
+            if args.benchmark_against:
+                original = args.benchmark_against.resolve(strict=True)
+                DXMT['verify'](original, exports)
+                benchmark(work, original, image)
 
 
 if __name__ == '__main__':

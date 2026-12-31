@@ -9,6 +9,8 @@
 #include <d3d11.h>
 #include "dxbc.h"
 #ifdef TEST_D3D12
+#include <chrono>
+#include <string_view>
 #include <d3d12.h>
 #include "dxil-shaders.h"
 #endif
@@ -121,7 +123,146 @@ static void draw11(ID3D11Device *device, ID3D11DeviceContext *ctx) {
 }
 
 #ifdef TEST_D3D12
-static void pipelines12(void *image, IMTLDXGIAdapter *adapter) {
+static ID3D12Resource *buffer12(ID3D12Device *device, D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state) {
+    D3D12_HEAP_PROPERTIES heap{type};
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = 2048;
+    desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (type == D3D12_HEAP_TYPE_DEFAULT) desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ID3D12Resource *buffer = nullptr;
+    CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr, IID_PPV_ARGS(&buffer)));
+    return buffer;
+}
+
+// Dispatch the DXIL or DXBC kernel and render a 4x4 target. Distinct b0/b1
+// values expose stale root offsets even when the library loads successfully.
+static void readback12(ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12RootSignature *root,
+                       ID3D12PipelineState *compute, ID3D12PipelineState *graphics, DXGI_FORMAT format,
+                       std::string_view mode) {
+    ID3D12CommandAllocator *allocator = nullptr;
+    ID3D12GraphicsCommandList *list = nullptr;
+    CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)));
+    CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, nullptr, IID_PPV_ARGS(&list)));
+    auto *upload = buffer12(device, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    auto *output = buffer12(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto *readback = buffer12(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    void *mapped = nullptr;
+    D3D12_RANGE empty{};
+    CHECK(upload->Map(0, &empty, &mapped));
+    auto *words = static_cast<UINT *>(mapped);
+    memset(words, 0, 2048);
+    for (UINT i = 0; i < 64; ++i) {
+        words[i] = i;
+        words[64 + i] = i + 5;
+    }
+    words[128] = 3;  // dxil_ps_root_constant index; as float, effectively zero for ps_root_color
+    words[130] = words[131] = 0x3f800000;
+    words[192] = 5;
+    const float vertices[3][12] = {{-1, -1, 0, 1, 2, 2, 0, 1}, {-1, 3, 0, 1, 2, 2, 0, 1}, {3, -1, 0, 1, 2, 2, 0, 1}};
+    memcpy(words + 256, vertices, sizeof(vertices));
+    upload->Unmap(0, nullptr);
+    const auto base = upload->GetGPUVirtualAddress();
+
+    ID3D12DescriptorHeap *cbv = nullptr, *rtvs = nullptr;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    CHECK(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&cbv)));
+    D3D12_CONSTANT_BUFFER_VIEW_DESC view{base, 256};
+    device->CreateConstantBufferView(&view, cbv->GetCPUDescriptorHandleForHeapStart());
+    hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
+    CHECK(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvs)));
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC tex{};
+    tex.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    tex.Width = tex.Height = 4;
+    tex.DepthOrArraySize = tex.MipLevels = tex.SampleDesc.Count = 1;
+    tex.Format = format;
+    tex.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    ID3D12Resource *target = nullptr;
+    CHECK(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &tex, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                                          nullptr, IID_PPV_ARGS(&target)));
+    auto rtv = rtvs->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(target, nullptr, rtv);
+    if (mode == "12-cs") {
+        // cs_or_add atomically adds to the first word instead of overwriting it.
+        D3D12_RESOURCE_BARRIER transition{};
+        transition.Transition = {output, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST};
+        list->ResourceBarrier(1, &transition);
+        list->CopyBufferRegion(output, 0, upload, 1536, 64);
+        std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+        list->ResourceBarrier(1, &transition);
+    }
+    const UINT b0 = mode == "12-root" ? 3 : 1, b1 = 4 - b0;
+    list->SetDescriptorHeaps(1, &cbv);
+    list->SetComputeRootSignature(root);
+    list->SetPipelineState(compute);
+    list->SetComputeRootUnorderedAccessView(0, output->GetGPUVirtualAddress());
+    list->SetComputeRootConstantBufferView(b0, base);
+    list->SetComputeRootConstantBufferView(b1, base + 256);
+    list->SetComputeRootDescriptorTable(2, cbv->GetGPUDescriptorHandleForHeapStart());
+    list->Dispatch(1, 1, 1);
+
+    const float red[] = {1, 0, 0, 1};
+    D3D12_VIEWPORT vp{0, 0, 4, 4, 0, 1};
+    D3D12_RECT scissor{0, 0, 4, 4};
+    list->ClearRenderTargetView(rtv, red, 0, nullptr);
+    list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    list->SetGraphicsRootSignature(root);
+    list->SetPipelineState(graphics);
+    list->SetGraphicsRootConstantBufferView(b0, base + 512);
+    list->SetGraphicsRootConstantBufferView(b1, base + 768);
+    list->SetGraphicsRootDescriptorTable(2, cbv->GetGPUDescriptorHandleForHeapStart());
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    D3D12_VERTEX_BUFFER_VIEW vb{base + 1024, sizeof(vertices), sizeof(vertices[0])};
+    if (mode.starts_with("12-layout")) list->IASetVertexBuffers(0, 1, &vb);
+    list->RSSetViewports(1, &vp);
+    list->RSSetScissorRects(1, &scissor);
+    list->DrawInstanced(3, 1, 0, 0);
+
+    D3D12_RESOURCE_BARRIER barriers[2]{};
+    barriers[0].Transition = {target, 0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    barriers[1].Transition = {output, 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    list->ResourceBarrier(2, barriers);
+    list->CopyBufferRegion(readback, 0, output, 0, 64);
+    D3D12_TEXTURE_COPY_LOCATION dst{readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    dst.PlacedFootprint = {512, {format, 4, 4, 1, 256}};
+    D3D12_TEXTURE_COPY_LOCATION src{target, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    CHECK(list->Close());
+    ID3D12CommandList *lists[] = {list};
+    ID3D12Fence *fence = nullptr;
+    CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+    queue->ExecuteCommandLists(1, lists);
+    CHECK(queue->Signal(fence, 1));
+    CHECK(fence->SetEventOnCompletion(1, nullptr));
+    CHECK(device->GetDeviceRemovedReason());
+
+    CHECK(readback->Map(0, nullptr, &mapped));
+    words = static_cast<UINT *>(mapped);
+    for (UINT i = 0; i < 16; ++i) {
+        UINT lo = 16 * (i / 2) + 2 * (i % 2);
+        UINT expected = mode == "12-cs" ? (i == 0 ? 3u : 0u) : 0x0c080400u + lo * 0x01010101u;
+        assert(words[i] == expected);
+    }
+    UINT pixel = format == DXGI_FORMAT_B8G8R8A8_UNORM ? 0xff00ffbfu : 0xffbfff00u;
+    if (mode == "12-shader") pixel = 0xffff0000u;
+    if (mode == "12-mask" || mode == "12-layout-offset") pixel = 0xff0000ffu;
+    for (UINT y = 0; y < 4; ++y)
+        for (UINT x = 0; x < 4; ++x) {
+            UINT actual = words[128 + 64 * y + x];
+            if (actual != pixel) {
+                fprintf(stderr, "%s pixel (%u,%u): %#x, expected %#x\n", mode.data(), x, y, actual, pixel);
+                exit(1);
+            }
+        }
+    printf("readback=16 words (%#x...) + 16 pixels (%#x)\n", words[0], pixel);
+    readback->Unmap(0, &empty);
+    fence->Release(); list->Release(); allocator->Release(); rtvs->Release(); cbv->Release();
+    target->Release(); upload->Release(); output->Release(); readback->Release();
+}
+
+static void pipelines12(void *image, IMTLDXGIAdapter *adapter, std::string_view mode) {
     ID3D12Device *device = nullptr;
     auto create = symbol<decltype(&D3D12CreateDevice)>(image, "D3D12CreateDevice");
     CHECK(create(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
@@ -130,15 +271,17 @@ static void pipelines12(void *image, IMTLDXGIAdapter *adapter) {
     ID3D12CommandQueue *queue = nullptr;
     D3D12_COMMAND_QUEUE_DESC queueDesc{};
     CHECK(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue)));
-    queue->Release();
     auto serialize = symbol<decltype(&D3D12SerializeRootSignature)>(image, "D3D12SerializeRootSignature");
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 1, 0, 1, 0};
-    D3D12_ROOT_PARAMETER params[3]{};
+    D3D12_ROOT_PARAMETER params[4]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     params[2].DescriptorTable = {1, &range};
-    D3D12_ROOT_SIGNATURE_DESC desc{3, params};
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    params[3].Descriptor.ShaderRegister = 1;
+    if (mode == "12-root") std::swap(params[1], params[3]);
+    D3D12_ROOT_SIGNATURE_DESC desc{4, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
     ID3DBlob *blob = nullptr;
     CHECK(serialize(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, nullptr));
     ID3D12RootSignature *root = nullptr;
@@ -148,24 +291,47 @@ static void pipelines12(void *image, IMTLDXGIAdapter *adapter) {
     D3D12_COMPUTE_PIPELINE_STATE_DESC cs{};
     cs.pRootSignature = root;
     cs.CS = {dxil_cs_int64, sizeof(dxil_cs_int64)};
-    ID3D12PipelineState *pipeline = nullptr;
-    CHECK(device->CreateComputePipelineState(&cs, IID_PPV_ARGS(&pipeline)));
-    pipeline->Release();
+    if (mode == "12-cs") cs.CS = {cs_or_add, sizeof(cs_or_add)};
+    ID3D12PipelineState *compute = nullptr, *graphics = nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC gfx{};
     gfx.pRootSignature = root;
     gfx.VS = {dxil_vs_fullscreen, sizeof(dxil_vs_fullscreen)};
     gfx.PS = {dxil_ps_root_constant, sizeof(dxil_ps_root_constant)};
+    if (mode == "12-shader") gfx.PS = {ps_root_color, sizeof(ps_root_color)};
+    const D3D12_INPUT_ELEMENT_DESC layout[] = {
+        {"SV_POSITION", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, mode == "12-layout-offset" ? 16u : 0u},
+        {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 32},
+    };
+    if (mode.starts_with("12-layout")) {
+        gfx.VS = {vs_passthrough, sizeof(vs_passthrough)};
+        gfx.InputLayout = {layout, 2};
+    }
     gfx.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-    gfx.SampleMask = ~0u;
+    gfx.SampleMask = mode == "12-mask" ? 0 : ~0u;
     gfx.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     gfx.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     gfx.RasterizerState.DepthClipEnable = TRUE;
     gfx.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     gfx.NumRenderTargets = 1;
-    gfx.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    gfx.RTVFormats[0] = mode == "12-format" ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
     gfx.SampleDesc.Count = 1;
-    CHECK(device->CreateGraphicsPipelineState(&gfx, IID_PPV_ARGS(&pipeline)));
-    pipeline->Release(); root->Release(); device->Release();
+    // Also time repeated creation with the same translation inputs. The
+    // timer excludes validation readback, startup, device and root creation.
+    const unsigned pairs = mode == "12-batch" ? 32 : 1;
+    using namespace std::chrono;
+    auto start = steady_clock::now();
+    for (unsigned i = 0; i < pairs; ++i) {
+        if (i) {
+            compute->Release(); graphics->Release();
+            compute = nullptr; graphics = nullptr;
+        }
+        CHECK(device->CreateComputePipelineState(&cs, IID_PPV_ARGS(&compute)));
+        CHECK(device->CreateGraphicsPipelineState(&gfx, IID_PPV_ARGS(&graphics)));
+    }
+    auto elapsed = duration<double, std::micro>(steady_clock::now() - start);
+    printf("pairs=%u pipeline-us=%.3f\n", pairs, elapsed.count());
+    readback12(device, queue, root, compute, graphics, gfx.RTVFormats[0], mode);
+    graphics->Release(); compute->Release(); root->Release(); queue->Release(); device->Release();
 }
 #endif
 
@@ -190,7 +356,7 @@ extern "C" int probe(const char *library, const char *mode) {
         ctx->Release(); device->Release();
     }
 #ifdef TEST_D3D12
-    else if (!strcmp(mode, "12")) pipelines12(image, metal);
+    else if (std::string_view(mode).starts_with("12")) pipelines12(image, metal, mode);
 #endif
     else return 2;
     metal->Release(); adapter->Release(); factory->Release();
