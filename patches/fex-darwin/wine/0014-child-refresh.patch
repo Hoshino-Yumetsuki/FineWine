@@ -1,0 +1,145 @@
+wineobelisk: resolve the current child surface before presenting.
+
+A foreign ancestor can move, hide or change parents without notifying
+this driver's process. Wine 12 has no driver-visible serial for the
+hierarchy or the root's export properties. Resolve both on child frames
+only. Keep the last successful route for layout and teardown, not as
+a substitute for the next frame's destination. On a change of generation
+detach the old plane before presenting to the new one.
+
+Exercise the driver with tests/runtime/fex-x64-child-refresh.py.
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -560,58 +560,87 @@
+  * already tracks the offset of that root's client within its native frame. */
+ static BOOL describe_child( HWND hwnd, struct fw_child *child )
+ {
+-    HWND root = NtUserGetAncestor( hwnd, GA_ROOT );
++    HWND root;
++    ULONG_PTR slot;
+     DWORD pid = 0;
+     RECT rect;
+ 
+-    if (!root || root == hwnd || !NtUserGetWindowThread( hwnd, &pid ) || pid != GetCurrentProcessId() ||
+-        !(NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_CHILD)) return FALSE;
++    if (!NtUserGetWindowThread( hwnd, &pid ) || pid != GetCurrentProcessId() ||
++        !(NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_CHILD) ||
++        !(root = NtUserGetAncestor( hwnd, GA_ROOT )) || root == hwnd) return FALSE;
+     child->target.cookie = (ULONG_PTR)NtUserGetProp( root, surface_propW );
+-    child->target.slot = HandleToULong( NtUserGetProp( root, obelisk_window_propW ) );
++    if (!child->target.cookie) return FALSE;
++    slot = (ULONG_PTR)NtUserGetProp( root, obelisk_window_propW );
++    if (!slot || slot > WSD_MAX_WINDOWS || !NtUserGetClientRect( hwnd, &rect, 0 )) return FALSE;
++    child->target.slot = slot;
+     child->target.root = HandleToULong( root );
+-    if (!child->target.cookie || !child->target.slot || !NtUserGetClientRect( hwnd, &rect, 0 )) return FALSE;
+-    NtUserMapWindowPoints( hwnd, root, (POINT *)&rect, 2, 0 );
++    /* A zero offset is not an error. */
++    RtlSetLastWin32Error( 0 );
++    if (!NtUserMapWindowPoints( hwnd, root, (POINT *)&rect, 2, 0 ) && RtlGetLastWin32Error()) return FALSE;
+     child->region.present.window_id = HandleToULong( hwnd );
+     child->region.x = rect.left;
+     child->region.y = rect.top;
+     child->region.width = max( rect.right - rect.left, 1 );
+     child->region.height = max( rect.bottom - rect.top, 1 );
+     child->visible = !IsRectEmpty( &rect ) && NtUserIsWindowVisible( hwnd );
+-    return TRUE;
++    /* Don't send coordinates to a root we left during the queries. */
++    return NtUserGetAncestor( hwnd, GA_ROOT ) == root;
+ }
+ 
+-static void detach_child( struct fw_child *child )
++static BOOL detach_child( struct fw_child *child )
+ {
++    BOOL ret;
++    child->region.present = (struct wsd_present){ .window_id = child->region.present.window_id };
+     child->op = FW_CHILD_DETACH;
+-    wsd_send( FW_WSD_CHILD, child, sizeof(*child), NULL, 0, -1 );
++    ret = wsd_send( FW_WSD_CHILD, child, sizeof(*child), NULL, 0, -1 );
+     memset( child, 0, sizeof(*child) );
++    return ret;
++}
++
++/* WindowPosChanged runs in the window owner's process. Neither a foreign
++ * ancestor nor a replacement export on the same HWND updates our table. */
++static BOOL send_child( HWND hwnd, struct fw_child *child, const struct wsd_present *present )
++{
++    struct fw_child msg = {0};
++    DWORD error = RtlGetLastWin32Error();
++    BOOL valid = describe_child( hwnd, &msg );
++
++    RtlSetLastWin32Error( error );
++    if (child->region.present.window_id &&
++        (!valid || memcmp( &msg.target, &child->target, sizeof(msg.target) )))
++    {
++        /* LAYOUT cannot attach a plane to a new target. */
++        if (!detach_child( child ) || !present) return FALSE;
++    }
++    if (!valid) return FALSE;
++    msg.op = present ? FW_CHILD_PRESENT : FW_CHILD_LAYOUT;
++    if (present) msg.region.present = *present;
++    if (!wsd_send( FW_WSD_CHILD, &msg, sizeof(msg), NULL, 0, -1 )) return FALSE;
++    *child = msg;
++    return TRUE;
+ }
+ 
+ /* Follow Win32 position changes even if the app has stopped submitting. */
+ static void update_children( HWND hwnd, BOOL destroy )
+ {
+     UINT i;
+     pthread_mutex_lock( &child_lock );
+     for (i = 0; i < ARRAY_SIZE(children); ++i)
+     {
+-        struct fw_child *child = &children[i], next = {0};
++        struct fw_child *child = &children[i];
+         HWND window = ULongToHandle( child->region.present.window_id );
+-        if (!window || (window != hwnd && !NtUserIsChild( hwnd, window ))) continue;
+-        if (destroy || !describe_child( window, &next ) || next.target.cookie != child->target.cookie)
+-            detach_child( child );
+-        else
+-        {
+-            next.op = FW_CHILD_LAYOUT;
+-            *child = next;
+-            wsd_send( FW_WSD_CHILD, child, sizeof(*child), NULL, 0, -1 );
+-        }
++        if (!window) continue;
++        if (window != hwnd && !(destroy && child->target.root == HandleToULong( hwnd )) &&
++            !NtUserIsChild( hwnd, window )) continue;
++        if (destroy) detach_child( child );
++        else send_child( window, child, NULL );
+     }
+     pthread_mutex_unlock( &child_lock );
+ }
+ 
+ static BOOL present_child( const struct wsd_present_region *region )
+ {
+-    struct fw_child *child = NULL, msg;
++    struct fw_child *child = NULL;
+     BOOL ret = FALSE;
+     UINT i, id = region->present.window_id;
+ 
+@@ -623,17 +652,10 @@
+         if (!current && !child) child = &children[i];
+     }
+     if (!child) goto done;
+     if (!region->width || !region->height)
+-    {
+-        if (child->region.present.window_id) detach_child( child );
+-        ret = TRUE;
+-        goto done;
+-    }
+-    if (!child->region.present.window_id && !describe_child( ULongToHandle( id ), child )) goto done;
+-    msg = *child;
+-    msg.op = FW_CHILD_PRESENT;
+-    msg.region.present = region->present;
+-    ret = wsd_send( FW_WSD_CHILD, &msg, sizeof(msg), NULL, 0, -1 );
++        ret = !child->region.present.window_id || detach_child( child );
++    else
++        ret = send_child( ULongToHandle( id ), child, &region->present );
+ done:
+     pthread_mutex_unlock( &child_lock );
+     return ret;
