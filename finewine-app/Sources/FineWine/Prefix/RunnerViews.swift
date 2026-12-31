@@ -3,13 +3,7 @@ import SwiftUI
 
 /// Runner features describe the whole prefix, not capabilities of the ARM Wine driver.
 enum RunnerSettings: Equatable, Sendable {
-    enum DisplayFeature: String, CaseIterable, Sendable {
-        case d3d12 = "fex.d3d12.v1"
-        case metalHUD = "fex.metal-hud.v1"
-        case roundedWindows = "fex.rounded-windows.v1"
-        case locale = "fex.locale.v1"
-        case fullScreenModes = "fex.fullscreen.v1"
-    }
+    typealias DisplayFeature = RunnerHello.FEXDisplayFeature
 
     case standard, unconfirmedFEX, fex, fexDisplay(Set<DisplayFeature>)
 
@@ -24,6 +18,12 @@ enum RunnerSettings: Equatable, Sendable {
     var showsLanguage: Bool { showsWineSettings || displayFeatures?.contains(.locale) == true }
     var showsMetalHUD: Bool { showsWineSettings || displayFeatures?.contains(.metalHUD) == true }
     var showsRoundedWindows: Bool { showsWineSettings || displayFeatures?.contains(.roundedWindows) == true }
+    var showsMetalFX: Bool { showsWineSettings || displayFeatures?.contains(.metalFX) == true }
+    /// The FEX shader contract includes DXMT's concurrent compilation control, not cache management.
+    var showsShaderOverlay: Bool { showsWineSettings || displayFeatures?.contains(.shaderOverlay) == true }
+    /// Either presentation feature in runner.py verifies the WSD and plan that carry icon style.
+    /// The older display and fullscreen contracts alone do not verify that plan.
+    var showsMacIcons: Bool { showsMetalFX || showsShaderOverlay }
 
     /// The FEX payload supplies DXMT, not a choice of Wine's vkd3d backends.
     var fexD3D12StatusKey: String? {
@@ -49,11 +49,10 @@ extension WineRuntime {
 
     var runnerSettings: RunnerSettings {
         guard isFEXCandidate else { return .standard }
-        guard manifest.runnerProtocol == RuntimeManifest.runnerProtocolVersion, let hello = runnerHello,
-              hello.protocol == manifest.runnerProtocol, hello.runner == id,
-              hello.has("fex.darwin.v1") else { return .unconfirmedFEX }
-        guard hello.has("fex.display.v1") else { return .fex }
-        return .fexDisplay(Set(RunnerSettings.DisplayFeature.allCases.filter { hello.has($0.rawValue) }))
+        guard manifest.runnerProtocol == RuntimeManifest.runnerProtocolVersion,
+              let hello = runnerHello, hello.isDarwinFEX else { return .unconfirmedFEX }
+        guard let features = hello.fexDisplayFeatures else { return .fex }
+        return .fexDisplay(features)
     }
 
     var isFEXDarwinRunner: Bool { runnerSettings.usesFEX }

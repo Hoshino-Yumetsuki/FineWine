@@ -125,6 +125,45 @@ final class RunnerPresentationTests: XCTestCase {
         }
     }
 
+    func testFEXShaderAndMetalFXControlsHaveIndependentDisplayContracts() throws {
+        let base = ["fex.darwin.v1", "fex.display.v1"]
+        let shader = "fex.shader-overlay.v1", fx = "fex.metalfx.v1"
+        for extra in [[], [shader], [fx], [shader, fx], [shader + "0", fx + "0"]] {
+            let runtime = try runtime(features: base + extra)
+            let mode = runtime.runnerSettings
+            let graphics = ConfigCategory.graphics
+            XCTAssertEqual(mode.showsMetalFX, extra.contains(fx))
+            XCTAssertEqual(mode.showsShaderOverlay, extra.contains(shader))
+            XCTAssertEqual(mode.showsMacIcons, extra.contains(fx) || extra.contains(shader))
+            XCTAssertFalse(mode.showsMetalHUD)
+            XCTAssertFalse(graphics.matches("Metal HUD", runner: mode))
+            XCTAssertTrue(runtime.capabilities.isEmpty)
+            for key in ["config.metalfx_upscale_title", "runner.fex.metalfx_desc"] {
+                XCTAssertEqual(graphics.matches(tr(key), runner: mode), extra.contains(fx), key)
+            }
+            for key in ["shaderoverlay.card", "runner.fex.shader_overlay_desc", "shaderoverlay.show",
+                        "config.tune_compile_title", "runner.fex.tune_compile_desc"] {
+                XCTAssertEqual(graphics.matches(tr(key), runner: mode), extra.contains(shader), key)
+            }
+            for key in ["config.metalfx_upscale_desc", "config.tune_compile_desc", "config.dlss_metalfx_title",
+                        "config.skip_unreal_setup_title", "config.pipeline_archive_title", "shadercache.card"] {
+                XCTAssertFalse(graphics.matches(tr(key), runner: mode), key)
+            }
+            var settings = PrefixSettings()
+            settings.renderSizeEnabled = true
+            XCTAssertTrue(mode.allowsRenderSize(for: settings, supportsUpscaling: false))
+            XCTAssertEqual(mode.renderScale(for: settings), 75)
+        }
+        for incomplete in [[shader, fx], [base[0], shader, fx], [base[1], shader, fx]] {
+            let mode = try runtime(features: incomplete).runnerSettings
+            XCTAssertFalse(mode.showsMetalFX)
+            XCTAssertFalse(mode.showsShaderOverlay)
+            XCTAssertFalse(mode.showsMacIcons)
+        }
+        XCTAssertTrue(RunnerSettings.standard.showsShaderOverlay)
+        XCTAssertTrue(RunnerSettings.standard.showsMetalFX)
+    }
+
     func testLanguagePickerRequiresNegotiatedLocaleSupport() throws {
         let ready = try runtime(features: ["fex.darwin.v1", "fex.display.v1", "fex.locale.v1"]).runnerSettings
         XCTAssertTrue(ready.showsLanguage)
@@ -134,6 +173,22 @@ final class RunnerPresentationTests: XCTestCase {
             XCTAssertFalse(older.showsLanguage)
             XCTAssertFalse(ConfigCategory.general.matches(tr("config.nonunicode_label"), runner: older))
         }
+    }
+
+    func testFEXIconStyleDoesNotOfferNativeWineInterfaceControls() throws {
+        let ready = try runtime(features: ["fex.darwin.v1", "fex.display.v1", "fex.metalfx.v1"]).runnerSettings
+        XCTAssertTrue(ready.showsMacIcons)
+        XCTAssertTrue(ConfigCategory.appearance.matches(tr("config.mac_icons_title"), runner: ready))
+        XCTAssertTrue(ConfigCategory.appearance.matches(tr("runner.fex.mac_icons_desc"), runner: ready))
+        for key in ["config.mac_icons_desc", "config.mac_file_dialogs_title", "config.mac_menus_title",
+                    "config.mac_appearance_title", "config.native_troubleshooting_title"] {
+            XCTAssertFalse(ConfigCategory.appearance.matches(tr(key), runner: ready), key)
+        }
+        for older in [RunnerSettings.unconfirmedFEX, .fex, .fexDisplay([]), .fexDisplay([.fullScreenModes, .d3d12, .metalHUD])] {
+            XCTAssertFalse(older.showsMacIcons)
+            XCTAssertFalse(ConfigCategory.appearance.matches("", runner: older))
+        }
+        XCTAssertTrue(RunnerSettings.standard.showsMacIcons)
     }
 
     func testWholePrefixFEXDoesNotOfferWineOnlyControls() {

@@ -80,6 +80,12 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
             if runner.showsFullScreenModes { visible += ["config.fullscreen_label", "config.fullscreen_detail"] }
             if runner.showsRoundedWindows { visible += ["config.rounded_windows_title", "config.rounded_windows_desc"] }
             if runner.showsMetalHUD { visible += ["config.metal_hud_title", "runner.fex.metal_hud_desc"] }
+            if runner.showsMetalFX { visible += ["config.metalfx_upscale_title", "runner.fex.metalfx_desc"] }
+            if runner.showsShaderOverlay {
+                visible += ["config.tune_compile_title", "runner.fex.tune_compile_desc", "shaderoverlay.card",
+                            "runner.fex.shader_overlay_desc", "shaderoverlay.show",
+                            "shaderoverlay.detail", "shaderoverlay.compact", "shaderoverlay.detailed"]
+            }
             return visible
         case .performance:
             guard runner.usesFEX else { return nil }
@@ -90,7 +96,9 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
         case .diagnostics:
             guard runner.usesFEX else { return nil }
             return keys.filter { $0.hasPrefix("config.health_") } + ["config.debug_card", "config.debug_footnote", "config.debug_logging_title"]
-        case .appearance, .folders, .input: return nil
+        case .appearance:
+            return runner.showsMacIcons ? ["config.mac_icons_title", "runner.fex.mac_icons_desc"] : nil
+        case .folders, .input: return nil
         }
     }
 
@@ -398,15 +406,16 @@ struct ConfigurationTab: View {
             Text(fex ? l10n.tr("config.retina_desc") : retinaDescription())
         }
         Divider()
-        if runner.showsWineSettings {
+        if runner.showsMetalFX {
             Toggle(isOn: $draft.metalFXUpscaling) {
                 Text(l10n.tr("config.metalfx_upscale_title"))
-                Text(l10n.tr("config.metalfx_upscale_desc"))
+                Text(l10n.tr(fex ? "runner.fex.metalfx_desc" : "config.metalfx_upscale_desc"))
             }
-            .disabled(lacks(.upscaling))
-            if let cmp = retinaMetalFXIdleComparison(retinaMode: draft.retinaMode,
-                                                     metalFXUpscaling: draft.metalFXUpscaling,
-                                                     supportsUpscaling: !lacks(.upscaling)) {
+            .disabled(runner.showsWineSettings && lacks(.upscaling))
+            if runner.showsWineSettings,
+               let cmp = retinaMetalFXIdleComparison(retinaMode: draft.retinaMode,
+                                                      metalFXUpscaling: draft.metalFXUpscaling,
+                                                      supportsUpscaling: !lacks(.upscaling)) {
                 HStack(alignment: .center, spacing: 10) {
                     Image(systemName: "sparkles")
                         .foregroundStyle(.tint)
@@ -552,10 +561,16 @@ struct ConfigurationTab: View {
                     Text(l10n.tr("config.pipeline_archive_title"))
                     Text(l10n.tr("config.pipeline_archive_desc"))
                 }
+            }
+            if runner.showsShaderOverlay {
+                if fex { Divider() }
                 Toggle(isOn: $draft.tuneShaderCompilation) {
                     Text(l10n.tr("config.tune_compile_title"))
-                    Text(l10n.tr("config.tune_compile_desc", "\(HostMachine.performanceCores)"))
+                    Text(fex ? l10n.tr("runner.fex.tune_compile_desc")
+                             : l10n.tr("config.tune_compile_desc", "\(HostMachine.performanceCores)"))
                 }
+            }
+            if runner.showsWineSettings {
                 Toggle(isOn: $draft.skipUnrealShaderSetup) {
                     Text(l10n.tr("config.skip_unreal_setup_title"))
                     Text(l10n.tr("config.skip_unreal_setup_desc"))
@@ -641,11 +656,19 @@ struct ConfigurationTab: View {
             }
         }
 
+        if runner.showsShaderOverlay {
+            ShaderOverlayCard(showsScope: true, fex: fex)
+        }
         if runner.showsWineSettings {
-            ShaderOverlayCard(showsScope: true)
-
             ShaderCacheCard(prefix: prefix, settings: $draft, runtime: selectedRuntime)
                 .id(prefix.id)
+        }
+    }
+
+    private var macIconStyleToggle: some View {
+        Toggle(isOn: $draft.macStyleIcons) {
+            Text(l10n.tr("config.mac_icons_title"))
+            Text(l10n.tr(fex ? "runner.fex.mac_icons_desc" : "config.mac_icons_desc"))
         }
     }
 
@@ -715,14 +738,16 @@ struct ConfigurationTab: View {
             }
             }
 
-            if category == .appearance {
+            if category == .appearance && fex && runner.showsMacIcons {
+                Card(title: l10n.tr("config.appearance_card"), symbol: "paintbrush") {
+                    macIconStyleToggle
+                }
+            }
+
+            if category == .appearance && runner.showsWineSettings {
             Card(title: l10n.tr("config.appearance_card"), symbol: "paintbrush",
                  footnote: l10n.tr("config.appearance_footnote")) {
-                Toggle(isOn: $draft.macStyleIcons) {
-                    Text(l10n.tr("config.mac_icons_title"))
-                    Text(l10n.tr("config.mac_icons_desc"))
-                }
-                .disabled(lacks(.macIcons))
+                macIconStyleToggle.disabled(lacks(.macIcons))
                 Divider()
                 // Wine's own interface uses the Mac's components, always on by default (user
                 // decision 2026-12-07). These switches are only for a program that misbehaves

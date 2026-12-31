@@ -600,6 +600,10 @@
 "runner.fex.d3d12_dxmt" = "Available via DXMT (experimental)";
 "runner.fex.d3d12_unreported" = "Not reported by this runtime";
 "runner.fex.metal_hud_desc" = "Show the Metal HUD with frame rate and GPU statistics for the FEX window.";
+"runner.fex.metalfx_desc" = "Use MetalFX spatial upscaling only when a Direct3D frame is smaller than the window. You can also set a fixed render size.";
+"runner.fex.tune_compile_desc" = "Let DXMT compile Metal shaders in parallel on this Mac.";
+"runner.fex.shader_overlay_desc" = "Show shader compilation activity reported by DXMT in the FEX window. Changes apply immediately.";
+"runner.fex.mac_icons_desc" = "When a program provides an icon, show it on a rounded tile in the Dock.";
 "runner.pill" = "Runner";
 "runner.target_label" = "Virtual machine";
 "runner.target_none" = "Choose…";

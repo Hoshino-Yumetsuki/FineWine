@@ -600,6 +600,10 @@
 "runner.fex.d3d12_dxmt" = "Disponible mediante DXMT (experimental)";
 "runner.fex.d3d12_unreported" = "El entorno no indica si es compatible";
 "runner.fex.metal_hud_desc" = "Muestra el HUD de Metal con la tasa de fotogramas y las estadísticas de la GPU en la ventana de FEX.";
+"runner.fex.metalfx_desc" = "Usa el escalado espacial de MetalFX solo si la imagen de Direct3D es más pequeña que la ventana. También puedes fijar un tamaño de renderizado.";
+"runner.fex.tune_compile_desc" = "Permite que DXMT compile shaders de Metal en paralelo en esta Mac.";
+"runner.fex.shader_overlay_desc" = "Muestra en la ventana de FEX la actividad de compilación de shaders que indica DXMT. Los cambios se aplican al instante.";
+"runner.fex.mac_icons_desc" = "Si el programa proporciona un icono, lo muestra sobre un cuadrado con esquinas redondeadas en el Dock.";
 "runner.pill" = "Runner";
 "runner.target_label" = "Máquina virtual";
 "runner.target_none" = "Elegir…";

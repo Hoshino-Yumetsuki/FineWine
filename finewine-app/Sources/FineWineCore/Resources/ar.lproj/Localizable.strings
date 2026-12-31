@@ -1544,6 +1544,10 @@
 "runner.fex.d3d12_dxmt" = "متاح عبر DXMT (تجريبي)";
 "runner.fex.d3d12_unreported" = "لم تُعلن بيئة التشغيل عن دعمه";
 "runner.fex.metal_hud_desc" = "اعرض معدل الإطارات وإحصاءات وحدة معالجة الرسومات في لوحة Metal HUD في نافذة FEX.";
+"runner.fex.metalfx_desc" = "استخدم الترقية المكانية عبر MetalFX فقط عندما تكون صورة Direct3D أصغر من النافذة. يمكنك أيضًا تحديد حجم ثابت للرندر.";
+"runner.fex.tune_compile_desc" = "اسمح لـ DXMT بتجميع مظللات Metal بالتوازي على جهاز Mac هذا.";
+"runner.fex.shader_overlay_desc" = "اعرض نشاط تجميع المظللات الذي يبلّغ عنه DXMT في نافذة FEX. تسري التغييرات فورًا.";
+"runner.fex.mac_icons_desc" = "إذا وفّر البرنامج أيقونة، فاعرضها في Dock على مربع بزوايا مستديرة.";
 "runner.pill" = "مشغّل";
 "runner.programs_add" = "إضافة";
 "runner.programs_button" = "إضافة برامج من الآلة الافتراضية…";

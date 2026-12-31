@@ -66,18 +66,69 @@ final class DarwinFEXPlanTests: XCTestCase {
         }
     }
 
-    func testManualScaleDoesNotGrantMetalFXOrAlterNativeSettings() throws {
+    func testDisplayPreferencesUseBooleansWithoutEnvironmentOrIdentityOverrides() throws {
+        var settings = try JSONDecoder().decode(PrefixSettings.self, from: Data("{}".utf8))
+        let defaults = try DarwinFEXPlan(settings: settings, displayScale: 2)
+        XCTAssertTrue(defaults.metalFXUpscaling)
+        XCTAssertTrue(defaults.tuneShaderCompilation)
+        XCTAssertTrue(defaults.macStyleIcons)
+        settings.environment = ["FINEWINE_SHADER_OVERLAY", "FINEWINE_SHADER_NOTIFY", "FINEWINE_MAC_ICONS",
+                                "FINEWINE_PROGRAM_NAME", "FINEWINE_METALFX_AUTO", "DXMT_CONFIG"].map {
+            EnvironmentVariable(name: $0, value: "unwanted")
+        }
+        settings.skipUnrealShaderSetup = true
+        settings.metalPipelineArchive = false
+        for i in 0..<8 {
+            settings.metalFXUpscaling = i & 1 != 0
+            settings.tuneShaderCompilation = i & 2 != 0
+            settings.macStyleIcons = i & 4 != 0
+            let plan = try DarwinFEXPlan(settings: settings, displayScale: 2)
+            let data = try JSONEncoder().encode(plan)
+            let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(wire["metalFXUpscaling"] as? Bool, settings.metalFXUpscaling)
+            XCTAssertEqual(wire["tuneShaderCompilation"] as? Bool, settings.tuneShaderCompilation)
+            XCTAssertEqual(wire["macStyleIcons"] as? Bool, settings.macStyleIcons)
+            XCTAssertTrue(Set(wire.keys).isDisjoint(with: ["programName", "programIdentity", "environment", "metalPipelineArchive",
+                                                          "skipUnrealShaderSetup", "shaderOverlay", "shaderNotify"]))
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("unwanted"))
+            XCTAssertEqual(plan.fex, defaults.fex)
+            XCTAssertEqual(plan.registry, defaults.registry)
+            XCTAssertEqual(plan.renderPercent, 100)
+        }
+    }
+
+    func testFEXPresentationTextDescribesOnlyTheNativeGraphicsPath() throws {
+        for language in AppLanguage.allCases where language != .system {
+            let code = language.rawValue
+            let bundle = try XCTUnwrap(LanguageManager.bundle(for: code))
+            for key in ["metalfx", "tune_compile", "shader_overlay", "mac_icons"] {
+                let detail = bundle.localizedString(forKey: "runner.fex.\(key)_desc", value: "missing", table: nil)
+                XCTAssertNotEqual(detail, "missing", "\(code): \(key)")
+                for other in ["Unreal", "Engine.ini", "Vulkan", "KosmicKrisp", "%@"] {
+                    XCTAssertFalse(detail.contains(other), "\(code): \(detail)")
+                }
+                if key == "metalfx" { XCTAssertTrue(detail.contains("Direct3D") && detail.contains("MetalFX"), code) }
+                if key == "tune_compile" { XCTAssertTrue(detail.contains("Metal") && detail.contains("DXMT"), code) }
+            }
+        }
+    }
+
+    func testManualScaleIsIndependentOfMetalFXAndDoesNotAlterNativeSettings() throws {
         var settings = PrefixSettings()
         XCTAssertEqual(try DarwinFEXPlan(settings: settings, displayScale: 2).renderPercent, 100)
         settings.renderSizeEnabled = true
         XCTAssertTrue(settings.metalFXUpscaling)
         XCTAssertNil(settings.effectiveRenderScale)
-        for (input, expected) in [(25, 50), (75, 75), (100, 95)] {
-            settings.renderScale = input
-            let plan = try DarwinFEXPlan(settings: settings, displayScale: 2)
-            XCTAssertEqual(plan.renderPercent, expected)
-            XCTAssertEqual(plan.dpi, 192)
-            XCTAssertNil(settings.effectiveRenderScale)
+        for upscale in [true, false] {
+            settings.metalFXUpscaling = upscale
+            for (input, expected) in [(25, 50), (75, 75), (100, 95)] {
+                settings.renderScale = input
+                let plan = try DarwinFEXPlan(settings: settings, displayScale: 2)
+                XCTAssertEqual(plan.metalFXUpscaling, upscale)
+                XCTAssertEqual(plan.renderPercent, expected)
+                XCTAssertEqual(plan.dpi, 192)
+                XCTAssertEqual(settings.effectiveRenderScale, upscale ? nil : expected)
+            }
         }
         settings.automaticDPI = false
         settings.dpi = 481

@@ -1559,6 +1559,10 @@
 "runner.fex.d3d12_dxmt" = "可用（DXMT，實驗性）";
 "runner.fex.d3d12_unreported" = "此執行環境未聲明支援";
 "runner.fex.metal_hud_desc" = "在 FEX 視窗中顯示 Metal HUD，查看影格率和 GPU 統計資訊。";
+"runner.fex.metalfx_desc" = "僅在 Direct3D 畫面小於視窗時，才使用 MetalFX 空間升頻。可同時設定固定算繪尺寸。";
+"runner.fex.tune_compile_desc" = "允許 DXMT 在這台 Mac 上平行編譯 Metal 著色器。";
+"runner.fex.shader_overlay_desc" = "在 FEX 視窗中顯示 DXMT 回報的著色器編譯活動。變更會立即生效。";
+"runner.fex.mac_icons_desc" = "如果程式提供圖像，便在 Dock 中以圓角方形顯示該圖像。";
 "runner.pill" = "執行器";
 "runner.programs_add" = "加入";
 "runner.programs_button" = "從虛擬機器加入程式…";

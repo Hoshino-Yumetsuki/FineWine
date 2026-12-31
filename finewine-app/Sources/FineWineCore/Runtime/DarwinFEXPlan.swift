@@ -1,6 +1,28 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 import Foundation
 
+extension RunnerHello {
+    /// The app and the launch environment must agree on the exact display contract.
+    public enum FEXDisplayFeature: String, CaseIterable, Sendable {
+        case d3d12 = "fex.d3d12.v1"
+        case metalHUD = "fex.metal-hud.v1"
+        case roundedWindows = "fex.rounded-windows.v1"
+        case locale = "fex.locale.v1"
+        case fullScreenModes = "fex.fullscreen.v1"
+        case shaderOverlay = "fex.shader-overlay.v1"
+        case metalFX = "fex.metalfx.v1"
+    }
+
+    public var isDarwinFEX: Bool {
+        self.protocol == RuntimeManifest.runnerProtocolVersion && runner == RuntimeStore.fexRunnerID && has("fex.darwin.v1")
+    }
+
+    public var fexDisplayFeatures: Set<FEXDisplayFeature>? {
+        guard isDarwinFEX, has("fex.display.v1") else { return nil }
+        return Set(FEXDisplayFeature.allCases.filter { has($0.rawValue) })
+    }
+}
+
 /// A narrow projection of the app's launch policy for the process runner.
 /// The helper never forwards arbitrary environment, Wine version or architecture
 /// controls to the native launcher. The same decoder handles old prefix metadata.
@@ -9,6 +31,9 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
     public let metalHUD: Bool
     public let fullScreenMode: FullScreenMode
     public let roundedWindows: Bool
+    public let macStyleIcons: Bool
+    public let metalFXUpscaling: Bool
+    public let tuneShaderCompilation: Bool
     public let renderPercent: Int
     public let dpi: Int
     public let registry: Data
@@ -25,6 +50,10 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
         metalHUD = settings.metalHUD
         fullScreenMode = settings.fullScreenMode
         roundedWindows = settings.roundedWindows
+        macStyleIcons = settings.macStyleIcons
+        metalFXUpscaling = settings.metalFXUpscaling
+        tuneShaderCompilation = settings.tuneShaderCompilation
+        // WSD scales the D3D picture at presentation, independently of the guest desktop size.
         renderPercent = settings.renderScaleForBackend(automaticUpscaling: false) ?? 100
         dpi = settings.effectiveDPI(displayScale: displayScale)
         registry = RegistryFile.data([settings.dpiEdit(displayScale: displayScale)])

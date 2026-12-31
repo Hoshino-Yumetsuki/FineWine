@@ -307,7 +307,7 @@ public struct RunnerClient: Sendable {
         self.runtimeID = runtimeID
     }
 
-    /// The only variables a runner gets (§2A.3).
+    /// The only variables a runner can inherit (§2A.3).
     public static let inheritedVariables = ["PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "SHELL"]
 
     public static func environment(from source: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
@@ -327,6 +327,19 @@ public struct RunnerClient: Sendable {
             environment["HOME"] = base.path
         }
         return environment
+    }
+
+    /// Queries (including hello itself) use processEnvironment unchanged. Only a negotiated
+    /// Darwin FEX launch gets the app's typed preference and matching live channel.
+    func startEnvironment(for command: String?, from source: [String: String] = ProcessInfo.processInfo.environment,
+                          isolated: Bool = FineWinePaths.isIsolatedDevelopment) -> [String: String] {
+        var env = processEnvironment(from: source, isolated: isolated)
+        guard runtimeID == RuntimeStore.fexRunnerID, let command, ["launch", "run-file", "tool"].contains(command),
+              case .success(let hello)? = RunnerHelloCache.shared.hello(self),
+              hello.fexDisplayFeatures?.contains(.shaderOverlay) == true else { return env }
+        env[ShaderOverlay.environmentVariable] = ShaderOverlay.detail.rawValue
+        env["FINEWINE_SHADER_NOTIFY"] = ShaderOverlay.notificationName(isolated: isolated)
+        return env
     }
 
     /// How long a query may take (§2A.3 "Timing").
@@ -566,7 +579,7 @@ public struct RunnerClient: Sendable {
             throw FineWineError(tr("error.step_failed", executable.lastPathComponent, 127))
         }
         process.arguments = arguments
-        process.environment = processEnvironment()
+        process.environment = startEnvironment(for: arguments.first)
         process.currentDirectoryURL = directory
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = handle

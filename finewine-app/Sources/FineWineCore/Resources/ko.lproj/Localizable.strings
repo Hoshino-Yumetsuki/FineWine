@@ -1543,6 +1543,10 @@
 "runner.fex.d3d12_dxmt" = "DXMT로 사용 가능(실험적)";
 "runner.fex.d3d12_unreported" = "이 런타임은 지원 여부를 알리지 않았습니다";
 "runner.fex.metal_hud_desc" = "FEX 창에 Metal HUD를 표시하여 프레임 속도와 GPU 통계를 확인합니다.";
+"runner.fex.metalfx_desc" = "Direct3D 화면이 창보다 작을 때만 MetalFX 공간 업스케일링을 사용합니다. 렌더링 크기를 고정한 상태에서도 사용할 수 있습니다.";
+"runner.fex.tune_compile_desc" = "이 Mac에서 DXMT가 Metal 셰이더를 병렬로 컴파일하도록 허용합니다.";
+"runner.fex.shader_overlay_desc" = "DXMT가 보고하는 셰이더 컴파일 활동을 FEX 창에 표시합니다. 변경 사항은 즉시 적용됩니다.";
+"runner.fex.mac_icons_desc" = "프로그램이 아이콘을 제공하면 Dock에서 모서리가 둥근 사각형 위에 표시합니다.";
 "runner.pill" = "러너";
 "runner.programs_add" = "추가";
 "runner.programs_button" = "가상 머신에서 프로그램 추가…";
