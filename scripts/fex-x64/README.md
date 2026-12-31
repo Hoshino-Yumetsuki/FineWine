@@ -224,6 +224,10 @@ Wine driver's capabilities.
   locale databases. Stop the tree and relaunch the same FEX prefix to change
   language; no new prefix, forced `wineboot` or registry import is required.
   Existing Windows UI preferences can affect the result.
+- With an input-method layout such as Simplified Chinese, a closed input
+  context passes keys directly to the program. Games that read `WM_KEYDOWN`
+  without `TranslateMessage` receive the original key, not `VK_PROCESSKEY`.
+  This does not add host text composition to the display driver.
 
 ### Display and windows
 

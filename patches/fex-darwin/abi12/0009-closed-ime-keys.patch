@@ -1,0 +1,34 @@
+imm32: Return FALSE in ImeProcessKey for closed IME contexts.
+
+Backport of Wine commit 92fa9c735c2186ef126818b21c2d97bac6e2ce2c
+by Marc-Aurel Zent <mzent@codeweavers.com> (Wine bug 60895).
+
+The Darwin x86 runner uses Wine 12.0-rc1 without native patch 0061's
+winemac input-method bridge. A closed input context must not turn keys
+into VK_PROCESSKEY: programs that do not call TranslateMessage lose the
+original key, and others can receive both messages. Keep open contexts
+and modifier handling unchanged.
+
+Test: tests/runtime/ime-keys.c with layout 00000804, especially notranslate.
+
+diff --git a/dlls/imm32/ime.c b/dlls/imm32/ime.c
+index a6663d79722..2cbc7c02031 100644
+--- a/dlls/imm32/ime.c
++++ b/dlls/imm32/ime.c
+@@ -553,14 +553,14 @@ BOOL WINAPI ImeSetActiveContext( HIMC himc, BOOL flag )
+ BOOL WINAPI ImeProcessKey( HIMC himc, UINT vkey, LPARAM lparam, BYTE *state )
+ {
+     INPUTCONTEXT *ctx;
+-    LRESULT ret;
++    BOOL ret;
+
+     TRACE( "himc %p, vkey %#x, lparam %#Ix, state %p\n", himc, vkey, lparam, state );
+
+     if (!is_ime_hkl( GetKeyboardLayout( 0 ) )) return FALSE;
+
+     if (!(ctx = ImmLockIMC( himc ))) return FALSE;
+-    ret = TRUE; /* TODO: should be ctx->fOpen */
++    ret = ctx->fOpen;
+     switch (LOWORD(vkey))
+     {
+         case VK_SHIFT:
