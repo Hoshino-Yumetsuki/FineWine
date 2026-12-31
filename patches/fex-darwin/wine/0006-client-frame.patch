@@ -1,0 +1,24 @@
+wineobelisk: use the client frame computed by shared win32u patch 0184.
+
+Keep resizing while leaving the program's own caption and borders intact.
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+index 6ef2740..6c7265a 100644
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -680,6 +680,13 @@ static void OBELISK_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_h
+
+     update_children( hwnd, FALSE );
+     if (!is_toplevel( hwnd )) return;
++    /* The portable part of FineWine 0184 clipped a client-drawn caption
++     * to its client area. Use a resizable borderless Cocoa frame, as in
++     * winemac; don't put the system title bar back over the client. */
++    if ((style & (WS_CAPTION | WS_THICKFRAME)) == (WS_CAPTION | WS_THICKFRAME) &&
++        !EqualRect( &rects->visible, &rects->window ) && EqualRect( &rects->visible, &rects->client ) &&
++        rects->visible.top - rects->window.top <= rects->visible.left - rects->window.left)
++        frame = frame_style( style & ~WS_CAPTION, ex_style ) | WSD_STYLE_RESIZABLE;
+     if ((ex_style & WS_EX_LAYERED) && !NtUserGetLayeredWindowAttributes( hwnd, NULL, &alpha, &flags ))
+         flags = 0;
+     TRACE( "hwnd %p rects %s flags %08x visible %u fullscreen %u\n", hwnd, debugstr_window_rects( rects ),

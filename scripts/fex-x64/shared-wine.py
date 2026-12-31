@@ -35,7 +35,7 @@ PORTABLE = {
     'heap, synchronization and timers': '0016 0053 0058 0062 0161 0174 0179 0185 0222 0236',
     'network and credentials': '0021 0063 0064 0075 0119',
     'text, controls and applications': '0015 0029 0065 0066 0122 0129 0162 0191 0223 0285',
-    'graphics, audio and media': '0067 0068 0073 0074 0078 0079 0082 0083 0090 0121 0124 0192 0274 0286',
+    'graphics, audio and media': '0067 0068 0073 0074 0078 0079 0082 0083 0090 0121 0124 0184 0192 0274 0286',
     'device and service interfaces': '0069 0241 0256',
     'diagnostics': '0093 0251 0275 0276',
 }
@@ -45,6 +45,7 @@ PORTABLE = {
 # Share 0192's validated source-alpha and position-only flags, not the
 # winemac Objective-C implementation. The FEX presenter consumes them in WSD.
 FILES = {'0058': 'dlls/ntdll/heap.c', '0161': 'dlls/ntdll/sync.c', '0174': 'dlls/ntdll/sync.c',
+         '0184': 'dlls/win32u/window.c',
          '0192': ('dlls/win32u/window.c', 'include/wine/gdi_driver.h')}
 
 
