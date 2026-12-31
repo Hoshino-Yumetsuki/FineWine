@@ -331,6 +331,18 @@ final class PrefixServiceTests: XCTestCase {
         XCTAssertEqual(prefix.metadata.programs[0].arguments, ["-x"])
     }
 
+    func testAddingSteamGamesDoesNotReplaceTheClientOrAnotherGame() throws {
+        let f = Fixture()
+        var prefix = try f.service.createPrefix(name: "Games", runtime: f.runtime)
+        let steam = Program(name: "Steam", windowsPath: SteamRun.helperWindowsPath)
+        let first = Program(name: "One", windowsPath: steam.windowsPath, arguments: ["-applaunch", "420001"])
+        var second = Program(name: "Two", windowsPath: steam.windowsPath, arguments: ["-applaunch", "420002"])
+        for program in [steam, first, second] { prefix = try f.service.addProgram(program, to: prefix) }
+        second.arguments.append("-windowed")
+        prefix = try f.service.addProgram(second, to: prefix)
+        XCTAssertEqual(prefix.metadata.programs, [steam, first, second])
+    }
+
     func testTheWindowsDesktopIsKeptInThePrefixAndItsShortcutsBroughtBack() throws {
         let f = Fixture()
         let prefix = try f.prefixWithGame()

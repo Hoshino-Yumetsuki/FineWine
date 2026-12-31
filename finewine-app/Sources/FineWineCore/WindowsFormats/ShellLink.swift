@@ -112,7 +112,7 @@ extension String {
     }
 }
 
-/// A program found by reading the shortcuts an installer left in a prefix.
+/// A program found in a prefix, from a shortcut or a Windows Steam installation.
 public struct DiscoveredProgram: Equatable, Sendable {
     public var name: String
     public var windowsPath: String
@@ -136,10 +136,9 @@ public enum ProgramScanner {
         return folders
     }
 
-    /// Programs that shortcuts in the prefix point at: `.exe` targets only, uninstallers left
-    /// out, sorted by name. One entry per executable and set of arguments: a launcher and
-    /// "the launcher, opened on this game" are two programs to the user.
-    public static func scan(prefix: URL) -> [DiscoveredProgram] {
+    /// The programs in a prefix, sorted by name. Keep shortcuts with different arguments:
+    /// a launcher and "the launcher, opened on this game" are two programs to the user.
+    public static func scan(prefix: URL, includeSteamManifests: Bool = true) -> [DiscoveredProgram] {
         let fm = FileManager.default
         var found: [String: DiscoveredProgram] = [:]
         for folder in shortcutFolders(driveC: prefix.appendingPathComponent("drive_c")) {
@@ -157,7 +156,20 @@ public enum ProgramScanner {
                 }
             }
         }
-        return found.values.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        var programs = Array(found.values)
+        let games = includeSteamManifests ? WindowsSteam.installedPrograms(in: prefix) : []
+        if !games.isEmpty {
+            // Prefer the installer's shortcuts, including their icons and launch options.
+            func appID(_ program: DiscoveredProgram) -> String? {
+                WindowsSteam.appID(windowsPath: program.windowsPath, arguments: splitArguments(program.arguments))
+            }
+            let linked = Set(programs.compactMap(appID))
+            for game in games {
+                if let id = appID(game), !linked.contains(id) { programs.append(game) }
+            }
+        }
+        programs.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return programs
     }
 
     /// The Windows folders that icon paths in shortcuts are commonly written against.

@@ -132,7 +132,7 @@ extension PrefixService {
             keepDesktopInPrefix(imported)
             stage?(tr("setup.applying_settings"))
             imported = try applySettings(to: imported, appearance: appearance)
-            // The programs the bottle's installers left shortcuts for.
+            // Discover installed programs in the copy, including Windows Steam games.
             return (try? importDiscoveredPrograms(into: imported).prefix) ?? imported
         } catch {
             try? prefixes.delete(prefix)

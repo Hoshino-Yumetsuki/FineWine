@@ -91,6 +91,94 @@ final class BottleImportTests: XCTestCase {
         XCTAssertEqual(service.prefixes.list().map(\.name), ["Game"])
     }
 
+    private func makeSteamBottle(_ sandbox: Sandbox) throws -> CrossOverBottle {
+        let bottle = try XCTUnwrap(CrossOverBottle.read(makeBottle(sandbox)))
+        let steam = bottle.directory.appendingPathComponent(SteamRun.steamFolderInPrefix)
+        sandbox.write("MZ", to: steam.appendingPathComponent("steam.exe"))
+        for (id, title) in [("420001", "Deep Sea"), ("420002", "High Tide")] {
+            sandbox.write("""
+            "AppState"
+            {
+                "appid" "\(id)"
+                "name" "\(title)"
+                "StateFlags" "4"
+                "installdir" "\(title)"
+            }
+            """, to: steam.appendingPathComponent("steamapps/appmanifest_\(id).acf"))
+            sandbox.write("MZ", to: steam.appendingPathComponent("steamapps/common/\(title)/Game.exe"))
+        }
+        return bottle
+    }
+
+    func testImportedSteamGamesKeepEditsAndOnlyAnExplicitSearchRestoresARemovedGame() throws {
+        let sandbox = Sandbox()
+        let (service, _, runtime) = makeService(sandbox)
+        let bottle = try makeSteamBottle(sandbox)
+        var prefix = try service.importBottle(bottle, name: "Games", runtime: runtime, userName: "tester")
+        XCTAssertEqual(prefix.metadata.programs.map(\.name), ["Deep Sea", "High Tide"])
+        let first = try XCTUnwrap(prefix.metadata.programs.first)
+        XCTAssertEqual(first.windowsPath, SteamRun.helperWindowsPath)
+        XCTAssertEqual(first.arguments, ["-applaunch", "420001"])
+        XCTAssertNil(prefix.metadata.steamAppID)
+
+        prefix.metadata.programs[0].name = "My Game"
+        prefix.metadata.programs[0].arguments.append("-windowed")
+        try service.prefixes.save(prefix)
+        let steam = Program(name: "Steam", windowsPath: SteamRun.helperWindowsPath)
+        prefix = try service.addProgram(steam, to: prefix)
+        let scan = try service.importDiscoveredPrograms(into: prefix)
+        XCTAssertEqual(scan.added, 0)
+        XCTAssertEqual(scan.prefix.program(id: first.id)?.arguments, ["-applaunch", "420001", "-windowed"])
+        XCTAssertEqual(scan.prefix.program(id: first.id)?.name, "My Game")
+        XCTAssertEqual(scan.prefix.program(id: steam.id), steam)
+
+        prefix = try service.removeProgram(id: first.id, from: scan.prefix)
+        let menu = prefix.driveC.appendingPathComponent("ProgramData/Microsoft/Windows/Start Menu/Programs")
+        sandbox.write(LinkBuilder.make(target: #"C:\Program Files\Game\game.exe"#), to: menu.appendingPathComponent("Game.lnk"))
+        let afterExit = try service.importDiscoveredPrograms(into: prefix, includeSteamManifests: false)
+        XCTAssertEqual(afterExit.prefix.metadata.programs.map(\.name), ["High Tide", "Steam", "Game"])
+
+        let command = try Program.command(#""C:\Program Files (x86)\Steam\steam.exe" -applaunch 420001"#, in: afterExit.prefix)
+        prefix = try service.addProgram(command, to: afterExit.prefix)
+        XCTAssertEqual(try service.importDiscoveredPrograms(into: prefix).added, 1)
+        let saved = try XCTUnwrap(service.prefixes.load(directory: prefix.directory))
+        XCTAssertEqual(saved.program(id: command.id), command)
+        let restored = try XCTUnwrap(saved.metadata.programs.first { $0.name == "Deep Sea" })
+        XCTAssertFalse(restored.isCommand)
+        XCTAssertEqual(restored.arguments, first.arguments)
+    }
+
+    func testImportKeepsDistinctSteamShortcutsInsteadOfAddingAManifestDuplicate() throws {
+        let sandbox = Sandbox()
+        let (service, _, runtime) = makeService(sandbox)
+        let bottle = try makeSteamBottle(sandbox)
+        let menu = bottle.driveC.appendingPathComponent("ProgramData/Microsoft/Windows/Start Menu/Programs")
+        let steam = SteamRun.helperWindowsPath
+        sandbox.write(LinkBuilder.make(target: steam), to: menu.appendingPathComponent("Steam.lnk"))
+        sandbox.write(LinkBuilder.make(target: steam, arguments: #"-APPLAUNCH "420001" -vr"#, icon: #"C:\Game\vr.ico"#),
+                      to: menu.appendingPathComponent("Sea VR.lnk"))
+        sandbox.write(LinkBuilder.make(target: steam, arguments: "-applaunch 420001 -windowed"),
+                      to: menu.appendingPathComponent("Sea Window.lnk"))
+        sandbox.write(LinkBuilder.make(target: #"C:\Tools\Launcher.exe"#, arguments: "-applaunch 420002"),
+                      to: menu.appendingPathComponent("Other.lnk"))
+        let prefix = try service.importBottle(bottle, name: "Games", runtime: runtime, userName: "tester")
+        let programs = prefix.metadata.programs
+        XCTAssertEqual(programs.map(\.name), ["High Tide", "Other", "Sea VR", "Sea Window", "Steam"])
+        let vr = try XCTUnwrap(programs.first { $0.name == "Sea VR" })
+        XCTAssertEqual(vr.arguments, ["-APPLAUNCH", "420001", "-vr"])
+        XCTAssertEqual(vr.iconPath, #"C:\Game\vr.ico"#)
+        XCTAssertEqual(try service.importDiscoveredPrograms(into: prefix).added, 0)
+    }
+
+    func testSearchIgnoresWindowsSteamManifestsInASteamPlayPrefix() throws {
+        let sandbox = Sandbox()
+        let (service, _, runtime) = makeService(sandbox)
+        let bottle = try makeSteamBottle(sandbox)
+        var prefix = Prefix(metadata: PrefixMetadata(name: "Steam Play", runtimeID: runtime.id), directory: bottle.directory)
+        prefix.metadata.steamAppID = "420001"
+        XCTAssertEqual(try service.importDiscoveredPrograms(into: prefix).added, 0)
+    }
+
     func testRefusals() throws {
         let sandbox = Sandbox()
         var (service, runner, runtime) = makeService(sandbox)
