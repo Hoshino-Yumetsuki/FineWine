@@ -120,11 +120,11 @@ Full releases are cut from a `release/<version>` branch. Pushing to one (for exa
 | Field | Value |
 |---|---|
 | **Tag** | `<version>`, bare (for example `1.0.1`, no `v` prefix). |
-| **Title** | `Endfield FineWine <version>` |
-| **Assets** | `FineWine-<version>-<commit>.zip` (FineWine.app with its runtime inside, built from source by [`build-finewine-full.yml`](.github/workflows/build-finewine-full.yml), which takes hours), `FineWine.Patcher.app.zip`, `endfield-wine-modules.tar.gz` (Wine + MoltenVK, for `scripts/apply-modules.sh`), `<runtime id>.tar.xz` (the FineWine runtime on its own, which the app lists under Settings → Wine Runtimes) and `SHA256SUMS.txt`. |
+| **Title** | `FineWine <version>` |
+| **Assets** | `FineWine-<version>-<commit>.zip` (FineWine.app with its runtime inside, built from source by [`build-finewine-full.yml`](.github/workflows/build-finewine-full.yml), which takes hours), `endfield-wine-modules.tar.gz` (Wine + MoltenVK, for `scripts/apply-modules.sh`), `<runtime id>.tar.xz` (the FineWine runtime on its own, which the app lists under Settings → Wine Runtimes) and `SHA256SUMS.txt`. |
 | **Notes** | A human-readable summary of the commits since the previous release, generated through OpenRouter (`OPENROUTER_API_KEY` secret; model from `.git-wiki-builder.yml`, the same backend as the wiki), with the raw commit list as a collapsible fallback. If the model is unavailable it falls back to the commit list, so a flaky model never blocks a release. |
 
-The apps' `CFBundleShortVersionString` is set from the release version, so they report the version they were released as. A release is not published without FineWine.app: if that build fails, nothing is published. The wiki is regenerated after each full release ([`update-wiki.yml`](.github/workflows/update-wiki.yml)).
+FineWine Patcher.app is not in releases; only nightlies carry it. FineWine.app's `CFBundleShortVersionString` is set from the release version, so it reports the version it was released as. A release is not published without FineWine.app: if that build fails, nothing is published. The wiki is regenerated after each full release ([`update-wiki.yml`](.github/workflows/update-wiki.yml)).
 
 To cut a release:
 
@@ -148,8 +148,8 @@ Notes:
 
 | Kind | Trigger | Tag and title | Notes |
 |---|---|---|---|
-| **Nightly** ([`nightly.yml`](.github/workflows/nightly.yml)) | Schedule on `main`, or run by hand | Pre-release tagged `nightly_<CrossOver version>.<UTC date>_<commit>` | Builds the patcher and FineWine.app only when files they are built from have changed since the newest nightly that carries them (and since the newest full release). Days without changes produce no build. Each snapshot keeps its own assets. |
-| **Beta** ([`beta.yml`](.github/workflows/beta.yml)) | Push to a `beta/<anything>` branch, or **Actions → beta → Run workflow** on one | Pre-release titled `Endfield FW <YYYYMMDD> Beta <number>`, tagged `beta_<YYYYMMDD>.<number>` | Built like a nightly, plus FineWine.app with its runtime inside. The number counts betas across all beta branches and carries on from the highest one; a commit that already has a beta is not built again. Betas never count as a nightly's baseline, are never the latest release, and are not announced. |
+| **Nightly** ([`nightly.yml`](.github/workflows/nightly.yml)) | Schedule on `main`, or run by hand | Pre-release titled `Endfield FW <YYYYMMDD>_<commit>`, tagged `nightly_<YYYYMMDD>_<commit>` | Builds the patcher and FineWine.app only when files they are built from have changed since the newest nightly that carries them (and, for FineWine.app, since the newest full release). The only builds that publish FineWine Patcher.app. Days without changes produce no build. Each snapshot keeps its own assets. |
+| **Beta** ([`beta.yml`](.github/workflows/beta.yml)) | Push to a `beta/<anything>` branch, or **Actions → beta → Run workflow** on one | Pre-release titled `Endfield FW <YYYYMMDD> Beta <number>`, tagged `beta_<YYYYMMDD>.<number>` | FineWine.app with its runtime inside and the patched Wine modules for CrossOver, without FineWine Patcher.app. The number counts betas across all beta branches and carries on from the highest one; a commit that already has a beta is not built again. Betas never count as a nightly's baseline, are never the latest release, and are not announced. |
 | **Support** ([`support.yml`](.github/workflows/support.yml)) | Push to a `support/<line>` branch (for example `support/3.3.x`) | Release tagged `support_<line>_<yyyymmdd>.<run>`, titled `FineWine runtime (support/<line>, …)` | The FineWine runtime alone (`<runtime id>.tar.xz` and `SHA256SUMS.txt`), no app or patcher. Never marked latest; the app lists it under Settings → Wine Runtimes. No release notes, announcements or wiki. |
 
 [`build-finewine-full.yml`](.github/workflows/build-finewine-full.yml) can also be run by hand to build FineWine.app with its runtime without publishing anything.

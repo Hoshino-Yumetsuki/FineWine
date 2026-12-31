@@ -69,7 +69,7 @@ switches and without.
 ## Known fixes for games (the app)
 
 Proton's launch script has a table of games that need one of the switches. FineWine has the
-same table (`GameFixes.swift`) and applies it by itself when it knows the game's Steam app id:
+same table ([`game-fixes.json`](65-game-fixes-file.md)) and applies it by itself when it knows the game's Steam app id:
 
 - for a game Steam started, the id Steam gave;
 - otherwise from a `steam_appid.txt` beside the program or up to two folders above, or from

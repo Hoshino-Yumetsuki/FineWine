@@ -600,6 +600,8 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
     /// Games known to need one of Proton's compatibility switches get it by themselves
     /// (`GameFixes`, by Steam app id).
     public var gameFixes: Bool = true
+    /// Known fixes the user turned off, and fixes the user added, for this prefix's programs.
+    public var gameFixChanges = GameFixChanges()
     /// Wine is started when the prefix is selected and stays ready for two minutes after its
     /// last program closed, so that Wine itself starts sooner (about 2.5 seconds, measured with
     /// an empty program). Off by default until it has been tried by hand in the app.
@@ -796,6 +798,9 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
         nativeMacUIVersion = Self.currentNativeMacUIVersion
         starRailWorkarounds = try c.decodeIfPresent(Bool.self, forKey: .starRailWorkarounds) ?? d.starRailWorkarounds
         gameFixes = try c.decodeIfPresent(Bool.self, forKey: .gameFixes) ?? d.gameFixes
+        // A fix this FineWine does not know (from a newer one) is dropped and the rest is kept: it
+        // must not make the prefix disappear. A shared profile is checked when it is imported.
+        gameFixChanges = ((try? c.decodeIfPresent(GameFixChanges.Readable.self, forKey: .gameFixChanges)) ?? nil)?.changes ?? d.gameFixChanges
         startWineAhead = try c.decodeIfPresent(Bool.self, forKey: .startWineAhead) ?? d.startWineAhead
         // A folder this FineWine does not know (from a newer one) is dropped.
         // Settings stored before Documents was always kept get it too.

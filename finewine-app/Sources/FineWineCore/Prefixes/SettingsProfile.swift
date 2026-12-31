@@ -1,8 +1,8 @@
 import Foundation
 
 /// A set of prefix settings the user saved under a name, to make new prefixes from or to switch
-/// a prefix to. Nothing game-specific lives here: what a game needs is applied by itself
-/// (`GameFixes`), whatever profile its prefix uses.
+/// a prefix to. What a game needs is applied by itself (`GameFixes`), whatever profile its prefix
+/// uses; a profile can add to that or turn some of it off (`PrefixSettings.gameFixChanges`).
 public struct SettingsProfile: Codable, Equatable, Identifiable, Sendable {
     public var id: String
     public var name: String
@@ -78,7 +78,10 @@ public struct ProfileStore {
     /// What a `.finewine` file holds: a marker, a format version, and the profile.
     struct SharedFile: Codable {
         static let kind = "finewine-profile"
-        static let currentVersion = 1
+        static let currentVersion = 2
+        /// Version 2 can change the game fixes. A profile that does not is still written as
+        /// version 1; one that does is refused by an older FineWine, which would leave them out.
+        static func version(for profile: SettingsProfile) -> Int { profile.settings.gameFixChanges.isEmpty ? 1 : 2 }
         var kind: String
         var version: Int
         var profile: SettingsProfile
@@ -88,7 +91,7 @@ public struct ProfileStore {
     public static func exportData(_ profile: SettingsProfile) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(SharedFile(kind: SharedFile.kind, version: SharedFile.currentVersion, profile: profile))
+        return try encoder.encode(SharedFile(kind: SharedFile.kind, version: SharedFile.version(for: profile), profile: profile))
     }
 
     /// Writes the profile as a `.finewine` file at `url`.
@@ -96,10 +99,16 @@ public struct ProfileStore {
         try Self.exportData(profile).write(to: url, options: .atomic)
     }
 
-    /// Adds the profile in a `.finewine` file. It gets an id of its own, so importing the same
-    /// file twice makes two profiles, and a name of its own if one is taken ("Name 2").
-    @discardableResult
-    public func importProfile(from url: URL) throws -> SettingsProfile {
+    /// The game fixes of a `.finewine` file, read strictly: `PrefixSettings` leaves out what it
+    /// cannot read, and a shared profile must not be added with a part of it missing.
+    private struct StrictFixes: Decodable {
+        struct Profile: Decodable { var settings: Settings? }
+        struct Settings: Decodable { var gameFixChanges: GameFixChanges? }
+        var profile: Profile
+    }
+
+    /// Reads a `.finewine` file without adding it, to show what it would change.
+    public static func readShared(_ url: URL) throws -> SettingsProfile {
         let data: Data
         do { data = try Data(contentsOf: url) } catch {
             throw FineWineError(tr("profile.err_import_unreadable", url.lastPathComponent))
@@ -110,12 +119,36 @@ public struct ProfileStore {
         guard file.version <= SharedFile.currentVersion else {
             throw FineWineError(tr("profile.err_import_newer", url.lastPathComponent))
         }
+        guard (try? JSONDecoder().decode(StrictFixes.self, from: data)) != nil else {
+            throw FineWineError(tr("profile.err_import_fixes", url.lastPathComponent))
+        }
         var profile = file.profile
-        profile.id = UUID().uuidString
-        let base = profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? url.deletingPathExtension().lastPathComponent : profile.name
-        profile.name = availableName(base)
-        return try save(profile)
+        if profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            profile.name = url.deletingPathExtension().lastPathComponent
+        }
+        profile.name = SettingsChanges.oneLine(profile.name)
+        return profile
+    }
+
+    /// Adds a shared profile. It gets an id of its own, so adding the same file twice makes two
+    /// profiles, and a name of its own if one is taken ("Name 2").
+    @discardableResult
+    public func add(shared profile: SettingsProfile) throws -> SettingsProfile {
+        try save(SettingsProfile(name: availableName(profile.name), settings: profile.settings))
+    }
+
+    /// Adds the profile in a `.finewine` file (`readShared`, `add`).
+    @discardableResult
+    public func importProfile(from url: URL) throws -> SettingsProfile {
+        try add(shared: Self.readShared(url))
+    }
+
+    /// Stores settings that are about to be replaced as a profile, to go back to them. Nil when
+    /// a profile has exactly these already.
+    @discardableResult
+    public func keep(_ settings: PrefixSettings, name: String) throws -> SettingsProfile? {
+        if list().contains(where: { $0.settings == settings }) { return nil }
+        return try save(SettingsProfile(name: availableName(name), settings: settings))
     }
 
     /// `name`, or "name 2", "name 3", … if a profile has it already.

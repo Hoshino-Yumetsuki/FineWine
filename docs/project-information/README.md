@@ -116,6 +116,7 @@ Written before the fix existed. Several claims were later corrected; [13](13-wor
 | [64](64-embedded-browser-presentation.md) | A missing WebView2 child and black corners in layered Metal windows. | Tested with a cloned prefix, local and remote DXMT children, and Metal pixel samples. |
 | [65](65-driver-host-and-wdf.md) | Driver lifetime, WDF binding, [device opens](65-driver-host-and-wdf.md#0260-and-0261-synthetic-checks), [volume checks](65-driver-host-and-wdf.md#0265-volume-handles-and-regression-checks) and [test identity](65-driver-host-and-wdf.md#0259-controls-and-test-identity). | 🔄 [0273](65-driver-host-and-wdf.md#0273-launcher-result) exited before login with Wine debug channels on and off. [Buffered requests](65-driver-host-and-wdf.md#0271-to-0273-host-selection-and-buffered-requests) passed on three architectures. KMDF is not bundled. |
 | [66](66-unreal-engine-videos.md) | Opt-in system-memory video output for Unreal Engine's Electra player. | Per-prefix setting tested; in-game playback unverified. |
+| [65](65-game-fixes-file.md) | `game-fixes.json`: the games with known fixes, how to add one and what is checked. | 🔄 Same fixes as before the move; unit-tested. |
 
 ## Reference
 

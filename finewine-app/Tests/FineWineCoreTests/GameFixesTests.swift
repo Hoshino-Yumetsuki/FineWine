@@ -76,13 +76,6 @@ final class StartupDialogTests: XCTestCase {
         XCTAssertEqual(bo2.startupDialogExecutables, ["t6mp.exe"])
         XCTAssertTrue(GameFixes.fixes(forSteamAppID: "553850").startupDialogExecutables.isEmpty)
         XCTAssertFalse(GameFixes(startupDialogExecutables: ["a.exe"]).isEmpty)
-        // every entry names Windows programs, with no folder
-        for (id, programs) in GameFixes.startupDialogsByApp {
-            XCTAssertFalse(programs.isEmpty, id)
-            for program in programs {
-                XCTAssertTrue(program.lowercased().hasSuffix(".exe") && !program.contains("\\") && !program.contains("/"), program)
-            }
-        }
     }
 
     private struct Fixture {
@@ -152,6 +145,56 @@ final class StartupDialogTests: XCTestCase {
         XCTAssertEqual(launch.plan.arguments.first, #"C:\Games\BO3\BlackOps3.exe"#)
         XCTAssertEqual(launch.plan.environment["WINEDEBUG"], "-all,trace+wdfldr")
         XCTAssertTrue(launch.plan.notes.contains { $0.contains("Answer any dialogs manually") })
+    }
+
+    func testOnlyPrefixesWithAListedGameHaveKnownFixes() throws {
+        let f = Fixture(answerer: true), bare = Fixture(answerer: false)
+        let cases: [(fixture: Fixture, path: String, id: String?, expected: Bool, why: String)] = [
+            (f, #"C:\G\BlackOps3.exe"#, "311210", true, "start-up questions"),
+            (bare, #"C:\G\BlackOps3.exe"#, "311210", false, "the runtime cannot answer the questions"),
+            (bare, #"C:\G\FarCry4.exe"#, "298110", true, "processor limit"),
+            (bare, #"C:\G\Endfield.exe"#, nil, true, "launch arguments, by the program's name"),
+            (f, #"C:\G\Other.exe"#, "999999999", false, "not listed"),
+            (f, #"C:\G\Plain.exe"#, nil, false, "no Steam app id"),
+        ]
+        for (index, item) in cases.enumerated() {
+            let prefix = try item.fixture.prefix(withGameAt: item.path, steamAppID: item.id, name: "P\(index)")
+            XCTAssertEqual(!item.fixture.service.knownGameFixes(prefix).isEmpty, item.expected, item.why)
+        }
+    }
+
+    func testTheTagsSwitchIsStoredWithoutRunningWine() throws {
+        let f = Fixture(answerer: true)
+        var cod = try f.prefix(withGameAt: #"C:\G\BlackOps3.exe"#, steamAppID: "311210")
+        cod.metadata.appliedSettings = cod.metadata.settings
+        cod.metadata.settings.dpi = 144  // still waits to be applied
+        f.runner.ran.removeAll()
+
+        let off = try f.service.setGameFixes(false, in: cod)
+        XCTAssertTrue(f.runner.ran.isEmpty)
+        let stored = try XCTUnwrap(f.service.prefixes.prefix(id: cod.id))
+        XCTAssertEqual(stored.metadata, off.metadata)
+        XCTAssertFalse(stored.metadata.settings.gameFixes)
+        XCTAssertEqual(stored.metadata.appliedSettings?.gameFixes, false)
+        XCTAssertNotEqual(stored.metadata.appliedSettings?.dpi, 144, "the other change still waits")
+        XCTAssertNil(try f.service.planner(for: stored).dialogAnswererPlan(for: stored.metadata.programs[0]))
+        XCTAssertFalse(f.service.knownGameFixes(stored).isEmpty, "the tag stays, to turn them on again")
+
+        let on = try f.service.setGameFixes(true, in: stored)
+        XCTAssertNotNil(try f.service.planner(for: on).dialogAnswererPlan(for: on.metadata.programs[0]))
+    }
+
+    func testTurningFixesOffTakesTheUnrealEngineSettingsOutAgain() throws {
+        let f = Fixture(answerer: false)
+        var prefix = try f.prefix(withGameAt: #"C:\G\MGSDelta.exe"#, steamAppID: "2417610")
+        func evictionEdits() throws -> [String]? {
+            guard let edits = try f.service.planner(for: prefix).unrealEngineEdits(for: prefix.metadata.programs[0]) else { return nil }
+            return edits.set.filter { $0.name == "r.pso.evictiontime" }.map { "set \(edits.project)=\($0.value)" }
+                + edits.remove.filter { $0.name == "r.pso.evictiontime" }.map { "remove \(edits.project)=\($0.value)" }
+        }
+        XCTAssertEqual(try evictionEdits(), ["set MGSDelta=0"])
+        prefix = try f.service.setGameFixes(false, in: prefix)
+        XCTAssertEqual(try evictionEdits(), ["remove MGSDelta=0"])
     }
 
     func testNoAnswererWithoutTheSettingOrTheRuntimesProgram() throws {

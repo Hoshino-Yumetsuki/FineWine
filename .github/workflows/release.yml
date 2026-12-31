@@ -1,12 +1,12 @@
 # release.yml — full releases cut from a `release/<version>` branch.
 #
 # Pushing to a branch such as `release/1.0.1` builds the complete artifact set
-# (patched Wine + MoltenVK + FineWine Patcher.app, and FineWine.app with its own Wine
+# (the patched Wine modules + MoltenVK for CrossOver, and FineWine.app with its own Wine
 # runtime, built from source by build-finewine-full.yml, which takes hours) and publishes
-# a GitHub Release:
+# a GitHub Release. FineWine Patcher.app is not part of it: only nightly.yml publishes that.
 #
-#   * tag/name:  1.0.1  /  "Endfield FineWine 1.0.1"
-#   * assets:    FineWine-<version>-<commit>.zip (FineWine.app), FineWine.Patcher.app.zip,
+#   * tag/name:  1.0.1  /  "FineWine 1.0.1"
+#   * assets:    FineWine-<version>-<commit>.zip (FineWine.app),
 #                endfield-wine-modules.tar.gz, <runtime id>.tar.xz (the FineWine runtime
 #                that is inside the app, on its own), SHA256SUMS.txt
 #
@@ -121,7 +121,7 @@ jobs:
           {
             echo "version=$V"
             echo "tag=$V"
-            echo "title=Endfield FineWine $V"
+            echo "title=FineWine $V"
             echo "previous=$PREV"
             echo "has_previous=$HAS_PREV"
             echo "commits<<EOF"
@@ -169,8 +169,7 @@ jobs:
     with:
       cx_version: "26.3.0"
       runner: "xcode-27"
-      build_patcher_app: true
-      app_version: ${{ needs.version.outputs.version }}
+      build_patcher_app: false # the patcher ships in nightlies only (nightly.yml)
 
   finewine:
     name: Build FineWine.app
@@ -181,7 +180,7 @@ jobs:
       runtime_archive: "1"
       runtime_version: ${{ needs.version.outputs.version }}
       runner: "xcode-27" # keep in step with the Wine build above
-      # The app reports the version it was released as, like the patcher.
+      # The app reports the version it was released as.
       app_version: ${{ needs.version.outputs.version }}
       # The app's update check starts on the Release channel in a release build.
       channel: "release"
@@ -196,6 +195,9 @@ jobs:
   release:
     name: Publish full release
     needs: [version, build, finewine]
+    # Spelled out because the patcher's jobs inside `build` are skipped, and a skipped job
+    # earlier in the chain can otherwise skip this one too.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.finewine.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -211,12 +213,6 @@ jobs:
       BLUESKY_PDS: ${{ vars.BLUESKY_PDS }}
     steps:
       - uses: actions/checkout@v7
-
-      - name: Download Patcher.app
-        uses: actions/download-artifact@v4
-        with:
-          name: patcher-app
-          path: dl/app
 
       - name: Download modules bundle
         uses: actions/download-artifact@v4
@@ -238,44 +234,6 @@ jobs:
           path: dl/runtime
 
       # The release version is the source of truth: verify the artifact before publishing.
-      - name: Verify the release version in FineWine Patcher.app
-        env:
-          EXPECTED_VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          APP="$(find dl/app -name '*.zip' | head -n1)"
-          [ -n "$APP" ] || { echo "::error::no Patcher.app zip in the patcher-app artifact"; exit 1; }
-
-          python3 - <<'PY'
-          import plistlib
-          import pathlib
-          import sys
-          import zipfile
-          import os
-
-          expected = os.environ["EXPECTED_VERSION"]
-          app = next(
-              path for path in sorted(pathlib.Path("dl/app").glob("*.zip"))
-          )
-          with zipfile.ZipFile(app) as bundle:
-              name = next(
-                  name for name in bundle.namelist()
-                  if name.endswith("FineWine Patcher.app/Contents/Info.plist")
-              )
-              plist = plistlib.loads(bundle.read(name))
-
-          short = plist.get("CFBundleShortVersionString")
-          build = plist.get("CFBundleVersion")
-          if short != expected or build != expected:
-              print(
-                  f"::error::FineWine Patcher version mismatch — expected {expected}, "
-                  f"got CFBundleShortVersionString={short} and CFBundleVersion={build}",
-                  file=sys.stderr,
-              )
-              sys.exit(1)
-          print(f"FineWine Patcher version: {short}")
-          PY
-
       - name: Verify the release version in FineWine.app
         env:
           EXPECTED_VERSION: ${{ needs.version.outputs.version }}
@@ -313,9 +271,6 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release
-          APP="$(find dl/app -name '*.zip' | head -n1)"
-          [ -n "$APP" ] || { echo "::error::no Patcher.app zip in the patcher-app artifact"; exit 1; }
-          cp "$APP" "release/FineWine.Patcher.app.zip"
           MOD="$(find dl/modules -name '*.tar.gz' | head -n1)"
           [ -n "$MOD" ] || { echo "::error::no modules tarball in the endfield-wine-modules artifact"; exit 1; }
           cp "$MOD" "release/endfield-wine-modules.tar.gz"
@@ -375,7 +330,6 @@ jobs:
           ASSETS=(
             "release/$FINEWINE_ZIP"
             "release/$RUNTIME_ARCHIVE"
-            release/FineWine.Patcher.app.zip
             release/endfield-wine-modules.tar.gz
             release/SHA256SUMS.txt
           )
@@ -485,7 +439,7 @@ jobs:
             echo "|---|---|"
             echo "| Tag | \`$TAG\` |"
             echo "| Version | \`${{ needs.version.outputs.version }}\` |"
-            echo "| Assets | FineWine.app zip · FineWine runtime ($RUNTIME_ARCHIVE) · Patcher.app zip · modules tarball · SHA256SUMS.txt |"
+            echo "| Assets | FineWine.app zip · FineWine runtime ($RUNTIME_ARCHIVE) · modules tarball · SHA256SUMS.txt |"
             echo "| URL | ${{ github.server_url }}/${{ github.repository }}/releases/tag/$TAG |"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -493,5 +447,6 @@ jobs:
     name: Wiki
     # Only after the release is published: nothing is regenerated for a skipped nightly or a failed build.
     needs: release
+    if: ${{ !cancelled() && needs.release.result == 'success' }} # spelled out as for `release`
     uses: ./.github/workflows/update-wiki.yml
     secrets: inherit # the wiki generator's API key and its wiki token

@@ -188,6 +188,7 @@ final class LanguageManagerTests: XCTestCase {
         }
         wanted += ["bottleSettings", "efmi", "notProton", "metalHUD"].map { "crossover.tool.\($0)" }
         wanted += ProtectedMacFolder.allCases.map { "macfolder.\($0.rawValue)" }
+        wanted += SettingsChanges.titles.values
         XCTAssertEqual(wanted.filter { !english.contains($0) }, [])
     }
 
