@@ -159,6 +159,56 @@ static void saved_drain(bool nested)
     teardown();
 }
 
+static void sparse_delivery(void)
+{
+    /* Straddle two word boundaries and leave idle slots past the last
+     * ready watch, so a scan must wrap through a partial word. */
+    static const int slots[] = { 0, 63, 64, 127, 128, 131 };
+    enum { IDLE = 128 };
+    int idle[IDLE];
+    setup(sizeof(slots) / sizeof(slots[0]));
+    for (int i = 0; i < IDLE; i += 2)
+        CALL(socketpair, AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, &idle[i]);
+
+    base += UINT64_C(1) << 32;
+    for (int slot = 0, next = 0; slot < IDLE + npairs; slot++) {
+        struct epoll_event e = { .events = EPOLLIN, .data.u64 = UINT64_MAX };
+        int fd;
+        if (next < npairs && slot == slots[next]) {
+            e.data.u64 = base + next;
+            fd = pairs[next++][0];
+        } else {
+            fd = idle[slot - next];
+        }
+        CALL(epoll_ctl, ep, EPOLL_CTL_ADD, fd, &e);
+    }
+    quiet("sparse idle");
+    fill();
+    check_poll("sparse level", ep, POLLIN, true);
+    collect("sparse level", 1, EPOLLIN);
+    collect("sparse level wrap", 1, EPOLLIN);
+
+    /* Peek before taking a single edge so the remaining edges must
+     * survive in the ready set without another write. */
+    watch(EPOLL_CTL_MOD, EPOLLIN | EPOLLET | EPOLLONESHOT);
+    check_poll("sparse saved edges", ep, POLLIN, true);
+    collect("sparse saved edges", 1, EPOLLIN);
+    check_poll("sparse edges consumed", ep, POLLIN, false);
+    quiet("sparse disabled");
+    watch(EPOLL_CTL_MOD, EPOLLOUT | EPOLLONESHOT);
+    collect("sparse rearm", 1, EPOLLOUT);
+    quiet("sparse rearm delivered");
+
+    /* Leave the original byte unread when each peer shuts down its writer. */
+    for (int i = 0; i < npairs; i++) CALL(shutdown, pairs[i][1], SHUT_WR);
+    watch(EPOLL_CTL_MOD, EPOLLRDHUP | EPOLLONESHOT);
+    collect("sparse unread shutdown", 1, EPOLLRDHUP);
+    quiet("sparse shutdown delivered");
+
+    teardown();
+    for (int i = 0; i < IDLE; i++) CALL(close, idle[i]);
+}
+
 static void hangup_level(uint32_t interest)
 {
     const uint32_t expected = interest ? EPOLLRDHUP : EPOLLHUP;
@@ -307,6 +357,7 @@ int main(void)
     shutdown_direction(false);
     saved_drain(false);
     saved_drain(true);
+    sparse_delivery();
 
     /* Queue all 73 writable watches before any input. The two directions
      * can then fall in different 64-record host batches. */
