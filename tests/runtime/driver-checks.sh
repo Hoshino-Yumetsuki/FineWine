@@ -78,6 +78,7 @@ build_probe_clients() {
     "$@" -o "$work/query-$arch.exe" "$here/driver-query.c" -lntdll & jobs+=($!)
     "$@" -o "$work/count-$arch.exe" "$here/process-handle-count.c" -lntdll & jobs+=($!)
     "$@" -o "$work/locks-$arch.exe" "$here/file-lock-completion.c" & jobs+=($!)
+    "$@" -o "$work/read-completion-$arch.exe" "$here/file-read-completion.c" & jobs+=($!)
     "$@" -o "$work/process-$arch.exe" "$here/driver-process.c" -lntdll & jobs+=($!)
     if [ "$arch" = x86_64 ]; then set -- "$@" -isystem "$src/include" -isystem "$src/include/msvcrt"; fi
     "$@" -o "$work/dos-$arch.exe" "$here/dos-device-queries.c" -lntdll & jobs+=($!)
@@ -582,6 +583,7 @@ for arch in aarch64 i386 x86_64; do
     wine "$work/root-$arch.exe"
     wine "$work/locks-$arch.exe" sync
     wine "$work/locks-$arch.exe"
+    wine "$work/read-completion-$arch.exe"
 done
 wine "$work/volume.exe"
 wine "$work/security.exe" configure

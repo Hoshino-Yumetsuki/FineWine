@@ -1708,6 +1708,12 @@ input-method ones:
   pointer opens. Referencing an existing handle does not create one. Regenerate
   protocol 1011; rebuild wineserver, Unix ntdll and both ntoskrnl images.
   [Test and scope](../docs/project-information/65-driver-host-and-wdf.md#0280-object-handle-creation).
+- `0297-ntdll-skip-unbound-read-completions.patch`: skip the server round
+  trip for a cached overlapped file read when no completion port is bound.
+  Binding a port through a duplicate or inherited handle invalidates the
+  shortcut. Regenerate protocol 1012 and rebuild wineserver and Unix ntdll
+  together. `tests/runtime/file-read-completion.c` checks late binding,
+  handle reuse and delivery with and without a completion port.
 - `0283-ntoskrnl-process-open-system-threads.patch`: the FEX x64 shared Wine
   queue implements kernel `ZwOpenProcess` through `ObOpenObjectByPointer`, so
   process handle-create callbacks run on the requesting thread. System threads

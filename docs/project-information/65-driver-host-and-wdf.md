@@ -691,6 +691,7 @@ Verify installed copies in a fresh prefix. Matching protocol numbers alone canno
 | `0278` | 1009 | User image mappings |
 | `0279` | 1010 | Child opens on object-only drives |
 | `0280` to `0281` | 1011 | Kernel handle creation |
+| `0297` | 1012 | File read completion hints. Rebuild wineserver and Unix ntdll together. |
 
 The recorded `0273` replay applied 284 patches to the pinned sources. It matched the 83 paths changed since `0197` and all three generated headers on both passes.
 Reversing and reapplying `0247` through `0273` reproduced the source bytes. These counts refer to that build, not the current branch.
