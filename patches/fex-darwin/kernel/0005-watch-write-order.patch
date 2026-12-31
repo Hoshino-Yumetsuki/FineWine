@@ -1,0 +1,202 @@
+lkd: retain code page protections until all views have been invalidated.
+
+An ordinary write fault used to clear every watch and restore other
+writable aliases before calling the engine. A second fault could then
+restore the original view too, before any translation was removed.
+
+Keep the group armed across callbacks, without taking the engine lock
+under the watch lock. A translation or inherited mapping during this
+window keeps the group protected for the retry. The mmap-locked remote
+copy path still collects invalidations for its existing deferred flush.
+
+Generated-by: LLM
+
+diff --git a/lkd/src/mm/lkd_mm_watch.h b/lkd/src/mm/lkd_mm_watch.h
+--- a/lkd/src/mm/lkd_mm_watch.h
++++ b/lkd/src/mm/lkd_mm_watch.h
+@@ -11,16 +11,19 @@
+ 
+ /* The engine translated guest code from [gva, gva+len) of the current task's address space. Every
+  * 16 KiB host page touching the range loses PROT_WRITE until lkd_mm_code_write_fault (or an LKD write)
+- * unwatches it. Idempotent and lock-free when already watched. ANY thread. Returns 0, -LX_EFAULT for a
+- * range outside the guest window, -LX_ESRCH when there is no address space. */
++ * unwatches it. Idempotent and lock-free when already watched and no watch
++ * invalidation is in progress. ANY thread. Returns 0, -LX_EFAULT for a range
++ * outside the guest window, -LX_ESRCH when there is no address space. */
+ int lkd_mm_watch_code(uint64_t gva, uint64_t len);
+ 
+ /* A store fault (data abort EC 0x24, WnR = 1, ANY fault status: macOS reports a store to a read-only page
+  * that is not resident as a translation fault, DFSC 0x06, and a resident one as a permission fault) at
+  * guest address gva. If the
+  * host page is watched and the guest VMA allows the write: ops->invalidate_code(page, 16 KiB) is called
+- * once, the watch is cleared, the page becomes writable, and 1 is returned (retry the store). 1 is also
+- * returned when another thread already did this for the page. Otherwise 0: a real guest fault.
++ * before restoring write permission. Concurrent writers may each invalidate;
++ * a concurrent translation can leave the watch armed for another fault.
++ * 1 means retry the store, including when another writer already restored the
++ * page. Otherwise 0: a real guest fault.
+  * Callable from a SIGSEGV/SIGBUS handler of a guest thread (it holds no LKD lock); may block briefly on
+  * the watch lock and the VMA read lock, never while guest code runs elsewhere under them. */
+ int lkd_mm_code_write_fault(uint64_t gva);
+diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
+--- a/lkd/src/mm/watch.c
++++ b/lkd/src/mm/watch.c
+@@ -38,6 +38,19 @@
+ static pthread_mutex_t wlk;
+ static int wlk_ready;
+ 
++/* Keep every alias protected while the engine drops its translations. A compiler
++ * may watch the same bytes again between callbacks or before we regain wlk.
++ * In that case leave the whole group armed and let the store fault again.
++ * These records live on the invalidating threads' stacks, accessed under wlk;
++ * only the empty-list test on the compiler's fast path is lock-free. */
++struct watch_drop {
++    struct watch_drop *next;
++    const uint64_t *pages;
++    int n, rearmed;
++};
++static struct watch_drop *drops;
++static _Atomic int dropping;
++
+ static void wlk_init(void)
+ {
+     pthread_mutexattr_t a;
+@@ -53,6 +66,8 @@
+ void mm_watch_fork_child(void)
+ {
+     lkd_fork_reinit_mutex(&wlk, 1);
++    drops = NULL;
++    atomic_store(&dropping, 0);
+     wlk_ready = 1;
+ }
+ 
+@@ -229,9 +244,18 @@
+ 
+ #define MAX_ALIASES 16
+ 
++static void keep_watch(uint64_t p)
++{
++    for (struct watch_drop *d = drops; d; d = d->next)
++        for (int i = 0; i < d->n; i++)
++            if (d->pages[i] == p) { d->rearmed = 1; break; }
++}
++
+ /* Watch lock held. */
+ static void watch_page(lkd_mm *mm, uint64_t p)
+ {
++    /* A new view can reuse an address still listed in another object's drop. */
++    keep_watch(p);
+     if (set_bit(p)) return;
+     mm_host_protect(p, mm_hps, wanted_prot(mm, p));
+ }
+@@ -241,7 +265,10 @@
+ {
+     uint64_t al[MAX_ALIASES];
+     int n = mm_alias_pages(mm, p, al, MAX_ALIASES), any = 0;
+-    for (int i = 0; i < n; i++) if (al[i] != p && mm_watched(al[i])) any = 1;
++    for (int i = 0; i < n; i++) if (al[i] != p && mm_watched(al[i])) {
++        keep_watch(al[i]); /* a new view is inheriting this watch */
++        any = 1;
++    }
+     if (any) watch_page(mm, p);
+ }
+ 
+@@ -339,8 +366,10 @@
+     } else {
+         for (int i = 0; i < n; i++) {
+             uint64_t qe = sh[i].hi;
+-            for (uint64_t q = mm_next_watched(sh[i].lo, qe); q < qe; q = mm_next_watched(q + mm_hps, qe))
++            for (uint64_t q = mm_next_watched(sh[i].lo, qe); q < qe; q = mm_next_watched(q + mm_hps, qe)) {
++                keep_watch(q);
+                 watch_page(mm, q - sh[i].shift);
++            }
+         }
+     }
+     mm_watch_unlock();
+@@ -354,12 +383,12 @@
+     uint64_t end = gva + len;
+     if (end < gva || !in_window(gva) || end > mm_win.g_hi) return -LX_EFAULT;
+     uint64_t p0 = HP_DOWN(gva), pe = HP_UP(end);
+-    int all = 1;
++    int all = !atomic_load_explicit(&dropping, memory_order_acquire);
+     for (uint64_t p = p0; p < pe && all; p += mm_hps) all = mm_watched(p);
+     if (all) return 0; /* idempotent, lock-free */
+     mm_watch_lock();
+     for (uint64_t p = p0; p < pe; p += mm_hps) {
+-        if (mm_watched(p)) continue;
++        if (mm_watched(p)) { keep_watch(p); continue; }
+         uint64_t al[MAX_ALIASES];
+         int n = mm_alias_pages(mm, p, al, MAX_ALIASES);   /* p itself, and every view of the same bytes */
+         for (int i = 0; i < n; i++) watch_page(mm, al[i]);
+@@ -382,6 +411,24 @@
+     return info.protection & (VM_PROT_READ | VM_PROT_WRITE);
+ }
+ 
++/* Enter and return with wlk held. Never wait for the compiler under wlk:
++ * it takes this lock while holding the engine's shared invalidation lock.
++ * Overlapping writers may each flush; neither can open a page before a
++ * complete flush of the group, and a new translation cancels both drops. */
++static int invalidate_watches(const uint64_t *pages, int n)
++{
++    struct watch_drop d = { .next = drops, .pages = pages, .n = n };
++    drops = &d;
++    atomic_store_explicit(&dropping, 1, memory_order_release);
++    mm_watch_unlock();
++    for (int i = 0; i < n; i++) mm_invalidate(pages[i], mm_hps);
++    mm_watch_lock();
++    struct watch_drop **link = &drops;
++    while (*link != &d) link = &(*link)->next;
++    *link = d.next;
++    return !d.rearmed;
++}
++
+ /* Unwatch the host page of gva: invalidate its translations (watch lock NOT held), then restore the
+  * protection. need_vma_write: the guest VMA at gva must allow the write (a guest store); 0 for FOLL_FORCE
+  * writes of LKD itself. Returns 0 when the write is not allowed, 2 when this call found the page watched
+@@ -398,27 +445,27 @@
+         mrw_rdunlock(&mm->vlock);
+         if (!ok) return 0;
+     }
+-    uint64_t al[MAX_ALIASES];
+-    int na = mm_alias_pages(mm, p, al, MAX_ALIASES), dropped[MAX_ALIASES] = { 0 };
++    uint64_t al[MAX_ALIASES + 1];
+     mm_watch_lock();
+-    int was = mm_unwatch_bit(p);
+-    for (int i = 0; i < na; i++) {
+-        if (al[i] == p) continue;
+-        dropped[i] = mm_unwatch_bit(al[i]);
+-        if (dropped[i]) mm_host_protect(al[i], mm_hps, wanted_prot(mm, al[i]));   /* the other views get their rights back */
+-    }
+-    mm_watch_unlock();
+-    /* a caller that holds the mmap lock collects the ranges and invalidates after unlocking: the engine takes
+-     * its own locks in invalidate_code, which its fork_prepare holds before LKD's (CONVENTIONS 3) */
+-    for (int i = 0; i < na; i++) {
+-        uint64_t q = al[i];
+-        if (!(q == p ? was : dropped[i])) continue;
+-        if (iv) mm_inval_add(iv, q, q + mm_hps);
+-        else mm_invalidate(q, mm_hps);
++    int na = mm_alias_pages(mm, p, al, MAX_ALIASES), n = 0;
++    for (int i = 0; i < na; i++)
++        if (al[i] != p && mm_watched(al[i])) al[n++] = al[i];
++    if (mm_watched(p)) al[n++] = p;
++    int was = n != 0;
++    /* A remote copy holds the mmap lock and defers invalidation until it
++     * unlocks. Guest faults and ordinary kernel copies can flush now. */
++    int clear = 1;
++    if (iv) {
++        for (int i = 0; i < n; i++) mm_inval_add(iv, al[i], al[i] + mm_hps);
++    } else if (was) clear = invalidate_watches(al, n);
++    if (clear) for (int i = 0; i < n; i++) {
++        uint64_t q = al[i];
++        if (mm_unwatch_bit(q) && q != p) mm_host_protect(q, mm_hps, wanted_prot(mm, q));
+     }
+-    if (!was) for (int i = 0; i < na; i++) if (dropped[i]) was = 1;   /* the write hit a view of watched code */
+-    if (!need_vma_write) return was; /* FOLL_FORCE writer: it opens the page itself (mm_temp_access) */
+-    mm_watch_lock();
++    /* Publish the fast path only after clearing the bits. Otherwise a new
++     * compiler could still see the old watch after the engine unlocked. */
++    if (was && !iv && !drops) atomic_store_explicit(&dropping, 0, memory_order_release);
++    if (!need_vma_write) { mm_watch_unlock(); return was; } /* FOLL_FORCE opens the page itself */
+     if (mm_watched(p)) { mm_watch_unlock(); return 2; } /* translated again meanwhile: the retry faults again */
+     int want = wanted_prot(mm, p);
+     int ret = 0;

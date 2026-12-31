@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Offline Darwin arm64 regression and optional paired benchmark for kernel/0002.
+"""Offline Darwin arm64 watch regressions and optional paired benchmark for kernel/0002 and 0005.
 
 python3 -IB tests/runtime/mm-watch.py --pairs 15
 Uses the pinned Git object (never the checkout's files) and two independent
@@ -21,7 +21,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 LOCAL = ROOT / 'build/fex-darwin'
 PIN = '44a589cadcc783cbbeb66e929f9bbbad3ad3adf0'
-PATCH = ROOT / 'patches/fex-darwin/kernel/0002-index-shared-watch-spans.patch'
+PATCHES = [ROOT / 'patches/fex-darwin/kernel' / name for name in (
+    '0002-index-shared-watch-spans.patch', '0005-watch-write-order.patch')]
 SOURCE = Path(__file__).with_suffix('.c').resolve()
 CASES = ('watch', 'shpart', 'vma', 'guard', 'map', 'shm', 'file', 'fork', 'window')
 
@@ -41,7 +42,8 @@ def build(folder, archive, patched, cases):
     run(folder, '/usr/bin/bsdtar', '-xf', archive, '--no-same-owner')
     if patched:
         run(folder, '/usr/bin/git', 'init', '-q', '--template=')
-        run(folder, '/usr/bin/git', 'apply', '--whitespace=error', '-p1', PATCH)
+        for patch in PATCHES:
+            run(folder, '/usr/bin/git', 'apply', '--whitespace=error', '-p1', patch)
     run(folder, 'cmake', '-G', 'Ninja', '-S', 'lkd', '-B', 'build', '-DCMAKE_BUILD_TYPE=Release',
         '-DCMAKE_OSX_ARCHITECTURES=arm64', '-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0',
         '-DCMAKE_C_COMPILER=/usr/bin/clang', log='configure.log')
@@ -57,6 +59,7 @@ def build(folder, archive, patched, cases):
     for case in cases:
         checks.append(case + ': ' + run(folder, f'./build/tests/test_mm_{case}', log=case + '.log').splitlines()[-1])
     if patched:
+        checks.append(run(folder, './mm-watch', '--order', log='order.log').strip())
         # Fail placement growth only in vma.c. The ordinary A/B libraries remain untouched.
         run(folder, *cc, '-Drealloc=mm_watch_realloc', '-c', 'lkd/src/mm/vma.c', '-o', 'vma.c.o')
         shutil.copyfile(folder / library, folder / 'fault.a')
@@ -114,7 +117,8 @@ def main():
                       GIT_NO_REPLACE_OBJECTS='1')
     archive = work / 'source.tar'
     run(work, '/usr/bin/git', '-C', args.source.resolve(), 'archive', '--format=tar', f'--output={archive}', PIN, 'lkd')
-    provenance = f'{PIN} voile-lkd\n{hashlib.sha256(PATCH.read_bytes()).hexdigest()} {PATCH.name}\n'
+    provenance = f'{PIN} voile-lkd\n' + ''.join(
+        f'{hashlib.sha256(patch.read_bytes()).hexdigest()} {patch.name}\n' for patch in PATCHES)
     (work / 'inputs.txt').write_text(provenance)
     cases = CASES + ('misc',) if args.with_rss else CASES
     build(work / 'A', archive, False, cases)
