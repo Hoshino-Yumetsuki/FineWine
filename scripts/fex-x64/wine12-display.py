@@ -28,7 +28,7 @@ PATCHES = ('wine/0001-child-surfaces.patch', 'wine/0002-work-area.patch',
            'wine/0003-layered-window-style.patch', 'wine/0004-owned-windows.patch',
            'wine/0005-deferred-gdi-flush.patch', 'wine/0006-client-frame.patch',
            'wine/0007-neptune-wsi-pacing.patch', 'wine/0009-gdi-surface-damage.patch',
-           'wine/0013-neptune-wsi-return.patch')
+           'wine/0013-neptune-wsi-return.patch', 'wine/0014-child-refresh.patch')
 
 
 def adapt(src, repo):
