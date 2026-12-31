@@ -1,0 +1,27 @@
+ntdll: pass zero-time NT polls straight through to Darwin NTSync.
+
+Zero is an already expired, absolute CLOCK_MONOTONIC deadline. No need to
+cross from AMD64 Wine into LKD twice just to poll a cached object. The
+same ioctl must still check the handles, consume ready objects and report
+alerts and abandoned mutexes. Preserve all nonzero deadline conversions.
+
+Test: tests/runtime/fex-x64-ntsync-poll.c
+
+Generated-by: LLM
+
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -409,7 +409,11 @@ static NTSTATUS linux_wait_objs( int device, DWORD count, const int *objs, WAIT_TYPE type,
+     {
+         args.timeout = ~(__u64)0;
+     }
+-    else if (timeout->QuadPart <= 0)
++    else if (!timeout->QuadPart)
++    {
++        args.timeout = 0;
++    }
++    else if (timeout->QuadPart < 0)
+     {
+         clock_gettime( CLOCK_MONOTONIC, &now );
+         args.timeout = ((ULONGLONG)now.tv_sec * NSECPERSEC) + now.tv_nsec + (-timeout->QuadPart * 100);
