@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Run only the self-built AMD64 ExQueueWorkItem pair on the packaged runner.
+"""Run the self-built AMD64 ExQueueWorkItem or SeQueryInformationToken pair.
 
-python3 -IB tests/runtime/fex-x64-work-items.py ROOT --fixtures NEW_C_TREE --work NEW_LOG_DIR
+python3 -IB tests/runtime/fex-x64-work-items.py [--token] ROOT --fixtures NEW_C_TREE --work NEW_LOG_DIR
 Use driver-work-item-build.sh for the C: tree and a new log path on the same
 APFS volume as ROOT. No installed prefix, driver path or command is accepted.
+For the token-only fixture pass --token to both the builder and this harness.
 """
 
 import argparse
@@ -22,9 +23,12 @@ import tempfile
 DRIVERS = runpy.run_path(str(Path(__file__).with_name('fex-x64-drivers.py')))
 SMOKE = DRIVERS['SMOKE']
 require = DRIVERS['require']
-TAG = 'work-items'
-CONTROLLER = 'driver-work-item.exe'
-DRIVER = DRIVERS['DRIVERS'] + 'driver-work-item.sys'
+
+
+class TokenSmoke(SMOKE['Smoke']):
+    def failure(self, tag, reason):
+        # The usual smoke diagnostic includes a raw tail of the runtime log.
+        return RuntimeError(f'{tag}: token fixture failed; see private logs')
 
 
 def verify(output, stderr):
@@ -52,7 +56,7 @@ def verify(output, stderr):
     print('\n'.join(lines), flush=True)
 
 
-def exercise(root, files, logs, home):
+def exercise(root, files, logs, home, controller, token):
     clone = home / 'runtime'
     session = DRIVERS['clone_runtime'](root, clone)
     session.write_text(DRIVERS['SESSION'])
@@ -63,13 +67,14 @@ def exercise(root, files, logs, home):
     for name, data in files.items():
         (folder / name).write_bytes(data)
 
-    smoke = SMOKE['Smoke'](clone, logs, home)
+    tag = 'token' if token else 'work-items'
+    smoke = (TokenSmoke if token else SMOKE['Smoke'])(clone, logs, home)
     del smoke.prefixes['B']
     smoke.env['PATH'] = '/usr/bin:/bin:/usr/sbin:/sbin'
     prefix = smoke.prefixes['A']
     config = prefix / 'finewine.json'
     meta = json.loads(config.read_bytes())
-    meta['settings'] = {'debugChannels': '-all,+pid,trace+driverinit'}
+    meta['settings'] = {'debugChannels': '-all' if token else '-all,+pid,trace+driverinit'}
     config.write_text(json.dumps(meta))
     state = home / 'Library/Application Support/FineWine-FEX-Darwin' / meta['id']
     require(not os.path.lexists(state), 'expected a fresh runner UUID')
@@ -77,11 +82,15 @@ def exercise(root, files, logs, home):
         hello = smoke.query('hello')
         require(hello.get('protocol') == 1 and hello.get('runner') == SMOKE['RUNTIME'], 'unexpected runner')
         require(smoke.query('check', 'A').get('ok') is True, 'runner check failed')
-        smoke.start(TAG, 'launch', 'A', '--path', SMOKE['CMD'], '--cwd', 'C:\\', args=('/d', '/c', 'C:\\' + CONTROLLER))
-        output = smoke.finish(TAG)
+        smoke.start(tag, 'launch', 'A', '--path', SMOKE['CMD'], '--cwd', 'C:\\', args=('/d', '/c', 'C:\\' + controller))
+        output = smoke.finish(tag)
         require(smoke.query('running', 'A').get('running') == [], 'runner still active after tree wait')
         require(DRIVERS['regular'](state / 'runner.owner') == os.fsencode(prefix), 'private state owner mismatch')
-        verify(output, smoke.log(TAG, 'stderr').read_bytes())
+        if token:
+            require(output.splitlines() == [b'driver-token: PASS (stopped, host exited 0, service deleted)'],
+                    'missing or unexpected token fixture result')
+        else:
+            verify(output, smoke.log(tag, 'stderr').read_bytes())
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, signal.SIG_IGN)
@@ -93,10 +102,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                      allow_abbrev=False)
     parser.add_argument('root', type=Path, help='trusted packaged Wine 12 Darwin FEX runtime')
+    parser.add_argument('--token', action='store_true', help='only the local primary-token query fixture')
     parser.add_argument('--fixtures', type=Path, required=True, help='output of driver-work-item-build.sh')
     parser.add_argument('--work', type=Path, required=True, help='new directory for logs')
     args = parser.parse_args()
-    files = DRIVERS['fixtures'](args.fixtures, (CONTROLLER, DRIVER))
+    fixture = 'driver-token' if args.token else 'driver-work-item'
+    controller = fixture + '.exe'
+    files = DRIVERS['fixtures'](args.fixtures, (controller, DRIVERS['DRIVERS'] + fixture + '.sys'))
     root, logs = args.root.resolve(strict=True), args.work.resolve()
     DRIVERS['regular'](root / 'runner.py')
     DRIVERS['image'](root / 'probes/fex-x64-launch.exe')
@@ -105,8 +117,8 @@ def main():
     args.work.mkdir(mode=0o700, exist_ok=False)
     print(f'Logs: {logs}', flush=True)
     with tempfile.TemporaryDirectory(dir=logs, prefix='private-') as tmp:
-        exercise(root, files, logs, Path(tmp))
-    print('fex-x64-work-items: PASS')
+        exercise(root, files, logs, Path(tmp), controller, args.token)
+    print('driver-token: PASS' if args.token else 'fex-x64-work-items: PASS')
 
 
 if __name__ == '__main__':

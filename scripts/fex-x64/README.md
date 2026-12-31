@@ -565,10 +565,10 @@ to distinguish dispatcher timeout, early process exit and later command
 failure without emitting names or command lines. A connected dispatcher is
 not proof that a service is running, nor that a driver has initialized.
 
-### Executive work items, cross-host drivers and KMDF
+### Executive work items, token queries, cross-host drivers and KMDF
 
 Pass `--driver-fixtures` to `build.py` to keep the AMD64 test binaries in
-`$RT/driver-fixtures/notify` and `$RT/driver-fixtures/work-items`. For KMDF, set `WDF_SRC` to a local checkout at
+`$RT/driver-fixtures/{notify,work-items,token}`. For KMDF, set `WDF_SRC` to a local checkout at
 `KMDF_WDF_COMMIT` from `finewine-sources.lock` and pass the two provider flags
 above. The build additionally produces `$RT/driver-fixtures/kmdf` against the
 same Wine object tree. These folders are **not** mounted or installed on a
@@ -578,6 +578,9 @@ normal launch. Do not copy them to a game prefix.
 python3 -IB tests/runtime/fex-x64-work-items.py "$RT" \
     --fixtures "$RT/driver-fixtures/work-items" \
     --work "$(mktemp -d)/work-items"
+python3 -IB tests/runtime/fex-x64-work-items.py --token "$RT" \
+    --fixtures "$RT/driver-fixtures/token" \
+    --work "$(mktemp -d)/token"
 # Omit the --kmdf line when testing only notifications.
 python3 -IB tests/runtime/fex-x64-drivers.py "$RT" \
     --notify "$RT/driver-fixtures/notify" \
@@ -591,6 +594,11 @@ statically imports `ExQueueWorkItem` (0284). It queues from DISPATCH_LEVEL,
 checks that the callback can wait on the submitter at PASSIVE_LEVEL, requeues
 across delayed and critical queues, then frees the item from its last callback.
 The controller requires a real unload request and a clean driver-host exit.
+The separate `--token` driver statically imports `SeQueryInformationToken`
+(0295). It compares records for the host's own primary token with Wine's
+`ZwQueryInformationToken`, checks distinct pool allocations and embedded
+SIDs, and tests the session DWORD and error paths. No token contents leave
+the driver. This is a Wine consistency check, not a native Windows oracle.
 The notification tests
 check process and thread lifetimes across two driver hosts, reentrancy, and
 image loads/removal. The KMDF tests verify an installed provider by digest,

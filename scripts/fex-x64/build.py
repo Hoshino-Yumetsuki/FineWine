@@ -228,7 +228,7 @@ def main():
     parser.add_argument('--wine-source', type=Path, help='FineWine Wine checkout; read only',
                         default=os.getenv('WINE_SRC_DIR') or REPO / 'build/finewine-runtime-src')
     parser.add_argument('--driver-fixtures', action='store_true',
-                        help='retain the AMD64 notification and work-item tests and, with WDF_SRC, KMDF tests')
+                        help='retain AMD64 notification, work-item and token tests and, with WDF_SRC, KMDF tests')
     parser.add_argument('--kmdf-provider', type=Path, help='trusted local AMD64 build of Wdf01000.sys')
     parser.add_argument('--kmdf-sha256', help='required digest of that local KMDF build')
     args = parser.parse_args()

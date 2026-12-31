@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * A single, input-free IOCTL in a disposable AMD64 Wine driver host.
- * Build both images with driver-work-item-build.sh.
+ * Build both images with driver-work-item-build.sh. With --token the same
+ * controller and driver lifecycle run only the primary-token probe.
  */
 #if !defined(FINEWINE_FEX_X64_TEST) || !defined(__x86_64__) || defined(_M_ARM64EC)
 #error This fixture requires an AMD64 Wine test build
@@ -24,15 +25,38 @@
 #include "driver-test-target.h"
 #endif
 
-#define SERVICE L"FineWineWorkItem"
 #define PROBE CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
+#ifdef DRIVER_TOKEN
+#define SERVICE L"FineWineToken"
+#define FIXTURE "driver-token"
+struct report { ULONG host; LONG failure; };
+#else
+#define SERVICE L"FineWineWorkItem"
+#define FIXTURE "driver-work-item"
 struct report
 {
     ULONG host, caller, tid[3], pid[3], irql[3];
     LONG calls, freed, failure;
 };
+#endif
 
 #ifdef DRIVER_WORK_ITEM_KERNEL
+#define EXPECT(expr) do { if (!(expr)) InterlockedCompareExchange(&result.failure, __LINE__, 0); } while (0)
+static UNICODE_STRING link = RTL_CONSTANT_STRING(L"\\DosDevices\\" SERVICE);
+static struct report result;
+static LONG started;
+
+#ifdef DRIVER_TOKEN
+#include "driver-token.h"
+
+static NTSTATUS probe(DRIVER_OBJECT *driver, struct report *out)
+{
+    (void)driver;
+    if (InterlockedExchange(&started, 1)) return STATUS_INVALID_DEVICE_STATE;
+    *out = result;
+    return STATUS_SUCCESS;
+}
+#else
 extern DECLSPEC_IMPORT PEPROCESS PsInitialSystemProcess;
 
 C_ASSERT(sizeof(WORK_QUEUE_ITEM) == 32);
@@ -40,12 +64,9 @@ C_ASSERT(FIELD_OFFSET(WORK_QUEUE_ITEM, WorkerRoutine) == 16);
 C_ASSERT(FIELD_OFFSET(WORK_QUEUE_ITEM, Parameter) == 24);
 
 #define TAG 0x6b725746 /* FWrk */
-#define EXPECT(expr) do { if (!(expr)) InterlockedCompareExchange(&result.failure, __LINE__, 0); } while (0)
-static UNICODE_STRING link = RTL_CONSTANT_STRING(L"\\DosDevices\\" SERVICE);
-static struct report result;
 static WORK_QUEUE_ITEM *item;
 static KEVENT entered, release, done[3];
-static LONG started, cookie;
+static LONG cookie;
 static volatile LONG queued;
 
 static NTSTATUS wait_event(KEVENT *event, ULONG ms)
@@ -149,6 +170,7 @@ static NTSTATUS probe(DRIVER_OBJECT *driver, struct report *out)
     *out = result;
     return STATUS_SUCCESS;
 }
+#endif
 
 static NTSTATUS WINAPI dispatch(DEVICE_OBJECT *device, IRP *irp)
 {
@@ -185,6 +207,10 @@ NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *key)
 
     if (!RtlEqualUnicodeString(key, &service, TRUE)) return STATUS_INVALID_PARAMETER;
     result.host = HandleToULong(PsGetCurrentProcessId());
+#ifdef DRIVER_TOKEN
+    /* Use the local driver host, not the IOCTL requestor or a work queue. */
+    test_primary_token();
+#endif
     driver->DriverUnload = unload;
     driver->MajorFunction[IRP_MJ_CREATE] = driver->MajorFunction[IRP_MJ_CLEANUP] =
     driver->MajorFunction[IRP_MJ_CLOSE] = driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = dispatch;
@@ -195,8 +221,8 @@ NTSTATUS WINAPI DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *key)
     return status;
 }
 #else
-#define CONTROLLER L"C:\\driver-work-item.exe"
-#define IMAGE L"C:\\windows\\system32\\drivers\\driver-work-item.sys"
+#define CONTROLLER L"C:\\" FIXTURE L".exe"
+#define IMAGE L"C:\\windows\\system32\\drivers\\" FIXTURE L".sys"
 
 static BOOL wait_service(SC_HANDLE service, DWORD state)
 {
@@ -228,8 +254,13 @@ static BOOL stop_service(SC_HANDLE service)
 static BOOL exercise(HANDLE device, HANDLE *host)
 {
     struct report r;
-    DWORD bytes, i;
+    DWORD bytes;
     if (!DeviceIoControl(device, PROBE, NULL, 0, &r, sizeof(r), &bytes, NULL) || bytes != sizeof(r)) return FALSE;
+#ifdef DRIVER_TOKEN
+    if (r.failure) fprintf(stderr, "driver-token: check failed at line %ld\n", r.failure);
+    if (!r.host || r.host == GetCurrentProcessId() || r.failure) return FALSE;
+#else
+    DWORD i;
     printf("driver-work-item: host=%lu caller=%lu callbacks=%ld freed=%ld failure_line=%ld\n",
            r.host, r.caller, r.calls, r.freed, r.failure);
     for (i = 0; i < 3; ++i)
@@ -238,6 +269,7 @@ static BOOL exercise(HANDLE device, HANDLE *host)
         r.failure || r.calls != 3 || r.freed != 1) return FALSE;
     for (i = 0; i < 3; ++i)
         if (!r.tid[i] || r.tid[i] == r.caller || !r.pid[i] || r.pid[i] != r.pid[0] || r.irql[i]) return FALSE;
+#endif
     *host = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, r.host);
     return *host && WaitForSingleObject(*host, 0) == WAIT_TIMEOUT;
 }
@@ -267,7 +299,7 @@ int main(int argc, char **argv)
             if (!CloseHandle(device)) ok = FALSE;
         }
     }
-    if (!ok) fprintf(stderr, "driver-work-item: start or probe failed (error %lu)\n", GetLastError());
+    if (!ok) fprintf(stderr, FIXTURE ": start or probe failed (error %lu)\n", GetLastError());
     if (started && !stop_service(service)) ok = FALSE;
     if (host)
     {
@@ -277,7 +309,7 @@ int main(int argc, char **argv)
     if (!DeleteService(service)) ok = FALSE;
     CloseServiceHandle(service);
     if (!ok) return 1;
-    puts("driver-work-item: PASS (stopped, host exited 0, service deleted)");
+    puts(FIXTURE ": PASS (stopped, host exited 0, service deleted)");
     return 0;
 }
 #endif
