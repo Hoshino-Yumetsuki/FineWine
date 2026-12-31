@@ -16,3 +16,10 @@ BOOL FWMacWantsRoundedCorners(NSWindow *window, BOOL fullscreen, BOOL customShap
 void FWMacSetRoundedCorners(CALayer *layer, BOOL round);
 void FWMacConfigureMetal(CAMetalLayer *layer, CGFloat scale);
 void FWMacSetMetalHUD(CAMetalLayer *layer, BOOL shown);
+
+/* Standard Cocoa menu commands. Wine provides localized resources in its
+ * own process, while the detached host reads the same strings from its bundle. */
+void FWMacAddVisibilityCommands(NSMenu *menu, NSString *hide, NSString *hideOthers, NSString *showAll);
+void FWMacAddWindowCommands(NSMenu *menu, NSString *minimize, NSString *zoom);
+void FWMacAddArrangeCommand(NSMenu *menu, NSString *bringAll);
+void FWMacAddHUDCommand(NSMenu *menu, id target, SEL action, NSString *title);

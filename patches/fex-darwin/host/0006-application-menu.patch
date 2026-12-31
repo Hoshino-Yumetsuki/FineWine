@@ -1,0 +1,77 @@
+wsd: use the shared native application and window menus.
+
+Resolve Wine menu resources through the signed bundle. Read the program
+label only from the runner, never from window contents. Update live Metal
+layers and remember the HUD state for newly created presentations.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+index 2b926d5..1e05aa5 100644
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -2682,6 +2682,15 @@ static void overlay_left(void) {
+ @interface WsdAppDelegate : NSObject <NSApplicationDelegate>
+ @end
+ @implementation WsdAppDelegate
++- (void)toggleMetalHUD:(NSMenuItem *)sender {
++  g_metal_hud = !g_metal_hud;
++  for (WsdClient *c in g_clients)
++    for (WsdWindow *window in c.windows.allValues) {
++      FWMacSetMetalHUD(window.layer, g_metal_hud && !window.overlay);
++      if (window.overlay) FWMacSetMetalHUD(window.overlay.layer, g_metal_hud);
++    }
++  sender.state = g_metal_hud ? NSControlStateValueOn : NSControlStateValueOff;
++}
+ - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
+   NSUInteger asked = 0;
+   for (WsdClient *c in g_clients)
+@@ -2757,20 +2766,37 @@ static void overlay_left(void) {
+ }
+ @end
+
+-/* The application menu: the bundle's name (Obelisk starts wsd from a bundle named after the game), Hide and Quit. */
++/* These keys come from winemac.rc and Wine's PO catalogs at packaging
++ * time. The native host has no Wine address space or guest resource DLL. */
++static NSString *menu_title(NSString *key) {
++  return [NSBundle.mainBundle localizedStringForKey:key value:nil table:nil];
++}
+ static void make_menu(void) {
+-  NSString *name = NSBundle.mainBundle.infoDictionary[@"CFBundleName"] ?: NSProcessInfo.processInfo.processName;
+-  BOOL fr = [NSLocale.preferredLanguages.firstObject hasPrefix:@"fr"];
++  NSString *name = NSProcessInfo.processInfo.environment[@"FINEWINE_PROGRAM_NAME"];
++  if (name.length) NSProcessInfo.processInfo.processName = name;
++  else name = NSBundle.mainBundle.infoDictionary[@"CFBundleName"] ?: NSProcessInfo.processInfo.processName;
+   NSMenu *bar = [NSMenu new], *menu = [[NSMenu alloc] initWithTitle:name];
+-  NSMenuItem *item = [NSMenuItem new];
+-  [menu addItemWithTitle:[(fr ? @"Masquer " : @"Hide ") stringByAppendingString:name] action:@selector(hide:)
+-           keyEquivalent:@"h"];
+-  [menu addItem:NSMenuItem.separatorItem];
+-  [menu addItemWithTitle:[(fr ? @"Quitter " : @"Quit ") stringByAppendingString:name] action:@selector(terminate:)
+-           keyEquivalent:@"q"];
+-  item.submenu = menu;
+-  [bar addItem:item];
++  NSString *hide = [menu_title(@"STRING_MENU_ITEM_HIDE_APPNAME") stringByReplacingOccurrencesOfString:@"%@" withString:name];
++  FWMacAddVisibilityCommands(menu, hide, menu_title(@"STRING_MENU_ITEM_HIDE_OTHERS"), menu_title(@"STRING_MENU_ITEM_SHOW_ALL"));
++  NSString *quit = [menu_title(@"STRING_MENU_ITEM_QUIT_APPNAME") stringByReplacingOccurrencesOfString:@"%@" withString:name];
++  [menu addItemWithTitle:quit action:@selector(terminate:) keyEquivalent:@"q"];
++  NSMenuItem *app = [NSMenuItem new];
++  app.submenu = menu;
++  [bar addItem:app];
++  NSMenu *windows = [[NSMenu alloc] initWithTitle:menu_title(@"STRING_MENU_WINDOW")];
++  FWMacAddWindowCommands(windows, menu_title(@"STRING_MENU_ITEM_MINIMIZE"), menu_title(@"STRING_MENU_ITEM_ZOOM"));
++  FWMacAddArrangeCommand(windows, menu_title(@"STRING_MENU_ITEM_BRING_ALL_TO_FRONT"));
++  if (getenv("MTL_HUD_ENABLED") && atoi(getenv("MTL_HUD_ENABLED"))) {
++    [windows addItem:NSMenuItem.separatorItem];
++    FWMacAddHUDCommand(windows, NSApp.delegate, @selector(toggleMetalHUD:), @"Metal HUD");
++    windows.itemArray.lastObject.state = g_metal_hud ? NSControlStateValueOn : NSControlStateValueOff;
++  }
++  NSMenuItem *top = [NSMenuItem new];
++  top.title = windows.title;
++  top.submenu = windows;
++  [bar addItem:top];
+   NSApp.mainMenu = bar;
++  NSApp.windowsMenu = windows;
+ }
+
+ static int make_listener(const char *dir, char *path_out, size_t path_cap) {

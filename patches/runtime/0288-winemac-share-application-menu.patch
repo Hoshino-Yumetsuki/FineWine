@@ -1,0 +1,73 @@
+winemac: share native visibility, window and Metal HUD commands.
+
+Use the existing Wine strings and controller actions in the in-process
+adapter. Keep keyboard equivalents in FineWineMacHost for both adapters.
+
+Generated-by: LLM
+
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 1353950..555fbd9 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1154,18 +1154,8 @@ - (void) transformProcessToForeground:(BOOL)activateIfTransformed
+                 title = [NSString stringWithFormat:WineLocalizedString(STRING_MENU_ITEM_HIDE_APPNAME), bundleName];
+             else
+                 title = WineLocalizedString(STRING_MENU_ITEM_HIDE);
+-            item = [submenu addItemWithTitle:title action:@selector(hide:) keyEquivalent:@""];
+-
+-            item = [submenu addItemWithTitle:WineLocalizedString(STRING_MENU_ITEM_HIDE_OTHERS)
+-                                      action:@selector(hideOtherApplications:)
+-                               keyEquivalent:@"h"];
+-            [item setKeyEquivalentModifierMask:NSEventModifierFlagCommand | NSEventModifierFlagOption];
+-
+-            item = [submenu addItemWithTitle:WineLocalizedString(STRING_MENU_ITEM_SHOW_ALL)
+-                                      action:@selector(unhideAllApplications:)
+-                               keyEquivalent:@""];
+-
+-            [submenu addItem:[NSMenuItem separatorItem]];
++            FWMacAddVisibilityCommands(submenu, title, WineLocalizedString(STRING_MENU_ITEM_HIDE_OTHERS),
++                                       WineLocalizedString(STRING_MENU_ITEM_SHOW_ALL));
+
+             // FineWine: what Windows offers when a program's taskbar button is right-clicked,
+             // for the program's front window: restore, minimize, maximize, close. No keyboard
+@@ -1194,22 +1184,15 @@ - (void) transformProcessToForeground:(BOOL)activateIfTransformed
+
+             // Window menu
+             submenu = [[[NSMenu alloc] initWithTitle:WineLocalizedString(STRING_MENU_WINDOW)] autorelease];
+-            [submenu addItemWithTitle:WineLocalizedString(STRING_MENU_ITEM_MINIMIZE)
+-                               action:@selector(performMiniaturize:)
+-                        keyEquivalent:@""];
+-            [submenu addItemWithTitle:WineLocalizedString(STRING_MENU_ITEM_ZOOM)
+-                               action:@selector(performZoom:)
+-                        keyEquivalent:@""];
++            FWMacAddWindowCommands(submenu, WineLocalizedString(STRING_MENU_ITEM_MINIMIZE),
++                                   WineLocalizedString(STRING_MENU_ITEM_ZOOM));
+             item = [submenu addItemWithTitle:WineLocalizedString(STRING_MENU_ITEM_ENTER_FULL_SCREEN)
+                                       action:@selector(toggleFullScreen:)
+                                keyEquivalent:@"f"];
+             [item setKeyEquivalentModifierMask:NSEventModifierFlagCommand |
+                                                NSEventModifierFlagOption |
+                                                NSEventModifierFlagControl];
+-            [submenu addItem:[NSMenuItem separatorItem]];
+-            [submenu addItemWithTitle:WineLocalizedString(STRING_MENU_ITEM_BRING_ALL_TO_FRONT)
+-                               action:@selector(arrangeInFront:)
+-                        keyEquivalent:@""];
++            FWMacAddArrangeCommand(submenu, WineLocalizedString(STRING_MENU_ITEM_BRING_ALL_TO_FRONT));
+             item = [[[NSMenuItem alloc] init] autorelease];
+             [item setTitle:WineLocalizedString(STRING_MENU_WINDOW)];
+             [item setSubmenu:submenu];
+@@ -1218,13 +1201,7 @@ - (void) transformProcessToForeground:(BOOL)activateIfTransformed
+             // FineWine: a View menu with Metal's performance overlay, shown and hidden while
+             // the program runs. Option-F12 does the same from the keyboard (see -handleEvent:).
+             submenu = [[[NSMenu alloc] initWithTitle:@"View"] autorelease];
+-            item = [submenu addItemWithTitle:@"Show Metal HUD"
+-                                      action:@selector(toggleMetalHUD:)
+-                               keyEquivalent:@"h"];
+-            /* Control-Command-H: no function key in it, which on a Mac's own keyboard needs Fn
+-             * and otherwise changes the volume. Option-F12 works as well (-handleEvent:). */
+-            [item setKeyEquivalentModifierMask:NSEventModifierFlagControl | NSEventModifierFlagCommand];
+-            [item setTarget:self];
++            FWMacAddHUDCommand(submenu, self, @selector(toggleMetalHUD:), @"Show Metal HUD");
+             /* FineWine: MetalFX upscaling of a picture smaller than its window, switched while
+              * the program runs. Control-Command-U. */
+             item = [submenu addItemWithTitle:@"MetalFX Upscaling"

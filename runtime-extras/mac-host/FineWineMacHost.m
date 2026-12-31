@@ -69,3 +69,33 @@ void FWMacSetMetalHUD(CAMetalLayer *layer, BOOL shown)
     if (@available(macOS 13.0, *))
         layer.developerHUDProperties = shown ? @{ @"mode": @"default" } : @{ @"mode": @"off" };
 }
+
+/* Standard Cocoa menu commands. Targets for system actions follow the
+ * responder chain. Avoid stealing game shortcuts such as Command-M. */
+void FWMacAddVisibilityCommands(NSMenu *menu, NSString *hide, NSString *hideOthers, NSString *showAll)
+{
+    [menu addItemWithTitle:hide action:@selector(hide:) keyEquivalent:@""];
+    NSMenuItem *item = [menu addItemWithTitle:hideOthers action:@selector(hideOtherApplications:) keyEquivalent:@"h"];
+    item.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    [menu addItemWithTitle:showAll action:@selector(unhideAllApplications:) keyEquivalent:@""];
+    [menu addItem:NSMenuItem.separatorItem];
+}
+
+void FWMacAddWindowCommands(NSMenu *menu, NSString *minimize, NSString *zoom)
+{
+    [menu addItemWithTitle:minimize action:@selector(performMiniaturize:) keyEquivalent:@""];
+    [menu addItemWithTitle:zoom action:@selector(performZoom:) keyEquivalent:@""];
+}
+
+void FWMacAddArrangeCommand(NSMenu *menu, NSString *bringAll)
+{
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:bringAll action:@selector(arrangeInFront:) keyEquivalent:@""];
+}
+
+void FWMacAddHUDCommand(NSMenu *menu, id target, SEL action, NSString *title)
+{
+    NSMenuItem *item = [menu addItemWithTitle:title action:action keyEquivalent:@"h"];
+    item.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+    item.target = target;
+}

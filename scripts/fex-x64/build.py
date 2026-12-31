@@ -64,7 +64,7 @@ def graphics_manifest(output, d3d12):
     (output / 'backend.json').write_text(json.dumps(config, indent=2) + '\n')
 
 
-def finish(output, target, d3d12):
+def finish(output, target, d3d12, wine_source):
     graphics_manifest(output, d3d12)
     run(sys.executable, '-IB', HERE / 'verify-images.py', '--graphics', output)
     for name in ('fex-x64-echo.exe', 'fex-x64-cjk.exe'):
@@ -78,9 +78,13 @@ def finish(output, target, d3d12):
     path = app / 'Contents/MacOS/wsd'
     path.parent.mkdir(parents=True)
     shutil.copy(output / 'bin/wsd', path)
+    # Use the same patched export as build_wine, never the checkout or the
+    # build machine's preferred language. Cocoa negotiates the .lproj files.
+    menus = runpy.run_path(str(HERE / 'menu-resources.py'))
+    menus['generate'](wine_source, app / 'Contents/Resources')
     info = dict(CFBundleIdentifier='org.finewine.fex-darwin.display', CFBundleName='FineWine FEX Display',
                 CFBundleExecutable='wsd', CFBundlePackageType='APPL', CFBundleVersion='1',
-                CFBundleShortVersionString='0.1.0', NSHighResolutionCapable=True)
+                CFBundleShortVersionString='0.1.0', CFBundleDevelopmentRegion='en', NSHighResolutionCapable=True)
     (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
     run('/usr/bin/codesign', '-s', '-', '-f', app)
     run('/usr/bin/codesign', '--verify', '--strict', app)
@@ -201,7 +205,7 @@ def package(args):
         (work / 'FineWineRunnerPlan').rename(output / 'bin/FineWineRunnerPlan')
         (work / 'host/licenses/fex-darwin').rename(output / 'licenses/fex-darwin')
         (work / 'probes').rename(output / 'probes')
-        finish(output, target, args.d3d12)
+        finish(output, target, args.d3d12, work / 'src')
         runpy.run_path(str(HERE / 'prepare-display.py'))['publish'](output, target)
     print(f'Built {target}. No app or prefix was changed.')
 
