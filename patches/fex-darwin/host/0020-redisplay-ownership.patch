@@ -1,0 +1,177 @@
+wsd: retry with pixels owned by the display plane
+
+A client can overwrite a shared buffer as soon as it receives EV_RELEASE.
+Save the displayed color to a reusable private attachment in the same
+pass, or retain the private MetalFX output. Keep releasing on completion.
+Only the latest encoded submission may schedule a silent retry.
+
+Tests: tests/winemac/run-fex-{region-release,presentation,effects,pacing}.sh
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -43,7 +43,7 @@
+ 
+ static id<MTLDevice> g_dev;
+ static id<MTLCommandQueue> g_queue;
+-static id<MTLRenderPipelineState> g_pipe;
++static id<MTLRenderPipelineState> g_pipe, g_save_pipe;
+ static BOOL g_exit_on_disconnect;
+ typedef struct { double x, y; } WsdScale; /* pixels per point on each axis, see scale_at() */
+ static BOOL g_retina = YES, g_metal_hud, g_metal_fx;
+@@ -100,8 +100,26 @@
+      "  float2 p = float2((vid << 1) & 2, vid & 2);\n"
+      "  VO o; o.pos = float4(p * 2.0 - 1.0, 0.0, 1.0); o.uv = float2(p.x, 1.0 - p.y); return o; }\n"
+      "fragment float4 fmain(VO in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+-     "  return t.read(uint2(in.pos.xy)); }\n";
++     "  return t.read(uint2(in.pos.xy)); }\n"
++     "struct Saved { float4 drawable [[color(0)]]; float4 image [[color(1)]]; };\n"
++     "fragment Saved fsave(VO in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
++     "  float4 p = t.read(uint2(in.pos.xy)); return Saved{p, p}; }\n";
+ 
++static BOOL create_pipelines(NSError **error) {
++  id<MTLLibrary> lib = [g_dev newLibraryWithSource:kShader options:nil error:error];
++  if (!lib) return NO;
++  MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
++  pd.vertexFunction = [lib newFunctionWithName:@"vmain"];
++  pd.fragmentFunction = [lib newFunctionWithName:@"fmain"];
++  pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
++  g_pipe = [g_dev newRenderPipelineStateWithDescriptor:pd error:error];
++  if (!g_pipe) return NO;
++  pd.fragmentFunction = [lib newFunctionWithName:@"fsave"];
++  pd.colorAttachments[1].pixelFormat = MTLPixelFormatBGRA8Unorm;
++  g_save_pipe = [g_dev newRenderPipelineStateWithDescriptor:pd error:error];
++  return g_save_pipe != nil;
++}
++
+ @class WsdClient;
+ 
+ @interface WsdBuffer : NSObject
+@@ -223,9 +241,11 @@
+ @property(strong) CADisplayLink *link;
+ /* pending (mailbox) frame */
+ @property(strong) WsdBuffer *pendingBuffer;
+-/* last encoded buffer, shown again (without events) when its frame was never displayed, e.g. the first frame
+- * after WINDOW_SHOW of a window that is not yet on screen, while the client has nothing newer to present */
++/* Keep the original geometry for input. After EV_RELEASE only the
++ * plane's private image, never the producer's pixels, can be shown again. */
+ @property(strong) WsdBuffer *lastBuffer;
++@property(strong) id<MTLTexture> redisplayTexture;
++@property uint64_t frameGeneration;
+ @property BOOL redisplay;
+ @property int redisplayTries;
+ @property uint64_t pendingSerial, pendingClientNs, pendingReceivedNs;
+@@ -1523,7 +1543,10 @@
+ - (void)tickPlane {
+   WsdBuffer *b = self.pendingBuffer;
+   BOOL redisplay = NO;
+-  if (!b && self.redisplay && self.lastBuffer && !self.lastBuffer.detached) { b = self.lastBuffer; redisplay = YES; }
++  if (!b && self.redisplay && self.redisplayTexture && !self.lastBuffer.detached) {
++    b = self.lastBuffer;
++    redisplay = YES;
++  }
+   if (!b || !self.window.visible) return;
+   /* A window macOS does not show (covered, on another Space, the screen locked) has its drawables no longer taken:
+    * nextDrawable would hold the main queue up to a second, and every message and buffer release with it (2026-10-22:
+@@ -1538,31 +1561,58 @@
+   uint64_t tick_ns = now_ns();
+   /* A popup may submit only one image. Size its drawable BEFORE acquisition,
+    * or the first frame is filtered down to points and magnified again. */
+-  CGSize want = [self drawableForSource:b.texture];
++  id<MTLTexture> source = redisplay ? self.redisplayTexture : b.texture;
++  CGSize want = redisplay ? CGSizeMake(source.width, source.height) : [self drawableForSource:source];
+   if (!CGSizeEqualToSize(self.layer.drawableSize, want)) self.layer.drawableSize = want;
+   id<CAMetalDrawable> d = [self.layer nextDrawable];
+   if (!d || d.texture.width != want.width || d.texture.height != want.height) return; /* keep it pending */
+   uint64_t acquired_ns = now_ns();
+   self.pendingDrawables++;
+-  if (redisplay) self.redisplay = NO;
+-  else { self.pendingBuffer = nil; self.lastBuffer = b; self.redisplayTries = 0; self.overlayGone = NO; }
++  self.redisplay = NO;
++  if (!redisplay) {
++    self.pendingBuffer = nil;
++    self.lastBuffer = b;
++    self.redisplayTries = 0;
++    self.overlayGone = NO;
++    self.frameGeneration++;
++  }
++  uint64_t generation = self.frameGeneration;
+ 
+   MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+   rp.colorAttachments[0].texture = d.texture;
+   rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+   id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+-  id<MTLTexture> source = b.texture;
+-  if (self.spatial) {
++  id<MTLTexture> save = nil;
++  if (!redisplay && self.spatial) {
+     /* One ordered Metal queue; no CPU readback, separate queue fence, or
+      * new per-frame texture. Keep the layer framebuffer-only for the HUD. */
+     self.spatial.colorTexture = source;
+     [self.spatial encodeToCommandBuffer:cb];
+     self.spatial.colorTexture = nil;
+     source = self.scaled;
++    self.redisplayTexture = source;
++  } else if (!redisplay) {
++    /* Store both colors in one pass. The queue orders reuse of this
++     * attachment across frames; a retry only reads it. MetalFX above
++     * already owns a private result and needs no extra store. */
++    save = self.redisplayTexture;
++    if (save.width != source.width || save.height != source.height || !(save.usage & MTLTextureUsageRenderTarget)) {
++      MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++                                    width:source.width height:source.height mipmapped:NO];
++      td.storageMode = MTLStorageModePrivate;
++      td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++      self.redisplayTexture = save = [g_dev newTextureWithDescriptor:td];
++    }
++    /* If allocation failed the original draw still works, without retry. */
++    if (save) {
++      rp.colorAttachments[1].texture = save;
++      rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
++      rp.colorAttachments[1].storeAction = MTLStoreActionStore;
++    }
+   }
+   id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+-  [enc setRenderPipelineState:g_pipe];
++  [enc setRenderPipelineState:save ? g_save_pipe : g_pipe];
+   [enc setFragmentTexture:source atIndex:0];
+   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+   [enc endEncoding];
+@@ -1622,8 +1672,9 @@
+         sw.statLastRx = e2.received_ns;
+         sw.statLastNs = e2.presented_ns;
+       }
+-      /* never displayed and nothing newer queued: show the same buffer again on a later tick (bounded) */
+-      if (!e2.presented_ns && !sw.pendingBuffer && sw.lastBuffer == b && sw.redisplayTries < 240) {
++      /* A newer submission can reuse the same buffer before this callback. */
++      if (!e2.presented_ns && !sw.pendingBuffer && sw.frameGeneration == generation &&
++          sw.lastBuffer == b && !b.detached && sw.redisplayTexture && sw.redisplayTries < 240) {
+         sw.redisplayTries++;
+         sw.redisplay = YES;
+       }
+@@ -1863,6 +1914,7 @@
+   WsdBuffer *pending = o.pendingBuffer;
+   o.pendingBuffer = nil;
+   o.lastBuffer = nil;
++  o.redisplayTexture = nil;
+   [o.layer removeFromSuperlayer];
+   if (!self.overlay && !self.childPlanes.count) self.overlayGone = YES;
+   if (g_metal_hud) [self updateMetalHUD];
+@@ -3237,13 +3289,7 @@
+         "wsd.audio.clock", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+     g_audio_run = [NSMutableArray array];
+     NSError *err = nil;
+-    id<MTLLibrary> lib = [g_dev newLibraryWithSource:kShader options:nil error:&err];
+-    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+-    pd.vertexFunction = [lib newFunctionWithName:@"vmain"];
+-    pd.fragmentFunction = [lib newFunctionWithName:@"fmain"];
+-    pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+-    g_pipe = lib ? [g_dev newRenderPipelineStateWithDescriptor:pd error:&err] : nil;
+-    if (!g_pipe) { LOG("Metal setup failed: %s", err.localizedDescription.UTF8String); return 1; }
++    if (!create_pipelines(&err)) { LOG("Metal setup failed: %s", err.localizedDescription.UTF8String); return 1; }
+ 
+     static char path[128];
+     int ls = make_listener(dir, path, sizeof(path));

@@ -175,13 +175,7 @@ int main(void)
         g_dev = MTLCreateSystemDefaultDevice();
         g_queue = [g_dev newCommandQueue];
         NSError *error = nil;
-        id<MTLLibrary> lib = [g_dev newLibraryWithSource:kShader options:nil error:&error];
-        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = [lib newFunctionWithName:@"vmain"];
-        pd.fragmentFunction = [lib newFunctionWithName:@"fmain"];
-        pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        g_pipe = lib ? [g_dev newRenderPipelineStateWithDescriptor:pd error:&error] : nil;
-        if (!g_pipe) { NSLog(@"%@", error); return 1; }
+        if (!create_pipelines(&error)) { NSLog(@"%@", error); return 1; }
         TestClient *client = [TestClient new];
         client.windows = [NSMutableDictionary dictionary];
         [g_clients addObject:client];
