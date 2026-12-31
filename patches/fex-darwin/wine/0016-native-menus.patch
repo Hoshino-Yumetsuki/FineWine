@@ -1,0 +1,166 @@
+wineobelisk: publish Win32 menus to the negotiated Mac display host.
+
+Use the same win32u tree, message loop and command handling as winemac.
+The window thread owns callbacks. Window cookies and snapshot ordinals
+keep stale actions away from reused slots. Older hosts keep Wine menus.
+
+Test: native-menus.c, with the matching host 0018.
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -55,6 +55,7 @@
+ #include "unixlib.h"
+ #include "wsd_protocol.h"
+ #include "finewine-surface.h"
++#include "finewine-menu.h"
+
+ WINE_DEFAULT_DEBUG_CHANNEL(obelisk);
+
+@@ -101,6 +102,9 @@
+     BOOL  minimized; /* in the Dock */
+     BOOL  external;  /* a D3D swapchain (nptunix) presents into this window, GDI flushes are not shown */
+     UINT  style;     /* WSD_STYLE_* frame of the wsd window */
++    UINT64 menu_cookie;
++    UINT bar_serial, sub_serial, open_serial;
++    struct native_menu *bar, *submenu;
+     struct fw_surface owner; /* GW_OWNER, including the exported generation */
+     UINT  ulw_style; /* last UpdateLayeredWindow mode, including before first show */
+     UINT  width, height;
+@@ -115,8 +119,10 @@
+ };
+
+ /* driver messages, handled by OBELISK_WindowMessage in the window's thread */
+-enum { WM_OBELISK_APPLY_FRAME = WM_WINE_FIRST_DRIVER_MSG, WM_OBELISK_TAKE_FOCUS };
+-
++enum { WM_OBELISK_APPLY_FRAME = WM_WINE_FIRST_DRIVER_MSG, WM_OBELISK_TAKE_FOCUS,
++       WM_OBELISK_MENU_OPEN, WM_OBELISK_MENU_CLOSE, WM_OBELISK_MENU_COMMAND };
++
++static uint32_t fw_wsd_caps;
+ static int wsd_fd = -1;
+ static pthread_mutex_t write_lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_mutex_t win_lock = PTHREAD_MUTEX_INITIALIZER;
+@@ -244,6 +250,8 @@
+
+ static UINT win_id( struct obelisk_win *win ) { return win - windows + 1; }
+
++#include "obelisk-menu.h"
++
+ static struct obelisk_win *alloc_win( HWND hwnd )
+ {
+     UINT i;
+@@ -270,6 +278,7 @@
+ static void destroy_win( struct obelisk_win *win )
+ {
+     UINT i;
++    forget_menus( win );
+     for (i = 0; i < NB_BUFFERS; i++) free_buffer( &win->buffers[i] );
+     if (win->created)
+         wsd_send( WSD_WINDOW_DESTROY, &(struct wsd_window){ win_id( win ) }, sizeof(struct wsd_window), NULL, 0, -1 );
+@@ -620,13 +629,16 @@
+ static pthread_mutex_t child_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct fw_child children[WSD_MAX_WINDOWS];
+
+-static void export_surface( HWND hwnd, UINT slot )
++static void export_surface( HWND hwnd, UINT slot, struct obelisk_win *win )
+ {
+     struct fw_surface target = { 0, HandleToULong( hwnd ), slot };
+     if (syscall( SYS_getrandom, &target.cookie, sizeof(target.cookie), 0 ) != sizeof(target.cookie) || !target.cookie)
+         return;
+     if (wsd_send( FW_WSD_EXPORT, &target, sizeof(target), NULL, 0, -1 ))
++    {
++        win->menu_cookie = target.cookie;
+         NtUserSetProp( hwnd, surface_propW, (HANDLE)(ULONG_PTR)target.cookie );
++    }
+ }
+
+ /* WindowPosChanged's owner_hint can instead be the window under a point.
+@@ -770,6 +782,7 @@
+     struct obelisk_win *win = NULL;
+     DWORD flags = 0;
+     BYTE alpha = 255;
++    BOOL new_window = FALSE;
+
+     update_children( hwnd, FALSE );
+     if (!is_toplevel( hwnd )) return;
+@@ -854,7 +867,8 @@
+         win->style = frame;
+         /* nptunix (Neptune D3D presentation) finds the wsd window of a HWND through this property */
+         NtUserSetProp( hwnd, obelisk_window_propW, ULongToHandle( win_id( win ) ));
+-        export_surface( hwnd, win_id( win ) );
++        export_surface( hwnd, win_id( win ), win );
++        new_window = TRUE;
+         /* An owned popup can be shown before its owner. */
+         for (UINT i = 0; i < ARRAY_SIZE(windows); ++i)
+             if (windows[i].created && windows[i].hwnd != hwnd && !windows[i].owner.cookie &&
+@@ -891,6 +905,7 @@
+     warp = win && win->created && update_relative_mouse( win );
+     pthread_mutex_unlock( &win_lock );
+     if (warp) warp_after_relative( hwnd );
++    if (new_window) update_menu_bar( hwnd );
+ }
+
+ /* Applies in the window's thread the frame the user gave the macOS window (WSD_EV_FRAME). */
+@@ -930,6 +945,11 @@
+ {
+     switch (msg)
+     {
++    case WM_OBELISK_MENU_OPEN:
++    case WM_OBELISK_MENU_CLOSE:
++    case WM_OBELISK_MENU_COMMAND:
++        menu_message( hwnd, msg, wparam, lparam );
++        return 0;
+     case WM_OBELISK_APPLY_FRAME:
+         apply_frame( hwnd );
+         return 0;
+@@ -1528,6 +1548,7 @@
+     RECT visible = { 0 };
+     struct obelisk_cursor cursor = { 0 };
+
++    if (menu_event( hdr, payload )) return;
+     if (hdr->type != WSD_EV_RELEASE && hdr->type != WSD_EV_PRESENTED && hdr->type != WSD_EV_ERROR &&
+         hdr->type != WSD_EV_DISPLAY && hdr->len >= 4)
+     {
+@@ -1879,6 +1900,7 @@
+     .pUpdateDisplayDevices = OBELISK_UpdateDisplayDevices,
+     .pUpdateLayeredWindow = OBELISK_UpdateLayeredWindow,
+     .pWindowMessage = OBELISK_WindowMessage,
++    .pNativeMenu = OBELISK_NativeMenu,
+     .pWindowPosChanged = OBELISK_WindowPosChanged,
+     .pWindowPosChanging = OBELISK_WindowPosChanging,
+ };
+@@ -1888,6 +1910,7 @@
+     const char *path = getenv( "WINE_OBELISK_SOCKET" );
+     struct sockaddr_un addr = { .sun_family = AF_UNIX };
+     struct wsd_hello req = { WSD_PROTOCOL_VERSION, getpid() };
++    const uint32_t query = FW_WSD_CAP_QUERY;
+     char payload[WSD_MAX_PAYLOAD];
+     struct wsd_hdr hdr;
+
+@@ -1900,12 +1923,14 @@
+         WARN( "cannot connect to wsd at %s: %s\n", path, strerror(errno) );
+         goto fail;
+     }
+-    if (!wsd_send( WSD_HELLO, &req, sizeof(req), NULL, 0, -1 )) goto fail;
++    if (!wsd_send( WSD_HELLO, &req, sizeof(req), &query, sizeof(query), -1 )) goto fail;
+     do
+     {
+         if (!wsd_read( &hdr, payload )) goto fail;
+     } while (hdr.type != WSD_EV_HELLO);
+     memcpy( &hello, payload, min( hdr.len, sizeof(hello) ));
++    if (hdr.len >= sizeof(hello) + sizeof(fw_wsd_caps))
++        memcpy( &fw_wsd_caps, payload + sizeof(hello), sizeof(fw_wsd_caps) );
+     TRACE( "wsd pid %u display %ux%u @%u Hz scale %u/1000\n", hello.server_pid, hello.display_width_px,
+            hello.display_height_px, hello.max_refresh_hz, hello.backing_scale_x1000 );
+     __wine_set_user_driver( &obeliskdrv_funcs, WINE_GDI_DRIVER_VERSION );
+@@ -1935,5 +1960,8 @@
+     }
+
+     while (wsd_read( &hdr, payload )) handle_event( &hdr, payload );
++    pthread_mutex_lock( &win_lock );
++    if (active_popup) active_popup->status = NATIVE_MENU_CANCELLED;
++    pthread_mutex_unlock( &win_lock );
+     return STATUS_UNSUCCESSFUL;
+ }

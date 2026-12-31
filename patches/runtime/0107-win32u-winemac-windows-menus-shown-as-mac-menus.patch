@@ -56,7 +56,7 @@ index 7a51126c..2a6e1d68 100644
  
      prev = InterlockedCompareExchangePointer( (void **)&user_driver, driver, (void *)&lazy_load_driver );
 diff --git a/dlls/win32u/menu.c b/dlls/win32u/menu.c
-index 3d3c608b..318ec922 100644
+index 3d3c608b..4c8bc458 100644
 --- a/dlls/win32u/menu.c
 +++ b/dlls/win32u/menu.c
 @@ -735,6 +735,8 @@ BOOL WINAPI NtUserSetMenu( HWND hwnd, HMENU menu )
@@ -91,7 +91,7 @@ index 3d3c608b..318ec922 100644
  
      init_tracking( hwnd, menu, FALSE, flags );
  
-@@ -4529,6 +4540,390 @@ track_menu:
+@@ -4529,6 +4540,392 @@ track_menu:
      exit_tracking( hwnd, FALSE );
  }
  
@@ -326,9 +326,10 @@ index 3d3c608b..318ec922 100644
 +    if (!native || build.unsupported || !native->count)
 +    {
 +        TRACE( "menu %p left to Wine: %s\n", handle, !native ? "no memory" : build.unsupported ? "owner-drawn or bitmap items" : "empty" );
++        ret = !native || build.unsupported ? -1 : 0;
 +        free_native_menu( native );
 +        free( build.inited );
-+        return (native && !native->count && !build.unsupported) ? ((flags & TPM_RETURNCMD) ? 0 : FALSE) : -1;
++        return ret;
 +    }
 +
 +    params.owner = hwnd;
@@ -362,7 +363,8 @@ index 3d3c608b..318ec922 100644
 +        if (params.status != NATIVE_MENU_PENDING) break;
 +
 +        NtUserMsgWaitForMultipleObjectsEx( 0, NULL, 40, QS_ALLINPUT, MWMO_INPUTAVAILABLE );
-+        while (NtUserPeekMessage( &msg, 0, 0, 0, PM_REMOVE ))
++        /* Poll again even if the application keeps posting messages. */
++        for (i = 0; i < 32 && NtUserPeekMessage( &msg, 0, 0, 0, PM_REMOVE ); i++)
 +        {
 +            if (msg.message == WM_CANCELMODE) exit_menu = TRUE;
 +            else if (msg.message == WM_QUIT)
@@ -482,7 +484,7 @@ index 3d3c608b..318ec922 100644
  /**********************************************************************
   *           NtUserTrackPopupMenuEx   (win32u.@)
   */
-@@ -4556,6 +4951,8 @@ BOOL WINAPI NtUserTrackPopupMenuEx( HMENU handle, UINT flags, INT x, INT y, HWND
+@@ -4556,6 +4953,8 @@ BOOL WINAPI NtUserTrackPopupMenuEx( HMENU handle, UINT flags, INT x, INT y, HWND
  
      if (init_popup( hwnd, handle, flags ))
      {
@@ -491,7 +493,7 @@ index 3d3c608b..318ec922 100644
          init_tracking( hwnd, handle, TRUE, flags );
  
          /* Send WM_INITMENUPOPUP message only if TPM_NONOTIFY flag is not specified */
-@@ -4566,7 +4963,10 @@ BOOL WINAPI NtUserTrackPopupMenuEx( HMENU handle, UINT flags, INT x, INT y, HWND
+@@ -4566,7 +4965,10 @@ BOOL WINAPI NtUserTrackPopupMenuEx( HMENU handle, UINT flags, INT x, INT y, HWND
              init_sys_menu_popup( handle, get_window_long( hwnd, GWL_STYLE ),
                                   get_class_long( hwnd, GCL_STYLE, FALSE ));
  

@@ -1,0 +1,263 @@
+wineobelisk: relay acknowledged FineWine progress panels over the existing WSD connection.
+
+Requires finewine-progress.h and the shared fw_wsd_caps HELLO extension.
+The PE request has no embedded pointers. Only the socket reader handles replies.
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -209,6 +209,8 @@
+     TRACE( "request %u len %u fd %d -> %d\n", type, len + extra_len, fd, ret );
+     return ret;
+ }
++
++#include "progress.h"
+
+ static BOOL read_all( void *data, size_t size )
+ {
+@@ -1959,7 +1961,12 @@
+         if (end != env) scroll_percent = percent < 25 ? 25 : percent > 400 ? 400 : percent;
+     }
+
+-    while (wsd_read( &hdr, payload )) handle_event( &hdr, payload );
++    while (wsd_read( &hdr, payload ))
++    {
++        if (hdr.type == FW_WSD_PROGRESS_EVENT) progress_event( payload, hdr.len );
++        else handle_event( &hdr, payload );
++    }
++    progress_disconnect();
+     pthread_mutex_lock( &win_lock );
+     if (active_popup) active_popup->status = NATIVE_MENU_CANCELLED;
+     pthread_mutex_unlock( &win_lock );
+@@ -2000,6 +2007,7 @@
+     obeliskdrv_init,
+     obeliskdrv_read_events,
+     obeliskdrv_set_app_icon,
++    obeliskdrv_progress,
+ };
+
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == obeliskdrv_unix_func_count );
+@@ -2029,6 +2037,7 @@
+     obeliskdrv_init,
+     obeliskdrv_read_events,
+     wow64_obeliskdrv_set_app_icon,
++    obeliskdrv_progress,
+ };
+
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == obeliskdrv_unix_func_count );
+diff --git a/dlls/wineobelisk.drv/unixlib.h b/dlls/wineobelisk.drv/unixlib.h
+--- a/dlls/wineobelisk.drv/unixlib.h
++++ b/dlls/wineobelisk.drv/unixlib.h
+@@ -20,12 +20,14 @@
+ #define __WINE_OBELISKDRV_UNIXLIB_H
+
+ #include "wine/unixlib.h"
++#include "finewine-progress.h"
+
+ enum obeliskdrv_unix_func
+ {
+     obeliskdrv_unix_func_init,
+     obeliskdrv_unix_func_read_events,
+     obeliskdrv_unix_func_set_app_icon,
++    obeliskdrv_unix_func_progress,
+     obeliskdrv_unix_func_count,
+ };
+
+@@ -36,4 +38,22 @@
+     const void *bits;  /* top-down BGRA, straight alpha, width * 4 bytes per row */
+ };
+
++/* No PE pointers, including for WoW64. POLL is local to the Unix driver. */
++enum { OBELISK_PROGRESS_POLL = 0 };
++struct obeliskdrv_progress_params
++{
++    UINT64 token;
++    UINT op, status;
++};
++
++struct obeliskdrv_progress_submit
++{
++    struct obeliskdrv_progress_params args;
++    struct macdrv_progress_request request;
++    WCHAR strings[(4096 - sizeof(struct fw_progress) - sizeof(struct macdrv_progress_request)) / sizeof(WCHAR)];
++};
++
++C_ASSERT( sizeof(struct obeliskdrv_progress_params) == 16 );
++C_ASSERT( sizeof(struct obeliskdrv_progress_submit) == 4104 );
++
+ #endif
+diff --git a/dlls/wineobelisk.drv/progress.h b/dlls/wineobelisk.drv/progress.h
+new file mode 100644
+--- /dev/null
++++ b/dlls/wineobelisk.drv/progress.h
+@@ -0,0 +1,118 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later
++ * Included by obelisk.c. Only the existing socket reader consumes events.
++ * Never hold a progress lock across a WSD write or a call into Wine.
++ */
++struct progress_panel
++{
++    struct fw_progress id;
++    UINT status;
++    BOOL pending;
++};
++
++static struct progress_panel progress_panels[WSD_MAX_WINDOWS];
++static pthread_mutex_t progress_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t progress_cond = PTHREAD_COND_INITIALIZER;
++static UINT64 progress_serial;
++static BOOL progress_disconnected;
++
++static struct progress_panel *progress_find( UINT64 token )
++{
++    UINT i;
++    for (i = 0; i < ARRAY_SIZE(progress_panels); i++)
++        if (progress_panels[i].id.token == token) return &progress_panels[i];
++    return NULL;
++}
++
++static void progress_event( const void *data, UINT len )
++{
++    struct fw_progress_event event;
++    struct progress_panel *panel;
++
++    if (len != sizeof(event)) return;
++    memcpy( &event, data, sizeof(event) );
++    if (!event.token || event.reserved || event.status > FW_PROGRESS_CANCELLED) return;
++    pthread_mutex_lock( &progress_lock );
++    panel = progress_find( event.token );
++    if (panel && (event.status == FW_PROGRESS_FAILED ||
++                  (panel->pending && event.status == FW_PROGRESS_SHOWN) ||
++                  (panel->status == FW_PROGRESS_SHOWN && event.status == FW_PROGRESS_CANCELLED)))
++    {
++        panel->status = event.status;
++        panel->pending = FALSE;
++        pthread_cond_broadcast( &progress_cond );
++    }
++    pthread_mutex_unlock( &progress_lock );
++}
++
++static void progress_disconnect(void)
++{
++    pthread_mutex_lock( &progress_lock );
++    progress_disconnected = TRUE;
++    memset( progress_panels, 0, sizeof(progress_panels) );
++    pthread_cond_broadcast( &progress_cond );
++    pthread_mutex_unlock( &progress_lock );
++}
++
++static NTSTATUS progress_begin( struct obeliskdrv_progress_params *args, const struct macdrv_progress_request *req )
++{
++    struct progress_panel *panel;
++    struct timespec until;
++    struct fw_progress id;
++    BOOL sent, shown;
++
++    args->token = 0;
++    pthread_mutex_lock( &progress_lock );
++    if (progress_disconnected || !(panel = progress_find( 0 )))
++    {
++        pthread_mutex_unlock( &progress_lock );
++        return STATUS_UNSUCCESSFUL;
++    }
++    id.token = ++progress_serial;
++    *panel = (struct progress_panel){ .id = id, .pending = TRUE };
++    pthread_mutex_unlock( &progress_lock );
++
++    clock_gettime( CLOCK_REALTIME, &until );
++    until.tv_nsec += (FW_PROGRESS_TIMEOUT_MS % 1000) * 1000000;
++    until.tv_sec += FW_PROGRESS_TIMEOUT_MS / 1000 + until.tv_nsec / 1000000000;
++    until.tv_nsec %= 1000000000;
++    sent = wsd_send( FW_WSD_PROGRESS_BEGIN, &id, sizeof(id), req, req->size, -1 );
++    pthread_mutex_lock( &progress_lock );
++    while (sent && panel->pending && panel->id.token == id.token)
++        if (pthread_cond_timedwait( &progress_cond, &progress_lock, &until )) break;
++    shown = sent && panel->id.token == id.token && !panel->pending && panel->status != FW_PROGRESS_FAILED;
++    if (shown) args->token = id.token;
++    else if (panel->id.token == id.token) panel->id.token = 0;
++    pthread_mutex_unlock( &progress_lock );
++
++    /* Ordered after BEGIN, even if a late SHOWN is already in flight. */
++    if (!shown && sent) wsd_send( FW_WSD_PROGRESS_END, &id, sizeof(id), NULL, 0, -1 );
++    return shown ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++}
++
++static NTSTATUS obeliskdrv_progress( void *arg )
++{
++    struct obeliskdrv_progress_params *args = arg;
++    const struct macdrv_progress_request *req = NULL;
++    struct progress_panel *panel;
++    struct fw_progress id = { args->token };
++
++    if (!(fw_wsd_caps & FW_WSD_CAP_PROGRESS)) return STATUS_NOT_SUPPORTED;
++    if (args->op == FW_WSD_PROGRESS_BEGIN || args->op == FW_WSD_PROGRESS_UPDATE)
++    {
++        req = &((struct obeliskdrv_progress_submit *)arg)->request;
++        if (req->size < sizeof(*req) || req->size > WSD_MAX_PAYLOAD - sizeof(id)) return STATUS_INVALID_PARAMETER;
++        if (args->op == FW_WSD_PROGRESS_BEGIN) return progress_begin( args, req );
++    }
++    if (!id.token) return STATUS_INVALID_PARAMETER;
++    pthread_mutex_lock( &progress_lock );
++    panel = progress_find( id.token );
++    args->status = panel && !panel->pending ? panel->status : FW_PROGRESS_FAILED;
++    if (panel && args->op == FW_WSD_PROGRESS_END) panel->id.token = 0;
++    pthread_mutex_unlock( &progress_lock );
++    if (args->op == OBELISK_PROGRESS_POLL) return STATUS_SUCCESS;
++    if (!panel) return STATUS_UNSUCCESSFUL;
++    if (args->op == FW_WSD_PROGRESS_END)
++        return wsd_send( args->op, &id, sizeof(id), NULL, 0, -1 ) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++    if (!req || args->status == FW_PROGRESS_FAILED) return STATUS_UNSUCCESSFUL;
++    return wsd_send( FW_WSD_PROGRESS_UPDATE, &id, sizeof(id), req, req->size, -1 ) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
++}
+diff --git a/dlls/wineobelisk.drv/progress_client.h b/dlls/wineobelisk.drv/progress_client.h
+new file mode 100644
+--- /dev/null
++++ b/dlls/wineobelisk.drv/progress_client.h
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later
++ * PE transport for Wine's progress clients. The hidden dialog has already
++ * loaded the display driver. Never load a second driver to show a panel.
++ */
++#include "unixlib.h"
++
++static inline BOOL progress_call( struct obeliskdrv_progress_params *args )
++{
++    HMODULE module = GetModuleHandleW( L"wineobelisk.drv" );
++    unixlib_handle_t handle;
++
++    return module && !NtQueryVirtualMemory( GetCurrentProcess(), module, MemoryWineLoadUnixLib,
++                                            &handle, sizeof(handle), NULL ) && handle &&
++           !__wine_unix_call( handle, obeliskdrv_unix_func_progress, args );
++}
++
++static inline BOOL maclook_env_off( const WCHAR *name )
++{
++    WCHAR value[2];
++    return GetEnvironmentVariableW( name, value, ARRAY_SIZE(value) ) == 1 && value[0] == '0';
++}
++
++/* A failed append invalidates the entire submission, not just that line. */
++static inline UINT maclook_put( struct obeliskdrv_progress_submit *msg, UINT *pos, const WCHAR *str )
++{
++    UINT offset = *pos, len = 0, space;
++
++    if (!str || !offset) return 0;
++    space = (sizeof(msg->request) + sizeof(msg->strings) - offset) / sizeof(WCHAR);
++    while (len < space && str[len]) len++;
++    if (len == space) return *pos = 0;
++    memcpy( msg->strings + (offset - sizeof(msg->request)) / sizeof(WCHAR), str, (len + 1) * sizeof(WCHAR) );
++    *pos += (len + 1) * sizeof(WCHAR);
++    return offset;
++}
++
++static inline UINT maclook_progress_status( ULONGLONG panel )
++{
++    struct obeliskdrv_progress_params args = { panel, OBELISK_PROGRESS_POLL };
++    return panel && progress_call( &args ) ? args.status : FW_PROGRESS_FAILED;
++}
++
++static inline void maclook_progress_end( ULONGLONG panel )
++{
++    struct obeliskdrv_progress_params args = { panel, FW_WSD_PROGRESS_END };
++    if (panel) progress_call( &args );
++}

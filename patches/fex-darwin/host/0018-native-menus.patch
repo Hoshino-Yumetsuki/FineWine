@@ -1,0 +1,97 @@
+wsd: host Win32 menu bars and popups on AppKit, with negotiated capability bits.
+
+Install menus for the key Win32 owner, not a free-floating window. Use
+winemac's own NSMenu renderer. Keep menu snapshots per connection and
+release cursor capture during AppKit menu tracking. Existing clients get
+the original HELLO reply; the paired driver asks for the extension.
+
+Tests: native-menus.c and the WSD menu controls.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -35,6 +35,8 @@
+ #include <stdatomic.h>
+ #include "wsd_protocol.h"
+ #include "finewine-surface.h"
++#include "finewine-menu.h"
++#include "finewine-progress.h"
+ #import "FineWineMacHost.h"
+
+ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+@@ -183,7 +185,9 @@
+ - (BOOL)canBecomeMainWindow { return !self.noActivate && !self.clientRestore && !self.parentWindow; }
+ @end
+
++@class FWMenuBridge;
+ @interface WsdWindow : NSObject <NSWindowDelegate>
++@property(strong) FWMenuBridge *menus;
+ @property uint32_t windowId;
+ @property struct fw_surface surface;
+ @property struct fw_surface ownerTarget;
+@@ -1068,6 +1072,8 @@
+
+ /* ---------------------------------------------------------------- windows and present */
+
++#import "FineWineMenus.h"
++
+ @implementation WsdWindow
+ /* Keep the logical relation while hidden. Adding a Cocoa child can show it,
+  * so attach only when both ends have actually been ordered in. */
+@@ -1103,6 +1109,7 @@
+   }
+   if (owner == self.popupOwner) return;
+   self.popupOwner = owner;
++  fw_update_menu_bar();
+   [self updateAppearance];
+   [self syncParent];
+   LOG("client %d: popup %u owner %u client %d", self.client.pid, self.windowId, owner.windowId, owner.client.pid);
+@@ -1937,6 +1944,8 @@
+ }
+
+ - (void)destroy {
++  [self.menus invalidate];
++  self.menus = nil;
+   [self logState:"destroy"];
+   if (g_space_window == self) g_space_window = nil;
+   [self.window.parentWindow removeChildWindow:self.window];
+@@ -2381,7 +2390,18 @@
+     struct wsd_hello_reply r = display_info();
+     g_display = r;
+     LOG("client %d hello version %u", self.pid, m->version);
+-    [self send:WSD_EV_HELLO payload:&r len:sizeof(r) extra:nil];
++    /* Only clients that request this extension get the extra word. */
++    uint32_t query = 0, caps = FW_WSD_CAP_MENU | FW_WSD_CAP_PROGRESS;
++    if (n == sizeof(*m) + sizeof(query)) memcpy(&query, d + sizeof(*m), sizeof(query));
++    NSData *extra = query == FW_WSD_CAP_QUERY ? [NSData dataWithBytes:&caps length:sizeof(caps)] : nil;
++    [self send:WSD_EV_HELLO payload:&r len:sizeof(r) extra:extra];
++    break;
++  }
++  case FW_MENU_BAR:
++  case FW_MENU_SUB:
++  case FW_MENU_POPUP:
++  case FW_MENU_END: {
++    fw_receive_menu(self, type, d, n);
+     break;
+   }
+   case WSD_WINDOW_CREATE: {
+@@ -2919,7 +2940,9 @@
+     uint8_t payload[WSD_MAX_PAYLOAD];
+     memcpy(payload, (const uint8_t *)self.inbuf.bytes + off + sizeof(h), h.len);
+     off += sizeof(h) + h.len;
++    ++fw_menu_dispatch_depth;
+     [self handle:h.type data:payload len:h.len];
++    --fw_menu_dispatch_depth;
+   }
+   if (!self.dead) [self.inbuf replaceBytesInRange:NSMakeRange(0, off) withBytes:NULL length:0];
+ }
+@@ -3326,6 +3346,7 @@
+     NSApp.delegate = delegate;
+     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+     make_menu();
++    fw_watch_menus();
+     [NSApp finishLaunching];
+     FWShaderOverlayStart();
+     /* App Nap would slow wsd down while its windows are covered and nothing plays, with the game waiting on it (its

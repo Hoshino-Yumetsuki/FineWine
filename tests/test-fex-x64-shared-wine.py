@@ -89,6 +89,8 @@ class WineSources(unittest.TestCase):
             info = json.loads((src / 'finewine-source.json').read_bytes())
             commit, chosen = profile()
             self.assertEqual(commit, info['wine'])
+            self.assertEqual(info['inputs'], {name: hashlib.sha256((MODULE['HERE'] / name).read_bytes()).hexdigest()
+                                               for name in (*MODULE['ADAPTERS'], *MODULE['BRIDGE']['DRIVER_HEADERS'])})
             self.assertEqual(len(info['shared']), len(chosen))
             for rec, path in zip(info['shared'], chosen):
                 self.assertEqual(ROOT / 'patches' / rec['path'], path)

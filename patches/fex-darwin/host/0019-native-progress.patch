@@ -1,0 +1,66 @@
+wsd: back structured guest progress requests with winemac's 0130 NSPanel.
+
+The WSD connection owns every token, including ownerless wineboot panels.
+Stop the panel if an acknowledgement cannot be delivered. Use the shared
+HELLO capability word and stage-progress.sh, not window title matching.
+
+Test: tests/winemac/fex-progress.sh <prepared-wsd>
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -579,6 +579,7 @@
+   dispatch_async(g_audio_clock_queue, ^{ audio_clock_follow(a, NO); });
+ }
+
++@class WineProgress;
+ @interface WsdClient : NSObject
+ @property int fd;
+ @property pid_t pid;
+@@ -592,5 +593,7 @@
+ @property(strong) NSArray *pendingIconImages; /* APP_ICON before the first eligible window */
+ @property(strong) NSImage *programIcon;
++@property(strong) NSMutableDictionary<NSNumber *, WineProgress *> *progressPanels;
++@property(nonatomic) uint64_t progressBytesWritten; /* delivery boundary for queued progress events */
+ @property IOPMAssertionID displayAssertion; /* SCREEN_SAVER 0 holds the display on, kIOPMNullAssertionID otherwise */
+ @property BOOL dead;
+ - (void)updateAppIcon;
+@@ -1918,6 +1921,8 @@
+   return CGPointMake(x / s.x, y / s.y + FWMacDisplayInset(primary_screen(), g_fullscreen_mode));
+ }
+
++#import "FineWineProgress.h"
++
+ @implementation WsdClient
+ - (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
+   if (self.dead) return;
+@@ -1938,6 +1943,7 @@
+   while (self.outbuf.length) {
+     ssize_t r = write(self.fd, self.outbuf.bytes, self.outbuf.length);
+     if (r > 0) {
++      _progressBytesWritten += (uint64_t)r;
+       [self.outbuf replaceBytesInRange:NSMakeRange(0, (NSUInteger)r) withBytes:NULL length:0];
+       continue;
+     }
+@@ -1966,6 +1972,7 @@
+ - (void)close {
+   if (self.dead) return;
+   self.dead = YES;
++  for (WineProgress *progress in self.progressPanels.allValues) [progress end];
+   for (WsdClient *host in g_clients.allObjects)
+     for (WsdWindow *w in host.windows.allValues)
+       for (NSUInteger i = w.childPlanes.count; i; --i) {
+@@ -2563,6 +2570,11 @@
+     }
+     break;
+   }
++  case FW_WSD_PROGRESS_BEGIN:
++  case FW_WSD_PROGRESS_UPDATE:
++  case FW_WSD_PROGRESS_END:
++    [self handleProgress:type data:d len:n];
++    break;
+   case FW_WSD_EXPORT: {
+     NEED(fw_surface);
+     WsdWindow *w = [self win:m->slot req:type];

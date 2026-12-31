@@ -25,6 +25,9 @@ DARWIN = PATCHES / 'fex-darwin'
 PREP = runpy.run_path(str(HERE / 'prepare-display.py'))
 BRIDGE = runpy.run_path(str(HERE / 'wine12-display.py'))
 WDM = runpy.run_path(str(HERE / 'driver-series.py'))
+MENU = runpy.run_path(str(HERE / 'native-menu-series.py'))
+PROGRESS = runpy.run_path(str(HERE / 'native-progress-series.py'))
+ADAPTERS = {'driver-series.py': WDM, 'native-menu-series.py': MENU, 'native-progress-series.py': PROGRESS}
 git = PREP['git']
 
 # This is a selection, not an application order. The native build owns the
@@ -38,13 +41,16 @@ PORTABLE = {
     'graphics, audio and media': '0067 0068 0073 0074 0078 0079 0082 0083 0090 0121 0124 0184 0192 0274 0286',
     'device and service interfaces': '0069 0241 0256',
     'diagnostics': '0093 0251 0275 0276',
+    'native menus': ' '.join(MENU['SERIES']),
+    'native progress': ' '.join(PROGRESS['SERIES']),
 }
 # 0053 supplies context to 0161. Its nested wait path is specific to WoW64 children.
 # Only the LFH prerequisite and PE-side synchronization belong in this ABI.
 # Do not import the rest of 0058 or the Mach-only Unix parts of 0161/0174.
 # Share 0192's validated source-alpha and position-only flags, not the
 # winemac Objective-C implementation. The FEX presenter consumes them in WSD.
-FILES = {'0058': 'dlls/ntdll/heap.c', '0161': 'dlls/ntdll/sync.c', '0174': 'dlls/ntdll/sync.c',
+FILES = {**MENU['FILES'], **PROGRESS['FILES'],
+         '0058': 'dlls/ntdll/heap.c', '0161': 'dlls/ntdll/sync.c', '0174': 'dlls/ntdll/sync.c',
          '0184': 'dlls/win32u/window.c',
          '0192': ('dlls/win32u/window.c', 'include/wine/gdi_driver.h')}
 
@@ -93,6 +99,13 @@ def export(repo, commit, work):
     return src
 
 
+def adapter(path):
+    matches = [name for name, module in ADAPTERS.items() if module['required'](path)]
+    if len(matches) > 1:
+        raise ValueError(f'ambiguous patch adapter: {path}')
+    return matches[0] if matches else None
+
+
 def apply(src, patches):
     for p in patches:
         number = p.name[:4]
@@ -106,8 +119,8 @@ def apply(src, patches):
                 args.append('--include=' + file)
         if p.parent == RUNTIME and number in WDM['EXCLUDE']:
             args.append('--exclude=' + WDM['EXCLUDE'][number])
-        if WDM['required'](p):
-            body = WDM['adapt'](p)
+        if name := adapter(p):
+            body = ADAPTERS[name]['adapt'](p)
             p = src.parent / p.name
             p.write_text(body)
             args.append('--recount')
@@ -121,8 +134,8 @@ def record(patch):
         result['only'] = FILES[patch.name[:4]]
     if patch.parent == RUNTIME and patch.name[:4] in WDM['EXCLUDE']:
         result['exclude'] = WDM['EXCLUDE'][patch.name[:4]]
-    if WDM['required'](patch):
-        result['adapter'] = 'driver-series.py'
+    if name := adapter(patch):
+        result['adapter'] = name
     return result
 
 
@@ -145,6 +158,8 @@ def prepare(repo, dest):
         for msg in common('finish_wine_sources', BUILD_DIR=work, SRC=src, HOME=work, TMPDIR=work):
             print(msg)
         provenance = dict(wine=commit, modules=BRIDGE['DRIVERS'], moduleSource=BRIDGE['VOILE'].commit,
+                          inputs={name: PREP['sha256'](HERE / name)
+                                  for name in (*ADAPTERS, *BRIDGE['DRIVER_HEADERS'])},
                           shared=[record(p) for p in patches],
                           platform=[record(p) for p in [*abi, *(DARWIN / n for n in BRIDGE['PATCHES'])]])
         (src / 'finewine-source.json').write_text(json.dumps(provenance, indent=2) + '\n')

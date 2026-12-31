@@ -137,12 +137,15 @@ grep -qx 'HAS_CLANG_PRESERVE_ALL:INTERNAL=1' "$core/CMakeCache.txt" || die 'FEX 
 
 # Use the same child-surface protocol as the x64 Wine user driver. Apply to
 # the exported copy, never to the upstream working tree or FineWine itself.
-cp "$here/finewine-surface.h" "$src/wsd/"
+cp "$here/finewine-surface.h" "$here/finewine-menu.h" "$here/finewine-progress.h" "$src/wsd/"
 REPO=$(cd -P -- "$here/../.." && pwd)
 . "$here/../lib/wine-series.sh"
 stage_mac_host "$src/wsd"
 cp "$REPO/runtime-extras/mac-host/FineWineShaderIPC.h" "$src/wsd/"
 /bin/bash "$here/stage-overlay.sh" "$src/wsd"
+cp "$REPO/runtime-extras/mac-host/FineWineMenus.h" "$src/wsd/"
+/bin/bash "$here/stage-menus.sh" "$src/wsd"
+/bin/bash "$here/stage-progress.sh" "$src/wsd"
 # Extract only the shared header added to the standard Wine patch series.
 /usr/bin/git -C "$src" apply --include='dlls/winemac.drv/finewine_display.h' \
     "$here/../../patches/runtime/0282-winemac-share-screen-geometry.patch"

@@ -8,6 +8,7 @@ hierarchy. Mutate foreign ancestors without delivering local driver callbacks.
 
 import argparse
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -261,7 +262,16 @@ def main():
         i = source.index(start)
         return source[i:source.index(end, i)]
 
-    code = '\n'.join((WINDOWS, block('static BOOL write_all(', 'static BOOL read_all('),
+    def writer(name):
+        # Skip wsd_send's prototype and stop at the writer's own closing brace,
+        # not the next function: unrelated headers can appear between them.
+        pattern = r'^static BOOL ' + name + r'\([^;{}]*\)\n\{\n.*?^\}$'
+        match = re.search(pattern, source, re.MULTILINE | re.DOTALL)
+        if not match:
+            raise ValueError(f'cannot find definition of {name} in obelisk.c')
+        return match.group()
+
+    code = '\n'.join((WINDOWS, writer('write_all'), writer('wsd_send'),
                       block('static const WCHAR obelisk_window_propW[]', '\n'),
                       block('static const WCHAR surface_propW[]', 'static void export_surface('), PROPERTIES,
                       block('static BOOL describe_child(', 'static void set_frame_style('),

@@ -29,7 +29,9 @@ PATCHES = ('wine/0001-child-surfaces.patch', 'wine/0002-work-area.patch',
            'wine/0005-deferred-gdi-flush.patch', 'wine/0006-client-frame.patch',
            'wine/0007-neptune-wsi-pacing.patch', 'wine/0009-gdi-surface-damage.patch',
            'wine/0013-neptune-wsi-return.patch', 'wine/0014-child-refresh.patch',
-           'wine/0015-window-cursor-ownership.patch')
+           'wine/0015-window-cursor-ownership.patch', 'wine/0016-native-menus.patch',
+           'wine/0017-native-progress.patch')
+DRIVER_HEADERS = ('finewine-surface.h', 'finewine-menu.h', 'obelisk-menu.h', 'finewine-progress.h')
 
 
 def adapt(src, repo):
@@ -71,7 +73,8 @@ def adapt(src, repo):
         git(repo, 'archive', '--format=tar', f'--output={archive}', VOILE.commit, *DRIVERS)
         subprocess.run(['/usr/bin/bsdtar', '-xf', archive, '--no-same-owner', '--no-xattrs',
                         '--no-mac-metadata', '-C', stage], check=True)
-        shutil.copyfile(HERE / 'finewine-surface.h', stage / 'dlls/wineobelisk.drv/finewine-surface.h')
+        for name in DRIVER_HEADERS:
+            shutil.copyfile(HERE / name, stage / 'dlls/wineobelisk.drv' / name)
         for name in PATCHES:
             git(stage, 'apply', '--whitespace=error', ROOT / 'patches/fex-darwin' / name)
         for name in DRIVERS:

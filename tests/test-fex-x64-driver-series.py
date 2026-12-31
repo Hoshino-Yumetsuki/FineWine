@@ -32,7 +32,7 @@ class DriverSeriesTests(unittest.TestCase):
         self.assertFalse(any(p.name[:4] == '0004' for p in self.queue))
         for p in self.queue:
             with self.subTest(patch=p.name):
-                self.assertEqual(WDM['required'](p), 'adapter' in BUILD['record'](p))
+                self.assertEqual(WDM['required'](p), BUILD['record'](p).get('adapter') == 'driver-series.py')
 
     def test_reanchor_preserves_original_changes(self):
         for key in ('0204', '0208', '0226', '0228', '0246', '0247', '0262'):
