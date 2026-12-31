@@ -1082,7 +1082,7 @@ final class AppModel: ObservableObject {
             return 0
         }
         do {
-            let result = try service.importDiscoveredPrograms(into: prefix)
+            let result = try service.importDiscoveredPrograms(into: prefix, includeSteamManifests: !quietly)
             replace(result.prefix)
             if !quietly, result.added == 0 {
                 alert = AppAlert(title: tr("dialog.no_new_programs_title"),

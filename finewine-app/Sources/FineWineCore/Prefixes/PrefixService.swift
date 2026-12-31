@@ -1,5 +1,11 @@
 import Foundation
 
+private extension Program {
+    var windowsSteamAppID: String? {
+        isCommand ? nil : WindowsSteam.appID(windowsPath: windowsPath, arguments: arguments)
+    }
+}
+
 /// The operations the app performs on prefixes, combining the stores, the launch planner and a
 /// process runner. Calls that run Wine block until it finishes, so the app makes them off the
 /// main thread.
@@ -404,14 +410,18 @@ public struct PrefixService {
 
     // MARK: Programs
 
-    /// Installed programs are updated by executable; saved commands are independent entries.
+    /// Installed programs are updated by executable, except that each game started through
+    /// Windows Steam shares its executable with the client. Saved commands are independent.
     @discardableResult
     public func addProgram(_ program: Program, to prefix: Prefix) throws -> Prefix {
         var updated = prefix
-        if let index = updated.metadata.programs.firstIndex(where: {
-            $0.id == program.id || (!program.isCommand && !$0.isCommand
-                && $0.windowsPath.caseInsensitiveCompare(program.windowsPath) == .orderedSame)
-        }) {
+        let appID = program.windowsSteamAppID
+        if let index = updated.metadata.programs.firstIndex(where: { $0.id == program.id })
+            ?? updated.metadata.programs.firstIndex(where: {
+                !program.isCommand && !$0.isCommand
+                    && $0.windowsPath.caseInsensitiveCompare(program.windowsPath) == .orderedSame
+                    && $0.windowsSteamAppID == appID
+            }) {
             var merged = program
             merged.id = updated.metadata.programs[index].id
             merged.shortcutPath = updated.metadata.programs[index].shortcutPath
@@ -423,23 +433,31 @@ public struct PrefixService {
         return updated
     }
 
-    /// Adds every program the installers' shortcuts point at and that isn't listed yet.
-    /// Returns the updated prefix and how many programs were new.
-    public func importDiscoveredPrograms(into prefix: Prefix) throws -> (prefix: Prefix, added: Int) {
+    /// On program exit only installer shortcuts are adopted. A user search or bottle import
+    /// also picks up games installed by Windows Steam without a shortcut.
+    public func importDiscoveredPrograms(into prefix: Prefix, includeSteamManifests: Bool = true) throws -> (prefix: Prefix, added: Int) {
         // A runner prefix's programs are listed by its runner (`runnerPrograms`), which may
         // start the VM: never done in passing.
         if isOnRunner(prefix) { return (prefix, 0) }
         // A prefix from before FineWine kept the desktop inside it has its shortcuts on the Mac desktop.
         keepDesktopInPrefix(prefix)
+        let programs = ProgramScanner.scan(prefix: prefix.directory,
+                                           includeSteamManifests: includeSteamManifests && !prefix.isSteamPrefix)
+        guard !programs.isEmpty else { return (prefix, 0) }
         var updated = prefix
         var added = 0
         // The same executable with other arguments is another program (a launcher, and the
         // launcher opened on one game).
         func key(_ path: String, _ arguments: [String]) -> String { ([path.lowercased()] + arguments).joined(separator: "\u{0}") }
         var known = Set(prefix.metadata.programs.map { key($0.windowsPath, $0.arguments) })
-        for found in ProgramScanner.scan(prefix: prefix.directory) {
+        var steamGames = Set(prefix.metadata.programs.compactMap(\.windowsSteamAppID))
+        for found in programs {
             let arguments = ProgramScanner.splitArguments(found.arguments)
-            guard known.insert(key(found.windowsPath, arguments)).inserted else { continue }
+            // A plain -applaunch entry would duplicate a game the user added options to.
+            // Shortcuts with their own options still have to match the complete arguments.
+            if arguments.count == 2, let id = WindowsSteam.appID(windowsPath: found.windowsPath, arguments: arguments) {
+                guard steamGames.insert(id).inserted else { continue }
+            } else if !known.insert(key(found.windowsPath, arguments)).inserted { continue }
             updated.metadata.programs.append(Program(
                 name: found.name, windowsPath: found.windowsPath,
                 arguments: arguments,
