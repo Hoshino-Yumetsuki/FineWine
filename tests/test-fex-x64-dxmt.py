@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import runpy
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -30,7 +31,7 @@ class NativeDXMT(unittest.TestCase):
         self.work = Path(scratch.name).resolve()
         self.out = self.work / 'new output'
 
-    def test_only_the_two_tested_patches_in_cache_version_order(self):
+    def test_shared_patches_in_cache_version_order(self):
         self.assertEqual(dxmt.DXMT[0], 'e72883437251eda589dffc15208b43637513227c')
         self.assertEqual(dxmt.DIRECTX[0], '9df86f2341616ef1888ae59919feaa6d4fad693d')
         self.assertEqual([dxmt.PREP['sha256'](REPO / 'patches/dxmt' / name) for name in dxmt.PATCHES], [
@@ -99,20 +100,70 @@ class NativeDXMT(unittest.TestCase):
                 patch.object(subprocess, 'run') as run:
             dxmt.compile_native(args, self.work, self.work / 'llvm', [])
         self.assertIn('-Denable_d3d12=true', run.call_args_list[0].args[0])
-        self.assertEqual([p.name for p in dxmt.patches(False)], list(dxmt.PATCHES))
-        self.assertEqual([p.name for p in dxmt.patches(True)], list(dxmt.PATCHES + dxmt.D3D12_PATCHES))
+        activity = REPO / 'patches/fex-darwin/dxmt/0007-shader-activity.patch'
+        for d3d12 in (False, True):
+            series = list(dxmt.patches(d3d12))
+            self.assertEqual(series[-1], activity)
+            expected = dxmt.PATCHES + (dxmt.D3D12_PATCHES if d3d12 else ())
+            self.assertEqual([p.name for p in series[:-1]], list(expected))
 
-    def stage_d3d12(self):
+    def stage(self, *, d3d12):
         local = dxmt.LOCAL
-        mingw = local.parent / 'pe-lab/llvm-mingw'
+        mingw = local.parent / 'pe-lab/llvm-mingw' if d3d12 else None
         repo, headers = local / 'source', local / 'native/include/native/directx'
-        if not APPLE or not all(p.exists() for p in (mingw, repo, headers)):
+        if not APPLE or not all(p.exists() for p in (mingw, repo, headers) if p):
             self.skipTest('optional DXMT checkouts missing')
         src = self.work / 'src'
-        return src, dxmt.sources(src, repo, headers, mingw)
+        exports = dxmt.sources(src, repo, headers, mingw)
+        ipc = src / 'include/FineWineShaderIPC.h'
+        self.assertFalse(ipc.is_symlink())
+        self.assertEqual(ipc.read_bytes(), (REPO / 'runtime-extras/mac-host/FineWineShaderIPC.h').read_bytes())
+        return src, exports
+
+    def test_shader_activity_shared_once_and_balanced_across_threads_and_processes(self):
+        src, exports = self.stage(d3d12=False)
+        self.assertEqual(len(exports), 16)
+        self.assertNotIn('_D3D12CreateDevice', exports)
+        # Compile just the actual patched counter scopes. A failed mapping is
+        # final, and a valid one must not follow a later environment change.
+        program = r'''
+#include "fw_shader_activity.hpp"
+#include <cassert>
+#include <thread>
+using dxmt::fw::Activity;
+static void work(unsigned i) {
+    Activity pipeline(Activity::Pipeline);
+    if (i % 2) return;
+    Activity translation(Activity::Translation);
+}
+int main(int argc, char **argv) {
+    auto *first = dxmt::fw::counters();
+    assert(bool(first) == (argc == 1));
+    if (first) unsetenv("FINEWINE_SHADER_ACTIVITY");
+    else setenv("FINEWINE_SHADER_ACTIVITY", argv[1], 1);
+    std::thread threads[4];
+    for (auto &t : threads) t = std::thread([] { for (unsigned i = 0; i < 2000; ++i) work(i); });
+    for (auto &t : threads) t.join();
+    assert(dxmt::fw::counters() == first);
+}
+'''
+        exe = self.work / 'activity'
+        subprocess.run(['/usr/bin/clang++', '-std=c++20', '-Iinclude', '-x', 'c++', '-', '-o', exe],
+                       cwd=src, check=True, input=program, text=True)
+        record = struct.Struct('<II5Q')
+        data = self.work / 'session'
+        initial = 1 << 33
+        data.write_bytes(record.pack(1, record.size, initial, initial, 0, 0, 0))
+        data.chmod(0o600)
+        subprocess.run([exe, data], cwd=self.work, env={}, check=True)
+        env = {'FINEWINE_SHADER_ACTIVITY': str(data)}
+        with subprocess.Popen([exe], cwd=self.work, env=env) as other:
+            subprocess.run([exe], cwd=self.work, env=env, check=True)
+            self.assertEqual(other.wait(), 0)
+        self.assertEqual(record.unpack(data.read_bytes()), (1, 48, initial + 8000, initial + 8000, 16000, 16000, 0))
 
     def test_d3d12_stages_native_queue_and_distinct_header(self):
-        src, exports = self.stage_d3d12()
+        src, exports = self.stage(d3d12=True)
         self.assertTrue({'_D3D11CreateDevice', '_D3D12CreateDevice', '_D3D12SerializeRootSignature'} <= set(exports))
         self.assertEqual(len(exports), 22)
         include = src / 'include/native/directx'
@@ -123,7 +174,7 @@ class NativeDXMT(unittest.TestCase):
     def test_d3d12_sampler_reduction_and_comparison_are_independent(self):
         # Run both real descriptor translators without a GPU or a DXMT library.
         # Reuse the output to catch stale reduction/compare modes between calls.
-        src, _ = self.stage_d3d12()
+        src, _ = self.stage(d3d12=True)
         includes = ('include', 'libs', 'include/native/windows', 'include/native/directx',
                     'src/d3d12', 'src/dxgi', 'src/dxmt', 'src/airconv', 'src/util', 'src/winemetal')
         program = r'''

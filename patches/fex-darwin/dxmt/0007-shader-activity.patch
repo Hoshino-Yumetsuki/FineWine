@@ -1,0 +1,411 @@
+native DXMT: report real shader translations and game PSOs; tune the selected Metal device
+
+Both D3D paths call airconv directly, not the Wine thunks. A valid cached
+D3D11 variant skips those calls. Count translations, not library loads or
+unobservable Metal driver misses; finish every attempted operation, including
+errors. Count a pipeline only after its dependencies are ready, once across
+D3D11 retries and once per distinct D3D12 state. Internal clear, presenter
+and indirect-command helpers do not use these game pipeline call sites.
+
+FineWine supplies FineWineShaderIPC.h in include/ when staging the native tree.
+The mapping is shared by all threads of the renderer, not the Wine guest.
+
+Generated-by: LLM
+
+diff --git a/include/fw_shader_activity.hpp b/include/fw_shader_activity.hpp
+new file mode 100644
+--- /dev/null
++++ b/include/fw_shader_activity.hpp
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++#pragma once
++#include "FineWineShaderIPC.h"
++
++namespace dxmt::fw {
++
++// One mapping (including a failed attempt) across the whole native image.
++inline FWShaderCounters *counters() {
++  static auto *const value = FWShaderMap(true);
++  return value;
++}
++
++// A translation is actual AIR compiler work. A PSO build may be served by
++// Metal's opaque cache, so it must never advance the compact counter.
++class Activity {
++public:
++  enum Kind { Translation, Pipeline };
++
++  explicit Activity(Kind kind) {
++    if (auto *c = counters()) {
++      auto *started = kind == Translation ? &c->started : &c->pipelines_started;
++      finished_ = kind == Translation ? &c->finished : &c->pipelines_finished;
++      __atomic_fetch_add(started, 1, __ATOMIC_RELAXED);
++    }
++  }
++
++  Activity(const Activity &) = delete;
++  Activity &operator=(const Activity &) = delete;
++
++  ~Activity() {
++    if (finished_)
++      __atomic_fetch_add(finished_, 1, __ATOMIC_RELEASE);
++  }
++
++private:
++  uint64_t *finished_ = nullptr;
++};
++
++} // namespace dxmt::fw
+diff --git a/src/airconv/dxbc_converter.cpp b/src/airconv/dxbc_converter.cpp
+--- a/src/airconv/dxbc_converter.cpp
++++ b/src/airconv/dxbc_converter.cpp
+@@ -26,6 +26,7 @@
+ #include "airconv_context.hpp"
+
+ #include "ftl.hpp"
++#include "fw_shader_activity.hpp"
+
+ class SM50CompiledBitcodeInternal {
+ public:
+@@ -1310,6 +1311,7 @@
+     SM50_RETURN_ERROR(errorObj, ppError, 1);
+   }
+
++  fw::Activity activity(fw::Activity::Translation);
+   LLVMContext context;
+
+   context.setOpaquePointers(false);
+@@ -1367,6 +1369,7 @@
+     SM50_RETURN_ERROR(errorObj, ppError, 1);
+   }
+
++  fw::Activity activity(fw::Activity::Translation);
+   LLVMContext context;
+
+   context.setOpaquePointers(false);
+@@ -1427,6 +1430,7 @@
+     SM50_RETURN_ERROR(errorObj, ppError, 1);
+   }
+
++  fw::Activity activity(fw::Activity::Translation);
+   LLVMContext context;
+
+   context.setOpaquePointers(false);
+@@ -1488,6 +1492,7 @@
+     SM50_RETURN_ERROR(errorObj, ppError, 1);
+   }
+
++  fw::Activity activity(fw::Activity::Translation);
+   LLVMContext context;
+
+   context.setOpaquePointers(false);
+@@ -1547,6 +1552,7 @@
+     SM50_RETURN_ERROR(errorObj, ppError, 1);
+   }
+
++  fw::Activity activity(fw::Activity::Translation);
+   LLVMContext context;
+
+   context.setOpaquePointers(false);
+diff --git a/src/d3d11/d3d11_pipeline.cpp b/src/d3d11/d3d11_pipeline.cpp
+--- a/src/d3d11/d3d11_pipeline.cpp
++++ b/src/d3d11/d3d11_pipeline.cpp
+@@ -1,6 +1,7 @@
+ #include "Metal.hpp"
+ #include "d3d11_private.h"
+ #include "d3d11_pipeline.hpp"
++#include "fw_shader_activity.hpp"
+ #include "d3d11_device.hpp"
+ #include "d3d11_shader.hpp"
+ #include "log/log.hpp"
+@@ -105,6 +106,7 @@
+     info.immutable_vertex_buffers = (1 << 16) | (1 << 29) | (1 << 30);
+     info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
+
++    fw::Activity activity(fw::Activity::Pipeline);
+     state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+
+     if (state_ == nullptr) {
+@@ -145,6 +147,10 @@
+     return this;
+   }
+
++  bool IsReusable() const final {
++    return ready_.load(std::memory_order_acquire) && state_ != nullptr;
++  }
++
+   bool GetIsDone() { return ready_; }
+
+   void SetIsDone(bool state) {
+@@ -211,6 +217,7 @@
+     info.tgsize_is_multiple_of_sgwidth = tgsize_is_multiple_of_sgwidth;
+     info.immutable_buffers = (1 << 29) | (1 << 30);
+
++    fw::Activity activity(fw::Activity::Pipeline);
+     state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
+
+     if (!state_) {
+@@ -221,6 +228,10 @@
+     TRACE("Compiled 1 PSO");
+
+     return this;
++  }
++
++  bool IsReusable() const final {
++    return ready_.load(std::memory_order_acquire) && state_ != nullptr;
+   }
+
+   bool GetIsDone() { return ready_; }
+diff --git a/src/d3d11/d3d11_pipeline.hpp b/src/d3d11/d3d11_pipeline.hpp
+--- a/src/d3d11/d3d11_pipeline.hpp
++++ b/src/d3d11/d3d11_pipeline.hpp
+@@ -174,7 +174,12 @@
+   return changed;
+ }
+
+-class MTLCompiledGraphicsPipeline : public ThreadpoolWork {
++class MTLCompiledPipeline : public ThreadpoolWork {
++public:
++  virtual bool IsReusable() const = 0;
++};
++
++class MTLCompiledGraphicsPipeline : public MTLCompiledPipeline {
+ public:
+   /**
+   NOTE: the current thread is blocked if it's not ready
+@@ -182,17 +187,17 @@
+   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGraphicsPipeline) = 0;
+ };
+
+-class MTLCompiledComputePipeline : public ThreadpoolWork {
++class MTLCompiledComputePipeline : public MTLCompiledPipeline {
+ public:
+   virtual void GetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pComputePipeline) = 0;
+ };
+
+-class MTLCompiledGeometryPipeline : public ThreadpoolWork {
++class MTLCompiledGeometryPipeline : public MTLCompiledPipeline {
+ public:
+   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGeometryPipeline) = 0;
+ };
+
+-class MTLCompiledTessellationMeshPipeline : public ThreadpoolWork {
++class MTLCompiledTessellationMeshPipeline : public MTLCompiledPipeline {
+ public:
+   virtual void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline) = 0;
+ };
+diff --git a/src/d3d11/d3d11_pipeline_cache.cpp b/src/d3d11/d3d11_pipeline_cache.cpp
+--- a/src/d3d11/d3d11_pipeline_cache.cpp
++++ b/src/d3d11/d3d11_pipeline_cache.cpp
+@@ -5,6 +5,7 @@
+ #include "d3d11_pipeline.hpp"
+ #include "dxmt_shader_cache.hpp"
+ #include "dxmt_tasks.hpp"
++#include "fw_shader_activity.hpp"
+ #include "log/log.hpp"
+ #include "sha1/sha1_util.hpp"
+ #include "../d3d10/d3d10_shader.hpp"
+@@ -64,6 +65,16 @@
+   bool get_done(ThreadpoolWork *task) { return task->GetIsDone(); }
+   void set_done(ThreadpoolWork *task) { task->SetIsDone(true); }
+ };
++
++// A map entry can be a pending task or even a failed build. Only a ready,
++// non-null state is an observed whole-pipeline hit. Never wait on a lookup.
++static void reportPipelineHit(const MTLCompiledPipeline &pipeline) {
++  if (auto *c = fw::counters(); c && pipeline.IsReusable()) {
++    __atomic_fetch_add(&c->pipelines_started, 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&c->pipelines_cached, 1, __ATOMIC_RELAXED);
++    __atomic_fetch_add(&c->pipelines_finished, 1, __ATOMIC_RELEASE);
++  }
++}
+
+ class PipelineCache : public MTLD3D11PipelineCacheBase {
+
+@@ -383,6 +394,7 @@
+
+     if (auto iter = pipelines_.find(*pDesc); iter != pipelines_.end()) {
+       *ppPipeline = iter->second.get();
++      reportPipelineHit(**ppPipeline);
+       return;
+     }
+     auto [iter, inserted] = pipelines_.insert({*pDesc, CreateGraphicsPipeline(device, pDesc)});
+@@ -401,6 +413,7 @@
+
+     if (auto iter = pipelines_gs_.find(*pDesc); iter != pipelines_gs_.end()) {
+       *ppPipeline = iter->second.get();
++      reportPipelineHit(**ppPipeline);
+       return;
+     }
+     auto [iter, inserted] = pipelines_gs_.insert({*pDesc, CreateGeometryPipeline(device, pDesc)});
+@@ -419,6 +432,7 @@
+
+     if (auto iter = pipelines_ts_.find(*pDesc); iter != pipelines_ts_.end()) {
+       *ppPipeline = iter->second.get();
++      reportPipelineHit(**ppPipeline);
+       return;
+     }
+     auto [iter, inserted] = pipelines_ts_.insert({*pDesc, CreateTessellationMeshPipeline(device, pDesc)});
+@@ -436,6 +450,7 @@
+
+     if (auto iter = pipelines_cs_.find(pDesc->ComputeShader); iter != pipelines_cs_.end()) {
+       *ppPipeline = iter->second.get();
++      reportPipelineHit(**ppPipeline);
+       return;
+     }
+     auto [iter, inserted] = pipelines_cs_.insert({pDesc->ComputeShader, CreateComputePipeline(device, pDesc->ComputeShader)});
+diff --git a/src/d3d11/d3d11_pipeline_gs.cpp b/src/d3d11/d3d11_pipeline_gs.cpp
+--- a/src/d3d11/d3d11_pipeline_gs.cpp
++++ b/src/d3d11/d3d11_pipeline_gs.cpp
+@@ -20,6 +20,7 @@
+ #include "airconv_public.h"
+ #include "d3d11_device.hpp"
+ #include "d3d11_pipeline.hpp"
++#include "fw_shader_activity.hpp"
+ #include "log/log.hpp"
+
+ namespace dxmt {
+@@ -142,6 +143,7 @@
+
+     info.raster_sample_count = SampleCount;
+
++    fw::Activity activity(fw::Activity::Pipeline);
+     state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+
+     if (state_mesh_ == nullptr) {
+@@ -171,6 +173,10 @@
+     return this;
+   }
+
++  bool IsReusable() const final {
++    return ready_.load(std::memory_order_acquire) && state_mesh_ != nullptr;
++  }
++
+   bool GetIsDone() { return ready_; }
+
+   void SetIsDone(bool state) {
+diff --git a/src/d3d11/d3d11_pipeline_ts.cpp b/src/d3d11/d3d11_pipeline_ts.cpp
+--- a/src/d3d11/d3d11_pipeline_ts.cpp
++++ b/src/d3d11/d3d11_pipeline_ts.cpp
+@@ -21,6 +21,7 @@
+ #include "config/config.hpp"
+ #include "d3d11_device.hpp"
+ #include "d3d11_pipeline.hpp"
++#include "fw_shader_activity.hpp"
+ #include "d3d11_shader.hpp"
+ #include "log/log.hpp"
+ #include "thread.hpp"
+@@ -182,6 +183,7 @@
+     // FIXME: might be different on AMD GPU, if it's ever supported
+     info.object_tgsize_is_multiple_of_sgwidth = true;
+
++    fw::Activity activity(fw::Activity::Pipeline);
+     {
+       std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
+       state_rasterization_ =
+@@ -223,6 +225,10 @@
+     return this;
+   }
+
++  bool IsReusable() const final {
++    return ready_.load(std::memory_order_acquire) && state_rasterization_ != nullptr;
++  }
++
+   bool GetIsDone() { return ready_; }
+
+   void SetIsDone(bool state) {
+diff --git a/src/d3d12/d3d12_pipeline_compute.cpp b/src/d3d12/d3d12_pipeline_compute.cpp
+--- a/src/d3d12/d3d12_pipeline_compute.cpp
++++ b/src/d3d12/d3d12_pipeline_compute.cpp
+@@ -21,6 +21,7 @@
+ #include "d3d12_device.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "d3d12_pipeline.hpp"
++#include "fw_shader_activity.hpp"
+ #include "log/log.hpp"
+
+ namespace dxmt {
+@@ -89,6 +90,7 @@
+       info.compute_function = cs_func;
+       info.support_indirect_command_buffers = true;
+
++      fw::Activity activity(fw::Activity::Pipeline);
+       pso = metal.newComputePipelineState(info, err);
+       if (!pso) {
+         ERR("Failed to create compute PSO: ", err.description().getUTF8String());
+diff --git a/src/d3d12/d3d12_pipeline_graphics.cpp b/src/d3d12/d3d12_pipeline_graphics.cpp
+--- a/src/d3d12/d3d12_pipeline_graphics.cpp
++++ b/src/d3d12/d3d12_pipeline_graphics.cpp
+@@ -20,6 +20,7 @@
+ #include "d3d12_device.hpp"
+ #include "d3d12_pageable.hpp"
+ #include "d3d12_pipeline.hpp"
++#include "fw_shader_activity.hpp"
+ #include "dxmt_format.hpp"
+ #include "com/com_object.hpp"
+ #include "com/com_pointer.hpp"
+@@ -618,6 +619,7 @@
+       info.vertex_function = vs_func.handle;
+       info.fragment_function = ps_func.handle;
+
++      fw::Activity activity(fw::Activity::Pipeline);
+       pso = metal.newRenderPipelineState(info, err);
+
+       if (!pso) {
+@@ -915,6 +917,7 @@
+       info.mesh_function = gs_func.handle;
+       info.fragment_function = ps_func.handle;
+
++      fw::Activity activity(fw::Activity::Pipeline);
+       auto pso = metal.newRenderPipelineState(info, err);
+
+       if (!pso) {
+@@ -1147,6 +1150,7 @@
+     info.mesh_function = ds_func.handle;
+     info.fragment_function = ps_func.handle;
+
++    fw::Activity activity(fw::Activity::Pipeline);
+     pso = metal.newRenderPipelineState(info, err);
+
+     if (!pso) {
+diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -2,6 +2,8 @@
+ #include "com/com_pointer.hpp"
+ #include "dxgi_options.hpp"
+ #include "util_string.hpp"
++#include "util_env.hpp"
++#include "fw_shader_activity.hpp"
+ #include "util_win32_compat.h"
+ #include "log/log.hpp"
+ #include "wsi_monitor.hpp"
+@@ -37,6 +39,13 @@
+ public:
+   MTLDXGIAdapter(WMT::Device device, IDXGIFactory *factory, Config &config)
+       : device_(device), factory_(factory), options_(config) {
++    // Both native D3D11 and D3D12 use this adapter. Map before any worker
++    // or cache lock; never request maximum compilation on the AMDGPU path.
++    fw::counters();
++    static const bool maximize = env::getEnvVar("FW_DXMT_MAX_CONCURRENT_COMPILATION") == "1";
++    if (maximize && device_.supportsFamily(WMTGPUFamilyApple7))
++      device_.setShouldMaximizeConcurrentCompilation(true);
++
+     D3DKMT_OPENADAPTERFROMLUID open = {};
+     open.AdapterLuid = GetAdapterLuid(device_);
+     if (D3DKMTOpenAdapterFromLuid(&open))
+diff --git a/src/dxmt/dxmt_device.cpp b/src/dxmt/dxmt_device.cpp
+--- a/src/dxmt/dxmt_device.cpp
++++ b/src/dxmt/dxmt_device.cpp
+@@ -46,11 +46,7 @@
+       WARN("Experimental non-Apple GPU support");
+       metal_version_ = WMTMetal310; // Metal 3.2 features we need are basically not available
+       max_object_threadgroups_ = 1024;
+-      // macOS 26 bug: setShouldMaximizeConcurrentCompilation crashes on AMDGPU
+-      if (!(macos_major_version >= 16 && macos_major_version <= 26 && macos_minor_version < 2))
+-        device_.setShouldMaximizeConcurrentCompilation(true);
+     } else {
+       max_object_threadgroups_ = -1ull;
+-      device_.setShouldMaximizeConcurrentCompilation(true);
+     }
+   }

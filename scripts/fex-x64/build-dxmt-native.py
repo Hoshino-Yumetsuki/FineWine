@@ -18,6 +18,9 @@ COPYING.LIB (LGPL-2.1+), corresponding sources and patches, LLVM/libunwind
 (Apache-2.0 with LLVM exceptions), zstd (BSD-3-Clause), DirectX header and
 DXVK notices when packaging.
 
+Check native compilation, cache reuse and Metal tuning without Wine or a window:
+  python3 -IB tests/dxmt/run-fex-shader-activity.py OUT/dxmt-native [--d3d12]
+
 In a separate new runtime stage use the file at
   graphics/dxmt-native.framework/Versions/A/dxmt-native
 On an unlocked desktop, check D3D11 readback AND wsd presentation/detach:
@@ -53,7 +56,9 @@ PATCHES = (
     '0010-airconv-tessellation-quad-workloads-fit-what-the-pipeline-declares.patch',
     '0011-d3d11-airconv-three-float-typed-buffer-views-read-three-floats.patch',
 )
-D3D12 = HERE.parents[1] / 'patches/fex-darwin/dxmt'
+NATIVE_PATCHES = HERE.parents[1] / 'patches/fex-darwin/dxmt'
+D3D12 = NATIVE_PATCHES  # build.py also reads the D3D12 header adapter from this directory.
+SHADER_IPC = HERE.parents[1] / 'runtime-extras/mac-host/FineWineShaderIPC.h'
 D3D12_PATCHES = ('0001-native-d3d12-queue.patch', '0002-neptune-shared-textures.patch',
                  '0003-feature-levels.patch', '0004-gpu-timestamps.patch', '0005-d3d12-options9.patch',
                  '0006-d3d12-sampler-reduction.patch')
@@ -86,6 +91,7 @@ def patches(d3d12):
     yield from (HERE.parents[1] / 'patches/dxmt' / name for name in PATCHES)
     if d3d12:
         yield from (D3D12 / name for name in D3D12_PATCHES)
+    yield NATIVE_PATCHES / '0007-shader-activity.patch'
 
 
 def stage_d3d12(src, mingw):
@@ -102,6 +108,11 @@ def stage_d3d12(src, mingw):
 def sources(src, repo, headers, mingw=None):
     export(repo, DXMT, src)
     export(headers, DIRECTX, src / 'include/native/directx')
+    if SHADER_IPC.is_symlink() or not SHADER_IPC.is_file():
+        raise ValueError(f'expected regular shader IPC header: {SHADER_IPC}')
+    ipc = src / 'include' / SHADER_IPC.name
+    shutil.copyfile(SHADER_IPC, ipc)
+    print(f"{PREP['sha256'](ipc)}  {ipc.name}", flush=True)
     git(src, 'init', '-q', '--template=')  # keep git apply out of the enclosing checkout
     lists = ['dxmt_native.exports']
     if mingw:
