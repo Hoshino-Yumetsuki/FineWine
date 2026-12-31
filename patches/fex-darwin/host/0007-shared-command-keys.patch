@@ -1,0 +1,143 @@
+wsd: apply the shared Mac editing chords to the focused client.
+
+Use the existing key records and held-key cleanup. Keep the original event
+clock, pass ordinary text and repeats through and never attach the original
+characters to a synthesized Control chord. No guest or protocol change.
+
+Test: tests/winemac/run-command-keys.sh
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+index 1e05aa5..8652529 100644
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -15,6 +15,7 @@
+ #import <Metal/Metal.h>
+ #import <QuartzCore/QuartzCore.h>
+ #import <Carbon/Carbon.h> /* kVK_* */
++#import "FineWineMacKeys.h"
+
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -172,7 +173,11 @@ static void probe_frame(WsdBuffer *b, uint64_t client_ns, uint64_t rx_ns) {
+   g_probe_have_last = YES;
+ }
+
+-@interface WsdView : NSView
++@interface WsdView : NSView {
++  FWMacCommandKeys commandKeys;
++  NSEventModifierFlags commandSides;
++}
++- (void)resetCommandKeys;
+ @property(weak) id owner; /* WsdWindow */
+ @end
+
+@@ -837,31 +842,84 @@ static FWMacMetalLayer *make_metal_layer(void) {
+   int64_t type = cg ? CGEventGetIntegerValueField(cg, kCGKeyboardEventKeyboardType) : 0;
+   return type && KBGetLayoutType((int16_t)type) == kKeyboardISO ? WSD_KEY_ISO : 0;
+ }
++- (void)resetCommandKeys {
++  commandKeys = (FWMacCommandKeys){0};
++  commandSides = 0;
++}
++- (void)postKey:(uint16_t)code down:(BOOL)down modifiers:(NSEventModifierFlags)mods
++          event:(NSEvent *)e flags:(uint32_t)flags text:(NSData *)text {
++  WsdWindow *w = self.ww;
++  struct wsd_ev_key k = {w.windowId, (down ? WSD_KEY_DOWN : 0) | flags | [self synth],
++                         code, (uint32_t)(mods >> 16), [self evNs:e]};
++  [w noteKey:code down:down];
++  [w sendEvent:WSD_EV_KEY payload:&k len:sizeof(k) extra:text];
++}
++/* The guest uses key transitions, not the modifiers field, for its Win keys. */
++- (void)syncCommand:(NSEventModifierFlags)mods event:(NSEvent *)e {
++  NSEventModifierFlags sides = mods & FWMacCommandSides;
++  if ((mods & NSEventModifierFlagCommand) && !sides) sides = commandSides;
++  static const uint16_t codes[] = {kVK_Command, kVK_RightCommand};
++  for (unsigned i = 0; i < 2; ++i) {
++    BOOL down = (sides & (i ? NX_DEVICERCMDKEYMASK : NX_DEVICELCMDKEYMASK)) != 0;
++    if (down == [self.ww.heldKeys containsIndex:codes[i]]) continue;
++    /* When releasing both, Command stays set until the second release. */
++    NSEventModifierFlags state = mods & ~NSEventModifierFlagCommand;
++    if (down || [self.ww.heldKeys containsIndex:codes[1 - i]]) state |= NSEventModifierFlagCommand;
++    [self postKey:codes[i] down:down modifiers:state event:e flags:0 text:nil];
++  }
++}
++- (BOOL)editingKey:(NSEvent *)e {
++  return FWMacHandleCommandKey(&commandKeys, e, NO, ^(NSEventModifierFlags mods) {
++    [self syncCommand:mods event:e];
++  }, ^(uint16_t code, BOOL down, NSEventModifierFlags mods) {
++    [self postKey:code down:down modifiers:mods event:e flags:0 text:nil];
++  });
++}
++- (BOOL)performKeyEquivalent:(NSEvent *)e {
++  if (self.window.isKeyWindow && self.window.firstResponder == self && e.type == NSEventTypeKeyDown &&
++      FWMacIsEditingChord(e, NO) && [self editingKey:e]) return YES;
++  return [super performKeyEquivalent:e];
++}
+ - (void)key:(NSEvent *)e down:(BOOL)down {
+-  struct wsd_ev_key k = {self.ww.windowId,
+-                         (down ? WSD_KEY_DOWN : 0) | (e.isARepeat ? WSD_KEY_REPEAT : 0) | [self iso:e] | [self synth],
+-                         e.keyCode, (uint32_t)(e.modifierFlags >> 16), [self evNs:e]};
++  if ([self editingKey:e]) return;
++  /* A late release after resigning key was already sent by releaseHeldKeys. */
++  if (!down && ![self.ww.heldKeys containsIndex:e.keyCode]) return;
++  uint32_t flags = [self iso:e] | (down && e.isARepeat ? WSD_KEY_REPEAT : 0);
+   NSData *chars = [e.characters dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+-  [self.ww noteKey:e.keyCode down:down];
+-  [self.ww sendEvent:WSD_EV_KEY payload:&k len:sizeof(k) extra:chars];
++  [self postKey:e.keyCode down:down modifiers:FWMacCommandFlags(&commandKeys, e.modifierFlags)
++          event:e flags:flags text:chars];
+ }
+ - (void)keyDown:(NSEvent *)e { [self key:e down:YES]; }
+ - (void)keyUp:(NSEvent *)e { [self key:e down:NO]; }
+ - (void)flagsChanged:(NSEvent *)e {
+-  NSEventModifierFlags bit = 0;
++  NSEventModifierFlags mods = e.modifierFlags, bit;
++  /* A generic modifier stays set when the other side is still held. */
+   switch (e.keyCode) {
+-  case kVK_Shift: case kVK_RightShift: bit = NSEventModifierFlagShift; break;
+-  case kVK_Control: case kVK_RightControl: bit = NSEventModifierFlagControl; break;
+-  case kVK_Option: case kVK_RightOption: bit = NSEventModifierFlagOption; break;
+-  case kVK_Command: case kVK_RightCommand: bit = NSEventModifierFlagCommand; break;
+-  case kVK_CapsLock: [self.ww syncCapsLock:(e.modifierFlags & NSEventModifierFlagCapsLock) != 0]; return;
++  case kVK_Shift: case kVK_RightShift:
++    bit = (mods & (NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK)) ?
++          (e.keyCode == kVK_Shift ? NX_DEVICELSHIFTKEYMASK : NX_DEVICERSHIFTKEYMASK) : NSEventModifierFlagShift;
++    break;
++  case kVK_Control: case kVK_RightControl:
++    bit = (mods & (NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK)) ?
++          (e.keyCode == kVK_Control ? NX_DEVICELCTLKEYMASK : NX_DEVICERCTLKEYMASK) : NSEventModifierFlagControl;
++    break;
++  case kVK_Option: case kVK_RightOption:
++    bit = (mods & (NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK)) ?
++          (e.keyCode == kVK_Option ? NX_DEVICELALTKEYMASK : NX_DEVICERALTKEYMASK) : NSEventModifierFlagOption;
++    break;
++  case kVK_Command: case kVK_RightCommand:
++    /* Some sources give only the generic bit; the event identifies the changed side. */
++    if (!(mods & NSEventModifierFlagCommand)) commandSides = 0;
++    else if (mods & FWMacCommandSides) commandSides = mods & FWMacCommandSides;
++    else commandSides ^= e.keyCode == kVK_Command ? NX_DEVICELCMDKEYMASK : NX_DEVICERCMDKEYMASK;
++    [self syncCommand:FWMacCommandFlags(&commandKeys, mods | commandSides) event:e];
++    return;
++  case kVK_CapsLock: [self.ww syncCapsLock:(mods & NSEventModifierFlagCapsLock) != 0]; return;
+   case kVK_Function: bit = NSEventModifierFlagFunction; break;
+   default: return;
+   }
+-  struct wsd_ev_key k = {self.ww.windowId, ((e.modifierFlags & bit) ? WSD_KEY_DOWN : 0) | [self synth], e.keyCode,
+-                         (uint32_t)(e.modifierFlags >> 16), [self evNs:e]};
+-  [self.ww noteKey:e.keyCode down:(e.modifierFlags & bit) != 0];
+-  [self.ww sendEvent:WSD_EV_KEY payload:&k len:sizeof(k) extra:nil];
++  [self postKey:e.keyCode down:(mods & bit) != 0 modifiers:FWMacCommandFlags(&commandKeys, mods)
++          event:e flags:0 text:nil];
+ }
+ - (void)button:(NSEvent *)e which:(uint32_t)b down:(BOOL)down {
+   struct wsd_ev_button m = {self.ww.windowId, b, down, (uint32_t)(e.modifierFlags >> 16), 0, 0, [self evNs:e]};
+@@ -1080,6 +1138,7 @@ static FWMacMetalLayer *make_metal_layer(void) {
+  * took the focus between Shift's press and its release, and the game kept running). Command is left out: Cmd+Tab
+  * back into the game would tap the Windows key. */
+ - (void)releaseHeldKeys {
++  [self.view resetCommandKeys];
+   NSIndexSet *held = [self.heldKeys copy];
+   [held enumerateIndexesUsingBlock:^(NSUInteger code, BOOL *stop) {
+     [self sendKey:(uint32_t)code down:NO];

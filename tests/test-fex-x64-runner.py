@@ -180,6 +180,19 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         self.assertTrue(answer['reason'])
         self.call('launch', '--app-key', 'architecture', status=126, **kwargs)
 
+    def test_display_label_uses_only_the_unique_saved_program(self):
+        path = r'C:\Programs\launcher.exe'
+        saved = dict(windowsPath=path.upper(), name='测试 · Game')
+        for rows, expected in (([saved], saved['name']), ([saved, saved], 'launcher'),
+                               ([dict(saved, name='bad\\name')], 'launcher'),
+                               ([dict(saved, name='bad\nname')], 'launcher'),
+                               ([dict(saved, isCommand=True)], 'launcher'),
+                               ([dict(saved, runnerKey='demo')], 'launcher'),
+                               ([None, dict(saved, windowsPath=r'C:\Other\launcher.exe')], 'launcher')):
+            self.write_prefix(self.prefix, programs=rows)
+            self.call('launch', '--path', path, '--arg', 'invisible argument')
+            self.assertEqual(self.calls()[-1]['settings']['programName'], expected)
+
     def test_display_label_is_not_a_window_title_path_or_command_line(self):
         self.call('launch', '--path', r'C:\Programs\示例 App.exe', '--arg', 'not part of the name')
         self.call('tool', '--tool', 'notepad')

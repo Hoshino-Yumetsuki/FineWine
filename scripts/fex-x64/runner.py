@@ -184,7 +184,7 @@ def prefix_state(args):
     for path in (state.parent, state):
         if path.exists():
             check_directory(path.lstat())
-    return prefix, state, metadata.get('settings', {})
+    return prefix, state, metadata
 
 
 def check_directory(info):
@@ -445,10 +445,30 @@ def options(command, args, settings):
     return result
 
 
-def run(command, args, prefix, state, settings):
+def saved_display_name(metadata, path):
+    # Only an unambiguous installed program can name a process. Never use
+    # a command, arguments or a document title as its native identity.
+    programs = metadata.get('programs')
+    if not isinstance(programs, list):
+        return None
+    matches = [p for p in programs if isinstance(p, dict) and not p.get('runnerKey') and not p.get('isCommand')
+               and isinstance(p.get('windowsPath'), str) and p['windowsPath'].casefold() == path.casefold()]
+    name = matches[0].get('name') if len(matches) == 1 else None
+    if (isinstance(name, str) and 0 < len(name) <= 128 and name.strip() and name.isprintable()
+            and not any(c in name for c in ('/', '\\', ':'))):
+        return name.strip()
+    return None
+
+
+def run(command, args, prefix, state, metadata):
     waiters = []
     try:
-        return launch(command, args, prefix, state, waiters, options(command, args, settings))
+        config = options(command, args, metadata.get('settings', {}))
+        if config['graphics'] and command == 'launch' and args.path:
+            label = saved_display_name(metadata, args.path)
+            if label:
+                config['programName'] = label
+        return launch(command, args, prefix, state, waiters, config)
     finally:
         # Do not acknowledge a stop until the state lock is released.
         for conn in waiters:
@@ -459,7 +479,7 @@ def launch(command, args, prefix, state, waiters, config):
     name, argv, cwd = program(command, args)
     # Give Cocoa a display name, not the executable path, command line or
     # the text of a document window. Do not rename the signed app bundle.
-    if config['graphics'] and not config['probe']:
+    if config['graphics'] and not config['probe'] and 'programName' not in config:
         label = PureWindowsPath(name).stem
         if label and len(label) <= 128 and label.isprintable():
             config['programName'] = label

@@ -1,0 +1,138 @@
+winemac: share Command editing chords with the Darwin window server.
+
+Replace the combined 0022/0061 implementation with FineWineMacKeys.h.
+Keep the Wine driver settings, device modifier reconciliation and keyboard
+queue local. Do not let a missing Command key-up consume a later game key.
+
+Test: tests/winemac/run-command-keys.sh
+
+Generated-by: LLM
+
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 597c250..3676e30 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -31,6 +31,7 @@
+
+ #import "cocoa_window.h"
+ #import "FineWineMacHost.h"
++#import "FineWineMacKeys.h"
+
+ #import "cocoa_app.h"
+ #import "cocoa_event.h"
+@@ -352,6 +353,9 @@ - (void) removeCALayerHostView:(CAContextID)contextId;
+
+
+ @interface WineWindow ()
++{
++    FWMacCommandKeys commandKeys;
++}
+
+ @property (readwrite, nonatomic) BOOL disabled;
+ @property (readwrite, nonatomic) BOOL noForeground;
+@@ -2440,66 +2444,19 @@ - (void) postKey:(uint16_t)keyCode
+         [controller noteKey:keyCode pressed:pressed];
+     }
+
+-    /* FineWine: Command-C, -V, -X, -A and -Z are what a Mac user types to copy, paste, cut,
+-     * select all and undo; a Windows program expects Control with those keys and does nothing
+-     * for Command (which it sees as the Windows key). So these five are handed over as the
+-     * Control combination: Command up, Control down, the key down and up, Control up, all at
+-     * the key press, because macOS does not report the release of a key pressed with Command.
+-     * Only these chords change; Command by itself stays what it was, so nothing a game binds
+-     * to Control is triggered by Command. FINEWINE_COMMAND_SHORTCUTS=0 turns it off. */
+-    - (BOOL) wine_postEditingShortcut:(NSEvent*)theEvent
+-    {
+-        /* virtual key codes, as in Carbon's Events.h (which clashes with the Windows headers here) */
+-        enum { kVK_ANSI_A = 0x00, kVK_ANSI_Z = 0x06, kVK_ANSI_X = 0x07, kVK_ANSI_C = 0x08, kVK_ANSI_V = 0x09,
+-               kVK_RightCommand = 0x36, kVK_Command = 0x37, kVK_Control = 0x3B };
+-        static int enabled = -1;
+-        static BOOL converted[0x0A];   /* which of the five keys (by key code) were last pressed as Control combinations */
+-        NSUInteger flags = [theEvent modifierFlags], modifiers;
+-        uint16_t key = [theEvent keyCode];
+-
+-        if (enabled < 0)
+-        {
+-            const char* setting = getenv("FINEWINE_COMMAND_SHORTCUTS");
+-            enabled = !(setting && setting[0] == '0');
+-        }
+-        if (!enabled || left_command_is_ctrl || right_command_is_ctrl) return NO;
+-        /* the release of a key this turned into a Control combination, whatever is held by then */
+-        if ([theEvent type] != NSEventTypeKeyDown && key < sizeof(converted) && converted[key])
+-        {
+-            converted[key] = NO;
+-            return YES;
+-        }
+-        if (!(flags & NSEventModifierFlagCommand) || (flags & (NSEventModifierFlagControl | NSEventModifierFlagOption))) return NO;
+-        if (key != kVK_ANSI_C && key != kVK_ANSI_V && key != kVK_ANSI_X && key != kVK_ANSI_A && key != kVK_ANSI_Z) return NO;
+-        /* The release was sent with the press, but only for a press this turned into the Control
+-         * combination. A key pressed before Command and released while Command is held (A while
+-         * walking, then Command) goes through as an ordinary release; it used to be swallowed,
+-         * and the game kept the key held. */
+-        if ([theEvent type] != NSEventTypeKeyDown) return NO;
+-        if ([theEvent isARepeat]) return converted[key];
+-        converted[key] = YES;
+-
+-        modifiers = adjusted_modifiers_for_settings(flags);
+-        modifiers &= ~(NSEventModifierFlagCommand | NX_DEVICELCMDKEYMASK | NX_DEVICERCMDKEYMASK);
+-        [self postKey:kVK_Command pressed:NO modifiers:modifiers event:theEvent];
+-        [self postKey:kVK_RightCommand pressed:NO modifiers:modifiers event:theEvent];
+-        modifiers |= NSEventModifierFlagControl | NX_DEVICELCTLKEYMASK;
+-        [self postKey:kVK_Control pressed:YES modifiers:modifiers event:theEvent];
+-        [self postKey:key pressed:YES modifiers:modifiers event:theEvent];
+-        [self postKey:key pressed:NO modifiers:modifiers event:theEvent];
+-        modifiers &= ~(NSEventModifierFlagControl | NX_DEVICELCTLKEYMASK);
+-        [self postKey:kVK_Control pressed:NO modifiers:modifiers event:theEvent];
+-        return YES;
+-    }
+-
+     - (void) postKeyEvent:(NSEvent *)theEvent
+     {
+-        [self flagsChanged:theEvent];
+-        if ([self wine_postEditingShortcut:theEvent]) return;
+-        [self postKey:[theEvent keyCode]
+-              pressed:[theEvent type] == NSEventTypeKeyDown
+-            modifiers:adjusted_modifiers_for_settings([theEvent modifierFlags])
+-                event:theEvent];
++        if (FWMacHandleCommandKey(&commandKeys, theEvent, left_command_is_ctrl || right_command_is_ctrl,
++            ^(NSEventModifierFlags flags) {
++                [self wine_syncModifiers:flags event:theEvent];
++            }, ^(uint16_t code, BOOL pressed, NSEventModifierFlags flags) {
++                [self postKey:code pressed:pressed modifiers:adjusted_modifiers_for_settings(flags) event:theEvent];
++            })) return;
++
++        NSUInteger flags = FWMacCommandFlags(&commandKeys, theEvent.modifierFlags);
++        [self wine_syncModifiers:flags event:theEvent];
++        [self postKey:theEvent.keyCode pressed:theEvent.type == NSEventTypeKeyDown
++            modifiers:adjusted_modifiers_for_settings(flags) event:theEvent];
+     }
+
+     - (void) setWineMinSize:(NSSize)minSize maxSize:(NSSize)maxSize
+@@ -3064,6 +3021,11 @@ - (void) keyDown:(NSEvent *)theEvent
+     }
+
+     - (void) flagsChanged:(NSEvent *)theEvent
++    {
++        [self wine_syncModifiers:FWMacCommandFlags(&commandKeys, theEvent.modifierFlags) event:theEvent];
++    }
++
++    - (void) wine_syncModifiers:(NSUInteger)flags event:(NSEvent *)theEvent
+     {
+         static const struct {
+             NSUInteger  mask;
+@@ -3080,7 +3042,7 @@ - (void) flagsChanged:(NSEvent *)theEvent
+             { NX_DEVICERCMDKEYMASK,     kVK_RightCommand },
+         };
+
+-        NSUInteger modifierFlags = adjusted_modifiers_for_settings([theEvent modifierFlags]);
++        NSUInteger modifierFlags = adjusted_modifiers_for_settings(flags);
+         NSUInteger changed;
+         int i, last_changed;
+
+@@ -3305,5 +3267,6 @@ - (void)windowDidMove:(NSNotification *)notification
+
+     - (void)windowDidResignKey:(NSNotification *)notification
+     {
++        commandKeys = (FWMacCommandKeys){0};
+         macdrv_finewine_game_window_state_changed();  /* FineWine: runtime patch 0142 */
+         TRACE("win %p/%p\n", self.hwnd, self);

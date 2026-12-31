@@ -1,0 +1,64 @@
+wsd: use the shared in-memory program name and Dock icon.
+
+Use the runner's explicit label and the existing APP_ICON pixels. Wait
+for a key or eligible shown window before styling an icon and cache it
+across focus changes. Do not change the signed display app on disk.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+index 1e05aa5..4020ece 100644
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -12,6 +12,7 @@
+  * Usage: wsd --dir <private-dir> [--exit-on-disconnect] [--render-percent N]
+  */
+ #import <Cocoa/Cocoa.h>
++#import "FineWineMacIdentity.h"
+ #import <Metal/Metal.h>
+ #import <QuartzCore/QuartzCore.h>
+ #import <Carbon/Carbon.h> /* kVK_* */
+@@ -561,6 +562,7 @@ @interface WsdClient : NSObject
+ @property(strong) NSMutableDictionary<NSNumber *, WsdBuffer *> *buffers;
+ @property(strong) NSMutableDictionary<NSNumber *, WsdAudio *> *audio;
+ @property(strong) NSMutableDictionary<NSNumber *, NSCursor *> *cursors; /* CURSOR_DEFINE */
++@property(strong) NSArray *pendingIconImages; /* APP_ICON before the first eligible window */
+ @property(strong) NSImage *programIcon;
+ @property IOPMAssertionID displayAssertion; /* SCREEN_SAVER 0 holds the display on, kIOPMNullAssertionID otherwise */
+ @property BOOL dead;
+@@ -1887,10 +1889,15 @@ - (void)defineCursor:(const struct wsd_cursor_define *)c {
+ /* APP_ICON can precede or follow the first window. The Dock follows the key window, or a window shown
+  * while wsd is inactive. A helper without a window must never replace the game's icon. */
+ - (void)updateAppIcon {
+-  if (!self.programIcon) return;
++  if (!self.pendingIconImages && !self.programIcon) return;
+   for (WsdWindow *w in self.windows.allValues) {
+     if (w.window.keyWindow || (!NSApp.keyWindow && w.shown && w.window.canBecomeKeyWindow)) {
+-      NSApp.applicationIconImage = self.programIcon;
++      /* Rasterize once per update, never for a windowless helper or on each focus change. */
++      if (self.pendingIconImages) {
++        self.programIcon = FWMacApplicationIcon(self.pendingIconImages);
++        self.pendingIconImages = nil;
++      }
++      if (self.programIcon) NSApp.applicationIconImage = self.programIcon;
+       return;
+     }
+   }
+@@ -1919,7 +1926,7 @@ - (void)appIcon:(const struct wsd_app_icon *)a {
+   CGColorSpaceRelease(srgb);
+   CGDataProviderRelease(provider);
+   if (!image) { [self error:WSD_APP_ICON code:-EINVAL]; return; }
+-  self.programIcon = [[NSImage alloc] initWithCGImage:image size:NSZeroSize];
++  self.pendingIconImages = @[(__bridge id)image];
+   CGImageRelease(image);
+   LOG("client %d: application icon %ux%u", self.pid, a->width, a->height);
+   [self updateAppIcon];
+@@ -2773,7 +2780,7 @@ - (void)applicationDidBecomeActive:(NSNotification *)n {
+ }
+ static void make_menu(void) {
+   NSString *name = NSProcessInfo.processInfo.environment[@"FINEWINE_PROGRAM_NAME"];
+-  if (name.length) NSProcessInfo.processInfo.processName = name;
++  if (name.length) FWMacSetProgramName(name);
+   else name = NSBundle.mainBundle.infoDictionary[@"CFBundleName"] ?: NSProcessInfo.processInfo.processName;
+   NSMenu *bar = [NSMenu new], *menu = [[NSMenu alloc] initWithTitle:name];
+   NSString *hide = [menu_title(@"STRING_MENU_ITEM_HIDE_APPNAME") stringByReplacingOccurrencesOfString:@"%@" withString:name];

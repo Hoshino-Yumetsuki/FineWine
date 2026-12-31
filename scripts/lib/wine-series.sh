@@ -45,7 +45,7 @@ place_finewine_icon(){
 # deliberately separate from the AMD64 guest source export.
 stage_mac_host(){
   local source="$REPO/runtime-extras/mac-host" dest="$1" name
-  for name in FineWineMacHost.h FineWineMacHost.m; do
+  for name in FineWineMacHost.h FineWineMacHost.m FineWineMacKeys.h FineWineMacIdentity.h; do
     cp "$source/$name" "$dest/$name" || return 1
   done
 }
