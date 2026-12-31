@@ -1,0 +1,105 @@
+Neptune: publish D3D11 fences only after the host accepts them.
+
+An application may probe shared fence support and fall back after failure.
+Do not construct or register feedback for an ID that was never accepted by
+the renderer. Always receive the host result for creation and import. Drop
+validation-only references and leave imported fence values host-authoritative.
+Do not turn shared fences into local ones or advertise unsupported sharing.
+
+Base: Zagrios/neptune 17da695fa814c14e78874fb47b1497ab1a9a43d1, after 0004.
+Test: tests/runtime/d3d11-fence.c.
+
+Generated-by: LLM
+
+diff --git a/mesa/src/virtio/neptune/npt_overrides_d3d11_fence.c b/mesa/src/virtio/neptune/npt_overrides_d3d11_fence.c
+index 3318c05..0b31297 100644
+--- a/mesa/src/virtio/neptune/npt_overrides_d3d11_fence.c
++++ b/mesa/src/virtio/neptune/npt_overrides_d3d11_fence.c
+@@ -5,7 +5,7 @@
+  * ID3D11Fence overrides:
+  *  - SetEventOnCompletion pre-arms the host eventfd proxy.
+  *  - GetCompletedValue reads the per-fence feedback slot.
+- *  - Device5::CreateFence defers to the default thunk, then
++ *  - Device5::CreateFence waits for successful host creation, then
+  *    seeds + registers the feedback slot.
+  */
+
+@@ -25,6 +25,7 @@
+ #include "neptune-protocol/npt_protocol_client_id3d11device.h"
+ #include "neptune-protocol/npt_protocol_client_id3d11fence.h"
+ #include "neptune-protocol/npt_protocol_defs.h"
++#include "neptune-protocol/npt_protocol_guest_id3d11device.h"
+ #include "neptune-protocol/npt_protocol_guest_id3d11fence.h"
+
+ #define NPT_REGISTER_OVERRIDE_D3D11_FENCE(m, f) \
+@@ -233,20 +234,55 @@ fence_SetEventOnCompletion_override(void *self, UINT64 Value, HANDLE hEvent)
+    return NPT_S_OK;
+ }
+
++/* The encoder reserves an ID even when the host subsequently rejects a
++ * shared fence. In that case neither COM_RELEASE nor feedback registration
++ * is legal. Preserve the HRESULT on the single ring as well as multi-ring. */
++static HRESULT
++finish_fence(void *self, REFIID iid, HRESULT hr, void *raw, void **out)
++{
++   struct npt_device *dev = npt_com_self_device(self);
++   uint64_t id = (uint64_t)(uintptr_t)raw;
++
++   if (hr != NPT_S_OK) return hr;
++   if (!id) return NPT_E_FAIL;
++   if (!out) {
++      npt_com_send_release(dev, id);
++      return NPT_S_FALSE;
++   }
++   *out = npt_com_get_or_wrap_or_release(dev, iid, id, (struct npt_com_base *)self);
++   return *out ? hr : NPT_E_OUTOFMEMORY;
++}
++
+ static HRESULT NPT_STDMETHODCALLTYPE
+ dev5_CreateFence_override(void *self, UINT64 InitialValue,
+                           D3D11_FENCE_FLAG Flags, REFIID ReturnedInterface,
+                           void **ppFence)
+ {
+-   HRESULT hr = npt_id3d11device5_default_CreateFence(
+-      self, InitialValue, Flags, ReturnedInterface, ppFence);
+-   if (NPT_SUCCEEDED(hr) && ppFence && *ppFence) {
+-      npt_d3d11_fence_finalize_create(npt_com_self_device(self),
+-                                      *ppFence, InitialValue);
+-   }
++   void *raw = NULL;
++   if (ppFence) *ppFence = NULL;
++   if (!ReturnedInterface) return NPT_E_INVALIDARG;
++   HRESULT hr = npt_call_ID3D11Device5_CreateFence(
++      npt_com_self_ring(self), npt_com_self_id(self), InitialValue,
++      Flags, ReturnedInterface, &raw);
++   hr = finish_fence(self, ReturnedInterface, hr, raw, ppFence);
++   if (hr == NPT_S_OK && ppFence && fence_aux(*ppFence))
++      npt_d3d11_fence_finalize_create(npt_com_self_device(self), *ppFence, InitialValue);
+    return hr;
+ }
+
++static HRESULT NPT_STDMETHODCALLTYPE
++dev5_OpenSharedFence_override(void *self, HANDLE handle, REFIID iid, void **out)
++{
++   void *raw = NULL;
++   if (out) *out = NULL;
++   if (!handle || !iid) return NPT_E_INVALIDARG;
++   HRESULT hr = npt_call_ID3D11Device5_OpenSharedFence(
++      npt_com_self_ring(self), npt_com_self_id(self), handle, iid, &raw);
++   /* An imported fence has no caller-supplied initial value. Keep the
++    * synchronous GetCompletedValue path rather than seeding feedback. */
++   return finish_fence(self, iid, hr, raw, out);
++}
++
+ void
+ npt_overrides_d3d11_fence_init(void)
+ {
+@@ -256,6 +292,8 @@ npt_overrides_d3d11_fence_init(void)
+                                      fence_GetCompletedValue_override);
+    NPT_REGISTER_OVERRIDE_D3D11_DEVICE5(CreateFence,
+                                        dev5_CreateFence_override);
++   NPT_REGISTER_OVERRIDE_D3D11_DEVICE5(OpenSharedFence,
++                                       dev5_OpenSharedFence_override);
+    npt_com_register_family(fence_tiers,
+                            sizeof(struct npt_d3d11_fence_aux),
+                            npt_d3d11_fence_aux_init);

@@ -210,8 +210,11 @@ events, CJK, UTF-8 arguments, full DWORD exit codes and simultaneous isolated
 prefixes. `--only-bridges` includes a D3D11 input-layout probe with seven GPU
 readbacks. It distinguishes a present zero-element array for system IDs from
 a null array, verifies validation-only calls, and expects real errors for
-missing or mismatched semantics without losing the device. On D3D12 builds,
-smoke additionally checks GPU clear/readback, COM
+missing or mismatched semantics without losing the device. The D3D11 fence
+probe requires an actual local GPU signal, rejects false shared-fence success,
+and checks pixel readback and device health after each request. A host that
+lacks shared sync objects must return failure without publishing a guest ID.
+On D3D12 builds, smoke additionally checks GPU clear/readback, COM
 device identity, rotation, resize, waitable handles and native presentation
 on both windows. `--only-d3d12` runs capability, DXIL and indirect-command
 checks. Inspect the DXIL output for skipped tests above the reported shader
