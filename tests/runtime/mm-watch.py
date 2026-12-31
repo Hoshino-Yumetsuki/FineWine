@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""Offline Darwin arm64 watch regressions and optional paired benchmark for kernel/0002, 0005 and 0006.
+"""Offline Darwin arm64 watch regressions and optional paired benchmark for shared mappings.
 
 python3 -IB tests/runtime/mm-watch.py --pairs 15
 Uses the pinned Git object (never the checkout's files) and two independent
@@ -22,8 +22,9 @@ ROOT = Path(__file__).resolve().parents[2]
 LOCAL = ROOT / 'build/fex-darwin'
 PIN = '44a589cadcc783cbbeb66e929f9bbbad3ad3adf0'
 PATCHES = [ROOT / 'patches/fex-darwin/kernel' / name for name in (
-    '0002-index-shared-watch-spans.patch', '0005-watch-write-order.patch',
-    '0006-publish-protected-watches.patch')]
+    '0002-index-shared-watch-spans.patch', '0004-invalidate-shared-remap-growth.patch',
+    '0005-watch-write-order.patch', '0006-publish-protected-watches.patch',
+    '0007-inherit-shared-remap-watches.patch', '0009-rollback-unprotected-aliases.patch')]
 SOURCE = Path(__file__).with_suffix('.c').resolve()
 CASES = ('watch', 'shpart', 'vma', 'guard', 'map', 'shm', 'file', 'fork', 'window')
 

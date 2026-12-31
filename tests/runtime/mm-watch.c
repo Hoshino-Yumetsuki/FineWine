@@ -155,8 +155,15 @@ static unsigned early_writes;
 /* Observe the exact instant another compiler could take the lock-free path.
  * Protect real mappings, refusing the last protection in the rollback case. */
 static int arming, arm_calls, refuse_last;
+static uint64_t refuse_alias;
+static int exposed;
 int mm_watch_protect(uint64_t addr, uint64_t len, int prot)
 {
+    if (refuse_alias && addr == refuse_alias && !(prot & VM_PROT_WRITE)) {
+        refuse_alias = 0;
+        exposed = protection(addr) & VM_PROT_WRITE;
+        return -LX_ENOMEM;
+    }
     if (arming && !(prot & VM_PROT_WRITE)) {
         CHECK(!lkd_mm_code_watched(code) && !lkd_mm_code_watched(writer) && !lkd_mm_code_watched(alias));
         if (++arm_calls == 3 && refuse_last) return -LX_ENOMEM;
@@ -187,6 +194,53 @@ static void publication(void)
     CHECK(lkd_mm_code_write_fault(alias) == 1 && invalidated(code));
     teardown();
     puts("mm-watch: publish only after all protections succeed PASS");
+}
+
+static void late_alias(uint64_t len)
+{
+    setup();
+    fragment(128);
+    code = start + 16 * MiB;
+    writer = code + MiB;
+    map_at(code, len, RX, SH, file, 0);
+    watch(code, len);
+    refuse_alias = HP_DOWN(writer + len - 1);
+    CHECK(lkd_mm_map(mm, writer, len, RW, SH, reopened, 0, NULL) == -LX_ENOMEM);
+    CHECK(!refuse_alias && !exposed && !vt_find(&mm->vt, writer));
+    watch(code, len);
+    for (uint64_t off = 0; off < len; off += HP) {
+        CHECK(lkd_mm_code_watched(code + off) && !lkd_mm_code_watched(writer + off));
+        CHECK(!(protection(writer + off) & VM_PROT_WRITE));
+    }
+    map_at(writer, len, RW, SH, reopened, 0);
+    CHECK(lkd_mm_code_watched(writer) && protection(writer) == VM_PROT_READ);
+    fake_engine_reset();
+    CHECK(lkd_mm_code_write_fault(writer) == 1 && invalidated(code));
+    teardown();
+}
+
+static void late_remap(int move)
+{
+    setup();
+    code = start;
+    writer = code + MiB;
+    uint64_t dst = move ? writer + MiB : writer;
+    unsigned flags = move ? LX_MREMAP_MAYMOVE | LX_MREMAP_FIXED : 0;
+    map_at(code, 2 * HP, RX, SH, file, 0);
+    map_at(writer, HP, RW, SH, reopened, 0);
+    watch(code, 2 * HP);
+    refuse_alias = dst + HP;
+    CHECK(lkd_mm_remap(mm, writer, HP, 2 * HP, flags, dst) == -LX_ENOMEM);
+    CHECK(!refuse_alias && !exposed && !vt_find(&mm->vt, dst + HP));
+    CHECK(vt_find(&mm->vt, writer) && vt_find(&mm->vt, writer)->end == writer + HP);
+    CHECK(!move || (!vt_find(&mm->vt, dst) && !lkd_mm_code_watched(dst)));
+    watch(code, 2 * HP);
+    CHECK(lkd_mm_code_watched(writer) && protection(writer) == VM_PROT_READ);
+    CHECK(lkd_mm_remap(mm, writer, HP, 2 * HP, flags, dst) == (int64_t)dst);
+    CHECK(lkd_mm_code_watched(dst + HP) && protection(dst + HP) == VM_PROT_READ);
+    fake_engine_reset();
+    CHECK(lkd_mm_code_write_fault(dst + HP) == 1 && invalidated(code + HP));
+    teardown();
 }
 #endif
 
@@ -536,6 +590,12 @@ int main(int argc, char **argv)
         other_backings();
 #ifdef MM_WATCH_FAULTS
         publication();
+        late_alias(GP);
+        late_alias(HP);
+        late_alias(2 * HP);
+        late_remap(0);
+        late_remap(1);
+        puts("mm-watch: late alias, partial insertion, extension and move rollback PASS");
         missing_index();
         recycled_backing();
 #endif
