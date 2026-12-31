@@ -1,0 +1,201 @@
+lkd: project late shared mappings onto watched pages of matching placements.
+
+A MAP_SHARED of even one host page used to visit the entire VMA tree with
+both the watch lock and vlock held. Use the existing vt_view list, skipping
+cold bitmap words, and validate every candidate span against live VMAs.
+Retain the original walk when indexing failed or a projection would be more
+expensive. Do not treat recycled backing pointers as stable placement keys.
+
+Keep edge pages, page protections, JIT invalidation and lock order intact.
+See tests/runtime/mm-watch.c for the native regression tests and benchmark.
+
+Generated-by: LLM
+
+diff --git a/lkd/src/mm/mm_priv.h b/lkd/src/mm/mm_priv.h
+index 5165121..81aa744 100644
+--- a/lkd/src/mm/mm_priv.h
++++ b/lkd/src/mm/mm_priv.h
+@@ -110,6 +110,7 @@ typedef struct vtree {
+     /* Views of shared objects (vt_view): one entry per object and placement, see vt_views_add. */
+     struct vt_view *views;
+     uint32_t nviews, views_cap, views_live, views_last;
++    int views_incomplete;        /* failed growth: do not use absence of a placement as proof */
+ } vtree;
+
+ /* A placement of a shared object in the address space: every VF_HOSTSHARED VMA of the object whose host offset 0
+diff --git a/lkd/src/mm/vma.c b/lkd/src/mm/vma.c
+index 5967a12..155e1ae 100644
+--- a/lkd/src/mm/vma.c
++++ b/lkd/src/mm/vma.c
+@@ -115,14 +115,14 @@ int vt_view_same_object(const struct vt_view *e, const struct mm_backing *bk)
+     return 0;
+ }
+
+-void vt_views_clear(vtree *t) { t->nviews = t->views_live = 0; }
++void vt_views_clear(vtree *t) { t->nviews = t->views_live = t->views_incomplete = 0; }
+
+ static void views_push(vtree *t, const mm_vma *v, uint64_t base)
+ {
+     if (t->nviews == t->views_cap) {
+         uint32_t cap = t->views_cap ? t->views_cap * 2 : 16;
+         struct vt_view *nv = realloc(t->views, cap * sizeof *nv);
+-        if (!nv) return;
++        if (!nv) { t->views_incomplete = 1; return; }
+         t->views = nv;
+         t->views_cap = cap;
+     }
+@@ -132,12 +132,22 @@ static void views_push(vtree *t, const mm_vma *v, uint64_t base)
+                                               .kind = b->kind, .shm_id = b->shm_id };
+ }
+
++/* A stale entry can have the address of a recycled backing or fd object. Don't let
++ * that suppress insertion of a different file or SysV segment at the same base. */
++static int views_key_equal(const struct vt_view *e, const struct mm_backing *b, uint64_t base)
++{
++    if (e->base != base || e->kind != b->kind) return 0;
++    if (b->kind == MB_FILE) return e->ino == b->ino && e->dev_major == b->dev_major && e->dev_minor == b->dev_minor;
++    if (b->kind == MB_SYSV) return e->shm_id == b->shm_id;
++    return e->bk == b;
++}
++
+ static int views_find(vtree *t, const mm_vma *v, uint64_t base)
+ {
+     uint32_t l = t->views_last;   /* the pieces of one mapping come one after the other (mprotect splits) */
+-    if (l < t->nviews && t->views[l].base == base && vt_view_same_object(&t->views[l], v->bk)) return 1;
++    if (l < t->nviews && views_key_equal(&t->views[l], v->bk, base)) return 1;
+     for (uint32_t i = 0; i < t->nviews; i++)
+-        if (t->views[i].base == base && vt_view_same_object(&t->views[i], v->bk)) { t->views_last = i; return 1; }
++        if (views_key_equal(&t->views[i], v->bk, base)) { t->views_last = i; return 1; }
+     return 0;
+ }
+
+@@ -148,7 +158,7 @@ static void views_add(vtree *t, const mm_vma *v)
+     uint64_t base = vt_view_base(v);
+     if (views_find(t, v, base)) return;
+     if (t->nviews >= 64 && t->nviews >= 2 * t->views_live) {
+-        t->nviews = 0;
++        vt_views_clear(t);
+         for (mm_vma *w = vt_first(t); w; w = vt_next(t, w)) {
+             if (w == v || !(w->vflags & VF_HOSTSHARED) || !w->bk) continue;
+             uint64_t b = vt_view_base(w);
+diff --git a/lkd/src/mm/watch.c b/lkd/src/mm/watch.c
+index bdc8e30..de71380 100644
+--- a/lkd/src/mm/watch.c
++++ b/lkd/src/mm/watch.c
+@@ -196,6 +196,19 @@ int mm_alias_pages(lkd_mm *mm, uint64_t p, uint64_t *out, int cap)
+     /* Each placement of the object (vt_view), then its VMAs in the host page where ho would be: walking every VMA
+      * here cost about 1 ms per write fault once THE FINALS's packer had cut its image into some 50,000 VMAs. */
+     const vtree *t = &mm->vt;
++    if (t->views_incomplete) {
++        /* A failed views_push also affects edge pages and the subsequent write
++         * fault. Recover the physical aliases from live VMAs without allocating. */
++        for (mm_vma *w = vt_first(t); w && n < cap; w = vt_next(t, w)) {
++            if (!(w->vflags & VF_HOSTSHARED) || !mm_same_object(w->bk, v->bk)) continue;
++            uint64_t q = vt_view_base(w) + ho;
++            if ((q & (mm_hps - 1)) || q < HP_DOWN(w->start) || q >= HP_UP(w->end)) continue;
++            if (!n || out[n - 1] != q) out[n++] = q;
++        }
++        mrw_rdunlock(&mm->vlock);
++        if (!n && cap > 0) out[n++] = p;
++        return n;
++    }
+     for (uint32_t i = 0; i < t->nviews && n < cap; i++) {
+         const struct vt_view *e = &t->views[i];
+         if (!vt_view_same_object(e, v->bk)) continue;
+@@ -234,9 +247,55 @@ static void alias_sync_page(lkd_mm *mm, uint64_t p)
+
+ #define MAX_VIEWS 32
+
++struct alias_span { uint64_t lo, hi, shift; }; /* source host pages; destination = source - shift */
++
++/* Under the watch and VMA read locks. Project [is, ie) into the other placements,
++ * not into every VMA in the process. A placement is only a hint: it can contain
++ * holes, have been split by mprotect, or have been replaced altogether. Validate
++ * each bitmap hit against the live tree before inheriting even one watch bit.
++ * Return -1 for the original tree walk, never a truncated answer. */
++static int alias_spans(const vtree *t, const mm_vma *nv, uint64_t is, uint64_t ie, struct alias_span *spans)
++{
++    if (t->n == 1) return 0; /* only the new mapping */
++    /* Tiny trees already fit in a single stack batch. */
++    if (t->n <= MAX_VIEWS || t->views_incomplete || t->nviews > t->n) return -1;
++    const uint64_t base = vt_view_base(nv);
++    size_t budget = t->n; /* bound speculative work for very large or overlapping projections */
++    int n = 0;
++    for (uint32_t i = 0; i < t->nviews; i++) {
++        const struct vt_view *view = &t->views[i];
++        uint64_t shift = view->base - base;
++        if (!shift || (shift & (mm_hps - 1)) || !vt_view_same_object(view, nv->bk)) continue;
++        /* Placement bases are unsigned: file offset zero can precede guest address zero.
++         * In a wrapping projection only the low portion can intersect the guest window. */
++        uint64_t lo = is + shift, hi = ie + shift;
++        if (lo > hi || lo < mm_win.g_lo) lo = mm_win.g_lo;
++        if (hi > mm_win.g_hi) hi = mm_win.g_hi;
++        if (lo >= hi) continue;
++        uint64_t words = ((hi - lo) / mm_hps + 63) / 64;
++        if (words > budget) return -1;
++        budget -= words;
++        uint64_t q = lo;
++        while ((q = mm_next_watched(q, hi)) < hi) {
++            if (!budget) return -1;
++            budget--;
++            mm_vma *w = vt_first_end_after(t, q);
++            while (w && w->start < q + mm_hps && (!(w->vflags & VF_HOSTSHARED) ||
++                   !mm_same_object(w->bk, nv->bk) || vt_view_base(w) != view->base)) w = vt_next(t, w);
++            if (!w || w->start >= q + mm_hps) { q += mm_hps; continue; }
++            if (n == MAX_VIEWS) return -1;
++            uint64_t end = HP_UP(w->end);
++            if (end > hi) end = hi;
++            spans[n++] = (struct alias_span){ q, end, shift };
++            q = end;
++        }
++    }
++    return n;
++}
++
+ /* A new shared VMA [s, e): its host pages whose bytes another view of the object holds as translated code
+  * start watched. The interior host pages belong to the new VMA alone, so another view of the same object
+- * holds their bytes at one constant shift, or does not hold them: one walk of the VMAs, then a scan of the
++ * holds their bytes at one constant shift, or does not hold them: find live spans, then scan the
+  * watch bits of each other view (64 pages per word). The two edge pages may be shared with neighbouring
+  * VMAs and keep the page-by-page lookup. The old loop walked every VMA for every host page: a 4 GiB view
+  * cost 13.6 s in a process with 2,000 mappings (witness w32), with the watch lock held all along, which
+@@ -253,13 +312,14 @@ void mm_watch_alias_sync(lkd_mm *mm, uint64_t s, uint64_t e)
+     }
+     if (s < is) alias_sync_page(mm, HP_DOWN(s));
+     if (ie < e) alias_sync_page(mm, ie);
+-    struct { uint64_t lo, hi; int64_t d; } sh[MAX_VIEWS];
++    struct alias_span sh[MAX_VIEWS];
+     int n = 0, slow = 0;
+     mrw_rdlock(&mm->vlock);
+     mm_vma *nv = vt_first_end_after(&mm->vt, is);
+     if (!nv || nv->start > is || nv->end < ie || !(nv->vflags & VF_HOSTSHARED) || !nv->bk) {
+         slow = 1;
+-    } else {
++    } else if ((n = alias_spans(&mm->vt, nv, is, ie, sh)) < 0) {
++        n = 0;
+         int64_t base = (int64_t)(nv->start - (nv->pgoff + nv->bk->hbias));   /* address of host offset 0 */
+         for (mm_vma *w = vt_first(&mm->vt); w && !slow; w = vt_next(&mm->vt, w)) {
+             if (w == nv || !(w->vflags & VF_HOSTSHARED) || !mm_same_object(w->bk, nv->bk)) continue;
+@@ -270,8 +330,7 @@ void mm_watch_alias_sync(lkd_mm *mm, uint64_t s, uint64_t e)
+             if (hi > (int64_t)ie) hi = (int64_t)ie;
+             if (lo >= hi) continue;
+             if (n == MAX_VIEWS) { slow = 1; break; }
+-            sh[n].lo = (uint64_t)lo; sh[n].hi = (uint64_t)hi; sh[n].d = d;
+-            n++;
++            sh[n++] = (struct alias_span){ (uint64_t)lo + d, (uint64_t)hi + d, (uint64_t)d };
+         }
+     }
+     mrw_rdunlock(&mm->vlock);
+@@ -279,9 +338,9 @@ void mm_watch_alias_sync(lkd_mm *mm, uint64_t s, uint64_t e)
+         for (uint64_t p = is; p < ie; p += mm_hps) alias_sync_page(mm, p);
+     } else {
+         for (int i = 0; i < n; i++) {
+-            uint64_t qe = sh[i].hi + (uint64_t)sh[i].d;
+-            for (uint64_t q = mm_next_watched(sh[i].lo + (uint64_t)sh[i].d, qe); q < qe; q = mm_next_watched(q + mm_hps, qe))
+-                watch_page(mm, q - (uint64_t)sh[i].d);
++            uint64_t qe = sh[i].hi;
++            for (uint64_t q = mm_next_watched(sh[i].lo, qe); q < qe; q = mm_next_watched(q + mm_hps, qe))
++                watch_page(mm, q - sh[i].shift);
+         }
+     }
+     mm_watch_unlock();
