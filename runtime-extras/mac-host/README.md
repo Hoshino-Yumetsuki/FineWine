@@ -24,7 +24,8 @@ library. None of these files is linked into the AMD64 Wine guest.
 | `FineWineMacHost` | 0287–0288 / 0005–0006 | Selecting the Metal layer, supplying localized labels, event targets and IPC. |
 | `FineWineMacKeys.h` | 0289 / 0007 | Wine keyboard queues or WSD key records and focus loss. Only the Mac editing chords share a policy. |
 | `FineWineMacHost` | 0290 / 0008 | Owning the window, selecting one eligible Space root, asynchronous transitions and restoring the Win32 frame. |
-| `FineWineMacIdentity.h` | 0291 / 0009 | Wine's bundle lifetime or WSD's `APP_ICON` decoding. Never rewrite the signed display app. |
+| `FineWineMacIdentity.h` | 0291 / 0009 | Wine's bundle lifetime or WSD's `APP_ICON` decoding. Never rewrite the signed display template. |
+| `cocoa_shaderoverlay.m` | 0098/0117/0173/0293 / 0012 | Wine uses its in-process wake callback. WSD reads `FineWineShaderIPC.h` counters and selects its own eligible root in `FineWineShaderOverlay.h`. |
 
 The screen geometry helper from `0282` is staged in both trees. The selected
 mode must be available **before** the guest asks for its display. Only `space`
@@ -50,6 +51,17 @@ tests/winemac/run-fex-presentation.sh "$WSD_SRC"   # ARC: first frame, edges, sc
 tests/winemac/run-command-keys.sh "$WINE_SRC" "$WSD_SRC"
 # Optional: creates a real Space briefly and verifies restoration.
 FINEWINE_TEST_SPACE=1 tests/winemac/run-fex-presentation.sh "$WSD_SRC"
+```
+
+`scripts/fex-x64/stage-overlay.sh` extracts the same Cocoa translation unit
+from the runtime patch series for WSD. After staging all headers and host
+patches, check the presenter without touching another application's window:
+
+```sh
+tests/winemac/run-fex-effects.sh "$WSD_SRC"        # MetalFX + HUD off/on/off pixel capture
+tests/winemac/run-fex-shader-overlay.sh "$WSD_SRC" --window
+tests/winemac/run-fex-pacing.sh "$WSD_SRC" 23      # producer work (ms) after each release
+tests/winemac/run-fex-pacing.sh "$WSD_SRC" 0       # fast-producer control
 ```
 
 The menu test checks resources and packaging order, not live actions. Check

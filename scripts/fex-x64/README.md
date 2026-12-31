@@ -66,7 +66,8 @@ header packages are build-only, never installed. The release cache is
 No build step installs software into `/Applications` or changes a prefix.
 
 For a native DXMT source build, add `--build-dxmt`. It uses the existing
-`patches/dxmt/0010` and `0011` in order and records the inputs in
+`patches/dxmt/0010` and `0011` in order, then the Darwin adapters (including
+`dxmt/0007` for native shader activity). It records the inputs in
 `licenses/dxmt-source.json`. See `build-dxmt-native.py --help` for the pinned
 local DXMT/DirectX checkouts, LLVM 15, zstd and Metal tools. Missing or
 changed inputs fail the build, never select another renderer. Without the
@@ -204,8 +205,9 @@ per-prefix DXMT cache. This limits accidental cross-prefix interference; it is
 The app and `bin/FineWineRunnerPlan` link the same FineWineCore. Keep that
 helper, `runner.py` and `run-fex` from the same build. Check `"$RT/runner.py" hello`
 for the selected runner's features. After confirming `fex.darwin.v1` and
-`fex.display.v1`, FineWine checks the language, full-screen, HUD, rounded-window
-and D3D12 flags independently. These are not the ARM Wine driver's capabilities.
+`fex.display.v1`, FineWine checks the language, full-screen, HUD, rounded-window,
+MetalFX, shader-activity and D3D12 flags independently. These are not the ARM
+Wine driver's capabilities.
 
 - `fex.locale.v1` exposes **Windows → Language for non-Unicode programs**.
   Automatic respects inherited `LANG` and `LC_ALL`. With neither set, the
@@ -226,7 +228,16 @@ and D3D12 flags independently. These are not the ARM Wine driver's capabilities.
 ### Display and windows
 
 Retina, automatic or manual DPI and fixed render size apply to the primary
-screen. They do not enable multiple displays or automatic MetalFX.
+screen. Fixed rendering and MetalFX can be enabled together. Lowering the
+render percentage lowers the guest desktop dimensions; MetalFX alone **does
+not** reduce the rendering workload. Neither provides multi-monitor support.
+
+`fex.metalfx.v1` enables spatial upscaling of a smaller opaque Direct3D
+plane to its physical window pixels (1.05× through 4× on both axes, like
+DXMT 0004). WSD uses the same path for D3D11 and D3D12. Unsupported
+formats and scales fall back to the original presenter. Alpha surfaces,
+browser child planes, popups, GDI and native-sized content are not upscaled.
+It doesn't change pointer coordinates, add frame generation or emulate DLSS.
 
 **Graphics → Full screen** uses the same `fullScreenMode` setting as native
 Wine. On the next graphical launch, `run-fex` passes `FINEWINE_FULLSCREEN`
@@ -257,14 +268,19 @@ stale metadata hides the control; the digest does not select the mode.
   `launch --path`, the runner prefers a unique, valid saved program name and
   otherwise tries the executable stem, not the window title. WSD uses the
   client's `APP_ICON` pixels for the key or eligible shown window. A windowless
-  helper cannot take over the Dock icon. This does not create a per-program
-  bundle ID or rewrite the signed display app.
+  helper cannot take over the Dock icon. `display-identity.py` copies the
+  verified ad-hoc display template into private runner storage, assigns a
+  prefix/program-specific bundle ID and name, signs and verifies the copy,
+  then removes it on normal exit. The signed template is never edited. One
+  launch tree still shares one identity, even when a launcher starts a game.
 - Both hosts use `FineWineMacKeys.h` for Command-C/V/X/A/Z editing shortcuts
   in the focused window. This is not a global remapping of Command to Control.
 - `fex.metal-hud.v1` exposes the initial HUD setting (off by default). In WSD,
   **Window → Metal HUD** or **Control-Command-H** toggles it for the current
   session, including newly created layers. WSD shows it on
   the overlay when present, not on both layers. Only WSD gets the HUD settings.
+  Its frame timings are presentation metrics, not the total GPU cost in the
+  separate rendering server.
   Cocoa localizes the application and Window menus from Wine's menu resources
   and PO files packaged in the signed display bundle, independently of the ACP.
 - `fex.rounded-windows.v1` controls rounding for eligible borderless windows
@@ -284,6 +300,44 @@ stale metadata hides the control; the digest does not select the mode.
   owned topmost dialogs with their fullscreen owner when switching apps.
   Window position, process and title never imply ownership. Unowned topmost
   windows retain their usual behavior.
+
+### Renderer activity and performance
+
+`fex.shader-overlay.v1` requires matching WSD, launcher plan and instrumented
+native DXMT. The stock graphics package is not sufficient. A private, per-run
+48-byte file carries five atomic counters between the native processes. It is
+outside the guest mounts. `finewine.shaderoverlay.DualDev` isolates live
+changes from the regular app's `finewine.shaderoverlay`. The shared Cocoa
+capsule uses the eligible front root, not a guessed title or HWND. Its counts
+cover the launch session, not an individual window. Compact tracks real AIR
+translation; detailed can also show pipeline work. These are not estimates
+of Metal's private driver cache or the game's own progress UI.
+
+`dxmt/0008` caches independent D3D12 CS/VS/PS translations in the prefix
+shader database. It still validates shader parameters and creates the PSO.
+Linked shaders take the original path. This is **not** an MTLBinaryArchive.
+Cold creation of a single pipeline can cost more; measure repeated batches
+separately. The compilation toggle controls Metal concurrency, not a game's
+configuration files.
+
+WSD can use one otherwise idle display tick to encode a late D3D frame. It
+still waits for GPU reads to finish before releasing the buffer. Neptune
+tracks each serial until it has been released and retired, including unshown
+mailbox replacements. Compare `fence wait` with `pacing wait` and WSD's
+`queue`, `acquire` and arrival gap records. None alone measures GPU duration.
+
+```sh
+# All runners receive the exact same AMD64 executable per task. No Rosetta.
+python3 -IB tests/runtime/fex-x64-bench.py --arm "$ARM_RT" --fex "$BASE_RT" \
+  --candidate "$RT" --tasks cost d3d11 d3d12 frames --frames 240 --hitch \
+  --rounds 2 --overlay off --work "$(mktemp -d)/compare"
+python3 -IB tests/test-lkd-ntsync.py --runs 12
+python3 -IB tests/runtime/mm-watch.py --pairs 15
+```
+
+The first test uses offscreen readback, not game FPS. Keep the desktop
+visible for [actual presentation checks](../../runtime-extras/mac-host/README.md).
+See the [baseline and limitations](../../docs/fex-darwin-parity.md).
 
 ### Embedded WebView2 on Darwin FEX
 

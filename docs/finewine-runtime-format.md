@@ -376,13 +376,19 @@ Rosetta. Its ID is `fex-darwin-x64`, its only target is `x64`, and `hello` adver
 from prefix metadata; the app does not apply the normal Wine launch environment.
 `fex.display.v1` enables Retina, DPI and fixed rendering scale for the primary display.
 The app then checks `fex.locale.v1`, `fex.metal-hud.v1`, `fex.rounded-windows.v1`,
-`fex.fullscreen.v1` and `fex.d3d12.v1` separately. These are `hello` features, **not**
-entries in `runtime.json`'s Wine `capabilities` list.
+`fex.fullscreen.v1`, `fex.metalfx.v1`, `fex.shader-overlay.v1` and `fex.d3d12.v1` separately.
+These are `hello` features, **not** entries in `runtime.json`'s Wine `capabilities` list.
 
 For `fex.fullscreen.v1`, the packager writes the lowercase SHA-256 of the **signed**
 `bin/wsd` to the `fullscreen` field of the runner's `backend.json`. `hello` requires
 both `bin/wsd` and `FineWine FEX Display.app/Contents/MacOS/wsd` to match it. A missing
 or mismatched digest withholds the feature. The digest is not a mode or a launch argument.
+`presentation.plan` in `backend.json` also pins the `FineWineRunnerPlan` executable.
+For matching WSD and plan digests, `presentation.metalFX: true` enables spatial
+scaling and `presentation.shaderIPC` must match the native DXMT digest for the
+shader overlay. These flags identify packaged implementations, not a device or
+per-game support guarantee. Older packages without them keep their previous UI.
+
 The plan's `fullScreenMode` sets `FINEWINE_FULLSCREEN` for the display server (WSD) alone.
 An older plan without the field leaves it unset. `space` (the prefix default) requests an AppKit
 Space and is the only mode that reserves the camera-safe band. `borderless` and
@@ -434,7 +440,9 @@ matching installed entry, falling back to the executable stem when possible. The
 [Mac host identity code](../runtime-extras/mac-host/FineWineMacIdentity.h) applies the
 running name and styles Dock icons for both WSD and `winemac.drv`. WSD gets the label
 from the runner and icon pixels from the window client, not from `runtime.json` or the
-picker's icon cache. This is an in-memory update, not a new bundle ID per program.
+picker's icon cache. The sealed display app is a template. The runner assigns
+its separately signed temporary copy a stable ID scoped to the prefix and
+program; launcher and child processes share the same display host.
 
 Not done yet: Steam games in a VM (the runner's `channel.v1` and `play.v1`), and keeping a
 Wine program list aside when a prefix switches between Wine and a runner.

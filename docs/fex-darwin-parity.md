@@ -60,3 +60,55 @@ reports; a report is an average across 60 presents, not a single frame.
    the native-size path. Keep settings gated on the shipped components.
 5. Track the remaining adapter work by behavior. Never mark all ARM features
    available because a build succeeded or a configuration key decoded.
+
+## Follow-up: dual development build `0dbf3fa`
+
+The normal and isolated bundles passed strict signing checks, selected the
+bundled runner and contained identical FEX payloads. The bundled ARM payload
+is still the complete 3.5.2, not a partial upgrade. The 0293 Cocoa source was
+separately compiled under MRC, linked into `winemac.so` and loaded, and the
+same translation unit built into WSD under ARC. The 0283 callback fix was
+checked with Clang 23.1.7 on i386, ARM64, ARM64EC and AMD64. Only the i386
+calling convention changes.
+
+- macOS identified the original launcher by its saved program label instead
+  of the generic WSD template. That identity covers the launched tree. A
+  child process does not get its own independent Dock tile.
+- Native window tests captured the real Metal HUD over a white drawable
+  (off/on/off: 0 / 56,642 / 0 non-white pixels) and read back MetalFX output
+  at 1280×720 from 960×540 BGRA8, RGBA8 and RGB10A2 sources. The first row
+  of the full-height native 3024×1964 plane still passed. These were test
+  windows, not a capture of a live game's performance.
+- Two runs of the same AMD64 D3D11 workload in a disposable prefix reported
+  33 actual translations cold and 0 warm. Both saw 42,016 pipeline requests
+  including 41,984 ready reuses. The separate UI checks covered off, compact,
+  detailed, nonactivation, fade, HUD placement, and no compact burst on hits.
+- The packaged AMD64 process, child, SCM, driver, window, CJK and D3D smoke
+  probes passed. All seven D3D12 checks and the cross-process child-surface
+  readback/presentation test passed. The original launcher reached its update
+  page. This build has no same-version in-game performance result yet.
+
+### Performance evidence and limits
+
+These are separate tests on one Apple M5; do not add the savings or extrapolate
+from them to game FPS. Baseline NTSync vs kernel 0001 and shared watch vs kernel
+0002 use the locked LKD source. DXMT compares Darwin 0007 with 0008. The frame
+probe compares the prior packaged FEX runner against the new one.
+
+| Test | Before | After | Scope |
+| --- | ---: | ---: | --- |
+| NTSync zero-time unsatisfied WaitAny | 56.70 ns | 44.42 ns | Native ioctl; ready and timed semantics still exercised |
+| NTSync zero-time unsatisfied WaitAll | 112.94 ns | 64.21 ns | Native ioctl, not a cross-process event round trip |
+| Map/check/unmap with 4,096 fragmented mappings | 138.87 µs | 4.88 µs | Median of 21 pairs; no comparable gain on tiny maps |
+| D3D12 cold single compute + graphics pair | 16.81 ms | 20.36 ms | First-use overhead; 48 alternating pairs |
+| D3D12 warm, 32 repeated pairs | 32.24 ms | 12.26 ms | AIR reuse, not a pipeline archive; 48 alternating pairs |
+| D3D11 offscreen frame P50 | 5.688 ms | 5.976 ms | Two ABBA rounds, 360 frames per run, `--hitch --overlay off` |
+| D3D11 offscreen frame P99 | 11.596 ms | 24.027 ms | Median of per-run P99s; long frames clustered in the second round |
+
+The mixed frame workload did **not** establish a general improvement. It
+includes dynamic constant updates, deferred shader use and synchronous GPU
+readback rather than WSD presentation. Isolate its long frames independently
+of the present queue. An extra RSS stress test also showed intermittent
+failures on the baseline. Native IME, file panels, tray and notifications,
+full pipeline archives, and the other partial items above remain distinct
+work. Reproduction commands are in the [runner guide](../scripts/fex-x64/README.md).
