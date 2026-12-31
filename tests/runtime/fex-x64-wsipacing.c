@@ -21,6 +21,7 @@ static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t *parked;
 static unsigned waits, polls, sends, detaches, clears, broadcasts;
 static int hold_send;
+static enum action { QUEUE, DROP, FAIL, FAIL_DROP, FAIL_READ, FAIL_RETIRED, FAIL_ALLOC, FAIL_ATTACH } action;
 
 static void signal_count(unsigned *counter)
 {
@@ -66,6 +67,12 @@ static int observe_poll(struct pollfd *fd, nfds_t n, int timeout)
     return poll(fd, n, timeout);
 }
 
+static void *frame_realloc(void *ptr, size_t size)
+{
+    if (action == FAIL_ALLOC) return NULL;
+    return realloc(ptr, size);
+}
+
 static void *fake_open(const char *, int);
 static void *fake_symbol(void *, const char *);
 #define dlopen fake_open
@@ -73,7 +80,9 @@ static void *fake_symbol(void *, const char *);
 #define pthread_cond_timedwait observe_wait
 #define pthread_cond_broadcast observe_broadcast
 #define poll observe_poll
+#define realloc frame_realloc
 #include "npt_unix_wsi_wsd.c"
+#undef realloc
 #undef poll
 #undef pthread_cond_timedwait
 #undef pthread_cond_broadcast
@@ -88,7 +97,6 @@ static void external(unsigned int id, BOOL32 on) { (void)id; (void)on; }
 static uint64_t serial;
 static uint64_t next_serial(void) { return __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED); }
 static struct wsd_present last;
-static enum { QUEUE, DROP, FAIL } action;
 static uint64_t destroy_on_rect;
 
 static void destroy(uint64_t handle)
@@ -109,7 +117,7 @@ static BOOL32 rect(unsigned int id, int *x, int *y, unsigned int *w, unsigned in
 static BOOL32 send_message(unsigned int type, const void *data, unsigned int size, int fd)
 {
     const struct wsd_present_region *r = data;
-    if (type == WSD_BUFFER_ATTACH) return fd >= 0;
+    if (type == WSD_BUFFER_ATTACH) return fd >= 0 && !(action == FAIL_ATTACH && fd == 4);
     if (type == WSD_BUFFER_DETACH) { signal_count(&detaches); return 1; }
     CHECK(type == WSD_PRESENT_REGION && size == sizeof(*r) && fd == -1);
     if (!r->present.buffer_id) { signal_count(&clears); return 1; }
@@ -120,8 +128,18 @@ static BOOL32 send_message(unsigned int type, const void *data, unsigned int siz
     pthread_cond_broadcast(&changed);
     while (hold_send) pthread_cond_wait(&changed, &lock);
     pthread_mutex_unlock(&lock);
-    if (action == DROP) released(r->present.buffer_id, 0, r->present.serial);
-    return action != FAIL;
+    switch (action) {
+    case DROP:
+    case FAIL_DROP:
+    case FAIL_READ:
+        released(r->present.buffer_id, action == FAIL_READ, r->present.serial);
+        return action == DROP;
+    case FAIL_RETIRED:
+        presented(r->present.buffer_id, r->present.serial, 0);
+        return 0;
+    case FAIL: return 0;
+    default: return 1;
+    }
 }
 
 static void *fake_open(const char *name, int flags)
@@ -237,12 +255,55 @@ static void mailbox(void)
     action = FAIL;
     submit(&p);
     CHECK(p.result == -1 && snapshot(h).in_flight == 1);
+    drain(h, 1, 0);
     released(last.buffer_id, 0, last.serial);
     drain(h, 0, 0);
     released(a.buffer_id, 0, a.serial);
     CHECK(!snapshot(h).in_flight);
     drain(h, 0, 1);
     action = QUEUE;
+    destroy(h);
+}
+
+/* The producer has already taken image 1. Like the guest drain worker, wait
+ * for its return independently of the worker that sees the present error. */
+static void failed_present(enum action fault)
+{
+    int attempted = fault != FAIL_ALLOC && fault != FAIL_ATTACH;
+    unsigned before = count(&sends), wakes = broadcasts;
+    action = fault;
+    uint64_t h = create(1);
+    struct npt_unix_wsi_present_params p = { .wsi = h, .image_index = 1, .sync_interval = 1, .wait_fence_fd = -1 };
+    struct npt_unix_wsi_drain_params d = { .wsi = h, .timeout_ms = 5000 };
+    pthread_t drainer = start(drain_thread, &d, &waits);
+
+    submit(&p);
+    CHECK(p.result == -1 && count(&sends) == before + attempted);
+    CHECK(broadcasts > wakes); /* don't let a timeout substitute for the wake */
+    CHECK(!pthread_join(drainer, NULL));
+    CHECK(!d.result && !d.released_count[0] && d.released_count[1] == 1);
+    CHECK(!snapshot(h).presents && !snapshot(h).in_flight && !snapshot(h).stat_presented);
+    struct wsd_present rejected = last;
+    action = QUEUE;
+    if (fault == FAIL_ATTACH) {
+        p.image_index = UINT32_MAX; /* not a pool image: no return owed */
+        submit(&p);
+        CHECK(p.result == -1 && count(&sends) == before);
+        drain(h, 0, 0);
+        destroy(h);
+        h = create(1); /* attach is attempted only at init */
+    }
+    struct wsd_present next = push(h, 1, 0);
+    if (attempted) {
+        released(rejected.buffer_id, 0, rejected.serial);
+        presented(rejected.buffer_id, rejected.serial, 1);
+    }
+    drain(h, 0, 0);
+    CHECK(snapshot(h).in_flight == 1 && !snapshot(h).stat_presented);
+    released(next.buffer_id, 1, next.serial);
+    presented(next.buffer_id, next.serial, 1);
+    drain(h, 0, 1);
+    CHECK(!snapshot(h).in_flight && snapshot(h).stat_presented == 1);
     destroy(h);
 }
 
@@ -304,6 +365,7 @@ static void lifetime(void)
     CHECK(p.result == -1 && count(&sends) == before);
     destroy_on_rect = 0;
     d.wsi = p.wsi = h = create(1);
+    drain(h, 0, 0);
     drainer = start(drain_thread, &d, &waits);
     t = start(submit, &p, &waits);
     old = last;
@@ -330,6 +392,7 @@ static void lifetime(void)
     pthread_mutex_unlock(&lock);
     CHECK(!pthread_join(t, NULL) && p.result == -1);
     CHECK(count(&detaches) == n + 2 && count(&clears) == c && !snapshot(h).in_flight);
+    drain(h, 0, 0);
     action = QUEUE;
     destroy(h);
 }
@@ -447,6 +510,12 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "default")) {
         unsetenv("NPT_WSD_PACING");
         mailbox();
+        failed_present(FAIL);
+        failed_present(FAIL_ALLOC);
+        failed_present(FAIL_ATTACH);
+        failed_present(FAIL_DROP);
+        failed_present(FAIL_READ);
+        failed_present(FAIL_RETIRED);
         fence();
         lifetime();
         reclaim();
