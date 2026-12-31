@@ -25,6 +25,7 @@
 #   4e. with FINEWINE_TEST_VCRUNTIME140=/path/to/vcruntime140.dll, loads Wine's msvcp140 with
 #      Microsoft's local x64 vcruntime140 in a separate prefix (tests/runtime/mixed-vcruntime.sh)
 #   4f. catches and rethrows x64 Microsoft C++ exceptions, including FH4 frames with BBT flags
+#   4g. checks x64 system call dispatch and shared-page faults (tests/runtime/arm64ec-dispatch.c)
 #   5. creates a Vulkan device and renders with Direct3D 12, both through MoltenVK, from ARM64 and
 #      x64, with and without DXMT selected (tests/runtime/vulkan-device.c, d3d12-clear.c)
 #   5a. builds acceleration structures (in command buffers and on the host), compacts, serializes
@@ -350,6 +351,17 @@ else
       *) fail "suspending a spinning x64 thread hangs or fails: $out" ;; esac
   else
     fail "could not build tests/runtime/suspend-spin.c"; tail -n 3 "$WORK/suspend-spin-build.log"
+  fi
+  # Check both the live shared page and the original guest fault addresses.
+  if "$MINGW" -O2 -o "$WORK/arm64ec-dispatch.exe" "$REPO/tests/runtime/arm64ec-dispatch.c" >"$WORK/arm64ec-dispatch-build.log" 2>&1; then
+    out="$(perl -e 'alarm 30; exec @ARGV or die $!' "$RT/bin/wine" "$WORK/arm64ec-dispatch.exe" </dev/null 2>"$WORK/arm64ec-dispatch.log" | tr -d '\r')"
+    case "$?|$out" in
+      "0|arm64ec-dispatch: ok") pass "x64: ARM64EC dispatch, shared-page query and protection faults" ;;
+      $'0|arm64ec-dispatch: legacy runtime\narm64ec-dispatch: ok') pass "x64: ARM64EC dispatch and protection faults (legacy runtime)" ;;
+      *) fail "x64 ARM64EC dispatch: $out"; tail -n 5 "$WORK/arm64ec-dispatch.log" ;;
+    esac
+  else
+    fail "could not build tests/runtime/arm64ec-dispatch.c"; tail -n 3 "$WORK/arm64ec-dispatch-build.log"
   fi
   # Reuse private and mapped code addresses, and enforce the permissions seen by the guest.
   if "$MINGW" -O1 -o "$WORK/code-remap.exe" "$REPO/tests/runtime/code-remap.c" >"$WORK/code-remap-build.log" 2>&1; then
