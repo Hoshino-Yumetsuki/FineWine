@@ -115,7 +115,10 @@ inputs. This is for local `dev` builds only (ad-hoc signing, no notarization).
 The build verifies the inputs and the copy in
 `Contents/Resources/Runners/fex-darwin-x64`, leaving `runtime.json` unchanged.
 Packaging does not register a runner in the user's data root or change the
-default ARM64 Wine runtime.
+default ARM64 Wine runtime. The local dual app has its own bundle ID and
+uses `~/Library/Application Support/FineWine-DualDev` by default. An absolute
+`FINEWINE_HOME` selects a different test home. It does not take over regular
+FineWine document handlers or scan mounted volumes for other prefixes.
 
 ### Optional developer KMDF image
 

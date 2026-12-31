@@ -63,13 +63,20 @@ public protocol VolumeProviding: Sendable {
 
 /// The volumes macOS reports.
 public struct SystemVolumes: VolumeProviding {
-    public init() {}
+    private let isolated: Bool
+
+    public init(isolated: Bool = FineWinePaths.isIsolatedDevelopment) {
+        self.isolated = isolated
+    }
 
     static let keys: [URLResourceKey] = [.volumeUUIDStringKey, .volumeLocalizedNameKey, .volumeIsInternalKey,
                                          .volumeIsLocalKey, .volumeAvailableCapacityForImportantUsageKey,
                                          .volumeURLKey]
 
     public func mounted() -> [VolumeInfo] {
+        // Do not auto-import and migrate another installation's prefixes on mount.
+        // A direct volume(containing:) lookup still checks the test folder's filesystem.
+        guard !isolated else { return [] }
         let urls = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: Self.keys,
                                                          options: [.skipHiddenVolumes]) ?? []
         return urls.compactMap(info(forRoot:))

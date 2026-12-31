@@ -318,10 +318,13 @@ public struct RunnerClient: Sendable {
     /// Keep local FEX state beside the explicitly selected development home,
     /// for both queries and launches. Do not expose a new environment key or
     /// change HOME for another runner that uses it to find its own data.
-    func processEnvironment(from source: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+    func processEnvironment(from source: [String: String] = ProcessInfo.processInfo.environment,
+                            home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                            isolated: Bool = FineWinePaths.isIsolatedDevelopment) -> [String: String] {
         var environment = Self.environment(from: source)
-        if runtimeID == RuntimeStore.fexRunnerID, let base = source[FineWinePaths.homeOverrideVariable], base.hasPrefix("/") {
-            environment["HOME"] = URL(fileURLWithPath: base, isDirectory: true).standardizedFileURL.path
+        if runtimeID == RuntimeStore.fexRunnerID,
+           let base = FineWinePaths.developmentHome(environment: source, home: home, isolated: isolated) {
+            environment["HOME"] = base.path
         }
         return environment
     }

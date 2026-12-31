@@ -24,6 +24,7 @@
 #                 never reuse it. Unset keeps the usual finewine-app/build/FineWine.app.
 #   FEX_RUNTIME_DIR  optional trusted local FEX build, alongside the ARM64 runtime.
 #                 Requires FINEWINE_BUILD_OUT, channel dev, ad-hoc signing and no notarization.
+#                 Uses a separate DualDev identity without URL or document handlers.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"          # finewine-app/
@@ -55,6 +56,7 @@ if [[ -n "$FEX_RUNTIME_DIR" ]]; then
   [[ "$FEX_RUNTIME_DIR" = /* ]] || FEX_RUNTIME_DIR="$PWD/$FEX_RUNTIME_DIR"
   [[ "$RUNTIME_DIR" = /* ]] || RUNTIME_DIR="$PWD/$RUNTIME_DIR"
   BUNDLE_RUNTIME=required
+  BUNDLE_ID="io.github.stoicswe.FineWine.DualDev"
 fi
 
 # Fail before building, then recheck and reserve the new leaf immediately
@@ -255,7 +257,8 @@ done
 # Alternate so it never becomes their default app unless the user turns that on in Settings.
 # .msi has no system-declared type, so one is declared here (and named in WindowsExecutable.swift).
 # FineWine owns .finewine, a shared profile (SettingsProfile.swift): opening one imports it.
-cat > "$APP/Contents/Info.plist" <<PLIST
+{
+  cat <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -300,6 +303,15 @@ $ICON_PLIST
 	<true/>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
+PLIST
+  # Keep URL, document and type registrations exclusive to the regular app.
+  if [[ -n "$FEX_RUNTIME_DIR" ]]; then
+    cat <<'PLIST'
+	<key>FineWineIsolatedDevelopment</key>
+	<true/>
+PLIST
+  else
+    cat <<PLIST
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -379,6 +391,9 @@ $ICON_PLIST
 			</dict>
 		</dict>
 	</array>
+PLIST
+  fi
+  cat <<'PLIST'
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSHighResolutionCapable</key>
@@ -401,6 +416,7 @@ $ICON_PLIST
 </dict>
 </plist>
 PLIST
+} > "$APP/Contents/Info.plist"
 plutil -lint -s "$APP/Contents/Info.plist"
 ok "bundle + Info.plist"
 

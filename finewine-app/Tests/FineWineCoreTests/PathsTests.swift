@@ -23,6 +23,24 @@ final class PathsTests: XCTestCase {
         XCTAssertEqual(paths.root.path, "/Users/me/Library/Application Support/FineWine")
     }
 
+    func testDualDevelopmentHomeIsSharedOnlyWithTheLocalFEXRunner() {
+        let account = URL(fileURLWithPath: "/Users/me", isDirectory: true)
+        let local = RunnerClient(executable: account, runtimeID: RuntimeStore.fexRunnerID)
+        let other = RunnerClient(executable: account, runtimeID: "another-runner")
+        let fallback = "/Users/me/Library/Application Support/FineWine-DualDev"
+        for override in [nil, "relative", "/private/lab/"] as [String?] {
+            var env = ["HOME": account.path]
+            env[FineWinePaths.homeOverrideVariable] = override
+            let paths = FineWinePaths.standard(environment: env, home: account, isolated: true)
+            let expected = override == "/private/lab/" ? "/private/lab" : fallback
+            XCTAssertEqual(paths.root.path, expected + "/Support")
+            XCTAssertEqual(paths.shortcuts.path, expected + "/Shortcuts")
+            XCTAssertEqual(local.processEnvironment(from: env, home: account, isolated: true), ["HOME": expected])
+            XCTAssertEqual(other.processEnvironment(from: env, home: account, isolated: true), ["HOME": account.path])
+        }
+        XCTAssertTrue(SystemVolumes(isolated: true).mounted().isEmpty)
+    }
+
     func testEnsureDirectoriesCreatesTheTree() throws {
         let sandbox = Sandbox()
         try sandbox.paths.ensureDirectories()

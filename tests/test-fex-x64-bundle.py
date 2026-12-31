@@ -17,6 +17,8 @@ REPO = Path(__file__).resolve().parents[1]
 FEX = REPO / 'scripts/fex-x64'
 IMAGES = runpy.run_path(str(REPO / 'tests/test-fex-x64-images.py'))
 RUNNER = 'fex-darwin-x64'
+APP_ID = 'io.github.stoicswe.FineWine'
+HANDLERS = ('CFBundleURLTypes', 'CFBundleDocumentTypes', 'UTExportedTypeDeclarations', 'UTImportedTypeDeclarations')
 
 
 def script(path, body):
@@ -96,6 +98,32 @@ class BundleTests(unittest.TestCase):
         resources = self.default / 'Contents/Resources'
         self.assertTrue((resources / 'Runtime/bin/wine').is_file())
         self.assertFalse((resources / 'Runners').exists())
+        info = plistlib.loads((self.default / 'Contents/Info.plist').read_bytes())
+        self.assertEqual(info['CFBundleIdentifier'], APP_ID)
+        self.assertNotIn('FineWineIsolatedDevelopment', info)
+        self.assertEqual(info['CFBundleURLTypes'], [{'CFBundleURLName': APP_ID + '.launch',
+                                                  'CFBundleURLSchemes': ['finewine']}])
+        self.assertEqual([entry['LSItemContentTypes'] for entry in info['CFBundleDocumentTypes']], [
+            ['com.microsoft.windows-executable', 'io.github.stoicswe.finewine.msi-installer'],
+            ['io.github.stoicswe.finewine.profile']])
+        for key, ext in [('UTExportedTypeDeclarations', 'finewine'), ('UTImportedTypeDeclarations', 'msi')]:
+            self.assertEqual(info[key][0]['UTTypeTagSpecification']['public.filename-extension'], [ext])
+
+    def test_only_fex_changes_identity_and_removes_handlers(self):
+        self.invoke(success=True, FEX_RUNTIME_DIR='', FINEWINE_BUILD_DATE='2026-01-01T00:00:00Z')
+        plain = plistlib.loads((self.out / 'FineWine.app/Contents/Info.plist').read_bytes())
+        self.assertEqual(plain['CFBundleIdentifier'], APP_ID)
+        self.assertNotIn('FineWineIsolatedDevelopment', plain)
+        dual = self.root / 'dual output'
+        self.invoke(success=True, FINEWINE_BUILD_OUT=dual, FINEWINE_BUILD_DATE=plain['FineWineBuildDate'])
+        info = plistlib.loads((dual / 'FineWine.app/Contents/Info.plist').read_bytes())
+        self.assertEqual(info['CFBundleIdentifier'], APP_ID + '.DualDev')
+        self.assertIs(info['FineWineIsolatedDevelopment'], True)
+        for key in HANDLERS:
+            self.assertNotIn(key, info)
+            del plain[key]
+        plain.update(CFBundleIdentifier=APP_ID + '.DualDev', FineWineIsolatedDevelopment=True)
+        self.assertEqual(info, plain)
 
     def test_default_never_removes_through_a_link(self):
         build = self.default.parent

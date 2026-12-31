@@ -16,12 +16,23 @@ public struct FineWinePaths: Equatable, Sendable {
     /// and testing without touching the real prefixes.
     public static let homeOverrideVariable = "FINEWINE_HOME"
 
-    /// `~/Library/Application Support/FineWine` and `~/Applications/FineWine`, unless
-    /// `FINEWINE_HOME` names another place.
-    public static func standard(environment: [String: String] = ProcessInfo.processInfo.environment,
-                                home: URL = FileManager.default.homeDirectoryForCurrentUser) -> FineWinePaths {
+    /// Only the optional local dual-runtime build opts in. Opening it from Finder
+    /// should not silently reuse the shipping app's prefixes or runner registrations.
+    public static let isIsolatedDevelopment = Bundle.main.object(forInfoDictionaryKey: "FineWineIsolatedDevelopment") as? Bool == true
+
+    static func developmentHome(environment: [String: String], home: URL, isolated: Bool) -> URL? {
         if let override = environment[homeOverrideVariable], override.hasPrefix("/") {
-            let base = URL(fileURLWithPath: override, isDirectory: true)
+            return URL(fileURLWithPath: override, isDirectory: true).standardizedFileURL
+        }
+        guard isolated else { return nil }
+        return home.appendingPathComponent("Library/Application Support/FineWine-DualDev", isDirectory: true)
+    }
+
+    /// `~/Library/Application Support/FineWine` and `~/Applications/FineWine` by default.
+    public static func standard(environment: [String: String] = ProcessInfo.processInfo.environment,
+                                home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                isolated: Bool = isIsolatedDevelopment) -> FineWinePaths {
+        if let base = developmentHome(environment: environment, home: home, isolated: isolated) {
             return FineWinePaths(root: base.appendingPathComponent("Support", isDirectory: true),
                                  shortcuts: base.appendingPathComponent("Shortcuts", isDirectory: true))
         }

@@ -437,6 +437,18 @@ The script refuses to reuse even an empty output directory. With `FEX_RUNTIME_DI
 it also refuses `BUNDLE_RUNTIME=0`, a missing ARM64 runtime, non-dev channels, any signing
 identity other than ad hoc (`-`), and notarization.
 
+The dual developer app uses its own `.DualDev` bundle ID and does not register the
+normal app's URL or document handlers. When opened from Finder it uses
+`~/Library/Application Support/FineWine-DualDev` as its development home. `Support/`
+contains the prefix metadata and registrations; `Shortcuts/` holds generated shortcuts.
+The bundled FEX runner uses that same home for its private C: drives. The developer app
+skips automatic mounted-volume discovery and the startup migration of Documents folders.
+This is data separation, not a sandbox for untrusted software.
+
+To reuse a **dedicated test home** rather than the Finder default, supply an absolute
+`FINEWINE_HOME` when executing `FineWine.app/Contents/MacOS/FineWine` directly. For
+CLI runner checks, set `HOME` to the same location. Do not point it at a live installation.
+
 The script checks both inputs and their copies, including the ARM64 executables, native
 signatures, `verify-images.py --graphics` and `runner.py hello`. It then signs and verifies
 the app. These checks run the supplied runner's `hello`; they do not start Wine or create

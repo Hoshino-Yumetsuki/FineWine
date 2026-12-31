@@ -106,6 +106,9 @@ final class AppModel: ObservableObject {
         self.service = service
         try? service.paths.ensureDirectories()
         reload()
+        // A local dual-runtime test must not migrate unrelated installations or
+        // publish global overlay preferences to the user's running games.
+        guard !FineWinePaths.isIsolatedDevelopment else { return }
         watchDrives()
         // Shader preparation and the shared shader lists: does nothing while both are off.
         DispatchQueue.main.async { ShaderPreparationScheduler.shared.start() }
