@@ -310,9 +310,11 @@ final class LogDiagnosticsTests: XCTestCase {
         let dir = sandbox.paths.prefixes.appendingPathComponent("Game-1234")
         let prefix = Prefix(metadata: PrefixMetadata(name: "Game", runtimeID: "r"), directory: dir)
         let steam = sandbox.paths.logs.appendingPathComponent("Game-1234/2026-12-20 15.00.00 Steam.log")
-        sandbox.write("FineWine: the program exited with status 0\n", to: steam)
+        let launch = String(repeating: "trace:init ok\n", count: 25)
+        sandbox.write(launch + "FineWine: the program exited with status 0\n", to: steam)
         let log = dir.appendingPathComponent("drive_c/users/alice/AppData/Roaming/EasyAntiCheat/game/anticheatlauncher.log")
         let collector = LogCollector(paths: sandbox.paths, userName: "alice", diagnosticReports: nil)
+        XCTAssertEqual(collector.launchLogs(for: prefix).map(\.lastPathComponent), [steam.lastPathComponent])
         let start = "[Windows] [EAC Bootstrapper] [Info] Starting Wine module mapping."
         let failure = "[Windows] [EAC Bootstrapper] [Info] Launcher finished with: 206, 'Failed to load the anti-cheat module.'."
         sandbox.write(start + "\r\n[Other] Launcher finished with: 206, 'Failed to load the anti-cheat module.'.", to: log)
