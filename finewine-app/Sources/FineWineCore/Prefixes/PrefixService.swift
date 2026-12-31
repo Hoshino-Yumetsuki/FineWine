@@ -1,11 +1,5 @@
 import Foundation
 
-private extension Program {
-    var windowsSteamAppID: String? {
-        isCommand ? nil : WindowsSteam.appID(windowsPath: windowsPath, arguments: arguments)
-    }
-}
-
 /// The operations the app performs on prefixes, combining the stores, the launch planner and a
 /// process runner. Calls that run Wine block until it finishes, so the app makes them off the
 /// main thread.

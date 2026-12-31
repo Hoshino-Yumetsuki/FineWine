@@ -570,15 +570,15 @@ public struct LaunchPlanner {
             .appendingPathComponent("\(program.id.uuidString).rendered")
     }
 
-    /// Whether to start the program as a game: it is a HoYoverse game or HoYoPlay (which only
-    /// starts games), it or another entry for the same executable has rendered before (it, or a
-    /// game its launcher started), or its executable imports a rendering API.
+    /// A known game or a Windows Steam game shortcut can run in Game Mode on first launch.
+    /// Otherwise, look for a rendering API import or a marker left by this executable.
     ///
     /// macOS decides whether an app is a game when it starts, so the game a launcher starts can
     /// only be in Game Mode if the launcher was started as one. A launcher's own imports say
     /// nothing, and its marker only appears once the game has rendered, too late for that launch.
     public func isGame(_ program: Program) -> Bool {
         if SteamStandIn.appID(forWindowsPath: program.windowsPath) != nil { return true }
+        if !prefix.isSteamPrefix, let id = program.windowsSteamAppID, !SteamClient.notGames.contains(id) { return true }
         let sameExecutable = prefix.metadata.programs.filter {
             $0.id != program.id && $0.windowsPath.caseInsensitiveCompare(program.windowsPath) == .orderedSame
         }

@@ -136,6 +136,40 @@ final class GameModeLaunchTests: XCTestCase {
         XCTAssertFalse(f.planner.isGame(Program(name: "L", windowsPath: #"C:\Other\launcher.exe"#)))
     }
 
+    func testWindowsSteamGameShortcutsUseTheGameLoaderOnFirstLaunch() throws {
+        var f = Fixture()
+        let steam = SteamRun.helperWindowsPath
+        f.sandbox.write(ImportingPE.make(imports: ["USER32.dll"]), to: f.prefix.directory
+            .appendingPathComponent(SteamRun.steamFolderInPrefix).appendingPathComponent("steam.exe"))
+        for args in [["-applaunch", "620"], ["-AppLaunch", "1245620", "-windowed"]] {
+            let program = Program(name: "Game", windowsPath: steam, arguments: args)
+            let plan = try f.planner.plan(for: program)
+            XCTAssertEqual(plan.arguments, [steam] + args)
+            XCTAssertEqual(plan.environment[LaunchPlanner.loaderVariable], WineRuntime.gameLoaderName)
+            XCTAssertNil(plan.environment[LaunchPlanner.dpiAwareVariable], "the launcher does not render")
+            XCTAssertNil(plan.environment["SteamAppId"])
+            XCTAssertNil(plan.environment["SteamGameId"])
+        }
+
+        let game = Program(name: "Game", windowsPath: steam, arguments: ["-applaunch", "620"])
+        f.prefix.metadata.settings.gameMode = false
+        XCTAssertNil(try f.planner.plan(for: game).environment[LaunchPlanner.loaderVariable])
+        f.prefix.metadata.settings.gameMode = true
+        f.prefix.metadata.steamAppID = "620"
+        XCTAssertFalse(f.planner.isGame(game), "the Steam Play bridge is not the Windows client")
+    }
+
+    func testTheSteamClientAndNonGameLaunchesAreNotClassifiedAsGames() throws {
+        let f = Fixture()
+        let steam = SteamRun.helperWindowsPath
+        for args in [[], ["-silent"], ["-applaunch", "228980"], ["-applaunch", "not-an-id"]] {
+            let program = Program(name: "Steam", windowsPath: steam, arguments: args)
+            XCTAssertNil(try f.planner.plan(for: program).environment[LaunchPlanner.loaderVariable])
+        }
+        let command = try Program.command(#""C:\Program Files (x86)\Steam\steam.exe" -applaunch 620"#, in: f.prefix)
+        XCTAssertFalse(f.planner.isGame(command))
+    }
+
     func testGameModeOffOrARuntimeWithoutTheLoaderChangesNothing() throws {
         var f = Fixture()
         f.prefix.metadata.settings.gameMode = false
