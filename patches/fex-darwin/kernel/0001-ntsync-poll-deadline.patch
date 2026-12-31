@@ -1,0 +1,211 @@
+lkd: poll NTSync without clock reads or a shared sleeper.
+
+AMD64 Wine passes absolute zero for a zero-time wait (abi12/0008).
+On 44a589c an unsatisfied WAIT_ANY still samples the guest clock;
+WAIT_ALL converts the deadline, rearms a sleeper and checks the host
+clock even when it can never block. Skip these costs, not acquisition:
+validate the device and all objects first, then test the complete set
+and the alert under the same locks as a blocking wait. Only the trailing
+alert may need an already-held lock. Keep the original queue order,
+reference accounting, signal handling and result copy-out.
+
+Keep separate peeks for the ioctl target and wait set (different fds,
+different error precedence). Copy only the identity needed at each site;
+no cached descriptor or pointer outlives the fd-table reader section.
+Skip empty kick lists after unlocking. No ABI or configuration change.
+
+Test: python3 -IB tests/test-lkd-ntsync.py --runs 12
+
+Generated-by: LLM
+
+diff --git a/lkd/src/sig/ntsync.c b/lkd/src/sig/ntsync.c
+index 999bd5a..905e821 100644
+--- a/lkd/src/sig/ntsync.c
++++ b/lkd/src/sig/ntsync.c
+@@ -515,7 +515,7 @@ static void change_end(struct nt_obj *o, int all, struct sig_kicks *k)
+ {
+     obj_unlock(o);
+     if (all) all_unlock();
+-    sig_kicks_run(k);
++    if (k->n) sig_kicks_run(k);
+ }
+
+ /* ---- guest descriptors -------------------------------------------------------------------------- */
+@@ -540,21 +540,31 @@ static lkd_fdobj *file_new(uint32_t slot, uint32_t gen, uint64_t ino, int anchor
+     return o;
+ }
+
+-/* The slot and generation behind each ntsync descriptor fds[i], and whether the last one is the device. Without a
+- * reference on the descriptor's object, whose counter every thread that waits would change (they share the device's
+- * descriptor). */
+-struct fd_op { uint32_t *slot, *gen; int dev; };
++/* lkd_fd_peek protects the file while copying its identity. No file
++ * pointer survives the peek. Only the ioctl target may be the device. */
++struct fd_op { uint32_t slot, gen; int dev; };
+ static int peek_op(lkd_fdobj *o, unsigned i, void *arg)
+ {
+-    struct fd_op *f = arg;
+     if (o->ops != &g_obj_ops && o->ops != &g_dev_ops) return -LX_ENOTTY;
+     const struct nt_file *nf = o->priv;
+-    f->slot[i] = nf->slot;
+-    f->gen[i] = nf->gen;
++    struct fd_op *f = arg;
++    f->slot = nf->slot;
++    f->gen = nf->gen;
+     f->dev = o->ops == &g_dev_ops;
+     return 0;
+ }
+
++struct wait_ids { uint32_t slot[NT_ENTS], gen[NT_ENTS]; };
++static int peek_wait(lkd_fdobj *o, unsigned i, void *arg)
++{
++    if (o->ops != &g_obj_ops) return -LX_EINVAL;
++    const struct nt_file *nf = o->priv;
++    struct wait_ids *ids = arg;
++    ids->slot[i] = nf->slot;
++    ids->gen[i] = nf->gen;
++    return 0;
++}
++
+ static void nt_release(lkd_fdobj *o)
+ {
+     struct nt_file *f = o->priv;
+@@ -660,22 +670,48 @@ static void unqueue_wait(struct nt_waiter *w, int all)
+     if (all) all_unlock();
+ }
+
++/* Host deadline: -1 infinite, 0 already expired. An absolute zero on either
++ * guest clock is a poll, not a request to sample the current time. */
++static int64_t wait_deadline(const struct nt_wait_args *a)
++{
++    if (!a->timeout) return 0;
++    if (a->timeout > INT64_MAX) return -1;
++    int64_t now = lkd_guest_clock_ns((a->flags & NT_WAIT_REALTIME) ? LX_CLOCK_REALTIME : LX_CLOCK_MONOTONIC);
++    int64_t left = (int64_t)a->timeout - now;
++    if (left <= 0) return 0;
++    return left > INT64_MAX / 2 ? -1 : lkd_host_mono_ns() + left;
++}
++
++static void arm_waiter(struct nt_waiter *w, const struct nt_wait_args *a)
++{
++    sig_shared_sleeper_rearm(&w->s);
++    w->count = a->count;
++    w->owner = a->owner;
++    w->err = 0;
++}
++
+ static int64_t wait_objs(lkd_task *t, uint32_t dev, uint32_t dgen, uint64_t arg, int all)
+ {
+     struct nt_wait_args a;
+     if (lkd_user_read(arg, &a, sizeof a) < 0) return -LX_EFAULT;
+     if (a.count > NT_MAX_WAIT || a.pad || (a.flags & ~NT_WAIT_REALTIME)) return -LX_EINVAL;
+     int fds[NT_ENTS];
+-    uint32_t s[NT_ENTS], gen[NT_ENTS], n = a.count;
++    uint32_t n = a.count;
+     if (n && lkd_user_read(a.objs, fds, n * sizeof fds[0]) < 0) return -LX_EFAULT;
+     if (a.alert) fds[n++] = (int)a.alert;
+-    struct fd_op f = { s, gen, 0 };
+-    if (lkd_fd_peek(t, fds, n, peek_op, &f)) return -LX_EINVAL;
++    struct wait_ids ids;
++    if (lkd_fd_peek(t, fds, n, peek_wait, &ids)) return -LX_EINVAL;
++    const uint32_t *s = ids.slot, *gen = ids.gen;
++    uint32_t locks = n;
+     for (uint32_t i = 0; i < n; i++) { /* live() refuses a device */
+         struct nt_obj *o = live(s[i], gen[i], i == a.count ? NT_EVENT : 0);
+         if (!o || ld(&o->dev) != dev) return -LX_EINVAL;
+-        for (uint32_t j = 0; all && i < a.count && j < i; j++)
+-            if (s[j] == s[i]) return -LX_EINVAL; /* WAIT_ALL names each object once */
++        for (uint32_t j = 0; all && j < i; j++) {
++            if (s[j] != s[i]) continue;
++            if (i < a.count) return -LX_EINVAL; /* WAIT_ALL names each object once */
++            locks = a.count; /* only the trailing alert can alias an earlier lock */
++            break;
++        }
+     }
+     if (!live(dev, dgen, NT_DEV)) return -LX_EINVAL;
+
+@@ -686,32 +722,18 @@ static int64_t wait_objs(lkd_task *t, uint32_t dev, uint32_t dgen, uint64_t arg,
+         for (uint32_t i = 0; i < n && !r; i++)
+             if ((r = try_one(s[i], gen[i], a.owner, &err)) > 0) index = i;
+     if (r < 0) return r;
+-    int64_t deadline = -1;
+-    if (!r && a.timeout != UINT64_MAX) {
+-        int64_t now = lkd_guest_clock_ns((a.flags & NT_WAIT_REALTIME) ? LX_CLOCK_REALTIME : LX_CLOCK_MONOTONIC);
+-        int64_t left = a.timeout > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)a.timeout - now;
+-        if (left < 0) left = 0;
+-        if (!left && !all) return -LX_ETIMEDOUT; /* a poll: nothing to queue */
+-        deadline = left > INT64_MAX / 2 ? -1 : lkd_host_mono_ns() + left;
+-    }
+     if (!r) {
+-        struct nt_waiter *w = waiter_of(t);
+-        if (!w) return -LX_ENOMEM;
+-        sig_shared_sleeper_rearm(&w->s);
+-        w->count = a.count;
+-        w->owner = a.owner;
+-        w->err = 0;
++        int64_t deadline = wait_deadline(&a);
++        if (!deadline && !all) return -LX_ETIMEDOUT;
++        /* Allocate outside the spin locks, only if we might sleep. Even an
++         * expired WAIT_ALL must check and consume the set or its alert. */
++        struct nt_waiter *w = deadline ? waiter_of(t) : NULL;
++        if (deadline && !w) return -LX_ENOMEM;
+         int gone = 0;
+         if (all) {
+-            struct nt_obj *p[NT_ENTS];
+-            uint32_t m = 0;
+             int queued = 0;
+             all_lock();
+-            for (uint32_t i = 0; i < n; i++) {
+-                int dup = 0;
+-                for (uint32_t j = 0; j < i; j++) dup |= s[j] == s[i]; /* the alert may be one of the objects */
+-                if (!dup) obj_lock(p[m++] = obj(s[i]));
+-            }
++            for (uint32_t i = 0; i < locks; i++) obj_lock(obj(s[i]));
+             int ok = a.count > 0;
+             for (uint32_t i = 0; i < n; i++) {
+                 if (!live(s[i], gen[i], 0)) gone = 1;
+@@ -724,16 +746,18 @@ static int64_t wait_objs(lkd_task *t, uint32_t dev, uint32_t dgen, uint64_t arg,
+                 acquire(obj(s[a.count]), a.owner, &err);
+                 index = a.count;
+                 r = 1;
+-            } else if (!gone && !(deadline >= 0 && lkd_host_mono_ns() >= deadline)) {
++            } else if (!gone && w && (deadline < 0 || lkd_host_mono_ns() < deadline)) {
++                arm_waiter(w, &a);
+                 for (uint32_t i = 0; i < a.count; i++) ent_queue(obj(s[i]), &obj(s[i])->all, w, i, s[i]);
+                 if (a.alert) ent_queue(obj(s[a.count]), &obj(s[a.count])->any, w, NT_MAX_WAIT, s[a.count]);
+                 queued = 1;
+             }
+-            while (m) obj_unlock(p[--m]);
++            while (locks) obj_unlock(obj(s[--locks]));
+             all_unlock();
+             if (gone) return -LX_EINVAL;
+             if (!queued && !r) return -LX_ETIMEDOUT;
+         } else {
++            arm_waiter(w, &a);
+             for (uint32_t i = 0; i < n; i++) {
+                 struct nt_obj *o = obj(s[i]);
+                 /* this thread's word is not asleep: nothing to kick, but others may be */
+@@ -746,7 +770,7 @@ static int64_t wait_objs(lkd_task *t, uint32_t dev, uint32_t dgen, uint64_t arg,
+                     if (is_signaled(o, w->owner)) wake_any(o, &k);
+                 }
+                 obj_unlock(o);
+-                sig_kicks_run(&k);
++                if (k.n) sig_kicks_run(&k);
+                 if (!ok) { gone = 1; break; }
+                 if ((uint32_t)atomic_load(&w->s.word)) break;
+             }
+@@ -862,12 +886,11 @@ static int64_t obj_op(uint32_t slot, uint32_t gen, uint32_t cmd, uint64_t arg)
+  * descriptor. */
+ int64_t lkd_ntsync_ioctl(lkd_task *t, int fd, uint32_t cmd, uint64_t arg, int *done)
+ {
+-    uint32_t slot, gen;
+-    struct fd_op f = { &slot, &gen, 0 };
++    struct fd_op f;
+     *done = 0;
+     if (!g_nt || lkd_fd_peek(t, &fd, 1, peek_op, &f) < 0) return 0;
+     *done = 1;
+-    return f.dev ? dev_op(t, slot, gen, cmd, arg) : obj_op(slot, gen, cmd, arg);
++    return f.dev ? dev_op(t, f.slot, f.gen, cmd, arg) : obj_op(f.slot, f.gen, cmd, arg);
+ }
+
+ static const lkd_fd_ops g_dev_ops = {

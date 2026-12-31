@@ -100,6 +100,11 @@ here=$(cd -P -- "$(dirname -- "$0")" && pwd)
 for patch in "$here"/../../patches/fex-darwin/core/*.patch; do
     /usr/bin/git -C "$src/fex" apply -p1 "$patch"
 done
+# Apply the kernel series to the exported LKD before building liblkd.a.
+for patch in "$here"/../../patches/fex-darwin/kernel/*.patch; do
+    echo "Applying kernel/${patch##*/}"
+    /usr/bin/git -C "$src" apply -p1 "$patch"
+done
 
 unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS CMAKE_TOOLCHAIN_FILE CMAKE_PREFIX_PATH
 export CMAKE_BUILD_PARALLEL_LEVEL=4
