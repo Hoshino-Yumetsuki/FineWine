@@ -446,6 +446,46 @@ final class PrefixSettingsTests: XCTestCase {
         XCTAssertNil(snapshot.retinaMode)
     }
 
+    func testSnapshotMergesRepeatedKeysAndRereadsChangedHives() {
+        let sandbox = Sandbox()
+        let prefix = sandbox.root.appendingPathComponent("pfx")
+        let user = prefix.appendingPathComponent("user.reg")
+        sandbox.write(#"""
+        [Software\\Wine\\Explorer\\Desktops]
+        "Default"="1920x1080"
+        [SOFTWARE\\WINE\\DllOverrides]
+        "dxgi"="native"
+        "ゲーム"="builtin"
+        [Software\\Wine\\Explorer]
+        "desktop"="Default"
+        [Software\\Wine\\Mac Driver]
+        "RetinaMode"="Yes"
+        [Software\\Wine\\DllOverrides]
+        "DXGI"=dword:00000001
+        [Software\\Wine\\DllOverrides\\Other]
+        "ゲーム"="wrong section"
+        """#, to: user)
+        let first = PrefixRegistrySnapshot.read(prefix: prefix)
+        XCTAssertEqual(first.dllOverrides, ["ゲーム": "builtin"])
+        XCTAssertEqual(first.virtualDesktop, "1920x1080")
+        XCTAssertEqual(first.retinaMode, true)
+        XCTAssertNil(first.windowsBuild)
+
+        sandbox.write(#"""
+        [Software\\Wine\\Explorer\\Desktops]
+        "Default"="1280x720"
+        """#, to: user)
+        sandbox.write(#"""
+        [Software\\Microsoft\\Windows NT\\CurrentVersion]
+        "CurrentBuild"="19045"
+        [SOFTWARE\\Microsoft\\Windows NT\\CURRENTVERSION]
+        "currentbuild"="26100"
+        """#, to: prefix.appendingPathComponent("system.reg"))
+        var expected = PrefixRegistrySnapshot()
+        expected.windowsBuild = "26100"
+        XCTAssertEqual(PrefixRegistrySnapshot.read(prefix: prefix), expected)
+    }
+
     func testSnapshotOfAMissingPrefixIsEmpty() {
         XCTAssertEqual(PrefixRegistrySnapshot.read(prefix: URL(fileURLWithPath: "/nonexistent/pfx")),
                        PrefixRegistrySnapshot())

@@ -112,6 +112,40 @@ final class WineRegistryReaderTests: XCTestCase {
         XCTAssertNil(reader.value(key: #"A\B"#, name: "broken"))
     }
 
+    func testSelectedFieldsMatchFullReaderAcrossRepeatedAndMalformedSections() throws {
+        let sandbox = Sandbox()
+        let url = sandbox.root.appendingPathComponent("user.reg")
+        let text = #"""
+          [Software\\Wine] 1
+        "Version"="old"
+        "Ignore"="unrelated"
+        "a=b"="quoted equals"
+        [Software\\Wine\\Other]
+        "Version"="wrong section"
+        [soFTware\\W\ine] 2
+        "vErsion"="日本語\n\"quoted\""
+        "Version" broken
+        [unfinished
+        "Version"="outside a key"
+        [Écran\\Jeux]
+        "a\"b"="C:\\Jeux"
+        @="défaut"
+        [ÉCRAN\\JEUX] 3
+        "A\"B"=hex:01,02
+        "Count"=DWORD:000000ff
+        """#.replacingOccurrences(of: "\n", with: "\r\n")
+        sandbox.write(text, to: url)
+        let full = try WineRegistryReader(contentsOf: url)
+        let wine = #"SOFTWARE\Wine"#
+        let games = #"écran\Jeux"#
+        let selected = try WineRegistryReader(contentsOf: url, selecting: [wine: ["VERSION", "A=B"], games: []])
+        XCTAssertEqual(selected.string(key: wine, name: "a=b"), "quoted equals")
+        XCTAssertEqual(selected.string(key: wine, name: "Version"), full.string(key: wine, name: "Version"))
+        XCTAssertEqual(selected.values(key: games), full.values(key: games))
+        XCTAssertNil(selected.value(key: wine, name: "Ignore"))
+        XCTAssertFalse(selected.hasKey(#"Software\Wine\Other"#))
+    }
+
     func testRoundTripsWhatRegistryFileWrites() {
         // The two formats differ in header and key syntax, but values are written the same way.
         let edits: [RegistryEdit] = [.string("K\\Sub", "name", #"va"l\ue"#), .dword("K\\Sub", "n", 0xDEADBEEF)]
