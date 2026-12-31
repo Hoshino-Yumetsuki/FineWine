@@ -1,0 +1,30 @@
+kernelbase: avoid optimizing V8 tiers for embedded WebView2 on Darwin FEX.
+
+Extend the browser-only defaults from 0191, not the launcher's environment
+or every Chromium process. Keep baseline execution, WebAssembly, GPU
+composition and the application's existing --js-flags. The renderer
+receives its own switches from WebView2. No browser command lines logged.
+
+This is a scoped compatibility policy, not a correction to FEX memory
+semantics. It is not applied to native Wine, CEF or standalone browsers.
+
+Generated-by: LLM
+
+diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+index 46bb3ef..582b179 100644
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -1375,6 +1375,13 @@ static const WCHAR *webview_defaults( WCHAR *flags, const WCHAR **insert )
+
+     flags[0] = 0;
+     if (!webview_switch( L"--in-process-gpu" )) wcscpy( flags, L"--in-process-gpu" );
++    /* Keep baseline JS compilation and WebAssembly available. Do not
++     * overwrite a host's explicit V8 options or touch renderer argv. */
++    if (!webview_switch( L"--js-flags=" ) && !webview_switch( L"--js-flags" ))
++    {
++        if (flags[0]) wcscat( flags, L" " );
++        wcscat( flags, L"--js-flags=--disable-optimizing-compilers" );
++    }
+     if (!list)
+     {
+         if (flags[0]) wcscat( flags, L" " );
