@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
- * Isolated WSD fixture only. Run with --local to expect the guest clipboard.
+ * Isolated WSD fixture only. --local expects the guest clipboard; --retry
+ * holds it until the first Ctrl+V is refused, then waits for a second gesture.
  * The standard EDIT handles the shortcut and reads the clipboard itself.
  */
 #define WIN32_LEAN_AND_MEAN
@@ -42,7 +43,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(window, msg, wp, lp);
 }
 
-static int observe(HWND window, HWND edit, const WCHAR *expected)
+static int observe(HWND window, HWND edit, const WCHAR *expected, BOOL retry)
 {
     DWORD start = GetTickCount();
     BOOL ctrl_v = FALSE;
@@ -55,6 +56,15 @@ static int observe(HWND window, HWND edit, const WCHAR *expected)
     {
         if (GetMessageW(&msg, NULL, 0, 0) <= 0) return 3;
         if (msg.hwnd == window && msg.message == WM_TIMER && msg.wParam == 1) break;
+        if (retry && msg.hwnd == edit)
+        {
+            if (msg.message == WM_KEYDOWN && msg.wParam == 'V') return 8;
+            if (msg.message == WM_KEYUP && msg.wParam == VK_CONTROL)
+            {
+                if (!CloseClipboard() || !SetWindowTextW(window, L"FineWine Gesture Retry")) return 9;
+                retry = FALSE;
+            }
+        }
         if (msg.hwnd == edit && msg.message == WM_KEYDOWN && msg.wParam == 'V' &&
             GetFocus() == edit && (GetKeyState(VK_CONTROL) & 0x8000)) ctrl_v = TRUE;
         TranslateMessage(&msg);
@@ -77,7 +87,8 @@ int main(int argc, char **argv)
     HWND window = NULL, edit;
     int result = 2;
 
-    if (argc > 2 || (argc == 2 && strcmp(argv[1], "--local"))) goto done;
+    BOOL retry = argc == 2 && !strcmp(argv[1], "--retry");
+    if (argc > 2 || (argc == 2 && !retry && strcmp(argv[1], "--local"))) goto done;
     cls.hInstance = GetModuleHandleW(NULL);
     cls.lpfnWndProc = window_proc;
     cls.lpszClassName = L"FineWineGesturePaste";
@@ -92,7 +103,8 @@ int main(int argc, char **argv)
     UpdateWindow(window);
     SetFocus(edit);
     if (GetFocus() != edit) goto done;
-    result = observe(window, edit, argc == 2 ? local : imported);
+    if (retry && !OpenClipboard(window)) goto done;
+    result = observe(window, edit, argc == 2 && !retry ? local : imported, retry);
 done:
     if (window && IsWindow(window)) DestroyWindow(window);
     if (result) printf("fex-gesture-paste: FAIL code=%d\n", result);

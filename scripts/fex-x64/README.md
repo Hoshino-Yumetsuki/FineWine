@@ -353,9 +353,10 @@ stale metadata hides the control; the digest does not select the mode.
   In WSD, press Command-V to import plain text from the Mac into the focused
   Windows program. This places it on the Windows clipboard, shared with
   other programs in that Wine session. Control-V always pastes locally.
-  After Command-C/X, Control-C/X or a text import, Command-V also pastes
-  locally until the Mac clipboard changes. WSD records the change count
-  without reading the contents on copy or cut. It cannot tell whether the
+  After Command-C/X, Control-C/X or a successful import, Command-V pastes
+  locally until the Mac clipboard changes. If Windows is busy, press
+  Command-V again without recopying. WSD records the change count without
+  reading the contents on copy or cut. It cannot tell whether the
   copy succeeded or detect copies made through Windows menus or applications.
   Only a focused Command-V reads Mac text. A single paste fits 2,035 UTF-16
   code units after Windows line conversion. Longer text is rejected rather

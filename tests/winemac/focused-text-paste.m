@@ -60,6 +60,7 @@ static void setBoard(NSString *text, BOOL offersText) {
 @end
 
 static NSMutableArray<NSData *> *frames;
+static uint64_t lastImport;
 @interface PasteClient : WsdClient
 @end
 @implementation PasteClient
@@ -96,8 +97,14 @@ static void chord(CGKeyCode code, NSData *press, NSData *release) {
         assert(k->modifiers == (i < 3 ? NSEventModifierFlagControl >> 16 : 0));
         assert(k->flags == ((i < 2 ? WSD_KEY_DOWN : 0) | (code == kVK_ANSI_V && extra ? WSD_KEY_PASTE : 0)));
         if (extra) assert(!memcmp(k + 1, expected.bytes, extra));
+        if (k->flags & WSD_KEY_PASTE) lastImport = k->time_ns;
     }
     [frames removeAllObjects];
+}
+
+static void imported(WsdClient *client, uint64_t stamp) {
+    [client handle:FW_WSD_PASTE_IMPORTED data:(const uint8_t *)&stamp len:sizeof(stamp)];
+    assert(!frames.count);
 }
 
 static void commandKey(PasteView *view, CGKeyCode code, NSData *expected) {
@@ -134,6 +141,7 @@ static void localEdit(PasteView *view, CGKeyCode code, BOOL command, NSString *o
     setBoard(@"new", YES);
     commandKey(view, kVK_ANSI_V, fresh);
     assert(contentReads > before);
+    imported(view.ww.client, lastImport);
     before = contentReads;
     commandKey(view, kVK_ANSI_V, nil);
     assert(contentReads == before);
@@ -220,6 +228,26 @@ int main(void) {
 
         /* Older Mac contents must neither overwrite a guest edit nor suppress local paste. */
         NSData *fresh = [@"new\0" dataUsingEncoding:NSUTF16LittleEndianStringEncoding];
+        setBoard(@"new", YES);
+        commandKey(view, kVK_ANSI_V, fresh);
+        uint64_t first = lastImport;
+        /* A refusal, busy clipboard or missing reply must leave the text retryable. */
+        commandKey(view, kVK_ANSI_V, fresh);
+        assert(first != lastImport);
+        imported([PasteClient new], lastImport);
+        imported(client, first);
+        commandKey(view, kVK_ANSI_V, fresh);
+        imported(client, lastImport);
+        commandKey(view, kVK_ANSI_V, nil);
+
+        /* A delayed success cannot supersede a newer Windows copy. */
+        setBoard(@"new", YES);
+        commandKey(view, kVK_ANSI_V, fresh);
+        setBoard(@"newer", YES);
+        commandKey(view, kVK_ANSI_C, nil);
+        imported(client, lastImport);
+        commandKey(view, kVK_ANSI_V, nil);
+
         for (NSString *old in @[@"old", [prefix stringByAppendingString:@"xxx"], @"a\0b"]) {
             localEdit(view, kVK_ANSI_X, YES, old, fresh);
             localEdit(view, kVK_ANSI_C, YES, old, fresh);
@@ -238,12 +266,19 @@ int main(void) {
         fixture.replacement = @"replacement";
         [view keyDown:(fixture.currentEvent = v)];
         assert(!fixture.replacement && !frames.count && !window.heldKeys.count);
+        [view keyDown:(fixture.currentEvent = key(kVK_ANSI_V, cmd, YES, YES, hid, 0))];
+        [view keyUp:(fixture.currentEvent = key(kVK_ANSI_V, cmd, NO, NO, hid, 0))];
+        assert(!frames.count && !window.heldKeys.count);
         commandKey(view, kVK_ANSI_V, [@"replacement\0" dataUsingEncoding:NSUTF16LittleEndianStringEncoding]);
 
         setBoard(@"private", YES);
         fixture.loseFocus = YES;
         [view keyDown:(fixture.currentEvent = v)];
         assert(!fixture.key && !frames.count && !window.heldKeys.count);
+        fixture.key = YES;
+        [view keyDown:(fixture.currentEvent = key(kVK_ANSI_V, cmd, YES, YES, hid, 0))];
+        [view keyUp:(fixture.currentEvent = key(kVK_ANSI_V, cmd, NO, NO, hid, 0))];
+        assert(!frames.count && !window.heldKeys.count);
         puts("WSD focused text paste: PASS");
     }
     return 0;

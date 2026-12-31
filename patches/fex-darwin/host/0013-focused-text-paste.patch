@@ -9,7 +9,8 @@ than substituting stale guest data.
 After forwarding Command-C/X or Control-C/X, prefer the Windows
 clipboard across windows until the Mac pasteboard changes. Do the same
 after importing text, so a second paste cannot overwrite a newer
-Windows copy with the same Mac text. Track only the change count.
+Windows copy with the same Mac text. Acknowledge the import on the
+recipient socket first. Keep no text between gestures.
 
 WSD cannot tell whether a copy succeeded or see Windows menu actions
 and programmatic clipboard writes. A Mac change not yet handled can
@@ -36,13 +37,19 @@ diff --git a/wsd/wsd_protocol.h b/wsd/wsd_protocol.h
 diff --git a/wsd/wsd.m b/wsd/wsd.m
 --- a/wsd/wsd.m
 +++ b/wsd/wsd.m
-@@ -843,6 +843,54 @@
+@@ -842,7 +842,60 @@
+ }
  
  
- 
++
 +/* All WSD windows share the Windows clipboard. Prefer it after a copy, cut or text
 + * import until the Mac pasteboard changes. Keep only its change count, never the text. */
 +static NSInteger g_local_paste_change = -1;
++/* An unavailable Windows clipboard must not turn the next attempt into a local paste.
++ * Only the latest recipient can confirm an import. A later copy or cut supersedes it. */
++static __weak WsdClient *g_paste_client;
++static uint64_t g_paste_event;
++static NSInteger g_paste_change;
 +
 +/* Only AppKit's original HID key-down, not DEBUG_INPUT, DEBUG_INJECT or a process-posted event.
 + * The editing policy checks Command, Control, Option and the shortcut setting. */
@@ -60,7 +67,7 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 +         CGEventGetIntegerValueField(cg, kCGEventSourceStateID) == kCGEventSourceStateHIDSystemState &&
 +         !CGEventGetIntegerValueField(cg, kCGEventSourceUnixProcessID);
 +}
-+
+ 
 +/* Both ends are little-endian. Reserve the final NUL and never truncate a paste, even when
 + * converting lone CRs and LFs to CRLF takes it over the one-record limit. */
 +static NSData *paste_payload(NSString *text) {
@@ -91,7 +98,7 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
  @implementation WsdView
  - (BOOL)acceptsFirstResponder { return YES; }
  - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
-@@ -870,9 +918,19 @@
+@@ -870,11 +923,29 @@
    commandKeys = (FWMacCommandKeys){0};
    commandSides = 0;
  }
@@ -106,13 +113,22 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 +  /* Both physical Control and translated Command arrive here as Control. */
 +  if (down && (code == kVK_ANSI_C || code == kVK_ANSI_X) && !g_injecting &&
 +      (mods & (NSEventModifierFlagDeviceIndependentFlagsMask & ~NSEventModifierFlagCapsLock)) ==
-+          NSEventModifierFlagControl && [self pasteTarget:e])
++          NSEventModifierFlagControl && [self pasteTarget:e]) {
++    g_paste_client = nil;
 +    g_local_paste_change = NSPasteboard.generalPasteboard.changeCount;
++  }
    struct wsd_ev_key k = {w.windowId, (down ? WSD_KEY_DOWN : 0) | flags | [self synth],
                           code, (uint32_t)(mods >> 16), [self evNs:e]};
++  if (flags & WSD_KEY_PASTE) {
++    g_paste_client = w.client;
++    /* Keep distinct press identities even if AppKit rounds two timestamps alike. */
++    k.time_ns = MAX(k.time_ns, g_paste_event + 1);
++    g_paste_event = k.time_ns;
++  }
    [w noteKey:code down:down];
-@@ -892,11 +950,33 @@
-     [self postKey:codes[i] down:down modifiers:state event:e flags:0 text:nil];
+   [w sendEvent:WSD_EV_KEY payload:&k len:sizeof(k) extra:text];
+ }
+@@ -893,10 +964,32 @@
    }
  }
  - (BOOL)editingKey:(NSEvent *)e {
@@ -126,10 +142,10 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 +      BOOL offered = [board availableTypeFromArray:@[NSPasteboardTypeString]] != nil;
 +      NSString *text = offered ? [board stringForType:NSPasteboardTypeString] : nil;
 +      /* A provider can run a nested event loop. Recheck ownership, focus and any local copy. */
-+      if (board.changeCount != change || ![self pasteTarget:e]) return YES;
++      reject = board.changeCount != change || ![self pasteTarget:e];
 +      /* Empty or absent text leaves Ctrl+V local. An unreadable, malformed or oversized
 +       * string must not paste stale guest text in its place. */
-+      if (change != g_local_paste_change && offered && (!text || text.length)) {
++      if (!reject && change != g_local_paste_change && offered && (!text || text.length)) {
 +        paste = paste_payload(text);
 +        reject = !paste;
 +      }
@@ -141,8 +157,25 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 -    [self postKey:code down:down modifiers:mods event:e flags:0 text:nil];
 +    if (reject) return;
 +    NSData *payload = code == kVK_ANSI_V && down ? paste : nil;
-+    if (payload) g_local_paste_change = change;
++    if (payload) g_paste_change = change;
 +    [self postKey:code down:down modifiers:mods event:e flags:payload ? WSD_KEY_PASTE : 0 text:payload];
    });
  }
  - (BOOL)performKeyEquivalent:(NSEvent *)e {
+@@ -2290,6 +2383,16 @@
+ - (void)handle:(uint32_t)type data:(const uint8_t *)d len:(uint32_t)n {
+ #define NEED(T) if (n < sizeof(struct T)) { [self error:type code:-EMSGSIZE]; return; } const struct T *m = (const void *)d
+   switch (type) {
++  case FW_WSD_PASTE_IMPORTED: {
++    uint64_t stamp;
++    if (n != sizeof(stamp)) { [self error:type code:-EMSGSIZE]; return; }
++    memcpy(&stamp, d, sizeof(stamp));
++    if (self == g_paste_client && stamp == g_paste_event) {
++      g_local_paste_change = g_paste_change;
++      g_paste_client = nil;
++    }
++    break;
++  }
+   case WSD_HELLO: {
+     NEED(wsd_hello);
+     struct wsd_hello_reply r = display_info();

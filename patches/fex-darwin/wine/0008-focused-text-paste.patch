@@ -4,7 +4,8 @@ The standard Windows paste shortcut reads the guest clipboard. Allow the
 host to attach bounded UTF-16 text to that key press without granting the
 guest a clipboard query. Publish it through wineserver for applications
 with multiple processes. Drop the key press on validation or import failure
-so it cannot paste the previous text. Leave unmarked input unchanged.
+so it cannot paste the previous text. Confirm successful imports by
+echoing only the original event time. Leave unmarked input unchanged.
 
 Generated-by: LLM
 
@@ -19,11 +20,10 @@ diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
  #include "ntgdi.h"
  #include "ntuser.h"
  #include "wine/gdi_driver.h"
-@@ -1327,7 +1328,51 @@
-     {VK_F2,0x3c},{VK_NEXT,0x151},{VK_F1,0x3b},{VK_LEFT,0x14b},{VK_RIGHT,0x14d},{VK_DOWN,0x150},{VK_UP,0x148},
+@@ -1328,6 +1329,50 @@
      {0,0},                                                                                             /* 0x78 */
  };
-+
+ 
 +static BOOL valid_paste_text( const WCHAR *text, size_t size )
 +{
 +    size_t i, count = size / sizeof(*text);
@@ -54,7 +54,7 @@ diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
 +
 +    if (!hwnd || ev->mac_keycode != 9 /* kVK_ANSI_V */ || ev->flags != (WSD_KEY_DOWN | WSD_KEY_PASTE) ||
 +        (ev->modifiers & ~caps_lock) != control || !valid_paste_text( params.data, size )) return FALSE;
- 
++
 +    /* Wineserver allows a second thread to reopen the clipboard for the same HWND. Don't take it
 +     * away from the UI thread. EmptyClipboard can call the previous owner, so hold no driver locks
 +     * and check the foreground again before publishing the text. */
@@ -80,7 +80,7 @@ diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
  {
      const struct wsd_window *w = (const struct wsd_window *)payload;
      struct obelisk_win *win = NULL;
-@@ -1470,8 +1515,16 @@
+@@ -1470,8 +1515,17 @@
      }
      case WSD_EV_KEY:
      {
@@ -94,11 +94,12 @@ diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
 +            BOOL imported = import_paste( hwnd, ev, size );
 +            RtlSecureZeroMemory( ev + 1, size );
 +            if (!imported) break; /* never paste stale guest data */
++            wsd_send( FW_WSD_PASTE_IMPORTED, &ev->time_ns, sizeof(ev->time_ns), NULL, 0, -1 );
 +        }
          if (hwnd) send_key( hwnd, ev );
          /* guest CLOCK_MONOTONIC is the host CLOCK_UPTIME_RAW under LKD, so these are comparable to wsd times */
          if (latency_trace)
-@@ -1809,7 +1862,7 @@
+@@ -1809,7 +1863,7 @@
  
  static NTSTATUS obeliskdrv_read_events( void *arg )
  {
@@ -107,7 +108,7 @@ diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
      struct wsd_hdr hdr;
      const char *env = getenv( "WINE_OBELISK_KEEP_FOREGROUND" );
  
-@@ -1825,6 +1878,7 @@
+@@ -1825,6 +1879,7 @@
      }
  
      while (wsd_read( &hdr, payload )) handle_event( &hdr, payload );
