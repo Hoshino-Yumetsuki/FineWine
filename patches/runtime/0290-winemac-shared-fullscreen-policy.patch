@@ -1,0 +1,77 @@
+winemac: share full-screen mode, camera geometry, presentation and Space policy with the Darwin presenter.
+
+Generated-by: LLM
+
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -93,13 +93,7 @@
+ int macdrv_finewine_fullscreen_mode(void)
+ {
+     static int mode = -1;
+-    if (mode < 0)
+-    {
+-        const char *value = getenv("FINEWINE_FULLSCREEN");
+-        if (value && !strcmp(value, "space")) mode = FINEWINE_FULLSCREEN_SPACE;
+-        else if (value && !strcmp(value, "borderless")) mode = FINEWINE_FULLSCREEN_BORDERLESS;
+-        else mode = FINEWINE_FULLSCREEN_EXCLUSIVE;
+-    }
++    if (mode < 0) mode = FWMacFullScreenModeForName(getenv("FINEWINE_FULLSCREEN"));
+     return mode;
+ }
+
+@@ -2160,9 +2154,8 @@
+         WineWindow* other = spaceWindowNumber ? (WineWindow*)[NSApp windowWithWindowNumber:spaceWindowNumber] : nil;
+
+         if (!covers || autoFullScreen || autoFullScreenSuppressed || foreignOwned) return FALSE;
+-        if ([self styleMask] & NSWindowStyleMaskFullScreen) return FALSE;
+         if (enteringFullScreen || exitingFullScreen) return FALSE;
+-        if (![self isVisible] || [self parentWindow] || self.latentParentWindow || self.disabled) return FALSE;
++        if (!FWMacCanEnterSpace(self) || self.latentParentWindow || self.disabled) return FALSE;
+         if (other && other != self && [other isKindOfClass:[WineWindow class]] && other->autoFullScreen) return FALSE;
+         spaceWindowNumber = [self windowNumber];
+         return TRUE;
+@@ -2174,9 +2167,7 @@
+
+         autoFullScreen = TRUE;
+         autoFullScreenExitPending = FALSE;
+-        behavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+-        behavior &= ~NSWindowCollectionBehaviorFullScreenAuxiliary;
+-        [self setCollectionBehavior:behavior];
++        [self setCollectionBehavior:FWMacSpaceBehavior(behavior, YES)];
+         [super toggleFullScreen:nil];
+     }
+
+diff --git a/dlls/winemac.drv/cocoa_display.m b/dlls/winemac.drv/cocoa_display.m
+--- a/dlls/winemac.drv/cocoa_display.m
++++ b/dlls/winemac.drv/cocoa_display.m
+@@ -882,12 +882,11 @@
+  */
+ extern int macdrv_finewine_fullscreen_mode(void);   /* cocoa_window.m; 2 is "a Space of its own" */
+
+-#include "finewine_display.h"
++#import "FineWineMacHost.h"
+
+ static int finewine_screen_top_inset(NSScreen* screen)
+ {
+-    if (macdrv_finewine_fullscreen_mode() != 2) return 0;
+-    return finewine_camera_inset(screen);
++    return FWMacDisplayInset(screen, macdrv_finewine_fullscreen_mode());
+ }
+
+ int macdrv_finewine_display_top_inset(CGDirectDisplayID display_id)
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -1843,9 +1843,8 @@
+                     break;
+                 }
+             }
+-            NSApplicationPresentationOptions keep = [NSApp presentationOptions] & NSApplicationPresentationDisableCursorLocationAssistance;
+-            [NSApp setPresentationOptions:keep | (anyFullscreen ? (NSApplicationPresentationAutoHideMenuBar | NSApplicationPresentationAutoHideDock)
+-                                                                : NSApplicationPresentationDefault)];
++            [NSApp setPresentationOptions:FWMacPresentationOptions(FWMacFullScreenBorderless, anyFullscreen,
++                                                                  [NSApp presentationOptions])];
+         }
+
+         if (capture_displays_for_fullscreen && [NSApp isActive])

@@ -189,6 +189,26 @@ final class RunnerPresentationTests: XCTestCase {
         }
     }
 
+    func testFullScreenModeUsesTheNegotiatedScreenFrame() throws {
+        let ready = try runtime(features: ["fex.darwin.v1", "fex.display.v1", "fex.fullscreen.v1"]).runnerSettings
+        let older = try runtime(features: ["fex.darwin.v1", "fex.display.v1", "fex.fullscreen.v10"]).runnerSettings
+        XCTAssertTrue(ready.showsFullScreenModes)
+        XCTAssertTrue(RunnerSettings.standard.showsFullScreenModes)
+        XCTAssertFalse(older.showsFullScreenModes)
+        XCTAssertFalse(RunnerSettings.unconfirmedFEX.showsFullScreenModes)
+        XCTAssertTrue(ConfigCategory.graphics.matches(tr("config.fullscreen_label"), runner: ready))
+        XCTAssertFalse(ConfigCategory.graphics.matches(tr("config.fullscreen_label"), runner: older))
+        let points = CGSize(width: 1512, height: 982)
+        for mode in FullScreenMode.allCases {
+            let preview = ready.renderDimensions(100, points: points, backingScale: 2, retina: true,
+                                                 cameraHeight: 32, mode: mode)
+            XCTAssertEqual(preview, CGSize(width: 3024, height: mode == .space ? 1898 : 1964))
+            let old = older.renderDimensions(100, points: points, backingScale: 2, retina: true,
+                                             cameraHeight: 32, mode: mode)
+            XCTAssertEqual(old.height, 1898)
+        }
+    }
+
     func testFixedRenderSizeIgnoresButPreservesAutomaticUpscaling() {
         let display = RunnerSettings.fexDisplay([.d3d12, .roundedWindows, .metalHUD])
         var draft = PrefixSettings()

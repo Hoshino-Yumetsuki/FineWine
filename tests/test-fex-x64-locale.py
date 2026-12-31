@@ -35,7 +35,8 @@ class LocaleTransport(unittest.TestCase):
     def test_runner_passes_only_native_inherited_locale_to_plan(self):
         options = runpy.run_path(str(HERE / 'runner.py'))['options']
         expected = dict(HOME=str(self.root), TMPDIR=str(self.root), LANG='fr_CA.UTF-8', LC_ALL='de_DE.UTF-8')
-        shell = dict(expected, LOCPATH='/outside', LC_CTYPE='UTF-8', LC_MESSAGES='da_DK', WINEPREFIX='/elsewhere')
+        shell = dict(expected, LOCPATH='/outside', LC_CTYPE='UTF-8', LC_MESSAGES='da_DK', WINEPREFIX='/elsewhere',
+                     FINEWINE_FULLSCREEN='exclusive')
         settings = dict(nonUnicodeLanguage='japanese')
         locale = dict(LANG=expected['LANG'], LC_CTYPE='ja_JP.UTF-8')
         with patch.dict(os.environ, shell, clear=True), patch.object(subprocess, 'run') as run:
@@ -45,25 +46,32 @@ class LocaleTransport(unittest.TestCase):
         self.assertEqual(json.loads(run.call_args.kwargs['input']), settings)
         self.assertEqual(config['locale'], locale)
 
-    def test_launch_binds_distinct_names_read_only_before_wineboot(self):
+    def launch(self, **options):
         state, request, scratch = [self.root / leaf for leaf in ('state', 'request', 'scratch')]
         for folder in (state, request, scratch):
-            folder.mkdir(mode=0o700)
-        locale = dict(LANG='fr_CA.UTF-8', LC_CTYPE='ja_JP.UTF-8', LC_MESSAGES='fr_CA.UTF-8')
-        config = dict(locale=locale, graphics=False, registry='', fex=[], dpi=96, retinaMode=False,
-                      renderPercent=100, debugChannels='-all', probe=True)
+            folder.mkdir(mode=0o700, exist_ok=True)
+        config = dict(locale={'LANG': 'fr_CA.UTF-8'}, graphics=False, registry='', fex=[], dpi=96, retinaMode=False,
+                      renderPercent=100, debugChannels='-all', probe=False, metalHUD=False, roundedWindows=True)
+        config.update(options)
         (request / 'options').write_text(json.dumps(config))
         engine = SimpleNamespace(poll=lambda: 0, returncode=0)
         process = Mock(return_value=nullcontext(engine))
         with patch.object(runpy, 'run_path', return_value={'verify': lambda *a, **kw: None}), \
+             patch.object(Path, 'is_socket', return_value=True), \
              patch.dict(self.session.__globals__, prepare_fonts=lambda *a, **kw: None,
-                        publish_exit=lambda *a: None, process=process), \
-             patch.dict(os.environ, LANG='it_IT.UTF-8', LC_ALL='en_GB.UTF-8'), \
+                        display_executable=lambda root: root / 'bin/wsd', publish_exit=lambda *a: None, process=process), \
+             patch.dict(os.environ, LANG='it_IT.UTF-8', LC_ALL='en_GB.UTF-8', FINEWINE_FULLSCREEN='host-value'), \
              redirect_stderr(io.StringIO()):
             self.session(state, request, scratch, 0)
-        process.assert_called_once()
-        cmd, env, _, _ = process.call_args.args
+        return [call.args[:2] for call in process.call_args_list]
+
+    def test_launch_binds_distinct_names_read_only_before_wineboot(self):
+        locale = dict(LANG='fr_CA.UTF-8', LC_CTYPE='ja_JP.UTF-8', LC_MESSAGES='fr_CA.UTF-8')
+        (cmd, env), = self.launch(locale=locale, probe=True, fullScreenMode='exclusive')
+        self.assertEqual(cmd[0].name, 'fexdarwin-run')
+        self.assertNotIn('FINEWINE_FULLSCREEN', env)
         variables = [cmd[i + 1] for i, flag in enumerate(cmd) if flag == '--env']
+        self.assertFalse(any(v.startswith('FINEWINE_FULLSCREEN=') for v in variables))
         self.assertEqual({v for v in variables if v.startswith(('LANG=', 'LC_', 'LOCPATH='))},
                          {f'{k}={v}' for k, v in locale.items()})
         self.assertFalse(set(env).intersection(locale))
@@ -71,6 +79,24 @@ class LocaleTransport(unittest.TestCase):
         self.assertCountEqual(binds, [f'/usr/lib/locale/{v}={self.data}:ro' for v in set(locale.values())])
         self.assertEqual(cmd[-2:], ['/bin/sh', '/opt/finewine/wine-session.sh'])
         self.assertEqual(list(self.data.parent.iterdir()), [self.data])
+
+    def test_fullscreen_is_only_for_wsd_and_optional_on_old_plans(self):
+        for mode in (None, 'space', 'borderless', 'exclusive'):
+            with self.subTest(mode=mode):
+                settings = {} if mode is None else {'fullScreenMode': mode}
+                processes = self.launch(graphics=True, **settings)
+                self.assertCountEqual([cmd[0].name for cmd, _ in processes], ['wsd', 'virgl_test_server', 'fexdarwin-run'])
+                for cmd, env in processes:
+                    if cmd[0].name == 'wsd' and mode is not None:
+                        self.assertEqual(env['FINEWINE_FULLSCREEN'], mode)
+                    else:
+                        self.assertNotIn('FINEWINE_FULLSCREEN', env)
+                    self.assertFalse(any(str(arg).startswith('FINEWINE_FULLSCREEN=') for arg in cmd))
+
+    def test_malformed_fullscreen_plan_never_reaches_wsd(self):
+        for mode in ('', 'Space', 'other', 'exclusive\n', None, True, []):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, 'full-screen mode'):
+                self.launch(graphics=True, fullScreenMode=mode)
 
     def test_untrusted_mount_names_and_environment_are_refused(self):
         for bad in (None, [], {}, {'LANG': 'en_US.UTF-8', 'LOCPATH': 'de_DE.UTF-8'},

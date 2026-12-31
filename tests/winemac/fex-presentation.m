@@ -58,6 +58,46 @@ static int sample(WsdWindow *w, WsdBuffer *b, BOOL keyed)
     return edge || grid || !w.nPresented;
 }
 
+/* A black test image would pass even if the host covered the top with a
+ * black backdrop. Show an actual white D3D plane and read its first row. */
+static int check_full_height(WsdWindow *w)
+{
+    unsigned width = g_display.display_width_px, height = g_display.display_height_px;
+    WsdWindow *plane = [w overlayAt:NSMakeRect(0, 0, width, height)];
+    WsdBuffer *b = [WsdBuffer new];
+    b.width = width; b.height = height; b.stride = width * 4; b.bufferId = 2;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                   width:width height:height mipmapped:NO];
+    desc.storageMode = MTLStorageModeShared;
+    b.texture = [g_dev newTextureWithDescriptor:desc];
+    if (!b.texture) return 1;
+    NSMutableData *pixels = [NSMutableData dataWithLength:(NSUInteger)b.stride * height];
+    memset(pixels.mutableBytes, 0xff, pixels.length);
+    [b.texture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:pixels.bytes bytesPerRow:b.stride];
+    struct wsd_present p = {.window_id = 1, .buffer_id = 2, .serial = 2, .client_time_ns = now_ns()};
+    [plane enqueue:b present:&p];
+    for (int i = 0; i < 50 && !plane.nPresented; ++i) pump(0.02);
+    typedef CGImageRef (*capture_fn)(CGRect, CFArrayRef, CGWindowImageOption);
+    capture_fn capture = (capture_fn)dlsym(RTLD_DEFAULT, "CGWindowListCreateImageFromArray");
+    const void *wid = (const void *)(uintptr_t)(CGWindowID)w.window.windowNumber;
+    CFArrayRef ids = CFArrayCreate(NULL, &wid, 1, NULL);
+    CGImageRef image = capture ? capture(CGRectNull, ids, kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution) : NULL;
+    CFRelease(ids);
+    if (!image) return 1;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:image];
+    CGImageRelease(image);
+    int errors = !plane.nPresented || rep.pixelsWide != width || rep.pixelsHigh != height;
+    if (!errors) {
+        for (NSUInteger x = 1; x < width; x += 37) {
+            NSColor *c = [[rep colorAtX:x y:0] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+            if (c.greenComponent < 0.95 || c.alphaComponent < 0.995) ++errors;
+        }
+    }
+    printf("exclusive: %ux%u overlay top-row-errors=%d shown=%u\n", width, height, errors, plane.nPresented);
+    [w removeOverlay];
+    return errors;
+}
+
 static int check(TestClient *client, BOOL keyed)
 {
     const unsigned width = 320, height = 160;
@@ -92,21 +132,57 @@ static int check(TestClient *client, BOOL keyed)
     if (!keyed) {
         NSScreen *screen = w.window.screen;
         NSRect original = w.window.frame;
-        [w setFullscreenMode:YES];
-        pump(0.1);
-        if (!NSEqualRects(w.window.frame, screen.frame) ||
-            !NSEqualSizes(w.view.bounds.size, finewine_screen_frame(screen).size) || w.window.hasShadow ||
-            w.view.frame.origin.y || w.view.frame.origin.x) {
-            NSLog(@"fullscreen %@ client %@ screen %@", NSStringFromRect(w.window.frame),
-                  NSStringFromRect(w.view.frame), NSStringFromRect(screen.frame));
-            ++result;
+        for (FWMacFullScreenMode mode = FWMacFullScreenExclusive; mode <= FWMacFullScreenSpace; ++mode) {
+            g_fullscreen_mode = mode;
+            g_display = display_info();
+            [w setFullscreenMode:YES];
+            pump(0.1);
+            NSSize want = screen.frame.size;
+            if (mode == FWMacFullScreenSpace && screen.safeAreaInsets.top > 0)
+                want.height -= ceil(screen.safeAreaInsets.top + 1);
+            WsdScale scale = [w clientScale];
+            printf("fullscreen mode=%ld client=%.0fx%.0f display=%ux%u\n", (long)mode,
+                   w.view.bounds.size.width, w.view.bounds.size.height,
+                   g_display.display_width_px, g_display.display_height_px);
+            if (!NSEqualRects(w.window.frame, screen.frame) || !NSEqualSizes(w.view.bounds.size, want) ||
+                w.window.hasShadow || w.view.frame.origin.y || w.view.frame.origin.x || g_space_window ||
+                fabs(scale.x - scale.y) > 0.001 ||
+                g_display.display_height_px != lround(want.height * screen.backingScaleFactor) ||
+                ([w levelForActive:YES] > NSMainMenuWindowLevel) != (mode == FWMacFullScreenExclusive) ||
+                [w levelForActive:NO] != NSNormalWindowLevel) ++result;
+            if (mode == FWMacFullScreenExclusive) result += check_full_height(w);
+            [w setFullscreenMode:NO];
+            if (!NSEqualRects(w.window.frame, original) || !NSEqualSizes(w.view.frame.size, original.size)) ++result;
         }
-        [w setFullscreenMode:NO];
-        if (!NSEqualRects(w.window.frame, original) || !NSEqualSizes(w.view.frame.size, original.size)) ++result;
     }
     [w destroy];
     [client.windows removeAllObjects];
     return result;
+}
+
+/* Unlike the ordinary pixel checks this deliberately asks AppKit to create
+ * a Space and pumps until both asynchronous transitions complete. */
+static int check_space(TestClient *client)
+{
+    g_fullscreen_mode = FWMacFullScreenSpace;
+    g_display = display_info();
+    struct wsd_window_create create = {1, 640, 480, WSD_STYLE_BORDERLESS | FW_WSD_APPWINDOW};
+    [client createWindow:&create title:@"FineWine native Space test"];
+    WsdWindow *w = client.windows[@1];
+    [w orderInFront:YES];
+    pump(0.15);
+    NSRect original = w.window.frame;
+    [w setFullscreenMode:YES];
+    for (int i = 0; i < 100 && w.spaceEntering; ++i) pump(0.05);
+    BOOL entered = g_space_window == w && !w.spaceEntering && (w.window.styleMask & NSWindowStyleMaskFullScreen);
+    [w setFullscreenMode:NO];
+    for (int i = 0; i < 100 && g_space_window; ++i) pump(0.05);
+    BOOL exited = !g_space_window && !w.restorePending && !(w.window.styleMask & NSWindowStyleMaskFullScreen) &&
+                  NSEqualRects(w.window.frame, original);
+    printf("AppKit Space: entered=%d restored=%d\n", entered, exited);
+    [w destroy];
+    [client.windows removeAllObjects];
+    return !entered || !exited;
 }
 
 int main(void)
@@ -129,6 +205,7 @@ int main(void)
         TestClient *client = [TestClient new];
         client.windows = [NSMutableDictionary dictionary];
         [g_clients addObject:client];
+        if (getenv("FINEWINE_TEST_SPACE")) return check_space(client);
         int errors = check(client, NO);
         return errors + check(client, YES);
     }

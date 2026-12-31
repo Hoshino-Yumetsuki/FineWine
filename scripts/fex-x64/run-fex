@@ -222,6 +222,12 @@ def spawn_graphics(stack, env, scratch, cache, options):
     display_env = dict(env, MTL_HUD_ENABLED='1',
                        FINEWINE_METAL_HUD='1' if options['metalHUD'] else '0',
                        FINEWINE_ROUNDED_WINDOWS='1' if options['roundedWindows'] else '0')
+    # An older plan leaves WSD's own presentation default in effect.
+    if 'fullScreenMode' in options:
+        mode = options['fullScreenMode']
+        if mode not in ('space', 'borderless', 'exclusive'):
+            fail('invalid FineWineCore full-screen mode')
+        display_env['FINEWINE_FULLSCREEN'] = mode
     if options.get('programName'):
         display_env['FINEWINE_PROGRAM_NAME'] = options['programName']
     display = stack.enter_context(process(command, display_env, scratch, log, log))

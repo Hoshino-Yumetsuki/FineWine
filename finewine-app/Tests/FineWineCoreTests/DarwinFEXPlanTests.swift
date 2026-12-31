@@ -50,6 +50,22 @@ final class DarwinFEXPlanTests: XCTestCase {
         XCTAssertEqual(changed.dpi, defaults.dpi)
     }
 
+    func testFullScreenModeUsesPrefixPolicyAndWireSpelling() throws {
+        for (json, expected) in [("{}", "space"), (#"{"fullScreenMode":"unknown"}"#, "space"),
+                                 (#"{"fullScreenMode":"space"}"#, "space"),
+                                 (#"{"fullScreenMode":"borderless"}"#, "borderless"),
+                                 (#"{"fullScreenMode":"exclusive"}"#, "exclusive")] {
+            var settings = try JSONDecoder().decode(PrefixSettings.self, from: Data(json.utf8))
+            settings.environment = [EnvironmentVariable(name: "FINEWINE_FULLSCREEN", value: "unwanted")]
+            let plan = try DarwinFEXPlan(settings: settings, displayScale: 2)
+            XCTAssertEqual(plan.fullScreenMode, settings.fullScreenMode)
+            let data = try JSONEncoder().encode(plan)
+            let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            XCTAssertEqual(wire["fullScreenMode"] as? String, expected, json)
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("unwanted"))
+        }
+    }
+
     func testManualScaleDoesNotGrantMetalFXOrAlterNativeSettings() throws {
         var settings = PrefixSettings()
         XCTAssertEqual(try DarwinFEXPlan(settings: settings, displayScale: 2).renderPercent, 100)

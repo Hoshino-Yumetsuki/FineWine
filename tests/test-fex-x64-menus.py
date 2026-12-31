@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Offline WSD menu tests. Set WINE_SRC_DIR to also check an exported Wine tree."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -133,11 +134,16 @@ class MenuResources(unittest.TestCase):
                 info = plistlib.loads((contents / 'Info.plist').read_bytes())
                 self.assertEqual(info['CFBundleDevelopmentRegion'], 'en')
                 self.assertEqual(read_table(contents / 'Resources', 'de')[KEYS[4]], 'from-export')
+                if cmd[1] == '-s':
+                    (contents / 'MacOS/wsd').write_bytes(b'sealed display')
                 signed.append(cmd[1])
 
         # No real codesigning, runtime invocation, Wine or display server.
         with patch.dict(finish.__globals__, run=intercept):
             finish(output, self.work / 'target', False, self.source)
+        backend = json.loads((output / 'backend.json').read_text())
+        self.assertEqual(backend['fullscreen'], hashlib.sha256(b'sealed display').hexdigest())
+        self.assertEqual((output / 'bin/wsd').read_bytes(), b'sealed display')
         self.assertEqual(signed, ['-s', '--verify'])
 
     @unittest.skipUnless(os.environ.get('WINE_SRC_DIR'), 'set WINE_SRC_DIR to check a real Wine export')

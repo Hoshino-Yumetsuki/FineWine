@@ -1,0 +1,377 @@
+wsd: integrate Wine's full-screen modes with native windows and the Metal compositor.
+
+Use one screen rectangle for mode reporting, presentation, popup placement and
+input. Only an AppKit Space excludes the housing. Track asynchronous AppKit
+transitions independently of the logical state requested by the Wine driver.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -32,7 +32,6 @@
+ #include <stdatomic.h>
+ #include "wsd_protocol.h"
+ #include "finewine-surface.h"
+-#include "finewine_display.h"
+ #import "FineWineMacHost.h"
+
+ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+@@ -45,6 +44,10 @@
+ static BOOL g_exit_on_disconnect;
+ typedef struct { double x, y; } WsdScale; /* pixels per point on each axis, see scale_at() */
+ static BOOL g_retina = YES, g_metal_hud;
++/* A Space has its own safe area. Desktop modes use every row of the
++ * display; only the work area excludes the Dock and menu bar. */
++static FWMacFullScreenMode g_fullscreen_mode = FWMacFullScreenSpace;
++static NSRect display_frame(NSScreen *screen) { return FWMacDisplayFrame(screen, g_fullscreen_mode); }
+ static int g_render_percent = 100; /* --render-percent, 1 to 100 (PROTOCOL.md, "Render percent") */
+ static uint32_t g_mode_width_px, g_mode_height_px; /* SET_DISPLAY_MODE: the size a game switched the display to, 0: that side is not lowered */
+ static __weak id g_mode_owner;          /* the client that set it, which takes it back when it goes (a WsdClient) */
+@@ -218,6 +221,12 @@
+ @property uint64_t statLastNs, statSumNs, statMaxNs, statMinNs;
+ @property uint32_t statCount;
+ @property BOOL relative, clip, fullscreen, transitioning;
++/* fullscreen is the Win32 request. AppKit completes a Space asynchronously. */
++@property BOOL spaceEntering, spaceExiting, spaceSuppressed, restorePending;
++@property struct wsd_window_frame deferredFrame;
++- (void)updateSpace;
++- (void)applyWindowMode;
++- (void)setFramePx:(const struct wsd_window_frame *)frame;
+ /* the generation of a hide waiting HIDE_DELAY_NS for a show that would cancel it (-hideSoon), 0 for none */
+ @property uint64_t pendingHide;
+ /* visible as the client sees it: on screen, and no hide waiting */
+@@ -255,6 +264,7 @@
+ - (void)keepPixelsFromScale:(WsdScale)old;
+ @end
+
++static __weak WsdWindow *g_space_window; /* only one primary per display host */
+ static __weak WsdWindow *g_last_popup; /* key owned window when switching apps */
+ static __weak WsdWindow *g_focus_wanted; /* WINDOW_FOCUS while wsd was not active: made key once it is */
+
+@@ -615,8 +625,8 @@
+     }
+   /* A fullscreen mask closing must not bring back the menu bar while
+    * the game underneath still owns the display. */
+-  NSApplicationPresentationOptions options = fullscreen ?
+-      NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar : NSApplicationPresentationDefault;
++  NSApplicationPresentationOptions options = FWMacPresentationOptions(g_fullscreen_mode, fullscreen,
++                                                                        NSApp.presentationOptions);
+   if (NSApp.presentationOptions != options) {
+     @try { NSApp.presentationOptions = options; }
+     @catch (NSException *ex) { LOG("presentationOptions refused: %s", ex.reason.UTF8String); }
+@@ -684,7 +694,7 @@
+   if (!g_retina || s <= 0) s = 1.0;
+   WsdScale r = {s, s};
+   if (lowered) {
+-    NSSize pt = finewine_screen_frame(primary).size;
++    NSSize pt = display_frame(primary).size;
+     if (g_render_percent < 100) {
+       double min_scale = MAX(640.0 / pt.width, 480.0 / pt.height);
+       r.x = r.y = MIN(s, MAX(s * g_render_percent / 100.0, min_scale));
+@@ -702,7 +712,7 @@
+ static struct wsd_hello_reply display_info(void) {
+   NSScreen *sc = primary_screen();
+   WsdScale s = backing_scale_xy(nil), n = scale_at(nil, NO);
+-  NSRect frame = finewine_screen_frame(sc);
++  NSRect frame = display_frame(sc);
+   NSRect vf = NSIntersectionRect(frame, sc.visibleFrame);
+   struct wsd_hello_reply r = {WSD_PROTOCOL_VERSION, getpid(), (uint32_t)lround(frame.size.width * s.x),
+                               (uint32_t)lround(frame.size.height * s.y), (uint32_t)sc.maximumFramesPerSecond,
+@@ -956,6 +966,8 @@
+         ((WsdWindow *)window.parentWindow.delegate).windowId);
+   }
+   NSWindowCollectionBehavior behavior = NSWindowCollectionBehaviorFullScreenNone;
++  if (g_fullscreen_mode == FWMacFullScreenSpace && (g_space_window == self || self.popupOwner))
++    behavior = FWMacSpaceBehavior(behavior, g_space_window == self);
+   if (self.popupOwner && !self.appWindow)
+     behavior |= NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle;
+   if (window.collectionBehavior != behavior) window.collectionBehavior = behavior;
+@@ -1011,7 +1023,7 @@
+ }
+ - (void)sendResize {
+   NSRect client = self.window.contentView.bounds;
+-  if (self.fullscreen) client.size = finewine_screen_frame(self.window.screen ?: primary_screen()).size;
++  if (self.fullscreen) client.size = display_frame(self.window.screen ?: primary_screen()).size;
+   if (!NSEqualRects(self.view.frame, client)) self.view.frame = client;
+   self.layer.contentsScale = [self clientScale].x;
+   [self updateAppearance];
+@@ -1155,7 +1167,7 @@
+     LOG("window %u: frames shown again after %.1f s", self.windowId, gap / 1e9);
+ }
+ - (void)windowDidResize:(NSNotification *)n {
+-  if (self.transitioning) return; /* one RESIZE per fullscreen transition */
++  if (self.transitioning || self.spaceEntering || self.spaceExiting) return;
+   [self sendResize];
+   [self sendFrame];
+ }
+@@ -1166,11 +1178,11 @@
+ }
+ /* The user (or AppKit, e.g. moving it off a removed screen) moved or resized the window: the client follows. */
+ - (void)sendFrame {
+-  if (self.transitioning || self.fullscreen || self.window.miniaturized) return;
++  if (self.transitioning || self.fullscreen || self.window.miniaturized || g_space_window == self) return;
+   NSWindow *w = self.window;
+   WsdScale s = backing_scale_xy(w);
+   NSRect content = [w contentRectForFrameRect:w.frame];
+-  double top = NSMaxY(finewine_screen_frame(primary_screen()));
++  double top = NSMaxY(display_frame(primary_screen()));
+   struct wsd_window_frame f = {self.windowId, WSD_FRAME_MOVE | WSD_FRAME_SIZE, (int32_t)lround(content.origin.x * s.x),
+                                (int32_t)lround((top - NSMaxY(content)) * s.y), (uint32_t)lround(content.size.width * s.x),
+                                (uint32_t)lround(content.size.height * s.y)};
+@@ -1210,6 +1222,7 @@
+   [self syncFamily];
+   if (!NSApp.keyWindow) [self.client updateAppIcon];
+   adjust_levels(NSApp.active);
++  [self updateSpace];
+ }
+ /* The client maximizes and restores the window itself (Win32 SC_MAXIMIZE) and then sets its frame. */
+ - (BOOL)windowShouldZoom:(NSWindow *)window toFrame:(NSRect)frame {
+@@ -1261,7 +1274,7 @@
+     self.topmost = !self.topmost;
+     adjust_levels(NSApp.active);
+   }
+-  if (self.fullscreen) { self.savedStyle = mask; return; } /* applied when fullscreen ends */
++  if (self.fullscreen || g_space_window == self) { self.savedStyle = mask; return; } /* applied when fullscreen ends */
+   if (w.styleMask == mask) return;
+   NSRect content = [w contentRectForFrameRect:w.frame];
+   self.transitioning = YES;
+@@ -1291,6 +1304,7 @@
+   [self syncFamily]; /* detach before orderOut can hide a still-visible owned window */
+   self.pendingHide = 0;
+   [self.window orderOut:nil];
++  [self updateSpace];
+   adjust_levels(NSApp.active);
+ }
+ /* A window whose hide waits is still on screen, but already hidden for a focus request and for bringing a window
+@@ -1444,12 +1458,23 @@
+ /* Moves and/or resizes the content area. Pixels are converted with the effective scale (backing_scale()); y counts
+  * down from the top of the main screen (Cocoa counts up from its bottom). One EV_RESIZE follows a size change. */
+ - (void)setFramePx:(const struct wsd_window_frame *)f {
++  /* Windows can restore style, position and size in separate messages
++   * while AppKit is still leaving its Space. Coalesce without losing either. */
++  if (g_space_window == self) {
++    struct wsd_window_frame next = self.deferredFrame;
++    next.window_id = self.windowId;
++    next.flags |= f->flags;
++    if (f->flags & WSD_FRAME_MOVE) { next.x = f->x; next.y = f->y; }
++    if (f->flags & WSD_FRAME_SIZE) { next.width = f->width; next.height = f->height; }
++    self.deferredFrame = next;
++    return;
++  }
+   NSWindow *w = self.window;
+   WsdScale s = backing_scale_xy(w);
+   NSRect content = [w contentRectForFrameRect:w.frame];
+   if (f->flags & WSD_FRAME_SIZE) content.size = NSMakeSize(f->width / s.x, f->height / s.y);
+   if (f->flags & WSD_FRAME_MOVE) {
+-    double top = NSMaxY(finewine_screen_frame(primary_screen()));
++    double top = NSMaxY(display_frame(primary_screen()));
+     content.origin = NSMakePoint(f->x / s.x, top - f->y / s.y - content.size.height);
+   } else {
+     content.origin.y += [w contentRectForFrameRect:w.frame].size.height - content.size.height; /* keep the top edge */
+@@ -1484,7 +1509,8 @@
+  * keyboard and the mouse under the game's picture (2026-10-23, Rocket League in fullscreen). The presentation options
+  * need nothing of the kind: macOS applies them only while the app is active. */
+ - (NSWindowLevel)levelForActive:(BOOL)active {
+-  if (self.fullscreen && active) return NSMainMenuWindowLevel + 1;
++  if (self.fullscreen && active && g_fullscreen_mode == FWMacFullScreenExclusive) return NSMainMenuWindowLevel + 1;
++  if (g_space_window == self) return NSNormalWindowLevel;
+   return [self floatsForActive:active] ? NSFloatingWindowLevel : NSNormalWindowLevel;
+ }
+
+@@ -1506,6 +1532,10 @@
+ - (void)fitScreen:(BOOL)rescaled {
+   NSRect want = (self.window.screen ?: primary_screen()).frame;
+   if (!self.fullscreen) return;
++  if (g_space_window == self) {
++    if (!self.spaceEntering && !self.spaceExiting) [self sendResize];
++    return;
++  }
+   BOOL moved = !NSEqualRects(self.window.frame, want);
+   if (moved) {
+     self.transitioning = YES;
+@@ -1521,32 +1551,97 @@
+   if (self.fullscreen || self.window.miniaturized) return;
+   NSWindow *w = self.window;
+   NSRect content = [w contentRectForFrameRect:w.frame];
+-  double top = NSMaxY(finewine_screen_frame(primary_screen()));
++  double top = NSMaxY(display_frame(primary_screen()));
+   struct wsd_window_frame f = {self.windowId, WSD_FRAME_MOVE | WSD_FRAME_SIZE, (int32_t)lround(content.origin.x * old.x),
+                                (int32_t)lround((top - NSMaxY(content)) * old.y), (uint32_t)lround(content.size.width * old.x),
+                                (uint32_t)lround(content.size.height * old.y)};
+   [self setFramePx:&f];
+ }
+
++/* Only a visible, independent root may own a Space. A launcher, game
++ * and modal shade can all have overlapping lifetimes on the same socket. */
++- (void)updateSpace {
++  if (g_fullscreen_mode != FWMacFullScreenSpace || self.spaceEntering || self.spaceExiting) return;
++  NSWindow *window = self.window;
++  BOOL wants = self.fullscreen && self.shown && !self.popupOwner && !self.ownerTarget.cookie &&
++               !self.sourceAlpha && !self.keyed && window.canBecomeMainWindow;
++  if (g_space_window == self) {
++    if (!wants && (window.styleMask & NSWindowStyleMaskFullScreen)) {
++      self.spaceExiting = YES;
++      [window toggleFullScreen:nil];
++    }
++    return;
++  }
++  if (!wants || g_space_window || self.spaceSuppressed || !FWMacCanEnterSpace(window)) return;
++  g_space_window = self;
++  self.spaceEntering = YES;
++  [self syncFamily];
++  window.level = NSNormalWindowLevel;
++  [window toggleFullScreen:nil];
++}
++- (void)windowDidEnterFullScreen:(NSNotification *)notification {
++  self.spaceEntering = NO;
++  [self syncFamily];
++  [self sendResize];
++  [self logState:"space-entered"];
++  [self updateSpace];
++}
++- (void)windowWillExitFullScreen:(NSNotification *)notification {
++  /* The user may leave the Space from Mission Control while Wine still
++   * wants a full-size window. Do not automatically push it back in. */
++  if (!self.spaceExiting) self.spaceSuppressed = YES;
++  self.spaceExiting = YES;
++}
++- (void)finishSpace {
++  if (g_space_window == self) g_space_window = nil;
++  self.spaceEntering = self.spaceExiting = NO;
++  [self syncFamily];
++  [self applyWindowMode];
++  [self logState:"space-ended"];
++  if (self.fullscreen && !self.spaceSuppressed) [self updateSpace];
++}
++- (void)windowDidExitFullScreen:(NSNotification *)notification { [self finishSpace]; }
++- (void)windowDidFailToEnterFullScreen:(NSWindow *)window {
++  self.spaceSuppressed = YES;
++  [self finishSpace];
++}
++- (void)windowDidFailToExitFullScreen:(NSWindow *)window {
++  self.spaceExiting = NO;
++  if (!(window.styleMask & NSWindowStyleMaskFullScreen)) [self finishSpace];
++}
++- (void)applyWindowMode {
++  NSWindow *window = self.window;
++  self.transitioning = YES;
++  if (self.fullscreen) {
++    window.styleMask = NSWindowStyleMaskBorderless;
++    [window setFrame:(window.screen ?: primary_screen()).frame display:YES];
++  } else if (self.restorePending) {
++    window.styleMask = self.savedStyle;
++    [window setFrame:self.savedFrame display:YES];
++    self.restorePending = NO;
++  }
++  [window makeFirstResponder:self.view];
++  self.transitioning = NO;
++  if (!self.fullscreen && self.deferredFrame.flags) {
++    struct wsd_window_frame frame = self.deferredFrame;
++    self.deferredFrame = (struct wsd_window_frame){0};
++    [self setFramePx:&frame];
++  }
++  adjust_levels(NSApp.active);
++  [self sendResize];
++}
+ - (void)setFullscreenMode:(BOOL)on {
+   if (on == self.fullscreen) return;
+-  NSWindow *w = self.window;
+-  self.transitioning = YES;
+-  if (on) {
+-    self.savedFrame = w.frame;
+-    self.savedStyle = w.styleMask;
+-    w.styleMask = NSWindowStyleMaskBorderless;
+-    [w setFrame:(w.screen ?: primary_screen()).frame display:YES];
+-  } else {
+-    w.styleMask = self.savedStyle;
+-    [w setFrame:self.savedFrame display:YES];
+-  }
+-  [w makeFirstResponder:self.view];
+-  self.transitioning = NO;
++  if (on && !self.restorePending) {
++    self.savedFrame = self.window.frame;
++    self.savedStyle = self.window.styleMask;
++    self.restorePending = YES;
++  }
+   self.fullscreen = on;
+-  adjust_levels(NSApp.active);
++  self.spaceSuppressed = NO;
++  if (g_space_window != self) [self applyWindowMode];
++  [self updateSpace];
+   [self logState:on ? "fullscreen-on" : "fullscreen-off"];
+-  [self sendResize];
+ }
+
+ - (void)removeOverlay {
+@@ -1588,6 +1683,7 @@
+
+ - (void)destroy {
+   [self logState:"destroy"];
++  if (g_space_window == self) g_space_window = nil;
+   [self.window.parentWindow removeChildWindow:self.window];
+   self.popupOwner = nil;
+   self.ownerTarget = (struct fw_surface){0};
+@@ -1623,7 +1719,7 @@
+  * with the scale alone, a warp into a window showing a frame taller than its view came back lower (a 1418 px high
+  * frame in a 1359 px view, as Killing Floor's: a warp to y=709 comes back as 740). Elsewhere, the screen's scale. */
+ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
+-  double top = NSMaxY(finewine_screen_frame(primary_screen()));
++  double top = NSMaxY(display_frame(primary_screen()));
+   for (NSWindow *nw in NSApp.orderedWindows) {
+     if (![nw isKindOfClass:WsdNSWindow.class]) continue;
+     WsdWindow *w = (WsdWindow *)nw.delegate;
+@@ -1643,7 +1739,7 @@
+   }
+   WsdScale s = backing_scale_xy(nil);
+   /* CGWarpMouseCursorPosition, unlike Wine, uses the complete physical screen. */
+-  return CGPointMake(x / s.x, y / s.y + finewine_camera_inset(primary_screen()));
++  return CGPointMake(x / s.x, y / s.y + FWMacDisplayInset(primary_screen(), g_fullscreen_mode));
+ }
+
+ @implementation WsdClient
+@@ -1768,8 +1864,7 @@
+   w.view.owner = w;
+   w.view.wantsLayer = YES;
+   w.layer = (FWMacMetalLayer *)w.view.layer;
+-  /* Keep a native backdrop separate from the Wine client. A screen with
+-   * a camera has an extra band above the usable full-screen rectangle. */
++  /* Only the system-managed Space reserves a camera-safe area. */
+   w.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+   [w.window.contentView addSubview:w.view];
+   if (c->style & FW_WSD_LAYERED) [w applyComposition:c->style];
+@@ -2209,7 +2304,7 @@
+     NSWindow *nw = best.window;
+     if (m->kind == 4) {
+       /* the AppKit calls behind the title bar, its buttons and the Dock: the delegate sees what a user does */
+-      double top = NSMaxY(finewine_screen_frame(primary_screen()));
++      double top = NSMaxY(display_frame(primary_screen()));
+       NSRect f = nw.frame;
+       switch (m->a) {
+       case WSD_DEBUG_WINDOW_MOVE: [nw setFrameTopLeftPoint:NSMakePoint(m->b, top - m->reserved)]; break;
+@@ -2594,7 +2689,7 @@
+  * waits for it. */
+ static void set_display_mode(WsdClient *client, uint32_t width, uint32_t height) {
+   WsdScale base = scale_at(nil, NO);
+-  NSSize pt = finewine_screen_frame(primary_screen()).size;
++  NSSize pt = display_frame(primary_screen()).size;
+   uint32_t native_w = (uint32_t)lround(pt.width * base.x), native_h = (uint32_t)lround(pt.height * base.y);
+   uint32_t want_w = width && width < native_w ? width : 0, want_h = height && height < native_h ? height : 0;
+   WsdScale old = backing_scale_xy(nil);
+@@ -2879,6 +2974,7 @@
+     if (render_percent) g_render_percent = parse_render_percent(render_percent);
+     g_probe_enabled = getenv("WSD_LATENCY_PROBE") != NULL;
+
++    g_fullscreen_mode = FWMacFullScreenModeForName(getenv("FINEWINE_FULLSCREEN"));
+     g_metal_hud = getenv("FINEWINE_METAL_HUD") && atoi(getenv("FINEWINE_METAL_HUD")) != 0;
+     g_dev = MTLCreateSystemDefaultDevice();
+     g_queue = [g_dev newCommandQueue];
+@@ -2996,7 +3092,7 @@
+     LOG("FineWine display: points=%.0fx%.0f backing=%.3f retina=%d render=%d desktop=%ux%u work=%d,%d %ux%u inset=%d hz=%u",
+         screen.frame.size.width, screen.frame.size.height, screen.backingScaleFactor, g_retina, g_render_percent,
+         shown.display_width_px, shown.display_height_px, shown.work_x, shown.work_y, shown.work_width, shown.work_height,
+-        finewine_camera_inset(screen), shown.max_refresh_hz);
++        FWMacDisplayInset(screen, g_fullscreen_mode), shown.max_refresh_hz);
+     [NSApp run];
+   }
+   return 0;

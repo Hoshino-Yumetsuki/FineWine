@@ -8,6 +8,7 @@ enum RunnerSettings: Equatable, Sendable {
         case metalHUD = "fex.metal-hud.v1"
         case roundedWindows = "fex.rounded-windows.v1"
         case locale = "fex.locale.v1"
+        case fullScreenModes = "fex.fullscreen.v1"
     }
 
     case standard, unconfirmedFEX, fex, fexDisplay(Set<DisplayFeature>)
@@ -19,6 +20,7 @@ enum RunnerSettings: Equatable, Sendable {
 
     var usesFEX: Bool { self == .fex || displayFeatures != nil }
     var showsWineSettings: Bool { self == .standard }
+    var showsFullScreenModes: Bool { showsWineSettings || displayFeatures?.contains(.fullScreenModes) == true }
     var showsLanguage: Bool { showsWineSettings || displayFeatures?.contains(.locale) == true }
     var showsMetalHUD: Bool { showsWineSettings || displayFeatures?.contains(.metalHUD) == true }
     var showsRoundedWindows: Bool { showsWineSettings || displayFeatures?.contains(.roundedWindows) == true }

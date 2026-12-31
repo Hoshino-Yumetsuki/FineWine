@@ -54,8 +54,11 @@ def probes(out, d3d12=False):
         check_pe((out / dest).read_bytes())
 
 
-def graphics_manifest(output, d3d12):
+def graphics_manifest(output, d3d12, *, signed_display=None):
     config = dict(graphics=True, engine='fex-darwin')
+    if signed_display is not None:
+        # Advertise the presentation modes only for the WSD that we sealed.
+        config['fullscreen'] = hashlib.sha256(signed_display.read_bytes()).hexdigest()
     if d3d12:
         # Match the exact host and client verified at build time. The stock
         # D3D11-only framework has the same name, ID and CPU architecture.
@@ -91,6 +94,7 @@ def finish(output, target, d3d12, wine_source):
     # Use a single verified binary for both paths, including after signing.
     (output / 'bin/wsd').unlink()
     os.link(path, output / 'bin/wsd')
+    graphics_manifest(output, d3d12, signed_display=path)
     manifest = dict(formatVersion=3, kind='runner', id='fex-darwin-x64', version='0.2.0',
                     name='FineWine FEX x64 · Darwin', root=str(target.resolve()), runner='runner.py', runnerProtocol=1)
     (output / 'runtime.json').write_text(json.dumps(manifest, indent=2) + '\n')

@@ -77,6 +77,7 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
             var visible = ["config.d3d12_label", status, "config.retina_title", "config.retina_desc",
                            "config.auto_dpi_title", "config.auto_dpi_desc_normal", "config.auto_dpi_desc_retina",
                            "config.screen_dpi_label", "config.screen_dpi_detail", "config.render_size_title"]
+            if runner.showsFullScreenModes { visible += ["config.fullscreen_label", "config.fullscreen_detail"] }
             if runner.showsRoundedWindows { visible += ["config.rounded_windows_title", "config.rounded_windows_desc"] }
             if runner.showsMetalHUD { visible += ["config.metal_hud_title", "runner.fex.metal_hud_desc"] }
             return visible
@@ -439,7 +440,7 @@ struct ConfigurationTab: View {
                        in: Double(PrefixSettings.renderScaleRange.lowerBound)...Double(PrefixSettings.renderScaleRange.upperBound),
                        step: 5)
                     .accessibilityLabel(l10n.tr("config.render_size_title"))
-                Text(renderSizeLabel(percent, screen: screen, runner: runner, retina: draft.retinaMode))
+                Text(renderSizeLabel(percent, screen: screen, runner: runner, retina: draft.retinaMode, mode: draft.fullScreenMode))
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .frame(minWidth: 190, alignment: .trailing)
@@ -563,13 +564,18 @@ struct ConfigurationTab: View {
                     Text(l10n.tr("config.unreal_engine_videos_title"))
                     Text(l10n.tr("config.unreal_engine_videos_desc"))
                 }
+            }
+            if runner.showsFullScreenModes {
+                if fex { Divider() }
                 Row(label: l10n.tr("config.fullscreen_label"), detail: l10n.tr("config.fullscreen_detail")) {
                     Picker(l10n.tr("config.fullscreen_label"), selection: $draft.fullScreenMode) {
                         ForEach(FullScreenMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
                     }
                     .labelsHidden().fixedSize()
                 }
-                .disabled(lacks(.fullScreenModes))
+                .disabled(runner.showsWineSettings && lacks(.fullScreenModes))
+            }
+            if runner.showsWineSettings {
                 Toggle(isOn: $draft.nativeDisplayMode) {
                     Text(l10n.tr("config.native_display_mode_title"))
                     Text(l10n.tr("config.native_display_mode_desc"))
@@ -1129,13 +1135,16 @@ extension RunnerSettings {
     /// Match the camera inset and 640 × 480 floor in the FEX window server
     /// (patches/fex-darwin/host/0002). Standard Wine keeps its usual preview.
     func renderDimensions(_ percent: Int, points: CGSize, backingScale: Double,
-                          retina: Bool, cameraHeight: Double = 0) -> CGSize {
+                          retina: Bool, cameraHeight: Double = 0, mode: FullScreenMode = .space) -> CGSize {
         var size = points
         let scale = displayFeatures != nil && !retina ? 1 : backingScale
         var pixelsPerPoint = scale * Double(percent) / 100
         if displayFeatures != nil {
             let inset = ceil(cameraHeight + 1)
-            if cameraHeight > 0, inset < size.height / 2 { size.height -= inset }
+            // Old presenters always reserved the housing, regardless of the saved Wine mode.
+            if (!showsFullScreenModes || mode == .space), cameraHeight > 0, inset < size.height / 2 {
+                size.height -= inset
+            }
             pixelsPerPoint = min(scale, max(pixelsPerPoint, 640 / size.width, 480 / size.height))
         }
         return CGSize(width: (size.width * pixelsPerPoint).rounded(), height: (size.height * pixelsPerPoint).rounded())
@@ -1143,10 +1152,10 @@ extension RunnerSettings {
 }
 
 @MainActor
-private func renderSizeLabel(_ percent: Int, screen: NSScreen?, runner: RunnerSettings, retina: Bool) -> String {
+private func renderSizeLabel(_ percent: Int, screen: NSScreen?, runner: RunnerSettings, retina: Bool, mode: FullScreenMode) -> String {
     guard let screen else { return "\(percent)%" }
     let size = runner.renderDimensions(percent, points: screen.frame.size, backingScale: screen.backingScaleFactor,
-                                       retina: retina, cameraHeight: screen.safeAreaInsets.top)
+                                       retina: retina, cameraHeight: screen.safeAreaInsets.top, mode: mode)
     return LanguageManager.shared.tr("config.render_size_value", percent, Int(size.width), Int(size.height))
 }
 

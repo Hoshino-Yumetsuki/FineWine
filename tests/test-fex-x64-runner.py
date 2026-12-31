@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline runner tests. Use dummy process helpers, never FEX or Wine."""
 
+import hashlib
 import io
 import json
 import os
@@ -185,6 +186,46 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         app, tool = self.calls()
         self.assertEqual(app['settings']['programName'], '示例 App')
         self.assertEqual(tool['settings']['programName'], 'notepad')
+
+    def test_fullscreen_requires_signed_display_digest_and_matching_app(self):
+        feature = 'fex.fullscreen.v1'
+        record = self.root / 'backend.json'
+        original = self.root / 'bin/wsd'
+        app = self.root / 'FineWine FEX Display.app/Contents/MacOS/wsd'
+        app.parent.mkdir(parents=True)
+        original.write_bytes(b'A' * 65536 + b'B')
+        digest = hashlib.sha256(original.read_bytes()).hexdigest()
+        os.link(original, app)
+        self.assertNotIn(feature, self.query('hello')['features'])
+        # Exercise malformed records in-process; use the real hello CLI for
+        # positive cases and byte mismatches between the two display paths.
+        supported = runpy.run_path(str(self.runner))['supports_fullscreen']
+        for value in ({}, {'fullscreen': None}, {'fullscreen': True}, {'fullscreen': digest.upper()},
+                      {'fullscreen': digest[:-1]}, {'fullscreen': '0' * 64}):
+            with self.subTest(record=value):
+                record.write_text(json.dumps(value))
+                self.assertFalse(supported())
+        record.write_text('{')
+        self.assertFalse(supported())
+        record.write_text(json.dumps({'fullscreen': digest}))
+        self.assertEqual(self.query('hello')['features'].count(feature), 1)
+        app.unlink()
+        self.assertNotIn(feature, self.query('hello')['features'])
+        shutil.copy(original, app)
+        self.assertIn(feature, self.query('hello')['features'])
+        app.chmod(0o600)
+        self.assertFalse(supported())
+        app.chmod(0o700)
+        app.write_bytes(b'A' * 65536 + b'C')
+        self.assertNotIn(feature, self.query('hello')['features'])
+        record.write_text(json.dumps({'fullscreen': hashlib.sha256(app.read_bytes()).hexdigest()}))
+        self.assertNotIn(feature, self.query('hello')['features'])
+        app.unlink()
+        app.symlink_to(original)
+        record.write_text(json.dumps({'fullscreen': digest}))
+        self.assertNotIn(feature, self.query('hello')['features'])
+        self.assertFalse(self.state_root.exists())
+        self.assertFalse((self.root / 'calls').exists())
 
     def test_optional_direct3d12_probe(self):
         self.call('launch', '--app-key', 'd3d12', status=126)

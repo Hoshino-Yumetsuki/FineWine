@@ -23,3 +23,17 @@ void FWMacAddVisibilityCommands(NSMenu *menu, NSString *hide, NSString *hideOthe
 void FWMacAddWindowCommands(NSMenu *menu, NSString *minimize, NSString *zoom);
 void FWMacAddArrangeCommand(NSMenu *menu, NSString *bringAll);
 void FWMacAddHUDCommand(NSMenu *menu, id target, SEL action, NSString *title);
+
+/* Use the same mode order as the old macdrv_finewine_fullscreen_mode ABI. */
+typedef NS_ENUM(NSInteger, FWMacFullScreenMode) {
+    FWMacFullScreenExclusive,
+    FWMacFullScreenBorderless,
+    FWMacFullScreenSpace,
+};
+FWMacFullScreenMode FWMacFullScreenModeForName(const char *name);
+NSRect FWMacDisplayFrame(NSScreen *screen, FWMacFullScreenMode mode);
+int FWMacDisplayInset(NSScreen *screen, FWMacFullScreenMode mode);
+NSApplicationPresentationOptions FWMacPresentationOptions(FWMacFullScreenMode mode, BOOL covering,
+                                                         NSApplicationPresentationOptions current);
+BOOL FWMacCanEnterSpace(NSWindow *window);
+NSWindowCollectionBehavior FWMacSpaceBehavior(NSWindowCollectionBehavior behavior, BOOL primary);

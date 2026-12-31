@@ -7,6 +7,7 @@ import Foundation
 public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
     public let retinaMode: Bool
     public let metalHUD: Bool
+    public let fullScreenMode: FullScreenMode
     public let roundedWindows: Bool
     public let renderPercent: Int
     public let dpi: Int
@@ -22,6 +23,7 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
         }
         retinaMode = settings.retinaMode
         metalHUD = settings.metalHUD
+        fullScreenMode = settings.fullScreenMode
         roundedWindows = settings.roundedWindows
         renderPercent = settings.renderScaleForBackend(automaticUpscaling: false) ?? 100
         dpi = settings.effectiveDPI(displayScale: displayScale)

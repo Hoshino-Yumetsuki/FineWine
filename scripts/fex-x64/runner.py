@@ -5,6 +5,7 @@ import argparse
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -493,8 +494,37 @@ def launch(command, args, prefix, state, waiters, config):
                         os.unlink(CONTROL)
 
 
+def supports_fullscreen():
+    # Only builds with the new WSD record its post-signing digest. A copied
+    # display bundle can lose the hard link; verify both files without running it.
+    try:
+        with regular_file(ROOT / 'backend.json') as stream:
+            data = stream.read(4097)
+        if len(data) > 4096:
+            return False
+        config = json.loads(data)
+        expected = config.get('fullscreen') if isinstance(config, dict) else None
+        if not isinstance(expected, str) or not re.fullmatch('[0-9a-f]{64}', expected):
+            return False
+        for folder in ('bin', 'FineWine FEX Display.app/Contents/MacOS'):
+            with directory(ROOT / folder) as base, regular_file('wsd', dir_fd=base) as wsd:
+                info = os.fstat(wsd.fileno())
+                if not info.st_size or not info.st_mode & 0o111:
+                    return False
+                digest = hashlib.sha256()
+                for block in iter(lambda: wsd.read(65536), b''):
+                    digest.update(block)
+                if digest.hexdigest() != expected:
+                    return False
+        return True
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
 def display_features():
     features = ['fex.darwin.v1', 'fex.display.v1', 'fex.metal-hud.v1', 'fex.rounded-windows.v1', 'fex.locale.v1']
+    if supports_fullscreen():
+        features.append('fex.fullscreen.v1')
     if 'd3d12' in PROGRAMS:
         # A DLL name alone says nothing about the native DXMT build. Reuse
         # launch preflight without starting Wine or accessing any prefix.

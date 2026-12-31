@@ -32,6 +32,9 @@ CASES = (
     # Not the default 75: detect a backend that reads only the enable bit.
     ('rescaled', {'retinaMode': True, 'automaticDPI': True, 'renderSizeEnabled': True, 'renderScale': 85}),
     ('scaled-points', {'retinaMode': False, 'automaticDPI': True, 'renderSizeEnabled': True, 'renderScale': 75}),
+    ('exclusive', {'fullScreenMode': 'exclusive'}),
+    ('borderless', {'fullScreenMode': 'borderless', 'retinaMode': False}),
+    ('scaled-exclusive', {'fullScreenMode': 'exclusive', 'renderSizeEnabled': True, 'renderScale': 75}),
     ('restore', {'retinaMode': True, 'automaticDPI': True, 'dpi': 144, 'renderSizeEnabled': False, 'renderScale': 75}),
 )
 
@@ -55,7 +58,7 @@ def expected(screen, settings):
     # 0181: the full-screen Space starts one point below the camera housing,
     # not necessarily at the desktop menu bar's lower edge.
     inset = math.ceil(housing + 1) if housing > 0 else 0
-    if inset >= height / 2:
+    if settings.get('fullScreenMode', 'space') != 'space' or inset >= height / 2:
         inset = 0
     retina = settings.get('retinaMode', True)
     native = backing if retina else 1
@@ -126,22 +129,26 @@ def offline():
         'scaled': (1, 75, 1.5, 2268, 1424, 2, 1373, 192),
         'rescaled': (1, 85, 1.7, 2570, 1613, 2, 1556, 192),
         'scaled-points': (0, 75, 0.75, 1134, 712, 1, 686, 96),
+        'exclusive': (1, 100, 2, 3024, 1964, 68, 1830, 192),
+        'borderless': (0, 100, 1, 1512, 982, 34, 915, 96),
+        'scaled-exclusive': (1, 75, 1.5, 2268, 1473, 51, 1373, 192),
         'restore': (1, 100, 2, 3024, 1898, 2, 1830, 192),
     }
     if list(cases) != list(settings):
         raise AssertionError('missing offline fixture for a display policy')
     for name, (retina, percent, scale, w, h, y, wh, dpi) in cases.items():
+        inset = 0 if name in ('exclusive', 'borderless', 'scaled-exclusive') else 33
         area = [0, y, w, y + wh]
         result = {'mode': [w, h], 'bpp': 32, 'hz': 120, 'dpi': dpi, 'monitor': [0, 0, w, h], 'work': area, 'spi': area}
         requested = 'none' if name == 'default' else str(percent)
         logs = (f"wsd: render percent: requested {requested}, applied {percent}; the screen's scale 2.000 "
                 f'reaches the clients as {scale:.3f} (desktop {w}x{h} px)\r\n'
                 f'wsd: FineWine display: points=1512x982 backing=2.000 retina={retina} render={percent} '
-                f'desktop={w}x{h} work=0,{y} {w}x{wh} inset=33 hz=120\n').encode()
+                f'desktop={w}x{h} work=0,{y} {w}x{wh} inset={inset} hz=120\n').encode()
         verify(screen, settings[name], json.dumps(result), logs)
         for bad, stderr in ((dict(result, dpi=dpi + 1), logs), (dict(result, work=result['monitor']), logs),
                             (dict(result, spi=result['monitor']), logs), (dict(result, mode=[w, h + 2]), logs),
-                            (result, logs.replace(b'inset=33', b'inset=34')), (result, logs + logs),
+                            (result, logs.replace(f'inset={inset}'.encode(), b'inset=34')), (result, logs + logs),
                             (result, logs.replace(b'backing=2.000', b'backing=1.000')),
                             (result, logs.replace(b'work=0,', b'work=1,')),
                             (result, logs.replace(b'clients as ', b'clients as 9')),
@@ -195,6 +202,8 @@ def exercise(smoke, home):
     metadata = json.loads(path.read_bytes())
     results = {}
     for tag, settings in CASES:
+        if 'fullScreenMode' in settings and 'fex.fullscreen.v1' not in features:
+            raise ValueError('runtime has no negotiated full-screen policy')
         # finish() has drained the last process tree. Preserve the UUID and
         # leave the previous Wine state in place to catch stale mode and DPI.
         path.write_text(json.dumps(dict(metadata, settings=settings)) + '\n')

@@ -99,3 +99,51 @@ void FWMacAddHUDCommand(NSMenu *menu, id target, SEL action, NSString *title)
     item.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
     item.target = target;
 }
+
+/* The Space has a system-managed safe area. A window covering the desktop
+ * does not: reserve the menu bar in the work area, never in the display mode.
+ * Use the same policy for monitor metrics, Metal content and cursor mapping. */
+#include "finewine_display.h"
+
+FWMacFullScreenMode FWMacFullScreenModeForName(const char *name)
+{
+    if (name && !strcmp(name, "space")) return FWMacFullScreenSpace;
+    if (name && !strcmp(name, "borderless")) return FWMacFullScreenBorderless;
+    return FWMacFullScreenExclusive;
+}
+
+int FWMacDisplayInset(NSScreen *screen, FWMacFullScreenMode mode)
+{
+    return mode == FWMacFullScreenSpace ? finewine_camera_inset(screen) : 0;
+}
+
+NSRect FWMacDisplayFrame(NSScreen *screen, FWMacFullScreenMode mode)
+{
+    return mode == FWMacFullScreenSpace ? finewine_screen_frame(screen) : screen.frame;
+}
+
+NSApplicationPresentationOptions FWMacPresentationOptions(FWMacFullScreenMode mode, BOOL covering,
+                                                         NSApplicationPresentationOptions current)
+{
+    /* AppKit owns presentation during the native full-screen animation. */
+    if (current & NSApplicationPresentationFullScreen) return current;
+    current &= ~(NSApplicationPresentationHideMenuBar | NSApplicationPresentationHideDock |
+                 NSApplicationPresentationAutoHideMenuBar | NSApplicationPresentationAutoHideDock);
+    if (!covering || mode == FWMacFullScreenSpace) return current;
+    if (mode == FWMacFullScreenBorderless)
+        return current | NSApplicationPresentationAutoHideMenuBar | NSApplicationPresentationAutoHideDock;
+    return current | NSApplicationPresentationHideMenuBar | NSApplicationPresentationHideDock;
+}
+
+BOOL FWMacCanEnterSpace(NSWindow *window)
+{
+    return window.visible && !window.miniaturized && !window.parentWindow &&
+           !(window.styleMask & NSWindowStyleMaskFullScreen);
+}
+
+NSWindowCollectionBehavior FWMacSpaceBehavior(NSWindowCollectionBehavior behavior, BOOL primary)
+{
+    behavior &= ~(NSWindowCollectionBehaviorFullScreenNone | NSWindowCollectionBehaviorFullScreenPrimary |
+                  NSWindowCollectionBehaviorFullScreenAuxiliary);
+    return behavior | (primary ? NSWindowCollectionBehaviorFullScreenPrimary : NSWindowCollectionBehaviorFullScreenAuxiliary);
+}
