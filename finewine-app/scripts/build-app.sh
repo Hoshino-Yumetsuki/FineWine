@@ -20,6 +20,10 @@
 #   RUNTIME_DIR   the Wine runtime to build into the app (default ../build/finewine-runtime)
 #   BUNDLE_RUNTIME  0 = build the app without a runtime; required = fail if there is none
 #                 (default: add it when it exists, warn when it does not)
+#   FINEWINE_BUILD_OUT  new absolute output directory in a private, existing parent;
+#                 never reuse it. Unset keeps the usual finewine-app/build/FineWine.app.
+#   FEX_RUNTIME_DIR  optional trusted local FEX build, alongside the ARM64 runtime.
+#                 Requires FINEWINE_BUILD_OUT, channel dev, ad-hoc signing and no notarization.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"          # finewine-app/
@@ -33,11 +37,144 @@ FINEWINE_CHANNEL="${FINEWINE_CHANNEL:-dev}"
 FINEWINE_COMMIT="${FINEWINE_COMMIT:-$(git -C "$HERE" rev-parse HEAD 2>/dev/null || true)}"
 FINEWINE_BUILD_DATE="${FINEWINE_BUILD_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 CODESIGN_ID="${CODESIGN_ID:--}"
-OUT="$HERE/build"
+RUNTIME_DIR="${RUNTIME_DIR:-${HERE%/*}/build/finewine-runtime}"
+FEX_RUNTIME_DIR="${FEX_RUNTIME_DIR:-}"
+OUT="${FINEWINE_BUILD_OUT-$HERE/build}"
 APP="$OUT/$APP_NAME.app"
 
 log(){ printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 ok(){  printf '  \033[32m✓\033[0m %s\n' "$*"; }
+die(){ echo "build-app: $*" >&2; exit 1; }
+
+if [[ -n "$FEX_RUNTIME_DIR" ]]; then
+  [[ "$FINEWINE_CHANNEL" = dev && "$CODESIGN_ID" = - && "${NOTARIZE:-0}" = 0 ]] ||
+    die "FEX_RUNTIME_DIR is only for local ad-hoc dev builds without notarization"
+  [[ "$(uname -sm)" = 'Darwin arm64' ]] || die "FEX_RUNTIME_DIR requires native Apple Silicon macOS"
+  [[ -n "${FINEWINE_BUILD_OUT:-}" ]] || die "FEX_RUNTIME_DIR requires a new FINEWINE_BUILD_OUT"
+  [[ "${BUNDLE_RUNTIME:-1}" != 0 ]] || die "FEX_RUNTIME_DIR requires the ARM64 runtime"
+  [[ "$FEX_RUNTIME_DIR" = /* ]] || FEX_RUNTIME_DIR="$PWD/$FEX_RUNTIME_DIR"
+  [[ "$RUNTIME_DIR" = /* ]] || RUNTIME_DIR="$PWD/$RUNTIME_DIR"
+  BUNDLE_RUNTIME=required
+fi
+
+# Fail before building, then recheck and reserve the new leaf immediately
+# before assembly. Never remove or merge into an explicit output directory.
+check_output() {
+  python3 -IB - "$1" "$OUT" "$RUNTIME_DIR" "$FEX_RUNTIME_DIR" <<'PY'
+import os
+from pathlib import Path
+import sys
+
+out = Path(sys.argv[2])
+if (out.anchor != '/' or not out.name or '..' in out.parts or
+        any(p.lower().endswith('.app') for p in out.parts)):
+    sys.exit('FINEWINE_BUILD_OUT must be a new absolute directory outside any app')
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+try:
+    fd = os.open('/', flags)
+    for part in out.parts[1:-1]:
+        child = os.open(part, flags, dir_fd=fd)
+        os.close(fd)
+        fd = child
+    parent = os.fstat(fd)
+    if parent.st_uid != os.getuid() or parent.st_mode & 0o022:
+        sys.exit('FINEWINE_BUILD_OUT needs an owned, non-shared parent directory')
+    for source in sys.argv[3:]:
+        if source and Path(source).exists() and any(p.samefile(source) for p in out.parents):
+            sys.exit('FINEWINE_BUILD_OUT must be outside the runtime inputs')
+    if sys.argv[1] == 'reserve':
+        os.mkdir(out.name, 0o700, dir_fd=fd)
+    elif os.path.lexists(out):
+        sys.exit(f'FINEWINE_BUILD_OUT already exists: {out}')
+except OSError as error:
+    sys.exit(f'cannot reserve FINEWINE_BUILD_OUT {out}: {error}')
+PY
+}
+
+# Check both the supplied trees and the copies that will be sealed. The
+# manifest root belongs to the standalone runner; the app relocates it in memory.
+verify_runtimes() {
+  local arm="$1" fex="$2" display="$2/FineWine FEX Display.app"
+  python3 -IB - "$arm" "$fex" <<'PY'
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+
+def check_tree(root, folder):
+    for path in folder.iterdir():
+        mode = path.lstat().st_mode
+        if stat.S_ISLNK(mode):
+            # Wine aliases, the Linux sysroot and DXMT use relative internal links.
+            if os.path.isabs(os.readlink(path)) or not path.resolve(strict=True).is_relative_to(root):
+                sys.exit(f'link outside runtime: {path}')
+        elif stat.S_ISDIR(mode):
+            check_tree(root, path)
+        elif not stat.S_ISREG(mode):
+            sys.exit(f'not a regular runtime file: {path}')
+
+def manifest(root):
+    path = root / 'runtime.json'
+    try:
+        data = json.loads(path.read_bytes())
+    except ValueError as error:
+        sys.exit(f'invalid {path}: {error}')
+    if not isinstance(data, dict) or not isinstance(data.get('id'), str) or not data['id']:
+        sys.exit(f'missing runtime id: {path}')
+    return data
+
+arm, fex = (Path(arg).absolute() for arg in sys.argv[1:])
+for root in (arm, fex):
+    if not root.is_dir() or root.resolve(strict=True) != root:
+        sys.exit(f'not a plain runtime directory: {root}')
+    check_tree(root, root)
+for path in (arm / 'runtime.json', arm / 'bin/wine', arm / 'bin/wineserver',
+             fex / 'runtime.json', fex / 'runner.py', fex / 'verify-images.py',
+             fex / 'FineWine FEX Display.app/Contents/MacOS/wsd'):
+    if not path.is_file() or path.resolve(strict=True) != path:
+        sys.exit(f'missing or redirected runtime component: {path}')
+wine = manifest(arm)
+if (wine.get('architecture') != 'arm64' or wine.get('kind', 'wine') != 'wine' or
+        wine['id'] == 'fex-darwin-x64' or
+        not all(os.access(arm / 'bin' / tool, os.X_OK) for tool in ('wine', 'wineserver'))):
+    sys.exit('FEX_RUNTIME_DIR requires a bundled ARM64 Wine runtime')
+runner = manifest(fex)
+expected = dict(formatVersion=3, kind='runner', id='fex-darwin-x64', runner='runner.py', runnerProtocol=1)
+if (not expected.items() <= runner.items() or type(runner.get('runnerProtocol')) is not int or
+        not os.access(fex / 'runner.py', os.X_OK)):
+    sys.exit('invalid FEX runtime manifest or runner')
+PY
+  lipo -verify_arch arm64 "$arm/bin/wine"
+  lipo -verify_arch arm64 "$arm/bin/wineserver"
+  # Do not delegate the image check to a script supplied by the package.
+  python3 -IB "$HERE/../scripts/fex-x64/verify-images.py" --graphics "$fex"
+  # wsd is signed as the display bundle executable, not as a standalone tool.
+  cmp "$fex/bin/wsd" "$display/Contents/MacOS/wsd"
+  codesign --verify --strict "$arm/bin/wine" "$arm/bin/wineserver" "$display" \
+    "$fex/bin/fexdarwin-run" "$fex/bin/FineWineRunnerPlan" \
+    "$fex/graphics/bin/virgl_test_server" "$fex/graphics/libexec/virgl_render_server" \
+    "$fex/graphics/lib/"*.dylib "$fex/graphics/dxmt-native.framework/Versions/A/dxmt-native"
+  python3 -IB - "$fex/runner.py" <<'PY'
+import json, subprocess, sys
+try:
+    hello = json.loads(subprocess.check_output([sys.argv[1], 'hello'], stdin=subprocess.DEVNULL, timeout=30))
+except (OSError, ValueError, subprocess.SubprocessError) as error:
+    sys.exit(f'FEX runner hello failed: {error}')
+if (not isinstance(hello, dict) or type(hello.get('protocol')) is not int or hello['protocol'] != 1 or
+        hello.get('runner') != 'fex-darwin-x64' or not isinstance(hello.get('features'), list) or
+        'fex.darwin.v1' not in hello['features']):
+    sys.exit('invalid FEX runner hello')
+PY
+}
+
+if [[ ${FINEWINE_BUILD_OUT+x} ]]; then
+  check_output preflight
+fi
+if [[ -n "$FEX_RUNTIME_DIR" ]]; then
+  log "Checking local ARM64 and FEX runtimes"
+  verify_runtimes "$RUNTIME_DIR" "$FEX_RUNTIME_DIR"
+fi
 
 if [ "${SKIP_TESTS:-0}" != "1" ]; then
   log "Running unit tests"
@@ -52,7 +189,15 @@ BIN="$(swift build -c release --package-path "$HERE" --show-bin-path)/$EXE"
 ok "$(file -b "$BIN")"
 
 log "Assembling $APP_NAME.app"
-rm -rf "$APP"
+if [[ ${FINEWINE_BUILD_OUT+x} ]]; then
+  check_output reserve
+  mkdir "$APP"
+else
+  for dir in "$OUT" "$APP"; do
+    [[ ! -L "$dir" && ( ! -e "$dir" || ( -d "$dir" && -O "$dir" ) ) ]] || die "unsafe build destination: $dir"
+  done
+  rm -rf "$APP"
+fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/$EXE"
 # The real SDK in the binary, or macOS draws the app without Liquid Glass (see the script).
@@ -261,7 +406,6 @@ ok "bundle + Info.plist"
 
 # The Wine runtime goes inside the app, so that FineWine works as it is: it is listed first and
 # is what new prefixes use. Its files are already signed (build-finewine-runtime.sh package).
-RUNTIME_DIR="${RUNTIME_DIR:-$HERE/../build/finewine-runtime}"
 if [ "${BUNDLE_RUNTIME:-1}" = "0" ]; then
   echo "  - no built-in runtime (BUNDLE_RUNTIME=0)"
 elif [ -f "$RUNTIME_DIR/runtime.json" ] && [ -x "$RUNTIME_DIR/bin/wine" ]; then
@@ -286,6 +430,16 @@ else
   echo "  ! no runtime at $RUNTIME_DIR — building FineWine.app without one (scripts/build-finewine.sh runtime)"
 fi
 
+if [[ -n "$FEX_RUNTIME_DIR" ]]; then
+  log "Adding the local FEX x64 runner"
+  FEX_DEST="$APP/Contents/Resources/Runners/fex-darwin-x64"
+  mkdir "$APP/Contents/Resources/Runners"
+  ditto "$FEX_RUNTIME_DIR" "$FEX_DEST"
+  cmp "$FEX_RUNTIME_DIR/runtime.json" "$FEX_DEST/runtime.json"
+  verify_runtimes "$APP/Contents/Resources/Runtime" "$FEX_DEST"
+  ok "FEX x64 runner ($FEX_DEST)"
+fi
+
 # App-only builds and older runtimes need the same tool for Winetricks.
 if [ ! -x "$APP/Contents/Resources/Runtime/bin/cabextract" ]; then
   "$HERE/../scripts/build-finewine-cabextract.sh" "$APP/Contents/Resources/Winetricks"
@@ -294,7 +448,11 @@ fi
 log "Signing ($CODESIGN_ID)"
 if [ "$CODESIGN_ID" = "-" ]; then
   codesign --force --sign - "$APP"
-  codesign --verify "$APP"
+  if [[ -n "$FEX_RUNTIME_DIR" ]]; then
+    codesign --verify --deep --strict "$APP"
+  else
+    codesign --verify "$APP"
+  fi
 else
   # Everything in the bundle, the runtime included, with the hardened runtime (sign-app.sh).
   "$HERE/scripts/sign-app.sh" "$APP" "$CODESIGN_ID"
