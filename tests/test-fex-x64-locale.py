@@ -47,7 +47,8 @@ class LocaleTransport(unittest.TestCase):
         options = runpy.run_path(str(HERE / 'runner.py'))['options']
         expected = dict(HOME=str(self.root), TMPDIR=str(self.root), LANG='fr_CA.UTF-8', LC_ALL='de_DE.UTF-8')
         shell = dict(expected, LOCPATH='/outside', LC_CTYPE='UTF-8', LC_MESSAGES='da_DK', WINEPREFIX='/elsewhere',
-                     FINEWINE_MENU_ANSWER='3/1', FINEWINE_FULLSCREEN='exclusive', TZ='America/New_York', TZDIR='/outside')
+                     FINEWINE_MENU_ANSWER='3/1', FINEWINE_FULLSCREEN='exclusive', FINEWINE_COMMAND_SHORTCUTS='0',
+                     TZ='America/New_York', TZDIR='/outside')
         shell.update(dict.fromkeys(LEGACY_UI.values(), '0'))
         settings = dict(nonUnicodeLanguage='japanese')
         locale = dict(LANG=expected['LANG'], LC_CTYPE='ja_JP.UTF-8')
