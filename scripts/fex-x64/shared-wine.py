@@ -39,7 +39,7 @@ PORTABLE = {
     'device and service interfaces': '0069 0241 0256',
     'diagnostics': '0093 0251 0275 0276',
 }
-# 0053 supplies context to 0161, but its WoW64-only branch cannot run here.
+# 0053 supplies context to 0161. Its nested wait path is specific to WoW64 children.
 # Only the LFH prerequisite and PE-side synchronization belong in this ABI.
 # Do not import the rest of 0058 or the Mach-only Unix parts of 0161/0174.
 # Share 0192's validated source-alpha and position-only flags, not the

@@ -295,6 +295,24 @@ class CompileWine(unittest.TestCase):
         self.assertFalse(os.path.lexists(unix / 'wine64'))
         self.assertEqual((unix / 'wine-preloader').read_bytes(), ELF)
 
+    def test_wow64_stage_requires_i386_pe_and_retains_x64_loader(self):
+        for wrong_machine in (True, False):
+            stage = self.work / str(wrong_machine)
+            wine = install_tree(stage)
+            lib = wine / 'lib/wine'
+            for name in WINE['IMAGES']['WOW64_HOST']:
+                put(lib / 'x86_64-windows' / name, PE)
+            for name in WINE['IMAGES']['WOW64_PE']:
+                put(lib / 'i386-windows' / name, IMAGES['pe32']())
+            if wrong_machine:
+                put(lib / 'i386-windows/ntdll.dll', PE)
+                with self.assertRaisesRegex(ValueError, 'i386'):
+                    WINE['finish'](stage, wow64=True)
+            else:
+                WINE['finish'](stage, wow64=True)
+                self.assertEqual((wine / 'bin/wine').resolve(), lib / 'x86_64-unix/wine')
+                self.assertEqual((lib / 'i386-windows/ntdll.dll').read_bytes(), IMAGES['pe32']())
+
     def test_cross_routes_shared_link_to_private_libgcc_only(self):
         cc = self.work / 'x86_64-linux-gnu-gcc'
         cc.symlink_to(SCRIPTS / 'toolchain/cross')

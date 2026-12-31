@@ -43,6 +43,7 @@ def arguments(argv):
     parser.add_argument('--runtime', type=Path, required=True, help='prepared runtime containing sysroot/usr/lib')
     parser.add_argument('--dev', type=Path, required=True, help='extracted Debian development headers under usr/')
     parser.add_argument('--output', type=Path, required=True, help=f'new staging root; installs below OUTPUT/{PREFIX}')
+    parser.add_argument('--wow64', action='store_true', help='include i386 Windows modules, not a second Unix loader')
     parser.add_argument('--driver-fixtures', action='store_true',
                         help='build notification, work-item and token fixtures; set WDF_SRC to the pinned Microsoft WDF '
                              'checkout to also build OUTPUT/driver-fixtures/kmdf')
@@ -179,10 +180,13 @@ def compile_wine(work, args):
                LIBGCC_S=str(work / 'lib/libgcc_s.so'), ZIG_GLOBAL_CACHE_DIR=str(work / 'zig-cache'),
                ZIG_LOCAL_CACHE_DIR=str(work / 'zig-local'))
     libs = ' '.join('-l' + name for name in GSTREAMER)
+    archs = ('i386', 'x86_64') if args.wow64 else ('x86_64',)
+    pe_flags = [f'{arch}_{flag}' for arch in archs
+                for flag in ('CFLAGS=-O2', 'LDFLAGS=-Wl,--no-insert-timestamp,--threads=1')]
     subprocess.run([*common, '--host=x86_64-linux-gnu', '--with-wine-tools=../host', f'--prefix=/{PREFIX}',
-                    '--enable-win64', '--enable-archs=x86_64', '--with-mingw=llvm-mingw', '--with-gnutls',
+                    '--enable-win64', '--enable-archs=' + ','.join(archs), '--with-mingw=llvm-mingw', '--with-gnutls',
                     '--with-gstreamer', 'CC=x86_64-linux-gnu-gcc', 'CXX=x86_64-linux-gnu-g++', 'CFLAGS=-O2',
-                    'CXXFLAGS=-O2', 'x86_64_CFLAGS=-O2', 'x86_64_LDFLAGS=-Wl,--no-insert-timestamp,--threads=1',
+                    'CXXFLAGS=-O2', *pe_flags,
                     'LDFLAGS=-Wl,-z,max-page-size=16384', 'FREETYPE_CFLAGS=-I../headers/freetype2',
                     'FREETYPE_LIBS=-L../lib -lfreetype -Wl,--allow-shlib-undefined', 'GNUTLS_CFLAGS=-I../headers',
                     'GNUTLS_LIBS=-L../lib -lgnutls -Wl,--allow-shlib-undefined',
@@ -200,7 +204,7 @@ def compile_wine(work, args):
         build_driver_fixtures(work, env, args.wdf_src)
 
 
-def finish(stage):
+def finish(stage, *, wow64=False):
     wine = stage / PREFIX
     unix = wine / 'lib/wine' / IMAGES['UNIX']
     windows = wine / 'lib/wine' / IMAGES['WINDOWS']
@@ -208,7 +212,6 @@ def finish(stage):
         require(path.resolve(strict=True) == path, f'unexpected link: {path}')
     require((wine / 'share/wine/wine.inf').is_file(), 'missing wine.inf')
     require(any(p.is_file() for p in (wine / 'share/wine/fonts').glob('*.fon')), 'missing generated Wine fonts')
-    IMAGES['check_architectures'](os.listdir(unix.parent))
     # install-lib also makes shortcuts such as bin/wineboot -> wine. The
     # runner allows only the main launcher alias, not alternate entry points.
     for path in (wine / 'bin').iterdir():
@@ -228,8 +231,8 @@ def finish(stage):
             IMAGES['scan'](folder, IMAGES['UNIX'], {'wine', 'wine-preloader', 'ntdll.so', 'win32u.so', 'winegstreamer.so'})
             with IMAGES['directory'](root, 'bin') as tools:
                 IMAGES['scan'](tools, 'wine', {'wine', 'wineserver'}, aliases={'wine': (target, folder)})
-        with IMAGES['directory'](root, f"lib/wine/{IMAGES['WINDOWS']}") as folder:
-            IMAGES['scan'](folder, IMAGES['WINDOWS'], IMAGES['SYSTEM_PE'] | {'winegstreamer.dll'})
+        with IMAGES['directory'](root, 'lib/wine') as lib:
+            IMAGES['scan_windows'](lib, wow64, extra={'winegstreamer.dll'})
     finally:
         os.close(root)
     for path in stage.rglob('*'):
@@ -245,7 +248,7 @@ def run(args):
         tools(args)
         snapshot(args.source, work / 'src')
         compile_wine(work, args)
-        finish(work / 'stage')
+        finish(work / 'stage', wow64=args.wow64)
         PREP['publish'](work / 'stage', args.output)
     print('Built', args.output / PREFIX)
     if args.driver_fixtures:

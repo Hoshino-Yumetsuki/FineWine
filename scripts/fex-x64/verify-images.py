@@ -16,6 +16,7 @@ EM_X86_64 = 62
 WINE = 'opt/wine-devel'
 UNIX = 'x86_64-unix'
 WINDOWS = 'x86_64-windows'
+WOW64 = 'i386-windows'
 UNIX_LOADERS = {'wine', 'wine-preloader', 'wine64', 'wine64-preloader'}
 SYSTEM_PE = {
     'ntdll.dll', 'kernel32.dll', 'kernelbase.dll', 'advapi32.dll', 'user32.dll',
@@ -23,6 +24,8 @@ SYSTEM_PE = {
     'ntoskrnl.exe', 'winedevice.exe', 'wineboot.exe', 'services.exe', 'explorer.exe', 'cmd.exe',
     'reg.exe', 'rundll32.exe',
 }
+WOW64_HOST = {'wow64.dll', 'wow64cpu.dll', 'wow64win.dll'}
+WOW64_PE = SYSTEM_PE - {'ntoskrnl.exe', 'winedevice.exe', 'wineboot.exe', 'services.exe', 'explorer.exe'}
 
 
 def check_dylib(data, pos, size, minimum):
@@ -117,9 +120,9 @@ def elf(data):
         raise ValueError('invalid ELF64 program header table')
 
 
-def dynamic_relocations(data, start, available):
-    # IMAGE_DYNAMIC_RELOCATION_TABLE.Size excludes the table header. V1 has
-    # packed 64-bit symbols; V2 gives the size of each variable-length header.
+def dynamic_relocations(data, start, available, *, pe32):
+    # IMAGE_DYNAMIC_RELOCATION_TABLE.Size excludes the table header.
+    # V1 packs a pointer-sized symbol; V2 includes a header size.
     if available < 8:
         raise ValueError('truncated dynamic relocation table')
     version, size = struct.unpack_from('<II', data, start)
@@ -127,23 +130,23 @@ def dynamic_relocations(data, start, available):
         raise ValueError('invalid dynamic relocation table')
     pos = start + 8
     end = pos + size
-    minimum = 12 if version == 1 else 24
+    minimum = (4 if pe32 else 8) + (4 if version == 1 else 16)
     while pos < end:
         if end - pos < minimum:
             raise ValueError('truncated dynamic relocation record')
         if version == 1:
-            symbol, payload = struct.unpack_from('<QI', data, pos)
+            symbol, payload = struct.unpack_from('<II' if pe32 else '<QI', data, pos)
             header = minimum
         else:
-            header, payload, symbol = struct.unpack_from('<IIQ', data, pos)
+            header, payload, symbol = struct.unpack_from('<III' if pe32 else '<IIQ', data, pos)
         if symbol == 6:  # IMAGE_DYNAMIC_RELOCATION_ARM64X
-            raise ValueError('ARM64X dynamic relocation in AMD64 image')
+            raise ValueError('ARM64X dynamic relocation in x86 image')
         if header < minimum or header + payload > end - pos:
             raise ValueError('invalid dynamic relocation record size')
         pos += header + payload
 
 
-def pe(data):
+def pe(data, *, pe32=False):
     if len(data) < 64 or data[:2] != b'MZ':
         raise ValueError('expected a PE image')
     coff, = struct.unpack_from('<I', data, 60)
@@ -151,16 +154,17 @@ def pe(data):
     if coff < 64 or opt > len(data) or data[coff:coff + 4] != b'PE\0\0':
         raise ValueError('invalid PE signature or offset')
     machine, count, opt_size = struct.unpack_from('<HH12xH', data, coff + 4)
-    if machine != 0x8664:
-        raise ValueError(f'expected AMD64 PE, got Machine=0x{machine:04x}')
+    expected, label, directory_offset = (0x14c, 'i386', 96) if pe32 else (0x8664, 'AMD64', 112)
+    if machine != expected:
+        raise ValueError(f'expected {label} PE, got Machine=0x{machine:04x}')
     table = opt + opt_size
-    if not 1 <= count <= 96 or opt_size < 112 or table + count * 40 > len(data):
+    if not 1 <= count <= 96 or opt_size < directory_offset or table + count * 40 > len(data):
         raise ValueError('invalid PE optional header or section count')
-    if data[opt:opt + 2] != b'\x0b\x02':
-        raise ValueError('expected PE32+')
+    if data[opt:opt + 2] != (b'\x0b\x01' if pe32 else b'\x0b\x02'):
+        raise ValueError('expected PE32' if pe32 else 'expected PE32+')
     headers, = struct.unpack_from('<I', data, opt + 60)
-    directories, = struct.unpack_from('<I', data, opt + 108)
-    if not table + count * 40 <= headers <= len(data) or 112 + 8 * directories > opt_size:
+    directories, = struct.unpack_from('<I', data, opt + directory_offset - 4)
+    if not table + count * 40 <= headers <= len(data) or directory_offset + 8 * directories > opt_size:
         raise ValueError('invalid PE header or data directory size')
 
     # Map RVAs only to file-backed bytes, never to zero-fill or an adjacent section.
@@ -184,31 +188,32 @@ def pe(data):
 
     if directories <= 10:  # IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG
         return
-    rva, size = struct.unpack_from('<II', data, opt + 112 + 10 * 8)
+    rva, size = struct.unpack_from('<II', data, opt + directory_offset + 10 * 8)
     if not rva and not size:
         return
     config, available = locate(rva)
     if not rva or not 4 <= size <= available or struct.unpack_from('<I', data, config)[0] != size:
         raise ValueError('invalid PE load configuration size')
 
-    # IMAGE_LOAD_CONFIG_DIRECTORY64: AMD64 machine headers alone do not rule
-    # out ARM64EC. Check both ways of locating a dynamic relocation table.
-    if 192 < size < 200 or 200 < size < 208 or 224 < size < 230:
+    # IMAGE_LOAD_CONFIG_DIRECTORY32/64: reject hybrid images even with an
+    # x86 machine header. Check both dynamic relocation table locators.
+    pointer, reloc, chpe, section = ('<I', 120, 124, 136) if pe32 else ('<Q', 192, 200, 224)
+    if reloc < size < chpe or chpe < size < chpe + struct.calcsize(pointer) or section < size < section + 6:
         raise ValueError('truncated PE load configuration field')
-    if size >= 208 and struct.unpack_from('<Q', data, config + 200)[0]:
-        raise ValueError('ARM64EC CHPE metadata in AMD64 image')
-    if size >= 200:
-        address, = struct.unpack_from('<Q', data, config + 192)
+    if size >= chpe + struct.calcsize(pointer) and struct.unpack_from(pointer, data, config + chpe)[0]:
+        raise ValueError(f'CHPE metadata in {label} image')
+    if size >= chpe:
+        address, = struct.unpack_from(pointer, data, config + reloc)
         if address:
-            image_base, = struct.unpack_from('<Q', data, opt + 24)
-            dynamic_relocations(data, *locate(address - image_base))
-    if size >= 230:
-        offset, index = struct.unpack_from('<IH', data, config + 224)
+            image_base, = struct.unpack_from(pointer, data, opt + (28 if pe32 else 24))
+            dynamic_relocations(data, *locate(address - image_base), pe32=pe32)
+    if size >= section + 6:
+        offset, index = struct.unpack_from('<IH', data, config + section)
         if offset or index:
             if not 1 <= index <= count:
                 raise ValueError('invalid dynamic relocation section index')
             _, raw, length = sections[index - 1]
-            dynamic_relocations(data, raw + offset, length - offset)
+            dynamic_relocations(data, raw + offset, length - offset, pe32=pe32)
 
 
 @contextmanager
@@ -229,10 +234,10 @@ def check_image(name, role, data):
     # with less common suffixes (e.g. .cpl, .ocx and .acm).
     if role in ('fex', 'dylib'):
         macho(data, dylib=role == 'dylib')
-    elif role == WINDOWS:
+    elif role in (WINDOWS, WOW64):
         if data[:2] != b'MZ' and not name.lower().endswith(('.dll', '.exe', '.sys', '.drv')):
             return 0
-        pe(data)
+        pe(data, pe32=role == WOW64)
     else:
         if role == UNIX and data[:4] != b'\x7fELF' and not (
             name.endswith('.so') or '.so.' in name or name in UNIX_LOADERS
@@ -290,16 +295,27 @@ def scan(folder, role, required=(), *, aliases=None):
     return count
 
 
-def check_architectures(names):
+def check_architectures(names, *, wow64=False):
     for name in names:
-        if name in (UNIX, WINDOWS):
+        if name in (UNIX, WINDOWS) or (wow64 and name == WOW64):
             continue
         key = name.lower()
         if key.startswith(('arm', 'aarch64', 'i386')) or key.endswith(('-unix', '-windows')):
             raise ValueError(f'unexpected Wine architecture: {name}')
 
 
-def graphics_pair(base):
+def scan_windows(lib, wow64, *, extra=()):
+    check_architectures(os.listdir(lib), wow64=wow64)
+    required = SYSTEM_PE.union(extra)
+    if wow64:
+        required.update(WOW64_HOST)
+        with directory(lib, WOW64) as folder:
+            scan(folder, WOW64, WOW64_PE)
+    with directory(lib, WINDOWS) as folder:
+        return scan(folder, WINDOWS, required)
+
+
+def backend_config(base):
     if 'backend.json' not in os.listdir(base):
         return {}
     fd = os.open('backend.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=base)
@@ -308,15 +324,16 @@ def graphics_pair(base):
         if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
             raise ValueError('invalid backend.json')
         config = json.load(stream)
-    pair = config.get('d3d12', {}) if isinstance(config, dict) else None
+    if not isinstance(config, dict) or not isinstance(config.get('wow64', False), bool):
+        raise ValueError('invalid backend.json')
+    return config
+
+
+def check_graphics(base, config=None):
+    pair = (backend_config(base) if config is None else config).get('d3d12', {})
     if not isinstance(pair, dict) or (pair and (set(pair) != {'dxmt-native', 'd3d12.dll'} or
                                                not all(isinstance(v, str) for v in pair.values()))):
         raise ValueError('invalid D3D12 build record')
-    return pair
-
-
-def check_graphics(base):
-    pair = graphics_pair(base)
     with directory(base, 'graphics') as graphics:
         if any(name.lower() == 'x86_64' for name in os.listdir(graphics)):
             raise ValueError('unexpected graphics/x86_64')
@@ -343,15 +360,16 @@ def check_graphics(base):
 def verify(root, graphics=False):
     base = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        config = backend_config(base)
         with directory(base, 'bin') as tools:
             check_file(tools, 'fexdarwin-run', 'fex')
             if graphics:
                 check_file(tools, 'wsd', 'fex')
                 check_file(tools, 'FineWineRunnerPlan', 'fex')
         if graphics:
-            check_graphics(base)
+            check_graphics(base, config)
         with directory(base, WINE) as wine, directory(wine, 'lib/wine') as lib:
-            check_architectures(os.listdir(lib))
+            windows = scan_windows(lib, config.get('wow64', False))
             with directory(lib, UNIX) as folder:
                 with directory(wine, 'bin') as tools:
                     scan(tools, 'wine', {'wine', 'wineserver'}, aliases={
@@ -361,8 +379,6 @@ def verify(root, graphics=False):
                     'wine-preloader': ('wine64-preloader', folder),
                     'wine64': ('wine', folder),
                 })
-            with directory(lib, WINDOWS) as folder:
-                windows = scan(folder, WINDOWS, SYSTEM_PE)
             return unix, windows
     finally:
         os.close(base)
