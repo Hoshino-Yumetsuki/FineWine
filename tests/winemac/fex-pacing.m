@@ -41,6 +41,103 @@ static uint64_t delay;
 }
 @end
 
+/* Display one image, then stall submissions on our own Metal queue.
+ * Another client's ping must not wait for our GPU work to finish. */
+@interface PressureClient : PacingClient
+@property uint64_t pong;
+@property unsigned returned, discarded, presented;
+@end
+@implementation PressureClient
+- (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra
+{
+    if (type == WSD_EV_PONG) {
+        const struct wsd_ping *ev = p;
+        if (ev->token == 42) self.pong = ev->time_ns;
+    } else if (type == WSD_EV_RELEASE) {
+        const struct wsd_ev_release *ev = p;
+        if (!ev->serial || ev->serial > 4 || ev->serial != ev->buffer_id) { ++invalid; return; }
+        unsigned bit = 1u << (ev->serial - 1);
+        if (self.returned & bit) ++invalid;
+        self.returned |= bit;
+        if (!ev->shown) self.discarded |= bit;
+    } else if (type == WSD_EV_PRESENTED) {
+        const struct wsd_ev_presented *ev = p;
+        if (!ev->serial || ev->serial > 4 || ev->serial != ev->buffer_id) { ++invalid; return; }
+        unsigned bit = 1u << (ev->serial - 1);
+        if ((self.presented & bit) || ev->replaced != (ev->serial == 4)) ++invalid;
+        self.presented |= bit;
+        shown[ev->serial] = ev->presented_ns;
+    }
+}
+- (void)submit:(uint32_t)serial
+{
+    WsdBuffer *b = [WsdBuffer new];
+    b.bufferId = serial;
+    b.width = self.buffer.width; b.height = self.buffer.height; b.stride = self.buffer.stride;
+    b.texture = self.buffer.texture; /* shared read-only source */
+    struct wsd_present p = { .window_id = 1, .buffer_id = serial, .serial = serial, .client_time_ns = now_ns() };
+    [self.plane enqueue:b present:&p];
+}
+@end
+
+static int pressure_test(PressureClient *client, WsdWindow *root)
+{
+    WsdWindow *plane = client.plane;
+    root.link.paused = YES;
+    plane.layer.drawableSize = [plane drawableForSource:client.buffer.texture];
+    id<CAMetalDrawable> front = [plane.layer nextDrawable];
+    id<MTLSharedEvent> gate = [g_dev newSharedEvent];
+    if (!front || !gate) return 1;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = front.texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLCommandBuffer> prime = [g_queue commandBuffer];
+    [[prime renderCommandEncoderWithDescriptor:pass] endEncoding];
+    [prime presentDrawable:front];
+    [prime commit];
+    for (int i = 0; i < 100 && !front.presentedTime; ++i) pump(0.005);
+    if (!front.presentedTime) return 1;
+    id<MTLCommandBuffer> wait = [g_queue commandBuffer];
+    [wait encodeWaitForEvent:gate value:1];
+    [wait commit];
+    /* Always release the queue, even when testing a blocking server. */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ gate.signaledValue = 1; });
+    [client submit:1];
+    [root tick:nil];
+    [client submit:2];
+    [root tick:nil];
+    BOOL filled = plane.pendingDrawables == 2 && !plane.pendingBuffer;
+    [client submit:3];
+    PressureClient *other = [PressureClient new];
+    uint64_t start = now_ns();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        struct wsd_ping ping = { .token = 42 };
+        [other handle:WSD_PING data:(const uint8_t *)&ping len:sizeof(ping)];
+    });
+    [root tick:nil];
+    BOOL deferred = plane.pendingBuffer.bufferId == 3 && !client.returned;
+    /* A newer image arrives before the queue drains. */
+    [client submit:4];
+    enum { third = 1u << 2, all = (1u << 4) - 1 };
+    BOOL replaced = client.returned == third && client.discarded == third && plane.pendingBuffer.bufferId == 4;
+    [root tick:nil];
+    for (int i = 0; !other.pong && i < 50; ++i) pump(0.002);
+    BOOL responsive = other.pong && !gate.signaledValue;
+    root.link.paused = NO;
+    for (int i = 0; i < 100 && (plane.pendingBuffer || plane.pendingDrawables || plane.redisplay ||
+                                 client.returned != all); ++i) pump(0.02);
+    /* A zero-time present of 4 can be retried silently. Only the newest
+     * buffer can be redisplayed: it was pending when 1 and 2 completed. */
+    BOOL latestShown = plane.lastBuffer.bufferId == 4 && plane.nPresented > (unsigned)(!!shown[1] + !!shown[2]);
+    BOOL recovered = !plane.pendingBuffer && !plane.pendingDrawables && client.returned == all &&
+                     client.discarded == third && client.presented == (all ^ third) && latestShown && !invalid;
+    printf("pressure filled=%d deferred=%d ping-ms=%.3f responsive=%d replaced=%d recovered=%d invalid=%u\n",
+           filled, deferred, other.pong ? (other.pong - start) / 1e6 : -1., responsive, replaced, recovered, invalid);
+    return !(filled && deferred && responsive && replaced && recovered);
+}
+
 static int compare_ns(const void *a, const void *b)
 {
     uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
@@ -50,6 +147,7 @@ static int compare_ns(const void *a, const void *b)
 int main(int argc, char **argv)
 {
     @autoreleasepool {
+        BOOL pressure = argc > 1 && !strcmp(argv[1], "--pressure");
         delay = (argc > 1 ? atoi(argv[1]) : 23) * NSEC_PER_MSEC;
         if (delay > 50 * NSEC_PER_MSEC) return 2;
         [NSApplication sharedApplication];
@@ -67,7 +165,7 @@ int main(int argc, char **argv)
         g_pipe = lib ? [g_dev newRenderPipelineStateWithDescriptor:pd error:&error] : nil;
         if (!g_pipe) { NSLog(@"%@", error); return 1; }
         g_display = display_info();
-        PacingClient *client = [PacingClient new];
+        PacingClient *client = pressure ? [PressureClient new] : [PacingClient new];
         client.windows = [NSMutableDictionary dictionary];
         [g_clients addObject:client];
         unsigned width = 960, height = 540;
@@ -89,6 +187,12 @@ int main(int argc, char **argv)
         memset(pixels.mutableBytes, 0x40, pixels.length);
         [b.texture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:pixels.bytes bytesPerRow:b.stride];
         pump(0.15);
+        if (pressure) {
+            int result = pressure_test((PressureClient *)client, root);
+            [root destroy];
+            [client.windows removeAllObjects];
+            return result;
+        }
         [client produce];
         for (unsigned i = 0; i < 750 && completed < total; ++i) pump(0.02);
         if (released != total || completed != total) {

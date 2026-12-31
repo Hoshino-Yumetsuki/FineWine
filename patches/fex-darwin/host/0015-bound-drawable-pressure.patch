@@ -1,0 +1,56 @@
+Keep the display server responsive when the GPU queue backs up.
+
+With two unfinished submissions and a front image, nextDrawable can stall
+input and releases for all clients. Leave new frames in the mailbox until
+the GPU catches up. Count command completions, not presentations: a healthy
+120 Hz display can also have two outstanding presentation callbacks.
+
+Test: tests/winemac/run-fex-pacing.sh /prepared/wsd --pressure
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -235,7 +235,7 @@
+ @property uint32_t statCount;
+ /* One unused refresh may take a late D3D submission, never a burst. */
+ @property BOOL availableTick;
+-@property uint32_t pendingDrawables;
++@property uint32_t pendingDrawables, pendingCommands;
+ @property uint64_t statMailboxNs, statDrawableNs, statProducerNs, statLastRx;
+ @property uint32_t statEarly, statStalls, statLateArrivals;
+ @property BOOL relative, clip, fullscreen, transitioning;
+@@ -1512,6 +1512,10 @@
+    * again, Obelisk issue #14). The frame stays pending until the window shows again; a newer one still replaces it. */
+   if (!(self.window.occlusionState & NSWindowOcclusionStateVisible)) return;
+   self.availableTick = NO;
++  /* Leave a slot for the displayed image while the GPU is backed up.
++   * Count unfinished commands, not presentation callbacks: the latter
++   * can trail the GPU by several refreshes even at full frame rate. */
++  if (self.pendingCommands + 1 >= self.layer.maximumDrawableCount) return;
+   uint64_t tick_ns = now_ns();
+   /* A popup may submit only one image. Size its drawable BEFORE acquisition,
+    * or the first frame is filtered down to points and magnified again. */
+@@ -1611,14 +1615,18 @@
+   /* The drawable does not keep its layer, which Metal's queue reads when it presents (the Metal HUD of the
+    * performance sharing does): a plane removed meanwhile, as when a game recreates its swapchain, would free it first
+    * (2026-10-21: wsd crashed in libMTLHud on a nil layer). The command buffer keeps it until it completes. */
+   CAMetalLayer *layer = self.layer;
++  self.pendingCommands++;
+   [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+     (void)layer;
+-    if (!redisplay)
+-      dispatch_async(dispatch_get_main_queue(), ^{
++    dispatch_async(dispatch_get_main_queue(), ^{
++      WsdWindow *sw = weakSelf;
++      sw.pendingCommands--;
++      if (!redisplay) {
+         struct wsd_ev_release r = {b.bufferId, 1, serial};
+         [producer send:WSD_EV_RELEASE payload:&r len:sizeof(r) extra:nil];
+-      });
++      }
++    });
+   }];
+   [cb commit];
+ }

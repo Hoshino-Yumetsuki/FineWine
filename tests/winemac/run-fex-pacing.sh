@@ -1,5 +1,5 @@
 #!/bin/sh
-# Usage: run-fex-pacing.sh /prepared/wsd [producer-work-ms]
+# Usage: run-fex-pacing.sh /prepared/wsd [producer-work-ms|--pressure]
 set -eu
 src=${1:?provide the prepared wsd directory}
 here=$(cd -P "$(dirname "$0")" && pwd)
