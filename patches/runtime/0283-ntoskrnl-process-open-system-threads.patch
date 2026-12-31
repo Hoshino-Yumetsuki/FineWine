@@ -111,7 +111,7 @@ index a571d83..94c0dbb 100644
 +    void *context;
 +};
 +
-+static void system_thread_start( void *arg )
++static void CALLBACK system_thread_start( void *arg )
 +{
 +    struct system_thread_start *start = arg;
 +    PKSTART_ROUTINE routine = start->routine;
