@@ -180,14 +180,14 @@ def host_path(directory):
 
 
 @contextmanager
-def process(args, env, cwd, stdout, stderr=None):
+def process(args, env, cwd, stdout, stderr=None, *, stop_signal=signal.SIGTERM):
     # Keep every helper in the private process group created by runner.py.
     child = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
     try:
         yield child
     finally:
         if child.poll() is None:
-            child.terminate()
+            child.send_signal(stop_signal)
             try:
                 child.wait(timeout=2)
             except subprocess.TimeoutExpired:
@@ -260,7 +260,9 @@ def spawn_graphics(stack, env, scratch, cache, options):
         if channel:
             display_env['FINEWINE_SHADER_NOTIFY'] = channel
         graphics_env['FINEWINE_SHADER_ACTIVITY'] = activity
-    display = stack.enter_context(process(command, display_env, scratch, log, log))
+    # With windows still open WSD forwards SIGTERM to its parent as a user
+    # force quit. Its wrapper shutdown signal restores input without that echo.
+    display = stack.enter_context(process(command, display_env, scratch, log, log, stop_signal=signal.SIGALRM))
     # Embedded browsers may discard VTEST_SOCKET_NAME. Neptune's fallback
     # must resolve to the same private LKD /tmp, never the host /tmp.
     renderer = stack.enter_context(process([graphics / 'bin/virgl_test_server', '--no-virgl', '--no-fork',

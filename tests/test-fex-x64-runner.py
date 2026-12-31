@@ -687,16 +687,122 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         self.assertEqual(self.query('running'), {'running': []})
 
 
+@unittest.skipUnless(sys.platform == 'darwin' and os.uname().machine == 'arm64', 'native run-fex entry point')
+class DisplayCleanupTests(unittest.TestCase):
+    # Run the real supervisor in isolation: a WSD with open windows reflects
+    # TERM to its parent. No signal from these helpers should reach unittest.
+    HELPER = r'''
+import os, signal, socket, sys, time
+from pathlib import Path
+
+role = Path(__file__).name
+mode = Path('mode').read_text()
+result = Path('state/request-test/result/exit-code')
+parent = os.getsid(0)
+assert parent > 1 and parent == os.getppid()
+
+def stop(sig, frame):
+    if role == 'wsd' and sig == signal.SIGTERM:
+        os.kill(parent, signal.SIGTERM)
+    with open('events', 'a') as events:
+        print(role, signal.Signals(sig).name, file=events)
+        if Path('state/exit-code').exists():
+            print('published before cleanup', file=events)
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGALRM, stop)
+if role == 'fexdarwin-run':
+    result.write_bytes(b'3221225477\r\n')
+    if mode == 'interrupt':
+        os.kill(parent, signal.SIGTERM)
+    elif mode != 'renderer-exit':
+        sys.exit(23 if mode == 'failure' else 0)
+else:
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind('wsd.sock' if role == 'wsd' else 'tmp/.virgl_test')
+    if role == 'virgl_test_server' and mode == 'renderer-exit':
+        deadline = time.monotonic() + 5
+        while not result.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        sys.exit(24)
+time.sleep(10)
+'''
+
+    def launch(self, mode, expected, events=('virgl_test_server SIGTERM', 'wsd SIGALRM')):
+        tmp = tempfile.TemporaryDirectory(dir='/private/tmp', prefix='fwfx-')
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        state = root / 'state'
+        request = state / 'request-test'
+        request.mkdir(parents=True)
+        (state / 'runner.owner').touch()
+        options = dict(graphics=True, probe=False, metalHUD=False, roundedWindows=False, retinaMode=True,
+                       renderPercent=100, dpi=96, registry='', fex=[], debugChannels='', locale={'LANG': 'en_US.UTF-8'})
+        (request / 'options').write_text(json.dumps(options))
+        (root / 'mode').write_text(mode)
+        shutil.copy(RUNNER.with_name('run-fex'), root)
+        (root / 'verify-images.py').write_text('def verify(root, *, graphics): pass\n')
+        for name in ('probes/font-aliases.reg', 'sysroot/usr/lib/locale/C.utf8/LC_CTYPE',
+                     'sysroot/usr/lib/locale/C.utf8/LC_MESSAGES/SYS_LC_MESSAGES'):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        for name in ('bin/wsd', 'FineWine FEX Display.app/Contents/MacOS/wsd',
+                     'graphics/bin/virgl_test_server', 'bin/fexdarwin-run'):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('#!' + sys.executable + '\n' + self.HELPER)
+            path.chmod(0o700)
+        lock = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, lock)
+        p = subprocess.run([sys.executable, '-IB', root / 'run-fex', state, request], cwd=root,
+                           env=dict(TMPDIR=str(root), FINEWINE_FEX_LOCK_FD=str(lock)), pass_fds=(lock,),
+                           start_new_session=True, capture_output=True, timeout=8)
+        self.assertEqual(p.returncode, expected, p.stderr)
+        self.assertEqual((root / 'events').read_text().splitlines(), list(events))
+        if expected == 0:
+            self.assertEqual((state / 'exit-code').read_bytes(), b'3221225477\r\n')
+        else:
+            self.assertFalse((state / 'exit-code').exists())
+        return p
+
+    def test_cleanup_preserves_guest_exit_record(self):
+        self.launch('normal', 0)
+
+    def test_cleanup_preserves_engine_failure(self):
+        p = self.launch('failure', 1)
+        self.assertIn(b'FEX or the Wine launcher failed (23)', p.stderr)
+
+    def test_renderer_loss_stops_engine_before_display(self):
+        p = self.launch('renderer-exit', 1, ('fexdarwin-run SIGTERM', 'wsd SIGALRM'))
+        self.assertIn(b'lost launch supervisor or graphics helper', p.stderr)
+
+    def test_external_term_still_interrupts_and_drains_engine_first(self):
+        self.launch('interrupt', 143, ('fexdarwin-run SIGTERM', 'virgl_test_server SIGTERM', 'wsd SIGALRM'))
+
+
 class BackendTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Import the private backend's validators; do not invoke its entry point.
+        # Import the private backend without invoking its entry point.
         cls.backend = runpy.run_path(str(RUNNER.with_name('run-fex')))
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
+
+    def test_unresponsive_display_is_killed_and_reaped_after_timeout(self):
+        code = ('import signal, time; signal.signal(signal.SIGALRM, signal.SIG_IGN); '
+                'print("ready", flush=True); time.sleep(10)')
+        command = [sys.executable, '-IB', '-c', code]
+        with self.backend['process'](command, {}, self.root, subprocess.PIPE, stop_signal=signal.SIGALRM) as child:
+            with child.stdout:
+                self.assertEqual(child.stdout.readline(), b'ready\n')
+            start = time.monotonic()
+        self.assertEqual(child.returncode, -signal.SIGKILL)
+        self.assertGreaterEqual(time.monotonic() - start, 1.9)
 
     def test_signed_wsd_hardlink_or_independent_byte_copy(self):
         original = self.root / 'bin/wsd'
