@@ -293,6 +293,11 @@ stale metadata hides the control; the digest does not select the mode.
   position-only flags. WSD applies constant opacity once to the whole native
   window, preserves premultiplied per-pixel alpha only when requested, and uses
   Wine's shape mask for color-keyed GDI pixels. Normal D3D surfaces remain opaque.
+- Small opaque GDI repaints update only the changed parts of each shared
+  buffer, even when one buffer stays busy for several frames. The driver
+  still sends complete images. A new surface or crop starts with a full
+  copy. Shaped, per-pixel alpha and color-keyed windows use full copies.
+  If both buffers are busy, the next release triggers a full repaint.
 - An owned popup is not a D3D child plane. The display driver sends the real
   `GW_OWNER` chain through generation-checked window identities, including
   across processes. WSD groups visible owners and popups in AppKit, detaches
