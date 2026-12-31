@@ -354,6 +354,13 @@ public enum LogDiagnostics {
              match: { _, lower in
                  lower.contains("memory pressure: warn")
              }),
+        Rule(severity: .error, category: .antiCheat,
+             summary: "Easy Anti-Cheat could not load its client module",
+             match: { _, lower in
+                 lower.contains("[eac bootstrapper]") &&
+                     (lower.contains("failed to map the anti-cheat module")
+                      || lower.contains("failed to load the anti-cheat module"))
+             }),
         Rule(severity: .warning, category: .antiCheat,
              summary: "Anti-cheat module or initialization error detected",
              match: { _, lower in
