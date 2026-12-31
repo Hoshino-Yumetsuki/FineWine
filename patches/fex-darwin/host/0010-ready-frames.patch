@@ -1,0 +1,113 @@
+WSD: present a late D3D frame on an unused display tick.
+
+Keep the mailbox and vertical sync. A slow producer need not wait for
+another refresh after its GPU fence already completed. A burst still
+coalesces, and only the completion of GPU reads hands the buffer back.
+Leave display-link submissions unrestricted on a saturated producer.
+Log queue and acquisition cost separately from producer gaps.
+
+Test: tests/winemac/run-fex-pacing.sh
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -226,6 +226,11 @@
+ /* present interval statistics (logged every 120 shown frames per plane) */
+ @property uint64_t statLastNs, statSumNs, statMaxNs, statMinNs;
+ @property uint32_t statCount;
++/* One unused refresh may take a late D3D submission, never a burst. */
++@property BOOL availableTick;
++@property uint32_t pendingDrawables;
++@property uint64_t statMailboxNs, statDrawableNs, statProducerNs, statLastRx;
++@property uint32_t statEarly, statStalls, statLateArrivals;
+ @property BOOL relative, clip, fullscreen, transitioning;
+ /* fullscreen is the Win32 request. AppKit completes a Space asynchronously. */
+ @property BOOL spaceEntering, spaceExiting, spaceSuppressed, restorePending;
+@@ -1417,12 +1422,24 @@
+   self.pendingSerial = p->serial;
+   self.pendingClientNs = p->client_time_ns;
+   self.pendingReceivedNs = rx;
++  /* Only a visible D3D plane that missed an idle display-link tick can
++   * spend it now. Never request an extra drawable while another is in
++   * flight. The Metal completion, not this encode, releases the image. */
++  if (self.isOverlay && self.availableTick && !self.pendingDrawables &&
++      !self.layer.hidden && self.base.shown && !self.base.transitioning) {
++    [self tickPlane];
++    if (!self.pendingBuffer) self.statEarly++;
++  }
+ }
+
+ /* Display-link tick: encode the latest pending frame, if any. */
+ - (void)tick:(CADisplayLink *)link {
+   [self tickPlane];
+-  if (self.overlay && !self.overlay.layer.hidden) [self.overlay tickPlane];
++  WsdWindow *o = self.overlay;
++  if (o) {
++    o.availableTick = !o.layer.hidden && self.shown;
++    if (o.availableTick) [o tickPlane];
++  }
+ }
+
+ - (void)tickPlane {
+@@ -1435,6 +1452,7 @@
+    * a Space switch held Rocket League's frames, Neptune reported its swapchain occluded, and the game never presented
+    * again, Obelisk issue #14). The frame stays pending until the window shows again; a newer one still replaces it. */
+   if (!(self.window.occlusionState & NSWindowOcclusionStateVisible)) return;
++  self.availableTick = NO;
+   uint64_t tick_ns = now_ns();
+   /* A popup may submit only one image. Size its drawable BEFORE acquisition,
+    * or the first frame is filtered down to points and magnified again. */
+@@ -1442,6 +1460,8 @@
+   if (!CGSizeEqualToSize(self.layer.drawableSize, want)) self.layer.drawableSize = want;
+   id<CAMetalDrawable> d = [self.layer nextDrawable];
+   if (!d || d.texture.width != b.width || d.texture.height != b.height) return; /* keep it pending */
++  uint64_t acquired_ns = now_ns();
++  self.pendingDrawables++;
+   if (redisplay) self.redisplay = NO;
+   else { self.pendingBuffer = nil; self.lastBuffer = b; self.redisplayTries = 0; self.overlayGone = NO; }
+
+@@ -1467,6 +1487,7 @@
+     e2.presented_ns = (uint64_t)(dr.presentedTime * 1e9);
+     dispatch_async(dispatch_get_main_queue(), ^{
+       WsdWindow *sw = weakSelf;
++      if (sw.pendingDrawables) sw.pendingDrawables--;
+       if (e2.presented_ns) sw.nPresented++; else sw.nZero++;
+       if (e2.presented_ns && !redisplay) {
+         [sw.isOverlay ? sw.base : sw frameShownAt:now_ns()];
+@@ -1480,6 +1501,17 @@
+             LOG("window %u %s: frame held %.1f ms, shown at %02d:%02d:%02d.%03d", sw.windowId,
+                 sw.isOverlay ? "overlay" : "base", d / 1e6, lt.tm_hour, lt.tm_min, lt.tm_sec, (int)(tv.tv_usec / 1000));
+           }
++          /* Compare arrival gaps to visible gaps, not the age of a
++           * frame sampled every 120 presents. All times are monotonic. */
++          uint64_t rx = e2.received_ns;
++          uint64_t gap = sw.statLastRx && rx > sw.statLastRx ? rx - sw.statLastRx : 0;
++          sw.statMailboxNs += e2.encoded_ns - rx;
++          sw.statDrawableNs += acquired_ns - e2.encoded_ns;
++          sw.statProducerNs = MAX(sw.statProducerNs, gap);
++          if (d > 50000000) {
++            sw.statStalls++;
++            if (gap > 50000000) sw.statLateArrivals++;
++          }
+           sw.statSumNs += d;
+           if (d > sw.statMaxNs) sw.statMaxNs = d;
+           if (!sw.statMinNs || d < sw.statMinNs) sw.statMinNs = d;
+@@ -1487,9 +1519,16 @@
+             LOG("window %u %s: 120 frames shown, present interval avg %.3f min %.3f max %.3f ms, latency submit->shown %.3f ms",
+                 sw.windowId, sw.isOverlay ? "overlay" : "base", sw.statSumNs / 120 / 1e6, sw.statMinNs / 1e6,
+                 sw.statMaxNs / 1e6, (e2.presented_ns > e2.client_time_ns ? e2.presented_ns - e2.client_time_ns : 0) / 1e6);
++            if (sw.isOverlay)
++              LOG("window %u pid %d: 120 shown, queue %.3f ms, acquire %.3f ms, max arrival gap %.3f ms, early %u, hitches %u (%u late arrivals)",
++                  sw.windowId, producer.pid, sw.statMailboxNs / 120e6, sw.statDrawableNs / 120e6,
++                  sw.statProducerNs / 1e6, sw.statEarly, sw.statStalls, sw.statLateArrivals);
++            sw.statMailboxNs = sw.statDrawableNs = sw.statProducerNs = 0;
++            sw.statEarly = sw.statStalls = sw.statLateArrivals = 0;
+             sw.statCount = 0; sw.statSumNs = sw.statMaxNs = sw.statMinNs = 0;
+           }
+         }
++        sw.statLastRx = e2.received_ns;
+         sw.statLastNs = e2.presented_ns;
+       }
+       /* never displayed and nothing newer queued: show the same buffer again on a later tick (bounded) */

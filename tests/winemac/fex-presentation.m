@@ -1,27 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * Exercise WSD's actual first Metal drawable, not just the Wine DC. The
  * capture is limited to a single window created by this test process. */
-#include <dlfcn.h>
-#define main wsd_entry_point
-#import "wsd.m"
-#undef main
-
-@interface TestClient : WsdClient
-@end
-@implementation TestClient
-- (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {}
-@end
-
-static void pump(NSTimeInterval seconds)
-{
-    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:seconds];
-    while (until.timeIntervalSinceNow > 0) {
-        NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until
-                               inMode:NSDefaultRunLoopMode dequeue:YES];
-        if (event) [NSApp sendEvent:event];
-        [NSApp updateWindows];
-    }
-}
+#include "fex-test-window.h"
 
 static int sample(WsdWindow *w, WsdBuffer *b, BOOL keyed)
 {
