@@ -1,0 +1,103 @@
+Subject: [PATCH] ntoskrnl: Query information on referenced token objects.
+
+Replace the 0012 placeholder using the existing server object and the
+NT token queries. Keep variable-length records and their embedded SIDs
+in the same paged-pool allocation. Do not synthesize an integrity level
+from ntdll's fixed mandatory-label placeholder.
+
+FineWine.
+---
+diff --git a/dlls/ntoskrnl.exe/ntoskrnl.c b/dlls/ntoskrnl.exe/ntoskrnl.c
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -4122,8 +4122,77 @@
+ }
+
+-NTSTATUS WINAPI SeQueryInformationToken( void *token, TOKEN_INFORMATION_CLASS class, void **info )
+-{
+-    FIXME( "%p, %u, %p: stub\n", token, class, info );
+-    return STATUS_NOT_IMPLEMENTED;
++/***********************************************************************
++ *           SeQueryInformationToken    (NTOSKRNL.@)
++ */
++NTSTATUS WINAPI SeQueryInformationToken( PACCESS_TOKEN token, TOKEN_INFORMATION_CLASS class, void **info )
++{
++    ACCESS_MASK access = TOKEN_QUERY;
++    ULONG size = sizeof(TOKEN_STATISTICS), needed;
++    NTSTATUS status;
++    HANDLE handle;
++    void *buffer;
++
++    TRACE( "%p, %u, %p\n", token, class, info );
++    if (!token || !info) return STATUS_INVALID_PARAMETER;
++
++    switch (class)
++    {
++    case TokenUser:
++    case TokenGroups:
++    case TokenPrivileges:
++    case TokenOwner:
++    case TokenPrimaryGroup:
++    case TokenDefaultDacl:
++    case TokenType:
++    case TokenImpersonationLevel:
++    case TokenStatistics:
++    case TokenSessionId:
++        break;
++    case TokenSource:
++        access = TOKEN_QUERY_SOURCE;
++        break;
++    case TokenIntegrityLevel:
++        /* This Wine version only has a fixed TOKEN_MANDATORY_LABEL, not
++         * a per-token integrity RID. Do not return it as a DWORD. */
++        return STATUS_NOT_SUPPORTED;
++    default:
++        return STATUS_INVALID_INFO_CLASS;
++    }
++
++    if ((status = ObOpenObjectByPointer( token, OBJ_KERNEL_HANDLE, NULL, access, SeTokenObjectType,
++                                          KernelMode, &handle ))) return status;
++
++    /* Unlike the allocated records, the session ID is returned directly
++     * as a DWORD. A caller may only have provided four writable bytes. */
++    if (class == TokenSessionId)
++    {
++        DWORD session;
++        status = NtQueryInformationToken( handle, class, &session, sizeof(session), &needed );
++        if (!status) memcpy( info, &session, sizeof(session) );
++        NtClose( handle );
++        return status;
++    }
++    /* Start with space for the fixed records. An empty DACL or privilege
++     * list can still write a header, so never probe with a NULL buffer. */
++    for (;;)
++    {
++        if (!(buffer = ExAllocatePool( PagedPool, size )))
++        {
++            status = STATUS_INSUFFICIENT_RESOURCES;
++            break;
++        }
++        needed = 0;
++        status = NtQueryInformationToken( handle, class, buffer, size, &needed );
++        if (!status)
++        {
++            *info = buffer;
++            break;
++        }
++        ExFreePool( buffer );
++        if (status != STATUS_BUFFER_TOO_SMALL || needed <= size) break;
++        size = needed;
++    }
++    NtClose( handle );
++    return status;
+ }
+
+diff --git a/include/ddk/ntifs.h b/include/ddk/ntifs.h
+--- a/include/ddk/ntifs.h
++++ b/include/ddk/ntifs.h
+@@ -239,4 +239,5 @@
+ char WINAPI RtlQueryProcessPlaceholderCompatibilityMode(void);
+ NTSTATUS WINAPI SeLocateProcessImageName(PEPROCESS,UNICODE_STRING**);
++NTSTATUS WINAPI SeQueryInformationToken(PACCESS_TOKEN,TOKEN_INFORMATION_CLASS,void**);
+
+ #endif

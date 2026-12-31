@@ -23,7 +23,8 @@ class DriverSeriesTests(unittest.TestCase):
 
     def test_shared_series(self):
         numbers = [int(p.name[:4]) for p in self.queue if p.parent == BUILD['RUNTIME']]
-        self.assertEqual([n for n in numbers if n >= 197], [n for n in range(197, 287) if n not in (205, 269, 282)])
+        self.assertEqual([n for n in numbers if n >= 197],
+                         [n for n in range(197, 287) if n not in (205, 269, 282)] + [295])
         self.assertNotIn(150, numbers)
         self.assertEqual(set(self.patches), WDM['REBASE'] | {'0012'})
         # Include kernel-mode DriverInit return address, without placeholder MmCopyMemory.
@@ -41,6 +42,13 @@ class DriverSeriesTests(unittest.TestCase):
         p = self.patches['0199']
         self.assertEqual(changes(WDM['adapt'](p)), [s for s in changes(p.read_text()) if 'memtrace_event(' not in s])
 
+    def test_shared_token_query(self):
+        body = WDM['adapt'](self.patches['0012'])
+        self.assertIn('+@ stdcall SeQueryInformationToken(ptr long ptr)\n', body)
+        self.assertNotIn('SeCaptureSecurityDescriptor', body)
+        shared, = (p for p in self.queue if p.name.startswith('0295-'))
+        self.assertFalse(WDM['required'](shared))
+
     def test_callbacks_are_not_optional(self):
         for key in ('0277', '0278', '0280'):
             body = WDM['adapt'](self.patches[key])
@@ -48,7 +56,6 @@ class DriverSeriesTests(unittest.TestCase):
             self.assertIn('TRACE_(drivernotify)', body)
         self.assertIn('else mask |= kind == THREAD_NOTIFY', WDM['adapt'](self.patches['0278']))
         self.assertIn('type != PsThreadType) return FALSE;', WDM['adapt'](self.patches['0280']))
-        self.assertNotIn('SeCaptureSecurityDescriptor', WDM['adapt'](self.patches['0012']))
         kernel = (ROOT / 'patches/runtime/0283-ntoskrnl-process-open-system-threads.patch').read_text()
         self.assertIn('+NTSTATUS WINAPI ZwOpenProcess(', kernel)
         self.assertIn('ObOpenObjectByPointer( process,', kernel)

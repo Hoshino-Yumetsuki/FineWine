@@ -20,7 +20,7 @@ BASE = {
 # WoW64-only redirection changes. Application patches in the same interval
 # are selected by the application profile, not a second time here.
 SERIES = tuple(f'{n:04}' for n in range(197, 285) if n not in (
-    205, 222, 223, 234, 236, 240, 241, 251, 256, 268, 269, 274, 275, 276, 282))
+    205, 222, 223, 234, 236, 240, 241, 251, 256, 268, 269, 274, 275, 276, 282)) + ('0295',)
 EXCLUDE = {'0198': 'dlls/ntdll/unix/server.c', '0199': 'dlls/wow64/virtual.c'}
 REBASE = {'0199', '0204', '0208', '0226', '0228', '0246', '0247', '0262', '0277', '0278', '0280', '0283'}
 
@@ -51,18 +51,18 @@ def adapt(path: Path):
         stop = text.index(end, start + len(begin))
         text = text[:start] + text[stop:]
 
-    config = ' static CONFIGURATION_INFORMATION configuration_information;\n'
+    query = 'NTSTATUS WINAPI SeQueryInformationToken( void *token, TOKEN_INFORMATION_CLASS class, void **info )\n'
     if number == '0012':
-        # Only keep preimages for routines implemented by 0200–0206. Do not
-        # add zero-argument security exports or unimplemented token queries.
-        omit('+NTSTATUS WINAPI SeCaptureSecurityDescriptor(', config)
-        last = text.index('@@', text.index('+@ stdcall RtlInsertElementGenericTableFullAvl()'))
-        text = text[:last]
+        # Keep the declaration and preimage replaced by 0295. Exclude the
+        # unrelated zero-argument security descriptor stub and its spec hunk.
+        omit('+NTSTATUS WINAPI SeCaptureSecurityDescriptor(', '+' + query)
+        start = text.rindex('@@ -', 0, text.index('+@ stdcall SeCaptureSecurityDescriptor()'))
+        text = text[:start] + text[text.index('@@ -', start + 1):]
     elif number in ('0204', '0228'):
         old = ' NTSTATUS WINAPI SeCaptureSecurityDescriptor(void)\n'
         if number == '0204':
             old += ' {\n     FIXME( "stub\\n" );\n'
-        replace(old, config)
+        replace(old, ' ' + query)
     elif number == '0199':
         # No Mac memory logger around the unmap. Keep the actual view locks.
         for sign in '+-':
@@ -111,6 +111,8 @@ def verify(src):
             any(s not in kernel for s in ('NTSTATUS WINAPI ZwOpenProcess(', '__ASM_GLOBAL_FUNC( PsGetContextThread,',
                                           'thread->process = PsInitialSystemProcess;')) or
             '@ stdcall -private ZwOpenProcess(ptr long ptr ptr)\n' not in spec or
+            '@ stdcall SeQueryInformationToken(ptr long ptr)\n' not in spec or
+            'NTSTATUS WINAPI SeQueryInformationToken( PACCESS_TOKEN token,' not in kernel or
             any(s in kernel for s in ('ace_callbacks_enabled(', 'SeCaptureSecurityDescriptor(void)')) or
             '__wine_wdf_bind(' not in loader or 'wdf_function_stub' in loader):
         raise ValueError('incomplete WDM/WDF patch application or unexpected driver policy')
