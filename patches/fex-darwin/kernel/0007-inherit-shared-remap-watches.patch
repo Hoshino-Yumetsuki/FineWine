@@ -1,0 +1,34 @@
+mm: inherit code watches when a shared mapping grows or moves
+
+A writable alias may become visible through mremap after a different
+mapping of the same object has already been translated. Synchronize
+watches on the new range just as mm_map_locked does, including the
+moved prefix. Invalidating only executable destinations misses writes
+to non-executable aliases.
+
+Test: tests/runtime/alias-growth.c
+
+Generated-by: LLM
+
+diff --git a/lkd/src/mm/remap.c b/lkd/src/mm/remap.c
+--- a/lkd/src/mm/remap.c
++++ b/lkd/src/mm/remap.c
+@@ -74,6 +74,8 @@
+         vt_set_end(&mm->vt, v, e);
+         mm_wunlock_range(mm, v->start, e);
+         if (v->vflags & VF_LOCKED) mm->locked_bytes += delta;
++        /* The extension may expose a writable view of code in another mapping. */
++        mm_watch_alias_sync(mm, s, e);
+         mm_host_refresh(mm, s, e);
+         if (v->prot & LX_PROT_EXEC) mm_inval_add(iv, s, e);
+         return 0;
+@@ -187,6 +189,9 @@
+     vt_insert(&mm->vt, nv);
+     mm_wunlock_range(mm, nv->start, nv->end);
+     if (nv->bk && nv->bk->kind == MB_SYSV) mm_shm_attach_vma(nv);
++    /* Like mmap, inherit watches after insertion and before refreshing host
++     * protections. The moved prefix needs them too, not just the new tail. */
++    if (hs) mm_watch_alias_sync(mm, nw, nw + new_len);
+     if (nv->vflags & VF_LOCKED) {
+         mm->locked_bytes += new_len;
+         mm_host_refresh(mm, nw, nw + new_len);
