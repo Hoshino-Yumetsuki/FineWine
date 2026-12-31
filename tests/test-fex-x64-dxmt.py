@@ -102,20 +102,59 @@ class NativeDXMT(unittest.TestCase):
         self.assertEqual([p.name for p in dxmt.patches(False)], list(dxmt.PATCHES))
         self.assertEqual([p.name for p in dxmt.patches(True)], list(dxmt.PATCHES + dxmt.D3D12_PATCHES))
 
-    def test_d3d12_stages_native_queue_and_distinct_header(self):
+    def stage_d3d12(self):
         local = dxmt.LOCAL
         mingw = local.parent / 'pe-lab/llvm-mingw'
         repo, headers = local / 'source', local / 'native/include/native/directx'
         if not APPLE or not all(p.exists() for p in (mingw, repo, headers)):
             self.skipTest('optional DXMT checkouts missing')
         src = self.work / 'src'
-        exports = dxmt.sources(src, repo, headers, mingw)
+        return src, dxmt.sources(src, repo, headers, mingw)
+
+    def test_d3d12_stages_native_queue_and_distinct_header(self):
+        src, exports = self.stage_d3d12()
         self.assertTrue({'_D3D11CreateDevice', '_D3D12CreateDevice', '_D3D12SerializeRootSignature'} <= set(exports))
         self.assertEqual(len(exports), 22)
         include = src / 'include/native/directx'
         self.assertEqual(dxmt.PREP['sha256'](include / 'dxmt_mingw_d3d12.h'), dxmt.D3D12_SHA)
         self.assertIn('WIDL_EXPLICIT_AGGREGATE_RETURNS', (include / 'd3d12.h').read_text())
         self.assertIn('MapShmLinearTexture2D', (src / 'src/d3d12/d3d12_texture.cpp').read_text())
+
+    def test_d3d12_sampler_reduction_and_comparison_are_independent(self):
+        # Run both real descriptor translators without a GPU or a DXMT library.
+        # Reuse the output to catch stale reduction/compare modes between calls.
+        src, _ = self.stage_d3d12()
+        includes = ('include', 'libs', 'include/native/windows', 'include/native/directx',
+                    'src/d3d12', 'src/dxgi', 'src/dxmt', 'src/airconv', 'src/util', 'src/winemetal')
+        program = r'''
+#include "d3d12_sampler.cpp"
+#include <cassert>
+#include <cstdlib>
+void dxmt::Logger::warn(const std::string &) { std::abort(); }
+static_assert(sizeof(WMTSamplerInfo) == 32 && offsetof(WMTSamplerInfo, gpu_resource_id) == 24);
+
+template<class Desc> void check() {
+    Desc desc{};
+    desc.AddressU = desc.AddressV = desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    desc.ComparisonFunc = D3D12_COMPARISON_FUNC_LESS;
+    WMTSamplerInfo info{};
+    auto verify = [&](D3D12_FILTER filter, WMTSamplerReductionMode mode, WMTCompareFunction compare) {
+        desc.Filter = filter;
+        dxmt::PopulateWMTSamplerInfo({}, info, desc);
+        assert(info.reduction_mode == mode && info.compare_function == compare);
+    };
+    verify(D3D12_FILTER_MAXIMUM_MIN_MAG_MIP_LINEAR, WMTSamplerReductionModeMaximum, WMTCompareFunctionNever);
+    verify(D3D12_FILTER_MINIMUM_MIN_MAG_MIP_LINEAR, WMTSamplerReductionModeMinimum, WMTCompareFunctionNever);
+    verify(D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR, WMTSamplerReductionModeWeightedAverage, WMTCompareFunctionLess);
+    verify(D3D12_FILTER_MIN_MAG_MIP_LINEAR, WMTSamplerReductionModeWeightedAverage, WMTCompareFunctionNever);
+}
+int main() { check<D3D12_SAMPLER_DESC>(); check<D3D12_STATIC_SAMPLER_DESC>(); }
+'''
+        exe = self.work / 'samplers'
+        subprocess.run(['/usr/bin/clang++', '-std=c++20', '-DDXMT_NATIVE', '-DDXMT_PAGE_SIZE=4096',
+                        *(f'-I{path}' for path in includes), '-x', 'c++', '-', '-o', exe],
+                       cwd=src, check=True, input=program, text=True)
+        subprocess.run([exe], cwd=self.work, check=True)
 
     def test_reject_wrong_image_identity_external_dependency_or_export(self):
         macho = runpy.run_path(str(REPO / 'tests/test-fex-x64-images.py'))['macho']

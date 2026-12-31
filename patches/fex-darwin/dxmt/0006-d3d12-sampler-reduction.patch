@@ -1,0 +1,160 @@
+DXMT (FineWine Darwin build): carry D3D12 sampler reduction through to Metal.
+
+D3D12's reduction bits are independent of its min/mag/mip filters. Both
+root-signature and heap samplers were losing them and silently using the
+weighted average. Use one byte of existing WMTSamplerInfo padding, including
+for the cube copy. D3D11 and dummy samplers retain their previous defaults.
+
+The native build targets macOS 26. Require Apple GPU family 10 for Metal
+reduction. Do not advertise tiled resources or change the feature level.
+If a sampler cannot be made, fail the static signature or diagnose and
+invalidate the heap slot (CreateSampler itself has no return value).
+
+Test: tests/runtime/d3d12-minmax.c, all nine GPU readbacks on Apple M5.
+
+Generated-by: LLM
+
+diff --git a/src/d3d11/d3d11_state_object.cpp b/src/d3d11/d3d11_state_object.cpp
+index f0a61f7..b294d18 100644
+--- a/src/d3d11/d3d11_state_object.cpp
++++ b/src/d3d11/d3d11_state_object.cpp
+@@ -704,6 +704,7 @@ StateObjectCache<D3D11_SAMPLER_DESC, D3D11SamplerState>::CreateStateObject(
+   WMTSamplerInfo info;
+
+   info.lod_average = false;
++  info.reduction_mode = WMTSamplerReductionModeWeightedAverage;
+   info.mip_filter = WMTSamplerMipFilterNotMipmapped;
+   // filter
+   if (D3D11_DECODE_MIN_FILTER(desc.Filter)) { // LINEAR = 1
+diff --git a/src/d3d12/d3d12_descriptor_heap.cpp b/src/d3d12/d3d12_descriptor_heap.cpp
+index 18e2760..3c57d9b 100644
+--- a/src/d3d12/d3d12_descriptor_heap.cpp
++++ b/src/d3d12/d3d12_descriptor_heap.cpp
+@@ -562,6 +562,13 @@ public:
+     auto sampler = Sampler::createSampler(device_->GetMTLDevice(), info, pDesc->MipLODBias);
+
+     samplers_[Index] = sampler;
++    if (!sampler) {
++      // CreateSampler has no HRESULT. Do not leave the old sampler bound.
++      if (mapped_argument_buffer_)
++        mapped_argument_buffer_[Index] = {};
++      ERR("CreateSampler: cannot create Metal sampler for filter ", unsigned(pDesc->Filter));
++      return DXGI_ERROR_UNSUPPORTED;
++    }
+     if (mapped_argument_buffer_) {
+       auto &gpu_storage = mapped_argument_buffer_[Index];
+       gpu_storage.sampler = sampler->sampler_state_handle;
+diff --git a/src/d3d12/d3d12_root_signature.cpp b/src/d3d12/d3d12_root_signature.cpp
+index 7a24aac..fbb3049 100644
+--- a/src/d3d12/d3d12_root_signature.cpp
++++ b/src/d3d12/d3d12_root_signature.cpp
+@@ -442,6 +442,10 @@ public:
+         PopulateWMTSamplerInfo(device_->GetMTLDevice(), info, desc.pStaticSamplers[i]);
+
+         auto sampler = Sampler::createSampler(device_->GetMTLDevice(), info, desc.pStaticSamplers[i].MipLODBias);
++        if (!sampler) {
++          ERR("CreateRootSignature: cannot create Metal sampler for filter ", unsigned(desc.pStaticSamplers[i].Filter));
++          return DXGI_ERROR_UNSUPPORTED;
++        }
+         static_samplers_encoded_.push_back(sampler->sampler_state_handle);
+         static_samplers_encoded_.push_back(sampler->sampler_state_cube_handle);
+         static_samplers_encoded_.push_back((uint64_t)std::bit_cast<uint32_t>(sampler->lod_bias));
+diff --git a/src/d3d12/d3d12_sampler.cpp b/src/d3d12/d3d12_sampler.cpp
+index 1299102..a229b60 100644
+--- a/src/d3d12/d3d12_sampler.cpp
++++ b/src/d3d12/d3d12_sampler.cpp
+@@ -66,9 +66,22 @@ constexpr WMTSamplerAddressMode kAddressModeMap[] = {
+     WMTSamplerAddressModeMirrorClampToEdge // 5 - 1
+ };
+
++static WMTSamplerReductionMode
++DecodeReduction(D3D12_FILTER filter) {
++  switch (D3D12_DECODE_FILTER_REDUCTION(filter)) {
++  case D3D12_FILTER_REDUCTION_TYPE_MINIMUM:
++    return WMTSamplerReductionModeMinimum;
++  case D3D12_FILTER_REDUCTION_TYPE_MAXIMUM:
++    return WMTSamplerReductionModeMaximum;
++  default:
++    return WMTSamplerReductionModeWeightedAverage;
++  }
++}
++
+ void
+ PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_STATIC_SAMPLER_DESC const &Desc) {
+
++  InfoOut.reduction_mode = DecodeReduction(Desc.Filter);
+   InfoOut.lod_average = false;
+   InfoOut.mip_filter = WMTSamplerMipFilterNotMipmapped;
+   // filter
+@@ -136,6 +149,7 @@ PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_STATIC
+ void
+ PopulateWMTSamplerInfo(WMT::Device Device, WMTSamplerInfo &InfoOut, D3D12_SAMPLER_DESC const &Desc) {
+
++  InfoOut.reduction_mode = DecodeReduction(Desc.Filter);
+   InfoOut.lod_average = false;
+   InfoOut.mip_filter = WMTSamplerMipFilterNotMipmapped;
+   // filter
+diff --git a/src/dxmt/dxmt_context.cpp b/src/dxmt/dxmt_context.cpp
+index 0cb604e..8ed8f91 100644
+--- a/src/dxmt/dxmt_context.cpp
++++ b/src/dxmt/dxmt_context.cpp
+@@ -54,6 +54,7 @@ ArgumentEncodingContext::ArgumentEncodingContext(CommandQueue &queue, WMT::Devic
+   dummy_sampler_info_.lod_max_clamp = FLT_MAX;
+   dummy_sampler_info_.max_anisotroy = 1;
+   dummy_sampler_info_.lod_average = false;
++  dummy_sampler_info_.reduction_mode = WMTSamplerReductionModeWeightedAverage;
+   dummy_sampler_ = device.newSamplerState(dummy_sampler_info_);
+   dummy_cbuffer_host_ = wsi::aligned_malloc(65536, DXMT_PAGE_SIZE);
+   dummy_cbuffer_info_.length = 65536;
+diff --git a/src/winemetal/unix/winemetal_unix.c b/src/winemetal/unix/winemetal_unix.c
+index c94dad6..0347ce6 100644
+--- a/src/winemetal/unix/winemetal_unix.c
++++ b/src/winemetal/unix/winemetal_unix.c
+@@ -205,6 +205,14 @@ _MTLDevice_newSamplerState(void *obj) {
+   id<MTLDevice> device = (id<MTLDevice>)params->device;
+   struct WMTSamplerInfo *info = params->info.ptr;
+
++  // The selector exists on macOS 26 even on GPUs without sampler reduction.
++  bool reduce = info->reduction_mode != WMTSamplerReductionModeWeightedAverage;
++  if (reduce && ![device supportsFamily:MTLGPUFamilyApple10]) {
++    info->gpu_resource_id = 0;
++    params->ret = NULL_OBJECT_HANDLE;
++    return STATUS_SUCCESS; // The thunk succeeded; sampler creation did not.
++  }
++
+   MTLSamplerDescriptor *sampler_desc = [[MTLSamplerDescriptor alloc] init];
+   sampler_desc.borderColor = (MTLSamplerBorderColor)info->border_color;
+   sampler_desc.rAddressMode = (MTLSamplerAddressMode)info->r_address_mode;
+@@ -220,6 +228,8 @@ _MTLDevice_newSamplerState(void *obj) {
+   sampler_desc.lodAverage = info->lod_average;
+   sampler_desc.normalizedCoordinates = info->normalized_coords;
+   sampler_desc.supportArgumentBuffers = info->support_argument_buffers;
++  if (reduce)
++    sampler_desc.reductionMode = (MTLSamplerReductionMode)info->reduction_mode;
+
+   id<MTLSamplerState> sampler = [device newSamplerStateWithDescriptor:sampler_desc];
+   info->gpu_resource_id = info->support_argument_buffers ? [sampler gpuResourceID]._impl : 0;
+diff --git a/src/winemetal/winemetal.h b/src/winemetal/winemetal.h
+index c1d7751..975aedb 100644
+--- a/src/winemetal/winemetal.h
++++ b/src/winemetal/winemetal.h
+@@ -240,6 +240,12 @@ enum WMTCompareFunction : uint8_t {
+   WMTCompareFunctionAlways = 7,
+ };
+
++enum WMTSamplerReductionMode : uint8_t {
++  WMTSamplerReductionModeWeightedAverage = 0,
++  WMTSamplerReductionModeMinimum = 1,
++  WMTSamplerReductionModeMaximum = 2,
++};
++
+ struct WMTSamplerInfo {
+   enum WMTSamplerMinMagFilter min_filter;
+   enum WMTSamplerMinMagFilter mag_filter;
+@@ -255,5 +261,6 @@ struct WMTSamplerInfo {
+   bool normalized_coords;
+   bool lod_average;
+   bool support_argument_buffers;
++  enum WMTSamplerReductionMode reduction_mode;
+   uint64_t gpu_resource_id; // out
+ };

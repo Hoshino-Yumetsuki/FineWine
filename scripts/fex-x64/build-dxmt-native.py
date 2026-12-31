@@ -27,6 +27,8 @@ For 0010 compare a multi-patch quad HS/DS draw with single-patch draws,
 including a partial last group. For 0011 read a DXBC RGB32 SRV starting
 at element 2: check XYZ, GetDimensions and the first out-of-range load.
 Present alone proves neither fix.
+For D3D12 on Apple GPU family 10 or newer, run tests/runtime/d3d12-minmax.c:
+require all nine static/heap checks, not just the final marker (DXIL can skip).
 """
 
 import argparse
@@ -53,7 +55,8 @@ PATCHES = (
 )
 D3D12 = HERE.parents[1] / 'patches/fex-darwin/dxmt'
 D3D12_PATCHES = ('0001-native-d3d12-queue.patch', '0002-neptune-shared-textures.patch',
-                 '0003-feature-levels.patch', '0004-gpu-timestamps.patch', '0005-d3d12-options9.patch')
+                 '0003-feature-levels.patch', '0004-gpu-timestamps.patch', '0005-d3d12-options9.patch',
+                 '0006-d3d12-sampler-reduction.patch')
 D3D12_SHA = '3baae1bf3b464d7aa2d9fa49f2c6d9beb32593521ea247e7721d97af71adf045'
 # Homebrew bottle SHA256 (before unpacking), then the exact subset used below:
 # llvm/15 b767f1c1ae0719c1a8d1b5f7e7c7d9cead4eca26cab4b204c72800e824c06845

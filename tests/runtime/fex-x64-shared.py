@@ -78,7 +78,7 @@ BRIDGES = {
 # D3D12 presentation is checked separately by Smoke against native wsd
 # events. These existing programs exercise GPU work, not just DLL loading.
 D3D12 = {name: (('-ld3d12', '-ldxgi', '-ldxguid', '-luuid', '-ld3dcompiler_47'), rb'ok')
-         for name in ('d3d12-caps', 'fex-x64-d3d12-levels', 'd3d12-dxil-draw', 'd3d12-execute-indirect',
+         for name in ('d3d12-caps', 'fex-x64-d3d12-levels', 'd3d12-dxil-draw', 'd3d12-execute-indirect', 'd3d12-minmax',
                       'd3d12-timestamps')}
 D3D12['d3d12-guards'] = (('-ld3d12', '-ldxgi', '-ldxguid', '-luuid'),
                         rb'ok \([1-9]\d* monitor\(s\); node 1 refused with 0x[0-9a-f]+; '
@@ -294,6 +294,14 @@ def exercise(smoke, home, probes):
             for point in (b'draw, texture', b'draw, null', b'draw, constant', b'compute, int64'):
                 smoke.require(name, any(line.startswith(point + b' (') and line.endswith(b': ok') for line in lines),
                               f'no successful SM6.0 result for {point!r}')
+        if name == 'd3d12-minmax':
+            # Require the whole matrix: the probe can otherwise skip DXIL.
+            for path, level in ((b'static, DXIL', b'levels 0-3'), (b'heap, DXBC', b'level 0'),
+                                (b'static, DXBC', b'level 0')):
+                for mode in (b'linear', b'MINIMUM', b'MAXIMUM'):
+                    check = b', '.join((path, mode, level)) + b': ok ('
+                    smoke.require(name, sum(line.startswith(check) for line in lines) == 1,
+                                  f'missing or duplicate GPU sampler result: {check!r}')
         if name == 'd3d12-timestamps':
             samples = [int(m[1]) for line in lines if (m := re.fullmatch(rb'entry [0-9]+: (\d+)', line))]
             smoke.require(name, b'created 40 of 40 timestamp heaps of 8192' in lines and
