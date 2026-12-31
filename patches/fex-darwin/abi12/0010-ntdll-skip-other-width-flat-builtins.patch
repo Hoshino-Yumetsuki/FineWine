@@ -1,0 +1,177 @@
+ntdll: Skip flat x86 builtins of the wrong bitness.
+
+A flat WINEDLLPATH directory can supply a thin i386 DLL before the
+matching x64 builtin. Converting its PE32 header to PE32+ for an x64
+caller loses the exports because the conversion for IL-only images
+does not copy the export directory.
+
+When the load machine is unspecified, keep searching if a flat x86
+builtin has the opposite bitness from the requested image. Leave
+architecture-specific paths, resource-only images, CLR images and
+hybrid images alone.
+
+Test: tests/runtime/fex-x64-flat-builtin.sh
+Generated-by: LLM
+
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -178,6 +178,12 @@
+     char                 data[];
+ };
+ 
++/* LoaderFlags marks a CLR directory even for older IL-only images. */
++static inline BOOL is_plain_pe_code( const struct pe_image_info *image )
++{
++    return image->contains_code && !image->loader_flags && !image->is_hybrid;
++}
++
+ static const SIZE_T page_size = 0x1000;
+ /* See the x86-64 __ASM_SYSCALL_FUNC sequence in wine/asm.h. */
+ #define USD_DISPATCH_OFFSET 0x4000
+@@ -315,7 +321,8 @@
+ extern void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 );
+ extern NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size,
+                                             SECTION_IMAGE_INFORMATION *info, ULONG_PTR limit_low,
+-                                            ULONG_PTR limit_high, WORD machine, BOOL prefer_native, off_t offset );
++                                            ULONG_PTR limit_high, WORD machine, WORD skip_machine,
++                                            BOOL prefer_native, off_t offset );
+ extern NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine );
+ extern NTSTATUS virtual_create_builtin_view( void *module, const UNICODE_STRING *nt_name,
+                                              struct pe_image_info *info, void *so_handle );
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1104,7 +1104,7 @@
+ static NTSTATUS open_builtin_pe_file( const char *name, OBJECT_ATTRIBUTES *attr, void **module,
+                                       SIZE_T *size, SECTION_IMAGE_INFORMATION *image_info,
+                                       ULONG_PTR limit_low, ULONG_PTR limit_high,
+-                                      WORD machine, BOOL prefer_native, off_t offset )
++                                      WORD machine, WORD skip_machine, BOOL prefer_native, off_t offset )
+ {
+     NTSTATUS status;
+     HANDLE mapping;
+@@ -1114,7 +1114,7 @@
+     if (!status)
+     {
+         status = virtual_map_builtin_module( mapping, module, size, image_info,
+-                                             limit_low, limit_high, machine, prefer_native, offset );
++                                             limit_low, limit_high, machine, skip_machine, prefer_native, offset );
+         NtClose( mapping );
+     }
+     return status;
+@@ -1124,18 +1124,20 @@
+ /***********************************************************************
+  *           find_builtin_dll
+  */
+-static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, ANSI_STRING *exp_name, void **module,
+-                                  SIZE_T *size_ptr, SECTION_IMAGE_INFORMATION *image_info,
++static NTSTATUS find_builtin_dll( UNICODE_STRING *nt_name, const struct pe_mapping_info *pe_mapping,
++                                  void **module, SIZE_T *size_ptr, SECTION_IMAGE_INFORMATION *image_info,
+                                   ULONG_PTR limit_low, ULONG_PTR limit_high, USHORT search_machine,
+                                   USHORT load_machine, BOOL prefer_native, off_t offset )
+ {
+     unsigned int i, pos, len, namepos = 0, maxlen = 0;
+     char *ptr = NULL, *file, *ext = NULL;
++    const ANSI_STRING *exp_name = pe_mapping ? &pe_mapping->exp_name : NULL;
+     const char *pe_dir = get_pe_dir( search_machine );
+     const char *so_dir = get_so_dir( current_machine );
+     const char *pe_build_dir = build_dir;
+     OBJECT_ATTRIBUTES attr;
+     NTSTATUS status = STATUS_DLL_NOT_FOUND;
++    WORD skip_machine = 0;
+     BOOL found_image = FALSE;
+ 
+     InitializeObjectAttributes( &attr, nt_name, 0, 0, NULL );
+@@ -1187,7 +1189,7 @@
+         /* try as a dll */
+         ptr = prepend_build_dir_path( file + pos, ".dll", pe_dir, "/dlls", pe_build_dir );
+         status = open_builtin_pe_file( ptr, &attr, module, size_ptr, image_info,
+-                                       limit_low, limit_high, load_machine, prefer_native, offset );
++                                       limit_low, limit_high, load_machine, 0, prefer_native, offset );
+         ptr = prepend_build_dir_path( file + pos, ".dll", "", "/dlls", build_dir );
+         if (status != STATUS_DLL_NOT_FOUND) goto done;
+         status = open_builtin_so_file( ptr, &attr, module, image_info,
+@@ -1197,13 +1199,19 @@
+         /* now as a program */
+         ptr = prepend_build_dir_path( file + pos, ".exe", pe_dir, "/programs", pe_build_dir );
+         status = open_builtin_pe_file( ptr, &attr, module, size_ptr, image_info,
+-                                       limit_low, limit_high, load_machine, prefer_native, offset );
++                                       limit_low, limit_high, load_machine, 0, prefer_native, offset );
+         ptr = prepend_build_dir_path( file + pos, ".exe", "", "/programs", build_dir );
+         if (status != STATUS_DLL_NOT_FOUND) goto done;
+         status = open_builtin_so_file( ptr, &attr, module, image_info,
+                                        search_machine, load_machine, prefer_native );
+         if (status != STATUS_DLL_NOT_FOUND) goto done;
+     }
++
++    /* Flat directories may contain both x86 widths. Use the requested image's
++     * architecture, not the Unix loader's, when no machine was specified. */
++    if (!load_machine && (search_machine == IMAGE_FILE_MACHINE_I386 || search_machine == IMAGE_FILE_MACHINE_AMD64) &&
++        (!pe_mapping || is_plain_pe_code( &pe_mapping->image )))
++        skip_machine = get_alt_machine( search_machine );
+ 
+     for (i = 0; dll_paths[i]; i++)
+     {
+@@ -1211,7 +1219,7 @@
+         ptr = prepend( ptr, pe_dir, strlen(pe_dir) );
+         ptr = prepend( ptr, dll_paths[i], strlen(dll_paths[i]) );
+         status = open_builtin_pe_file( ptr, &attr, module, size_ptr, image_info, limit_low, limit_high,
+-                                       load_machine, prefer_native, offset );
++                                       load_machine, 0, prefer_native, offset );
+         /* use so dir for unix lib */
+         ptr = file + pos;
+         ptr = prepend( ptr, so_dir, strlen(so_dir) );
+@@ -1222,7 +1230,7 @@
+         if (status != STATUS_DLL_NOT_FOUND) goto done;
+         ptr = prepend( file + pos, dll_paths[i], strlen(dll_paths[i]) );
+         status = open_builtin_pe_file( ptr, &attr, module, size_ptr, image_info, limit_low, limit_high,
+-                                       load_machine, prefer_native, offset );
++                                       load_machine, skip_machine, prefer_native, offset );
+         if (status == STATUS_NOT_SUPPORTED)
+         {
+             found_image = TRUE;
+@@ -1291,10 +1299,10 @@
+     case LO_NATIVE_BUILTIN:
+         return STATUS_IMAGE_ALREADY_LOADED;
+     case LO_BUILTIN:
+-        return find_builtin_dll( &pe_mapping->nt_name, &pe_mapping->exp_name, module, size, info,
++        return find_builtin_dll( &pe_mapping->nt_name, pe_mapping, module, size, info,
+                                  limit_low, limit_high, search_machine, machine, FALSE, offset );
+     default:
+-        status = find_builtin_dll( &pe_mapping->nt_name, &pe_mapping->exp_name, module, size, info,
++        status = find_builtin_dll( &pe_mapping->nt_name, pe_mapping, module, size, info,
+                                    limit_low, limit_high, search_machine, machine,
+                                    (loadorder == LO_DEFAULT), offset );
+         if (status == STATUS_DLL_NOT_FOUND || status == STATUS_NOT_SUPPORTED)
+@@ -1709,7 +1717,7 @@
+     else asprintf( &name, "%s%s/ntdll.dll", dll_dir, pe_dir );
+ 
+     if (is_arm64ec()) machine = main_image_info.Machine;
+-    status = open_builtin_pe_file( name, &attr, &module, &size, &info, 0, 0, machine, FALSE, 0 );
++    status = open_builtin_pe_file( name, &attr, &module, &size, &info, 0, 0, machine, 0, FALSE, 0 );
+     if (status == STATUS_DLL_NOT_FOUND)
+     {
+         free( name );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3666,7 +3666,8 @@
+  */
+ NTSTATUS virtual_map_builtin_module( HANDLE mapping, void **module, SIZE_T *size,
+                                      SECTION_IMAGE_INFORMATION *info, ULONG_PTR limit_low,
+-                                     ULONG_PTR limit_high, WORD machine, BOOL prefer_native, off_t offset )
++                                     ULONG_PTR limit_high, WORD machine, WORD skip_machine,
++                                     BOOL prefer_native, off_t offset )
+ {
+     mem_size_t full_size;
+     unsigned int sec_flags;
+@@ -3688,6 +3689,8 @@
+                            debugstr_us(&pe_mapping->nt_name) );
+         status = STATUS_DLL_NOT_FOUND;
+     }
++    else if (skip_machine && pe_mapping->image.machine == skip_machine && is_plain_pe_code( &pe_mapping->image ))
++        status = STATUS_NOT_SUPPORTED;
+     else if (prefer_native && (pe_mapping->image.dll_charact & IMAGE_DLLCHARACTERISTICS_PREFER_NATIVE))
+     {
+         TRACE_(module)( "%s has prefer-native flag, ignoring builtin\n",
