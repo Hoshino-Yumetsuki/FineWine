@@ -21,6 +21,6 @@ awk '/^    - \(void\) postKeyEvent:|^    - \(void\) flagsChanged:|^    - \(void\
 "$work/wine"
 /usr/bin/clang -arch arm64 -fobjc-arc -O2 -Wall -Werror -Wno-deprecated-declarations -I "$wsd" \
     "$here/command-keys.m" "$wsd/FineWineMacHost.m" -o "$work/wsd" \
-    -framework Cocoa -framework Metal -framework QuartzCore -framework Carbon \
+    -framework Cocoa -framework Metal -framework MetalFX -framework QuartzCore -framework Carbon \
     -framework AudioToolbox -framework CoreAudio -framework IOKit
 "$work/wsd"

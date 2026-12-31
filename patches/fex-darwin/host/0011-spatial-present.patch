@@ -1,0 +1,157 @@
+WSD: apply the existing MetalFX spatial policy to lower-resolution D3D planes.
+
+Both Neptune backends present to the same host. Scale there once, leaving
+GDI, per-pixel-alpha surfaces, client coordinates, and native-size frames
+alone. A failed scaler is cached by dimensions and format, not retried at
+every display tick. Keep the RGB conversion and output color space.
+
+Test: tests/winemac/run-fex-effects.sh
+
+Generated-by: LLM
+
+diff --git a/wsd/build.sh b/wsd/build.sh
+--- a/wsd/build.sh
++++ b/wsd/build.sh
+@@ -4,7 +4,7 @@
+ S=$(cd "$(dirname "$0")" && pwd)
+ mkdir -p "$S/bin"
+ clang -arch arm64 -fobjc-arc -O2 -Wall -Wno-deprecated-declarations -o "$S/bin/wsd" "$S/wsd.m" "$S/FineWineMacHost.m" \
+-  -framework Cocoa -framework Metal -framework QuartzCore -framework Carbon -framework AudioToolbox -framework CoreAudio -framework IOKit
++  -framework Cocoa -framework Metal -framework MetalFX -framework QuartzCore -framework Carbon -framework AudioToolbox -framework CoreAudio -framework IOKit
+ codesign -s - -f "$S/bin/wsd"
+ codesign -d --entitlements - "$S/bin/wsd" 2>&1 | tail -2
+ shasum -a 256 "$S/wsd.m" "$S/wsd_protocol.h" "$S/bin/wsd"
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -14,6 +14,7 @@
+ #import <Cocoa/Cocoa.h>
+ #import "FineWineMacIdentity.h"
+ #import <Metal/Metal.h>
++#import <MetalFX/MetalFX.h>
+ #import <QuartzCore/QuartzCore.h>
+ #import <Carbon/Carbon.h> /* kVK_* */
+ #import "FineWineMacKeys.h"
+@@ -45,7 +46,7 @@
+ static id<MTLRenderPipelineState> g_pipe;
+ static BOOL g_exit_on_disconnect;
+ typedef struct { double x, y; } WsdScale; /* pixels per point on each axis, see scale_at() */
+-static BOOL g_retina = YES, g_metal_hud;
++static BOOL g_retina = YES, g_metal_hud, g_metal_fx;
+ /* A Space has its own safe area. Desktop modes use every row of the
+  * display; only the work area excludes the Dock and menu bar. */
+ static FWMacFullScreenMode g_fullscreen_mode = FWMacFullScreenSpace;
+@@ -212,6 +213,12 @@
+ @property(strong) WsdView *view;
+ @property(strong) FWMacMetalLayer *layer;
+ @property BOOL keyed, rounded;
++/* Only a D3D plane can own a spatial upscaler. The source is still the
++ * guest's linear texture; a private result feeds the existing render pass. */
++@property(strong) id<MTLFXSpatialScaler> spatial;
++@property(strong) id<MTLTexture> scaled;
++@property CGSize fxInput, fxOutput;
++@property MTLPixelFormat fxFormat;
+ - (void)updateAppearance;
+ @property(strong) CADisplayLink *link;
+ /* pending (mailbox) frame */
+@@ -1442,6 +1449,58 @@
+   }
+ }
+
++/* Same size policy as DXMT 0004. Scale to physical pixels of the plane,
++ * not of the monitor or the Wine desktop. Never rescale alpha/GDI or a
++ * browser child's independent surface. Keep the content rect and input
++ * transform in guest pixels. An unsupported configuration is tried once. */
++- (CGSize)drawableForSource:(id<MTLTexture>)source {
++  CGSize input = CGSizeMake(source.width, source.height);
++  if (!g_metal_fx || !self.isOverlay || self.childId || self.sourceAlpha ||
++      self.base.keyed || self.window.alphaValue < 1.0 || self.base.popupOwner || self.base.spaceEntering ||
++      self.base.spaceExiting || self.base.transitioning || self.window.inLiveResize) {
++    if (self.spatial) { self.spatial = nil; self.scaled = nil; self.fxOutput = CGSizeZero; }
++    return input;
++  }
++  CGFloat scale = self.window.backingScaleFactor;
++  CGSize bounds = self.layer.bounds.size;
++  CGSize out = CGSizeMake(round(bounds.width * scale), round(bounds.height * scale));
++  if (CGSizeEqualToSize(input, self.fxInput) && CGSizeEqualToSize(out, self.fxOutput) &&
++      self.fxFormat == source.pixelFormat) return self.spatial ? out : input;
++  self.fxInput = input;
++  self.fxOutput = out;
++  self.fxFormat = source.pixelFormat;
++  self.spatial = nil;
++  self.scaled = nil;
++  if (out.width < 1.05 * input.width || out.height < 1.05 * input.height ||
++      out.width > 4 * input.width || out.height > 4 * input.height ||
++      out.width > 16384 || out.height > 16384 || out.width * out.height > 33554432) return input;
++  MTLFXSpatialScalerDescriptor *desc = [MTLFXSpatialScalerDescriptor new];
++  desc.inputWidth = source.width;
++  desc.inputHeight = source.height;
++  desc.outputWidth = out.width;
++  desc.outputHeight = out.height;
++  desc.colorTextureFormat = source.pixelFormat;
++  desc.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
++  desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
++  id<MTLFXSpatialScaler> fx = [desc newSpatialScalerWithDevice:g_dev];
++  if (fx && (source.usage & fx.colorTextureUsage) == fx.colorTextureUsage) {
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:desc.outputTextureFormat
++                                  width:desc.outputWidth height:desc.outputHeight mipmapped:NO];
++    td.storageMode = MTLStorageModePrivate;
++    td.usage = fx.outputTextureUsage | MTLTextureUsageShaderRead;
++    self.scaled = [g_dev newTextureWithDescriptor:td];
++    if (self.scaled) {
++      fx.inputContentWidth = source.width;
++      fx.inputContentHeight = source.height;
++      fx.outputTexture = self.scaled;
++      self.spatial = fx;
++    }
++  }
++  LOG("window %u: MetalFX spatial %.0fx%.0f -> %.0fx%.0f %s", self.windowId,
++      input.width, input.height, out.width, out.height, self.spatial ? "enabled" : "unavailable");
++  return self.spatial ? out : input;
++}
++
+ - (void)tickPlane {
+   WsdBuffer *b = self.pendingBuffer;
+   BOOL redisplay = NO;
+@@ -1456,10 +1515,10 @@
+   uint64_t tick_ns = now_ns();
+   /* A popup may submit only one image. Size its drawable BEFORE acquisition,
+    * or the first frame is filtered down to points and magnified again. */
+-  CGSize want = CGSizeMake(b.width, b.height);
++  CGSize want = [self drawableForSource:b.texture];
+   if (!CGSizeEqualToSize(self.layer.drawableSize, want)) self.layer.drawableSize = want;
+   id<CAMetalDrawable> d = [self.layer nextDrawable];
+-  if (!d || d.texture.width != b.width || d.texture.height != b.height) return; /* keep it pending */
++  if (!d || d.texture.width != want.width || d.texture.height != want.height) return; /* keep it pending */
+   uint64_t acquired_ns = now_ns();
+   self.pendingDrawables++;
+   if (redisplay) self.redisplay = NO;
+@@ -1470,9 +1529,18 @@
+   rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+   rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+   id<MTLCommandBuffer> cb = [g_queue commandBuffer];
++  id<MTLTexture> source = b.texture;
++  if (self.spatial) {
++    /* One ordered Metal queue; no CPU readback, separate queue fence, or
++     * new per-frame texture. Keep the layer framebuffer-only for the HUD. */
++    self.spatial.colorTexture = source;
++    [self.spatial encodeToCommandBuffer:cb];
++    self.spatial.colorTexture = nil;
++    source = self.scaled;
++  }
+   id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+   [enc setRenderPipelineState:g_pipe];
+-  [enc setFragmentTexture:b.texture atIndex:0];
++  [enc setFragmentTexture:source atIndex:0];
+   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+   [enc endEncoding];
+
+@@ -3082,6 +3150,8 @@
+     g_fullscreen_mode = FWMacFullScreenModeForName(getenv("FINEWINE_FULLSCREEN"));
+     g_metal_hud = getenv("FINEWINE_METAL_HUD") && atoi(getenv("FINEWINE_METAL_HUD")) != 0;
+     g_dev = MTLCreateSystemDefaultDevice();
++    const char *fx = getenv("FINEWINE_METALFX_AUTO");
++    g_metal_fx = g_dev && fx && !strcmp(fx, "1") && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev];
+     g_queue = [g_dev newCommandQueue];
+     g_audio_queue = dispatch_queue_create("wsd.audio", DISPATCH_QUEUE_SERIAL);
+     /* as urgent as the game's own sound: its turns are a few loads and stores */

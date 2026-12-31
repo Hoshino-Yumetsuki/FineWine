@@ -3,7 +3,7 @@
  * work=$(mktemp -d)
  * clang -fno-objc-arc -I runtime-extras/mac-host tests/winemac/application-identity.m -framework Cocoa -o "$work/mrc"
  * clang -fobjc-arc -I "$WSD_SRC" tests/winemac/application-identity.m "$WSD_SRC/FineWineMacHost.m" \
- *   -framework Cocoa -framework Metal -framework QuartzCore -framework Carbon -framework AudioToolbox \
+ *   -framework Cocoa -framework Metal -framework MetalFX -framework QuartzCore -framework Carbon -framework AudioToolbox \
  *   -framework CoreAudio -framework IOKit -Wno-deprecated-declarations -o "$work/arc"
  * "$work/mrc" && "$work/arc"
  */
