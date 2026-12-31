@@ -1,0 +1,563 @@
+nptunix: retire mailbox drops by serial and isolate swapchain waits.
+
+RELEASE returns the image, not proof of presentation. A skipped frame
+gets only RELEASE(shown=0); a GPU-read image may be reused before its
+PRESENTED callback. Keep both acknowledgements distinct even across
+pacing timeouts, send failures, teardown and slot reuse. Never hold the
+state lock over a driver call, a fence poll or routine statistics I/O.
+
+Keep the game's SyncInterval and both timeout budgets. Separate actual
+shown, zero-time and dropped frames, and batch vs total fence timeouts.
+Exercise the real unixlib with tests/runtime/fex-x64-wsipacing.c.
+
+Generated-by: LLM
+
+diff --git a/dlls/nptunix/npt_unix_wsi_wsd.c b/dlls/nptunix/npt_unix_wsi_wsd.c
+index 22de0bf..2b1adc3 100644
+--- a/dlls/nptunix/npt_unix_wsi_wsd.c
++++ b/dlls/nptunix/npt_unix_wsi_wsd.c
+@@ -40,11 +40,25 @@ static uint64_t (*p_next_serial)(void);
+ static void (*p_set_presented_listener)(void (*)(unsigned int, uint64_t, uint64_t));
+ static BOOL32 (*p_client_rect)(unsigned int window_id, int *x, int *y, unsigned int *w, unsigned int *h);
+
++/* Serialize attach/detach (including clearing a window's last overlay), never frame delivery.
++ * Lock order: lifecycle then g_lock. No driver calls or fence polls under g_lock. */
++static pthread_mutex_t g_lifecycle = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+-static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
+
+ #define NPT_WSI_MAX_STATES 16
+
++/* The conditions outlive the state: a waiter may still be waking when its slot is reused. */
++static struct wsi_waits {
++   pthread_cond_t release, retirement;
++} g_waits[NPT_WSI_MAX_STATES];
++
++/* A buffer can be reused after RELEASE, before PRESENTED for its previous serial. */
++struct wsi_frame {
++   uint64_t serial;
++   uint32_t buffer_id;
++   bool released, retired;
++};
++
+ /* A free state is all zeros. wsi_init claims one with its handle, and fills the rest once its buffers are attached:
+  * until then no window or buffer id of it can match. */
+ struct wsi_state {
+@@ -55,11 +69,14 @@ struct wsi_state {
+    uint32_t buffer_ids[NPT_WSI_MAX_IMAGES];
+    uint32_t released[NPT_WSI_MAX_IMAGES];   /* EV_RELEASE count not yet reported by drain */
+    uint64_t presents;
+-   uint32_t in_flight;          /* PRESENT_REGION sent, EV_PRESENTED not yet received */
+-   uint64_t latch_serial;       /* serial of the frame sent last, until wsd releases it (0: none) */
+-   /* statistics, logged every 300 presents (and the first one) */
++   uint32_t in_flight;          /* neither PRESENTED nor RELEASE(shown=0) yet */
++   struct wsi_frame *frames;
++   uint32_t count, capacity, sending;
++   bool closing;
++   struct wsi_waits *waits;
++   /* statistics, logged every 60 presents (and the first three) */
+    uint64_t stat_fence_timeouts, stat_fence_ns, stat_pace_ns, stat_last_ns, stat_interval_ns, stat_pace_timeouts, stat_no_fence;
+-   uint64_t stat_presented;     /* EV_PRESENTED received */
++   uint64_t stat_presented, stat_zero, stat_dropped, total_fence_timeouts;
+    uint64_t drains, last_log_ns;
+    uint64_t used;               /* g_uses at its init, last present or last drain: the stalest state is reclaimed */
+ };
+@@ -72,7 +89,7 @@ static struct wsi_state *state_of(uint64_t handle)
+ {
+    if (!handle) return NULL;
+    for (uint32_t i = 0; i < NPT_WSI_MAX_STATES; i++)
+-      if (g_states[i].handle == handle) return &g_states[i];
++      if (g_states[i].handle == handle && !g_states[i].closing) return &g_states[i];
+    return NULL;
+ }
+
+@@ -83,7 +100,7 @@ static struct wsi_state *state_of_buffer(uint32_t buffer_id, uint32_t *image)
+    uint32_t i = buffer_id & 0xf;
+    if (!buffer_id || i >= NPT_WSI_MAX_IMAGES) return NULL;
+    for (uint32_t k = 0; k < NPT_WSI_MAX_STATES; k++)
+-      if (g_states[k].buffer_ids[i] == buffer_id) {
++      if (g_states[k].buffer_ids[i] == buffer_id && !g_states[k].closing) {
+          if (image) *image = i;
+          return &g_states[k];
+       }
+@@ -97,6 +114,9 @@ static uint64_t now_ns(void)
+    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+ }
+
++static void on_release(unsigned int buffer_id, unsigned int shown, uint64_t serial);
++static void on_presented(unsigned int buffer_id, uint64_t serial, uint64_t presented_ns);
++
+ static bool bind_driver(void)
+ {
+    void *h;
+@@ -116,43 +136,81 @@ static bool bind_driver(void)
+       p_send = NULL;
+       return false;
+    }
++   for (uint32_t i = 0; i < NPT_WSI_MAX_STATES; i++) {
++      pthread_cond_init(&g_waits[i].release, NULL);
++      pthread_cond_init(&g_waits[i].retirement, NULL);
++   }
++   p_set_release_listener(on_release);
++   p_set_presented_listener(on_presented);
+    return true;
+ }
+
+-/* called on the display driver's event thread */
++/* Under g_lock. Keep only outstanding serials, reusing the allocation across frames. A
++ * timeout is not an acknowledgement: late events still belong to the original serial. */
++static struct wsi_frame *frame_of(struct wsi_state *s, uint32_t buffer_id, uint64_t serial)
++{
++   for (uint32_t i = 0; i < s->count; i++)
++      if (s->frames[i].serial == serial && s->frames[i].buffer_id == buffer_id) return &s->frames[i];
++   return NULL;
++}
++
++static bool track_frame(struct wsi_state *s, const struct wsd_present *p)
++{
++   if (s->count == s->capacity) {
++      uint32_t n = s->capacity ? s->capacity * 2 : 2 * NPT_WSI_MAX_IMAGES;
++      struct wsi_frame *frames;
++      if (n <= s->capacity || !(frames = realloc(s->frames, n * sizeof(*frames)))) return false;
++      s->frames = frames;
++      s->capacity = n;
++   }
++   s->frames[s->count++] = (struct wsi_frame){ .serial = p->serial, .buffer_id = p->buffer_id };
++   s->in_flight++;
++   return true;
++}
++
++static void retire_frame(struct wsi_state *s, struct wsi_frame *f)
++{
++   f->retired = true;
++   if (!--s->in_flight) pthread_cond_broadcast(&s->waits->retirement);
++}
++
++static void forget_frame(struct wsi_state *s, struct wsi_frame *f)
++{
++   *f = s->frames[--s->count];
++}
++
++/* Only RELEASE returns a buffer to the producer. An unshown mailbox replacement
++ * will never get PRESENTED; a GPU-read release still needs its presentation event. */
+ static void on_release(unsigned int buffer_id, unsigned int shown, uint64_t serial)
+ {
+    struct wsi_state *s;
++   struct wsi_frame *f;
+    uint32_t i;
+-   bool wake = false;
+-   (void)shown;
+    pthread_mutex_lock(&g_lock);
+-   for (uint32_t k = 0; k < NPT_WSI_MAX_STATES; k++) {
+-      if (g_states[k].latch_serial && serial == g_states[k].latch_serial) {
+-         g_states[k].latch_serial = 0;
+-         wake = true;
+-      }
+-   }
+-   if ((s = state_of_buffer(buffer_id, &i))) {
++   if ((s = state_of_buffer(buffer_id, &i)) && (f = frame_of(s, buffer_id, serial)) && !f->released) {
++      f->released = true;
+       s->released[i]++;
+-      wake = true;
++      if (!shown && !f->retired) {
++         s->stat_dropped++;
++         retire_frame(s, f);
++      }
++      if (f->retired) forget_frame(s, f);
++      pthread_cond_broadcast(&s->waits->release);
+    }
+-   if (wake) pthread_cond_broadcast(&g_cond);
+    pthread_mutex_unlock(&g_lock);
+ }
+
+-/* called on the display driver's event thread: one frame left the queue (shown or not) */
++/* A zero timestamp retires the drawable but is not evidence that it was shown. */
+ static void on_presented(unsigned int buffer_id, uint64_t serial, uint64_t presented_ns)
+ {
+    struct wsi_state *s;
+-   (void)serial; (void)presented_ns;
++   struct wsi_frame *f;
+    pthread_mutex_lock(&g_lock);
+-   if ((s = state_of_buffer(buffer_id, NULL))) {
+-      s->stat_presented++;
+-      if (s->in_flight) {
+-         s->in_flight--;
+-         pthread_cond_broadcast(&g_cond);
+-      }
++   if ((s = state_of_buffer(buffer_id, NULL)) && (f = frame_of(s, buffer_id, serial)) && !f->retired) {
++      if (presented_ns) s->stat_presented++;
++      else s->stat_zero++;
++      retire_frame(s, f);
++      if (f->released) forget_frame(s, f);
+    }
+    pthread_mutex_unlock(&g_lock);
+ }
+@@ -179,9 +237,10 @@ static bool window_in_use(uint32_t window_id)
+
+ static void detach_state(const struct wsi_state *s, bool empty_overlay)
+ {
++   free(s->frames);
+    for (uint32_t i = 0; i < s->num_images; i++) {
+-      if (!s->buffer_ids[i]) continue;
+       struct wsd_buffer b = { s->buffer_ids[i] };
++      if (!b.buffer_id) continue;
+       p_send(WSD_BUFFER_DETACH, &b, sizeof(b), -1);
+    }
+    if (s->window_id && empty_overlay) {
+@@ -192,19 +251,39 @@ static void detach_state(const struct wsi_state *s, bool empty_overlay)
+    }
+ }
+
++static void wake_waiters(struct wsi_state *s)
++{
++   pthread_cond_broadcast(&s->waits->release);
++   pthread_cond_broadcast(&s->waits->retirement);
++}
++
+ /* takes s out of the table and returns what it held, for detach_state once g_lock is released. Its handle names
+  * nothing from here on: a present or drain still running for it ends at its next look. Under g_lock. */
+ static struct wsi_state release_state(struct wsi_state *s, bool *in_use)
+ {
+    /* gone from the table before the detach: of two swapchains of one window destroyed at once, the last empties it */
+    struct wsi_state old = *s;
++   wake_waiters(s);
+    memset(s, 0, sizeof(*s));
+    *in_use = window_in_use(old.window_id);
+-   pthread_cond_broadcast(&g_cond);
+    return old;
+ }
+
+-NTSTATUS npt_do_wsi_init(void *args)
++/* Closing rejects any new work. Only a send already on the wire pins the slot;
++ * it must precede BUFFER_DETACH. Neither a fence nor a pacing wait pins it. */
++static void finish_destroy(struct wsi_state *s)
++{
++   struct wsi_state old;
++   bool in_use;
++   pthread_mutex_lock(&g_lifecycle);
++   pthread_mutex_lock(&g_lock);
++   old = release_state(s, &in_use);
++   pthread_mutex_unlock(&g_lock);
++   detach_state(&old, !in_use);
++   pthread_mutex_unlock(&g_lifecycle);
++}
++
++static NTSTATUS init_state(void *args)
+ {
+    struct npt_unix_wsi_init_params *p = args;
+    struct wsi_state *s = NULL, reclaimed = { 0 };   /* a reclaimed state has a handle */
+@@ -229,8 +308,8 @@ NTSTATUS npt_do_wsi_init(void *args)
+        * stuck, so the guest leaves them), and would keep their states for good. The state unused the longest is
+        * such a one, or the least missed: a live swapchain presents and drains all the time. */
+       for (uint32_t i = 0; i < NPT_WSI_MAX_STATES; i++)
+-         if (g_states[i].num_images && (!s || g_states[i].used < s->used)) s = &g_states[i];
+-      if (!s) { /* every state is still attaching its buffers in another init */
++         if (!g_states[i].closing && !g_states[i].sending && (!s || g_states[i].used < s->used)) s = &g_states[i];
++      if (!s) { /* every state is sending or closing */
+          pthread_mutex_unlock(&g_lock);
+          fprintf(stderr, "neptune unixlib wsi (wsd): no free swapchain state (%u in use)\n", NPT_WSI_MAX_STATES);
+          return STATUS_SUCCESS;
+@@ -240,11 +319,10 @@ NTSTATUS npt_do_wsi_init(void *args)
+       reclaimed = release_state(s, &in_use);
+    }
+    handle = s->handle = ++g_next_handle;
++   s->waits = &g_waits[s - g_states];
+    s->used = ++g_uses;
+    pthread_mutex_unlock(&g_lock);
+    if (reclaimed.handle) detach_state(&reclaimed, !in_use);
+-   p_set_release_listener(on_release);
+-   p_set_presented_listener(on_presented);
+
+    for (uint32_t i = 0; i < p->num_images; i++) {
+       struct wsd_buffer_attach a;
+@@ -279,6 +357,15 @@ NTSTATUS npt_do_wsi_init(void *args)
+    return STATUS_SUCCESS;
+ }
+
++NTSTATUS npt_do_wsi_init(void *args)
++{
++   NTSTATUS status;
++   pthread_mutex_lock(&g_lifecycle);
++   status = init_state(args);
++   pthread_mutex_unlock(&g_lifecycle);
++   return status;
++}
++
+ /* Pacing follows the game's vsync: a Present with a SyncInterval uses "latch", one without uses "off".
+  * "latch" sends each frame as soon as its fence signals, then waits until wsd has taken it at a display-link tick
+  * (EV_RELEASE of that frame: copied into a drawable, or replaced), bounded by 100 ms. The game is held to the display
+@@ -313,48 +400,41 @@ static void deadline_in_ms(struct timespec *deadline, long ms)
+    if (deadline->tv_nsec >= 1000000000) { deadline->tv_sec++; deadline->tv_nsec -= 1000000000; }
+ }
+
+-/* whether s is still the state of the swapchain of handle, not destroyed or reclaimed meanwhile; stamps its use */
+-static bool touch_state(struct wsi_state *s, uint64_t handle)
+-{
+-   bool ours;
+-   pthread_mutex_lock(&g_lock);
+-   if ((ours = s->handle == handle)) s->used = ++g_uses;
+-   pthread_mutex_unlock(&g_lock);
+-   return ours;
+-}
+-
+-/* Waits at most 100 ms: with latch until wsd releases the frame sent last, else until wsd has shown every frame
+- * sent. For the swapchain of handle only: once the state is destroyed or reclaimed it is another swapchain's, is left
+- * alone, and false is returned. */
+-static bool pace_wait(struct wsi_state *s, uint64_t handle, bool latch)
++/* g_lock held on entry and exit. A latch needs this exact RELEASE even if PRESENTED
++ * came first. Before/after need retirement, including unshown mailbox replacements.
++ * Only the wait expires at 100 ms, not ownership of a buffer or another serial. */
++static bool pace_wait(struct wsi_state *s, uint64_t handle, const struct wsd_present *latch)
+ {
+    struct timespec deadline;
+-   int timedout = 0;
+-   uint64_t w0;
+-   bool ours;
++   uint64_t start = now_ns();
++   bool timedout = false;
+    deadline_in_ms(&deadline, 100);
+-   pthread_mutex_lock(&g_lock);
+-   w0 = now_ns();
+-   while (s->handle == handle && (latch ? s->latch_serial : s->in_flight) && !timedout)
+-      timedout = pthread_cond_timedwait(&g_cond, &g_lock, &deadline) == ETIMEDOUT;
+-   if ((ours = s->handle == handle)) {
+-      if (timedout) s->stat_pace_timeouts++;
+-      s->stat_pace_ns += now_ns() - w0;
+-      if (latch) s->latch_serial = 0;
+-      else s->in_flight = 0;
++   for (;;) {
++      if (s->handle != handle || s->closing) return false;
++      if (latch) {
++         struct wsi_frame *f = frame_of(s, latch->buffer_id, latch->serial);
++         if (!f || f->released) break;
++      } else if (!s->in_flight) break;
++      if (timedout) {
++         s->stat_pace_timeouts++;
++         break;
++      }
++      timedout = pthread_cond_timedwait(latch ? &s->waits->release : &s->waits->retirement,
++                                         &g_lock, &deadline) == ETIMEDOUT;
+    }
+-   pthread_mutex_unlock(&g_lock);
+-   return ours;
++   s->stat_pace_ns += now_ns() - start;
++   return true;
+ }
+
+ NTSTATUS npt_do_wsi_present(void *args)
+ {
+    struct npt_unix_wsi_present_params *p = args;
+-   struct wsd_present pr;
+-   struct wsi_state *s;
+-   uint64_t t0 = now_ns();
+-   int mode;
+-   bool fence_timeout = false;
++   struct wsd_present_region r = { 0 };
++   struct wsi_state *s, report;
++   uint64_t t0 = now_ns(), fence_ns;
++   int mode, x = 0, y = 0;
++   unsigned int w, h;
++   bool sent, log_stats, fence_timeout = false;
+
+    p->result = -1;
+    p->wait_fence_consumed = 0;
+@@ -380,75 +460,105 @@ NTSTATUS npt_do_wsi_present(void *args)
+       close(p->wait_fence_fd);
+       p->wait_fence_consumed = 1;
+    }
+-   if (!touch_state(s, p->wsi)) return STATUS_SUCCESS;   /* destroyed or reclaimed during the fence wait */
++   fence_ns = now_ns() - t0;
++   pthread_mutex_lock(&g_lock);
++   if (s->handle != p->wsi || s->closing) goto done;
++   s->used = ++g_uses;
+    if (fence_timeout) {
+-      s->stat_fence_timeouts++;
++      s->total_fence_timeouts++;
+       fprintf(stderr, "neptune unixlib wsi (wsd): fence of present %llu not signaled after 1 s (image %u)\n",
+               (unsigned long long)s->presents + 1, p->image_index);
+    }
+-   if (!p->wait_fence_consumed) s->stat_no_fence++;
+-   s->stat_fence_ns += now_ns() - t0;
+    if (p->image_index >= s->num_images || !s->buffer_ids[p->image_index]) {
+       fprintf(stderr, "neptune unixlib wsi (wsd): present of image %u ignored (%u images)\n",
+               p->image_index, s->num_images);
+-      return STATUS_SUCCESS;
++      goto done;
+    }
+
+    mode = pacing_mode(p);
+-   if (mode == 1) pace_wait(s, p->wsi, false);
++   if (mode == 1 && !pace_wait(s, p->wsi, NULL)) goto done;
++   r.present.window_id = s->window_id;
++   r.present.buffer_id = s->buffer_ids[p->image_index];
++   r.width = w = s->width;
++   r.height = h = s->height;
++   pthread_mutex_unlock(&g_lock);
+
+-   /* the swapchain covers the client area of the window (Wine draws the frame): present into an overlay plane */
+-   {
+-      struct wsd_present_region r;
+-      int x = 0, y = 0; unsigned int w = s->width, h = s->height;
+-      if (!p_client_rect(s->window_id, &x, &y, &w, &h)) { x = y = 0; w = s->width; h = s->height; }
+-      memset(&r, 0, sizeof(r));
+-      r.present.window_id = s->window_id;
+-      r.present.buffer_id = s->buffer_ids[p->image_index];
+-      r.present.serial = p_next_serial();
+-      r.present.client_time_ns = now_ns();
+-      r.x = x; r.y = y; r.width = w; r.height = h;
+-      pr = r.present;
+-      pthread_mutex_lock(&g_lock);
+-      if (s->handle != p->wsi) { pthread_mutex_unlock(&g_lock); return STATUS_SUCCESS; } /* destroyed meanwhile */
+-      s->in_flight++;
+-      if (mode == 3) s->latch_serial = r.present.serial;
++   /* Query the display driver without the state lock. Validate the generation again
++    * before publishing the serial: a callback may run even before send returns. */
++   if (p_client_rect(r.present.window_id, &x, &y, &w, &h)) {
++      r.x = x;
++      r.y = y;
++      r.width = w;
++      r.height = h;
++   }
++   r.present.serial = p_next_serial();
++   pthread_mutex_lock(&g_lock);
++   if (s->handle != p->wsi || s->closing || !track_frame(s, &r.present)) goto done;
++   s->sending++;
++   pthread_mutex_unlock(&g_lock);
++   r.present.client_time_ns = now_ns();
++   sent = p_send(WSD_PRESENT_REGION, &r, sizeof(r), -1);
++   pthread_mutex_lock(&g_lock);
++   s->sending--;
++   if (s->closing) {
++      bool last = !s->sending;
+       pthread_mutex_unlock(&g_lock);
+-      if (!p_send(WSD_PRESENT_REGION, &r, sizeof(r), -1)) {
+-         pthread_mutex_lock(&g_lock);
+-         s->latch_serial = 0;
+-         pthread_mutex_unlock(&g_lock);
+-         return STATUS_SUCCESS;
++      if (last) finish_destroy(s);
++      return STATUS_SUCCESS;
++   }
++   if (!sent) {
++      struct wsi_frame *f = frame_of(s, r.present.buffer_id, r.present.serial);
++      if (f) {
++         if (!f->retired) retire_frame(s, f);
++         forget_frame(s, f);
+       }
++      goto done;
+    }
+-   /* as above, during the pacing wait or the send */
+-   if (!(mode >= 2 ? pace_wait(s, p->wsi, mode == 3) : touch_state(s, p->wsi))) return STATUS_SUCCESS;
++   if (mode >= 2 && !pace_wait(s, p->wsi, mode == 3 ? &r.present : NULL)) goto done;
+
++   s->used = ++g_uses;
+    s->presents++;
+-   if (s->stat_last_ns) s->stat_interval_ns += pr.client_time_ns - s->stat_last_ns;
+-   s->stat_last_ns = pr.client_time_ns;
+-   if (s->presents <= 3 || s->presents % 60 == 0) {
++   if (fence_timeout) s->stat_fence_timeouts++;
++   if (!p->wait_fence_consumed) s->stat_no_fence++;
++   s->stat_fence_ns += fence_ns;
++   if (r.present.client_time_ns > s->stat_last_ns) {
++      if (s->stat_last_ns) s->stat_interval_ns += r.present.client_time_ns - s->stat_last_ns;
++      s->stat_last_ns = r.present.client_time_ns;
++   }
++   log_stats = s->presents <= 3 || s->presents % 60 == 0;
++   if (log_stats) {
++      report = *s;
++      s->stat_interval_ns = s->stat_fence_ns = s->stat_pace_ns = 0;
++      s->stat_pace_timeouts = s->stat_no_fence = s->stat_fence_timeouts = 0;
++   }
++   p->result = 0;
++   pthread_mutex_unlock(&g_lock);
++   if (log_stats) {
++      const struct wsi_state *s = &report;
+       uint64_t n = s->presents <= 3 ? 1 : (s->presents == 60 ? 57 : 60);
+       fprintf(stderr, "neptune unixlib wsi (wsd): %llu presents (%llu shown events), last %llu: interval avg %.3f ms, "
+               "fence wait avg %.3f ms, pacing wait avg %.3f ms, pacing timeouts %llu, presents without fence %llu, fence timeouts %llu"
+-              ", window %u\n",
++              ", in flight %u, %llu dropped, %llu zero-time events, total fence timeouts %llu, window %u\n",
+               (unsigned long long)s->presents, (unsigned long long)s->stat_presented, (unsigned long long)n,
+               s->stat_interval_ns / (double)n / 1e6, s->stat_fence_ns / (double)n / 1e6,
+               s->stat_pace_ns / (double)n / 1e6, (unsigned long long)s->stat_pace_timeouts,
+-              (unsigned long long)s->stat_no_fence, (unsigned long long)s->stat_fence_timeouts, s->window_id);
+-      s->stat_interval_ns = s->stat_fence_ns = s->stat_pace_ns = 0;
+-      s->stat_pace_timeouts = s->stat_no_fence = 0;
++              (unsigned long long)s->stat_no_fence, (unsigned long long)s->stat_fence_timeouts, s->in_flight,
++              (unsigned long long)s->stat_dropped, (unsigned long long)s->stat_zero,
++              (unsigned long long)s->total_fence_timeouts, s->window_id);
+    }
+-   p->result = 0;
++   return STATUS_SUCCESS;
++
++done:
++   pthread_mutex_unlock(&g_lock);
+    return STATUS_SUCCESS;
+ }
+
+ NTSTATUS npt_do_wsi_drain(void *args)
+ {
+    struct npt_unix_wsi_drain_params *p = args;
+-   struct wsi_state *s;
++   struct wsi_state *s, report;
+    struct timespec deadline;
+-   bool any = false, timedout = false;
++   bool any = false, timedout = false, log_stats;
+
+    for (uint32_t i = 0; i < NPT_WSI_MAX_IMAGES; i++) p->released_count[i] = 0;
+    p->result = -1;
+@@ -463,7 +573,7 @@ NTSTATUS npt_do_wsi_drain(void *args)
+       if (!(s = state_of(p->wsi))) { pthread_mutex_unlock(&g_lock); return STATUS_SUCCESS; }
+       for (uint32_t i = 0; i < s->num_images; i++) if (s->released[i]) any = true;
+       if (any || !p->timeout_ms || timedout) break;
+-      timedout = pthread_cond_timedwait(&g_cond, &g_lock, &deadline) == ETIMEDOUT;
++      timedout = pthread_cond_timedwait(&s->waits->release, &g_lock, &deadline) == ETIMEDOUT;
+    }
+    s->used = ++g_uses;
+    for (uint32_t i = 0; i < s->num_images; i++) {
+@@ -471,14 +581,19 @@ NTSTATUS npt_do_wsi_drain(void *args)
+       s->released[i] = 0;
+    }
+    s->drains++;
+-   if (now_ns() - s->last_log_ns > 10000000000ull) {
+-      /* once every 10 s: shows whether the swapchain still presents at all */
++   log_stats = now_ns() - s->last_log_ns > 10000000000ull;
++   if (log_stats) {
+       s->last_log_ns = now_ns();
+-      fprintf(stderr, "neptune unixlib wsi (wsd): alive: %llu presents, %llu shown events, %llu drains, in flight %u, window %u\n",
+-              (unsigned long long)s->presents, (unsigned long long)s->stat_presented,
+-              (unsigned long long)s->drains, s->in_flight, s->window_id);
++      report = *s;
+    }
+    pthread_mutex_unlock(&g_lock);
++   if (log_stats) {
++      fprintf(stderr, "neptune unixlib wsi (wsd): alive: %llu presents, %llu shown events, %llu drains, in flight %u, "
++              "%llu dropped, %llu zero-time events, window %u\n",
++              (unsigned long long)report.presents, (unsigned long long)report.stat_presented,
++              (unsigned long long)report.drains, report.in_flight, (unsigned long long)report.stat_dropped,
++              (unsigned long long)report.stat_zero, report.window_id);
++   }
+    p->result = 0;
+    return STATUS_SUCCESS;
+ }
+@@ -486,13 +601,15 @@ NTSTATUS npt_do_wsi_drain(void *args)
+ NTSTATUS npt_do_wsi_destroy(void *args)
+ {
+    const struct npt_unix_wsi_destroy_params *p = args;
+-   struct wsi_state *s, old;
+-   bool in_use;
++   struct wsi_state *s;
+    pthread_mutex_lock(&g_lock);
+    s = p ? state_of(p->wsi) : NULL;
+-   if (!s) { pthread_mutex_unlock(&g_lock); return STATUS_SUCCESS; }
+-   old = release_state(s, &in_use);
++   if (s) {
++      s->closing = true;
++      wake_waiters(s);
++      if (s->sending) s = NULL;  /* last sender owns the detach */
++   }
+    pthread_mutex_unlock(&g_lock);
+-   detach_state(&old, !in_use);
++   if (s) finish_destroy(s);
+    return STATUS_SUCCESS;
+ }

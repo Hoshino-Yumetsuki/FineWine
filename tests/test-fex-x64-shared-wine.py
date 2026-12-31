@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,6 +18,35 @@ profile = MODULE['profile']
 
 
 class WineSources(unittest.TestCase):
+    def test_neptune_wsi_pacing(self):
+        # Exercise the patched unixlib itself, not a model of the event protocol.
+        bridge = MODULE['BRIDGE']
+        pin = bridge['VOILE']
+        repo = bridge['PREP']['ROOT'] / pin.path
+        if not (repo / '.git').exists():
+            self.skipTest('requires the pinned offline Voile Wine source')
+        git = bridge['git']
+        with tempfile.TemporaryDirectory(prefix='pacing-') as tmp:
+            work = Path(tmp)
+            git(work, 'init', '-q', '--template=')
+            git(repo, 'archive', '--format=tar', f'--output={work}/wsi.tar', pin.commit, 'dlls/nptunix')
+            subprocess.run(['tar', '-xf', 'wsi.tar'], cwd=work, check=True)
+            for name in bridge['PATCHES']:
+                git(work, 'apply', '--whitespace=error', '--include=dlls/nptunix/*', MODULE['DARWIN'] / name)
+            subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', '-pthread', '-Idlls/nptunix',
+                            ROOT / 'tests/runtime/fex-x64-wsipacing.c', '-o', 'wsipacing'], cwd=work, check=True)
+            for mode in ('default', 'latch', 'off', 'before', 'after', 'isolation'):
+                with self.subTest(mode=mode):
+                    run = subprocess.run(['./wsipacing', mode], cwd=work, capture_output=True, text=True, timeout=20)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    if mode == 'default':
+                        self.assertIn('in flight 0, 512 dropped, 0 zero-time events', run.stderr)
+                        self.assertIn('fence timeouts 1, in flight 1', run.stderr)
+                        self.assertIn('fence timeouts 0, in flight 1, 1 dropped, 0 zero-time events, total fence timeouts 1', run.stderr)
+                    if mode == 'after':
+                        self.assertIn('2 presents (0 shown events)', run.stderr)
+                        self.assertIn('1 dropped, 1 zero-time events', run.stderr)
+
     def test_uses_native_lock_and_order(self):
         with patch.dict(os.environ, WINE_COMMIT='f' * 40, FINEWINE_LOCK_FILE='/dev/null'):
             commit, chosen = profile()
