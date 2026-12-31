@@ -270,7 +270,8 @@ final class AppModel: ObservableObject {
     /// The Mac's current look: light or dark, and the accent colour.
     var currentAppearance: MacAppearance {
         // The sharpest attached display decides: a window dragged onto it should not look soft.
-        MacAppearance.resolve(NSApp.effectiveAppearance, displayScale: NSScreen.screens.map(\.backingScaleFactor).max() ?? 2)
+        let scale = Double(NSScreen.screens.map(\.backingScaleFactor).max() ?? 2)
+        return MacAppearance.resolve(NSApp.effectiveAppearance, displayScale: scale)
     }
 
     // MARK: State

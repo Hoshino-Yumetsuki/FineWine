@@ -674,8 +674,8 @@ extension WineRuntime {
     }
 }
 
-/// `hello` answers by runner executable (path, size and modification date): asked once, and a
-/// failure asked again after `retryAfter` seconds.
+/// Cache `hello` until the runner executable or its FEX build receipt changes.
+/// Failures are also retried after `retryAfter` seconds.
 public final class RunnerHelloCache: @unchecked Sendable {
     public static let shared = RunnerHelloCache()
     public var retryAfter: TimeInterval = 10
@@ -683,7 +683,7 @@ public final class RunnerHelloCache: @unchecked Sendable {
     public struct HelloError: Error, Sendable { public var description: String }
 
     private let lock = NSLock()
-    private var answers: [String: (answer: Result<RunnerHello, HelloError>, at: Date)] = [:]
+    private var answers: [String: (receipt: String?, answer: Result<RunnerHello, HelloError>, at: Date)] = [:]
 
     public init() {}
 
@@ -694,10 +694,21 @@ public final class RunnerHelloCache: @unchecked Sendable {
         return "\(executable.path)\u{0}\(size)\u{0}\(date)"
     }
 
+    // FEX can update WSD, Wine or the Swift plan without replacing runner.py. Check only
+    // the receipt's identity and change time; the runner verifies the components on hello.
+    private func receiptVersion(for client: RunnerClient) -> String? {
+        guard client.runtimeID == RuntimeStore.fexRunnerID else { return nil }
+        let receipt = client.executable.deletingLastPathComponent().appendingPathComponent("backend.json")
+        var info = stat()
+        guard lstat(receipt.path, &info) == 0 else { return nil }
+        return "\(info.st_ino):\(info.st_ctimespec.tv_sec):\(info.st_ctimespec.tv_nsec)"
+    }
+
     public func hello(_ client: RunnerClient) -> Result<RunnerHello, HelloError>? {
         let key = key(for: client.executable)
+        let receipt = receiptVersion(for: client)
         lock.lock()
-        if let known = answers[key] {
+        if let known = answers[key], known.receipt == receipt {
             if case .success = known.answer { lock.unlock(); return known.answer }
             if Date().timeIntervalSince(known.at) < retryAfter { lock.unlock(); return known.answer }
         }
@@ -706,7 +717,7 @@ public final class RunnerHelloCache: @unchecked Sendable {
         do { answer = .success(try client.hello()) }
         catch { answer = .failure(HelloError(description: String(describing: error))) }
         lock.lock()
-        answers[key] = (answer, Date())
+        answers[key] = (receipt, answer, Date())
         lock.unlock()
         return answer
     }

@@ -604,6 +604,7 @@
 "runner.fex.tune_compile_desc" = "Let DXMT compile Metal shaders in parallel on this Mac.";
 "runner.fex.shader_overlay_desc" = "Show shader compilation activity reported by DXMT in the FEX window. Changes apply immediately.";
 "runner.fex.mac_icons_desc" = "When a program provides an icon, show it on a rounded tile in the Dock.";
+"runner.fex.mac_progress_desc" = "Show progress in a Mac panel when Wine updates its configuration or performs file operations.";
 "runner.pill" = "Runner";
 "runner.target_label" = "Virtual machine";
 "runner.target_none" = "Choose…";

@@ -1547,6 +1547,7 @@
 "runner.fex.tune_compile_desc" = "この Mac で DXMT が Metal シェーダーを並列にコンパイルできるようにします。";
 "runner.fex.shader_overlay_desc" = "DXMT が報告するシェーダーのコンパイル状況を FEX ウインドウに表示します。変更はすぐに反映されます。";
 "runner.fex.mac_icons_desc" = "プログラムにアイコンがある場合は、Dock で角の丸い正方形の上に表示します。";
+"runner.fex.mac_progress_desc" = "Wine の設定更新やファイル操作の進行状況を Mac のパネルに表示します。";
 "runner.pill" = "ランナー";
 "runner.programs_add" = "追加";
 "runner.programs_button" = "仮想マシンからアプリを追加…";

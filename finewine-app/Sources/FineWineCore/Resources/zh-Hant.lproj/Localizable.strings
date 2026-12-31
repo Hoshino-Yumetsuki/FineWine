@@ -1563,6 +1563,7 @@
 "runner.fex.tune_compile_desc" = "允許 DXMT 在這台 Mac 上平行編譯 Metal 著色器。";
 "runner.fex.shader_overlay_desc" = "在 FEX 視窗中顯示 DXMT 回報的著色器編譯活動。變更會立即生效。";
 "runner.fex.mac_icons_desc" = "如果程式提供圖像，便在 Dock 中以圓角方形顯示該圖像。";
+"runner.fex.mac_progress_desc" = "Wine 更新設定或執行檔案操作時，在 Mac 面板中顯示進度。";
 "runner.pill" = "執行器";
 "runner.programs_add" = "加入";
 "runner.programs_button" = "從虛擬機器加入程式…";

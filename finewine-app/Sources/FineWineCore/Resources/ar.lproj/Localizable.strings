@@ -1548,6 +1548,7 @@
 "runner.fex.tune_compile_desc" = "اسمح لـ DXMT بتجميع مظللات Metal بالتوازي على جهاز Mac هذا.";
 "runner.fex.shader_overlay_desc" = "اعرض نشاط تجميع المظللات الذي يبلّغ عنه DXMT في نافذة FEX. تسري التغييرات فورًا.";
 "runner.fex.mac_icons_desc" = "إذا وفّر البرنامج أيقونة، فاعرضها في Dock على مربع بزوايا مستديرة.";
+"runner.fex.mac_progress_desc" = "اعرض التقدم في لوحة Mac عند تحديث إعدادات Wine أو إجراء عمليات على الملفات.";
 "runner.pill" = "مشغّل";
 "runner.programs_add" = "إضافة";
 "runner.programs_button" = "إضافة برامج من الآلة الافتراضية…";

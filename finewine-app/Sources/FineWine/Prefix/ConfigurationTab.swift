@@ -97,7 +97,16 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
             guard runner.usesFEX else { return nil }
             return keys.filter { $0.hasPrefix("config.health_") } + ["config.debug_card", "config.debug_footnote", "config.debug_logging_title"]
         case .appearance:
-            return runner.showsMacIcons ? ["config.mac_icons_title", "runner.fex.mac_icons_desc"] : nil
+            var visible: [String] = []
+            if runner.showsMacIcons { visible += ["config.mac_icons_title", "runner.fex.mac_icons_desc"] }
+            if runner.showsNativeTroubleshooting { visible.append("config.native_troubleshooting_title") }
+            if runner.showsMacSystemFont { visible += ["config.mac_font_title", "config.mac_font_desc"] }
+            if runner.showsMacProgress { visible += ["config.mac_progress_title", "runner.fex.mac_progress_desc"] }
+            if runner.showsMacMenus {
+                visible += ["config.mac_menus_title", "config.mac_menus_desc",
+                            "config.mac_menu_bar_title", "config.mac_menu_bar_desc"]
+            }
+            return visible.isEmpty ? nil : visible
         case .folders, .input: return nil
         }
     }
@@ -214,7 +223,12 @@ struct ConfigurationTab: View {
                 }
             }
         }
-        .task(id: selectedRuntime) { await presentation.load(selectedRuntime) }
+        .task(id: runtimeID) {
+            // A refresh can replace the FEX receipt without changing the runtime manifest.
+            for await runtimes in model.$runtimes.values {
+                await presentation.load(runtimes.first { $0.id == runtimeID })
+            }
+        }
         // A new hello can change which settings match an existing search.
         .onChange(of: categories, initial: true) {
             if !categories.contains(category), let first = categories.first { category = first }
@@ -695,6 +709,32 @@ struct ConfigurationTab: View {
         }
     }
 
+    private var macSystemFontToggle: some View {
+        Toggle(isOn: $draft.macSystemFont) {
+            Text(l10n.tr("config.mac_font_title"))
+            Text(l10n.tr("config.mac_font_desc"))
+        }
+    }
+
+    private var macProgressToggle: some View {
+        Toggle(isOn: $draft.macProgressPanels) {
+            Text(l10n.tr("config.mac_progress_title"))
+            Text(l10n.tr(fex ? "runner.fex.mac_progress_desc" : "config.mac_progress_desc"))
+        }
+    }
+
+    @ViewBuilder private var macMenuToggles: some View {
+        Toggle(isOn: $draft.macMenus) {
+            Text(l10n.tr("config.mac_menus_title"))
+            Text(l10n.tr("config.mac_menus_desc"))
+        }
+        Toggle(isOn: $draft.macMenuBar) {
+            Text(l10n.tr("config.mac_menu_bar_title"))
+            Text(l10n.tr("config.mac_menu_bar_desc"))
+        }
+        .disabled(!draft.macMenus)
+    }
+
     private func settings(category: ConfigCategory, problems: [String]) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             applyBar(problems: problems)
@@ -761,9 +801,20 @@ struct ConfigurationTab: View {
             }
             }
 
-            if category == .appearance && fex && runner.showsMacIcons {
+            if category == .appearance && fex && (runner.showsMacIcons || runner.showsNativeTroubleshooting) {
                 Card(title: l10n.tr("config.appearance_card"), symbol: "paintbrush") {
-                    macIconStyleToggle
+                    if runner.showsMacIcons { macIconStyleToggle }
+                    if runner.showsNativeTroubleshooting {
+                        if runner.showsMacIcons { Divider() }
+                        DisclosureGroup(l10n.tr("config.native_troubleshooting_title")) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                if runner.showsMacSystemFont { macSystemFontToggle }
+                                if runner.showsMacProgress { macProgressToggle }
+                                if runner.showsMacMenus { macMenuToggles }
+                            }
+                            .padding(.top, 6)
+                        }
+                    }
                 }
             }
 
@@ -783,11 +834,7 @@ struct ConfigurationTab: View {
                             Text(l10n.tr("config.mac_appearance_title"))
                             Text(l10n.tr("config.mac_appearance_desc"))
                         }
-                        Toggle(isOn: $draft.macSystemFont) {
-                            Text(l10n.tr("config.mac_font_title"))
-                            Text(l10n.tr("config.mac_font_desc"))
-                        }
-                        .disabled(lacks(.macSystemFont))
+                        macSystemFontToggle.disabled(lacks(.macSystemFont))
                         Toggle(isOn: $draft.macFileDialogs) {
                             Text(l10n.tr("config.mac_file_dialogs_title"))
                             Text(l10n.tr("config.mac_file_dialogs_desc"))
@@ -798,21 +845,8 @@ struct ConfigurationTab: View {
                             Text(l10n.tr("config.mac_message_boxes_desc"))
                         }
                         .disabled(lacks(.macMessageBoxes))
-                        Toggle(isOn: $draft.macProgressPanels) {
-                            Text(l10n.tr("config.mac_progress_title"))
-                            Text(l10n.tr("config.mac_progress_desc"))
-                        }
-                        .disabled(lacks(.macProgress))
-                        Toggle(isOn: $draft.macMenus) {
-                            Text(l10n.tr("config.mac_menus_title"))
-                            Text(l10n.tr("config.mac_menus_desc"))
-                        }
-                        .disabled(lacks(.macMenus))
-                        Toggle(isOn: $draft.macMenuBar) {
-                            Text(l10n.tr("config.mac_menu_bar_title"))
-                            Text(l10n.tr("config.mac_menu_bar_desc"))
-                        }
-                        .disabled(lacks(.macMenus) || !draft.macMenus)
+                        macProgressToggle.disabled(lacks(.macProgress))
+                        macMenuToggles.disabled(lacks(.macMenus))
                         Toggle(isOn: $draft.macColorFontPanels) {
                             Text(l10n.tr("config.mac_pickers_title"))
                             Text(l10n.tr("config.mac_pickers_desc"))
