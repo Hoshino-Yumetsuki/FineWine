@@ -305,6 +305,29 @@ final class LogDiagnosticsTests: XCTestCase {
         XCTAssertFalse(md.contains("alice"))
     }
 
+    func testProtectedLaunchFailureIsReportedOnceEvenWhenSteamExitsNormally() {
+        let sandbox = Sandbox()
+        let dir = sandbox.paths.prefixes.appendingPathComponent("Game-1234")
+        let prefix = Prefix(metadata: PrefixMetadata(name: "Game", runtimeID: "r"), directory: dir)
+        let steam = sandbox.paths.logs.appendingPathComponent("Game-1234/2026-12-20 15.00.00 Steam.log")
+        sandbox.write("FineWine: the program exited with status 0\n", to: steam)
+        let log = dir.appendingPathComponent("drive_c/users/alice/AppData/Roaming/EasyAntiCheat/game/anticheatlauncher.log")
+        let collector = LogCollector(paths: sandbox.paths, userName: "alice", diagnosticReports: nil)
+        let start = "[Windows] [EAC Bootstrapper] [Info] Starting Wine module mapping."
+        let failure = "[Windows] [EAC Bootstrapper] [Info] Launcher finished with: 206, 'Failed to load the anti-cheat module.'."
+        sandbox.write(start + "\r\n[Other] Launcher finished with: 206, 'Failed to load the anti-cheat module.'.", to: log)
+        XCTAssertTrue(collector.recentDiagnosticFindings(for: prefix).isEmpty)
+
+        sandbox.write(failure, to: log)
+        XCTAssertEqual(collector.recentDiagnosticFindings(for: prefix).map(\.category), [.antiCheat])
+        sandbox.write([start, "[Windows] [EAC Bootstrapper] [Err!] Failed to map the anti-cheat module.", failure]
+            .joined(separator: "\r\n"), to: log)
+        let findings = collector.recentDiagnosticFindings(for: prefix)
+        XCTAssertEqual(findings.map(\.severity), [.error])
+        XCTAssertEqual(findings.first?.category, .antiCheat)
+        XCTAssertTrue(findings.first?.source.hasSuffix("/anticheatlauncher.log") == true)
+    }
+
     func testUnclassifiedRuleCapturesUnknownWineErrorsAndSilentGameLogs() {
         let sandbox = Sandbox()
         let dir = sandbox.paths.prefixes.appendingPathComponent("Game-8888")
