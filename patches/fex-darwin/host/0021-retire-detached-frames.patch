@@ -1,0 +1,113 @@
+wsd: release detached retry images and arm the pointer stall timer on first display
+
+Retain frame geometry independently of Metal storage. Detach by buffer
+identity, not by a slot shared with another client. A silent retry can be
+the first visible frame but must not emit a second presentation report.
+
+Test: tests/winemac/run-fex-region-release.sh
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -233,6 +233,7 @@
+ /* Keep the original geometry for input. After EV_RELEASE only the
+  * plane's private image, never the producer's pixels, can be shown again. */
+ @property(strong) WsdBuffer *lastBuffer;
++@property CGSize framePixels;
+ @property(strong) id<MTLTexture> redisplayTexture;
+ @property uint64_t frameGeneration;
+ @property BOOL redisplay;
+@@ -1196,9 +1197,9 @@
+  * of an older size. */
+ - (WsdScale)pointerScale {
+   WsdScale s = [self clientScale];
+-  WsdBuffer *b = self.lastBuffer;
++  CGSize b = self.framePixels;
+   NSSize v = self.view.bounds.size;
+-  if (!b || self.overlay || self.childPlanes.count || self.overlayGone || v.width < 1 || v.height < 1) return s;
++  if (!b.width || !b.height || self.overlay || self.childPlanes.count || self.overlayGone || v.width < 1 || v.height < 1) return s;
+   if (fabs(b.width - v.width * s.x) < 1 && fabs(b.height - v.height * s.y) < 1) return s;
+   return (WsdScale){b.width / v.width, b.height / v.height};
+ }
+@@ -1579,6 +1580,21 @@
+   return self.spatial ? out : input;
+ }
+
++/* DETACH invalidates the retry, not the frame geometry. Metal commands
++ * that are still in flight retain their own resources. Buffer identifiers
++ * are local to the producer, including for another client's child planes. */
++- (void)retireBuffer:(WsdBuffer *)buffer {
++  if (self.lastBuffer != buffer) return;
++  self.redisplay = NO;
++  self.lastBuffer = nil;
++  self.redisplayTexture = nil;
++  if (self.spatial) {
++    self.spatial = nil;
++    self.scaled = nil;
++    self.fxOutput = CGSizeZero;
++  }
++}
++
+ - (void)tickPlane {
+   WsdBuffer *b = self.pendingBuffer;
+   BOOL redisplay = NO;
+@@ -1611,6 +1627,7 @@
+   if (!redisplay) {
+     self.pendingBuffer = nil;
+     self.lastBuffer = b;
++    self.framePixels = CGSizeMake(b.width, b.height);
+     self.redisplayTries = 0;
+     self.overlayGone = NO;
+     self.frameGeneration++;
+@@ -1669,8 +1686,11 @@
+       WsdWindow *sw = weakSelf;
+       if (sw.pendingDrawables) sw.pendingDrawables--;
+       if (e2.presented_ns) sw.nPresented++; else sw.nZero++;
++      /* A retry can be the first frame that reaches the display. Arm the
++       * stall clock then, but never count repeated pixels as fresh input. */
++      WsdWindow *root = sw.isOverlay ? sw.base : sw;
++      if (e2.presented_ns && (!redisplay || !root.shownNs)) [root frameShownAt:now_ns()];
+       if (e2.presented_ns && !redisplay) {
+-        [sw.isOverlay ? sw.base : sw frameShownAt:now_ns()];
+         if (sw.statLastNs && e2.presented_ns > sw.statLastNs) {
+           uint64_t d = e2.presented_ns - sw.statLastNs;
+           if (d > 50000000) { /* a hitch: wall-clock time, to match against profiles of the game */
+@@ -1731,6 +1751,8 @@
+     dispatch_async(dispatch_get_main_queue(), ^{
+       WsdWindow *sw = weakSelf;
+       sw.pendingCommands--;
++      /* A pending mailbox entry can have been detached before encoding. */
++      if (b.detached) [sw retireBuffer:b];
+       if (!redisplay) {
+         struct wsd_ev_release r = {b.bufferId, 1, serial};
+         [producer send:WSD_EV_RELEASE payload:&r len:sizeof(r) extra:nil];
+@@ -2597,8 +2619,17 @@
+   }
+   case WSD_BUFFER_DETACH: {
+     NEED(wsd_buffer);
+-    ((WsdBuffer *)self.buffers[@(m->buffer_id)]).detached = YES;
++    WsdBuffer *b = self.buffers[@(m->buffer_id)];
++    if (!b) break;
++    b.detached = YES;
+     [self.buffers removeObjectForKey:@(m->buffer_id)];
++    /* Only on detach, never in the presentation or pointer hot path. */
++    for (WsdClient *host in g_clients)
++      for (WsdWindow *w in host.windows.allValues) {
++        [w retireBuffer:b];
++        [w.overlay retireBuffer:b];
++        for (WsdWindow *plane in w.childPlanes) [plane retireBuffer:b];
++      }
+     break;
+   }
+   case WSD_PRESENT: {
+@@ -2707,7 +2738,7 @@
+       WsdScale ps = [best pointerScale];
+       LOG("debug input kind %u a %u b %u -> window %u: view %.0fx%.0f pt, frame shown %ux%u px, pointer scale %.4f x %.4f",
+           m->kind, m->a, m->b, best.windowId, best.view.bounds.size.width, best.view.bounds.size.height,
+-          best.lastBuffer.width, best.lastBuffer.height, ps.x, ps.y);
++          (unsigned)best.framePixels.width, (unsigned)best.framePixels.height, ps.x, ps.y);
+     } else {
+       LOG("debug input kind %u a %u b %u -> window %u", m->kind, m->a, m->b, best.windowId);
+     }

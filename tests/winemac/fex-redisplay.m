@@ -120,6 +120,7 @@ int main(void)
         d.alphaValue = d.backingScaleFactor = 1;
         Producer *c = [Producer new];
         c.fd = -1;
+        g_clients = [NSMutableSet setWithObject:c];
         WsdBuffer *b = [WsdBuffer new];
         b.bufferId = 1; b.width = b.height = 64; b.texture = image(64, MTLTextureUsageShaderRead);
         c.buffers = [@{@1:b} mutableCopy];
@@ -148,10 +149,19 @@ int main(void)
         [w tick:nil]; [d finish:1];
         CHECK(d.pixel == 0xff112233 && w.nPresented == 1 && c.releases == 1 && c.reports == 1);
 
+        /* The sole visible frame was a retry. It must start the input stall
+         * clock without an extra producer event or a physical mouse grab. */
+        CHECK(!NSApp && w.shownNs);
+        w.relative = YES;
+        [w checkStalled:w.shownNs + STALL_NS];
+        CHECK(w.stalled);
+        w.relative = NO;
+
         /* A newer success cancels an already scheduled retry. */
         submit(c, 0xffabcdef); [w tick:nil]; [d finish:0];
         submit(c, 0xff445566); [w tick:nil]; [d finish:2];
         [w tick:nil];
+        CHECK(!w.stalled);
         CHECK(!d.report && d.pixel == 0xff445566 && c.releases == 3 && c.reports == 3);
 
         /* Same buffer, but the first drawable reports failure only after
@@ -165,7 +175,12 @@ int main(void)
         CHECK(!d.report && d.pixel == 0xffabcdef && c.releases == 5 && c.reports == 5 && c.shown == 2);
 
         submit(c, 0xff778899); [w tick:nil]; [d finish:0];
+        WsdScale before = [w pointerScale];
+        CHECK(w.redisplayTexture && w.lastBuffer == b && w.redisplay);
         struct wsd_buffer detach = {1}; REQUEST(c, WSD_BUFFER_DETACH, detach);
+        WsdScale after = [w pointerScale];
+        CHECK(!w.lastBuffer && !w.redisplayTexture && !w.redisplay);
+        CHECK(before.x == after.x && before.y == after.y);
         [w tick:nil];
         CHECK(!d.report && c.releases == 6 && c.reports == 6);
 
