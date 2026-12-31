@@ -1,0 +1,55 @@
+wineobelisk: retry a blocked GDI surface when a buffer is released.
+
+A final paint can meet two in-flight presents just before the UI thread
+goes idle. Use the existing Wine surface exposure path on release instead
+of waiting for an unrelated repaint. No retry for swapchain buffers.
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+index cd5600f..6ef2740 100644
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -87,6 +87,7 @@ struct obelisk_win
+     RECT  window;    /* window rect in screen coordinates */
+     RECT  visible;   /* visible rect in screen coordinates */
+     RECT  client;    /* client rect relative to the visible rect (window pixels) */
++    BOOL  flush_blocked; /* dirty GDI surface waiting for an in-flight buffer */
+     BOOL  frame_pending;
+     RECT  pending;   /* visible rect the user gave the macOS window, applied by the window's thread */
+     struct obelisk_buffer buffers[NB_BUFFERS];
+@@ -431,7 +432,10 @@ static BOOL obelisk_surface_flush( struct window_surface *surface, const RECT *r
+         if (!b->id && !alloc_buffer( b, width, height )) goto done;
+         if (!b->busy && b->width == width && b->height == height) { buf = b; break; }
+     }
+-    if (!buf) goto done;  /* both buffers in flight, retried on the next flush */
++    /* A last WM_PAINT may be followed by an indefinite wait for input.
++     * Keep the dirty bounds and retry on release, not on a polling timer. */
++    win->flush_blocked = !buf;
++    if (!buf) goto done;
+
+     for (y = 0; y < height; y++)
+     {
+@@ -1433,8 +1437,21 @@ static void handle_event( const struct wsd_hdr *hdr, const char *payload )
+         pthread_mutex_lock( &win_lock );
+         for (i = 0; i < WSD_MAX_WINDOWS; i++)
+             for (j = 0; j < NB_BUFFERS; j++)
+-                if (windows[i].buffers[j].id == ev->buffer_id) windows[i].buffers[j].busy = FALSE;
++                if (windows[i].buffers[j].busy && windows[i].buffers[j].id == ev->buffer_id)
++                {
++                    win = &windows[i];
++                    win->buffers[j].busy = FALSE;
++                    if (win->flush_blocked && !win->external && !win->minimized) hwnd = win->hwnd;
++                    win->flush_blocked = FALSE;
++                }
+         pthread_mutex_unlock( &win_lock );
++        /* Reacquire the current Wine surface by HWND outside win_lock:
++         * a resize or destruction may have replaced it during the wait. */
++        if (hwnd)
++        {
++            TRACE( "retry blocked GDI flush for %p\n", hwnd );
++            NtUserExposeWindowSurface( hwnd, 0, NULL );
++        }
+         break;
+     }
+     case WSD_EV_PRESENTED:
