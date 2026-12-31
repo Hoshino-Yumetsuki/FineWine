@@ -84,6 +84,10 @@ x86-64 Unix process architecture. It does not add a 32-bit Unix loader,
 32-bit Neptune graphics or a second launch target. Direct launches and
 `run-file` still require AMD64 executables.
 
+In graphical sessions, Neptune remains the first choice. A 32-bit helper
+can import Wine's built-in D3D11 and DXGI libraries when it has no matching
+native DLLs. The check below verifies imports, not 32-bit GPU acceleration.
+
 To exercise both processes, install `i686-w64-mingw32-gcc` alongside the
 x64 compiler and run:
 

@@ -16,6 +16,15 @@ static int fail(const char *step, DWORD code)
 }
 
 #ifdef __i386__
+static int check_import(const char *library, const char *symbol)
+{
+    HMODULE module = LoadLibraryA(library);
+    if (!module) return fail(library, GetLastError());
+    if (!GetProcAddress(module, symbol)) return fail(symbol, GetLastError());
+    FreeLibrary(module);
+    return 0;
+}
+
 static DWORD WINAPI worker(void *arg)
 {
     DWORD slot = (DWORD)(ULONG_PTR)arg;
@@ -40,6 +49,8 @@ static int run(void)
     if (code) return fail("worker exit", code);
     if (TlsGetValue(slot) != &slot) return fail("child TLS changed, slot", slot);
     if (!TlsFree(slot)) return fail("child TlsFree", GetLastError());
+    if (check_import("d3d11.dll", "D3D11CreateDevice") ||
+        check_import("dxgi.dll", "CreateDXGIFactory")) return 1;
     puts("child: TLS isolated");
     return CHILD_EXIT;
 }
