@@ -129,7 +129,9 @@ static void checkBar(MenuClient *c, WsdWindow *w)
     /* No socket to wait on: inject the guest fragments after the delegate returns. */
     assert(c.fd == -1);
     [sub.delegate menuNeedsUpdate:sub];
-    [c expect:FW_MENU_OPEN window:w.surface serial:bar.serial index:2];
+    uint32_t ticket = sub.ticket;
+    assert(ticket && (ticket & FW_MENU_ORDINAL_MASK) == 2);
+    [c expect:FW_MENU_OPEN window:w.surface serial:bar.serial index:ticket];
 
     /* Depth-first ordinals include the parent, separator and disabled leaf. */
     data = [NSMutableData data];
@@ -139,7 +141,7 @@ static void checkBar(MenuClient *c, WsdWindow *w)
     appendItem(data, MACDRV_MENU_CHECKED, 0, @"&γ&&δ", @"Ctrl+Shift+S", 32);
     appendItem(data, 0, 0, @"ε", @"", 0);
     struct fw_menu_part h = {.window = w.surface, .serial = 73, .count = 2, .bytes = (uint32_t)data.length,
-                             .flags = bar.serial, .x = 2, .dpi = 192};
+                             .flags = bar.serial, .x = (int32_t)ticket, .dpi = 192};
     assert(h.bytes > WSD_MAX_PAYLOAD);
     struct fw_menu_part stale = h;
     --stale.flags;
@@ -178,9 +180,17 @@ static void checkBar(MenuClient *c, WsdWindow *w)
     choose([sub itemAtIndex:1]);
     [c expect:FW_MENU_COMMAND window:w.surface serial:h.serial index:5];
     [sub.delegate menuDidClose:sub];
-    [c expect:FW_MENU_CLOSE window:w.surface serial:bar.serial index:2];
+    [c expect:FW_MENU_CLOSE window:w.surface serial:bar.serial index:ticket];
     snapshot(c, FW_MENU_SUB, (struct fw_menu_part){.window=w.surface, .serial=74, .flags=bar.serial, .x=2}, nil);
     assert(!bridge.open && sub.numberOfItems == 2 && !c.outbuf.length);
+    [sub.delegate menuNeedsUpdate:sub];
+    assert(sub.ticket != ticket);
+    [c expect:FW_MENU_OPEN window:w.surface serial:bar.serial index:sub.ticket];
+    struct fw_menu_part oldReply = {.window = w.surface, .serial = 75, .flags = bar.serial, .x = (int32_t)ticket};
+    snapshot(c, FW_MENU_SUB, oldReply, nil);
+    assert(sub.pending && sub.numberOfItems == 1);
+    [sub.delegate menuDidClose:sub];
+    [c expect:FW_MENU_CLOSE window:w.surface serial:bar.serial index:sub.ticket];
     fw_active_bar = nil;
 }
 
@@ -284,7 +294,7 @@ static void checkPopup(MenuClient *a, WsdWindow *w)
     assert(!a.outbuf.length && !g_clients.count);
 }
 
-/* The paired driver normally holds win_lock over a whole transmission;
+/* The paired driver normally holds menu_tx_lock over a whole transmission;
  * AppKit normally calls the current delegate.
  * Inject delays explicitly instead of depending on real input or timing. */
 static int checkLateEvents(void)

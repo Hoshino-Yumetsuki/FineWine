@@ -12,6 +12,10 @@
 #define FW_WSD_CAP_QUERY 0x46574331u /* optional word following wsd_hello */
 #define FW_MENU_MAX_ITEMS 4000u
 #define FW_MENU_MAX_DEPTH 6u
+/* OPEN and CLOSE use a per-open ticket so a late reply cannot populate a
+ * second opening of the same menu in the very same bar snapshot. */
+#define FW_MENU_ORDINAL_MASK 0xfffu
+_Static_assert(FW_MENU_MAX_ITEMS <= FW_MENU_ORDINAL_MASK, "menu ordinal bits");
 #define FW_MENU_MAX_BYTES (2u * 1024u * 1024u)
 
 enum {
@@ -35,7 +39,7 @@ struct fw_menu_item {
     uint32_t flags, children, text, shortcut, width, height;
 };
 
-/* OPEN: item within BAR. CLOSE: matching open. COMMAND: 1-based ordinal
+/* OPEN: ticket | item within BAR. CLOSE: matching OPEN. COMMAND: 1-based ordinal
  * within BAR or SUB. HIGHLIGHT/DONE: ordinal within POPUP, zero for none.
  * READY: tracking started. Only the wait for this acknowledgement is bounded.
  * END: the guest dismissed the popup, including WM_CANCELMODE. */

@@ -73,7 +73,7 @@ fail:
 }
 
 @interface FWBarMenu : NSMenu
-@property uint32_t serial, ordinal;
+@property uint32_t serial, ordinal, ticket;
 @property BOOL dynamic, pending;
 @end
 @implementation FWBarMenu
@@ -84,7 +84,7 @@ fail:
 @property(strong) NSArray<NSMenuItem *> *items;
 @property(strong) FWBarMenu *open;
 @property(strong) NSMenu *popup;
-@property uint32_t popupSerial, pendingType;
+@property uint32_t popupSerial, pendingType, sequence;
 @property struct fw_menu_part header;
 @property(strong) NSMutableData *packet;
 - (void)invalidate;
@@ -107,7 +107,7 @@ static void fw_update_menu_bar(void)
          ++depth, w = w.popupOwner) {
         if (w.menus.items.count) { next = w.menus; break; }
     }
-    if (!main || (next && next == fw_active_bar && next.open)) return;
+    if (!main || fw_active_bar.open) return;
     if (next && next == fw_active_bar && next.items.firstObject.menu == main) return;
     for (NSMenuItem *item in main.itemArray)
         if (item.tag == fw_menu_tag) [main removeItem:item];
@@ -162,8 +162,7 @@ static void fw_watch_menus(void)
         self.popupSerial = 0;
         [self send:FW_MENU_DONE serial:serial index:value[1].unsignedIntValue];
     } else if (self == fw_active_bar && [menu isKindOfClass:FWBarMenu.class] &&
-               [self.items indexOfObjectPassingTest:
-               ^BOOL(NSMenuItem *item, NSUInteger idx, BOOL *stop) { return item.submenu == menu; }] != NSNotFound) {
+               (menu.supermenu == NSApp.mainMenu || menu == self.open)) {
         [self send:FW_MENU_COMMAND serial:serial index:value[1].unsignedIntValue];
     }
 }
@@ -188,10 +187,12 @@ static void fw_watch_menus(void)
     if (!sub.dynamic || self.open == sub || !client || client.dead) return;
     if (self.open) [self menuDidClose:self.open];
     self.open = sub;
+    self.sequence += FW_MENU_ORDINAL_MASK + 1;
+    sub.ticket = self.sequence | sub.ordinal;
     sub.pending = YES;
     [sub removeAllItems];
     [sub addItemWithTitle:@"…" action:NULL keyEquivalent:@""].enabled = NO;
-    [self send:FW_MENU_OPEN serial:sub.serial index:sub.ordinal];
+    [self send:FW_MENU_OPEN serial:sub.serial index:sub.ticket];
     uint64_t deadline = now_ns() + 250 * NSEC_PER_MSEC;
     while (sub.pending && self.open == sub && !client.dead && client.fd >= 0) {
         uint64_t now = now_ns();
@@ -211,7 +212,7 @@ static void fw_watch_menus(void)
     FWBarMenu *sub = self.open;
     self.open = nil;
     sub.pending = NO;
-    [self send:FW_MENU_CLOSE serial:sub.serial index:sub.ordinal];
+    [self send:FW_MENU_CLOSE serial:sub.serial index:sub.ticket];
     dispatch_async(dispatch_get_main_queue(), ^{ fw_update_menu_bar(); });
 }
 - (void)install:(const struct macdrv_menu *)desc serial:(uint32_t)serial
@@ -266,7 +267,6 @@ static void fw_watch_menus(void)
             if (h.flags & 0x0020) at.y += menu.size.height; /* TPM_BOTTOMALIGN */
             else if (h.flags & 0x0010) at.y += menu.size.height / 2;
         }
-        [NSApp discardEventsMatchingMask:NSEventMaskLeftMouseUp | NSEventMaskLeftMouseDragged beforeEvent:nil];
         [menu popUpMenuPositioningItem:position atLocation:at inView:nil];
     }
     if (self.popup == menu) {
@@ -301,7 +301,7 @@ static void fw_watch_menus(void)
     }
     LOG("native menu type=%u items=%u", op - FW_MENU_BAR, reader.items);
     if (op == FW_MENU_BAR) [self install:desc serial:h.serial];
-    else if (op == FW_MENU_SUB && self.open.pending && self.open.serial == h.flags && self.open.ordinal == h.x) {
+    else if (op == FW_MENU_SUB && self.open.pending && self.open.serial == h.flags && self.open.ticket == (uint32_t)h.x) {
         self.open.pending = NO;
         [self.open removeAllItems];
         fill_menu(self.open, desc, self, @selector(choose:), self, YES);

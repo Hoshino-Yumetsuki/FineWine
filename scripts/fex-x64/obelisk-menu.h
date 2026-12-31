@@ -13,6 +13,9 @@ struct menu_popup {
 };
 static struct menu_popup *active_popup; /* win_lock held */
 static UINT menu_serial;
+/* Order complete snapshots without stalling the reader on win_lock while
+ * a large icon tree drains. Never acquire this mutex under win_lock. */
+static pthread_mutex_t menu_tx_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static BOOL menu_enabled( BOOL bar )
 {
@@ -69,12 +72,16 @@ static BOOL encode_menu( struct menu_bytes *out, const struct native_menu *menu,
     return TRUE;
 }
 
-/* win_lock serializes the fragments with destruction and slot reuse. */
-static BOOL send_menu( struct obelisk_win *win, UINT op, struct fw_menu_part *part,
-                       const struct native_menu *menu, const struct menu_bytes *out )
+static void menu_target( struct obelisk_win *win, struct fw_menu_part *part, const struct native_menu *menu )
 {
     part->window = (struct fw_surface){win->menu_cookie, HandleToULong( win->hwnd ), win_id( win )};
     part->count = menu ? menu->count : 0;
+}
+
+/* Use only copied bytes and the generation that was live when they were
+ * captured. DESTROY may overtake a fragment; the host then ignores it. */
+static BOOL send_menu( UINT op, struct fw_menu_part *part, const struct menu_bytes *out )
+{
     part->bytes = out->used;
     do
     {
@@ -114,31 +121,32 @@ static void update_menu_bar( HWND hwnd )
     bar = __wine_native_menu_bar( hwnd );
     if (!encode_menu( &out, bar, 0 )) goto done;
     part.dpi = NtUserGetSystemDpiForProcess( NULL );
+    pthread_mutex_lock( &menu_tx_lock );
     pthread_mutex_lock( &win_lock );
     if ((win = get_win( hwnd )) && win->created && win->menu_cookie && (bar || win->bar))
     {
         part.serial = menu_next_serial();
-        if (send_menu( win, FW_MENU_BAR, &part, bar, &out ))
-        {
-            __wine_native_menu_free( win->bar );
-            win->bar = bar;
-            win->bar_serial = part.serial;
-            bar = NULL;
-        }
+        menu_target( win, &part, bar );
+        __wine_native_menu_free( win->bar );
+        win->bar = bar;
+        win->bar_serial = part.serial;
+        bar = NULL;
     }
     pthread_mutex_unlock( &win_lock );
+    if (part.serial) send_menu( FW_MENU_BAR, &part, &out );
+    pthread_mutex_unlock( &menu_tx_lock );
 done:
     __wine_native_menu_free( bar );
     free( out.data );
 }
 
-static void open_menu( HWND hwnd, UINT serial, UINT index )
+static void open_menu( HWND hwnd, UINT serial, UINT ticket )
 {
     struct fw_menu_part part = {0};
     struct menu_bytes out = {0};
     struct native_menu *sub;
     struct obelisk_win *win;
-    UINT pos;
+    UINT pos, index = ticket & FW_MENU_ORDINAL_MASK;
     pthread_mutex_lock( &win_lock );
     win = get_win( hwnd );
     if (!win || win->bar_serial != serial || !win->bar || !index || index > win->bar->count ||
@@ -148,26 +156,27 @@ static void open_menu( HWND hwnd, UINT serial, UINT index )
         return;
     }
     pos = win->bar->items[index - 1].pos;
-    win->open_serial = serial;
+    win->open_serial = ticket;
     pthread_mutex_unlock( &win_lock );
     sub = __wine_native_menu_open( hwnd, pos );
     if (!encode_menu( &out, sub, 0 )) goto done;
     part.dpi = NtUserGetSystemDpiForProcess( NULL );
+    pthread_mutex_lock( &menu_tx_lock );
     pthread_mutex_lock( &win_lock );
-    if ((win = get_win( hwnd )) && win->open_serial == serial)
+    if ((win = get_win( hwnd )) && win->open_serial == ticket)
     {
         part.serial = menu_next_serial();
         part.flags = serial;
-        part.x = index;
-        if (send_menu( win, FW_MENU_SUB, &part, sub, &out ))
-        {
-            __wine_native_menu_free( win->submenu );
-            win->submenu = sub;
-            win->sub_serial = part.serial;
-            sub = NULL;
-        }
+        part.x = ticket;
+        menu_target( win, &part, sub );
+        __wine_native_menu_free( win->submenu );
+        win->submenu = sub;
+        win->sub_serial = part.serial;
+        sub = NULL;
     }
     pthread_mutex_unlock( &win_lock );
+    if (part.serial) send_menu( FW_MENU_SUB, &part, &out );
+    pthread_mutex_unlock( &menu_tx_lock );
 done:
     free( out.data );
     __wine_native_menu_free( sub );
@@ -183,7 +192,7 @@ static void menu_message( HWND hwnd, UINT msg, UINT serial, UINT index )
     pthread_mutex_lock( &win_lock );
     if ((win = get_win( hwnd )) && serial)
     {
-        if (msg == WM_OBELISK_MENU_CLOSE && win->open_serial == serial)
+        if (msg == WM_OBELISK_MENU_CLOSE && index && win->open_serial == index)
         {
             close = TRUE;
             win->open_serial = 0;
@@ -266,23 +275,29 @@ static LRESULT OBELISK_NativeMenu( UINT op, void *arg )
         part.x = params->pt.x; part.y = params->pt.y;
         part.left = params->exclude.left; part.top = params->exclude.top;
         part.right = params->exclude.right; part.bottom = params->exclude.bottom;
+        pthread_mutex_lock( &menu_tx_lock );
         pthread_mutex_lock( &win_lock );
         if (!active_popup && (win = get_win( root )) && win->created && win->menu_cookie &&
             (popup = calloc( 1, sizeof(*popup) )))
         {
             part.serial = menu_next_serial();
-            if (send_menu( win, FW_MENU_POPUP, &part, params->menu, &out ))
-            {
-                /* A lost/obsolete window must not strand TrackPopupMenuEx. Give
-                 * users unlimited time once AppKit actually starts tracking. */
-                popup->ready_deadline = now_ns() + 1500000000ull;
-                popup->action.window = part.window;
-                popup->action.serial = part.serial;
-                active_popup = params->handle = popup;
-            }
-            else free( popup );
+            menu_target( win, &part, params->menu );
+            popup->action.window = part.window;
+            popup->action.serial = part.serial;
+            /* Bound acknowledgement, never the user's selection time. */
+            popup->ready_deadline = now_ns() + 1500000000ull;
+            active_popup = params->handle = popup;
         }
         pthread_mutex_unlock( &win_lock );
+        if (params->handle && !send_menu( FW_MENU_POPUP, &part, &out ))
+        {
+            pthread_mutex_lock( &win_lock );
+            active_popup = NULL;
+            pthread_mutex_unlock( &win_lock );
+            free( params->handle );
+            params->handle = NULL;
+        }
+        pthread_mutex_unlock( &menu_tx_lock );
         free( out.data );
         return !!params->handle;
     case NATIVE_MENU_POPUP_POLL:
@@ -303,8 +318,8 @@ static LRESULT OBELISK_NativeMenu( UINT op, void *arg )
         if (!(popup = params->handle)) return FALSE;
         pthread_mutex_lock( &win_lock );
         if (active_popup == popup) active_popup = NULL;
-        wsd_send( FW_MENU_END, &popup->action, sizeof(popup->action), NULL, 0, -1 );
         pthread_mutex_unlock( &win_lock );
+        wsd_send( FW_MENU_END, &popup->action, sizeof(popup->action), NULL, 0, -1 );
         free( popup );
         params->handle = NULL;
         return TRUE;
