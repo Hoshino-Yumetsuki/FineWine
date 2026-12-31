@@ -96,6 +96,8 @@ def check_wine_paths(home, probes, *, graphics, driver, input_file):
 
 
 SYSTEM_FONTS = Path('/System/Library/Fonts')
+SYSTEM_LOCALTIME = Path('/etc/localtime')
+SYSTEM_ZONEINFO = Path('/usr/share/zoneinfo')
 
 
 def prepare_fonts(home, request, aliases, system=SYSTEM_FONTS, *, display=b''):
@@ -177,6 +179,37 @@ def host_path(directory):
     if ';' in str(directory) or str(directory).endswith(':ro'):
         fail('unsupported directory name for a FEX binding')
     return str(directory)
+
+
+def prepare_timezone(bindings):
+    # An explicit TZ stops glibc reopening the missing guest /etc/localtime.
+    # Wine also opens TZDIR/TZ to map the IANA name to a Windows zone.
+    try:
+        zones = SYSTEM_ZONEINFO.resolve(strict=True)
+        source = SYSTEM_LOCALTIME.resolve(strict=True)
+        name = source.relative_to(zones).as_posix()
+        if len(name) >= 64 or not re.fullmatch(r'[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z][A-Za-z0-9_+-]*)*', name):
+            return {}
+        host_path(zones)
+        # LKD binds directories. Only share the public system zone tree,
+        # never the parent of an arbitrary localtime target.
+        path = source
+        while True:
+            info = path.lstat()
+            if info.st_uid != 0 or info.st_mode & 0o022:
+                return {}
+            if path == zones:
+                break
+            path = path.parent
+        with regular_file(source) as f:
+            if f.read(4) != b'TZif':
+                return {}
+    except (OSError, RuntimeError, ValueError):
+        # No named system zone, a broken link or an unsafe binding.
+        return {}
+    guest = '/usr/share/zoneinfo'
+    bindings[guest] = zones
+    return {'TZ': name, 'TZDIR': guest}
 
 
 @contextmanager
@@ -308,6 +341,7 @@ def session(state, request, scratch, lock):
                  'WINEDEBUG': options['debugChannels'],
                  'WINEDLLOVERRIDES': 'winemenubuilder.exe=d;winedbg.exe=d'}
     variables.update(prepare_locale(options.get('locale'), bindings))
+    variables.update(prepare_timezone(bindings))
     with ExitStack() as stack:
         helpers = []
         if options['graphics']:

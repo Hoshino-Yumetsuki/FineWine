@@ -11,9 +11,11 @@ import tempfile
 import unittest
 import uuid
 from contextlib import nullcontext, redirect_stderr
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
 
 HERE = Path(__file__).resolve().parents[1] / 'scripts/fex-x64'
 PLAN = os.getenv('FINEWINE_RUNNER_PLAN')
@@ -30,13 +32,15 @@ class LocaleTransport(unittest.TestCase):
         (self.data / 'LC_CTYPE').touch()
         self.session = runpy.run_path(str(HERE / 'run-fex'))['session']
         self.session.__globals__['ROOT'] = self.root
+        self.localtime = self.root / 'localtime'
+        self.session.__globals__['SYSTEM_LOCALTIME'] = self.localtime
         self.prepare = self.session.__globals__['prepare_locale']
 
     def test_runner_passes_only_native_inherited_locale_to_plan(self):
         options = runpy.run_path(str(HERE / 'runner.py'))['options']
         expected = dict(HOME=str(self.root), TMPDIR=str(self.root), LANG='fr_CA.UTF-8', LC_ALL='de_DE.UTF-8')
         shell = dict(expected, LOCPATH='/outside', LC_CTYPE='UTF-8', LC_MESSAGES='da_DK', WINEPREFIX='/elsewhere',
-                     FINEWINE_FULLSCREEN='exclusive')
+                     FINEWINE_FULLSCREEN='exclusive', TZ='America/New_York', TZDIR='/outside')
         settings = dict(nonUnicodeLanguage='japanese')
         locale = dict(LANG=expected['LANG'], LC_CTYPE='ja_JP.UTF-8')
         with patch.dict(os.environ, shell, clear=True), patch.object(subprocess, 'run') as run:
@@ -79,6 +83,65 @@ class LocaleTransport(unittest.TestCase):
         self.assertCountEqual(binds, [f'/usr/lib/locale/{v}={self.data}:ro' for v in set(locale.values())])
         self.assertEqual(cmd[-2:], ['/bin/sh', '/opt/finewine/wine-session.sh'])
         self.assertEqual(list(self.data.parent.iterdir()), [self.data])
+
+    def test_guest_uses_named_system_zone_and_historical_rules_before_wineboot(self):
+        public = Path('/usr/share/zoneinfo')
+        zones = self.root / 'zones;alias:ro'
+        zones.symlink_to(public)
+        self.session.__globals__['SYSTEM_ZONEINFO'] = zones
+        # April 1 was standard time in New York in 2006, daylight time in 2007.
+        for name, offsets in [('America/New_York', (-300, -240)), ('US/Eastern', (-300, -240)),
+                              ('Asia/Kathmandu', (345, 345)), ('America/Argentina/Buenos_Aires', (-180, -180)),
+                              ('Etc/GMT+5', (-300, -300)), ('Etc/GMT-2', (120, 120)), ('UTC', (0, 0))]:
+            with self.subTest(name=name), patch.dict(os.environ, TZ='Pacific/Auckland', TZDIR='/outside'):
+                self.localtime.symlink_to(zones / name)
+                display, renderer, (cmd, env) = self.launch(graphics=True)
+                self.localtime.unlink()
+                for native in (display[1], renderer[1], env):
+                    self.assertTrue({'TZ', 'TZDIR'}.isdisjoint(native))
+                args = [cmd[i + 1] for i, flag in enumerate(cmd) if flag == '--env']
+                tz, = [arg[3:] for arg in args if arg.startswith('TZ=')]
+                tzdir, = [arg[6:] for arg in args if arg.startswith('TZDIR=')]
+                self.assertEqual(tzdir, '/usr/share/zoneinfo')
+                self.assertEqual(tz, str((public / name).resolve(strict=True).relative_to(public.resolve(strict=True))))
+                mounts = [b for b in env['FEXDARWIN_BIND'].split(';') if b.startswith(tzdir + '=')]
+                self.assertEqual(mounts, [f'{tzdir}={public.resolve(strict=True)}:ro'])
+                source = Path(mounts[0].split('=', 1)[1][:-3]) / tz
+                with source.open('rb') as f:
+                    zone = ZoneInfo.from_file(f)
+                self.assertEqual(tuple(datetime.fromtimestamp(t, zone).utcoffset().total_seconds() / 60
+                                       for t in (1143892800, 1175428800)), offsets)
+
+    def test_missing_or_unsafe_zone_preserves_guest_defaults(self):
+        with patch.dict(os.environ, TZ=':/outside', TZDIR='/outside'):
+            (cmd, env), = self.launch()
+        self.assertFalse(any(str(arg).startswith(('TZ=', 'TZDIR=')) for arg in cmd))
+        self.assertNotIn('/usr/share/zoneinfo=', env['FEXDARWIN_BIND'])
+        public = Path('/usr/share/zoneinfo')
+        for target in (self.localtime, public, public / 'leapseconds', self.root / 'missing'):
+            with self.subTest(target=target):
+                self.localtime.symlink_to(target)
+                self.assertEqual(self.launch(), [(cmd, env)])
+                self.localtime.unlink()
+
+        zones = self.root / 'zoneinfo'
+        zones.mkdir()
+        self.session.__globals__['SYSTEM_ZONEINFO'] = zones
+        outside = self.root / 'zoneinfo-other'
+        outside.mkdir()
+        data = (public / 'UTC').read_bytes()
+        (outside / 'UTC').write_bytes(data)
+        (zones / 'Escape').symlink_to(outside / 'UTC')
+        for name in ('Escape', 'Bad;name', 'Bad=name', 'Bad:ro', 'Bad\n', '.hidden', 'A' * 64, 'Writable'):
+            with self.subTest(name=name):
+                target = zones / name
+                if not target.is_symlink():
+                    target.write_bytes(data)
+                if name == 'Writable':
+                    target.chmod(0o620)
+                self.localtime.symlink_to(target)
+                self.assertEqual(self.launch(), [(cmd, env)])
+                self.localtime.unlink()
 
     def test_fullscreen_is_only_for_wsd_and_optional_on_old_plans(self):
         for mode in (None, 'space', 'borderless', 'exclusive'):

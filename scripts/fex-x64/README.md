@@ -228,6 +228,12 @@ Wine driver's capabilities.
   context passes keys directly to the program. Games that read `WM_KEYDOWN`
   without `TranslateMessage` receive the original key, not `VK_PROCESSKEY`.
   This does not add host text composition to the display driver.
+- The guest takes its time zone from the Mac's system setting at launch,
+  independently of language and region. The runner shares the public system
+  zone database read-only so Wine can look up the zone by name and Linux
+  can apply historical daylight-saving rules. It ignores shell `TZ` and
+  `TZDIR`. Restart the prefix after changing the Mac's time zone. If the
+  system zone is missing or unsafe, the guest keeps its default (UTC).
 
 ### Display and windows
 
