@@ -1,0 +1,119 @@
+win32u: keep owned popup visibility and automatic focus consistent.
+
+Run the existing ShowOwnedPopups path on an actual minimize/restore,
+not just in the system-menu handler. Preserve the default handler's
+record of which popups to restore, even across processes. Respect
+SWP_NOACTIVATE on restore and WS_EX_NOACTIVATE when a window goes away.
+An explicit activation request is not affected.
+
+Test: tests/runtime/fex-x64-owned.c.
+
+Generated-by: LLM
+
+diff --git a/dlls/win32u/defwnd.c b/dlls/win32u/defwnd.c
+index f44bd34..d027096 100644
+--- a/dlls/win32u/defwnd.c
++++ b/dlls/win32u/defwnd.c
+@@ -998,11 +998,9 @@ static LRESULT handle_sys_command( HWND hwnd, WPARAM wparam, LPARAM lparam )
+
+     case SC_MINIMIZE:
+         NtUserShowWindow( hwnd, SW_MINIMIZE );
+-        NtUserShowOwnedPopups( hwnd, FALSE );
+         break;
+
+     case SC_MAXIMIZE:
+-        if (is_iconic(hwnd)) NtUserShowOwnedPopups( hwnd, TRUE );
+         NtUserShowWindow( hwnd, SW_MAXIMIZE );
+         break;
+
+@@ -1028,7 +1026,6 @@ static LRESULT handle_sys_command( HWND hwnd, WPARAM wparam, LPARAM lparam )
+         break;
+
+     case SC_RESTORE:
+-        if (is_iconic( hwnd )) NtUserShowOwnedPopups( hwnd, TRUE );
+         NtUserShowWindow( hwnd, SW_RESTORE );
+         break;
+
+@@ -2730,6 +2727,11 @@ LRESULT default_window_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
+             else win->flags |= WIN_NEEDS_SHOW_OWNEDPOPUP;
+             release_win_ptr( win );
+             NtUserShowWindow( hwnd, wparam ? SW_SHOWNOACTIVATE : SW_HIDE );
++            /* Carry a minimize/restore through an intermediate owned popup.
++             * Only the default handler changes visibility and remembers it. */
++            if ((lparam == SW_PARENTCLOSING || lparam == SW_PARENTOPENING) && is_window( hwnd ) &&
++                !!(get_window_long( hwnd, GWL_STYLE ) & WS_VISIBLE) == !!wparam)
++                NtUserShowOwnedPopups( hwnd, !!wparam );
+             break;
+         }
+
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index b6abebb..6568af4 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2189,6 +2189,12 @@ static LRESULT handle_internal_message( HWND hwnd, UINT msg, WPARAM wparam, LPAR
+         return set_window_pos( (WINDOWPOS *)lparam, 0, 0 );
+     case WM_WINE_SHOWWINDOW:
+         if (is_desktop_window( hwnd )) return 0;
++        if (lparam == SW_PARENTOPENING)
++        {
++            /* Only the popup process knows whether it was hidden by its owner. */
++            if (!(win_get_flags( hwnd ) & WIN_NEEDS_SHOW_OWNEDPOPUP)) return 0;
++            return send_message( hwnd, WM_SHOWWINDOW, SW_SHOWNORMAL, SW_PARENTOPENING );
++        }
+         return NtUserShowWindow( hwnd, wparam );
+     case WM_WINE_SETPARENT:
+         if (is_desktop_window( hwnd )) return 0;
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index 1d6ed6a..848e394 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -4547,8 +4547,9 @@ static BOOL can_activate_window( HWND hwnd )
+     style = get_window_long( hwnd, GWL_STYLE );
+     if (!(style & WS_VISIBLE)) return FALSE;
+     if ((style & (WS_POPUP|WS_CHILD)) == WS_CHILD) return FALSE;
+-    if (style & WS_MINIMIZE) return FALSE;
+-    return !(style & WS_DISABLED);
++    if (style & (WS_MINIMIZE | WS_DISABLED)) return FALSE;
++    /* An explicit activation request is different from picking a successor. */
++    return !(get_window_long( hwnd, GWL_EXSTYLE ) & WS_EX_NOACTIVATE);
+ }
+
+ /*******************************************************************
+@@ -5146,6 +5147,10 @@ static BOOL show_window( HWND hwnd, INT cmd )
+     new_style = get_window_long( hwnd, GWL_STYLE );
+     if (((style ^ new_style) & WS_MINIMIZE) != 0)
+     {
++        /* Both ShowWindow and WM_SYSCOMMAND reach this point. Notify
++         * owned popups once, only when the transition actually took place. */
++        if (!(new_style & WS_CHILD)) NtUserShowOwnedPopups( hwnd, !(new_style & WS_MINIMIZE) );
++        if (!is_window( hwnd )) goto done;
+         if ((new_style & WS_MINIMIZE) != 0)
+             NtUserNotifyWinEvent( EVENT_SYSTEM_MINIMIZESTART, hwnd, OBJID_WINDOW, 0 );
+         else
+@@ -5199,12 +5204,12 @@ static BOOL show_window( HWND hwnd, INT cmd )
+     }
+     else release_win_ptr( win );
+
+-    /* if previous state was minimized Windows sets focus to the window */
+-    if (style & WS_MINIMIZE)
++    /* Restoring without activation must leave the existing focus alone. */
++    if ((style & WS_MINIMIZE) && !(swp & SWP_NOACTIVATE))
+     {
+         NtUserSetFocus( hwnd );
+         /* Send a WM_ACTIVATE message for a top level window, even if the window is already active */
+-        if (NtUserGetAncestor( hwnd, GA_ROOT ) == hwnd && !(swp & SWP_NOACTIVATE))
++        if (NtUserGetAncestor( hwnd, GA_ROOT ) == hwnd)
+             send_message( hwnd, WM_ACTIVATE, WA_ACTIVE, 0 );
+     }
+
+@@ -5276,7 +5281,9 @@ BOOL WINAPI NtUserShowOwnedPopups( HWND owner, BOOL show )
+         if (get_window_relative( win_array[count], GW_OWNER ) != owner) continue;
+         if (show)
+         {
+-            if (win_get_flags( win_array[count] ) & WIN_NEEDS_SHOW_OWNEDPOPUP)
++            if (!is_current_process_window( win_array[count] ))
++                send_message( win_array[count], WM_WINE_SHOWWINDOW, SW_SHOWNORMAL, SW_PARENTOPENING );
++            else if (win_get_flags( win_array[count] ) & WIN_NEEDS_SHOW_OWNEDPOPUP)
+                 /* In Windows, ShowOwnedPopups(TRUE) generates
+                  * WM_SHOWWINDOW messages with SW_PARENTOPENING,
+                  * regardless of the state of the owner

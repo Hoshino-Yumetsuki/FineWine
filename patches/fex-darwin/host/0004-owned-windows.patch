@@ -1,0 +1,304 @@
+wsd: group owned popup windows and lower them with their fullscreen owner.
+
+Follow the direct Win32 ownership chain separately from Metal child planes.
+Use Cocoa parent windows while both ends are visible, and preserve keyboard
+input on the popup. Leave unowned topmost windows and independent roots alone.
+
+Test: tests/runtime/fex-x64-owned.c.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+index c9082da..c11d93d 100644
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -181,16 +181,22 @@ static void probe_frame(WsdBuffer *b, uint64_t client_ns, uint64_t rx_ns) {
+  * from the real keyboard, key=0 in every window state, while injected events sent to the window directly worked). */
+ @interface WsdNSWindow : NSWindow
+ /* WSD_STYLE_NOACTIVATE (WS_EX_NOACTIVATE): a click on the window leaves the keyboard where it was */
+-@property BOOL noActivate;
++@property BOOL noActivate, clientRestore;
+ @end
+ @implementation WsdNSWindow
+-- (BOOL)canBecomeKeyWindow { return !self.noActivate; }
+-- (BOOL)canBecomeMainWindow { return !self.noActivate; }
++- (BOOL)canBecomeKeyWindow { return !self.noActivate && !self.clientRestore; }
++- (BOOL)canBecomeMainWindow { return !self.noActivate && !self.clientRestore && !self.parentWindow; }
+ @end
+
+ @interface WsdWindow : NSObject <NSWindowDelegate>
+ @property uint32_t windowId;
+ @property struct fw_surface surface;
++@property struct fw_surface ownerTarget;
++@property(weak) WsdWindow *popupOwner; /* Win32 GW_OWNER, not a child presentation plane */
++@property BOOL appWindow;
++- (void)resolveOwner;
++- (void)syncParent;
++- (void)syncFamily;
+ @property uint32_t childId;
+ @property(weak) WsdClient *client;
+ @property(strong) NSWindow *window;
+@@ -247,6 +253,7 @@ static void probe_frame(WsdBuffer *b, uint64_t client_ns, uint64_t rx_ns) {
+ - (void)keepPixelsFromScale:(WsdScale)old;
+ @end
+
++static __weak WsdWindow *g_last_popup; /* key owned window when switching apps */
+ static __weak WsdWindow *g_focus_wanted; /* WINDOW_FOCUS while wsd was not active: made key once it is */
+
+ /* How long a started output stream waits for its device before the clock reads its ring: longer than a device that
+@@ -630,6 +637,20 @@ static void adjust_levels(BOOL active) {
+   }
+ }
+
++/* A slot is socket-local. Match only a unique, live generation, even
++ * when the popup or child presenter runs on a different connection. */
++static WsdWindow *exported_window(struct fw_surface target) {
++  WsdWindow *found = nil;
++  if (!target.cookie || !target.root || !target.slot) return nil;
++  for (WsdClient *c in g_clients) {
++    WsdWindow *w = c.windows[@(target.slot)];
++    if (!w.window || w.surface.cookie != target.cookie || w.surface.root != target.root) continue;
++    if (found) return nil;
++    found = w;
++  }
++  return found;
++}
++
+ /* The screen with the menu bar: the client's display, and the origin of the pixel coordinates wsd exchanges with it.
+  * NSScreen.mainScreen is the screen of the key window, which moves (2026-10-04: with Obelisk on the MacBook's screen,
+  * Rocket League got 3024x1964 while its window was on a 2560x1440 one, and its picture overflowed). */
+@@ -906,6 +927,42 @@ static CAMetalLayer *make_metal_layer(void) {
+ /* ---------------------------------------------------------------- windows and present */
+
+ @implementation WsdWindow
++/* Keep the logical relation while hidden. Adding a Cocoa child can show it,
++ * so attach only when both ends have actually been ordered in. */
++- (void)syncParent {
++  NSWindow *window = self.window;
++  NSWindow *parent = self.shown && self.popupOwner.shown ? self.popupOwner.window : nil;
++  if (window.parentWindow != parent) {
++    [window.parentWindow removeChildWindow:window];
++    if (parent) [parent addChildWindow:window ordered:NSWindowAbove];
++    LOG("client %d: popup %u native parent %u", self.client.pid, self.windowId,
++        ((WsdWindow *)window.parentWindow.delegate).windowId);
++  }
++  NSWindowCollectionBehavior behavior = NSWindowCollectionBehaviorFullScreenNone;
++  if (self.popupOwner && !self.appWindow)
++    behavior |= NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle;
++  if (window.collectionBehavior != behavior) window.collectionBehavior = behavior;
++}
++- (void)syncFamily {
++  [self syncParent];
++  for (WsdClient *c in g_clients)
++    for (WsdWindow *w in c.windows.allValues)
++      if (w.popupOwner == self) [w syncParent];
++}
++- (void)resolveOwner {
++  WsdWindow *owner = exported_window(self.ownerTarget);
++  for (WsdWindow *ancestor = owner; ancestor; ancestor = ancestor.popupOwner) {
++    if (ancestor != self) continue;
++    self.ownerTarget = (struct fw_surface){0};
++    owner = nil;
++    break;
++  }
++  if (owner == self.popupOwner) return;
++  self.popupOwner = owner;
++  [self syncParent];
++  LOG("client %d: popup %u owner %u client %d", self.client.pid, self.windowId, owner.windowId, owner.client.pid);
++  if (self.shown) adjust_levels(NSApp.active);
++}
+ - (void)sendEvent:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
+   [self.client send:type payload:p len:n extra:extra];
+ }
+@@ -1109,7 +1166,12 @@ static CAMetalLayer *make_metal_layer(void) {
+   [self sendEvent:WSD_EV_MINIMIZE payload:&f len:sizeof(f) extra:nil];
+ }
+ - (void)windowDidDeminiaturize:(NSNotification *)n {
+-  [self orderInFront:YES];
++  /* A guest restore gets a separate WINDOW_FOCUS if it should activate.
++   * Only the user's own Dock restore unconditionally requests the key. */
++  WsdNSWindow *window = (WsdNSWindow *)self.window;
++  BOOL user = !window.clientRestore;
++  window.clientRestore = NO;
++  [self orderInFront:user];
+   struct wsd_window_flag f = {self.windowId, 0};
+   [self sendEvent:WSD_EV_MINIMIZE payload:&f len:sizeof(f) extra:nil];
+ }
+@@ -1120,7 +1182,9 @@ static CAMetalLayer *make_metal_layer(void) {
+   NSWindow *front = [NSApp windowWithWindowNumber:[NSWindow windowNumbersWithOptions:0].firstObject.integerValue];
+   if (front && front != self.window && front.level > self.window.level) self.window.level = front.level;
+   if (activate) [self.window makeKeyAndOrderFront:nil];
+-  [self.window orderFrontRegardless]; /* cooperative activation may leave the app inactive */
++  if (self.popupOwner && !NSApp.active && g_ever_active) [self.window orderFront:nil];
++  else [self.window orderFrontRegardless]; /* cooperative activation may leave the app inactive */
++  [self syncFamily];
+   if (!NSApp.keyWindow) [self.client updateAppIcon];
+   adjust_levels(NSApp.active);
+ }
+@@ -1155,6 +1219,8 @@ static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
+ }
+ - (void)setStyle:(uint32_t)style {
+   [self applyComposition:style];
++  self.appWindow = (style & FW_WSD_APPWINDOW) != 0;
++  [self syncParent];
+   NSWindowStyleMask mask = style_mask(style);
+   NSWindow *w = self.window;
+   ((WsdNSWindow *)w).noActivate = (style & WSD_STYLE_NOACTIVATE) != 0;
+@@ -1188,6 +1254,7 @@ static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
+   });
+ }
+ - (void)hideNow {
++  [self syncFamily]; /* detach before orderOut can hide a still-visible owned window */
+   self.pendingHide = 0;
+   [self.window orderOut:nil];
+   adjust_levels(NSApp.active);
+@@ -1208,6 +1275,7 @@ static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
+       adjust_levels(NSApp.active);
+     }
+   } else if (!on && w.miniaturized) {
++    ((WsdNSWindow *)w).clientRestore = YES;
+     [w deminiaturize:nil];
+   } else if (!on && self.minimizedOut) {
+     self.minimizedOut = NO;
+@@ -1351,8 +1419,16 @@ static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
+     content.origin.y += [w contentRectForFrameRect:w.frame].size.height - content.size.height; /* keep the top edge */
+   }
+   BOOL resized = (f->flags & WSD_FRAME_SIZE) != 0;
++  NSRect frame = [w frameRectForContentRect:content];
++  /* As in winemac's setFrameFromWine:, a Win32 owner move is not a
++   * request to move its popups. AppKit drags children on pure moves.
++   * Temporarily unlink them, then restore their relative order. */
++  NSArray<NSWindow *> *children = !NSEqualPoints(frame.origin, w.frame.origin) &&
++      NSEqualSizes(frame.size, w.frame.size) ? [w.childWindows copy] : nil;
+   self.transitioning = YES;
+-  [w setFrame:[w frameRectForContentRect:content] display:YES];
++  for (NSWindow *child in children) [w removeChildWindow:child];
++  [w setFrame:frame display:YES];
++  for (NSWindow *child in children) [w addChildWindow:child ordered:NSWindowAbove];
+   self.transitioning = NO;
+   LOG("window %u frame px (%d,%d %ux%u) flags 0x%x", self.windowId, f->x, f->y, f->width, f->height, f->flags);
+   WsdScale now = backing_scale_xy(w);
+@@ -1381,7 +1457,12 @@ static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
+  * topmost (Neptune's swapchain sets HWND_TOPMOST, as DXMT and Windows do): floating, it stayed over every app the
+  * player went to (2026-10-23: the browser a game opened, then Discord, came to the front under its picture). */
+ - (BOOL)floatsForActive:(BOOL)active {
+-  return self.topmost && (active || !self.fullscreen);
++  if (!self.topmost || active) return self.topmost;
++  /* An owned topmost dialog may float over its fullscreen owner, but
++   * must come down with it when another Mac app takes the foreground. */
++  for (WsdWindow *w = self; w; w = w.popupOwner)
++    if (w.fullscreen) return NO;
++  return YES;
+ }
+
+ /* A fullscreen window keeps covering its screen when that screen changes (resolution, scale). The client hears of the
+@@ -1475,6 +1556,15 @@ static void set_plane_alpha(CAMetalLayer *layer, BOOL transparent) {
+
+ - (void)destroy {
+   [self logState:"destroy"];
++  [self.window.parentWindow removeChildWindow:self.window];
++  self.popupOwner = nil;
++  self.ownerTarget = (struct fw_surface){0};
++  for (WsdClient *c in g_clients)
++    for (WsdWindow *w in c.windows.allValues)
++      if (w.popupOwner == self) {
++        w.ownerTarget = (struct fw_surface){0};
++        [w resolveOwner];
++      }
+   [self removeOverlay];
+   if (self.pendingBuffer) [self releaseBuffer:self.pendingBuffer serial:self.pendingSerial shown:NO];
+   self.pendingBuffer = nil;
+@@ -1638,6 +1728,7 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
+   w.window.tabbingMode = NSWindowTabbingModeDisallowed;
+   w.window.title = title;
+   w.window.acceptsMouseMovedEvents = YES;
++  w.appWindow = (c->style & FW_WSD_APPWINDOW) != 0;
+   w.topmost = (c->style & WSD_STYLE_TOPMOST) != 0;
+   ((WsdNSWindow *)w.window).noActivate = (c->style & WSD_STYLE_NOACTIVATE) != 0;
+   w.window.level = [w levelForActive:NO];
+@@ -1928,8 +2019,13 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
+         LOG("window %u: hidden and shown again within %llu ms, kept on screen", w.windowId,
+             (unsigned long long)(HIDE_DELAY_NS / NSEC_PER_MSEC));
+       }
+-      if (m->value == 1) [NSApp activate];
+-      [w orderInFront:m->value == 1];
++      BOOL activate = m->value == 1;
++      if (activate && w.popupOwner && !NSApp.active && g_ever_active) {
++        g_focus_wanted = w;
++        activate = NO;
++      }
++      if (activate) [NSApp activate];
++      [w orderInFront:activate];
+       [w sendResize];
+       [w logState:"show"];
+       __weak WsdWindow *ww = w;
+@@ -2164,6 +2260,22 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
+       [self error:type code:-EINVAL]; break;
+     }
+     w.surface = *m;
++    /* EXPORT and OWNER may arrive in either order across sockets. */
++    for (WsdClient *c in g_clients)
++      for (WsdWindow *popup in c.windows.allValues)
++        if (popup.ownerTarget.cookie == m->cookie) [popup resolveOwner];
++    break;
++  }
++  case FW_WSD_OWNER: {
++    NEED(fw_owner);
++    WsdWindow *w = [self win:m->window_id req:type];
++    if (!w) break;
++    if (n != sizeof(*m) || m->reserved || m->target.slot > WSD_MAX_WINDOWS ||
++        (!!m->target.cookie != !!m->target.root) || (!!m->target.cookie != !!m->target.slot)) {
++      [self error:type code:-EINVAL]; break;
++    }
++    w.ownerTarget = m->target;
++    [w resolveOwner];
+     break;
+   }
+   case FW_WSD_CHILD: {
+@@ -2177,13 +2289,7 @@ static CGPoint warp_point(WsdClient *c, int32_t x, int32_t y) {
+     }
+     /* Only the owner exports a generation. Never match by slot alone, never
+      * route input or any other operation across connections. */
+-    WsdWindow *w = nil;
+-    for (WsdClient *owner in g_clients) {
+-      WsdWindow *candidate = owner.windows[@(m->target.slot)];
+-      if (!candidate || candidate.surface.cookie != m->target.cookie || candidate.surface.root != m->target.root) continue;
+-      if (w) { [self error:type code:-EINVAL]; return; }
+-      w = candidate;
+-    }
++    WsdWindow *w = exported_window(m->target);
+     BOOL owns = w.overlay && w.overlay.client == self && w.overlay.childId == child;
+     if (m->op == FW_CHILD_DETACH) {
+       if (owns) [w removeOverlay];
+@@ -2575,7 +2681,10 @@ static void overlay_left(void) {
+  * once wsd is active again. They stay up under Obelisk's game overlay (see OVERLAY_NOTIFICATION). */
+ - (void)applicationWillResignActive:(NSNotification *)n {
+   g_under_overlay = covered_by_overlay();
++  NSWindow *key = NSApp.keyWindow;
++  g_last_popup = key.parentWindow && [key isKindOfClass:WsdNSWindow.class] ? (WsdWindow *)key.delegate : nil;
+   adjust_levels(NO);
++  if (g_last_popup) [g_last_popup logState:"owner-resign"];
+ }
+ /* The game goes to the background as it does on Windows: its client puts the desktop in the foreground, as Wine's Mac
+  * driver does on the same notification (APP_DEACTIVATED, macdrv_app_deactivated), and the game gets WM_ACTIVATEAPP
+@@ -2596,8 +2705,19 @@ static void overlay_left(void) {
+   g_ever_active = YES;
+   WsdWindow *w = g_focus_wanted;
+   g_focus_wanted = nil;
+-  if (w.shown && !((WsdNSWindow *)w.window).noActivate) [w orderInFront:YES];
++  /* Prefer an explicit Wine focus request. Otherwise restore the key
++   * dialog only when returning to its own group, not a different root. */
++  WsdWindow *last = g_last_popup;
++  g_last_popup = nil;
++  if (!w && last.shown && last.window.parentWindow) {
++    NSWindow *key = NSApp.keyWindow;
++    if (!key) w = last;
++    for (NSWindow *parent = last.window.parentWindow; parent; parent = parent.parentWindow)
++      if (parent == key) w = last;
++  }
++  if (w.shown && w.window.canBecomeKeyWindow) [w orderInFront:YES];
+   adjust_levels(YES);
++  if (last.shown) [last logState:"owner-active"];
+   reassert_cursor_hide();
+ }
+ @end

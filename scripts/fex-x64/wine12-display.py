@@ -25,7 +25,7 @@ DRIVERS = VOILE.inputs
 FILES = ('configure.ac', 'configure', 'loader/wine.inf.in', 'programs/explorer/desktop.c', 'dlls/mmdevapi/main.c')
 PATCHES = ('wine/0001-child-surfaces.patch', 'wine/0002-work-area.patch',
            'bridge12/0001-register-drivers.patch', 'bridge12/0002-wine12-abi.patch',
-           'wine/0003-layered-window-style.patch')
+           'wine/0003-layered-window-style.patch', 'wine/0004-owned-windows.patch')
 
 
 def adapt(src, repo):

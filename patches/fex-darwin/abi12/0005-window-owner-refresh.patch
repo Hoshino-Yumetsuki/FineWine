@@ -1,0 +1,39 @@
+win32u: refresh the FEX display driver on a change of window owner.
+
+Changing GWLP_HWNDPARENT on a visible popup need not move it. Refresh
+only when the server has accepted an actual change, outside the USER lock.
+Do not change the result of SetWindowLongPtr or its last-error contract.
+
+Generated-by: LLM
+
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index ee8f8b9..1d6ed6a 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -1543,6 +1543,7 @@ static HWND set_window_owner( HWND hwnd, HWND owner )
+ {
+     WND *win = get_win_ptr( hwnd );
+     HWND ret = 0;
++    BOOL refresh = FALSE;
+
+     if (!win || win == WND_DESKTOP) return 0;
+     if (win == WND_OTHER_PROCESS)
+@@ -1558,9 +1559,18 @@ static HWND set_window_owner( HWND hwnd, HWND owner )
+         {
+             win->owner = wine_server_ptr_handle( reply->full_owner );
+             ret = wine_server_ptr_handle( reply->prev_owner );
++            refresh = win->owner != ret && (win->dwStyle & WS_VISIBLE);
+         }
+     }
+     SERVER_END_REQ;
+     release_win_ptr( win );
++    /* GWLP_HWNDPARENT need not be followed by a move or a style change.
++     * Refresh the driver after releasing the USER lock, not inside the RPC. */
++    if (refresh)
++    {
++        DWORD error = RtlGetLastWin32Error();
++        update_window_state( hwnd );
++        RtlSetLastWin32Error( error );
++    }
+     return ret;
+ }

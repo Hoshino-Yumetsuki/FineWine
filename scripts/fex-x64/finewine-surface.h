@@ -10,18 +10,26 @@
  * The low WSD_STYLE_* bits and all on-wire structure sizes are unchanged.
  * Layered GDI buffers are premultiplied BGRA. Opacity scales the entire
  * window, including any child presentation plane, exactly once. */
+#define FW_WSD_APPWINDOW     (1u << 7)  /* keep a separate switcher entry */
 #define FW_WSD_LAYERED       (1u << 8)
 #define FW_WSD_SRC_ALPHA     (1u << 9)  /* 0192: validated AC_SRC_ALPHA */
 #define FW_WSD_COLOR_KEY     (1u << 10) /* GDI plane only */
 #define FW_WSD_ALPHA_SHIFT   16
 #define FW_WSD_ALPHA_MASK    (0xffu << FW_WSD_ALPHA_SHIFT)
 
-enum { FW_WSD_EXPORT = 0x46570001, FW_WSD_CHILD };
+enum { FW_WSD_EXPORT = 0x46570001, FW_WSD_CHILD, FW_WSD_OWNER };
 enum { FW_CHILD_PRESENT = 1, FW_CHILD_LAYOUT, FW_CHILD_DETACH };
 
 struct fw_surface {
     uint64_t cookie;
     uint32_t root, slot;
+};
+
+/* The popup belongs to the sending connection. Only an exported owner
+ * generation may be attached; an empty target explicitly unlinks it. */
+struct fw_owner {
+    struct fw_surface target;
+    uint32_t window_id, reserved;
 };
 
 struct fw_child {
@@ -31,5 +39,6 @@ struct fw_child {
 };
 
 _Static_assert(sizeof(struct fw_surface) == 16, "surface identity ABI");
+_Static_assert(sizeof(struct fw_owner) == 24, "window owner ABI");
 _Static_assert(sizeof(struct fw_child) == 64, "child plane ABI");
 #endif

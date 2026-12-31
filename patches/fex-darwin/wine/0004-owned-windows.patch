@@ -1,0 +1,86 @@
+wineobelisk: export real GW_OWNER links using the existing surface identity.
+
+Use a per-connection popup slot and the owner's generation, never the
+geometric fallback in owner_hint. Keep direct links in nested popup chains.
+Send changes before showing or focusing a popup, including a late owner.
+
+Test: tests/runtime/fex-x64-owned.c.
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+index 8fff646..cd5600f 100644
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -80,6 +80,7 @@ struct obelisk_win
+     BOOL  minimized; /* in the Dock */
+     BOOL  external;  /* a D3D swapchain (nptunix) presents into this window, GDI flushes are not shown */
+     UINT  style;     /* WSD_STYLE_* frame of the wsd window */
++    struct fw_surface owner; /* GW_OWNER, including the exported generation */
+     UINT  ulw_style; /* last UpdateLayeredWindow mode, including before first show */
+     UINT  width, height;
+     int   x, y;      /* last position sent to wsd */
+@@ -278,6 +279,7 @@ static UINT frame_style( UINT style, UINT ex_style )
+         if (style & WS_MINIMIZEBOX) ret |= WSD_STYLE_MINIATURIZABLE;
+         if (style & WS_THICKFRAME) ret |= WSD_STYLE_RESIZABLE;
+     }
++    if (ex_style & WS_EX_APPWINDOW) ret |= FW_WSD_APPWINDOW;
+     if (ex_style & WS_EX_TOPMOST) ret |= WSD_STYLE_TOPMOST;
+     if (ex_style & WS_EX_NOACTIVATE) ret |= WSD_STYLE_NOACTIVATE;
+     return ret;
+@@ -531,6 +533,25 @@ static void export_surface( HWND hwnd, UINT slot )
+         NtUserSetProp( hwnd, surface_propW, (HANDLE)(ULONG_PTR)target.cookie );
+ }
+
++/* WindowPosChanged's owner_hint can instead be the window under a point.
++ * As in winemac, only GW_OWNER establishes an ownership relationship. Do
++ * not flatten a chain of dialogs or use another process's bare slot. */
++static void update_owner( struct obelisk_win *win )
++{
++    struct fw_owner msg = { .window_id = win_id( win ) };
++    HWND owner = NtUserGetWindowRelative( win->hwnd, GW_OWNER );
++
++    if (owner && (owner = NtUserGetAncestor( owner, GA_ROOT )) && owner != win->hwnd)
++    {
++        msg.target.root = HandleToULong( owner );
++        msg.target.cookie = (ULONG_PTR)NtUserGetProp( owner, surface_propW );
++        msg.target.slot = HandleToULong( NtUserGetProp( owner, obelisk_window_propW ) );
++        if (!msg.target.cookie || !msg.target.slot) msg.target = (struct fw_surface){0};
++    }
++    if (!memcmp( &win->owner, &msg.target, sizeof(msg.target) )) return;
++    if (wsd_send( FW_WSD_OWNER, &msg, sizeof(msg), NULL, 0, -1 )) win->owner = msg.target;
++}
++
+ /* Resolve only the actual root of a child owned by this process. The server
+  * already tracks the offset of that root's client within its native frame. */
+ static BOOL describe_child( HWND hwnd, struct fw_child *child )
+@@ -730,6 +751,11 @@ static void OBELISK_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_h
+         /* nptunix (Neptune D3D presentation) finds the wsd window of a HWND through this property */
+         NtUserSetProp( hwnd, obelisk_window_propW, ULongToHandle( win_id( win ) ));
+         export_surface( hwnd, win_id( win ) );
++        /* An owned popup can be shown before its owner. */
++        for (UINT i = 0; i < ARRAY_SIZE(windows); ++i)
++            if (windows[i].created && windows[i].hwnd != hwnd && !windows[i].owner.cookie &&
++                NtUserGetWindowRelative( windows[i].hwnd, GW_OWNER ) == hwnd)
++                update_owner( &windows[i] );
+         win->width = width;
+         win->height = height;
+         win->x = rects->visible.left;
+@@ -739,6 +765,7 @@ static void OBELISK_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_h
+             wsd_send( WSD_WINDOW_SET_FRAME, &frame, sizeof(frame), NULL, 0, -1 );
+         }
+     }
++    if (win->created) update_owner( win );
+     if (win->created && visible != win->shown)
+     {
+         /* a window shown without activation (SW_SHOWNA, a menu, a tooltip) leaves the Mac's key window where it is */
+@@ -851,6 +878,9 @@ static void OBELISK_ActivateWindow( HWND hwnd, HWND previous )
+
+     pthread_mutex_lock( &win_lock );
+     if ((win = get_win( hwnd )) && win->created && win->shown)
++    {
++        update_owner( win );
+         wsd_send( WSD_WINDOW_FOCUS, &(struct wsd_window){ win_id( win ) }, sizeof(struct wsd_window), NULL, 0, -1 );
++    }
+     pthread_mutex_unlock( &win_lock );
+ }

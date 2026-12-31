@@ -49,8 +49,16 @@ PROBES = {
 TEXT = {
     'richedit-utf8': PROBES['richedit-utf8'],
     'fex-x64-richtext': (('-lgdi32', '-luser32'), rb'failures=0'),
+    'fex-x64-richchild': (('-lgdi32', '-luser32'), rb'ok phases=16 failures=0 calibrated-screen-samples=\d+'),
     'fex-x64-font-fallback': (('-lgdi32', '-ldwrite', '-luuid'), rb'ok \(suspect rows=0\)'),
     'fex-x64-gdiplus': (('-lgdiplus',), rb'tested=[1-9]\d* unavailable=\d+ default-suspect=0 errors=0 exit=0'),
+}
+
+
+# These probes report completion on stderr, interleaved with host diagnostics.
+WINDOWS = {
+    'fex-x64-layered': (('-lgdi32', '-luser32'), b'complete=1 API errors=0; displayed pixels NOT verified'),
+    'fex-x64-owned': (('-lgdi32', '-luser32'), b'complete=1 errors=0; host presentation not verified'),
 }
 
 
@@ -109,6 +117,95 @@ def build(smoke, home, probes):
             child.wait(timeout=5)
 
 
+def check_owned(smoke, name, log):
+    # IDs are client-local. Only this probe creates main, peer, independent
+    # pin, mask and panel (in that order) on one connection.
+    windows = {}
+    for client, slot in re.findall(rb'wsd: client ([1-9]\d*): window (\d+) \d+x\d+ px style ', log):
+        windows.setdefault(client, []).append(int(slot))
+    clients = [client for client, slots in windows.items() if slots == [1, 2, 3, 4, 5]]
+    smoke.require(name, len(clients) == 1, 'expected one WSD client with windows 1 through 5')
+    client = clients[0]
+    event = re.compile(rb'wsd: client ' + client + rb': popup (\d+) '
+                       rb'(?:owner (\d+) client (\d+)|native parent (\d+))\b')
+
+    # Each observation pumps messages before the next stage. Check settled
+    # states, not event counts or the order of owner vs. native parent logs.
+    stages = re.split(rb'fex-x64-owned [\d:.]+ \+\d+ms: (\d+) ', log)
+    numbers = list(map(int, stages[1::2]))
+    smoke.require(name, numbers == list(range(1, 17)), f'incomplete owned probe stages: {numbers}')
+    owners = {4: 0, 5: 0}
+    parents = owners.copy()
+    expected = owners.copy()
+    changes = {2: {4: 1}, 3: {5: 1}, 7: {5: 2}, 10: {5: 0}, 12: {5: 1}, 13: {5: 4}}
+    for stage, block in zip(numbers, stages[2::2]):
+        expected.update(changes.get(stage, {}))
+        for m in event.finditer(block):
+            popup = int(m[1])
+            target = int(m[2] or m[4])
+            if m[2] is not None:
+                smoke.require(name, m[3] == (client if target else b'0'),
+                              f'stage {stage}: popup {popup} owner on wrong client')
+            # Reject even a temporary attachment of the ownerless pin (3).
+            smoke.require(name, not target or target == expected.get(popup),
+                          f'stage {stage}: unexpected WSD popup {popup} -> {target}')
+            if popup in owners:
+                relation = owners if m[2] is not None else parents
+                relation[popup] = target
+        # The peer is destroyed at 11 and the pin during cleanup. The nested
+        # group must survive SC_MINIMIZE/SC_RESTORE and be destroyed at 16.
+        destroyed = {int(slot) for slot in re.findall(rb'wsd: window ([145]) \[destroy\]:', block)}
+        smoke.require(name, destroyed == ({1, 4, 5} if stage == 16 else set()),
+                      f'stage {stage}: unexpected WSD group destruction: {sorted(destroyed)}')
+        if stage == 16:  # destruction need not emit another owner event
+            continue
+        # Minimize detaches even indirect descendants, without changing GW_OWNER.
+        hidden = {5: (4, 5), 8: (5,), 14: (4, 5)}.get(stage, ())
+        native = {slot: 0 if slot in hidden else owner for slot, owner in expected.items()}
+        smoke.require(name, owners == expected, f'stage {stage}: WSD owners {owners}, expected {expected}')
+        smoke.require(name, parents == native, f'stage {stage}: WSD native parents {parents}, expected {native}')
+
+
+def check_windows(smoke, name, marker):
+    log = smoke.log(name, 'stderr').read_bytes()
+    prefix = name.encode() + b': '
+    summaries = [line for line in log.splitlines() if line.startswith(prefix)]
+    smoke.require(name, summaries == [prefix + marker], f'expected one successful stderr summary, got {summaries!r}')
+
+    # WSD can write mid-line during a guest fprintf. Keep each slot's transitions
+    # together, but never stitch two windows across destruction and slot reuse.
+    active = {}
+    traces = []
+    for m in re.finditer(rb'wsd: window (\d+) (?:\[destroy\]:|composition: layered=([01]) alpha=(\d+) '
+                         rb'source=([01]) key=([01])\b)', log):
+        slot = m[1]
+        if name == 'fex-x64-owned' and slot != b'4':  # only the mask can satisfy this check
+            continue
+        if m[2] is None:
+            active.pop(slot, None)
+            continue
+        if slot not in active:
+            active[slot] = []
+            traces.append(active[slot])
+        trace = active[slot]
+        state = tuple(map(int, m.groups()[1:]))
+        if not trace or state != trace[-1]:
+            trace.append(state)
+
+    # (layered, constant alpha, source alpha, color key), not a pixel oracle.
+    mask = (1, 128, 0, 0)
+    if name == 'fex-x64-owned':
+        smoke.require(name, [mask] in traces, f'missing WSD mask composition: {traces!r}')
+        check_owned(smoke, name, log)
+    else:
+        opaque = (0, 255, 0, 0)
+        enabled = (1, 255, 0, 0)
+        patch = [(1, 255, 1, 0), (1, 96, 0, 0), (1, 192, 0, 0), (1, 160, 1, 0),
+                 opaque, enabled, (1, 255, 0, 1), opaque, enabled, mask]
+        smoke.require(name, [mask, (1, 64, 0, 0)] in traces, f'wrong WSD dim transitions: {traces!r}')
+        smoke.require(name, patch in traces, f'wrong WSD patch transitions: {traces!r}')
+
+
 def exercise(smoke, home, probes):
     hello = smoke.query('hello')
     smoke.require('hello', hello.get('protocol') == 1 and hello.get('runner') == SMOKE['RUNTIME'], repr(hello))
@@ -130,7 +227,9 @@ def exercise(smoke, home, probes):
             continue
         # In particular, job-terminate and suspend-spin can print FAILED and
         # still return zero, so a successful process exit alone isn't enough.
-        if marker is not None:
+        if name in WINDOWS:
+            check_windows(smoke, name, marker)
+        elif marker is not None:
             smoke.require(name, re.fullmatch(re.escape(name.encode()) + rb': ' + marker, last),
                           f'missing success marker in stdout: {output[-512:]!r}')
         if name == 'd3d12-dxil-draw':
@@ -154,7 +253,8 @@ def main():
     group.add_argument('--bridges', action='store_true', help='also exercise network, WASAPI, DXMT RGB32, D3D11 layouts and fences')
     group.add_argument('--only-d3d12', action='store_true',
                        help='only D3D12 levels, SM6.0 draw/compute, indirect commands, timestamps and guards')
-    group.add_argument('--only-text', action='store_true', help='check GDI, GDI+, DirectWrite and RichEdit fallback')
+    group.add_argument('--only-text', action='store_true', help='check font fallback and visible RichEdit child painting')
+    group.add_argument('--only-windows', action='store_true', help='check Win32 popups, WSD composition and native parents')
     group.add_argument('--only-bridges', action='store_true', help='exercise only the platform probes')
     args = parser.parse_args()
     probes = BRIDGES if args.only_bridges else ({**PROBES, **BRIDGES} if args.bridges else PROBES)
@@ -162,6 +262,8 @@ def main():
         probes = D3D12
     if args.only_text:
         probes = TEXT
+    if args.only_windows:
+        probes = WINDOWS
     root = args.root.resolve(strict=True)
     if not (root / 'runner.py').is_file():
         parser.error('missing runner.py')

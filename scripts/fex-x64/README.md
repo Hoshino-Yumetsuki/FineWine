@@ -173,6 +173,12 @@ cross-prefix interference; it is **not** a security sandbox for untrusted code.
   WSD applies constant opacity once to the whole native window, preserves
   premultiplied per-pixel alpha only when requested, and uses Wine's shape
   mask for color-keyed GDI pixels. Normal D3D surfaces remain opaque.
+- An owned popup is not a D3D child plane. The display driver sends the real
+  `GW_OWNER` chain through the same generation-checked window identities.
+  WSD groups visible owners and popups in AppKit, keeps the popup eligible
+  for keyboard input, and lowers owned topmost dialogs with their fullscreen
+  owner when switching apps. Window position, process and title never imply
+  ownership. Unowned topmost windows retain their usual behavior.
 - The same `CJKFonts.swift` and `RegistryFile` that FineWine uses generate
   aliases. Only public system fonts are linked from a read-only binding. This
   implements 0193's file-loader contract on the Linux ABI, where CoreText is
@@ -197,6 +203,7 @@ python3 -IB tests/runtime/fex-x64-smoke.py "$RT"
 python3 -IB tests/runtime/fex-x64-cross.py "$RT"
 python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/shared"
 python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/text" --only-text
+python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/windows" --only-windows
 # With --build-dxmt and an available output device (silent WASAPI data):
 python3 -IB tests/runtime/fex-x64-shared.py "$RT" --work "$(mktemp -d)/bridges" --only-bridges
 # On a --d3d12 build, in addition to smoke's two visible swap chains:
