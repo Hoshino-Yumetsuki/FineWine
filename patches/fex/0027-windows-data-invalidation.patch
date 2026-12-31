@@ -1,0 +1,278 @@
+Windows: skip the thread cache walk for untracked data pages
+
+Local patch. FEX does not accept AI-written code: do not send upstream.
+Generated-by: LLM
+
+Opt in on ARM64EC and WOW64 only after successful file reads, virtual
+memory frees and view unmaps. Unmaps still call HandleImageUnmap first.
+Keep the thread list locked and exclude compilation as before.
+
+A decoder can cache an executable interval without translating every
+page in it. A failed query has zero size and cannot give a cache hit.
+Check XIntervals in host addresses before removing any permissions.
+This includes pages promoted to executable when DEP is off. On WOW64
+clip to the guest window and subtract FEX_GUEST_BASE only for the core.
+
+Conversely, a non-executable page can have a NoExec stub or be part of a
+split instruction. The per-thread page records come from mappings indexed
+in the buffer's CodePages. Changing buffers clears the thread's records.
+Range invalidation removes the shared records and purges the corresponding
+thread records under the same exclusive lock. Only a miss in every live
+buffer and in the executable intervals permits skipping that purge.
+
+Test: tests/runtime/fex-data-reads.c on x64 and WOW64 with default and
+disabled inline checks. The WOW64 fixed-view case needs runtime 0294.
+Compare tests/runtime/bench.c data-reads with varying thread counts.
+
+diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
+--- a/FEXCore/Source/Interface/Context/Context.h
++++ b/FEXCore/Source/Interface/Context/Context.h
+@@ -224,7 +224,7 @@
+ 
+   void OnCodeBufferAllocated(const std::shared_ptr<CPU::CodeBuffer>&) override;
+   void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) override;
+-  void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
++  bool InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) override;
+   void InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) override;
+   FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() override {
+     return CodeInvalidationMutex;
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -1072,20 +1072,22 @@
+   return (uintptr_t)CodePtr;
+ }
+ 
+-void ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {
++bool ContextImpl::InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) {
+   FEXCORE_PROFILE_SCOPED("InvalidateCodeBuffersCodeRange");
+ 
+   LOGMAN_THROW_A_FMT(CodeInvalidationMutex.try_lock() == false, "CodeInvalidationMutex needs to be unique_locked here");
+   std::scoped_lock lk {CodeBufferListLock};
++  bool HadCodePages = false;
+   auto it = CodeBufferList.begin();
+   while (it != CodeBufferList.end()) {
+     if (auto Strong = it->lock()) {
+-      Strong->LookupCache->InvalidateRange(Start, Length);
++      HadCodePages |= Strong->LookupCache->InvalidateRange(Start, Length);
+       it++;
+     } else {
+       it = CodeBufferList.erase(it);
+     }
+   }
++  return HadCodePages;
+ }
+ 
+ void ContextImpl::InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -133,18 +133,25 @@
+     return BlockList.erase(Address) != 0;
+   }
+ 
+-  void InvalidateRange(uint64_t Start, uint64_t Length) {
++  bool InvalidateRange(uint64_t Start, uint64_t Length) {
+     auto lk = AcquireWriteLock();
+ 
+     auto lower = CodePages.lower_bound(Start >> 12);
+-    auto upper = CodePages.upper_bound((Start + Length - 1) >> 12);
++    const auto LastPage = (Start + Length - 1) >> 12;
++    if (lower == CodePages.end() || lower->first > LastPage) {
++      return false;
++    }
++    auto upper = CodePages.upper_bound(LastPage);
+ 
+     for (auto it = lower; it != upper; it++) {
+       for (const auto& Entry : it->second) {
+         Erase(Entry, lk);
+       }
+     }
+     CodePages.erase(lower, upper);
++    // Another page may already have removed the block, but threads can
++    // still have records for this page. Report the page, not Erase's result.
++    return true;
+   }
+ 
+   void AddBlockLink(uint64_t GuestDestination, FEXCore::Context::ExitFunctionLinkData* HostLink,
+diff --git a/FEXCore/include/FEXCore/Core/Context.h b/FEXCore/include/FEXCore/Core/Context.h
+--- a/FEXCore/include/FEXCore/Core/Context.h
++++ b/FEXCore/include/FEXCore/Core/Context.h
+@@ -141,7 +141,8 @@
+   virtual void FlushAndCloseCodeMap() = 0;
+ 
+   FEX_DEFAULT_VISIBILITY virtual void ClearCodeCache(FEXCore::Core::InternalThreadState* Thread, bool NewCodeBuffer = true) = 0;
+-  FEX_DEFAULT_VISIBILITY virtual void InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
++  // Returns whether any live buffer had page records in the range, independent of execute permission.
++  FEX_DEFAULT_VISIBILITY virtual bool InvalidateCodeBuffersCodeRange(uint64_t Start, uint64_t Length) = 0;
+   FEX_DEFAULT_VISIBILITY virtual void
+   InvalidateThreadCachedCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) = 0;
+   FEX_DEFAULT_VISIBILITY virtual FEXCore::Utils::WritePriorityMutex::Mutex& GetCodeInvalidationMutex() = 0;
+diff --git a/Source/Windows/ARM64EC/Module.cpp b/Source/Windows/ARM64EC/Module.cpp
+--- a/Source/Windows/ARM64EC/Module.cpp
++++ b/Source/Windows/ARM64EC/Module.cpp
+@@ -1255,9 +1255,9 @@
+   } else {
+     if (!Status) {
+       if (Size) {
+-        InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), Size, true);
++        InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), Size, true, FEX::Windows::ThreadInvalidation::IfTracked);
+       } else if (WholeAllocation.Size) {
+-        InvalidationTracker->InvalidateAlignedInterval(WholeAllocation.Base, WholeAllocation.Size, true);
++        InvalidationTracker->InvalidateAlignedInterval(WholeAllocation.Base, WholeAllocation.Size, true, FEX::Windows::ThreadInvalidation::IfTracked);
+       }
+     }
+     ThreadCreationMutex.unlock();
+@@ -1303,7 +1303,7 @@
+   } else {
+     if (!Status && View.Size) {
+       HandleImageUnmap(View.Base, View.Size);
+-      InvalidationTracker->InvalidateAlignedInterval(View.Base, View.Size, true);
++      InvalidationTracker->InvalidateAlignedInterval(View.Base, View.Size, true, FEX::Windows::ThreadInvalidation::IfTracked);
+     }
+     ThreadCreationMutex.unlock();
+   }
+@@ -1385,7 +1385,7 @@
+ 
+   if (After && Status == STATUS_SUCCESS) {
+     std::scoped_lock Lock(ThreadCreationMutex);
+-    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
++    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), Size, false, FEX::Windows::ThreadInvalidation::IfTracked);
+   }
+ }
+ 
+diff --git a/Source/Windows/Common/InvalidationTracker.cpp b/Source/Windows/Common/InvalidationTracker.cpp
+--- a/Source/Windows/Common/InvalidationTracker.cpp
++++ b/Source/Windows/Common/InvalidationTracker.cpp
+@@ -251,7 +251,7 @@
+   return {Base, End - Base};
+ }
+ 
+-void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free) {
++void InvalidationTracker::InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free, ThreadInvalidation Policy) {
+   if (!Address) {
+     // Match the Windows behaviour when passed a NULL base address.
+     Size = std::numeric_limits<uint64_t>::max();
+@@ -265,13 +265,24 @@
+   }
+ 
+   std::scoped_lock CodeLock(CTX.GetCodeInvalidationMutex());
++  const FEXCore::IntervalList<uint64_t>::Interval Interval {AlignedBase, AlignedBase + AlignedSize};
++  // Only consider ordinary nonempty ranges with a representable page-aligned end.
++  constexpr auto MaxEnd = FEXCore::Utils::FEX_PAGE_MASK;
++  const bool CheckData = Policy == ThreadInvalidation::IfTracked && AlignedBase && Size && Address < MaxEnd && Size <= MaxEnd - Address;
++  // XIntervals includes DEP-promoted pages and uses host addresses, even on WOW64.
++  // Check before removal: a decoder can cache an entire executable interval.
++  bool SkipIfUncached = false;
+   if (Free) {
+     std::unique_lock Lock(IntervalsLock);
+-    XIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+-    RWXIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
+-    DEPPromotedIntervals.Remove({AlignedBase, AlignedBase + AlignedSize});
++    SkipIfUncached = CheckData && !XIntervals.Intersect(Interval);
++    XIntervals.Remove(Interval);
++    RWXIntervals.Remove(Interval);
++    DEPPromotedIntervals.Remove(Interval);
++  } else if (CheckData) {
++    std::shared_lock Lock(IntervalsLock);
++    SkipIfUncached = !XIntervals.Intersect(Interval);
+   }
+-  InvalidateIntervalInternalLocked(AlignedBase, AlignedSize);
++  InvalidateIntervalInternalLocked(AlignedBase, AlignedSize, SkipIfUncached);
+ }
+ 
+ void InvalidationTracker::ReprotectRWXIntervals(uint64_t Address, uint64_t Size) {
+@@ -418,22 +429,27 @@
+   return PAGE_EXECUTE_READWRITE;
+ }
+ 
+-void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uint64_t Size) {
++void InvalidationTracker::InvalidateIntervalInternalLocked(uint64_t Address, uint64_t Size, bool SkipIfUncached) {
+   // NOTE: This assumes CodeInvalidationMutex is locked by the caller
+   if (FEX_GUEST_BASE) {
+     // FineWine 32-bit: this tracker works in host addresses, the core in guest ones. Only the
+     // part of the range that is inside the guest's window holds guest code.
+     const uint64_t WindowEnd = FEX_GUEST_BASE + (1ULL << 32);
+     const uint64_t End = Size > ~0ULL - Address ? ~0ULL : Address + Size;
+     const uint64_t ClippedStart = std::max<uint64_t>(Address, FEX_GUEST_BASE);
+     const uint64_t ClippedEnd = std::min<uint64_t>(End, WindowEnd);
+     if (ClippedStart >= ClippedEnd) {
+       return;
+     }
+     Address = ClippedStart - FEX_GUEST_BASE;
+     Size = ClippedEnd - ClippedStart;
+   }
+-  CTX.InvalidateCodeBuffersCodeRange(Address, Size);
++  // Test guest pages after WOW64 clipping and rebasing. The buffer's page
++  // index covers NoExec stubs and both pages of a split instruction.
++  const bool HadCodePages = CTX.InvalidateCodeBuffersCodeRange(Address, Size);
++  if (SkipIfUncached && !HadCodePages) {
++    return;
++  }
+   for (auto Thread : Threads) {
+     CTX.InvalidateThreadCachedCodeRange(Thread.second, Address, Size);
+   }
+diff --git a/Source/Windows/Common/InvalidationTracker.h b/Source/Windows/Common/InvalidationTracker.h
+--- a/Source/Windows/Common/InvalidationTracker.h
++++ b/Source/Windows/Common/InvalidationTracker.h
+@@ -17,6 +17,8 @@
+ }
+ 
+ namespace FEX::Windows {
++enum class ThreadInvalidation { Always, IfTracked };
++
+ /**
+  * @brief Handles SMC and regular code invalidation
+  */
+@@ -32,7 +34,7 @@
+     uint64_t Size;
+   };
+   AllocationRange QueryAllocationRange(uint64_t Address);
+-  void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free);
++  void InvalidateAlignedInterval(uint64_t Address, uint64_t Size, bool Free, ThreadInvalidation Policy = ThreadInvalidation::Always);
+   void ReprotectRWXIntervals(uint64_t Address, uint64_t Size);
+   bool HandleRWXAccessViolation(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC, uint64_t FaultAddress);
+   // FineWine: whether a fault at this address can be one HandleRWXAccessViolation handles; needs no
+@@ -49,7 +51,7 @@
+   void DetectMonoBackpatcherBlock(FEXCore::Core::InternalThreadState* Thread, uint64_t HostPC);
+   void DisableSMCDetection();
+   // NOTE: This assumed CodeInvalidationMutex is locked by the caller
+-  void InvalidateIntervalInternalLocked(uint64_t Address, uint64_t Size);
++  void InvalidateIntervalInternalLocked(uint64_t Address, uint64_t Size, bool SkipIfUncached = false);
+ 
+   // NOTE: If ForWriteLocked is true then this assumes CodeInvalidationMutex is locked by the caller,
+   // and any code in the range will be invalidated before protection as RWX, otherwise protects as RX if false.
+diff --git a/Source/Windows/WOW64/Module.cpp b/Source/Windows/WOW64/Module.cpp
+--- a/Source/Windows/WOW64/Module.cpp
++++ b/Source/Windows/WOW64/Module.cpp
+@@ -1063,9 +1063,9 @@
+   } else {
+     if (!Status) {
+       if (Size) {
+-        InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), Size, true);
++        InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), Size, true, FEX::Windows::ThreadInvalidation::IfTracked);
+       } else if (WholeAllocation.Size) {
+-        InvalidationTracker->InvalidateAlignedInterval(WholeAllocation.Base, WholeAllocation.Size, true);
++        InvalidationTracker->InvalidateAlignedInterval(WholeAllocation.Base, WholeAllocation.Size, true, FEX::Windows::ThreadInvalidation::IfTracked);
+       }
+     }
+     ThreadCreationMutex.unlock();
+@@ -1088,7 +1088,7 @@
+   } else {
+     if (!Status && View.Size) {
+       HandleImageUnmap(View.Base, View.Size);
+-      InvalidationTracker->InvalidateAlignedInterval(View.Base, View.Size, true);
++      InvalidationTracker->InvalidateAlignedInterval(View.Base, View.Size, true, FEX::Windows::ThreadInvalidation::IfTracked);
+     }
+     ThreadCreationMutex.unlock();
+   }
+@@ -1103,8 +1103,8 @@
+   // See arm64ec `BTCpu64NotifyReadFile` for why this like this.
+   if (After && Status == STATUS_SUCCESS) {
+     std::scoped_lock Lock(ThreadCreationMutex);
+-    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), static_cast<uint64_t>(Size), false);
++    InvalidationTracker->InvalidateAlignedInterval(reinterpret_cast<uint64_t>(Address), Size, false, FEX::Windows::ThreadInvalidation::IfTracked);
+   }
+ }
+ 
+ void BTCpuNotifyProcessExecuteFlagsChange(ULONG Flags) {
