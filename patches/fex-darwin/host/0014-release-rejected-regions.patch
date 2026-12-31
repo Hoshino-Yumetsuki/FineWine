@@ -1,0 +1,38 @@
+Return rejected regional images to the sender as unshown.
+
+The guest tracks the buffer and serial before sending. If the window closed
+or a child owns the overlay, no frame reaches the display queue. Send the
+release before the error, as for rejected child images.
+
+Test: tests/winemac/fex-region-release.m
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -2625,11 +2625,19 @@
+   }
+   case WSD_PRESENT_REGION: {
+     NEED(wsd_present_region);
+-    WsdWindow *w = [self win:m->present.window_id req:type];
+-    if (!w) break;
+-    if (w.overlay.childId) { [self error:type code:-EBUSY]; break; }
+-    if (!m->width || !m->height) { [w removeOverlay]; break; }
+-    WsdBuffer *b = self.buffers[@(m->present.buffer_id)];
++    WsdWindow *w = self.windows[@(m->present.window_id)];
++    BOOL image = m->width && m->height;
++    WsdBuffer *b = image ? self.buffers[@(m->present.buffer_id)] : nil;
++    if (!w || w.overlay.childId) {
++      /* A refused image never reaches enqueue. Only its sender can reuse it. */
++      if (b && m->present.window_id && n == sizeof(*m)) {
++        struct wsd_ev_release drop = {b.bufferId, 0, m->present.serial};
++        [self send:WSD_EV_RELEASE payload:&drop len:sizeof(drop) extra:nil];
++      }
++      [self error:type code:w ? -EBUSY : -ENOENT];
++      break;
++    }
++    if (!image) { [w removeOverlay]; break; }
+     if (!b) { [self error:type code:-ENOENT]; break; }
+     WsdWindow *o = [w overlayAt:NSMakeRect(m->x, m->y, m->width, m->height)];
+     [o enqueue:b present:&m->present];
