@@ -304,6 +304,41 @@ renderer and non-WebView controls, quoting, duplicate prevention, feature-list
 merging and overrides. It does **not** start WebView2, prove that a renderer
 accepted a V8 flag, measure performance or verify presentation.
 
+#### Optional offline WebView2 probe
+
+To distinguish a page crash from a shutdown error, supply an x64 fixed-version
+WebView2 Runtime and an SDK with `ICoreWebView2Environment8`. No Microsoft
+binaries are distributed by this test. With `SDK` pointing to the SDK's
+`build/native/include` and LLVM-MinGW on `PATH`, build the host:
+
+```sh
+x86_64-w64-mingw32-clang++ -std=c++17 -fms-extensions -municode -static \
+    -isystem "$SDK" -O2 -Wall -Wextra -Werror tests/runtime/fex-x64-webview.cpp \
+    -o fex-x64-webview.exe -lole32 -luuid -luser32
+```
+
+In a **network-isolated, disposable** x64 prefix, put this executable and the
+SDK's x64 `WebView2Loader.dll` in `C:\OfflineWV`. Put the clean fixed-version
+runtime there under `Runtime\` (directly containing `msedgewebview2.exe`).
+Do not use a browser profile or an existing application directory. The probe
+requires a fresh `Profile\` and creates it itself. With the same private `HOME`
+and `P` naming that prefix's metadata directory:
+
+```sh
+"$RT/runner.py" launch --prefix "$P" --target x64 \
+    --path 'C:\OfflineWV\fex-x64-webview.exe' --arg chart --arg 2 --arg 5 --wait tree
+```
+
+Modes are `plain`, `canvas`, `chart` and `list`; the numbers select rounds
+and seconds after the first heartbeat. Pages use `NavigateToString` without
+external assets. A passing `page-loop` verifies navigation and JavaScript
+progress, not pixels. Check `ProcessFailed`, `renderer_AV`, renderer exits
+and `BrowserProcessExited` separately. A missing or abnormal browser exit
+fails the final summary even when all pages progressed normally. A browser
+`0x80000003` after `Close` is not a renderer `0xc0000005` during navigation.
+
+#### Windows locale
+
 To check Windows rather than just the launch plan, use a **new disposable**
 FEX prefix (`$P` is its metadata directory, with the same private `HOME` as
 above). Start with Automatic and no explicit locale overrides:
