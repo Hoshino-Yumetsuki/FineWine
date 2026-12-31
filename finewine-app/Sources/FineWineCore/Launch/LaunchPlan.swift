@@ -658,30 +658,36 @@ public struct LaunchPlanner {
         return SteamAppIDFinder.appID(forProgramAt: exe)
     }
 
-    /// The fixes a game gets by itself, if the prefix allows it and the runtime has the switches.
+    /// The fixes a game gets, if the prefix allows it and the runtime has the switches: the known
+    /// ones, with the prefix's own changes to them.
     public func gameFixes(for program: Program) -> GameFixes {
-        guard prefix.metadata.settings.gameFixes, runtime.supports(.compatSwitches),
-              let id = realSteamAppID(for: program) else { return GameFixes() }
-        return GameFixes.fixes(forSteamAppID: id)
+        let settings = prefix.metadata.settings
+        guard settings.gameFixes, runtime.supports(.compatSwitches) else { return GameFixes() }
+        let known = realSteamAppID(for: program).map { GameFixes.fixes(forSteamAppID: $0) } ?? GameFixes()
+        return known.changed(by: settings.gameFixChanges)
     }
 
-    /// Whether the program is a game with known fixes that work with this runtime, whatever the
-    /// prefix's "Known fixes for games" setting says. It reads the game's files.
-    public func hasKnownFixes(for program: Program) -> Bool {
-        guard !program.isCommand else { return false }
-        if !GameFixes.launchArguments(forWindowsPath: program.windowsPath).isEmpty { return true }
-        guard let id = realSteamAppID(for: program) else { return false }
-        let fixes = GameFixes.fixes(forSteamAppID: id)
-        if fixes.unrealEngine != nil { return true }
-        guard runtime.supports(.compatSwitches) else { return false }
-        return !fixes.environment.isEmpty || !fixes.dllOverrides.isEmpty
-            || (!fixes.startupDialogExecutables.isEmpty && runtime.dialogAnswerer != nil)
+    /// The program's known fixes that work with this runtime, whatever the prefix's settings say
+    /// about them. It reads the game's files.
+    public func knownFixes(for program: Program) -> [KnownGameFix] {
+        guard !program.isCommand else { return [] }
+        let arguments = GameFixes.knownArguments(forWindowsPath: program.windowsPath)
+        guard let id = realSteamAppID(for: program) else { return arguments }
+        return arguments + GameFixes.fixes(forSteamAppID: id).list(source: GameFixTable.bundled.sources[id] ?? "").filter {
+            switch $0.kind {
+            case .unrealEngine: return true
+            case .startupDialogs: return runtime.supports(.compatSwitches) && runtime.dialogAnswerer != nil
+            default: return runtime.supports(.compatSwitches)
+            }
+        }
     }
 
     /// The Unreal Engine settings the game gets by itself (`GameFixes.unrealEngine`), if the
     /// prefix allows game fixes. Unlike the switches, these need nothing from the runtime.
     public func unrealEngineSettings(for program: Program) -> UnrealEngineSettings? {
-        guard prefix.metadata.settings.gameFixes, let id = realSteamAppID(for: program) else { return nil }
+        let settings = prefix.metadata.settings
+        guard settings.gameFixes, !settings.gameFixChanges.off.contains(.unrealEngine),
+              let id = realSteamAppID(for: program) else { return nil }
         return GameFixes.fixes(forSteamAppID: id).unrealEngine
     }
 
@@ -789,7 +795,8 @@ public struct LaunchPlanner {
             arguments = program.wineCommand
         } else {
             arguments = [program.windowsPath]
-            if prefix.metadata.settings.gameFixes {
+            let settings = prefix.metadata.settings
+            if settings.gameFixes, !settings.gameFixChanges.off.contains(.launchArguments) {
                 arguments += GameFixes.launchArguments(forWindowsPath: program.windowsPath)
                     .filter { !program.arguments.contains($0) }
             }
@@ -826,6 +833,10 @@ public struct LaunchPlanner {
         // What the game is known to need (Proton's table). The prefix's and the program's own
         // variables keep the last word; a DLL the user has an override for is left alone.
         let fixes = program.isCommand ? GameFixes() : gameFixes(for: program)
+        if !program.isCommand, prefix.metadata.settings.gameFixes,
+           let note = prefix.metadata.settings.gameFixChanges.effective(withSwitches: runtime.supports(.compatSwitches)).note {
+            notes.append(note)
+        }
         for (name, value) in fixes.environment where env[name] == nil { env[name] = value }
         // The dialog answerer clicks the game's Windows message boxes. Shown as Mac alerts
         // (runtime 0103, the macMessageBoxes setting) there is no Windows box for it to find,

@@ -181,10 +181,16 @@ struct MainWindow: View {
             ProfileManagerSheet { profile in pendingNewPrefixProfileID = profile.id }
                 .environmentObject(model)
         }
+        // The profile manager shows it itself while it is open: one sheet at a time.
+        .sheet(item: Binding(get: { model.showsProfileManager ? nil : model.shownProfilePreview },
+                             set: { model.shownProfilePreview = $0 })) { preview in
+            // A sheet of its own for each: the next must not start with the last one's prefix.
+            ProfilePreviewSheet(preview: preview).id(preview.id).environmentObject(model)
+        }
         .sheet(item: $model.runnerProgramsRequest) { request in
             RunnerProgramsSheet(prefixID: request.id).environmentObject(model)
         }
-        .alert(item: $model.alert) { alert in
+        .alert(item: Binding(get: { model.showsProfileManager ? nil : model.shownAlert }, set: { model.shownAlert = $0 })) { alert in
             Alert(title: Text(alert.title), message: Text(alert.message), dismissButton: .default(Text(l10n.tr("app.ok"))))
         }
         .onAppear {

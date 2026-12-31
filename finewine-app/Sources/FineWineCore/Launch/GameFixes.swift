@@ -65,6 +65,12 @@ public struct GameFixes: Equatable, Sendable {
         programFix(forWindowsPath: windowsPath)?.launchArguments ?? []
     }
 
+    /// The fix of `launchArguments`, to show it.
+    static func knownArguments(forWindowsPath windowsPath: String) -> [KnownGameFix] {
+        guard let program = programFix(forWindowsPath: windowsPath), !program.launchArguments.isEmpty else { return [] }
+        return [KnownGameFix(kind: .launchArguments, detail: program.launchArguments.joined(separator: " "), source: program.source)]
+    }
+
     private static func programFix(forWindowsPath windowsPath: String) -> GameFixTable.ProgramFix? {
         GameFixTable.bundled.programs[WindowsPath.lastComponent(windowsPath).lowercased()]
     }

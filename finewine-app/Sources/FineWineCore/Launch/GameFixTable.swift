@@ -12,9 +12,12 @@ struct GameFixTable {
     let games: [String: GameFixes]
     /// By the file name of the program, in lower case.
     let programs: [String: ProgramFix]
+    /// Where each game's fixes come from, by Steam app id.
+    let sources: [String: String]
 
     struct ProgramFix: Equatable {
         var name: String
+        var source: String
         var moltenVKOnly: Bool
         var launchArguments: [String]
     }
@@ -31,12 +34,13 @@ struct GameFixTable {
             return try GameFixTable(json: Data(PackageResources.game_fixes_json))
         } catch {
             NSLog("FineWine: game-fixes.json was rejected, so no game gets its known fixes: \(error)")
-            return GameFixTable(games: [:], programs: [:])
+            return GameFixTable(games: [:], programs: [:], sources: [:])
         }
     }()
 
-    private init(games: [String: GameFixes], programs: [String: ProgramFix]) {
+    private init(games: [String: GameFixes], programs: [String: ProgramFix], sources: [String: String]) {
         self.games = games
+        self.sources = sources
         self.programs = programs
     }
 
@@ -46,12 +50,13 @@ struct GameFixTable {
         let format = try file.integer("format")
         guard format == Self.format else { throw Invalid("file: format \(format) is not \(Self.format)") }
 
-        var games: [String: GameFixes] = [:]
+        var games: [String: GameFixes] = [:], sources: [String: String] = [:]
         for entry in try file.list("games") {
             let fields = try Fields(entry, at: "game", allowed: ["steamAppID", "name", "fixes", "reason", "source", "seen"])
             let id = try fields.string("steamAppID", matching: "[1-9][0-9]{0,11}")
             guard games[id] == nil else { throw Invalid("game \(id): listed twice") }
             try fields.checkNotes()
+            sources[id] = try fields.string("source")
             games[id] = try Self.gameFixes(fields.value("fixes"), at: "game \(id)")
         }
 
@@ -66,10 +71,11 @@ struct GameFixTable {
             guard !fixes.isEmpty else { throw Invalid("program \(executable): no fixes") }
             programs[executable] = ProgramFix(
                 name: try fields.string("name"),
+                source: try fields.string("source"),
                 moltenVKOnly: try fixes.flag("moltenVKOnly"),
                 launchArguments: try fixes.strings("launchArguments", matching: "-[A-Za-z0-9_.=-]+"))
         }
-        self.init(games: games, programs: programs)
+        self.init(games: games, programs: programs, sources: sources)
     }
 
     /// A program's file name, with no folder.
@@ -81,25 +87,12 @@ struct GameFixTable {
             "ignoreStartupShowWindow", "kosmicKrispFakeDepthBounds", "dllOverrides", "startupDialogs", "unrealEngine",
         ])
         var fixes = GameFixes()
-        // The game reads memory it has just freed.
-        if try fields.flag("heapDelayFree") { fixes.environment["WINE_HEAP_DELAY_FREE"] = "1" }
-        // The game reads memory it never wrote.
-        if try fields.flag("heapZeroMemory") { fixes.environment["WINE_HEAP_ZERO_MEMORY"] = "1" }
-        if try fields.flag("heapTopDown") { fixes.environment["WINE_HEAP_TOP_DOWN"] = "1" }
-        // The most processors the game copes with. Proton's entry for DIRT 5 ("performance cores
-        // only") is left out: the runtime limits the count and cannot choose which cores.
+        for kind in GameFixKind.switches where try fields.flag(kind.rawValue) { fixes.turnOn(kind) }
         if fields.has("processorLimit") {
             let limit = try fields.integer("processorLimit")
-            guard (1...64).contains(limit) else { throw Invalid("\(place): processorLimit \(limit) is not 1 to 64") }
-            fixes.environment["WINE_CPU_TOPOLOGY"] = String(limit)
+            guard GameFixKind.processorLimits.contains(limit) else { throw Invalid("\(place): processorLimit \(limit) is not 1 to 64") }
+            fixes.turnOn(.processorLimit, value: String(limit))
         }
-        // The game's own OpenSSL crashes when it uses the processor's SHA instructions.
-        if try fields.flag("noSHAInOpenSSL") { fixes.environment["OPENSSL_ia32cap"] = "~0x20000000" }
-        // The game's first window must not take the show state its launcher started it with
-        // (runtime patch 0122; Proton's table, newer than Proton 11.0-2e).
-        if try fields.flag("ignoreStartupShowWindow") { fixes.environment["WINE_IGNORE_STARTUP_SHOW_WINDOW"] = "1" }
-        // A KosmicKrisp driver option (a Mesa driconf name); MoltenVK ignores it.
-        if try fields.flag("kosmicKrispFakeDepthBounds") { fixes.environment["kk_fake_depth_bounds"] = "true" }
         // The game brings its own copy of a system library and needs it used first, or must not
         // find a library at all ("d").
         if fields.has("dllOverrides") {

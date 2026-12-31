@@ -16,6 +16,27 @@ opens a panel that says they are applied by themselves, with one switch to turn 
 the same setting as Configuration → "Known fixes for games", stored at once and used from the
 game's next start.
 
+Under **Advanced** the panel lists each fix with where it comes from. One can be turned off
+alone, and a plain switch or a processor limit can be added. `moltenVKOnly` is not listed: it
+chooses the Vulkan driver and does not follow the switch. For a game with no known fixes the
+same panel opens from Configuration → Graphics → "Game fixes in detail".
+
+These changes are part of the prefix's settings (`gameFixChanges`), so they apply to every
+program in the prefix and a **profile** carries them:
+
+```json
+"gameFixChanges": {"off": ["heapDelayFree"], "added": ["heapZeroMemory"], "processorLimit": 8}
+```
+
+They use the names of this file and are checked as strictly: no libraries, arguments or
+variables can come in this way. A shared `.finewine` file with a fix this FineWine does not know,
+or a value out of range, is refused whole. One that changes the fixes is written as version 2,
+which an older FineWine refuses instead of leaving the fixes out.
+
+Opening a `.finewine` file says what it sets before it is added or used, its environment
+variables and library orders included. When a prefix is switched this way, the settings it had are
+kept as a profile first. The launch log says when a prefix changes the fixes.
+
 ## Adding a game
 
 Add one line to `games`, in order of Steam app id, and run `swift test` in `finewine-app/`:
@@ -53,4 +74,4 @@ and `launchArguments` (each starting with `-`).
 `GameFixTable` rejects the whole file for one unknown name, value out of range, repeated game or
 entry without a `source`, and says which entry it was. The unit tests read the same file, so a
 mistake fails there. The file has no way to name an environment variable: a new kind of fix has
-to be added to `GameFixTable.swift` first.
+to be added to `GameFixKind` and `GameFixTable.swift` first.

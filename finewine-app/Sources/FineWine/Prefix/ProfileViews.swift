@@ -63,6 +63,11 @@ struct ProfileManagerSheet: View {
         .frame(width: 560)
         .background { Backdrop() }
         .onAppear { model.reloadProfiles() }
+        .sheet(item: $model.shownProfilePreview) { ProfilePreviewSheet(preview: $0).id($0.id).environmentObject(model) }
+        // The window's own alert would stay behind this sheet.
+        .alert(item: $model.shownAlert) { alert in
+            Alert(title: Text(alert.title), message: Text(alert.message), dismissButton: .default(Text(l10n.tr("app.ok"))))
+        }
     }
 }
 
@@ -163,6 +168,8 @@ private struct ProfileRow: View {
             (l10n.tr("profile.detail_retina"), s.retinaMode ? yes : no),
             (l10n.tr("profile.detail_dlss"), s.dlssThroughMetalFX ? yes : no),
         ]
+        let fixes = SettingsChanges.gameFixes(in: s)
+        if !fixes.isEmpty { rows.append((l10n.tr("gamefix.choose_label"), fixes.joined(separator: "\n"))) }
         if let desktop = s.virtualDesktop {
             rows.append((l10n.tr("profile.detail_desktop"), "\(desktop.width) × \(desktop.height)"))
         }

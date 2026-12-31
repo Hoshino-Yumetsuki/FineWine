@@ -82,7 +82,7 @@ struct PrefixTagLine: View {
     @Environment(\.openSettings) private var openSettings
     let prefix: Prefix
     @Binding var section: PrefixSection
-    @State private var hasKnownFixes = false
+    @State private var knownFixes: [KnownGameFix] = []
 
     var body: some View {
         let busy = model.busy[prefix.id] != nil
@@ -109,7 +109,9 @@ struct PrefixTagLine: View {
                 Pill(text: l10n.tr("steam.prefix_pill"), symbol: "gamecontroller.fill", tint: Look.accent)
                     .help(l10n.tr("steam.prefix_pill_help", appID))
             }
-            if hasKnownFixes { GameFixesTag(prefix: prefix) }
+            if !model.isOnRunner(prefix), !knownFixes.isEmpty || !prefix.metadata.settings.gameFixChanges.isEmpty {
+                GameFixesTag(prefix: prefix, known: knownFixes)
+            }
             if let profile = model.profile(for: prefix) {
                 Pill(text: profile.settings == prefix.metadata.settings
                         ? profile.name : l10n.tr("profile.pill_changed", profile.name),
@@ -125,7 +127,7 @@ struct PrefixTagLine: View {
             }
             ForEach(model.tags(for: prefix)) { TagPill(tag: $0) }
         }
-        .findsKnownGameFixes(of: prefix, runtimeID: model.runtime(for: prefix)?.id, found: $hasKnownFixes)
+        .findsKnownGameFixes(of: prefix, runtimeID: model.runtime(for: prefix)?.id, found: $knownFixes)
     }
 }
 

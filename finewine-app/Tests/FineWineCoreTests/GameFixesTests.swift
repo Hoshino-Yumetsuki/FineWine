@@ -146,7 +146,7 @@ final class StartupDialogTests: XCTestCase {
         ]
         for (index, item) in cases.enumerated() {
             let prefix = try item.fixture.prefix(withGameAt: item.path, steamAppID: item.id, name: "P\(index)")
-            XCTAssertEqual(item.fixture.service.hasKnownGameFixes(prefix), item.expected, item.why)
+            XCTAssertEqual(!item.fixture.service.knownGameFixes(prefix).isEmpty, item.expected, item.why)
         }
     }
 
@@ -165,7 +165,7 @@ final class StartupDialogTests: XCTestCase {
         XCTAssertEqual(stored.metadata.appliedSettings?.gameFixes, false)
         XCTAssertNotEqual(stored.metadata.appliedSettings?.dpi, 144, "the other change still waits")
         XCTAssertNil(try f.service.planner(for: stored).dialogAnswererPlan(for: stored.metadata.programs[0]))
-        XCTAssertTrue(f.service.hasKnownGameFixes(stored), "the tag stays, to turn them on again")
+        XCTAssertFalse(f.service.knownGameFixes(stored).isEmpty, "the tag stays, to turn them on again")
 
         let on = try f.service.setGameFixes(true, in: stored)
         XCTAssertNotNil(try f.service.planner(for: on).dialogAnswererPlan(for: on.metadata.programs[0]))
