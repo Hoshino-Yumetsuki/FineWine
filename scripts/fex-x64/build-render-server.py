@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Build only the native macOS arm64 Neptune render server from local inputs."""
+"""Build the native macOS arm64 Neptune VTEST and render servers from local inputs."""
 
 import argparse
+import hashlib
+import mmap
 import os
 from pathlib import Path
 import platform
@@ -16,14 +18,15 @@ COMPONENTS = runpy.run_path(str(HERE / 'build-components.py'))
 PREP = COMPONENTS['PREP']
 NEPTUNE = COMPONENTS['NEPTUNE']._replace(inputs=('virglrenderer',))
 require = COMPONENTS['require']
-SERVER = 'virgl_render_server'
+# Paths relative to both Meson's install prefix and the runner's graphics directory.
+SERVERS = {'virgl_test_server': 'bin', 'virgl_render_server': 'libexec'}
 EPOXY = dict(url='https://download.gnome.org/sources/libepoxy/1.5/libepoxy-1.5.10.tar.xz', size=223528,
              sha256='072cda4b59dd098bba8c2363a6247299db1fa89411dc221c8b81b8ee8192e623')
 
 
-def compile_server(work, python, epoxy, jobs):
+def compile_servers(work, python, epoxy, jobs):
     meson = [python, '-IB', '-m', 'mesonbuild.mesonmain']
-    options = ['--wrap-mode=nodownload', '--buildtype=release', '-Dtests=false']
+    options = ['--wrap-mode=nodownload', '--buildtype=release', '--default-library=static', '-Dtests=false']
     ninja = [work / 'bin/ninja', '-j', str(jobs), '-C']
     # Virgl requires epoxy even without EGL and GLX. Keep its headers, library
     # and pkg-config metadata private and exclude host package search paths.
@@ -34,25 +37,29 @@ def compile_server(work, python, epoxy, jobs):
                     '-Ddocs=false', '-Dglx=no', '-Degl=no', '-Dx11=false'], cwd=work, check=True)
     subprocess.run([*ninja, 'epoxy', 'install'], cwd=work, check=True)
 
-    # The process worker uses Neptune from libvirgl.a. Drop unused dylib
-    # links and stage the installed executable without build-tree rpaths.
+    # VTEST and its process worker must use the same patched virglrenderer,
+    # not the dylibs in the graphics archive. Stage Meson's installed images.
     subprocess.run([*meson, 'setup', 'host', 'src/virglrenderer', *options, '--prefix=/usr', '--libexecdir=libexec',
-                    '-Dneptune=true', '-Dvenus=false', '-Dvtest=false', '-Dcheck-gl-errors=false',
+                    '-Dneptune=true', '-Dvenus=false', '-Dvtest=true', '-Dcheck-gl-errors=false',
                     '-Drender-server-mode=process', '-Drender-server-worker=process',
                     '-Dc_link_args=-Wl,-dead_strip_dylibs'], cwd=work, check=True)
-    subprocess.run([*ninja, 'host', f'server/{SERVER}'], cwd=work, check=True)
+    subprocess.run([*ninja, 'host', 'vtest/virgl_test_server', 'server/virgl_render_server'], cwd=work, check=True)
     subprocess.run([*meson, 'install', '-C', 'host', '--no-rebuild', '--destdir', work / 'stage'],
                    cwd=work, check=True)
-    return work / 'stage/usr/libexec' / SERVER
+    return work / 'stage/usr'
 
 
-def verify(binary):
-    runpy.run_path(str(HERE / 'verify-images.py'))['check_file'](None, binary, 'fex')
+def verify(binary, work):
+    subprocess.run(['/usr/bin/codesign', '--verify', '--strict', binary], check=True)
     lines = subprocess.check_output(['/usr/bin/otool', '-L', binary], text=True).splitlines()[1:]
     deps = [line.strip().partition(' (compatibility version')[0] for line in lines]
     require(deps and all(name.startswith(('/System/Library/', '/usr/lib/')) and '..' not in Path(name).parts
-                         for name in deps), f'unexpected {SERVER} dependencies: {deps}')
-    print(f"{COMPONENTS['sha256'](binary)}  {SERVER}")
+                         for name in deps), f'unexpected {binary.name} dependencies: {deps}')
+    commands = subprocess.check_output(['/usr/bin/otool', '-l', binary], text=True)
+    require('cmd LC_RPATH' not in commands, f'unexpected {binary.name} runtime search path')
+    with binary.open('rb') as image, mmap.mmap(image.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        require(data.find(os.fsencode(work)) == -1, f'{binary.name} contains a private build path')
+        print(f'{hashlib.sha256(data).hexdigest()}  {binary.name}')
 
 
 def build(args):
@@ -62,7 +69,7 @@ def build(args):
         path = shutil.which(name, path=f"{python.parent}:{os.environ.get('PATH', '')}")
         require(path, f'native {name} required on PATH')
         tools[name] = Path(path).absolute()
-    with COMPONENTS['workspace'](args, (SERVER,), args.venv, args.epoxy) as work:
+    with COMPONENTS['workspace'](args, SERVERS, args.venv, args.epoxy) as work:
         for name, path in tools.items():
             (work / 'bin' / name).symlink_to(path)
         COMPONENTS['check_compilers'](work / 'bin', tools)
@@ -76,9 +83,14 @@ def build(args):
         epoxy = PREP['extract'](archive, work)
         COMPONENTS['snapshot'](args, work / 'src')
         COMPONENTS['apply_patches'](work / 'src', args.patch_dir)
-        binary = compile_server(work, python, epoxy, args.jobs)
-        verify(binary)
-        os.link(binary, work / 'result' / SERVER)
+        installed = compile_servers(work, python, epoxy, args.jobs)
+        check_file = runpy.run_path(str(HERE / 'verify-images.py'))['check_file']
+        for name, directory in SERVERS.items():
+            binary = installed / directory / name
+            check_file(None, binary, 'fex')
+            subprocess.run(['/usr/bin/codesign', '-s', '-', '-f', binary], check=True)
+            verify(binary, work)
+            os.link(binary, work / 'result' / name)
 
 
 def main():
@@ -89,7 +101,7 @@ def main():
     parser.add_argument('--venv', type=Path, default=PREP['ROOT'] / 'pe-lab/py', help='native Meson and PyYAML venv')
     parser.add_argument('--epoxy', type=Path, required=True, help='local libepoxy-1.5.10.tar.xz archive')
     parser.add_argument('--patch-dir', type=Path, action='append', default=[], help='trusted *.patch or *.diff files')
-    parser.add_argument('--output', type=Path, required=True, help=f'new directory for {SERVER} only')
+    parser.add_argument('--output', type=Path, required=True, help='new directory for both signed server executables')
     parser.add_argument('--jobs', type=int, default=os.getenv('JOBS', '3'))
     args = parser.parse_args()
     require(args.jobs in (1, 2, 3), '--jobs / JOBS must be 1, 2 or 3')
@@ -101,7 +113,7 @@ def main():
     args.patch_dir = [p.resolve(strict=True) for p in args.patch_dir]
     # verified_copy opens the archive itself with O_NOFOLLOW.
     args.epoxy = args.epoxy.parent.resolve(strict=True) / args.epoxy.name
-    print(f'{NEPTUNE.path} {NEPTUNE.commit} | {SERVER} | jobs {args.jobs}', flush=True)
+    print(f'{NEPTUNE.path} {NEPTUNE.commit} | {", ".join(SERVERS)} | jobs {args.jobs}', flush=True)
     build(args)
 
 

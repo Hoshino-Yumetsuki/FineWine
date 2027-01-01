@@ -174,7 +174,8 @@ def stage_kmdf(output, provider, digest):
 
 def build_render_server(work, cache, output):
     script = HERE / 'build-render-server.py'
-    pin = runpy.run_path(str(script))['EPOXY']
+    builder = runpy.run_path(str(script))
+    pin = builder['EPOXY']
     name = pin['url'].rsplit('/', 1)[1]
     epoxy = cache / name
     if not os.path.lexists(epoxy):
@@ -185,10 +186,8 @@ def build_render_server(work, cache, output):
     dest = work / 'render-server'
     run(sys.executable, '-IB', script, '--epoxy', epoxy, '--patch-dir', PATCHES / 'render-server',
         '--output', dest)
-    server = dest / 'virgl_render_server'
-    run('/usr/bin/codesign', '-s', '-', '-f', server)
-    run('/usr/bin/codesign', '--verify', '--strict', server)
-    server.replace(output / 'graphics/libexec/virgl_render_server')
+    for server, directory in builder['SERVERS'].items():
+        (dest / server).replace(output / 'graphics' / directory / server)
 
 
 def package(args):
@@ -218,7 +217,7 @@ def package(args):
                                   '--output', work / 'neptune')
             aliases = pool.submit(run, HERE / 'export-fonts.sh', work / 'font-aliases.reg')
             run(*deps, '--output', output)
-            # Only D3D12 requires a newer native dispatcher than the archive supplies.
+            # Keep the archive's server pair and build dependencies for D3D11-only runners.
             if args.d3d12:
                 renderer = pool.submit(build_render_server, work, args.cache, output)
             source.result()
