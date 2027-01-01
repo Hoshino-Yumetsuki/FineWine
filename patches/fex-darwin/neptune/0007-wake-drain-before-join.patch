@@ -1,0 +1,148 @@
+neptune: quiesce the old WSD generation before joining its workers
+
+Have the present worker finish consuming real pending fences without
+publishing new frames over a replacement swapchain. Join the worker by
+handle rather than progress. Wake the release waiter separately, without
+taking any of its returned images. Older unixlibs keep their timeout.
+
+Test: tests/runtime/d3d11-quiesce.c
+
+Generated-by: LLM
+
+diff --git a/mesa/src/virtio/neptune/npt_swapchain_common.c b/mesa/src/virtio/neptune/npt_swapchain_common.c
+--- a/mesa/src/virtio/neptune/npt_swapchain_common.c
++++ b/mesa/src/virtio/neptune/npt_swapchain_common.c
+@@ -87,6 +87,8 @@
+       int rc = npt_renderer_wsi_drain(renderer, c->wsi, /*timeout_ms=*/100,
+                                       released);
+       if (rc == -1) {
++         if (atomic_load(&c->drain_exit))
++            break;
+          Sleep(100);
+          continue;
+       }
+@@ -130,7 +132,25 @@
+    return true;
+ }
+ 
++#ifdef NPT_WSI_WSD
++/* A zero-time drain on invalid handle 0 carries the full target separately.
++ * Older unixlibs reject it without consuming any releases. Neither command
++ * is required for the worker to drain or the timed drain to return. */
+ static void
++npt_gsc_wsd_command(uint64_t wsi, uint32_t command)
++{
++   if (!wsi)
++      return;
++   struct npt_unix_wsi_drain_params p = {
++      .wsi = 0, .timeout_ms = 0,
++      .released_count = { (uint32_t)wsi, (uint32_t)(wsi >> 32) },
++      .pad = command,
++   };
++   npt_wine_unix_call(npt_unix_wsi_drain, &p);
++}
++#endif
++
++static void
+ npt_gsc_drain_stop(struct npt_guest_swapchain_common *c, bool shutting_down)
+ {
+    if (!c->drain_started)
+@@ -140,6 +160,9 @@
+     * the display-side close never lets return; skip the join (caller
+     * leaks the aux so the worker has valid memory to come back to). */
+    if (!shutting_down) {
++#ifdef NPT_WSI_WSD
++      npt_gsc_wsd_command(c->wsi, 0x57414b45u); /* WAKE */
++#endif
+       WaitForSingleObject(c->drain_thread, INFINITE);
+       CloseHandle(c->drain_thread);
+       c->drain_thread = NULL;
+@@ -185,6 +208,12 @@
+    return true;
+ }
+ 
++enum {
++   NPT_GSC_WSI_RUNNING = 0,
++   NPT_GSC_WSI_DRAIN = 1,
++   NPT_GSC_WSI_ABANDON = 2,
++};
++
+ static DWORD WINAPI
+ npt_gsc_wsi_thread(LPVOID arg)
+ {
+@@ -195,10 +224,13 @@
+       struct npt_gsc_present_entry entry;
+       mtx_lock(&c->wsi_mutex);
+       while (c->wsi_head == c->wsi_tail &&
+-             !atomic_load_explicit(&c->wsi_thread_exit, memory_order_acquire))
++             atomic_load_explicit(&c->wsi_thread_exit, memory_order_acquire) ==
++                NPT_GSC_WSI_RUNNING)
+          cnd_wait(&c->wsi_cond, &c->wsi_mutex);
+-      if (atomic_load_explicit(&c->wsi_thread_exit, memory_order_acquire)) {
+-         /* Drop remaining entries without presenting. */
++      if (c->wsi_head == c->wsi_tail ||
++          atomic_load_explicit(&c->wsi_thread_exit, memory_order_acquire) ==
++             NPT_GSC_WSI_ABANDON) {
++         /* Only device shutdown can leave unpresented entries here. */
+          while (c->wsi_head != c->wsi_tail) {
+             struct npt_gsc_present_entry *e =
+                &c->wsi_queue[c->wsi_head % NPT_SC_WSI_QUEUE_SIZE];
+@@ -237,7 +269,8 @@
+ {
+    if (c->wsi_thread_started)
+       return true;
+-   atomic_store_explicit(&c->wsi_thread_exit, 0, memory_order_release);
++   atomic_store_explicit(&c->wsi_thread_exit, NPT_GSC_WSI_RUNNING,
++                         memory_order_release);
+    c->wsi_head = 0;
+    c->wsi_tail = 0;
+    c->wsi_done = 0;
+@@ -256,14 +289,31 @@
+ {
+    if (!c->wsi_thread_started)
+       return;
+-   mtx_lock(&c->wsi_mutex);
+-   atomic_store_explicit(&c->wsi_thread_exit, 1, memory_order_release);
+-   cnd_broadcast(&c->wsi_cond);
+-   mtx_unlock(&c->wsi_mutex);
+-   /* Same skip-the-join hazard as the drain thread: the worker may be
+-    * wedged inside an X round-trip at device teardown. */
++
++   /* At process detach Windows may have terminated the worker, even
++    * while it held wsi_mutex. In that case the handle is already signaled. */
++   if (WaitForSingleObject(c->wsi_thread, 0) != WAIT_OBJECT_0) {
++#ifdef NPT_WSI_WSD
++      /* Suppress unsent frames for this generation before waking the
++       * worker. Even if STOP is rejected, drain through real presents. */
++      if (!shutting_down)
++         npt_gsc_wsd_command(c->wsi, 0x53544f50u); /* STOP */
++#endif
++      /* Resize and final Release exclude new Presents. Let the worker
++       * consume each queued fence before releasing its event token. */
++      mtx_lock(&c->wsi_mutex);
++      atomic_store_explicit(&c->wsi_thread_exit,
++                            shutting_down ? NPT_GSC_WSI_ABANDON : NPT_GSC_WSI_DRAIN,
++                            memory_order_release);
++      cnd_broadcast(&c->wsi_cond);
++      mtx_unlock(&c->wsi_mutex);
++
++      /* Join only by handle, never by queue progress. At device shutdown
++       * a worker in a display round-trip may never return. */
++      if (!shutting_down)
++         WaitForSingleObject(c->wsi_thread, INFINITE);
++   }
+    if (!shutting_down) {
+-      WaitForSingleObject(c->wsi_thread, INFINITE);
+       CloseHandle(c->wsi_thread);
+       c->wsi_thread = NULL;
+    }
+@@ -1126,7 +1176,8 @@
+       return;
+    mtx_lock(&c->wsi_mutex);
+    while ((uint32_t)(c->wsi_tail - c->wsi_done) >= limit &&
+-          !atomic_load_explicit(&c->wsi_thread_exit, memory_order_acquire))
++          atomic_load_explicit(&c->wsi_thread_exit, memory_order_acquire) ==
++             NPT_GSC_WSI_RUNNING)
+       cnd_wait(&c->wsi_cond, &c->wsi_mutex);
+    mtx_unlock(&c->wsi_mutex);
+ }

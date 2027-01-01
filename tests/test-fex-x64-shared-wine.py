@@ -35,7 +35,8 @@ class WineSources(unittest.TestCase):
                 git(work, 'apply', '--whitespace=error', '--include=dlls/nptunix/*', MODULE['DARWIN'] / name)
             subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', '-pthread', '-Idlls/nptunix',
                             ROOT / 'tests/runtime/fex-x64-wsipacing.c', '-o', 'wsipacing'], cwd=work, check=True)
-            for mode in ('default', 'latch', 'off', 'before', 'after', 'isolation'):
+            for mode in ('default', 'latch', 'off', 'before', 'after', 'isolation', 'wake', 'cancel', 'reuse',
+                         'stop', 'stop-before', 'stop-after'):
                 with self.subTest(mode=mode):
                     run = subprocess.run(['./wsipacing', mode], cwd=work, capture_output=True, text=True, timeout=20)
                     self.assertEqual(run.returncode, 0, run.stderr)

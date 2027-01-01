@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT
  * Host-only test of the actual Neptune unixlib, without a display or Wine process.
  * cc -std=c11 -pthread -I<patched-wine>/dlls/nptunix fex-x64-wsipacing.c -o wsipacing
- * Run with each of: default, latch, off, before, after, isolation. */
+ * Run with each of: default, latch, off, before, after, isolation, wake, cancel, reuse,
+ * stop, stop-before, stop-after. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -19,7 +20,7 @@
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t *parked;
-static unsigned waits, polls, sends, detaches, clears, broadcasts;
+static unsigned waits, timeouts, polls, sends, detaches, clears, broadcasts;
 static int hold_send;
 static enum action { QUEUE, DROP, FAIL, FAIL_DROP, FAIL_READ, FAIL_RETIRED, FAIL_ALLOC, FAIL_ATTACH } action;
 
@@ -51,7 +52,9 @@ static int observe_wait(pthread_cond_t *cond, pthread_mutex_t *mutex, const stru
 {
     parked = cond; /* protected by the unixlib state lock */
     signal_count(&waits);
-    return pthread_cond_timedwait(cond, mutex, until);
+    int rc = pthread_cond_timedwait(cond, mutex, until);
+    if (rc == ETIMEDOUT) ++timeouts;
+    return rc;
 }
 
 static int observe_broadcast(pthread_cond_t *cond)
@@ -212,6 +215,14 @@ static pthread_t start(void *(*fn)(void *), void *arg, unsigned *counter)
     CHECK(!pthread_create(&thread, NULL, fn, arg));
     await_count(counter, target);
     return thread;
+}
+
+static void resume_send(void)
+{
+    pthread_mutex_lock(&lock);
+    hold_send = 0;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&lock);
 }
 
 static void mailbox(void)
@@ -386,10 +397,7 @@ static void lifetime(void)
     destroy(replacement);
     h = create(1);
     CHECK(count(&detaches) == n);
-    pthread_mutex_lock(&lock);
-    hold_send = 0;
-    pthread_cond_broadcast(&changed);
-    pthread_mutex_unlock(&lock);
+    resume_send();
     CHECK(!pthread_join(t, NULL) && p.result == -1);
     CHECK(count(&detaches) == n + 2 && count(&clears) == c && !snapshot(h).in_flight);
     drain(h, 0, 0);
@@ -441,6 +449,191 @@ static void expect_still_waiting(void)
     pthread_cond_broadcast(parked);
     pthread_mutex_unlock(&g_lock);
     await_count(&waits, next);
+}
+
+static void no_releases(const struct npt_unix_wsi_drain_params *p)
+{
+    for (unsigned i = 0; i < NPT_WSI_MAX_IMAGES; ++i) CHECK(!p->released_count[i]);
+}
+
+enum { TEST_STOP = 0x53544f50u };
+
+static int drain_command(uint64_t wsi, unsigned timeout_ms, uint32_t tag, uint64_t handle)
+{
+    struct npt_unix_wsi_drain_params p = {
+        .wsi = wsi, .timeout_ms = timeout_ms, .pad = tag,
+        .released_count = { (uint32_t)handle, (uint32_t)(handle >> 32) }, .result = -2
+    };
+    drain_thread(&p);
+    no_releases(&p);
+    return p.result;
+}
+
+static int wake_drain(uint64_t handle) { return drain_command(0, 0, 0x57414b45u, handle); }
+static int request_stop(uint64_t handle) { return drain_command(0, 0, TEST_STOP, handle); }
+
+static void wake(void)
+{
+    uint64_t a = create(1), b = create(1);
+    struct wsd_present f = push(a, 1, 0);
+    struct npt_unix_wsi_drain_params d = { .wsi = a, .timeout_ms = 5000 };
+    pthread_t waiter = start(drain_thread, &d, &waits);
+    CHECK(!wake_drain(b) && !broadcasts); /* same window, different swapchain */
+    expect_still_waiting();
+    CHECK(!wake_drain(a));
+    CHECK(!pthread_join(waiter, NULL) && !d.result && broadcasts && !timeouts);
+    no_releases(&d);
+    CHECK(!count(&detaches) && !count(&clears) && snapshot(a).in_flight == 1);
+    drain(a, 0, 0);
+    released(f.buffer_id, 1, f.serial);
+    presented(f.buffer_id, f.serial, 1);
+    drain(a, 0, 1);
+    CHECK(!snapshot(a).in_flight && snapshot(a).stat_presented == 1);
+    destroy(a);
+    destroy(b);
+    CHECK(count(&detaches) == 4 && count(&clears) == 1);
+}
+
+static void cancel(void)
+{
+    uint64_t h = create(1);
+    struct npt_unix_wsi_drain_params d = { .wsi = h, .timeout_ms = 5000 };
+    CHECK(!wake_drain(h)); /* stop won the race with entry to the wait */
+    drain_thread(&d);
+    CHECK(!d.result && !count(&waits));
+    no_releases(&d);
+
+    /* One return already pending, another delivered inside an outstanding
+     * send. Neither the command nor the cancelled wait may take them. */
+    struct wsd_present a = push(h, 0, 0);
+    released(a.buffer_id, 1, a.serial);
+    struct npt_unix_wsi_present_params p = { .wsi = h, .image_index = 1, .wait_fence_fd = -1 };
+    hold_send = 1;
+    pthread_t sender = start(submit, &p, &sends);
+    struct wsd_present b = last;
+    CHECK(!wake_drain(h) && !wake_drain(h)); /* coalesce before the next wait */
+    presented(a.buffer_id, a.serial, 1);
+    presented(b.buffer_id, b.serial, 1);
+    released(b.buffer_id, 1, b.serial);
+    drain_thread(&d);
+    CHECK(!d.result && !count(&waits) && !count(&detaches) && !count(&clears));
+    no_releases(&d);
+    resume_send();
+    CHECK(!pthread_join(sender, NULL) && !p.result);
+    drain_thread(&d);
+    CHECK(!d.result && d.released_count[0] == 1 && d.released_count[1] == 1 && !count(&waits));
+    drain(h, 0, 0);
+    destroy(h);
+}
+
+static void reuse(void)
+{
+    uint64_t old = create(1);
+    struct wsd_present stale = push(old, 0, 0);
+    CHECK(!wake_drain(old)); /* no worker consumes this one */
+    destroy(old);
+
+    /* Reuse the slot and low word, but not the full handle or serial. */
+    g_next_handle = UINT64_C(1) << 63;
+    uint64_t h = create(1);
+    struct wsd_present f = push(h, 0, 0);
+    struct npt_unix_wsi_drain_params invalid = { .released_count = { (uint32_t)h, (uint32_t)(h >> 32) } };
+    drain_thread(&invalid); /* old client, no WAKE tag */
+    CHECK(invalid.result == -1 && wake_drain(0) == -1 && wake_drain(old) == -1);
+    released(stale.buffer_id, 0, stale.serial);
+    presented(stale.buffer_id, stale.serial, 1);
+    CHECK(snapshot(h).in_flight == 1);
+    released(f.buffer_id, 0, f.serial);
+    struct npt_unix_wsi_drain_params d = { .wsi = h, .timeout_ms = 5000 };
+    drain_thread(&d);
+    CHECK(!d.result && d.released_count[0] == 1 && !d.released_count[1] && !count(&waits));
+    pthread_t waiter = start(drain_thread, &d, &waits);
+    CHECK(!wake_drain(h));
+    CHECK(!pthread_join(waiter, NULL) && !d.result && !timeouts);
+    no_releases(&d);
+    destroy(h);
+}
+
+static void stop_reuse(uint64_t old)
+{
+    /* Same slot and low word. Neither the old STOP nor a malformed command
+     * may suppress a send on the new generation. */
+    g_next_handle = (UINT64_C(1) << 63) + old - 1;
+    uint64_t h = create(1);
+    unsigned sent = count(&sends), parked_before = count(&waits);
+    CHECK(request_stop(0) == -1 && request_stop(old) == -1);
+    CHECK(drain_command(0, 1, TEST_STOP, h) == -1);
+    CHECK(!drain_command(h, 0, TEST_STOP, h));
+    struct wsd_present a = push(h, 0, 0);
+    CHECK(count(&sends) == sent + 1);
+    released(a.buffer_id, 0, a.serial);
+
+    /* STOP beats entry to the latch, but the driver already has image 1.
+     * Both the queued WAKE and image 0's real release must survive. */
+    struct npt_unix_wsi_present_params p = { .wsi = h, .image_index = 1, .sync_interval = 1, .wait_fence_fd = -1 };
+    struct npt_unix_wsi_drain_params d = { .wsi = h, .timeout_ms = 5000 };
+    hold_send = 1;
+    pthread_t t = start(submit, &p, &sends);
+    CHECK(!wake_drain(h) && !request_stop(h));
+    resume_send();
+    CHECK(!pthread_join(t, NULL) && !p.result && count(&waits) == parked_before);
+    drain_thread(&d);
+    CHECK(!d.result && !timeouts);
+    no_releases(&d);
+    drain(h, 1, 0);
+    released(last.buffer_id, 0, last.serial);
+    drain(h, 0, 1);
+    drain(h, 0, 0);
+    destroy(h);
+}
+
+static void stop_pacing(const char *mode)
+{
+    bool before = mode && !strcmp(mode, "before");
+    if (mode) CHECK(!setenv("NPT_WSD_PACING", mode, 1));
+    uint64_t h = create(1), sibling = create(1);
+    struct npt_unix_wsi_present_params p = { .wsi = h, .image_index = before, .sync_interval = 1, .wait_fence_fd = -1 };
+    if (before) push(h, 0, 0);
+    pthread_t t = start(submit, &p, &waits);
+    struct wsd_present f = last;
+    CHECK(count(&sends) == 1 && !request_stop(sibling) && !broadcasts);
+    expect_still_waiting();
+    CHECK(!request_stop(h));
+    CHECK(!pthread_join(t, NULL) && !p.result && broadcasts && !timeouts);
+    /* Image 0 was sent. Only the before-send waiter owes a local return. */
+    drain(h, 0, before);
+    drain(h, 0, 0);
+
+    /* Work still in the producer queue when STOP arrived owns a real fd.
+     * Its credit must reach a timed drain, not be hidden by a fake WAKE. */
+    int fds[2];
+    CHECK(!pipe(fds) && write(fds[1], "!", 1) == 1);
+    p.image_index = 1;
+    p.wait_fence_fd = fds[0];
+    p.result = -1;
+    submit(&p);
+    CHECK(!p.result && p.wait_fence_consumed);
+    CHECK(fcntl(fds[0], F_GETFD) == -1 && errno == EBADF);
+    close(fds[1]);
+    struct wsi_state s = snapshot(h);
+    CHECK(count(&sends) == 1 && s.count == 1 && s.in_flight == 1 && !timeouts);
+    CHECK(!request_stop(h)); /* repeated STOP cannot drain the unsent image */
+    struct npt_unix_wsi_drain_params d = { .wsi = h, .timeout_ms = 5000 };
+    drain_thread(&d);
+    CHECK(!d.result && !d.released_count[0] && d.released_count[1] == 1);
+    drain(h, 0, 0);
+
+    presented(f.buffer_id, f.serial, 1);
+    CHECK(!snapshot(h).in_flight && snapshot(h).stat_presented == 1);
+    drain(h, 0, 0);
+    released(f.buffer_id, 1, f.serial);
+    released(f.buffer_id, 1, f.serial);
+    drain(h, 1, 0);
+    drain(h, 0, 0);
+    CHECK(!snapshot(h).count && !count(&detaches) && !count(&clears) && !timeouts);
+    destroy(h);
+    destroy(sibling);
+    if (!mode) stop_reuse(h);
 }
 
 static void pacing(const char *mode)
@@ -501,14 +694,15 @@ int main(int argc, char **argv)
 {
     CHECK(argc == 2);
     alarm(15);
-    if (!strcmp(argv[1], "isolation")) {
-        unsetenv("NPT_WSD_PACING");
-        isolation();
-        puts("Neptune WSI isolation: PASS");
-        return 0;
-    }
-    if (!strcmp(argv[1], "default")) {
-        unsetenv("NPT_WSD_PACING");
+    unsetenv("NPT_WSD_PACING");
+    if (!strcmp(argv[1], "isolation")) isolation();
+    else if (!strcmp(argv[1], "wake")) wake();
+    else if (!strcmp(argv[1], "cancel")) cancel();
+    else if (!strcmp(argv[1], "reuse")) reuse();
+    else if (!strcmp(argv[1], "stop")) stop_pacing(NULL);
+    else if (!strcmp(argv[1], "stop-before")) stop_pacing("before");
+    else if (!strcmp(argv[1], "stop-after")) stop_pacing("after");
+    else if (!strcmp(argv[1], "default")) {
         mailbox();
         failed_present(FAIL);
         failed_present(FAIL_ALLOC);
@@ -519,8 +713,11 @@ int main(int argc, char **argv)
         fence();
         lifetime();
         reclaim();
-    } else setenv("NPT_WSD_PACING", argv[1], 1);
-    pacing(argv[1]);
+        pacing(argv[1]);
+    } else {
+        setenv("NPT_WSD_PACING", argv[1], 1);
+        pacing(argv[1]);
+    }
     printf("Neptune WSI %s: PASS\n", argv[1]);
     return 0;
 }
