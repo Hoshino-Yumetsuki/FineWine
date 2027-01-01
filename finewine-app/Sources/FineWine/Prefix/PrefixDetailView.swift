@@ -708,6 +708,15 @@ struct EnvironmentEditor: View {
                     Text("1").tag("1")
                 }
                 .labelsHidden().fixedSize()
+            } else if runner.showsChromiumDefaults && variable.name == DarwinFEXLaunchPolicy.chromiumFlags {
+                Picker(variable.name, selection: binding.value) {
+                    if !["", "none"].contains(variable.value) {
+                        Image(systemName: "exclamationmark.triangle").tag(variable.value).disabled(true)
+                    }
+                    Text(l10n.tr("app.default")).tag("")
+                    Text(verbatim: "none").tag("none")
+                }
+                .labelsHidden().fixedSize()
             } else if fex && variable.name == "WINE_CPU_TOPOLOGY" {
                 Picker(l10n.tr("gamefix.title_processors"), selection: binding.value) {
                     ForEach(GameFixKind.processorLimits, id: \.self) { count in

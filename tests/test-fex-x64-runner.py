@@ -499,6 +499,52 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         (self.root / 'probes/wine-session.sh').write_bytes(b'changed guest script')
         check(True)  # No dependency on Wine settings receipts or DXMT.
 
+    def test_chromium_defaults_require_the_typed_plan_exact_relay_and_wide_consumer(self):
+        runner, host, app = self.staged_settings()
+        manifest = runpy.run_path(str(RUNNER.with_name('build.py')))['graphics_manifest']
+        feature, key = 'fex.chromium-defaults.v1', 'FINEWINE_CHROMIUM_FLAGS'
+        plan, relay = self.root / 'bin/FineWineRunnerPlan', self.root / 'run-fex'
+        consumer = self.root / runner['WINE_LIB'] / 'x86_64-windows/kernelbase.dll'
+        receipt = self.root / 'backend.json'
+        host.write_bytes(b'display')
+        shutil.copy(host, app)
+        shutil.copy(RUNNER.with_name('run-fex'), relay)
+        plan.write_bytes(key.encode() + b' disableChromiumDefaults')
+        consumer.write_bytes((key + '\0none\0').encode('utf-16le'))
+        consumer.chmod(0o644)
+
+        def seal():
+            manifest(self.root, False, signed_display=host, settings=True)
+
+        seal()
+        features = self.query('hello')['features']
+        self.assertEqual(features.count(feature), 1)
+        self.assertNotIn('fex.compatibility-options.v1', features)
+        marker = json.loads(receipt.read_bytes())['presentation']['chromiumDefaults']
+        for path, old in [(plan, key.encode()), (plan, b'disableChromiumDefaults'),
+                          (consumer, key.encode() + b'\0none\0'), (consumer, (key + '_OLD\0none\0').encode('utf-16le')),
+                          (consumer, (key + '\0').encode('utf-16le')), (relay, relay.read_bytes() + b'\n'),
+                          (self.runner, self.runner.read_bytes() + b'\n')]:
+            with self.subTest(old=path.name):
+                saved = path.read_bytes()
+                path.write_bytes(old)
+                self.assertNotIn(feature, self.query('hello')['features'])
+                seal()
+                self.assertNotIn(feature, self.query('hello')['features'])
+                mixed = json.loads(receipt.read_bytes())
+                mixed['presentation']['chromiumDefaults'] = marker
+                receipt.write_text(json.dumps(mixed))
+                self.assertNotIn(feature, self.query('hello')['features'])
+                path.write_bytes(saved)
+                seal()
+        self.assertIn(feature, self.query('hello')['features'])
+        consumer.unlink()
+        self.assertNotIn(feature, self.query('hello')['features'])
+        for name in (key, key.lower()):
+            with self.assertRaises(runner['Failure']):
+                runner['stage_windows_environment'](self.root, {name: 'none'})
+        self.assertFalse((self.root / 'windows.env').exists())
+
     def test_compatibility_options_require_consumer_and_relay_markers(self):
         runner, host, app = self.staged_settings()
         build = runpy.run_path(str(RUNNER.with_name('build.py')))

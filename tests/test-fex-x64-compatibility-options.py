@@ -64,6 +64,27 @@ class CompatibilityOptions(unittest.TestCase):
                     self.assertTrue(shell.keys().isdisjoint(env))
                 self.assertFalse(any(row.partition('=')[0] in shell for row in baseline[3]))
 
+    def test_chromium_opt_out_is_typed_and_only_reaches_the_wine_guest(self):
+        key = 'FINEWINE_CHROMIUM_FLAGS'
+        for graphics in (False, True):
+            baseline = self.launch(graphics)
+            with patch.dict(os.environ, {key: '--untrusted'}):
+                self.assertEqual(self.launch(graphics, environment={key: 'none'}), baseline)
+                self.assertEqual(self.launch(graphics, disableChromiumDefaults=False), baseline)
+                opted = self.launch(graphics, disableChromiumDefaults=True)
+            self.assertEqual(opted[:3], baseline[:3])
+            for env in opted[:3]:
+                self.assertNotIn(key, env)
+            self.assertCountEqual(opted[3], baseline[3] + [key + '=none'])
+            for bad in (None, 0, 1, 1.0, '', 'none', '--example', [], {}):
+                with self.subTest(value=bad), self.assertRaisesRegex(ValueError, 'Chromium'):
+                    self.launch(graphics, disableChromiumDefaults=bad)
+                self.spawn.assert_not_called()
+            for options in [dict(guestEnvironment={key: 'none'}), dict(compatibilityOptions={key: True})]:
+                with self.assertRaisesRegex(ValueError, 'compatibility'):
+                    self.launch(graphics, **options)
+                self.spawn.assert_not_called()
+
     def test_each_switch_reaches_only_its_consumer(self):
         with patch.dict(os.environ, dict.fromkeys(KEYS, '1')):
             for graphics in (False, True):

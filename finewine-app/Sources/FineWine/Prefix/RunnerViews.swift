@@ -41,15 +41,18 @@ enum RunnerSettings: Equatable, Sendable {
     var showsLaunchPolicy: Bool { showsWineSettings || settingsFeatures.contains(.launchPolicy) }
     var fexGameFixKinds: [GameFixKind] { DarwinFEXLaunchPolicy.gameFixKinds(for: settingsFeatures) }
     var showsCompatibilityOptions: Bool { settingsFeatures.contains(.compatibilityOptions) }
+    var showsChromiumDefaults: Bool { settingsFeatures.contains(.chromiumDefaults) }
     var environmentSuggestions: Set<String> {
-        if showsLaunchPolicy { return DarwinFEXLaunchPolicy.allowedNames(compatibilityOptions: showsCompatibilityOptions) }
-        return showsCompatibilityOptions ? DarwinFEXLaunchPolicy.compatibilityOptionNames : []
+        let names = DarwinFEXLaunchPolicy.allowedNames(compatibilityOptions: showsCompatibilityOptions,
+                                                       chromiumDefaults: showsChromiumDefaults)
+        return showsLaunchPolicy ? names : names.subtracting(DarwinFEXLaunchPolicy.allowedNames)
     }
 
     func supportsFEXVariable(_ name: String) -> Bool {
         guard usesFEX else { return false }
         if !showsLaunchPolicy { return environmentSuggestions.contains(name) && EnvironmentVariable.isValidName(name) }
-        return DarwinFEXLaunchPolicy.supportsEnvironmentVariable(name, compatibilityOptions: showsCompatibilityOptions)
+        return DarwinFEXLaunchPolicy.supportsEnvironmentVariable(name, compatibilityOptions: showsCompatibilityOptions,
+                                                                  chromiumDefaults: showsChromiumDefaults)
     }
 
     var showsFolders: Bool { showsWineSettings || settingsFeatures.contains(.folders) }
@@ -125,6 +128,10 @@ enum RunnerSettings: Equatable, Sendable {
         var problems = visible.validationProblems()
         if showsCompatibilityOptions {
             do { _ = try DarwinFEXLaunchPolicy.compatibilityOptions(from: settings.environment) }
+            catch { problems.append(error.localizedDescription) }
+        }
+        if showsChromiumDefaults {
+            do { _ = try DarwinFEXLaunchPolicy.disableChromiumDefaults(from: settings.environment) }
             catch { problems.append(error.localizedDescription) }
         }
         return problems

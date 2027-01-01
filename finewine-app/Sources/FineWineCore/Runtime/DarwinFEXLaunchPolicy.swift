@@ -93,6 +93,7 @@ public struct DarwinFEXLaunchPolicy: Encodable {
     public static let compatibilityOptionNames: Set<String> = [
         "FINEWINE_COMMAND_SHORTCUTS", "FINEWINE_KEEP_CAMERA_ROWS", "FINEWINE_DUALSTACK_IPV4_OPTIONS"
     ]
+    public static let chromiumFlags = "FINEWINE_CHROMIUM_FLAGS"
     private static let extendedNames = allowedNames.union(compatibilityOptionNames)
     private static let libraries: Set<String> = ["ddraw", "dinput", "gameinput", "winmm"]
 
@@ -104,8 +105,19 @@ public struct DarwinFEXLaunchPolicy: Encodable {
     }
 
     /// The original API remains the baseline for runners with only launch-policy.v1.
-    public static func allowedNames(compatibilityOptions: Bool) -> Set<String> {
-        compatibilityOptions ? extendedNames : allowedNames
+    public static func allowedNames(compatibilityOptions: Bool, chromiumDefaults: Bool = false) -> Set<String> {
+        let names = compatibilityOptions ? extendedNames : allowedNames
+        return chromiumDefaults ? names.union([chromiumFlags]) : names
+    }
+
+    /// Only the winning assignment matters. Never send browser arguments to the runner.
+    public static func disableChromiumDefaults(from environment: [EnvironmentVariable]) throws -> Bool? {
+        guard let entry = environment.last(where: { $0.name == chromiumFlags }) else { return nil }
+        switch entry.value {
+        case "none": return true
+        case "": return false
+        default: throw FineWineError(tr("gamefiles.err_value", chromiumFlags, "none / \(tr("app.default"))"))
+        }
     }
 
     /// Only explicit ASCII control names count. Validate the winning value, never a shadowed
@@ -138,11 +150,11 @@ public struct DarwinFEXLaunchPolicy: Encodable {
         // Last explicit value wins, program over prefix over changed game defaults. Keep
         // locale and WINEDEBUG on DarwinFEXPlan's validated channels, never in guestEnvironment.
         let (overrides, windows) = try explicitValues(settings.environment, adding: launch.environment ?? [],
-                                                      compatibilityOptions: true)
+                                                      compatibilityOptions: true, chromiumDefaults: true)
         // The address-space policy is prefix-only. A program cannot opt into or out of it.
         let native = settings.environment.last { $0.name == "WINE_HACK_NATIVE_SYSCALLS" }
         settings.environment = overrides.compactMap { name, value in
-            guard locales.contains(name) || compatibilityOptionNames.contains(name) else { return nil }
+            guard locales.contains(name) || compatibilityOptionNames.contains(name) || name == chromiumFlags else { return nil }
             return EnvironmentVariable(name: name, value: value)
         }
         if let native { settings.environment.append(native) }
@@ -204,9 +216,11 @@ public struct DarwinFEXLaunchPolicy: Encodable {
         supportsEnvironmentVariable(name, compatibilityOptions: false)
     }
 
-    public static func supportsEnvironmentVariable(_ name: String, compatibilityOptions: Bool) -> Bool {
+    public static func supportsEnvironmentVariable(_ name: String, compatibilityOptions: Bool,
+                                                   chromiumDefaults: Bool = false) -> Bool {
         guard name.utf8.count <= 64, EnvironmentVariable.isValidName(name) else { return false }
-        return allowedNames(compatibilityOptions: compatibilityOptions).contains(name) || !reserved(name)
+        return !reserved(name) || allowedNames(compatibilityOptions: compatibilityOptions,
+                                               chromiumDefaults: chromiumDefaults).contains(name)
     }
 
     private static func reserved(_ name: String) -> Bool {
@@ -215,9 +229,9 @@ public struct DarwinFEXLaunchPolicy: Encodable {
     }
 
     private static func explicitValues(_ environment: [EnvironmentVariable], adding extra: [Variable] = [],
-                                       compatibilityOptions: Bool) throws
+                                       compatibilityOptions: Bool, chromiumDefaults: Bool) throws
         -> (controls: [String: String], windows: [String: String]) {
-        let names = allowedNames(compatibilityOptions: compatibilityOptions)
+        let names = allowedNames(compatibilityOptions: compatibilityOptions, chromiumDefaults: chromiumDefaults)
         var controls = [String: String](), custom = [String: Variable]()
         for entry in environment.map({ Variable(name: $0.name, value: $0.value) }) + extra {
             guard entry.name.utf8.count <= 64, EnvironmentVariable.isValidName(entry.name) else {
@@ -289,7 +303,10 @@ extension DarwinFEXLaunchPolicy {
             }
             let compatibility = hello.fexSettingsFeatures?.contains(.compatibilityOptions) == true
             if compatibility { _ = try DarwinFEXLaunchPolicy.compatibilityOptions(from: environment) }
-            let (controls, windows) = try explicitValues(environment, compatibilityOptions: compatibility)
+            let chromium = hello.fexSettingsFeatures?.contains(.chromiumDefaults) == true
+            if chromium { _ = try DarwinFEXLaunchPolicy.disableChromiumDefaults(from: environment) }
+            let (controls, windows) = try explicitValues(environment, compatibilityOptions: compatibility,
+                                                         chromiumDefaults: chromium)
             var values = controls
             if let raw = values["WINEDLLOVERRIDES"] {
                 values["WINEDLLOVERRIDES"] = try orders(raw).sorted { $0.key < $1.key }

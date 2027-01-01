@@ -191,6 +191,26 @@ final class FEXProfileApplicationTests: XCTestCase {
         XCTAssertNil(current.problem)
     }
 
+    func testChromiumPreviewFollowsTheSeparateCapabilityEvenForPrefixOnlyTools() throws {
+        let key = "FINEWINE_CHROMIUM_FLAGS"
+        var settings = PrefixSettings()
+        settings.environment = [EnvironmentVariable(name: key, value: "--invalid-private")]
+        let old = try application(settings, features: [.launchPolicy, .compatibilityOptions])
+        XCTAssertTrue(old.changes.isEmpty)
+        XCTAssertEqual(old.storedOnly.count, 1)
+        XCTAssertNil(old.problem)
+        let message = try XCTUnwrap(application(settings, features: [.chromiumDefaults]).problem)
+        XCTAssertFalse(message.contains("invalid-private"))
+        settings.environment.append(EnvironmentVariable(name: key, value: "none"))
+        for features: Set<RunnerHello.FEXSettingsFeature> in [[.chromiumDefaults], [.launchPolicy, .chromiumDefaults]] {
+            let current = try application(settings, features: features)
+            XCTAssertEqual(current.changes.count, 1)
+            XCTAssertTrue(current.storedOnly.isEmpty)
+            XCTAssertNil(current.problem)
+            XCTAssertEqual(current.profile.settings, settings)
+        }
+    }
+
     func testCompatibilityPreviewValidatesOnlyTheEffectiveNegotiatedValue() throws {
         let name = "FINEWINE_KEEP_CAMERA_ROWS"
         var settings = PrefixSettings()

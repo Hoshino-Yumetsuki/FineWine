@@ -401,6 +401,11 @@ def apply_guest_settings(options, variables):
         fail('invalid FineWineCore control appearance')
     if options.get('drawMacControls') is True:
         variables['FINEWINE_FEX_GRAY_TEXT'] = '1'
+    # The guest's kernelbase already owns the defaults. No user-supplied switches.
+    if type(options.get('disableChromiumDefaults', False)) is not bool:
+        fail('invalid FineWineCore Chromium defaults setting')
+    if options.get('disableChromiumDefaults') is True:
+        variables['FINEWINE_CHROMIUM_FLAGS'] = 'none'
     if options.get('unreal', {}).get('videos') is True:
         variables['FINEWINE_UNREAL_ENGINE_VIDEOS'] = '1'
     period = options.get('input', {}).get('audioPeriod100ns')

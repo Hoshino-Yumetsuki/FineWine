@@ -123,7 +123,7 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
                 visible += ["config.dll_overrides_card", "config.dll_overrides_footnote", "config.add_override",
                             "config.remove_override", "config.order_label"]
             }
-            if runner.showsLaunchPolicy || runner.showsCompatibilityOptions {
+            if !runner.environmentSuggestions.isEmpty {
                 visible += ["config.env_card", "editor.add_variable", "editor.remove_variable", "editor.known_variables",
                             "config.env_name_placeholder", "config.env_value_placeholder"]
                 visible += runner.environmentSuggestions.compactMap { KnownVariable.named($0)?.descriptionKey }
@@ -1096,7 +1096,7 @@ struct ConfigurationTab: View {
             }
         }
 
-        if runner.showsLaunchPolicy || runner.showsCompatibilityOptions {
+        if !runner.environmentSuggestions.isEmpty {
             Card(title: l10n.tr("config.env_card"), symbol: "terminal",
                  footnote: runner.showsWineSettings ? l10n.tr("config.env_footnote") : nil) {
                 EnvironmentEditor(variables: $draft.environment, runner: runner)

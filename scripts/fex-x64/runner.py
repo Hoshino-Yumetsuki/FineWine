@@ -578,6 +578,10 @@ def run(command, args, prefix, state, metadata):
         existing = os.path.lexists(state / 'home/prefix')
         settings = metadata.get('settings', {})
         config = options(command, args, settings, context=context, previous=previous, existing=existing)
+        # Saved prefix settings survive changes of runner. Treat an unsupported opt-out as stored only.
+        if (config.get('disableChromiumDefaults') is True and
+                'fex.chromium-defaults.v1' not in presentation_features(verified_display().get('presentation'))):
+            del config['disableChromiumDefaults']
         # No path is accepted. Require BOTH the new private-by-default prefix
         # preference and a grant from this invocation (not a profile).
         if args.share_downloads:
@@ -638,7 +642,7 @@ def stage_windows_environment(request, variables):
     records = bytearray()
     for key, value in variables.items():
         if (not re.fullmatch('[a-zA-Z_][a-zA-Z0-9_]{0,63}', key) or not isinstance(value, str)
-                or key.upper() in ('FINEWINE_FEX_LAUNCH_ID', 'FINEWINE_FEX_SUPERVISED_LAUNCH')
+                or key.upper() in ('FINEWINE_FEX_LAUNCH_ID', 'FINEWINE_FEX_SUPERVISED_LAUNCH', 'FINEWINE_CHROMIUM_FLAGS')
                 or re.search(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]', value) or len(value.encode()) > 4096):
             raise Failure('refused', 'invalid Windows variable')
         records.extend(f'{key}={value}\0'.encode())
@@ -769,6 +773,7 @@ LAUNCH_RELAY = ('runner.py', 'run-fex')
 SETTINGS_COMMON = (*LAUNCH_RELAY, 'probes/wine-session.sh')
 SETTINGS_CONSUMERS = {
     'fex.compatibility-options.v1': (WINE_LIB + 'x86_64-unix/ntdll.so',),
+    'fex.chromium-defaults.v1': (WINE_LIB + 'x86_64-windows/kernelbase.dll',),
     'fex.registry.v1': (WINE_LIB + 'x86_64-windows/regedit.exe', WINE_LIB + 'x86_64-windows/explorer.exe',
                         WINE_LIB + 'x86_64-windows/ntdll.dll'),
     'fex.appearance.v1': (WINE_LIB + 'x86_64-windows/regedit.exe',),
@@ -793,6 +798,13 @@ def live_metalfx_digest(config):
     # together with its own valid receipt must not inherit the live marker.
     record = config['presentation']
     parts = [config['fullscreen'], record['plan'], *(record['settings'][p] for p in LAUNCH_RELAY)]
+    return hashlib.sha256(''.join(parts).encode('ascii')).hexdigest()
+
+
+def chromium_defaults_digest(record):
+    # A newly sealed legacy consumer or relay cannot reuse a marker from a different set.
+    paths = (*SETTINGS_COMMON, *SETTINGS_CONSUMERS['fex.chromium-defaults.v1'])
+    parts = [record['plan'], *(record['settings'][p] for p in paths)]
     return hashlib.sha256(''.join(parts).encode('ascii')).hexdigest()
 
 
@@ -849,6 +861,9 @@ def presentation_features(record):
     features = settings_features(record.get('settings'))
     if record.get('compatibilityOptions') is not True and 'fex.compatibility-options.v1' in features:
         features.remove('fex.compatibility-options.v1')
+    if ('fex.chromium-defaults.v1' in features and
+            record.get('chromiumDefaults') != chromium_defaults_digest(record)):
+        features.remove('fex.chromium-defaults.v1')
     if record.get('metalFX') is True:
         features.append('fex.metalfx.v1')
     if component_matches(RENDERER, record.get('shaderIPC')):

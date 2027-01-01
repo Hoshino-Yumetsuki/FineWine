@@ -56,6 +56,38 @@ final class DarwinFEXLaunchPolicyTests: XCTestCase {
         }
     }
 
+    func testChromiumDefaultsAreOneTypedOptOutAndOnlyTheLastExactAssignmentWins() throws {
+        let key = "FINEWINE_CHROMIUM_FLAGS", field = "disableChromiumDefaults"
+        var settings = PrefixSettings()
+        XCTAssertNil(try wire([:])[field])
+        XCTAssertNil(try launch(variables: [(key.lowercased(), "none"), (key + "_MORE", "none")])[field])
+        XCTAssertFalse(DarwinFEXLaunchPolicy.supportsEnvironmentVariable(key, compatibilityOptions: true))
+        XCTAssertNil(RunnerClient.environment(from: [key: "none"])[key])
+        for value in ["", "none"] {
+            settings.environment = [EnvironmentVariable(name: key, value: "invalid"),
+                                    EnvironmentVariable(name: key, value: value)]
+            let raw = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any])
+            XCTAssertEqual(try wire(raw)[field] as? Bool, value == "none")
+            for command in [false, true] {
+                settings.gameFixes = !command
+                XCTAssertEqual(try launch(settings, command: command)[field] as? Bool, value == "none")
+                let override = value.isEmpty ? "none" : ""
+                let result = try launch(settings, command: command, variables: [(key, "bad"), (key, override)])
+                XCTAssertEqual(result[field] as? Bool, override == "none")
+                XCTAssertFalse(String(decoding: try JSONSerialization.data(withJSONObject: result), as: UTF8.self).contains(key))
+                XCTAssertEqual(result["prependArguments"] as? [String], [])
+            }
+        }
+        for bad in ["NONE", "0", "1", " ", "none ", "none\n", "none\0", "--example-private-flag"] {
+            settings.environment = [EnvironmentVariable(name: key, value: bad)]
+            XCTAssertThrowsError(try DarwinFEXPlan(settings: settings, displayScale: 1))
+            XCTAssertEqual(try launch(settings, variables: [(key, "")])[field] as? Bool, false)
+            XCTAssertThrowsError(try launch(variables: [(key, bad)])) {
+                XCTAssertFalse($0.localizedDescription.contains("example-private-flag"))
+            }
+        }
+    }
+
     func testCompatibilityOptionsMergeForEXEsCommandsAndPrefixOnlyTools() throws {
         let keys = "FINEWINE_COMMAND_SHORTCUTS", camera = "FINEWINE_KEEP_CAMERA_ROWS"
         let dual = "FINEWINE_DUALSTACK_IPV4_OPTIONS"
@@ -312,6 +344,29 @@ extension DarwinFEXLaunchPolicyTests {
     private func runtime(_ fake: FakeRunner, id: String = RuntimeStore.fexRunnerID) throws -> WineRuntime {
         let manifest = try JSONDecoder().decode(RuntimeManifest.self, from: Data(fake.manifestJSON(id: id).utf8))
         return WineRuntime(manifest: manifest, root: fake.root, kind: .external)
+    }
+
+    func testChromiumProgramOptOutNeedsItsOwnReceiptAndRetainsAnEmptyReset() throws {
+        let sandbox = Sandbox(), key = "FINEWINE_CHROMIUM_FLAGS", feature = "fex.chromium-defaults.v1"
+        for enabled in [false, true] {
+            let flags = ["fex.darwin.v1", "fex.launch-policy.v1", enabled ? feature : "fex.compatibility-options.v1"]
+            let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: flags)
+            let fake = FakeRunner(in: sandbox, hello: String(decoding: try JSONEncoder().encode(hello), as: UTF8.self))
+            let backend = try runtime(fake)
+            func rows(_ values: [String]) throws -> [[String: String]] {
+                let variables = values.map { EnvironmentVariable(name: key, value: $0) }
+                let request = try DarwinFEXLaunchPolicy.Invocation(runtime: backend, isCommand: true,
+                                                                   arguments: [], environment: variables)
+                let data = try JSONEncoder().encode(XCTUnwrap(request))
+                let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                return try XCTUnwrap(json["environment"] as? [[String: String]])
+            }
+            for value in ["none", ""] {
+                XCTAssertEqual(try rows(["invalid", value]), enabled ? [["name": key, "value": value]] : [])
+            }
+            if enabled { XCTAssertThrowsError(try rows(["--custom"])) }
+            else { XCTAssertEqual(try rows(["--custom"]), []) }
+        }
     }
 
     func testPrivateInvocationOnlySendsNegotiatedCompatibilityOptions() throws {

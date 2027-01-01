@@ -101,10 +101,19 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
             }
             # Bind the live marker to this exact signed WSD. Re-sealing a
             # staged legacy runner or relay must not grant live controls.
-            if (b'FineWine.LiveMetalFX.WSD.v1\0' in host and b'metalFXUpscaling' in plan and
-                    all(config['presentation']['settings'][p] == hashlib.sha256((HERE / p).read_bytes()).hexdigest()
-                        for p in runner['LAUNCH_RELAY'])):
+            current_relay = all(config['presentation']['settings'][p] == hashlib.sha256((HERE / p).read_bytes()).hexdigest()
+                                for p in runner['LAUNCH_RELAY'])
+            if current_relay and b'FineWine.LiveMetalFX.WSD.v1\0' in host and b'metalFXUpscaling' in plan:
                 config['presentation']['liveMetalFX'] = runner['live_metalfx_digest'](config)
+            # KnownVariables already includes the name in old Swift binaries. Require the typed field
+            # as well, and the wide literals read by the Windows consumer, not an ASCII filename match.
+            kernelbase, = runner['SETTINGS_CONSUMERS']['fex.chromium-defaults.v1']
+            key = 'FINEWINE_CHROMIUM_FLAGS'
+            if (current_relay and all(b'disableChromiumDefaults' in data and key.encode() in data
+                                      for data in (plan, (output / 'run-fex').read_bytes()))):
+                image = (output / kernelbase).read_bytes()
+                if all((text + '\0').encode('utf-16le') in image for text in (key, 'none')):
+                    config['presentation']['chromiumDefaults'] = runner['chromium_defaults_digest'](config['presentation'])
             # Old builds already shipped the same filenames. Require the plan,
             # relay and both actual consumers, then seal their individual digests.
             display = (b'FINEWINE_COMMAND_SHORTCUTS', b'FINEWINE_KEEP_CAMERA_ROWS')

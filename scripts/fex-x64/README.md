@@ -581,7 +581,10 @@ does not append another set of switches.
   not the application's original arguments. An empty value uses the defaults;
   a value of 256 or more UTF-16 code units suppresses injection. The runner
   does not forward this variable or `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`
-  from the host shell. WebView2, not FineWine, passes switches to renderers.
+  from the host shell. With `fex.chromium-defaults.v1`, the prefix and program
+  editors can select only `none` or an empty value (use defaults). The last
+  explicit program value overrides the prefix. Arbitrary flag strings are
+  rejected; the plan carries a Boolean, not a browser command line. WebView2, not FineWine, passes switches to renderers.
 
 ### Other shared behavior
 

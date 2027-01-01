@@ -27,6 +27,7 @@ public struct FEXProfileApplication {
         storedOnly = SettingsChanges.summary(from: before.other, edited: draft?.other, to: after.other)
         do {
             _ = try DarwinFEXLaunchPolicy.compatibilityOptions(from: after.used.environment)
+            _ = try DarwinFEXLaunchPolicy.disableChromiumDefaults(from: after.used.environment)
             problem = after.used.validationProblems().first
         } catch {
             problem = error.localizedDescription
@@ -105,7 +106,9 @@ public struct FEXProfileApplication {
             other.environment = []
             for variable in source.environment {
                 let supported: Bool
-                if launch {
+                if variable.name == DarwinFEXLaunchPolicy.chromiumFlags {
+                    supported = features.contains(.chromiumDefaults)
+                } else if launch {
                     supported = DarwinFEXLaunchPolicy.supportsEnvironmentVariable(variable.name, compatibilityOptions: compatibility)
                 } else {
                     // Tools use prefix options even without a per-program launch policy.

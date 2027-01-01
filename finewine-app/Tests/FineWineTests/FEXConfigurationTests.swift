@@ -336,6 +336,31 @@ final class FEXConfigurationTests: XCTestCase {
         XCTAssertFalse(ConfigCategory.advanced.matches("FINEWINE_MAC_DROPDOWNS", runner: policy))
     }
 
+    func testChromiumSuggestionsAndCommandsNeedExactIndependentSupport() {
+        let key = "FINEWINE_CHROMIUM_FLAGS", feature = "fex.chromium-defaults.v1"
+        let legacy = mode([darwin, display, "fex.launch-policy.v1", "fex.compatibility-options.v1", feature + "0"])
+        let prefix = mode([darwin, feature])
+        let current = mode([darwin, feature, "fex.launch-policy.v1"])
+        XCTAssertEqual(KnownVariable.named(key)?.value, "none")
+        XCTAssertEqual(prefix.environmentSuggestions, [key])
+        XCTAssertFalse(ConfigCategory.advanced.matches(key, runner: legacy))
+        let reset = [EnvironmentVariable(name: key, value: "")]
+        XCTAssertEqual(current.commandEnvironment(reset, onRunner: true), reset)
+        XCTAssertTrue(prefix.commandEnvironment(reset, onRunner: true).isEmpty)
+        XCTAssertTrue(legacy.commandEnvironment(reset, onRunner: true).isEmpty)
+        var settings = PrefixSettings()
+        settings.environment = [EnvironmentVariable(name: key, value: "--invalid")]
+        XCTAssertTrue(legacy.validationProblems(for: settings).isEmpty)
+        for mode in [prefix, current] {
+            XCTAssertTrue(ConfigCategory.advanced.matches(key, runner: mode))
+            XCTAssertFalse(mode.supportsFEXVariable(key.lowercased()))
+            XCTAssertFalse(mode.supportsFEXVariable("FINEWINE_COMMAND_SHORTCUTS"))
+            XCTAssertFalse(mode.validationProblems(for: settings).isEmpty)
+        }
+        settings.environment += reset
+        XCTAssertTrue(current.validationProblems(for: settings).isEmpty)
+    }
+
     func testCompatibilityControlsNeedTheirOwnReceiptAndExactNames() {
         let legacy = mode([darwin, display, "fex.launch-policy.v1", "fex.input.v1", "fex.compatibility-options.v10"])
         let current = mode([darwin, display, "fex.launch-policy.v1", "fex.compatibility-options.v1"])
