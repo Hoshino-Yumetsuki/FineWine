@@ -75,7 +75,8 @@ final class DarwinFEXLaunchLogTests: XCTestCase {
         let main = try String(contentsOf: log(), encoding: .utf8)
         XCTAssertEqual(main.components(separatedBy: PrefixService.debugLoggingExitLine + " 42").count, 2)
         let collector = LogCollector(paths: paths, userName: "fixture", diagnosticReports: nil)
-        XCTAssertEqual(collector.debugFolderItems(for: prefix).map { $0.source.lastPathComponent }, ["fex-session.log"])
+        XCTAssertEqual(Set(collector.debugFolderItems(for: prefix).map { $0.source.lastPathComponent }),
+                       ["fex-session.log", "fex-wsd.log", "fex-fexcore.log", "fex-neptune.log", "fex-lkd.log", "fex-wine.log"])
     }
 
     private func report(_ lines: [String], at index: Int = 0, limit: LaunchLogLimit? = nil) throws -> String {
@@ -140,7 +141,49 @@ final class DarwinFEXLaunchLogTests: XCTestCase {
 
         """)
         XCTAssertTrue(try String(contentsOf: log(), encoding: .utf8).hasPrefix(input))
-        XCTAssertEqual(try fm.contentsOfDirectory(atPath: debug().path), ["fex-session.log"])
+        XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: debug().path)),
+                       ["fex-session.log", "fex-wsd.log", "fex-fexcore.log", "fex-neptune.log", "fex-lkd.log", "fex-wine.log", "fex-dxmt.log"])
+    }
+
+    func testEventLogsExistWhileRunningAndNeverCopyUntrustedText() throws {
+        prefix.metadata.settings.debugLogging = true
+        let audit = try session(limit: LaunchLogLimit(bytes: 256))
+        try Data("start".utf8).write(to: log())
+        for _ in 0..<100 { audit.record("0112:trace:service:PRIVATE") }
+        audit.record("wsd: window 13: no frame shown for 15 PRIVATE")
+        audit.record("warn:  PRIVATE device lost")
+        audit.record("wsd: window 13: frames shown again after 15 PRIVATE")
+        XCTAssertFalse(fm.fileExists(atPath: attachment().path))
+        let wine = try String(contentsOf: debug().appendingPathComponent("fex-wine.log"), encoding: .utf8)
+        XCTAssertLessThanOrEqual(wine.utf8.count, 256)
+        XCTAssertTrue(wine.contains("stderr=1 event=wine.trace\n"))
+        XCTAssertTrue(wine.hasSuffix("events.truncated=1\n"))
+        let host = debug().appendingPathComponent("fex-wsd.log")
+        let before = try String(contentsOf: host, encoding: .utf8)
+        XCTAssertTrue(before.contains("stderr=101 event=wsd.frames_stalled\n"))
+        XCTAssertTrue(before.contains("stderr=103 event=wsd.frames_resumed\n"))
+        XCTAssertFalse((before + wine).contains("PRIVATE"))
+        XCTAssertFalse(fm.fileExists(atPath: debug().appendingPathComponent("fex-dxmt.log").path))
+        audit.finish(outcome)
+        audit.record("wsd: PRIVATE")
+        XCTAssertEqual(try String(contentsOf: host, encoding: .utf8), before)
+    }
+
+    func testLayerRotationKeepsUnknownFilesAndDoesNotReopenStaleFolders() throws {
+        prefix.metadata.settings.debugLogging = true
+        try fm.createDirectory(at: debug(0), withIntermediateDirectories: false)
+        let stale = debug(0).appendingPathComponent("fex-wine.log")
+        try Data("unrelated".utf8).write(to: stale)
+        for i in 0...(PrefixService.debugLogFoldersKept + 1) {
+            try Data("start".utf8).write(to: log(i))
+            let audit = try session(i)
+            audit.record("wsd: listening on PRIVATE")
+            audit.finish(outcome)
+        }
+        XCTAssertEqual(try String(contentsOf: stale, encoding: .utf8), "unrelated")
+        XCTAssertFalse(fm.fileExists(atPath: debug(0).appendingPathComponent("fex-wsd.log").path))
+        XCTAssertFalse(fm.fileExists(atPath: debug(1).path))
+        XCTAssertTrue(fm.fileExists(atPath: debug(2).appendingPathComponent("fex-wsd.log").path))
     }
 
     func testNoAttributionFromQuotedMessagesOrGenericRendererSeverity() throws {

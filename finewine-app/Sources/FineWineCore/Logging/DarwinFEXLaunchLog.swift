@@ -15,6 +15,9 @@ public final class DarwinFEXLaunchLog: @unchecked Sendable {
     private let lock = NSLock()
     private var finished = false
     private var summary = StderrSummary()
+    private var timeline: FEXLayerTimeline?
+    private var attemptedTimeline = false
+    private var folder: String { String(filename.dropLast(4)) + " debug" }
 
     public init?(prefix: Prefix, log: URL, logsRoot: URL, limit: @autoclosure () -> LaunchLogLimit? = LaunchLogLimit()) {
         let parent = logsRoot.appendingPathComponent(prefix.directory.lastPathComponent, isDirectory: true)
@@ -35,7 +38,7 @@ public final class DarwinFEXLaunchLog: @unchecked Sendable {
     }
 
     public var notes: [String] {
-        enabled ? ["FineWine: debug logging is on; Darwin FEX layer summaries enabled"] : []
+        enabled ? ["FineWine: debug logging is on; Darwin FEX layer event logs and summary enabled"] : []
     }
 
     /// Called from the existing stderr reader, never from an additional pipe or a guest.
@@ -44,7 +47,19 @@ public final class DarwinFEXLaunchLog: @unchecked Sendable {
         guard enabled else { return }
         let observation = StderrSummary.classify(line)
         lock.lock(); defer { lock.unlock() }
-        if !finished { summary.add(observation) }
+        guard !finished else { return }
+        summary.add(observation)
+        guard let layer = FEXLayerTimeline.layer(for: observation) else { return }
+        if !attemptedTimeline {
+            attemptedTimeline = true
+            // The primary log has been opened by RunnerClient before any line arrives.
+            // A missing/unsafe main file or a pre-existing folder must not gain a writer.
+            if let parent = try? DarwinFEXLocalDirectory(directory), let file = openPrimary(in: parent) {
+                defer { close(file) }
+                timeline = FEXLayerTimeline(parent: parent, folder: folder, limit: limit)
+            }
+        }
+        timeline?.record(layer, line: summary.lines, observation: observation)
     }
 
     /// Call once after RunnerClient has drained stderr and closed the main log. Diagnostics
@@ -54,14 +69,12 @@ public final class DarwinFEXLaunchLog: @unchecked Sendable {
         guard !finished else { lock.unlock(); return }
         finished = true
         let snapshot = summary
+        let events = timeline
+        timeline = nil
         lock.unlock()
-        guard let parent = try? DarwinFEXLocalDirectory(directory) else { return }
-        let main = openat(parent.fd, filename, O_RDWR | O_APPEND | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC)
-        guard main >= 0 else { return }
+        events?.finish()
+        guard let parent = try? DarwinFEXLocalDirectory(directory), let main = openPrimary(in: parent) else { return }
         defer { close(main) }
-        var info = stat()
-        guard fstat(main, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(),
-              info.st_mode & 0o022 == 0, info.st_nlink == 1 else { return }
         let file = FileHandle(fileDescriptor: main)
         if enabled {
             var text = Self.signature + "runner.status=\(outcome.status)\n"
@@ -80,14 +93,22 @@ public final class DarwinFEXLaunchLog: @unchecked Sendable {
             case .failed: text += "outcome=failed\n"
             }
             let budget = min(limit ?? Self.attachmentLimit, Self.attachmentLimit)
-            let folder = String(filename.dropLast(4)) + " debug"
             if let data = snapshot.attachment(header: text, budget: budget),
-               let debug = try? parent.directory(folder, create: true),
-               (try? debug.create(Self.filename, data: data)) != nil {
+               let debug = try? parent.directory(folder, create: events == nil),
+               events?.matches(debug) != false, (try? debug.create(Self.filename, data: data)) != nil {
                 Self.retainRecent(in: parent, keeping: folder)
             }
         }
         if let limit { try? Self.shorten(file, limit: limit) }
+    }
+
+    private func openPrimary(in parent: DarwinFEXLocalDirectory) -> Int32? {
+        let fd = openat(parent.fd, filename, O_RDWR | O_APPEND | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(),
+              info.st_mode & 0o022 == 0, info.st_nlink == 1 else { close(fd); return nil }
+        return fd
     }
 
     // The app-wide sweep is periodic. Bound even a short, noisy run that ends between
@@ -121,7 +142,10 @@ public final class DarwinFEXLaunchLog: @unchecked Sendable {
             guard let dir = try? parent.directory(name), let data = try? dir.read(filename, limit: attachmentLimit),
                   data.starts(with: signature.utf8) else { continue }
             if left > 0 { left -= 1; continue }
-            if unlinkat(dir.fd, filename, 0) == 0 { _ = unlinkat(parent.fd, name, AT_REMOVEDIR) }
+            if unlinkat(dir.fd, filename, 0) == 0 {
+                FEXLayerTimeline.prune(in: dir)
+                _ = unlinkat(parent.fd, name, AT_REMOVEDIR)
+            }
         }
     }
 }
@@ -165,7 +189,7 @@ private struct StderrSummary {
         var count = 0
     }
 
-    private var lines = 0
+    private(set) var lines = 0
     private var counters: [Counter: Int] = [:]
     private var events: [Event: Occurrences] = [:]
 
@@ -340,6 +364,84 @@ private struct StderrSummary {
             return (.trace, .dllLoaded)
         }
         return (.trace, nil)
+    }
+}
+
+/// Chronological logs are useful *while* a launch is stuck. Never duplicate stderr text:
+/// every row refers to a stderr line by ordinal and a fixed event name.
+/// Keep independent per-layer limits so a noisy Wine trace cannot crowd out a display stall.
+private final class FEXLayerTimeline {
+    enum Layer: String, CaseIterable {
+        case wine, fexcore, lkd, wsd, neptune, dxmt
+        var file: String { "fex-\(rawValue).log" }
+        var header: String { "FineWine Darwin FEX events v1 layer=\(rawValue)\n" }
+    }
+
+    static func layer(for observation: StderrSummary.Observation) -> Layer? {
+        switch observation.counter {
+        case .display: return .wsd
+        case .engine, .coreError, .coreAssert, .noexec: return .fexcore
+        case .lkd: return .lkd
+        case .wsi, .heartbeat: return .neptune
+        case .archive: return .dxmt
+        case .warningOrError: return observation.event == nil ? nil : .dxmt
+        case .error, .warning, .fixme, .trace: return .wine
+        case .other: return nil
+        }
+    }
+
+    private static let maximum = 512 * 1024
+    private let directory: DarwinFEXLocalDirectory
+    private let limit: Int
+    private let started = DispatchTime.now().uptimeNanoseconds
+    private var writers: [Layer: FileHandle] = [:]
+    private var remaining: [Layer: Int] = [:]
+
+    init?(parent: DarwinFEXLocalDirectory, folder: String, limit: Int?) {
+        self.limit = min(limit ?? Self.maximum, Self.maximum)
+        guard self.limit >= 128, folder.utf8.count <= 255,
+              mkdirat(parent.fd, folder, 0o700) == 0,
+              let directory = try? parent.directory(folder) else { return nil }
+        self.directory = directory
+    }
+
+    func matches(_ dir: DarwinFEXLocalDirectory) -> Bool {
+        (try? DarwinFEXDuplicate.same(directory, dir)) == true
+    }
+
+    func record(_ layer: Layer, line: Int, observation: StderrSummary.Observation) {
+        if remaining[layer] == nil {
+            remaining[layer] = 0 // Never retry a failed open on every subsequent stderr line.
+            let fd = openat(directory.fd, layer.file, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW_ANY | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { return }
+            let writer = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            guard (try? writer.write(contentsOf: Data(layer.header.utf8))) != nil else { return }
+            writers[layer] = writer
+            remaining[layer] = limit - layer.header.utf8.count
+        }
+        guard let writer = writers[layer], let available = remaining[layer] else { return }
+        let ms = (DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+        let event = observation.event?.rawValue ?? observation.counter.rawValue
+        let row = Data("ms=\(ms) stderr=\(line) event=\(event)\n".utf8)
+        let marker = Data("events.truncated=1\n".utf8)
+        guard row.count + marker.count <= available else {
+            try? writer.write(contentsOf: marker)
+            writers[layer] = nil
+            return
+        }
+        do {
+            try writer.write(contentsOf: row)
+            remaining[layer] = available - row.count
+        } catch { writers[layer] = nil }
+    }
+
+    func finish() { writers.removeAll() }
+
+    static func prune(in dir: DarwinFEXLocalDirectory) {
+        for layer in Layer.allCases {
+            guard let data = try? dir.read(layer.file, limit: maximum), data.starts(with: layer.header.utf8) else { continue }
+            _ = unlinkat(dir.fd, layer.file, 0)
+        }
     }
 }
 

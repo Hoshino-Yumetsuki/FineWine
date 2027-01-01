@@ -121,6 +121,17 @@ public extension PrefixService {
     /// sample. Blocks for a few seconds.
     func captureHangSnapshot(of prefix: Prefix, appVersion: String, date: Date = Date()) throws -> [URL] {
         let runtime = try runtime(for: prefix)
+        if prefix.isFEXMetadataPrefix {
+            guard FEXProgramDraft.supports(prefix.metadata), runtime.id == RuntimeStore.fexRunnerID,
+                  runtime.runnerHello?.isDarwinFEX == true, let client = runtime.runnerClient else {
+                throw FineWineError(tr("error.hang_snapshot_missing", runtime.name))
+            }
+            let engine = runtime.root.appendingPathComponent("bin/fexdarwin-run")
+            let capture = DarwinFEXHangSnapshot(enginePath: try DarwinFEXLocalDirectory.path(engine))
+            return try capture.capture(in: hangSnapshotFolder(for: prefix), at: date, session: {
+                try DarwinFEXHangSnapshot.session(prefix: prefix, client: client)
+            }, sample: sampleProcess)
+        }
         guard let tool = runtime.hangSnapshotTool else {
             throw FineWineError(tr("error.hang_snapshot_missing", runtime.name))
         }
