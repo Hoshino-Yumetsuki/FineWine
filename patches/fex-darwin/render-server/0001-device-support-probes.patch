@@ -1,0 +1,26 @@
+neptune: forward D3D12 device support probes without allocating a device
+
+The decoder provides scratch storage even for a zero output object ID.
+Pass NULL to the native driver in that case, so it can return S_FALSE for
+a supported level and never creates a device with no guest owner.
+
+Test: tests/runtime/fex-x64-d3d12-levels.c
+
+Generated-by: LLM
+
+diff --git a/virglrenderer/src/neptune/npt_overrides_toplevel.c b/virglrenderer/src/neptune/npt_overrides_toplevel.c
+--- a/virglrenderer/src/neptune/npt_overrides_toplevel.c
++++ b/virglrenderer/src/neptune/npt_overrides_toplevel.c
+@@ -143,9 +143,11 @@
+       args->ret = NPT_E_FAIL;
+       return args->ret;
+    }
++   /* The decoder allocates a slot even for a probe (guest ID zero).
++    * Forward NULL in that case: a created device would have no owner. */
+    args->ret = lib->pfn_D3D12CreateDevice(args->pAdapter,
+                                            args->MinimumFeatureLevel,
+                                            args->riid,
+-                                           args->ppDevice);
++                                           args->_guest_id_ppDevice ? args->ppDevice : NULL);
+    return args->ret;
+ }
