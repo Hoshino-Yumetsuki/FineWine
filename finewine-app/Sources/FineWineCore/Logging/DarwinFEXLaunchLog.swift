@@ -137,3 +137,36 @@ public final class DarwinFEXLaunchLog: @unchecked Sendable {
         }
     }
 }
+
+extension DarwinFEXLaunchLog {
+    /// Only the combined stream goes to a user-selected file. Never create a
+    /// result, attachment directory or pruning policy next to that file.
+    static func openCommandOutput(_ url: URL, prefix: URL, runner: URL, result: URL) throws -> FileHandle {
+        let path = try DarwinFEXLocalDirectory.path(url)
+        let forbidden = try [prefix, runner].map { try DarwinFEXLocalDirectory.path($0).lowercased() + "/" }
+        let lower = path.lowercased()
+        guard !url.hasDirectoryPath, !forbidden.contains(where: lower.hasPrefix),
+              lower != (try DarwinFEXLocalDirectory.path(result)).lowercased(),
+              !lower.hasSuffix(".result.json"), !lower.contains("/library/application support/finewine-fex-darwin/"),
+              !path.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
+            throw FineWineError(tr("command.invalid"))
+        }
+        // The save panel may have confirmed replacing an ordinary log. Validate
+        // the opened file before truncation: a pipe, alias or second hard link
+        // must not redirect output, block the UI or damage another document.
+        let flags = O_WRONLY | O_CLOEXEC | O_NONBLOCK | O_APPEND | O_NOFOLLOW_ANY
+        var fd = open(path, flags | O_CREAT | O_EXCL, 0o600)
+        if fd < 0 && errno == EEXIST && ["log", "txt"].contains(url.pathExtension.lowercased()) {
+            fd = open(path, flags)
+        }
+        guard fd >= 0 else { throw FineWineError(tr("error.step_failed", url.lastPathComponent, Int(errno))) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              info.st_uid == getuid(), info.st_mode & 0o111 == 0,
+              flock(fd, LOCK_EX | LOCK_NB) == 0, fchmod(fd, 0o600) == 0, ftruncate(fd, 0) == 0 else {
+            close(fd)
+            throw FineWineError(tr("command.invalid"))
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+}

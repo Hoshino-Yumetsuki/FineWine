@@ -291,3 +291,75 @@ extension DarwinFEXLaunchPolicyTests {
         }
     }
 }
+
+extension DarwinFEXLaunchPolicyTests {
+    func testCommandLogStreamsAreHostOnlyAndTheResultStaysInManagedLogs() throws {
+        let sandbox = Sandbox()
+        let hello = #"{"protocol":1,"runner":"fex-darwin-x64","features":["fex.darwin.v1","fex.launch-policy.v1"]}"#
+        let fake = FakeRunner(in: sandbox, hello: hello)
+        let capture = #"--launch-policy) /bin/cp -p "$2" "$DIR/request.json" || exit 126; shift 2;;"#
+        sandbox.write(FakeRunner.script.replacingOccurrences(of: "--prefix)", with: capture + "\n--prefix)"), to: fake.executable)
+        let backend = try runtime(fake)
+        let setup = (runtime: backend, client: try XCTUnwrap(backend.runnerClient), target: "x64")
+        var metadata = PrefixMetadata(name: "Logs", runtimeID: backend.id)
+        metadata.runnerTarget = "x64"
+        metadata.settings.debugChannels = "-all"
+        let prefix = Prefix(metadata: metadata, directory: sandbox.paths.prefixes.appendingPathComponent("Logs"))
+        let service = PrefixService(paths: sandbox.paths, runner: RecordingRunner())
+        let fm = FileManager.default
+        try fm.createDirectory(at: prefix.directory, withIntermediateDirectories: true)
+        let local = sandbox.root.appendingPathComponent("exit7.exe")
+        sandbox.write("MZ", to: local)
+        let log = sandbox.root.appendingPathComponent("用户选择.log")
+        let sibling = service.runnerResultFile(forLog: log)
+        sandbox.write("keep", to: sibling)
+        let command = CommandLog(file: log, extraChannels: " +pid , +tid ")
+        for (verb, path) in [("launch", #"C:\Programs\exit7.exe"#), ("run-file", local.path)] {
+            var program = Program(name: "Console", windowsPath: path, arguments: ["secret-arg"])
+            program.isCommand = true
+            sandbox.write("stale", to: log)
+            let status = LockedBox<Int32?>(nil)
+            _ = try service.launchOnRunner(program, in: prefix, setup: setup, commandLog: command,
+                                           events: nil, onExit: { status.set($0) })
+            XCTAssertTrue(waitUntil { status.get() != nil })
+            XCTAssertEqual(status.get(), 7)
+            let args = try XCTUnwrap(fake.calls(verb).last)
+            let result = args[try XCTUnwrap(args.firstIndex(of: "--result")) + 1]
+            XCTAssertTrue(result.hasPrefix(sandbox.paths.logs.path + "/"))
+            XCTAssertFalse(args.joined().contains(log.path))
+            XCTAssertNil(fake.environment(of: verb)["WINEDEBUG"])
+            let request = try String(contentsOf: fake.root.appendingPathComponent("request.json"), encoding: .utf8)
+            XCTAssertTrue(request.contains("-all,+pid,+tid"))
+            XCTAssertFalse(request.contains(log.lastPathComponent))
+            let content = try String(contentsOf: log, encoding: .utf8)
+            XCTAssertTrue(content.contains("seven") && content.contains("exit 7"))
+            XCTAssertFalse(content.contains("secret-arg") || content.contains("stale"))
+            XCTAssertEqual(try String(contentsOf: sibling, encoding: .utf8), "keep")
+            XCTAssertEqual(try fm.attributesOfItem(atPath: log.path)[.posixPermissions] as? Int, 0o600)
+            XCTAssertTrue(program.environment.isEmpty)
+        }
+    }
+
+    func testCommandOutputRefusesRedirectsAndProtectedFilesBeforeTruncation() throws {
+        let box = Sandbox(), fm = FileManager.default
+        let source = box.root.appendingPathComponent("original.log")
+        box.write("keep", to: source)
+        let link = box.root.appendingPathComponent("link.log")
+        try fm.createSymbolicLink(at: link, withDestinationURL: source)
+        let hard = box.root.appendingPathComponent("hard.log")
+        try fm.linkItem(at: source, to: hard)
+        let fifo = box.root.appendingPathComponent("pipe.log")
+        XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
+        let result = box.root.appendingPathComponent("report.result.json")
+        let program = box.root.appendingPathComponent("program.exe")
+        box.write("MZ", to: program)
+        for file in [link, hard, fifo, box.root, program, result, box.paths.prefixes.appendingPathComponent("metadata.log"),
+                     box.paths.runtimes.appendingPathComponent("component.log")] {
+            XCTAssertThrowsError(try DarwinFEXLaunchLog.openCommandOutput(file, prefix: box.paths.prefixes,
+                                                                         runner: box.paths.runtimes, result: result))
+        }
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "keep")
+        XCTAssertEqual(try String(contentsOf: program, encoding: .utf8), "MZ")
+        XCTAssertFalse(fm.fileExists(atPath: result.path))
+    }
+}

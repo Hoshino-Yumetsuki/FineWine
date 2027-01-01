@@ -2,24 +2,42 @@ import AppKit
 import SwiftUI
 import FineWineCore
 
+/// Keep the logging choices and their destination together so a prefix change invalidates
+/// the whole draft immediately, even before SwiftUI delivers its next change notification.
+struct RunCommandTarget {
+    let prefixID: UUID
+    let opened = Date()
+    var logging = false
+    var channels = ""
+    var logFile: URL?
+
+    mutating func select(_ id: UUID) {
+        if prefixID != id { self = RunCommandTarget(prefixID: id) }
+    }
+
+    func commandLog(for program: Program, in prefix: Prefix, runner: RunnerSettings,
+                    onRunner: Bool, defaultFile: @autoclosure () -> URL) -> CommandLog? {
+        guard logging, prefix.id == prefixID,
+              runner.allowsCommandLog(for: program, in: prefix.metadata, onRunner: onRunner) else { return nil }
+        return CommandLog(file: logFile ?? defaultFile(), extraChannels: channels)
+    }
+}
+
 struct RunCommandSheet: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var l10n = LanguageManager.shared
-    @State private var prefixID: UUID
+    @State private var target: RunCommandTarget
     @State private var command = ""
     @State private var variables: [EnvironmentVariable] = []
-    @State private var logging = false
-    @State private var channels = ""
-    @State private var logFile: URL?
-    @State private var opened = Date()
     @State private var error: String?
     @FocusState private var commandFocused: Bool
 
     init(prefixID: UUID) {
-        _prefixID = State(initialValue: prefixID)
+        _target = State(initialValue: RunCommandTarget(prefixID: prefixID))
     }
 
+    private var prefixID: UUID { target.prefixID }
     private var prefix: Prefix? { model.prefix(prefixID) }
     private var onRunner: Bool { prefix.map(model.isOnRunner) ?? false }
     private var presentation = RunnerPresentation()
@@ -33,6 +51,13 @@ struct RunCommandSheet: View {
         return path.hasPrefix("/") && path.lowercased().hasSuffix(".msi")
     }
 
+    private func showsCommandLog(in prefix: Prefix) -> Bool {
+        guard onRunner else { return true }
+        guard runner.usesFEX && runner.showsLaunchPolicy else { return false }
+        let program = try? Program.command(command, in: prefix, onRunner: true)
+        return runner.allowsCommandLog(for: program, in: prefix.metadata, onRunner: true)
+    }
+
     var body: some View {
         let empty = command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let disabled = empty || prefix == nil || model.busy[prefixID] != nil
@@ -41,7 +66,7 @@ struct RunCommandSheet: View {
             Label(l10n.tr("command.title"), systemImage: "play.rectangle")
                 .font(.title2.weight(.semibold))
             VStack(alignment: .leading, spacing: 12) {
-                Picker(l10n.tr("shell.panel_prefix"), selection: $prefixID) {
+                Picker(l10n.tr("shell.panel_prefix"), selection: Binding(get: { prefixID }, set: { target.select($0) })) {
                     ForEach(model.listedPrefixes) { item in
                         Text(item.name).tag(item.id).disabled(model.busy[item.id] != nil)
                     }
@@ -65,7 +90,7 @@ struct RunCommandSheet: View {
                 }
             }
             .glassCard()
-            if let prefix, !onRunner { logOptions(prefix) }
+            if let prefix, showsCommandLog(in: prefix) { logOptions(prefix).id(prefix.id) }
             if let error {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
@@ -85,7 +110,7 @@ struct RunCommandSheet: View {
         .task(id: prefix?.metadata.runtimeID) { await presentation.observe(prefix?.metadata.runtimeID, in: model) }
         .onAppear { commandFocused = true }
         .onChange(of: command) { error = nil }
-        .onChange(of: prefixID) { logFile = nil; error = nil }
+        .onChange(of: prefixID) { error = nil }
     }
 
     private var environmentEditor: some View {
@@ -110,26 +135,26 @@ struct RunCommandSheet: View {
         commandFocused = true
     }
 
-    private func destination(_ prefix: Prefix) -> URL {
-        logFile ?? model.service.logFile(for: prefix, name: prefix.name, date: opened)
+    private func defaultLogFile(_ prefix: Prefix) -> URL {
+        model.service.logFile(for: prefix, name: prefix.name, date: target.opened)
     }
 
     private func logOptions(_ prefix: Prefix) -> some View {
-        let file = destination(prefix)
+        let file = target.logFile ?? defaultLogFile(prefix)
         return VStack(alignment: .leading, spacing: 10) {
-            Toggle(l10n.tr("command.log"), isOn: $logging).toggleStyle(.checkbox)
+            Toggle(l10n.tr("command.log"), isOn: $target.logging).toggleStyle(.checkbox)
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text(l10n.tr("command.channels"))
-                    TextField("+seh,+tid", text: $channels)
+                    TextField("+seh,+tid", text: $target.channels)
                         .textFieldStyle(.roundedBorder).font(.body.monospaced())
                     Menu {
                         ForEach(["+timestamp", "+tid", "+pid", "+seh", "+loaddll", "+file", "+reg", "+d3d", "+vulkan"], id: \.self) { channel in
                             Button(channel) {
-                                if !channels.isEmpty && !channels.hasSuffix(",") { channels += "," }
-                                channels += channel
+                                if !target.channels.isEmpty && !target.channels.hasSuffix(",") { target.channels += "," }
+                                target.channels += channel
                             }
-                            .disabled(channels.split(separator: ",").contains(Substring(channel)))
+                            .disabled(target.channels.split(separator: ",").contains(Substring(channel)))
                         }
                     } label: {
                         Label(l10n.tr("command.channels"), systemImage: "plus").labelStyle(.iconOnly)
@@ -147,11 +172,11 @@ struct RunCommandSheet: View {
                         panel.nameFieldStringValue = file.lastPathComponent
                         panel.directoryURL = file.deletingLastPathComponent()
                         panel.canCreateDirectories = true
-                        if panel.runModal() == .OK { logFile = panel.url }
+                        if panel.runModal() == .OK, prefixID == prefix.id { target.logFile = panel.url }
                     }.fwButton().fixedSize()
                 }
             }
-            .padding(.leading, 20).disabled(!logging).opacity(logging ? 1 : 0.55)
+            .padding(.leading, 20).disabled(!target.logging).opacity(target.logging ? 1 : 0.55)
         }
         .glassCard()
     }
@@ -167,7 +192,8 @@ struct RunCommandSheet: View {
                 program.name = name
                 model.replace(try model.service.addProgram(program, to: prefix))
             } else {
-                let log = logging && !onRunner ? CommandLog(file: destination(prefix), extraChannels: channels) : nil
+                let log = target.commandLog(for: program, in: prefix, runner: runner, onRunner: onRunner,
+                                            defaultFile: defaultLogFile(prefix))
                 model.runCommand(program, in: prefix, log: log)
             }
             dismiss()

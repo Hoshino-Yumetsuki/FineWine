@@ -564,8 +564,11 @@ public struct RunnerClient: Sendable {
     /// has ended (and its stderr is read to the end), `onExit` gets its outcome, read with the
     /// result file at `result`.
     public func start(_ arguments: [String], in directory: URL?, log: URL, notes: [String] = [], result: URL?,
-                      onLine: (@Sendable (String) -> Void)? = nil,
+                      commandOutput: URL? = nil, onLine: (@Sendable (String) -> Void)? = nil,
                       onExit: @escaping @Sendable (RunnerOutcome) -> Void) throws -> Int32 {
+        guard Self.validateRunnerArguments(arguments) else {
+            throw FineWineError(tr("error.step_failed", executable.lastPathComponent, 127))
+        }
         let fm = FileManager.default
         let normalizedLog = log.standardizedFileURL
         let logName = normalizedLog.lastPathComponent
@@ -574,11 +577,22 @@ public struct RunnerClient: Sendable {
         }
         let logDirectory = normalizedLog.deletingLastPathComponent().standardizedFileURL
         try fm.createDirectory(at: logDirectory, withIntermediateDirectories: true)
+        // Keep result.json in the app-owned log directory even for a custom
+        // output. The runner never sees the selected path or receives an extra mount.
+        let handle: FileHandle
+        if let commandOutput {
+            guard runtimeID == RuntimeStore.fexRunnerID, let directory, let result,
+                  result.path == log.deletingPathExtension().appendingPathExtension("result.json").path else {
+                throw FineWineError(tr("command.invalid"))
+            }
+            handle = try DarwinFEXLaunchLog.openCommandOutput(commandOutput, prefix: directory,
+                                                            runner: executable.deletingLastPathComponent(), result: result)
+        } else {
+            let fd = open(normalizedLog.path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0o644)
+            guard fd >= 0 else { throw FineWineError(tr("error.step_failed", normalizedLog.lastPathComponent, Int(errno))) }
+            handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        }
         if let result { try? fm.removeItem(at: result) }
-        // Both the runner's stdout and FineWine's copy of its stderr append to the one file.
-        let fd = open(normalizedLog.path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0o644)
-        guard fd >= 0 else { throw FineWineError(tr("error.step_failed", normalizedLog.lastPathComponent, Int(errno))) }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         let heading = runtimeID == RuntimeStore.fexRunnerID ? DarwinFEXLaunchLog.header(for: arguments.first)
             : "FineWine: \(executable.path) " + arguments.map(Self.quoted).joined(separator: " ")
         let header = notes + [heading]
@@ -586,9 +600,6 @@ public struct RunnerClient: Sendable {
 
         let process = Process()
         process.executableURL = executable
-        guard Self.validateRunnerArguments(arguments) else {
-            throw FineWineError(tr("error.step_failed", executable.lastPathComponent, 127))
-        }
         process.arguments = arguments
         process.environment = startEnvironment(for: arguments.first)
         process.currentDirectoryURL = directory

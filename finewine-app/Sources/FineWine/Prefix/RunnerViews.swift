@@ -78,6 +78,19 @@ enum RunnerSettings: Equatable, Sendable {
         return variables.filter { DarwinFEXLaunchPolicy.supportsEnvironmentVariable($0.name) }
     }
 
+    /// Local Wine also logs shell targets. FEX only carries the invocation policy for
+    /// an ordinary EXE, not an MSI, probe, or another runner's command.
+    func allowsCommandLog(for program: Program?, in prefix: PrefixMetadata, onRunner: Bool) -> Bool {
+        guard onRunner else { return true }
+        guard usesFEX, showsLaunchPolicy, FEXProgramDraft.supports(prefix),
+              let program, program.isCommand, program.runnerKey == nil else { return false }
+        let path = program.windowsPath
+        if path.hasPrefix("/") { return (path as NSString).pathExtension.lowercased() == "exe" }
+        var guest = FEXProgramDraft()
+        guest.executable = path
+        return !guest.suggestedName.isEmpty
+    }
+
     /// Hidden settings are kept for a switch back to Wine, not validated as editable FEX controls.
     func validationProblems(for settings: PrefixSettings) -> [String] {
         guard usesFEX else { return settings.validationProblems() }

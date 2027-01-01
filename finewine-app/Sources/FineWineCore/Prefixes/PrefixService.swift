@@ -683,7 +683,8 @@ public struct PrefixService {
                        runnerEvents: (@Sendable (RunnerEvent) -> Void)? = nil,
                        onExit: @escaping @Sendable (Int32) -> Void = { _ in }) throws -> Int32 {
         if let setup = try runnerSetup(for: prefix) {
-            return try launchOnRunner(program, in: prefix, setup: setup, events: runnerEvents, onExit: onExit)
+            return try launchOnRunner(program, in: prefix, setup: setup, commandLog: commandLog,
+                                      events: runnerEvents, onExit: onExit)
         }
         // Leave names, extension lookup and environment expansion to Windows Run.
         let path = program.windowsPath
