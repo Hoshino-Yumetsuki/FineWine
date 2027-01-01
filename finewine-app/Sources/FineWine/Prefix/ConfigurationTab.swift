@@ -382,7 +382,10 @@ struct ConfigurationTab: View {
     private var currentProfile: SettingsProfile? { model.profiles.first { $0.id == profileID } }
 
     private var profileCard: some View {
-        Card(title: l10n.tr("profile.card"), symbol: "square.stack.3d.up",
+        // A profile stores the full draft. Validate the portable settings as well
+        // as the currently negotiated runner controls before saving or updating.
+        let canSave = edited.validationProblems().isEmpty && (!runner.usesFEX || runner.validationProblems(for: edited).isEmpty)
+        return Card(title: l10n.tr("profile.card"), symbol: "square.stack.3d.up",
              footnote: l10n.tr("profile.card_footnote")) {
             Row(label: l10n.tr("profile.label"), detail: profileDetail) {
                 Menu {
@@ -401,10 +404,10 @@ struct ConfigurationTab: View {
                     Button(l10n.tr("profile.save_new")) {
                         if let saved = model.saveProfile(edited, suggestedName: prefix.name) { profileID = saved.id }
                     }
-                    .disabled(!edited.validationProblems().isEmpty)
+                    .disabled(!canSave)
                     if let current = currentProfile {
                         Button(l10n.tr("profile.update", current.name)) { model.updateProfile(current, with: edited) }
-                            .disabled(current.settings == edited || !edited.validationProblems().isEmpty)
+                            .disabled(current.settings == edited || !canSave)
                         Button(l10n.tr("profile.detach", current.name)) { profileID = nil }
                     }
                     Divider()

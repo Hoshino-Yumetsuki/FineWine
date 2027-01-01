@@ -211,6 +211,29 @@ final class FEXProfileApplicationTests: XCTestCase {
         }
     }
 
+    func testFileMemoryProfileRequiresIndependentSupportAndValidatesOnlyActiveValues() throws {
+        var settings = PrefixSettings()
+        settings.environment = [.init(name: "WINE_RAM_REPORTING_BIAS", value: "private-invalid"),
+                                .init(name: "WINE_DISABLE_SFN", value: "1")]
+        let old = try application(settings, features: [.launchPolicy, .compatibilityOptions, .chromiumDefaults])
+        XCTAssertEqual(old.storedOnly, SettingsChanges.summary(from: PrefixSettings(), to: settings))
+        XCTAssertTrue(old.changes.isEmpty)
+        XCTAssertNil(old.problem)
+        let problem = try XCTUnwrap(application(settings, features: [.fileMemoryOptions]).problem)
+        XCTAssertFalse(problem.contains("private-invalid"))
+        settings.environment.append(.init(name: "WINE_RAM_REPORTING_BIAS", value: ""))
+        for features: Set<RunnerHello.FEXSettingsFeature> in [[.fileMemoryOptions], [.fileMemoryOptions, .launchPolicy]] {
+            let current = try application(settings, features: features)
+            XCTAssertEqual(current.changes, SettingsChanges.summary(from: PrefixSettings(), to: settings))
+            XCTAssertTrue(current.storedOnly.isEmpty)
+            XCTAssertEqual(current.profile.settings, settings)
+            XCTAssertNil(current.problem)
+        }
+        settings.environment.append(.init(name: "wine_disable_sfn", value: "0"))
+        XCTAssertNotNil(try application(settings, features: [.fileMemoryOptions]).problem)
+        XCTAssertNil(try application(settings, features: [.launchPolicy]).problem)
+    }
+
     func testCompatibilityPreviewValidatesOnlyTheEffectiveNegotiatedValue() throws {
         let name = "FINEWINE_KEEP_CAMERA_ROWS"
         var settings = PrefixSettings()

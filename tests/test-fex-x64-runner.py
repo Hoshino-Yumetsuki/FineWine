@@ -16,8 +16,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
 
@@ -545,6 +546,111 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
             with self.assertRaises(runner['Failure']):
                 runner['stage_windows_environment'](self.root, {name: 'none'})
         self.assertFalse((self.root / 'windows.env').exists())
+
+    def staged_file_memory(self):
+        runner, host, app = self.staged_settings()
+        manifest = runpy.run_path(str(RUNNER.with_name('build.py')))['graphics_manifest']
+        keys = (b'WINE_DISABLE_SFN', b'WINE_RAM_REPORTING_BIAS')
+        plan, relay = self.root / 'bin/FineWineRunnerPlan', self.root / 'run-fex'
+        consumer = self.root / runner['WINE_LIB'] / 'x86_64-unix/ntdll.so'
+        receipt = self.root / 'backend.json'
+        host.write_bytes(b'display')
+        shutil.copy(host, app)
+        shutil.copy(RUNNER.with_name('run-fex'), relay)
+        plan.write_bytes(b' '.join((*keys, b'fileMemoryOptions')))
+        consumer.write_bytes(b'\0'.join((*keys, *(key + b'=' for key in keys), b'')))
+        kernelbase = self.root / runner['WINE_LIB'] / 'x86_64-windows/kernelbase.dll'
+        kernelbase.write_bytes(b'FineWine.MemoryLoad.Pages.v1\0')
+        consumer.chmod(0o644)
+
+        def seal():
+            manifest(self.root, False, signed_display=host, settings=True)
+
+        return runner, keys, plan, relay, consumer, receipt, seal
+
+    def test_file_memory_requires_typed_plan_matching_relay_and_both_unix_literals(self):
+        runner, keys, plan, relay, consumer, receipt, seal = self.staged_file_memory()
+        feature = 'fex.file-memory-options.v1'
+
+        def check(expected):
+            features = self.query('hello')['features']
+            self.assertEqual(features.count(feature), int(expected))
+            self.assertNotIn('fex.compatibility-options.v1', features)
+
+        seal()
+        check(True)
+        marker = json.loads(receipt.read_bytes())['presentation']['fileMemoryOptions']
+        kernelbase = self.root / runner['WINE_LIB'] / 'x86_64-windows/kernelbase.dll'
+        old = [(kernelbase, b'legacy'), (consumer, b'\0'.join((*keys, b''))),
+               (plan, b' '.join(keys)), (relay, relay.read_bytes() + b'\n'),
+               (self.runner, self.runner.read_bytes() + b'\n')]
+        for key in keys:
+            old.extend([(plan, b'fileMemoryOptions ' + key), (consumer, key + b'\0'),
+                        (consumer, consumer.read_bytes().replace(key, key + b'_OLD')),
+                        (consumer, consumer.read_bytes().replace(key, b'OLD_' + key))])
+            for name in (key.decode(), key.decode().lower()):
+                with self.assertRaises(runner['Failure']):
+                    runner['stage_windows_environment'](self.root, {name: '1'})
+        self.assertFalse((self.root / 'windows.env').exists())
+        for path, data in old:
+            with self.subTest(old=path.name, data=data[:48]):
+                saved = path.read_bytes()
+                path.write_bytes(data)
+                check(False)
+                seal()
+                check(False)
+                mixed = json.loads(receipt.read_bytes())
+                mixed['presentation']['fileMemoryOptions'] = marker
+                receipt.write_text(json.dumps(mixed))
+                check(False)
+                path.write_bytes(saved)
+                seal()
+        check(True)
+
+    def test_file_memory_launch_rechecks_the_receipt_without_affecting_other_settings(self):
+        runner, _, plan, _, consumer, receipt, seal = self.staged_file_memory()
+        kernelbase = self.root / runner['WINE_LIB'] / 'x86_64-windows/kernelbase.dll'
+        plan.write_bytes(plan.read_bytes() + b' FINEWINE_CHROMIUM_FLAGS disableChromiumDefaults')
+        kernelbase.write_bytes(kernelbase.read_bytes() + 'FINEWINE_CHROMIUM_FLAGS\0none\0'.encode('utf-16le'))
+        seal()
+        run = runner['run']
+        args = SimpleNamespace(app_key='architecture', path=None, share_downloads=False, launch_policy=None)
+
+        def launch(**settings):
+            with patch.dict(run.__globals__, options=Mock(return_value=dict(graphics=False, **settings)),
+                            launch=lambda *args: args[5]):
+                return run('launch', args, self.prefix, self.state, self.metadata)
+
+        with patch.dict(run.__globals__, verified_display=Mock(side_effect=AssertionError('unexpected verification'))):
+            self.assertEqual(launch(fileMemoryOptions={}), dict(graphics=False, fileMemoryOptions={}))
+        options = dict(disableChromiumDefaults=True, fileMemoryOptions={'WINE_DISABLE_SFN': 1})
+        check = Mock(wraps=runner['component_matches'])
+        with patch.dict(run.__globals__, component_matches=check):
+            file_only = dict(fileMemoryOptions=options['fileMemoryOptions'])
+            self.assertEqual(launch(**file_only), dict(graphics=False, **file_only))
+        checked = [call.args[0] for call in check.call_args_list]
+        self.assertEqual(checked.count(str(consumer.relative_to(self.root))), 1)
+        self.assertEqual(checked.count(str(kernelbase.relative_to(self.root))), 1)
+        self.assertNotIn(runner['RENDERER'], checked)
+        self.assertEqual(launch(**options), dict(graphics=False, **options))
+        saved = receipt.read_bytes()
+        for bad in (None, True, '0' * 64):
+            config = json.loads(saved)
+            record = config['presentation']
+            if bad is None:
+                del record['fileMemoryOptions']
+            else:
+                record['fileMemoryOptions'] = bad
+            receipt.write_text(json.dumps(config))
+            self.assertEqual(launch(**options), dict(graphics=False, disableChromiumDefaults=True))
+        receipt.write_bytes(saved)
+        original = kernelbase.read_bytes()
+        kernelbase.write_bytes(b'replaced')
+        self.assertEqual(launch(**options), dict(graphics=False))
+        kernelbase.write_bytes(original)
+        consumer.unlink()
+        self.assertEqual(launch(**options), dict(graphics=False, disableChromiumDefaults=True))
+        self.assertFalse(self.state_root.exists())
 
     def test_compatibility_options_require_consumer_and_relay_markers(self):
         runner, host, app = self.staged_settings()

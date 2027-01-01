@@ -24,6 +24,7 @@ PARENT = os.getppid()
 COMMAND_SHORTCUTS = 'FINEWINE_COMMAND_SHORTCUTS'
 KEEP_CAMERA_ROWS = 'FINEWINE_KEEP_CAMERA_ROWS'
 DUALSTACK_IPV4_OPTIONS = 'FINEWINE_DUALSTACK_IPV4_OPTIONS'
+FILE_MEMORY_LIMITS = {'WINE_DISABLE_SFN': 1, 'WINE_RAM_REPORTING_BIAS': 1048576}
 
 
 def fail(reason):
@@ -406,6 +407,16 @@ def apply_guest_settings(options, variables):
         fail('invalid FineWineCore Chromium defaults setting')
     if options.get('disableChromiumDefaults') is True:
         variables['FINEWINE_CHROMIUM_FLAGS'] = 'none'
+    # Wine's Unix ntdll consumes these at startup. The winning value is
+    # already resolved by the plan; zero resets a per-prefix override.
+    file_memory = options.get('fileMemoryOptions', {})
+    if (not isinstance(file_memory, dict) or file_memory.keys() - FILE_MEMORY_LIMITS.keys()
+            or any(type(value) is not int or not 0 <= value <= FILE_MEMORY_LIMITS[key]
+                   for key, value in file_memory.items())):
+        fail('invalid FineWineCore file/memory options')
+    for key, value in file_memory.items():
+        if value:
+            variables[key] = str(value)
     if options.get('unreal', {}).get('videos') is True:
         variables['FINEWINE_UNREAL_ENGINE_VIDEOS'] = '1'
     period = options.get('input', {}).get('audioPeriod100ns')

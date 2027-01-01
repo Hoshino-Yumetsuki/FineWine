@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Project only the shared 0058 heap switches and CPU count onto Wine 12/Linux."""
+"""Project the shared 0058 heap, CPU, short-name and RAM options onto Wine 12/Linux."""
 
 from hashlib import sha256
 from pathlib import Path
 import re
 
 
-HEAP, LOADER, MISC, SYSTEM, PRIVATE, THREAD = (
+HEAP, LOADER, MISC, SYSTEM, PRIVATE, THREAD, FILE, UNIX_LOADER, VIRTUAL = (
     'dlls/ntdll/' + name for name in ('heap.c', 'loader.c', 'ntdll_misc.h',
-                                      'unix/system.c', 'unix/unix_private.h', 'unix/thread.c'))
-FILES = {'0058': (HEAP, LOADER, MISC, SYSTEM, PRIVATE, THREAD)}
+                                      'unix/system.c', 'unix/unix_private.h', 'unix/thread.c',
+                                      'unix/file.c', 'unix/loader.c', 'unix/virtual.c'))
+FILES = {'0058': (HEAP, LOADER, MISC, SYSTEM, PRIVATE, THREAD, FILE, UNIX_LOADER, VIRTUAL)}
 SERIES = tuple(FILES)
 # The original mixes independent policies in the same hunk. Do not silently
 # widen a slice if its contents change; re-review the selection on updates.
@@ -72,6 +73,79 @@ def _loader(diff):
                   (4458, call.replace('finewine_compat_init', 'finewine_heap_init')))
 
 
+def _unix_loader(diff):
+    # Follow 0058's startup order so the settings precede both the first file
+    # lookups and shared-data initialization. Accept only the runner's bounded decimals.
+    declarations = _one(r'^\+BOOL disable_sfn;\n\+long long ram_reporting_bias;\n', diff)
+    sfn = _one(r'getenv\( "WINE_DISABLE_SFN" \)', diff)
+    bias = _one(r'getenv\( "WINE_RAM_REPORTING_BIAS" \)', diff)
+    return _patch(UNIX_LOADER, (1837, '''     return 0;
+ }
+
+''' + declarations + '''+
++static long long finewine_ram_bias( const char *env )
++{
++    unsigned int mib = 0;
++
++    if (!env || *env < '1' || *env > '9') return 0;
++    do
++    {
++        mib = mib * 10 + (*env++ - '0');
++        if (mib > 1048576) return 0;
++    } while (*env >= '0' && *env <= '9');
++    return *env ? 0 : (long long)mib * 1024 * 1024;
++}
++
+ /***********************************************************************
+  *           start_main_thread
+  */
+ static void start_main_thread(void)
+ {
+     struct thread_data *data = virtual_alloc_first_thread_data();
++    const char *sfn = ''' + sfn + ''';
+
++    disable_sfn = sfn && !strcmp( sfn, "1" );
++    ram_reporting_bias = finewine_ram_bias( ''' + bias + ''' );
+     server_init_process( data );
+     virtual_map_user_shared_data();
+     init_cpu_info();
+'''))
+
+
+def _file(diff):
+    # Keep 0058's enumeration code verbatim. Also prevent resolving a cached
+    # synthetic alias by hash while preserving lookups of real 8.3 filenames.
+    return diff + '''@@ -2693,7 +2694,7 @@
+\x20
+     /* check if it fits in 8.3 so that we don't look for short names if we won't need them */
+\x20
+-    is_name_8_dot_3 = is_legal_8dot3_name( name, length );
++    is_name_8_dot_3 = !disable_sfn && is_legal_8dot3_name( name, length );
+ #ifndef VFAT_IOCTL_READDIR_BOTH
+     is_name_8_dot_3 = is_name_8_dot_3 && length >= 8 && name[4] == '~';
+ #endif
+'''
+
+
+def _virtual(diff):
+    # Linux sysinfo already reports bytes in mem_unit, unlike Darwin's sysconf
+    # pages. Apply the shared page adjustment after both paths; page 0 is reserved.
+    adjust = _one(r'^\+    phys_pages -= min\( phys_pages, ram_reporting_bias / \(LONG64\)page_size \);[^\n]*\n', diff)
+    return _patch(VIRTUAL, (3578, '''     info->unknown                 = 0;
+     info->KeMaximumIncrement      = 0;  /* FIXME */
+     info->PageSize                = page_size;
+     info->MmLowestPhysicalPage    = 1;
++    if (ram_reporting_bias)
++    {
++        LONG64 phys_pages = info->MmHighestPhysicalPage;
+''' + adjust.replace('+    ', '+        ') + '''+        info->MmHighestPhysicalPage = max( 2, phys_pages );
++    }
+     info->MmNumberOfPhysicalPages = info->MmHighestPhysicalPage - info->MmLowestPhysicalPage;
+     info->AllocationGranularity   = granularity_mask + 1;
+     info->LowestUserAddress       = (void *)0x10000;
+'''))
+
+
 def _system(loader, system):
     # This target uses glibc, not the shared patch's Darwin CPU enumerator.
     # Read the Unix environment once, alongside sysconf. Only an effective cap
@@ -79,6 +153,9 @@ def _system(loader, system):
     declaration = _one(r'^\+unsigned int cpu_count_limit;\n', loader)
     lookup = _one(r'getenv\( "WINE_CPU_TOPOLOGY" \)', loader)
     clamp = _one(r'^\+    if \(cpu_count_limit && cpu_count > cpu_count_limit\) cpu_count = cpu_count_limit;\n', system)
+    # LKD supplies /proc/meminfo. 0058 originally adjusts only the Darwin path.
+    memory = _one(r'^\+        if \(ram_reporting_bias\)\n\+        {\n\+            totalram -= [^\n]+\n'
+                  r'\+            freeram -= [^\n]+\n', system)
     return _patch(SYSTEM, (305, ''' #define RSMB 0x52534D42
 
  ULONG cpu_count = 1;
@@ -146,6 +223,17 @@ def _system(loader, system):
      init_cpu_model();
      get_random( &process_cookie, sizeof(process_cookie) );
  }
+'''), (2652, '''             fclose(fp);
+             if (mem_available) freeram = mem_available;
+         }
+''' + memory + '''+            /* Match virtual_get_system_info: reserve page zero, report at least one page. */
++            totalram = max( totalram, 2 * page_size );
++            freeram = min( freeram, totalram - page_size );
++            freeswap = min( freeswap, totalswap );
++        }
+     }
+ #elif defined(__FreeBSD__) || defined(__FreeBSD_kernel__) || defined(__NetBSD__) || \\
+     defined(__OpenBSD__) || defined(__DragonFly__) || defined(__APPLE__)
 '''), (3517, '''                     sys += idle;
                      usr += nice;
                      id = atoi( name + 3 ) + 1;
@@ -158,7 +246,8 @@ def _system(loader, system):
 
 
 def _private(diff):
-    declaration = _one(r'^\+extern unsigned int cpu_count_limit;[^\n]*\n', diff)
+    declaration = _one(r'^\+extern BOOL disable_sfn;[^\n]*\n\+extern long long ram_reporting_bias;[^\n]*\n'
+                       r'\+extern unsigned int cpu_count_limit;[^\n]*\n', diff)
     return _patch(PRIVATE, (52, ''' #endif
  extern WORD native_machine;
  extern ULONG cpu_count;
@@ -206,6 +295,7 @@ def adapt(path: Path):
         raise ValueError('0058 changed: review the selected hunks before adapting it')
     parts = re.split(r'(?m)(?=^diff --git )', payload.decode())
     # Preserve 0185's exact heap prerequisite. Never copy an entire mixed loader hunk.
+    loader = _diff(parts, UNIX_LOADER)
     return ''.join((_diff(parts, HEAP), _loader(_diff(parts, LOADER)), _diff(parts, MISC),
-                    _system(_diff(parts, 'dlls/ntdll/unix/loader.c'), _diff(parts, SYSTEM)),
-                    _private(_diff(parts, PRIVATE)), _thread()))
+                    _system(loader, _diff(parts, SYSTEM)), _private(_diff(parts, PRIVATE)), _thread(),
+                    _file(_diff(parts, FILE)), _unix_loader(loader), _virtual(_diff(parts, VIRTUAL))))

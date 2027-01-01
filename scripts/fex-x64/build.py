@@ -107,21 +107,33 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
                 config['presentation']['liveMetalFX'] = runner['live_metalfx_digest'](config)
             # KnownVariables already includes the name in old Swift binaries. Require the typed field
             # as well, and the wide literals read by the Windows consumer, not an ASCII filename match.
-            kernelbase, = runner['SETTINGS_CONSUMERS']['fex.chromium-defaults.v1']
+            relay = (output / 'run-fex').read_bytes()
+            unix_ntdll, kernelbase = runner['SETTINGS_CONSUMERS']['fex.file-memory-options.v1']
+            image = (output / kernelbase).read_bytes()
             key = 'FINEWINE_CHROMIUM_FLAGS'
             if (current_relay and all(b'disableChromiumDefaults' in data and key.encode() in data
-                                      for data in (plan, (output / 'run-fex').read_bytes()))):
-                image = (output / kernelbase).read_bytes()
+                                      for data in (plan, relay))):
                 if all((text + '\0').encode('utf-16le') in image for text in (key, 'none')):
-                    config['presentation']['chromiumDefaults'] = runner['chromium_defaults_digest'](config['presentation'])
+                    config['presentation']['chromiumDefaults'] = runner['settings_digest'](
+                        config['presentation'], 'fex.chromium-defaults.v1')
+            # These names predate the FEX plan (KnownVariables). Require the
+            # typed projection and both C literals in the same Unix consumer.
+            ntdll = (output / unix_ntdll).read_bytes()
+            controls = (b'WINE_DISABLE_SFN', b'WINE_RAM_REPORTING_BIAS')
+            if (current_relay and b'FineWine.MemoryLoad.Pages.v1\0' in image
+                    and all(ntdll.startswith(k + b'\0') or b'\0' + k + b'\0' in ntdll for k in controls)
+                    and all(k + b'=\0' in ntdll for k in controls)
+                    and all(all(k in data for k in (*controls, b'fileMemoryOptions')) for data in (plan, relay))):
+                config['presentation']['fileMemoryOptions'] = runner['settings_digest'](
+                    config['presentation'], 'fex.file-memory-options.v1')
             # Old builds already shipped the same filenames. Require the plan,
             # relay and both actual consumers, then seal their individual digests.
             display = (b'FINEWINE_COMMAND_SHORTCUTS', b'FINEWINE_KEEP_CAMERA_ROWS')
             socket_option = b'FINEWINE_DUALSTACK_IPV4_OPTIONS'
             options = (*display, socket_option, b'compatibilityOptions')
             if (all(k in host for k in display) and
-                    socket_option in (wine / 'x86_64-unix/ntdll.so').read_bytes() and
-                    all(all(k in data for k in options) for data in (plan, (output / 'run-fex').read_bytes()))):
+                    socket_option in ntdll and
+                    all(all(k in data for k in options) for data in (plan, relay))):
                 config['presentation']['compatibilityOptions'] = True
         if shader_activity:
             dxmt = output / 'graphics/dxmt-native.framework/Versions/A/dxmt-native'

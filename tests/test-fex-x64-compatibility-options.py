@@ -20,6 +20,8 @@ COMMAND = 'FINEWINE_COMMAND_SHORTCUTS'
 CAMERA = 'FINEWINE_KEEP_CAMERA_ROWS'
 DUALSTACK = 'FINEWINE_DUALSTACK_IPV4_OPTIONS'
 KEYS = (COMMAND, CAMERA, DUALSTACK)
+SFN = 'WINE_DISABLE_SFN'
+BIAS = 'WINE_RAM_REPORTING_BIAS'
 
 
 class CompatibilityOptions(unittest.TestCase):
@@ -103,6 +105,40 @@ class CompatibilityOptions(unittest.TestCase):
                         self.assertEqual(native, engine)
                         extra = [f'{DUALSTACK}={int(flags[DUALSTACK])}'] if DUALSTACK in flags else []
                         self.assertCountEqual(wine, guest + extra)
+
+    def test_file_memory_options_are_session_local_unix_guest_integers(self):
+        shell = {SFN: '1', BIAS: '2048'}
+        for graphics in (False, True):
+            baseline = self.launch(graphics)
+            with patch.dict(os.environ, shell):
+                self.assertEqual(self.launch(graphics, environment=shell), baseline)
+                for env in baseline[:3]:
+                    self.assertTrue(shell.keys().isdisjoint(env))
+                self.assertFalse(any(row.partition('=')[0] in shell for row in baseline[3]))
+                for bit, bias in product((None, 0, 1), (None, 0, 1, 1024, 1048576)):
+                    flags = {k: v for k, v in ((SFN, bit), (BIAS, bias)) if v is not None}
+                    with self.subTest(graphics=graphics, flags=flags):
+                        session = self.launch(graphics, fileMemoryOptions=flags)
+                        self.assertEqual(session[:3], baseline[:3])
+                        expected = [f'{k}={v}' for k, v in flags.items() if v]
+                        self.assertCountEqual(session[3], baseline[3] + expected)
+                self.assertEqual(self.launch(graphics, fileMemoryOptions={SFN: 0, BIAS: 0}), baseline)
+                self.assertEqual(self.launch(graphics), baseline)
+
+    def test_file_memory_rejects_malformed_or_redirected_values_before_spawn(self):
+        invalid = [None, False, 0, '1', [], [[SFN, 1]], {SFN: 2}, {BIAS: 1048577}]
+        invalid += [{SFN: 1, key: 0} for key in ('', SFN.lower(), BIAS + ' ', 'PATH', DUALSTACK)]
+        invalid += [{key: value} for key in (SFN, BIAS) for value in (None, False, True, -1, 1.0, '1', [], {})]
+        for graphics, flags in product((False, True), invalid):
+            with self.subTest(graphics=graphics, flags=flags):
+                with self.assertRaisesRegex(ValueError, 'file/memory'):
+                    self.launch(graphics, fileMemoryOptions=flags)
+                self.spawn.assert_not_called()
+        for key in (SFN, BIAS):
+            for options in (dict(guestEnvironment={key: '1'}), dict(compatibilityOptions={key: True})):
+                with self.assertRaisesRegex(ValueError, 'compatibility'):
+                    self.launch(True, fileMemoryOptions={key: 0}, **options)
+                self.spawn.assert_not_called()
 
     def test_malformed_options_fail_before_any_spawn_even_without_graphics(self):
         invalid = [None, False, 0, 1, '', '1', [], [[COMMAND, True]]]

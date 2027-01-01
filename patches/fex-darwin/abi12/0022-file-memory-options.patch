@@ -1,0 +1,62 @@
+kernelbase: compute physical load as a percentage of pages on Darwin FEX
+
+Dividing a byte count by 100 before dividing the used bytes by it can
+report more than 100 percent when the 0058 offset leaves very little
+memory. At one 4 KiB page with no available memory this gives 4096 / 40
+= 102. Multiply a widened page count first instead. Keep the controls in
+the Unix startup environment; they are not arbitrary Win32 variables.
+The build checks that both halves are present before offering the option.
+
+Test: python3 -IB tests/runtime/fex-x64-file-memory.py ROOT --work NEW_DIRECTORY
+
+Generated-by: LLM
+
+diff --git a/dlls/kernelbase/memory.c b/dlls/kernelbase/memory.c
+--- a/dlls/kernelbase/memory.c
++++ b/dlls/kernelbase/memory.c
+@@ -1399,6 +1399,7 @@
+  */
+ BOOL WINAPI DECLSPEC_HOTPATCH GlobalMemoryStatusEx( MEMORYSTATUSEX *status )
+ {
++    static const char load_abi[] __attribute__((used)) = "FineWine.MemoryLoad.Pages.v1";
+     static MEMORYSTATUSEX cached_status;
+     static ULONGLONG last_check;
+     SYSTEM_BASIC_INFORMATION basic_info;
+@@ -1431,20 +1432,21 @@
+
+     status->dwMemoryLoad     = 0;
+     status->ullTotalPhys     = basic_info.MmNumberOfPhysicalPages;
+-    status->ullAvailPhys     = perf_info.AvailablePages;
++    status->ullAvailPhys     = min( perf_info.AvailablePages, status->ullTotalPhys );
+     status->ullTotalPageFile = perf_info.TotalCommitLimit;
+     status->ullAvailPageFile = status->ullTotalPageFile - perf_info.TotalCommittedPages;
+     status->ullTotalVirtual  = (ULONG_PTR)basic_info.HighestUserAddress - (ULONG_PTR)basic_info.LowestUserAddress + 1;
+     status->ullAvailVirtual  = status->ullTotalVirtual - (ULONGLONG)vmc.WorkingSetSize /* approximate */;
+     status->ullAvailExtendedVirtual = 0;
+
++    /* Page counts are ULONG. Widen before multiplying and round only the final ratio. */
++    if (status->ullTotalPhys)
++        status->dwMemoryLoad = (status->ullTotalPhys - status->ullAvailPhys) * 100 / status->ullTotalPhys;
++
+     status->ullTotalPhys     *= basic_info.PageSize;
+     status->ullAvailPhys     *= basic_info.PageSize;
+     status->ullTotalPageFile *= basic_info.PageSize;
+     status->ullAvailPageFile *= basic_info.PageSize;
+-
+-    if (status->ullTotalPhys)
+-        status->dwMemoryLoad = (status->ullTotalPhys - status->ullAvailPhys) / (status->ullTotalPhys / 100);
+
+     TRACE_(virtual)( "MemoryLoad %lu, TotalPhys %I64u, AvailPhys %I64u, TotalPageFile %I64u, "
+                      "AvailPageFile %I64u, TotalVirtual %I64u, AvailVirtual %I64u\n",
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -892,6 +892,8 @@
+         /* skip Unix special variables and use the Wine variants instead */
+         if (STARTS_WITH( str, "WINE" ))
+         {
++            /* Check before Wine interprets the WINE prefix as an escape. */
++            if (STARTS_WITH( str, "WINE_DISABLE_SFN=" ) || STARTS_WITH( str, "WINE_RAM_REPORTING_BIAS=" )) continue;
+             if (is_special_env_var( str + 4 ) || is_ignored_env_var( str + 4 )) str += 4;
+             else if (!strcmp( str, "WINEDLLOVERRIDES=help" ))
+             {

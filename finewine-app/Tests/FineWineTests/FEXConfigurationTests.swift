@@ -442,6 +442,68 @@ final class FEXConfigurationTests: XCTestCase {
         XCTAssertFalse(current.supportsFEXVariable("FINEWINE_MAC_DROPDOWNS"))
     }
 
+    func testFileMemorySuggestionsAndSearchRequireTheirOwnExactReceipt() throws {
+        let feature = "fex.file-memory-options.v1", launch = "fex.launch-policy.v1"
+        let defaults = ["WINE_DISABLE_SFN": "1", "WINE_RAM_REPORTING_BIAS": "4096"]
+        let prefixOnly = mode([darwin, feature])
+        XCTAssertEqual(prefixOnly.environmentSuggestions, Set(defaults.keys))
+        XCTAssertFalse(prefixOnly.showsProgramEnvironment(runnerKey: nil))
+        let current = mode([darwin, display, launch, feature])
+        XCTAssertTrue(current.showsProgramEnvironment(runnerKey: nil))
+        XCTAssertFalse(current.showsProgramEnvironment(runnerKey: "architecture"))
+        let legacy = mode([darwin, display, launch, "fex.compatibility-options.v1", "fex.chromium-defaults.v1", feature + "0"])
+        for (name, value) in defaults {
+            let known = try XCTUnwrap(KnownVariable.named(name))
+            XCTAssertEqual(known.value, value)
+            let variables = [EnvironmentVariable(name: name, value: value)]
+            for runner in [current, prefixOnly] {
+                XCTAssertTrue(runner.supportsFEXVariable(name))
+                XCTAssertFalse(runner.supportsFEXVariable(name.lowercased()))
+                XCTAssertFalse(runner.supportsFEXVariable(name + "_PATH"))
+                XCTAssertTrue(ConfigCategory.advanced.matches(name.lowercased(), runner: runner))
+                XCTAssertTrue(ConfigCategory.advanced.matches(tr(known.descriptionKey), runner: runner))
+            }
+            for runner in [legacy, .fex, .unconfirmedFEX, mode([darwin, feature], version: 2),
+                           mode([darwin, feature], runner: "other")] {
+                XCTAssertFalse(runner.environmentSuggestions.contains(name))
+                XCTAssertFalse(runner.showsFEXVariable(name))
+                XCTAssertFalse(ConfigCategory.advanced.matches(name, runner: runner))
+                XCTAssertFalse(ConfigCategory.advanced.matches(tr(known.descriptionKey), runner: runner))
+                XCTAssertTrue(runner.commandEnvironment(variables, onRunner: true).isEmpty)
+            }
+            XCTAssertTrue(prefixOnly.commandEnvironment(variables, onRunner: true).isEmpty)
+            XCTAssertEqual(current.commandEnvironment(variables, onRunner: true), variables)
+            XCTAssertEqual(RunnerSettings.standard.commandEnvironment(variables, onRunner: false), variables)
+        }
+    }
+
+    func testFileMemoryValidationIgnoresHiddenRowsAndKeepsProgramResets() {
+        let feature = "fex.file-memory-options.v1", launch = "fex.launch-policy.v1"
+        let legacy = mode([darwin, launch]), current = mode([darwin, launch, feature])
+        let prefixOnly = mode([darwin, feature])
+        let sfn = "WINE_DISABLE_SFN", ram = "WINE_RAM_REPORTING_BIAS"
+        var settings = PrefixSettings()
+        for (name, bad) in [(sfn, "2"), (sfn, "false"), (ram, "-1"), (ram, "1048577"),
+                            (ram, "10.5"), (ram, " 16"), (ram, "4096M"), (ram.lowercased(), "1")] {
+            settings.environment = [.init(name: name, value: bad)]
+            for runner in [current, prefixOnly] {
+                XCTAssertTrue(runner.showsFEXVariable(name)) // Even a malformed imported row must be removable.
+                XCTAssertNotNil(runner.fileMemoryProblem(in: settings.environment))
+                XCTAssertFalse(runner.validationProblems(for: settings).isEmpty)
+            }
+            XCTAssertTrue(legacy.validationProblems(for: settings).isEmpty)
+            XCTAssertTrue(RunnerSettings.standard.validationProblems(for: settings).isEmpty)
+        }
+        for value in ["", "0", "1"] {
+            let reset = [EnvironmentVariable(name: sfn, value: value), EnvironmentVariable(name: ram, value: value)]
+            settings.environment = [.init(name: sfn, value: "2"), .init(name: ram, value: "-1")] + reset
+            XCTAssertTrue(current.validationProblems(for: settings).isEmpty)
+            XCTAssertEqual(current.commandEnvironment(reset, onRunner: true), reset)
+        }
+        settings.environment = [.init(name: ram, value: "1048576")]
+        XCTAssertTrue(current.validationProblems(for: settings).isEmpty)
+    }
+
     func testOrdinaryVariablesReachTheWindowsChildNotGuestControls() throws {
         let mode = mode([darwin, "fex.launch-policy.v1"])
         let variables = [EnvironmentVariable(name: "MyGameFlag", value: "自定义 = value"),

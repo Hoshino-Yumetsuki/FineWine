@@ -5,6 +5,7 @@ import argparse
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 import fcntl
+from functools import cache
 import hashlib
 import json
 import os
@@ -599,10 +600,14 @@ def run(command, args, prefix, state, metadata):
         existing = os.path.lexists(state / 'home/prefix')
         settings = metadata.get('settings', {})
         config = options(command, args, settings, context=context, previous=previous, existing=existing)
-        # Saved prefix settings survive changes of runner. Treat an unsupported opt-out as stored only.
-        if (config.get('disableChromiumDefaults') is True and
-                'fex.chromium-defaults.v1' not in presentation_features(verified_display().get('presentation'))):
-            del config['disableChromiumDefaults']
+        # Saved settings survive a runner change. Only send an opt-in to
+        # a matching consumer; do not read presentation images for defaults.
+        requested = {feature: field for feature, (field, _) in SEALED_SETTINGS.items() if config.get(field)}
+        if requested:
+            features = presentation_features(verified_display().get('presentation'), settings_only=requested)
+            for feature, field in requested.items():
+                if feature not in features:
+                    del config[field]
         # No path is accepted. Require BOTH the new private-by-default prefix
         # preference and a grant from this invocation (not a profile).
         if args.share_downloads:
@@ -663,7 +668,8 @@ def stage_windows_environment(request, variables):
     records = bytearray()
     for key, value in variables.items():
         if (not re.fullmatch('[a-zA-Z_][a-zA-Z0-9_]{0,63}', key) or not isinstance(value, str)
-                or key.upper() in ('FINEWINE_FEX_LAUNCH_ID', 'FINEWINE_FEX_SUPERVISED_LAUNCH', 'FINEWINE_CHROMIUM_FLAGS')
+                or key.upper() in ('FINEWINE_FEX_LAUNCH_ID', 'FINEWINE_FEX_SUPERVISED_LAUNCH', 'FINEWINE_CHROMIUM_FLAGS',
+                                   'WINE_DISABLE_SFN', 'WINE_RAM_REPORTING_BIAS')
                 or re.search(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]', value) or len(value.encode()) > 4096):
             raise Failure('refused', 'invalid Windows variable')
         records.extend(f'{key}={value}\0'.encode())
@@ -792,8 +798,14 @@ NATIVE_MARKERS = {
 RENDERER = 'graphics/dxmt-native.framework/Versions/A/dxmt-native'
 LAUNCH_RELAY = ('runner.py', 'run-fex')
 SETTINGS_COMMON = (*LAUNCH_RELAY, 'probes/wine-session.sh')
+# Feature -> (typed launch field, component-set digest in the receipt).
+SEALED_SETTINGS = {
+    'fex.chromium-defaults.v1': ('disableChromiumDefaults', 'chromiumDefaults'),
+    'fex.file-memory-options.v1': ('fileMemoryOptions', 'fileMemoryOptions'),
+}
 SETTINGS_CONSUMERS = {
     'fex.compatibility-options.v1': (WINE_LIB + 'x86_64-unix/ntdll.so',),
+    'fex.file-memory-options.v1': (WINE_LIB + 'x86_64-unix/ntdll.so', WINE_LIB + 'x86_64-windows/kernelbase.dll'),
     'fex.chromium-defaults.v1': (WINE_LIB + 'x86_64-windows/kernelbase.dll',),
     'fex.registry.v1': (WINE_LIB + 'x86_64-windows/regedit.exe', WINE_LIB + 'x86_64-windows/explorer.exe',
                         WINE_LIB + 'x86_64-windows/ntdll.dll'),
@@ -822,19 +834,26 @@ def live_metalfx_digest(config):
     return hashlib.sha256(''.join(parts).encode('ascii')).hexdigest()
 
 
-def chromium_defaults_digest(record):
+def settings_digest(record, feature):
     # A newly sealed legacy consumer or relay cannot reuse a marker from a different set.
-    paths = (*SETTINGS_COMMON, *SETTINGS_CONSUMERS['fex.chromium-defaults.v1'])
+    paths = (*SETTINGS_COMMON, *SETTINGS_CONSUMERS[feature])
     parts = [record['plan'], *(record['settings'][p] for p in paths)]
     return hashlib.sha256(''.join(parts).encode('ascii')).hexdigest()
 
 
-def settings_features(receipt):
+def settings_features(receipt, only=None):
     if not isinstance(receipt, dict) or not all(component_matches(p, receipt.get(p)) for p in SETTINGS_COMMON):
         return []
+
+    # Shared consumers (especially Unix ntdll) are hashed once per check,
+    # never across requests, so a replaced image invalidates the next launch.
+    @cache
+    def matches(path):
+        return component_matches(path, receipt.get(path), executable=False)
+
     features = [name for name, consumers in SETTINGS_CONSUMERS.items()
-                if all(component_matches(p, receipt.get(p), executable=False) for p in consumers)]
-    if all(component_matches(p, receipt.get(p), executable=False) for p in INSTALLER_CONSUMERS):
+                if (only is None or name in only) and all(matches(p) for p in consumers)]
+    if only is None and all(matches(p) for p in INSTALLER_CONSUMERS):
         features.append('fex.msi.v1')
     return features
 
@@ -874,17 +893,19 @@ def supports_fullscreen():
     return bool(verified_display())
 
 
-def presentation_features(record):
+def presentation_features(record, *, settings_only=None):
     # Unlike WSD scaling, the capsule also needs an instrumented native
     # renderer. A stock DXMT framework has the exact same on-disk name.
     if not isinstance(record, dict) or not component_matches('bin/FineWineRunnerPlan', record.get('plan')):
         return []
-    features = settings_features(record.get('settings'))
+    features = settings_features(record.get('settings'), settings_only)
     if record.get('compatibilityOptions') is not True and 'fex.compatibility-options.v1' in features:
         features.remove('fex.compatibility-options.v1')
-    if ('fex.chromium-defaults.v1' in features and
-            record.get('chromiumDefaults') != chromium_defaults_digest(record)):
-        features.remove('fex.chromium-defaults.v1')
+    for feature, (_, marker) in SEALED_SETTINGS.items():
+        if feature in features and record.get(marker) != settings_digest(record, feature):
+            features.remove(feature)
+    if settings_only is not None:
+        return features  # Launch need not hash the renderer and unrelated Wine modules.
     if record.get('metalFX') is True:
         features.append('fex.metalfx.v1')
     if component_matches(RENDERER, record.get('shaderIPC')):

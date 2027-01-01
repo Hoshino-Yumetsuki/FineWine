@@ -33,6 +33,7 @@ extension RunnerHello {
         case launchPolicy = "fex.launch-policy.v1"
         case compatibilityOptions = "fex.compatibility-options.v1"
         case chromiumDefaults = "fex.chromium-defaults.v1"
+        case fileMemoryOptions = "fex.file-memory-options.v1"
         case folders = "fex.folders.v1"
         case input = "fex.input.v1"
         case audioPeriod = "fex.audio-period.v1"
@@ -83,6 +84,8 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
     public let debugChannels: String
     /// Absent keys keep the consumer's defaults. These are not Windows child variables.
     public let compatibilityOptions: [String: Bool]
+    /// 0058's short-name bit and reported memory reduction (MiB), not host environment rows.
+    public let fileMemoryOptions: [String: Int]
     /// `true` opts out of kernelbase's defaults; an explicit empty override resets to `false`.
     public let disableChromiumDefaults: Bool?
     public let fex: [String]
@@ -121,6 +124,7 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
         gameMode = settings.gameMode
         unreal = DarwinFEXUnreal(settings: settings)
         compatibilityOptions = try DarwinFEXLaunchPolicy.compatibilityOptions(from: settings.environment)
+        fileMemoryOptions = try DarwinFEXLaunchPolicy.fileMemoryOptions(from: settings.environment)
         disableChromiumDefaults = try DarwinFEXLaunchPolicy.disableChromiumDefaults(from: settings.environment)
         guard let channels = Self.validatedDebugChannels(for: settings) else {
             throw FineWineError("invalid Wine debug channel list")

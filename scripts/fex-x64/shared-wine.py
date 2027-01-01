@@ -59,8 +59,8 @@ PORTABLE = {
     'native fonts': ' '.join(FONT['SERIES']),
 }
 # 0053 supplies context to 0161. Its nested wait path is specific to WoW64 children.
-# 0058 contains several unrelated loader changes. Adapt only heap policy and
-# the CPU-count cap. Omit the Mach-only Unix parts of 0161 and 0174.
+# 0058 contains several unrelated loader changes. Adapt only heap policy, CPU
+# count, RAM and short names. Omit the Mach-only Unix parts of 0161 and 0174.
 # Share 0192's validated source-alpha and position-only flags, not the
 # winemac Objective-C implementation. The FEX presenter consumes them in WSD.
 FILES = {**MENU['FILES'], **PROGRESS['FILES'], **FONT['FILES'], **PICKER['FILES'], **DOCK['FILES'],

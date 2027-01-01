@@ -88,6 +88,66 @@ final class DarwinFEXLaunchPolicyTests: XCTestCase {
         }
     }
 
+    func testFileMemoryOptionsAreTypedAndOnlyReachTheirOwnGuestTransport() throws {
+        let sfn = "WINE_DISABLE_SFN", ram = "WINE_RAM_REPORTING_BIAS"
+        let names = DarwinFEXLaunchPolicy.fileMemoryOptionNames
+        XCTAssertEqual(names, [sfn, ram])
+        XCTAssertEqual(try wire([:])["fileMemoryOptions"] as? [String: Int], [:])
+        XCTAssertTrue(DarwinFEXLaunchPolicy.allowedNames(compatibilityOptions: true, chromiumDefaults: true)
+            .isDisjoint(with: names))
+        XCTAssertEqual(DarwinFEXLaunchPolicy.allowedNames(compatibilityOptions: false, fileMemoryOptions: true),
+                       DarwinFEXLaunchPolicy.allowedNames.union(names))
+        for key in names {
+            XCTAssertNil(RunnerClient.environment(from: [key: "1"])[key])
+            XCTAssertFalse(DarwinFEXLaunchPolicy.supportsEnvironmentVariable(key))
+            XCTAssertTrue(DarwinFEXLaunchPolicy.supportsEnvironmentVariable(key, compatibilityOptions: false,
+                                                                          fileMemoryOptions: true))
+            for bad in [key.lowercased(), key + "_OTHER", "WINEPREFIX"] {
+                XCTAssertFalse(DarwinFEXLaunchPolicy.supportsEnvironmentVariable(bad, compatibilityOptions: true,
+                                                                               fileMemoryOptions: true))
+            }
+        }
+        var settings = PrefixSettings()
+        settings.environment = [.init(name: ram, value: "bad"), .init(name: ram, value: "1048576"),
+                                .init(name: sfn, value: "1"), .init(name: "Custom", value: "abc"),
+                                .init(name: "FINEWINE_COMMAND_SHORTCUTS", value: "0")]
+        let raw = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings))
+        let tool = try wire(["settings": raw, "existingPrefix": true])
+        XCTAssertEqual(tool["fileMemoryOptions"] as? [String: Int], [ram: 1048576, sfn: 1])
+        XCTAssertNil(tool["windowsEnvironment"])
+        XCTAssertNil(tool["guestEnvironment"])
+        for command in [true, false] {
+            settings.gameFixes = !command
+            let plan = try launch(settings, command: command,
+                                  variables: [(ram, "invalid"), (ram, "4096"), (sfn, ""), (ram + "_EXTRA", "20")])
+            XCTAssertEqual(plan["fileMemoryOptions"] as? [String: Int], [ram: 4096, sfn: 0])
+            XCTAssertEqual(plan["compatibilityOptions"] as? [String: Bool], ["FINEWINE_COMMAND_SHORTCUTS": false])
+            XCTAssertEqual(plan["windowsEnvironment"] as? [String: String], ["Custom": "abc"])
+            XCTAssertEqual(plan["guestEnvironment"] as? [String: String], [:])
+            let reset = try launch(settings, command: command, variables: [(ram, "")])
+            XCTAssertEqual(reset["fileMemoryOptions"] as? [String: Int], [ram: 0, sfn: 1])
+        }
+    }
+
+    func testFileMemoryOptionsRejectInvalidNamesAndValuesButNotOverriddenDefaults() throws {
+        for key in DarwinFEXLaunchPolicy.fileMemoryOptionNames {
+            var settings = PrefixSettings()
+            settings.environment = [.init(name: key.lowercased(), value: "1")]
+            XCTAssertThrowsError(try DarwinFEXPlan(settings: settings, displayScale: 1))
+            XCTAssertThrowsError(try launch(variables: [(key.lowercased(), "1")]))
+            let tooBig = key == "WINE_DISABLE_SFN" ? "2" : "1048577"
+            for bad in [tooBig, "-1", "+1", "01", "1.0", " 1", "0\n", "0\0", "１", "private-value", String(repeating: "9", count: 100)] {
+                settings.environment = [.init(name: key, value: bad)]
+                XCTAssertThrowsError(try DarwinFEXPlan(settings: settings, displayScale: 1)) {
+                    XCTAssertFalse($0.localizedDescription.contains("private-value"))
+                }
+                XCTAssertThrowsError(try launch(variables: [(key, "0"), (key, bad)]))
+                let reset = try launch(settings, variables: [(key, "0")])
+                XCTAssertEqual(reset["fileMemoryOptions"] as? [String: Int], [key: 0])
+            }
+        }
+    }
+
     func testCompatibilityOptionsMergeForEXEsCommandsAndPrefixOnlyTools() throws {
         let keys = "FINEWINE_COMMAND_SHORTCUTS", camera = "FINEWINE_KEEP_CAMERA_ROWS"
         let dual = "FINEWINE_DUALSTACK_IPV4_OPTIONS"
@@ -366,6 +426,32 @@ extension DarwinFEXLaunchPolicyTests {
             }
             if enabled { XCTAssertThrowsError(try rows(["--custom"])) }
             else { XCTAssertEqual(try rows(["--custom"]), []) }
+        }
+    }
+
+    func testPrivateInvocationRequiresTheExactFileMemoryReceipt() throws {
+        let sandbox = Sandbox(), feature = "fex.file-memory-options.v1"
+        let sfn = "WINE_DISABLE_SFN", ram = "WINE_RAM_REPORTING_BIAS"
+        for enabled in [false, true] {
+            let features = ["fex.darwin.v1", "fex.launch-policy.v1", "fex.compatibility-options.v1", "fex.chromium-defaults.v1",
+                            enabled ? feature : feature + "0"]
+            let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: features)
+            XCTAssertEqual(hello.fexSettingsFeatures?.contains(.fileMemoryOptions), enabled)
+            let fake = FakeRunner(in: sandbox, hello: String(decoding: try JSONEncoder().encode(hello), as: UTF8.self))
+            let backend = try runtime(fake)
+            func rows(_ memory: String) throws -> [[String: String]] {
+                let variables: [EnvironmentVariable] = [.init(name: ram, value: "bad"), .init(name: ram, value: memory),
+                                                         .init(name: sfn, value: ""), .init(name: "Custom", value: "value")]
+                let invocation = try DarwinFEXLaunchPolicy.Invocation(runtime: backend, isCommand: false,
+                                                                      arguments: [], environment: variables)
+                let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(XCTUnwrap(invocation))) as? [String: Any]
+                return try XCTUnwrap(json?["environment"] as? [[String: String]])
+            }
+            let ordinary = [["name": "Custom", "value": "value"]]
+            let controls = [["name": sfn, "value": ""], ["name": ram, "value": "4096"]]
+            XCTAssertEqual(try rows("4096"), enabled ? ordinary + controls : ordinary)
+            if enabled { XCTAssertThrowsError(try rows("1048577")) }
+            else { XCTAssertEqual(try rows("invalid"), ordinary) }
         }
     }
 

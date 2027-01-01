@@ -42,9 +42,11 @@ enum RunnerSettings: Equatable, Sendable {
     var fexGameFixKinds: [GameFixKind] { DarwinFEXLaunchPolicy.gameFixKinds(for: settingsFeatures) }
     var showsCompatibilityOptions: Bool { settingsFeatures.contains(.compatibilityOptions) }
     var showsChromiumDefaults: Bool { settingsFeatures.contains(.chromiumDefaults) }
+    var showsFileMemoryOptions: Bool { settingsFeatures.contains(.fileMemoryOptions) }
     var environmentSuggestions: Set<String> {
         let names = DarwinFEXLaunchPolicy.allowedNames(compatibilityOptions: showsCompatibilityOptions,
-                                                       chromiumDefaults: showsChromiumDefaults)
+                                                       chromiumDefaults: showsChromiumDefaults,
+                                                       fileMemoryOptions: showsFileMemoryOptions)
         return showsLaunchPolicy ? names : names.subtracting(DarwinFEXLaunchPolicy.allowedNames)
     }
 
@@ -52,7 +54,21 @@ enum RunnerSettings: Equatable, Sendable {
         guard usesFEX else { return false }
         if !showsLaunchPolicy { return environmentSuggestions.contains(name) && EnvironmentVariable.isValidName(name) }
         return DarwinFEXLaunchPolicy.supportsEnvironmentVariable(name, compatibilityOptions: showsCompatibilityOptions,
-                                                                  chromiumDefaults: showsChromiumDefaults)
+                                                                  chromiumDefaults: showsChromiumDefaults,
+                                                                  fileMemoryOptions: showsFileMemoryOptions)
+    }
+
+    /// An old profile may have a differently cased control. It must be removable
+    /// when validation rejects it, but it must never become a launch variable.
+    func showsFEXVariable(_ name: String) -> Bool {
+        supportsFEXVariable(name) || (showsFileMemoryOptions && DarwinFEXLaunchPolicy.fileMemoryOptionNames.contains(name.uppercased()))
+    }
+
+    func fileMemoryProblem(in variables: [EnvironmentVariable]) -> String? {
+        guard showsFileMemoryOptions else { return nil }
+        do { _ = try DarwinFEXLaunchPolicy.fileMemoryOptions(from: variables) }
+        catch { return error.localizedDescription }
+        return nil
     }
 
     var showsFolders: Bool { showsWineSettings || settingsFeatures.contains(.folders) }
@@ -135,6 +151,7 @@ enum RunnerSettings: Equatable, Sendable {
             do { _ = try DarwinFEXLaunchPolicy.disableChromiumDefaults(from: settings.environment) }
             catch { problems.append(error.localizedDescription) }
         }
+        if let problem = fileMemoryProblem(in: settings.environment) { problems.append(problem) }
         return problems
     }
 

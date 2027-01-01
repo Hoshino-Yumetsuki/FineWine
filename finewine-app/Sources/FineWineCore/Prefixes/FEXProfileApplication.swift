@@ -28,6 +28,7 @@ public struct FEXProfileApplication {
         do {
             _ = try DarwinFEXLaunchPolicy.compatibilityOptions(from: after.used.environment)
             _ = try DarwinFEXLaunchPolicy.disableChromiumDefaults(from: after.used.environment)
+            _ = try DarwinFEXLaunchPolicy.fileMemoryOptions(from: after.used.environment)
             problem = DarwinFEXPlan.debugChannelsProblem(for: after.used) ?? after.used.validationProblems().first
         } catch {
             problem = error.localizedDescription
@@ -106,7 +107,9 @@ public struct FEXProfileApplication {
             other.environment = []
             for variable in source.environment {
                 let supported: Bool
-                if variable.name == DarwinFEXLaunchPolicy.chromiumFlags {
+                if DarwinFEXLaunchPolicy.fileMemoryOptionNames.contains(variable.name.uppercased()) {
+                    supported = features.contains(.fileMemoryOptions)
+                } else if variable.name == DarwinFEXLaunchPolicy.chromiumFlags {
                     supported = features.contains(.chromiumDefaults)
                 } else if launch {
                     supported = DarwinFEXLaunchPolicy.supportsEnvironmentVariable(variable.name, compatibilityOptions: compatibility)
