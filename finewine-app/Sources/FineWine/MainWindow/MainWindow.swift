@@ -567,6 +567,10 @@ struct NewPrefixSheet: View {
                         }
                     }
                 }
+                if runtime?.id == RuntimeStore.fexRunnerID {
+                    Text(l10n.tr("runner.fex.location")).font(.footnote).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if driveChoice == "__custom__" {
                     HStack(spacing: 8) {
                         Image(systemName: "folder")

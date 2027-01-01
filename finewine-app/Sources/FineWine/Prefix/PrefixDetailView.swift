@@ -811,7 +811,9 @@ private struct DetailsTab: View {
     let search: String
     @State private var name: String
     @State private var confirmingDelete = false
-    @State private var snapshot = PrefixRegistrySnapshot()
+    @State private var snapshot: PrefixRegistrySnapshot?
+    @State private var snapshotUnavailable = false
+    @State private var snapshotRevision = 0
     @State private var category: DetailsCategory = .general
 
     init(prefix: Prefix, search: String) {
@@ -825,7 +827,7 @@ private struct DetailsTab: View {
         switch category {
         case .general:
             let common = [l10n.tr("details.name_card"), prefix.name, l10n.tr("details.about_card"), l10n.tr("details.created")]
-            if prefix.isFEXMetadataPrefix { return common + [l10n.tr("app.rename")] }
+            if prefix.isFEXMetadataPrefix { return common + [l10n.tr("app.rename"), l10n.tr("context.show_drive_c")] }
             return common + [l10n.tr("drive.stored_on_label"), l10n.tr("details.location"), prefix.directory.path,
                              model.placeName(prefix.place), l10n.tr("move.menu"), l10n.tr("details.duplicate_delete_card"),
                              l10n.tr("details.duplicate_label"), l10n.tr("details.delete_label")]
@@ -841,7 +843,7 @@ private struct DetailsTab: View {
     }
 
     private var categories: [DetailsCategory] {
-        let available: [DetailsCategory] = prefix.isFEXMetadataPrefix ? [.general] : DetailsCategory.allCases
+        let available: [DetailsCategory] = prefix.isFEXMetadataPrefix ? [.general, .storage, .windows] : DetailsCategory.allCases
         let needle = search.trimmingCharacters(in: .whitespaces)
         guard !needle.isEmpty else { return available }
         return available.filter { c in
@@ -896,16 +898,46 @@ private struct DetailsTab: View {
             Text(category.title).font(.title2.weight(.semibold))
             switch category {
             case .general: general
-            case .storage: PrefixStorageView(prefix: prefix)
+            case .storage:
+                if prefix.isFEXMetadataPrefix && model.isRunning(prefix) {
+                    Label(l10n.tr("runner.fex.busy"), systemImage: "clock")
+                } else {
+                    PrefixStorageView(prefix: prefix).id(prefix.id)
+                }
             case .windows:
-                reports.task(id: prefix) {
-                    let directory = prefix.directory
-                    let result = await Task.detached(priority: .utility) { PrefixRegistrySnapshot.read(prefix: directory) }.value
-                    if !Task.isCancelled { snapshot = result }
+                if prefix.isFEXMetadataPrefix && model.isRunning(prefix) {
+                    Label(l10n.tr("runner.fex.busy"), systemImage: "clock")
+                } else {
+                    Group {
+                        if let snapshot {
+                            reports(snapshot)
+                        } else if snapshotUnavailable {
+                            Label(l10n.tr("runner.fex.no_registry"), systemImage: "info.circle")
+                            Button(l10n.tr("runtime_dl.refresh")) { snapshotRevision += 1 }.fwButton()
+                        } else {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                    .task(id: RegistryRequest(prefix: prefix, revision: snapshotRevision)) {
+                        snapshot = nil
+                        snapshotUnavailable = false
+                        let result = await Task.detached(priority: .utility) {
+                            prefix.isFEXMetadataPrefix ? DarwinFEXRegistrySnapshot.read(for: prefix)
+                                : PrefixRegistrySnapshot.read(prefix: prefix.directory)
+                        }.value
+                        guard !Task.isCancelled else { return }
+                        snapshot = result
+                        snapshotUnavailable = result == nil
+                    }
                 }
             case .snapshots: SnapshotsCard(prefix: prefix)
             }
         }
+    }
+
+    private struct RegistryRequest: Equatable {
+        let prefix: Prefix
+        let revision: Int
     }
 
     @ViewBuilder private var general: some View {
@@ -919,7 +951,10 @@ private struct DetailsTab: View {
         }
         Card(title: l10n.tr("details.about_card"), symbol: "info.circle") {
             info(l10n.tr("details.created"), prefix.metadata.createdAt.formatted(date: .abbreviated, time: .shortened))
-            if !prefix.isFEXMetadataPrefix {
+            if prefix.isFEXMetadataPrefix {
+                Button(l10n.tr("context.show_drive_c")) { model.showDriveC(prefix) }
+                    .fwButton().disabled(!model.canShowDriveC(prefix))
+            } else {
                 info(l10n.tr("drive.stored_on_label"), model.placeName(prefix.place))
                 info(l10n.tr("details.location"), prefix.directory.path)
                 HStack {
@@ -942,13 +977,16 @@ private struct DetailsTab: View {
         }
     }
 
-    private var reports: some View {
+    private func reports(_ snapshot: PrefixRegistrySnapshot) -> some View {
         Card(title: l10n.tr("details.reports_card"), symbol: "doc.text.magnifyingglass",
              footnote: l10n.tr("details.reports_footnote")) {
             info(l10n.tr("details.win_version"), snapshot.windowsVersion.flatMap { WindowsVersion(rawValue: $0)?.displayName } ?? snapshot.windowsVersion ?? l10n.tr("details.wine_default"))
             info(l10n.tr("details.build"), snapshot.windowsBuild ?? "—")
             info(l10n.tr("details.dpi"), snapshot.dpi.map(String.init) ?? "—")
-            info(l10n.tr("details.retina_mode"), snapshot.retinaMode.map { $0 ? l10n.tr("app.on") : l10n.tr("app.off") } ?? "—")
+            // WSD's Retina scale comes from the launch plan, not HKCU\Software\Wine\Mac Driver.
+            if !prefix.isFEXMetadataPrefix {
+                info(l10n.tr("details.retina_mode"), snapshot.retinaMode.map { $0 ? l10n.tr("app.on") : l10n.tr("app.off") } ?? "—")
+            }
             info(l10n.tr("details.virtual_desktop"), snapshot.virtualDesktop ?? l10n.tr("app.off"))
             info(l10n.tr("details.dll_overrides"), snapshot.dllOverrides.isEmpty ? l10n.tr("app.none")
                  : snapshot.dllOverrides.sorted { $0.key < $1.key }.map { "\($0.key) = \($0.value.isEmpty ? l10n.tr("details.disabled") : $0.value)" }.joined(separator: "\n"))

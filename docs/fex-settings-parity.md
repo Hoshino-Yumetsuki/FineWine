@@ -41,8 +41,8 @@ For a change, inspect the UI, persistence, effective launch policy, final reader
 | program | supported | 9 | `arguments` `environment` `iconPath` `id` `name` `runnerKey` `shortcutPath` `windowsPath` `workingDirectory` |
 | program | missing | 2 | `isCommand` `openGLThroughDirect3D9` |
 | profile | supported | 3 | `id` `name` `settings` |
-| action | supported | 19 | `associations` `clearCache` `command` `discoverPrograms` `installer` `login` `newWithProfile` `profileChoose` `profileDetach` `profileImportTarget` `profileKeep` `profileManage` `profilePreview` `profileSave` `profileShare` `profileUpdate` `steamChoice` `steamPage` `steamTool` |
-| action | missing | 12 | `duplicate` `gameFiles` `hang` `health` `importBottle` `liveUpscale` `movePrefix` `report` `runtimeInstall` `runtimeRegenerate` `snapshots` `winetricks` |
+| action | supported | 20 | `associations` `clearCache` `command` `discoverPrograms` `health` `installer` `login` `newWithProfile` `profileChoose` `profileDetach` `profileImportTarget` `profileKeep` `profileManage` `profilePreview` `profileSave` `profileShare` `profileUpdate` `steamChoice` `steamPage` `steamTool` |
+| action | missing | 11 | `duplicate` `gameFiles` `hang` `importBottle` `liveUpscale` `movePrefix` `report` `runtimeInstall` `runtimeRegenerate` `snapshots` `winetricks` |
 | action | unrelated | 2 | `runtimeMove` `runtimeRemove` |
 | bottle | unrelated | 5 | `backend` `fpsCap` `metalHUD` `msync` `upscaling` |
 | budget | supported | 2 | `input` `unlimited` |
@@ -113,7 +113,7 @@ For a change, inspect the UI, persistence, effective launch policy, final reader
 | command | `file` `extraChannels` | same | supported | RunCommandSheet:195 → PrefixService:686 → PrefixService+Runner:229–240 → DarwinFEXCommand:8 and Runner:583. Only an explicit EXE command on a verified launch-policy runner gets the additional Wine channels and host log file. | Verify guest and staged EXEs, selected output and normal result directory, invalid channels and redirects. Never carry choices between prefixes or save them with a program. |
 | program | `arguments` `workingDirectory` | same | supported | PrefixService+Runner:241,246 uses typed invocation on eligible paths; runner.py:477,679 stages argv and cwd. MSI has a separate restricted argument set | Check a leading dash, empty argument, program with spaces and explicit C: cwd; run-file still lacks cwd. |
 | known | `WINE_RAM_REPORTING_BIAS` | same | missing | DarwinFEXLaunchPolicy:74,155 does not carry the RAM preset even though CPU reporting is now selectable | Do not infer memory policy support from CPU count tests. |
-| action | `health` | same | missing | PrefixHealth:59 runnerNotChecked remains a notice, runner.py:833 only verifies state | No false healthy result for an empty metadata folder. |
+| action | `health` | same | supported | PrefixHealth:59 → DarwinFEXHealth:20 checks a matching local FEX tree, owner, setup markers, drive links and available space. Missing or mismatched runtimes stay unverified. | Check busy and conflicting owners, incomplete setup, missing guest mappings and low space. Never claim program or service health. |
 
 ### Current consumer checks
 
@@ -128,7 +128,7 @@ For a change, inspect the UI, persistence, effective launch policy, final reader
 - **Deferred:** clock alignment (TODO only; outside this review).
 
 - **Storage and backup:** FEX saves a UUID-owned guest tree outside the metadata directory. `PrefixStore.requireDirectoryOperation`, the service preflight and the UI now refuse metadata-only copies, snapshots, restores, moves and deletion. Rename is a display-name edit. Full support still needs a stopped, locked, transactional operation for the guest data, owner records and rollback. Profiles retain settings only.
-- **Tools:** The eight `WineTool` aliases now have dispatch entries. The interactive command prompt uses Wine's own x64 GUI console and does not change redirected `cmd.exe` launches. A dispatch entry is not proof that every tool operation succeeds. `PrefixHealth` remains a separate issue.
+- **Tools:** The eight `WineTool` aliases now have dispatch entries. The interactive command prompt uses Wine's own x64 GUI console and does not change redirected `cmd.exe` launches. A dispatch entry is not proof that every tool operation succeeds. Local bootstrap diagnostics do not test any Windows program.
 - **Global reach:** the overlay detail is live IPC; the global DXMT limit is a typed per-launch value, not inherited preferences in a second process. Local DXMT recording and background replay are connected. Sharing those binary recipes through iCloud, Mesa capacity, live upscaling from the app menu, Steam play/channel and complete guest child discovery for automatic presence remain distinct gaps. App language, theme, login, log retention and updater remain host services; they require no guest variables.
 
 

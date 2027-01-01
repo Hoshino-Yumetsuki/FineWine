@@ -1191,36 +1191,54 @@ public struct PrefixRegistrySnapshot: Equatable, Sendable {
 
     public init() {}
 
+    // Both readers select these sections. The ordinary prefix reader can also
+    // skip individual values; FEX reads bounded sections from pinned files.
+    static let wineKey = #"Software\Wine"#
+    static let currentVersionKey = #"Software\Microsoft\Windows NT\CurrentVersion"#
+    private static let overrides = #"Software\Wine\DllOverrides"#
+    private static let driver = #"Software\Wine\Mac Driver"#
+    private static let desktop = #"Control Panel\Desktop"#
+    private static let explorer = #"Software\Wine\Explorer"#
+    private static let desktops = #"Software\Wine\Explorer\Desktops"#
+    static let userFields: [String: Set<String>] = [
+        wineKey: ["Version"], overrides: [], driver: ["RetinaMode"], desktop: ["LogPixels"],
+        explorer: ["Desktop"], desktops: ["Default"]
+    ]
+    static let systemFields: [String: Set<String>] = [currentVersionKey: ["CurrentBuild"]]
+
     /// Reads `user.reg` and `system.reg` from a prefix. Missing files give an empty snapshot.
     public static func read(prefix: URL) -> PrefixRegistrySnapshot {
-        var snapshot = PrefixRegistrySnapshot()
-        let wine = #"Software\Wine"#
-        let overrides = #"Software\Wine\DllOverrides"#
-        let driver = #"Software\Wine\Mac Driver"#
-        let desktop = #"Control Panel\Desktop"#
-        let explorer = #"Software\Wine\Explorer"#
-        let desktops = #"Software\Wine\Explorer\Desktops"#
-        if let user = try? WineRegistryReader(contentsOf: prefix.appendingPathComponent("user.reg"), selecting: [
-            wine: ["Version"], overrides: [], driver: ["RetinaMode"], desktop: ["LogPixels"],
-            explorer: ["Desktop"], desktops: ["Default"]
-        ]) {
-            snapshot.windowsVersion = user.string(key: wine, name: "Version")
-            for (name, value) in user.values(key: overrides) {
-                if case .string(let order) = value { snapshot.dllOverrides[name] = order }
-            }
-            snapshot.retinaMode = user.string(key: driver, name: "RetinaMode").map {
-                $0.lowercased().hasPrefix("y")
-            }
-            snapshot.dpi = user.dword(key: desktop, name: "LogPixels").map(Int.init)
-            if user.string(key: explorer, name: "Desktop") != nil {
-                snapshot.virtualDesktop = user.string(key: desktops, name: "Default")
-            }
+        var result = Self()
+        if let user = try? WineRegistryReader(contentsOf: prefix.appendingPathComponent("user.reg"), selecting: userFields) {
+            result.readUser(user)
         }
-        let version = #"Software\Microsoft\Windows NT\CurrentVersion"#
         if let system = try? WineRegistryReader(contentsOf: prefix.appendingPathComponent("system.reg"),
-                                                selecting: [version: ["CurrentBuild"]]) {
-            snapshot.windowsBuild = system.string(key: version, name: "CurrentBuild")
+                                                selecting: systemFields) {
+            result.windowsBuild = currentBuild(in: system)
         }
-        return snapshot
+        return result
+    }
+
+    static func currentBuild(in system: WineRegistryReader) -> String? {
+        system.string(key: currentVersionKey, name: "CurrentBuild")
+    }
+
+    /// Defaults preserve Wine's historical interpretation of RetinaMode and
+    /// its remembered Default desktop. The FEX reader supplies stricter rules.
+    mutating func readUser(_ user: WineRegistryReader, field: (String) -> String? = { $0 },
+                           retina: (String) -> Bool? = { $0.lowercased().hasPrefix("y") },
+                           desktopName: (String) -> String = { _ in "Default" }) {
+        windowsVersion = user.string(key: Self.wineKey, name: "Version").flatMap(field)
+        for (name, value) in user.values(key: Self.overrides) {
+            // An empty order explicitly disables the library.
+            if case .string(let order) = value, field(name) != nil, order.isEmpty || field(order) != nil {
+                dllOverrides[name] = order
+            }
+        }
+        retinaMode = user.string(key: Self.driver, name: "RetinaMode").flatMap(retina)
+        dpi = user.dword(key: Self.desktop, name: "LogPixels").map(Int.init)
+        if let active = user.string(key: Self.explorer, name: "Desktop").flatMap(field) {
+            virtualDesktop = user.string(key: Self.desktops, name: desktopName(active)).flatMap(field)
+        }
     }
 }

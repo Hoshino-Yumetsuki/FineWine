@@ -628,6 +628,20 @@ class Inventory(unittest.TestCase):
                                   'drive.executable(parts)', 'draft.program(in: metadata)'],
         })
 
+    def test_prefix_details_use_the_owning_guest_tree(self):
+        if not self.integrated:
+            return
+        self.assertEqual(self.inventory['action']['health'][0], 'supported')
+        self.witnesses({
+            'PrefixDetailView': ['DarwinFEXRegistrySnapshot.read(for: prefix)', '[.general, .storage, .windows]'],
+            'StorageView': ['DarwinFEXStorage.report(for: prefix', 'DarwinFEXStorage.finderURL(for: prefix',
+                            'DarwinFEXStorage.freeBytes(for: prefix)'],
+            'DarwinFEXRegistrySnapshot': ['caches.withState(', 'exclusive: true', 'try verify()'],
+            'DarwinFEXStorage': ['drive.withDrive(for: prefix)', 'AT_SYMLINK_NOFOLLOW', 'Failure.budgetExceeded'],
+            'PrefixHealth': ['DarwinFEXHealth()', 'runtime.isRunner'],
+            'DarwinFEXHealth': ['LOCK_SH | LOCK_NB', 'runner.owner', 'fexLocalInitialized'],
+        })
+
     def test_tools_agree_with_the_actual_dispatch_table(self):
         aliases = dict(re.findall(r'case \.(\w+): return "(\w+)"', self.code['PrefixService+Runner']))
         tree = ast.parse(self.code['runner.py'])
