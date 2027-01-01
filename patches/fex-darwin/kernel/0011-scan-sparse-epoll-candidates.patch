@@ -1,0 +1,262 @@
+epoll: skip idle watches in sparse candidate scans
+
+Use a slot bitmap to skip groups of idle watches in large epoll sets.
+Include all pending watches, even level filters that need no extra wake.
+Keep enabled poll-only watches in the scan even when nothing is pending.
+
+Test: tests/runtime/epoll-delivery.c
+
+Generated-by: LLM
+
+diff --git a/lkd/src/net/epoll.c b/lkd/src/net/epoll.c
+--- a/lkd/src/net/epoll.c
++++ b/lkd/src/net/epoll.c
+@@ -23,6 +23,7 @@
+  * (Linux shares it).
+  */
+ #include <fcntl.h>
++#include <string.h>
+ #include <sys/event.h>
+ #include <unistd.h>
+ 
+@@ -38,6 +39,7 @@
+ 
+ struct ep_item {
+     int fd;                                  /* guest descriptor number at registration */
++    uint32_t slot;                           /* stable across table growth */
+     lkd_fdobj *obj;                          /* weak: removed by lkd_net_object_released */
+     uint32_t events;                         /* as registered, with ERR|HUP added */
+     uint64_t data;
+@@ -58,7 +60,8 @@
+     uint32_t nslots, cap;
+     uint32_t next_gen;
+     struct ep_item *hash[256];
+-    uint32_t *freelist;
++    uint64_t *candidates;                    /* one bit per slot, net_lock */
++    uint32_t *freelist;                      /* tail of the candidates allocation */
+     uint32_t nfree;
+     uint32_t count;
+     uint32_t duplex;                         /* watches with both READ and WRITE filters */
+@@ -86,31 +89,34 @@
+     return NULL;
+ }
+ 
+-static int slot_of(struct ep *ep, struct ep_item *it)
++/* Growth only happens with an empty freelist. Copy just the bitmap and
++ * publish neither allocation until both have succeeded. */
++static int ep_grow(struct ep *ep)
+ {
+-    for (uint32_t i = 0; i < ep->nslots; i++) if (ep->slots[i] == it) return (int)i;
+-    return -1;
++    uint32_t cap = ep->cap ? ep->cap * 2 : 16;
++    if (!cap) return 0;
++    size_t old = (ep->cap + 63) / 64, words = (cap + 63) / 64;
++    uint64_t *bits = malloc(words * sizeof *bits + cap * sizeof *ep->freelist);
++    if (!bits) return 0;
++    struct ep_item **slots = realloc(ep->slots, cap * sizeof *slots);
++    if (!slots) { free(bits); return 0; }
++    if (old) memcpy(bits, ep->candidates, old * sizeof *bits);
++    memset(bits + old, 0, (words - old) * sizeof *bits);
++    free(ep->candidates);
++    ep->candidates = bits;
++    ep->freelist = (uint32_t *)(bits + words);
++    ep->slots = slots;
++    ep->cap = cap;
++    return 1;
+ }
+ 
+-static struct ep_item *ep_alloc(struct ep *ep, uint32_t *slot)
++static struct ep_item *ep_alloc(struct ep *ep)
+ {
+     struct ep_item *it = calloc(1, sizeof *it);
+     if (!it) return NULL;
+-    if (ep->nfree) {
+-        *slot = ep->freelist[--ep->nfree];
+-    } else {
+-        if (ep->nslots == ep->cap) {
+-            uint32_t nc = ep->cap ? ep->cap * 2 : 16;
+-            struct ep_item **ns = realloc(ep->slots, nc * sizeof *ns);
+-            uint32_t *nf = realloc(ep->freelist, nc * sizeof *nf);
+-            if (!ns || !nf) { free(it); if (ns) ep->slots = ns; if (nf) ep->freelist = nf; return NULL; }
+-            ep->slots = ns;
+-            ep->freelist = nf;
+-            ep->cap = nc;
+-        }
+-        *slot = ep->nslots++;
+-    }
+-    ep->slots[*slot] = it;
++    if (!ep->nfree && ep->nslots == ep->cap && !ep_grow(ep)) { free(it); return NULL; }
++    it->slot = ep->nfree ? ep->freelist[--ep->nfree] : ep->nslots++;
++    ep->slots[it->slot] = it;
+     ep->count++;
+     return it;
+ }
+@@ -141,6 +147,16 @@
+     struct kevent kev;
+     EV_SET(&kev, 0, EVFILT_USER, on ? EV_ENABLE : EV_DISABLE, on ? NOTE_TRIGGER : 0, 0, NULL);
+     if (kevent(ep_kq(ep->self), &kev, 1, NULL, 0, NULL) == 0) ep->wake = on;
++}
++
++/* Unlike the wake count, the scan includes pending level filters and
++ * enabled poll-only watches even after their last probe found nothing. */
++static void ep_sync_candidate(struct ep *ep, const struct ep_item *it)
++{
++    uint64_t *word = &ep->candidates[it->slot / 64];
++    uint64_t bit = UINT64_C(1) << (it->slot % 64);
++    if (!it->disabled && (it->pending || it->poll_only)) *word |= bit;
++    else *word &= ~bit;
+ }
+ 
+ static void ep_count_pending(struct ep *ep, struct ep_item *it, int delta)
+@@ -155,17 +171,24 @@
+     if (!it->pending) ep_count_pending(ep, it, 1);
+     it->pending = batch;
+     it->index = index;
++    ep_sync_candidate(ep, it);
+ }
+ 
+ static void ep_unqueue(struct ep *ep, struct ep_item *it)
+ {
+-    if (it->pending) ep_count_pending(ep, it, -1);
++    if (!it->pending) return;
++    ep_count_pending(ep, it, -1);
+     it->pending = 0;
++    ep_sync_candidate(ep, it);
+ }
+ 
+ static void ep_disarm(struct ep *ep, struct ep_item *it)
+ {
+     ep_unqueue(ep, it);
++    if (it->poll_only) {
++        it->poll_only = 0;
++        ep_sync_candidate(ep, it);
++    }
+     if ((it->regs & 3) == 3) ep->duplex--;
+ }
+ 
+@@ -183,8 +206,8 @@
+     struct ep_item **pp = &ep->hash[(unsigned)it->fd & 255];
+     while (*pp && *pp != it) pp = &(*pp)->hnext;
+     if (*pp) *pp = it->hnext;
+-    int s = slot_of(ep, it);
+-    if (s >= 0) { ep->slots[s] = NULL; ep->freelist[ep->nfree++] = (uint32_t)s; }
++    ep->slots[it->slot] = NULL;
++    ep->freelist[ep->nfree++] = it->slot;
+     ep_disarm(ep, it);
+     ep_sync_wake(ep);
+     ep->count--;
+@@ -197,7 +220,7 @@
+ static int wants_write(uint32_t ev) { return (ev & (LX_EPOLLOUT | LX_EPOLLWRNORM | LX_EPOLLWRBAND)) != 0; }
+ 
+ /* (Re)register the item's filters. Returns 0 or -errno. */
+-static int ep_arm(lkd_fdobj *self, struct ep_item *it, uint32_t slot, int rebuild)
++static int ep_arm(lkd_fdobj *self, struct ep_item *it, int rebuild)
+ {
+     int kq = ep_kq(self);
+     struct ep *ep = self->priv;
+@@ -205,7 +228,6 @@
+     it->gen = ++ep->next_gen ? ep->next_gen : (ep->next_gen = 1);
+     int hfd;
+     short hev;
+-    it->poll_only = 0;
+     if (!net_obj_waitsrc(it->obj, it->events, &hfd, &hev)) {
+         it->hfd = -1;
+         it->regs = 0;
+@@ -225,7 +247,7 @@
+      * nothing that was asked for, and epoll_wait spins (wineserver, which sets events to 0 on busy client sockets:
+      * about 300,000 empty passes a second in a game). Edge-triggered, it wakes once per new data or at EOF. */
+     uint16_t add_rd = add | ((it->events & (LX_EPOLLIN | LX_EPOLLRDNORM)) || (notify_only && !it->poll_only) ? 0 : EV_CLEAR);
+-    uint64_t ud = udata_of(slot, it->gen);
++    uint64_t ud = udata_of(it->slot, it->gen);
+     struct kevent kev[2];
+     int n = 0, newregs = 0;
+     if (rd) { EV_SET(&kev[n++], hfd, EVFILT_READ, add_rd, 0, 0, (void *)(uintptr_t)ud); newregs |= 1 | ((add_rd & EV_CLEAR) ? 4 : 0); }
+@@ -240,6 +262,7 @@
+             int e = errno;
+             it->regs = 0;
+             it->hfd = -1;
++            ep_sync_candidate(ep, it);
+             errno = e;
+             return (int)LKD_HOST_ERR();
+         }
+@@ -284,7 +307,7 @@
+     net_kqobj_del(&ep->kq);
+     for (uint32_t i = 0; i < ep->nslots; i++) free(ep->slots[i]);
+     free(ep->slots);
+-    free(ep->freelist);
++    free(ep->candidates);
+     free(ep);
+     o->priv = NULL;
+ }
+@@ -334,7 +357,7 @@
+     ep->wake = 0;
+     for (uint32_t i = 0; i < ep->nslots; i++) {
+         struct ep_item *it = ep->slots[i];
+-        if (it) ep_arm(o, it, i, 1);
++        if (it) ep_arm(o, it, 1);
+     }
+     ep_sync_wake(ep);
+ }
+@@ -450,8 +473,7 @@
+     switch (op) {
+     case LX_EPOLL_CTL_ADD: {
+         if (it) { net_unlock(); r = -LX_EEXIST; goto out; }
+-        uint32_t slot;
+-        it = ep_alloc(ep, &slot);
++        it = ep_alloc(ep);
+         if (!it) { net_unlock(); r = -LX_ENOMEM; goto out; }
+         it->fd = fd;
+         it->obj = o;
+@@ -460,7 +482,7 @@
+         it->hfd = -1;
+         it->hnext = ep->hash[(unsigned)fd & 255];
+         ep->hash[(unsigned)fd & 255] = it;
+-        int ar = ep_arm(eo, it, slot, 0);
++        int ar = ep_arm(eo, it, 0);
+         if (ar < 0) { ep_free_item(ep, eo, it); net_unlock(); r = ar; goto out; }
+         r = 0;
+         break;
+@@ -470,8 +492,7 @@
+         it->events = events;
+         it->data = ev.data;
+         it->disabled = 0;
+-        int s = slot_of(ep, it);
+-        int ar = ep_arm(eo, it, (uint32_t)s, 0);
++        int ar = ep_arm(eo, it, 0);
+         r = ar < 0 ? ar : 0;
+         break;
+     }
+@@ -498,6 +519,7 @@
+ static void ep_disable(struct ep *ep, struct ep_item *it)
+ {
+     it->disabled = 1;
++    ep_sync_candidate(ep, it);
+     struct kevent d[2];
+     int nd = 0;
+     if (it->regs & 1) EV_SET(&d[nd++], it->hfd, EVFILT_READ, EV_DISABLE, 0, 0, 0);
+@@ -510,11 +532,21 @@
+ static int ep_scan(struct ep *ep, struct ready *out, int max, const struct kevent *kev, uint64_t batch)
+ {
+     int n = 0;
+-    uint32_t limit = ep->nslots, i = ep->cursor;
+-    for (uint32_t left = limit; left && n < max; left--, i++) {
+-        if (i == limit) i = 0;
++    /* Visit [cursor, limit), then [0, cursor). A probe drops net_lock:
++     * keep only the bounds and position, and reload the bitmap each time. */
++    uint32_t limit = ep->nslots, start = ep->cursor;
++    for (uint32_t pos = start, end = limit; n < max;) {
++        if (pos >= end) {
++            if (!start || end == start) break;
++            pos = 0;
++            end = start;
++        }
++        uint64_t bits = ep->candidates[pos / 64] >> (pos % 64);
++        if (!bits) { pos = (pos | 63u) + 1; continue; }
++        uint32_t i = pos + (uint32_t)__builtin_ctzll(bits);
++        pos = i + 1;
++        if (i >= end) continue;              /* partial word or concurrent growth */
+         struct ep_item *it = ep->slots[i];
+-        if (!it || it->disabled || (!it->pending && !it->poll_only)) continue;
+         lkd_fdobj *ob = it->obj;
+         uint32_t ev = it->events, gen = it->gen;
+         uint64_t pending = it->pending;
