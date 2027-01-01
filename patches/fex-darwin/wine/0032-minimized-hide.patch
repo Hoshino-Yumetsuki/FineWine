@@ -1,0 +1,35 @@
+wineobelisk: keep an ordered-out window off screen when Wine hides it
+
+SHOW(0) clears wsd's ordered-out minimize. Sending MINIMIZE(0) first
+orders the window back in until the delayed hide takes effect. Keep the
+restore for Dock miniatures and for windows that retain WS_VISIBLE.
+
+Test: tests/runtime/fex-x64-minimized-hide.py
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -100,6 +100,6 @@ struct obelisk_win
+     BOOL  created;   /* wsd window exists */
+     BOOL  shown;
+     BOOL  fullscreen;
+-    BOOL  minimized; /* in the Dock */
++    BOOL  minimized; /* in the Dock or ordered out by wsd */
+     BOOL  external;  /* a D3D swapchain (nptunix) presents into this window, GDI flushes are not shown */
+     UINT  style;     /* WSD_STYLE_* frame of the wsd window */
+@@ -865,7 +865,12 @@ static void OBELISK_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+     }
+     if (win->minimized && !minimized)
+     {
+-        wsd_send( WSD_WINDOW_MINIMIZE, &(struct wsd_window_flag){ win_id( win ), 0 }, sizeof(struct wsd_window_flag), NULL, 0, -1 );
++        /* The last sent frame still describes the minimize, not the incoming style.
++         * Fullscreen makes it borderless. SHOW(0) alone clears an orderOut minimize
++         * without flashing the window. An empty visible rect is not a Win32 hide. */
++        BOOL dock = !win->fullscreen && (win->style & WSD_STYLE_MINIATURIZABLE);
++        if (!win->shown || (style & WS_VISIBLE) || dock)
++            wsd_send( WSD_WINDOW_MINIMIZE, &(struct wsd_window_flag){ win_id( win ), 0 }, sizeof(struct wsd_window_flag), NULL, 0, -1 );
+         win->minimized = FALSE;
+     }
+     /* SetLayeredWindowAttributes updates win32u state before WindowPosChanged.
