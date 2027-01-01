@@ -833,6 +833,10 @@ def presentation_features(record):
         for feature, images in NATIVE_UI.items():
             if feature in NATIVE_MARKERS and (not isinstance(extensions, list) or feature not in extensions):
                 continue
+            # Control drawing follows the prefix palette. The appearance receipt
+            # also seals the relay that turns off this WSD capability.
+            if feature == 'fex.native-controls.v1' and 'fex.appearance.v1' not in features:
+                continue
             # Wine loads guest images as data, including 0644 PE files.
             if all(component_matches(WINE_LIB + path, ui.get(path), executable=False) for path in images):
                 features.append(feature)

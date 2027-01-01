@@ -324,6 +324,13 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         host = self.root / 'bin/wsd'
         app = self.root / 'FineWine FEX Display.app/Contents/MacOS/wsd'
         app.parent.mkdir(parents=True)
+        for group in (*runner['SETTINGS_CONSUMERS'].values(), runner['INSTALLER_CONSUMERS'], runner['SETTINGS_COMMON']):
+            for path in group:
+                file = self.root / path
+                if not file.exists() or not file.stat().st_size:
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_bytes(path.encode())
+                    file.chmod(0o700)
         feature = 'fex.native-controls.v1'
         modules = {host: b'FineWine.Controls.WSD.v1\0',
                    wine / 'x86_64-unix/wineobelisk.so': b'FineWine.Controls.Unix.v1\0',
@@ -334,8 +341,13 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
             for file, marker in modules.items():
                 file.write_bytes(b'old' if file == skip else marker)
             shutil.copy(host, app)
-            build['graphics_manifest'](self.root, False, signed_display=host)
+            build['graphics_manifest'](self.root, False, signed_display=host, settings=True)
             self.assertEqual(feature in self.query('hello')['features'], skip is None, str(skip))
+        relay = self.root / 'run-fex'
+        relay.write_bytes(b'old')
+        self.assertNotIn(feature, self.query('hello')['features'])
+        relay.write_bytes(modules[relay])
+        self.assertIn(feature, self.query('hello')['features'])
         (wine / 'x86_64-windows/comctl32.dll').write_bytes(b'other')
         self.assertNotIn(feature, self.query('hello')['features'])
 
