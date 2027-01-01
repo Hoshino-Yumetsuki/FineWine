@@ -599,6 +599,11 @@ does not append another set of switches.
 "$RT/runner.py" hello
 python3 -IB scripts/fex-x64/verify-images.py --graphics "$RT"
 for test in tests/test-fex-x64-*.py tests/runtime/fex-x64-cross-test.py; do
+    if [ "$test" = tests/test-fex-x64-vtest-fence.py ]; then
+        python3 -IB "$test" "$RT/graphics/bin/virgl_test_server" \
+            "$RT/graphics/libexec/virgl_render_server" || exit 1
+        continue
+    fi
     FEX_X64_TEST_ROOT="$RT" FINEWINE_RUNNER_PLAN="$RT/bin/FineWineRunnerPlan" \
         python3 -IB "$test" || exit 1
 done
@@ -696,7 +701,9 @@ and region China, the corresponding automatic result is `0804 0804 0804 0804 936
 ```sh
 python3 -IB tests/runtime/fex-x64-smoke.py "$RT"
 # Two new graphical prefixes, including one with obsolete opt-outs.
-python3 -IB tests/runtime/fex-x64-native-ui.py "$RT" --fonts
+python3 -IB tests/runtime/fex-x64-native-ui.py "$RT" --fonts --controls
+# With a FineWineCore debug build and a display that supports MetalFX:
+python3 -IB tests/runtime/fex-x64-live-metalfx.py "$RT"
 # Optional: exercise a real wine.inf upgrade on the same temporary UUID.
 # OLD_RT must be a trusted FEX build from before native progress support.
 python3 -IB tests/runtime/fex-x64-native-ui.py "$RT" --fonts --upgrade-from "$OLD_RT"

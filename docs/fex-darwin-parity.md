@@ -210,3 +210,50 @@ The original launcher displayed the existing game directory and an update
 button on its 2560×1520 surface. That is not evidence of a running game,
 an active third-party driver, or a D3D12 swapchain. Continue from the official
 launcher and verify those outcomes separately after the update.
+
+## DualDev x64 checkpoint: `532dd4f`
+
+This checkpoint used the signed app’s own runner, not the sibling build path
+in the standalone manifest. The bundled runtime lookup returned the path in
+`Contents/Resources/Runners/fex-darwin-x64`. The Wine source receipt covered
+153 shared patches (including projections), 39 platform patches and 24 helper
+inputs. The bundled ARM runtime was not rebuilt. Source-level coverage and
+remaining gaps are in the [settings inventory](fex-settings-parity.md).
+
+- **Display and shell.** Explorer now passes notification icons to WSD status
+  items. A separate, ordinary small window stayed visible throughout three
+  shows and both deletion paths. One official-launcher run created one native
+  root, displayed the Chinese update page, and removed its status item on
+  Quit. An earlier build showed a WebView `STATUS_ACCESS_VIOLATION` on one
+  short run; this is not a stability fix. No game update, login or third-party
+  driver validation was part of this checkpoint.
+- **Controls.** The 0103 and 0111 Wine clients use cached AppKit control parts.
+  The classic and v6 AMD64 probes distinguished the default button from an
+  ordinary one. Opting out restored the Wine fills. Re-enabling the preference
+  reproduced the entire original themed bitmap. This is not the experimental
+  live AppKit control overlay. The staged renderer passed the 20-part light
+  and dark tests, including refusal, incomplete frames and disconnect.
+- **Metal.** With two concurrent test prefixes, the Swift lookup agreed with
+  `running`, live MetalFX commands changed only the selected display and old
+  commands stopped working after restart. `fex-effects.m` separately exercised
+  three 960×540 → 1280×720 formats and measured non-white HUD pixels of
+  0 / 56,633 / 0. Both native shader-panel materials passed without focus
+  changes. A separate D3D11 cache run recorded and built ten recipes, then
+  saw an archive hit with capture off. These tests do not establish game FPS.
+- **Swapchains.** On an Apple M5, the two-window 20-round D3D11 test checked
+  109 readbacks. Median ResizeBuffers / final Release times were 102.10 /
+  102.28 ms before paired Neptune 0007 + Wine 0026 and 0.85 / 0.84 ms with
+  the new bundle. Both mixed pairs retained roughly 100 ms waits in a shorter
+  control. The preflight now rejects mismatched clients and bridges. STOP
+  cancels pacing, not the internal renderer fence: an unready fence can still
+  cost a one-second timeout per queued frame. A single parallel VTEST run
+  reported a lost context; 620 isolated live/closed reader pairs and the
+  subsequent package checks passed. The cause of that one failure is open.
+- **Game files.** The editor resolves six places on the stopped UUID-owned C:
+  and uses the shared text and form codecs. Saves and restores validate the
+  snapshot again and exchange files atomically. A backup is selectable only
+  when its inode matches the previous file. This history cannot restore an
+  entire prefix. For a manually copied test state, verify its ownership and
+  private permissions: the state root and UUID folder require owner-only
+  access, as does `runner.owner`. An affirmative runner `check` alone does
+  not qualify that tree for trusted macOS file operations.

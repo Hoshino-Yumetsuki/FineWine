@@ -25,6 +25,7 @@ library. None of these files is linked into the AMD64 Wine guest.
 | `FineWineMacKeys.h` | 0289 / 0007 | Wine keyboard queues or WSD key records and focus loss. Only the Mac editing chords share a policy. |
 | `FineWineMacHost` | 0290 / 0008 | Owning the window, selecting one eligible Space root, asynchronous transitions and restoring the Win32 frame. |
 | `FineWineMacIdentity.h` | 0291 / 0009 | Wine's bundle lifetime or WSD's `APP_ICON` decoding. Never rewrite the signed display template. |
+| `cocoa_maclook.m` | 0103/0111 / 0032 | `stage-progress.sh` extracts the same AppKit part renderer. Wine caches the result; WSD draws offscreen and sends bounded BGRA replies. This is distinct from 0110 live controls. |
 | `cocoa_shaderoverlay.m` | 0098/0117/0173/0293 / 0012 | Wine uses its in-process wake callback. WSD reads `FineWineShaderIPC.h` counters and selects its own eligible root in `FineWineShaderOverlay.h`. |
 
 The screen geometry helper from `0282` is staged in both trees. The selected
@@ -58,7 +59,8 @@ from the runtime patch series for WSD. After staging all headers and host
 patches, check the presenter without touching another application's window:
 
 ```sh
-tests/winemac/run-fex-effects.sh "$WSD_SRC"        # MetalFX + HUD off/on/off pixel capture
+tests/winemac/fex-controls.sh "$WSD_SRC"           # Wine receiver + AppKit offscreen control parts
+tests/winemac/run-fex-effects.sh "$WSD_SRC"        # session isolation, live MetalFX + HUD pixel capture
 tests/winemac/run-fex-shader-overlay.sh "$WSD_SRC" --window
 tests/winemac/run-fex-pacing.sh "$WSD_SRC" 23      # producer work (ms) after each release
 tests/winemac/run-fex-pacing.sh "$WSD_SRC" 0       # fast-producer control

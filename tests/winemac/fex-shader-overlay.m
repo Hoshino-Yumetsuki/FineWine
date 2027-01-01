@@ -119,7 +119,10 @@ static WsdWindow *test_root(WsdClient *client, NSRect rect)
 static int window_test(FWShaderCounters *writer, int token)
 {
     [NSApplication sharedApplication];
-    [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    /* AppKit may activate an accessory app during the first orderFrontRegardless,
+     * before any shader activity. Isolate root setup from the behavior under test. */
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    CHECK(NSApp.activationPolicy == NSApplicationActivationPolicyProhibited);
     [NSApp finishLaunching];
     g_clients = [NSMutableSet set];
     g_dev = MTLCreateSystemDefaultDevice();
@@ -163,6 +166,14 @@ static int window_test(FWShaderCounters *writer, int token)
     [other.windows removeAllObjects];
     CHECK(overlay_choose_target(root, need) == root);
 
+    /* Allow activation again before showing any overlay. Catch even transient
+     * focus theft instead of checking just at the end of the animation. */
+    CHECK([NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory]);
+    CHECK(NSApp.activationPolicy == NSApplicationActivationPolicyAccessory);
+    CHECK(!NSApp.active && !NSApp.keyWindow);
+    __block BOOL activated = NO;
+    id observer = [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification
+                           object:NSApp queue:nil usingBlock:^(NSNotification *note) { activated = YES; }];
     FWShaderOverlayStart();
     ADD(pipelines_started, 6);
     ADD(pipelines_finished, 6);
@@ -210,6 +221,8 @@ static int window_test(FWShaderCounters *writer, int token)
     [w destroy];
     [client.windows removeAllObjects];
     WAIT(!panel.visible && !panel.parentWindow && !attached, 1);
+    [NSNotificationCenter.defaultCenter removeObserver:observer];
+    CHECK(!activated);
     return 0;
 }
 
