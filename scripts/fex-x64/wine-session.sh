@@ -45,22 +45,53 @@ bootstrap() {
     fi
     test -s "$WINEPREFIX/system.reg"
     test -f "$WINEPREFIX/drive_c/windows/system32/kernel32.dll"
-    touch "$ready"
+}
+
+invalid_proton_path() {
+    rm -f "$ready"
+    echo "Missing or unsafe Proton runtime path: $1" >&2
+    exit 4
 }
 
 read_stamp
-if [ ! -f "$ready" ] || needs_update; then
+boot=no
+if [ -n "${PROTON_EAC_RUNTIME:-}" ] && [ -f /request/proton-refresh ]; then
+    case $recorded in
+        disable*) echo 'Cannot refresh Proton runtime DLLs: Wine updates are disabled' >&2; exit 4;;
+    esac
+    boot=yes
+elif [ ! -f "$ready" ] || needs_update; then
+    boot=yes
+fi
+if [ "$boot" = yes ]; then
     # wineboot writes the timestamp *before* installing. Invalidate the old
     # marker first so a failed upgrade is retried even if the stamp advanced.
     rm -f "$ready"
     if [ -f /request/prepare ] || [ "$recorded" = "$inf_time" ]; then
-        # Interrupted bootstrap: --update forces the skipped INF pass, and
-        # --restart avoids starting the user's startup programs under overrides.
+        # Preparation, interrupted bootstrap and runtime refresh need the INF
+        # pass. --restart avoids running startup programs under overrides.
         bootstrap wineboot.exe --update --restart
     else
         bootstrap cmd.exe /d /c exit 0
     fi
 fi
+
+# The host verifies the runtime bytes. Check Wine's installation even on a
+# warm launch, before publishing readiness or starting another Wine process.
+if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then
+    windows=$WINEPREFIX/drive_c/windows
+    for dir in "$WINEPREFIX/drive_c" "$windows" "$windows/system32" "$windows/syswow64"; do
+        [ ! -L "$dir" ] || invalid_proton_path "$dir"
+    done
+    for dll in "$windows/system32/easyanticheat.dll" \
+               "$windows/system32/easyanticheat_x64.dll" \
+               "$windows/syswow64/easyanticheat_x86.dll"; do
+        [ ! -L "$dll" ] && [ -f "$dll" ] && [ -s "$dll" ] &&
+            [ "$(stat -c %h "$dll")" = 1 ] || invalid_proton_path "$dll"
+    done
+fi
+if [ "$boot" = yes ]; then touch "$ready"; fi
+
 cd "$WINEPREFIX/drive_c"
 [ "$(readlink ../dosdevices/c:)" = '../drive_c' ] && [ "$(readlink ../dosdevices/z:)" = / ] || exit 4
 # Make the same fonts available to file-based programs, GDI and DirectWrite.
