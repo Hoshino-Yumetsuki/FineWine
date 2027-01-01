@@ -218,6 +218,124 @@ static void change_mode(GeometryClient *client, GeometryClient *control, GuestMo
     }
 }
 
+static unsigned restore_at(GeometryClient *client, GuestMode mode, GuestFrame first, GuestFrame last, uint32_t style)
+{
+    WsdWindow *w = client.windows[@1];
+    [w setFullscreenMode:YES];
+    g_space_window = w;
+    [w windowDidEnterFullScreen:[NSNotification notificationWithName:NSWindowDidEnterFullScreenNotification object:w.window]];
+    [w setFullscreenMode:NO];
+    [w windowWillExitFullScreen:[NSNotification notificationWithName:NSWindowWillExitFullScreenNotification object:w.window]];
+    if (style) [w setStyle:style | WSD_STYLE_NOACTIVATE];
+    if (first.flags) [w setFramePx:&first];
+    unsigned errors = !switch_mode(client, mode);
+    if (last.flags) [w setFramePx:&last];
+    if (!pending_frame_ok(w, mode)) ++errors;
+    client.resize = (struct wsd_ev_resize){0};
+    [w windowDidExitFullScreen:[NSNotification notificationWithName:NSWindowDidExitFullScreenNotification object:w.window]];
+    return errors;
+}
+
+/* Points below use the same top-left origin as the guest. */
+static GuestFrame guest_pixels(NSRect points, GuestMode mode)
+{
+    CGFloat sx = mode.width_px / NSWidth(test_desktop), sy = mode.height_px / NSHeight(test_desktop);
+    return (GuestFrame){1, both, lround(NSMinX(points) * sx), lround(NSMinY(points) * sy),
+                         lround(NSWidth(points) * sx), lround(NSHeight(points) * sy)};
+}
+
+static unsigned check_points(GeometryClient *client, GuestMode mode, NSRect expected, const char *step)
+{
+    WsdWindow *w = client.windows[@1];
+    NSRect actual = [w.window contentRectForFrameRect:w.window.frame];
+    actual.origin.y = NSMaxY(test_desktop) - NSMaxY(actual);
+    client.frame = (GuestFrame){0};
+    [w sendFrame];
+    GuestFrame f = client.frame, px = guest_pixels(expected, mode);
+    struct wsd_ev_resize r = client.resize;
+    if (NSEqualRects(actual, expected) && f.window_id == 1 && f.flags == both &&
+        f.x == px.x && f.y == px.y && f.width == px.width && f.height == px.height &&
+        r.window_id == 1 && r.width_px == px.width && r.height_px == px.height) return 0;
+    fprintf(stderr, "restore %s %ux%u: content=%s expected=%s pt, EV_FRAME=(%d,%d %ux%u) "
+                    "EV_RESIZE=%ux%u expected=(%d,%d %ux%u) px\n",
+            step, mode.width_px, mode.height_px, NSStringFromRect(actual).UTF8String,
+            NSStringFromRect(expected).UTF8String, f.x, f.y, f.width, f.height,
+            r.width_px, r.height_px, px.x, px.y, px.width, px.height);
+    return 1;
+}
+
+static NSRect native_points(GuestFrame px)
+{
+    return NSMakeRect(px.x / test_backing_scale, px.y / test_backing_scale,
+                      px.width / test_backing_scale, px.height / test_backing_scale);
+}
+
+/* Prefer 0.5 px/pt: 601 pt reports 301 px and 97 pt reports 49 px.
+ * Where the mode floor prevents that, look for the same loss on either
+ * axis. The 640x480 floor bounds the search on small desktops. */
+static uint32_t reduced_axis(CGFloat points, uint32_t minimum, CGFloat origin, CGFloat length)
+{
+    uint32_t half = MAX(minimum, (uint32_t)ceil(points / 2));
+    for (uint32_t px = half; px < points; ++px) {
+        CGFloat scale = px / points;
+        if (round(round(length * scale) / scale) != length &&
+            round(round(origin * scale) / scale) != origin) return px;
+    }
+    return half;
+}
+
+static unsigned partial_restores(GeometryClient *client, GuestMode native)
+{
+    WsdWindow *w = client.windows[@1];
+    CGFloat width = NSWidth(test_desktop), height = NSHeight(test_desktop);
+    NSRect user = NSMakeRect(97, 85, 601, 193);
+    GuestMode mode = {reduced_axis(width, 640, NSMinX(user), NSWidth(user)),
+                      reduced_axis(height, 480, NSMinY(user), NSHeight(user))};
+    CGFloat sx = mode.width_px / width, sy = mode.height_px / height;
+    GuestFrame none = {0}, move = {1, moveOnly, 36, 40, 111, 222}, size = {1, sizeOnly, 11, 22, 268, 116};
+    unsigned errors = !switch_mode(client, mode);
+    NSRect content = user;
+    content.origin.y = NSMaxY(test_desktop) - NSMaxY(user);
+    [w.window setFrame:[w.window frameRectForContentRect:content] display:NO];
+    [w windowDidResize:[NSNotification notificationWithName:NSWindowDidResizeNotification object:w.window]];
+    errors += check_points(client, mode, user, "user resize");
+    errors += restore_at(client, mode, move, none, 0);
+    NSRect moved = user;
+    moved.origin = NSMakePoint(round(move.x / sx), NSMaxY(test_desktop) - round(NSMaxY(test_desktop) - move.y / sy));
+    errors += check_points(client, mode, moved, "MOVE only");
+
+    [w.window setFrameTopLeftPoint:NSMakePoint(NSMinX(content), NSMaxY(content))];
+    [w windowDidMove:[NSNotification notificationWithName:NSWindowDidMoveNotification object:w.window]];
+    errors += restore_at(client, mode, none, size, 0);
+    NSRect resized = user;
+    resized.size = NSMakeSize(round(size.width / sx), round(size.height / sy));
+    errors += check_points(client, mode, resized, "SIZE only");
+
+    /* A title bar changes the outer frame, not the saved content rect. */
+    const uint32_t styles[] = {WSD_STYLE_TITLED, WSD_STYLE_BORDERLESS};
+    for (unsigned i = 0; i < sizeof(styles) / sizeof(styles[0]); ++i) {
+        errors += restore_at(client, mode, none, none, styles[i]);
+        BOOL titled = (w.window.styleMask & NSWindowStyleMaskTitled) != 0;
+        if (titled != (styles[i] == WSD_STYLE_TITLED)) {
+            fprintf(stderr, "restore style: title bar unexpectedly %s after exit\n", titled ? "present" : "absent");
+            ++errors;
+        }
+        errors += check_points(client, mode, resized, i ? "remove title bar" : "add title bar");
+    }
+
+    /* The user changes both position and size again. The next scale change
+     * must carry those pixels, not the previous guest requests. */
+    NSRect edited = NSMakeRect(123, 105, 451, 161);
+    content = edited;
+    content.origin.y = NSMaxY(test_desktop) - NSMaxY(edited);
+    [w.window setFrame:[w.window frameRectForContentRect:content] display:NO];
+    [w windowDidResize:[NSNotification notificationWithName:NSWindowDidResizeNotification object:w.window]];
+    errors += check_points(client, mode, edited, "later user edit");
+    errors += restore_at(client, native, none, none, 0);
+    errors += check_geometry(client, native, guest_pixels(edited, mode), CheckSaved, 0, 0);
+    return errors;
+}
+
 static unsigned cycle(GeometryClient *client, GeometryClient *control, GuestMode from, GuestMode to,
                       GuestFrame initial, uint32_t before, uint32_t after)
 {
@@ -274,6 +392,20 @@ static int geometry(void)
         saved_errors += cycle(client, control, low, narrow, saved, 0, 0);
         saved_errors += cycle(client, control, narrow, shortMode, saved, 0, 0);
         saved_errors += cycle(client, control, shortMode, native, saved, 0, 0);
+        /* At 3024x1898, HD puts x and width at 75.6 and 264.6 pt. Use
+         * the same proportions when HD would not lower the display or
+         * would reduce the horizontal scale to one pixel per point or less. */
+        GuestMode hd = {1920, 1080};
+        if (native.width_px <= hd.width_px || native.height_px <= hd.height_px || NSWidth(test_desktop) >= hd.width_px)
+            hd = (GuestMode){MAX(640u, (uint32_t)lround(native.width_px * (1920.0 / 3024))),
+                             MAX(480u, (uint32_t)lround(native.height_px * (1080.0 / 1898)))};
+        [w setFramePx:&saved];
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            saved_errors += cycle(client, control, native, hd, saved, 0, 0);
+            saved_errors += cycle(client, control, hd, native, saved, 0, 0);
+            saved_errors += check_points(client, native, native_points(saved), pass ? "repeat" : "round-trip");
+            control_errors += check_points(control, native, native_points(ordinary), "control round-trip");
+        }
         if (native.width_px > compact.width_px && native.height_px > compact.height_px) {
             [w setFramePx:&fractional];
             saved_errors += check_geometry(client, native, fractional, CheckReset, 0, 0);
@@ -292,6 +424,7 @@ static int geometry(void)
                 request_errors += cycle(client, control, native, low, saved, requests[i], requests[j]);
                 request_errors += cycle(client, control, low, native, saved, requests[i], requests[j]);
             }
+        request_errors += partial_restores(client, native);
         [w destroy];
         [control.windows[@1] destroy];
         printf("restore errors: display=%u control=%u fullscreen=%u pending=%u saved=%u requests=%u\n",
@@ -366,21 +499,10 @@ static unsigned run_case(GeometryClient *client, DrawableProbe *probe, GuestMode
     }
     [w setFramePx:&initial];
     unsigned geometry = check_geometry(client, low, initial, CheckDrawableStart, test.before, test.after);
-    [w setFullscreenMode:YES];
-    g_space_window = w;
-    [w windowDidEnterFullScreen:[NSNotification notificationWithName:NSWindowDidEnterFullScreenNotification object:w.window]];
-    [w setFullscreenMode:NO];
-    [w windowWillExitFullScreen:[NSNotification notificationWithName:NSWindowWillExitFullScreenNotification object:w.window]];
-
     /* The fields without their flags must not replace a saved or queued axis. */
     GuestFrame first = {1, test.before, 132, 108, 384, 216};
     GuestFrame last = {1, test.after, 156, 96, 408, 252};
-    if (test.before) [w setFramePx:&first];
-    if (!switch_mode(client, native)) ++geometry;
-    if (test.after) [w setFramePx:&last];
-    if (!pending_frame_ok(w, native)) ++geometry;
-    client.resize = (struct wsd_ev_resize){0};
-    [w windowDidExitFullScreen:[NSNotification notificationWithName:NSWindowDidExitFullScreenNotification object:w.window]];
+    geometry += restore_at(client, native, first, last, 0);
 
     /* Size the producer from the unsolicited exit event, not our expectation.
      * Do not call sendResize or set the layer's drawableSize to repair it. */
