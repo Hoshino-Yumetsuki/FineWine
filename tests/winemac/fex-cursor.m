@@ -188,6 +188,52 @@ static void free_pointer(void)
     assert(!g_relative_global && !g_cursor_owner && !g_warp_time && CGPointEqualToPoint(g_warp_jump, CGPointZero));
     assert(current != blank && takes == releases);
 }
+/* The sampling callback belongs to the applied capture, not to a pending
+ * request. Exercise window switches without querying the actual pointer. */
+static BOOL sampling;
+static void record_sampling(BOOL active) { sampling = active; }
+static void handoff(WsdWindow *a, WsdWindow *b, WsdWindow *popup, NSEvent *move)
+{
+    unsigned before = relativeEvents, oldWarps = warps;
+    assert(a.client != b.client && a.windowId == b.windowId && a.client == popup.client);
+    g_relative_sampling = record_sampling;
+    flag(a.client, WSD_CURSOR_VISIBLE, a.windowId, NO);
+    flag(a.client, WSD_RELATIVE_MOUSE, a.windowId, YES);
+    flag(b.client, WSD_CURSOR_VISIBLE, b.windowId, NO);
+    flag(b.client, WSD_RELATIVE_MOUSE, b.windowId, YES);
+    assert(g_cursor_owner == a && g_relative_global && sampling && current == blank);
+    unsigned acquired = takes, returned = releases;
+    focus(b);
+    assert(g_cursor_owner == b && g_relative_global && current == blank && sampling);
+    assert(takes == acquired + 1 && releases == returned + 1);
+    [a windowDidResignKey:nil]; /* late resign cannot tear down B's capture */
+    [a.view mouseDragged:move]; [b.view mouseMoved:move];
+    assert(g_cursor_owner == b && relativeEvents == before + 1 && sampling);
+    focus(popup);
+    assert(g_cursor_owner == popup && !g_relative_global && current == arrow && !sampling);
+    [b.view mouseDragged:move]; [a.view mouseDragged:move];
+    assert(relativeEvents == before + 1 && warps == oldWarps);
+    focus(a);
+    assert(g_cursor_owner == a && g_relative_global && sampling);
+    /* A native sheet has no WsdWindow, even while its parent remains visible. */
+    a.window.keyWindow = NO;
+    [a windowDidResignKey:nil];
+    NSApp.keyWindow = [NSWindow new];
+    sync_cursor(); free_pointer(); assert(!sampling);
+    [a.view mouseDragged:move]; [b.view mouseDragged:move];
+    assert(relativeEvents == before + 1 && warps == oldWarps);
+    fw_cursor_menu_tracking(YES);
+    focus(b); free_pointer(); assert(!sampling);
+    flag(b.client, WSD_RELATIVE_MOUSE, b.windowId, NO);
+    flag(b.client, WSD_CURSOR_VISIBLE, b.windowId, YES);
+    fw_cursor_menu_tracking(NO);
+    assert(g_cursor_owner == b && !g_relative_global && !sampling && current == custom);
+    focus(a);
+    assert(g_cursor_owner == a && g_relative_global && current == blank && sampling);
+    flag(a.client, WSD_RELATIVE_MOUSE, a.windowId, NO);
+    assert(!sampling && !g_relative_global);
+    g_relative_sampling = NULL;
+}
 int main(void)
 {
     @autoreleasepool {
@@ -281,6 +327,8 @@ int main(void)
         WsdWindow *next = create(a, 1, 31); /* old window loses its registration */
         sync_cursor(); free_pointer(); focus(next); assert(current == arrow && !g_relative_global);
         flag(a, WSD_CURSOR_VISIBLE, 9, NO); assert(errors == 2 && current == arrow);
+        other.stalled = NO;
+        handoff(next, other, popup, move);
         assert(motionEvents && takes == releases);
         printf("fex-cursor: %u simulated capture/release pairs; focus, lifecycle, menu, hit testing and warps passed\n", takes);
     }

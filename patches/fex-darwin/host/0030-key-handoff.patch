@@ -1,0 +1,81 @@
+wsd: pair ISO releases and track generic Shift/Control by side
+
+Keep each held key's layout with its window, not the current input source.
+Repeats, physical releases and releases on focus loss must all reach the
+same Wine key. Never replay text or other flags on a synthesized release.
+Use the changed key code for generic-only modifiers, as for Option in 0023.
+
+Test: tests/winemac/fex-key-handoff.py <wsd> <wine>
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -298,6 +298,7 @@
+ @property BOOL topmost; /* WSD_STYLE_TOPMOST (HWND_TOPMOST): above the windows that are not */
+ /* the mac keycodes the client was last told are down */
+ @property(strong) NSMutableIndexSet *heldKeys;
++@property(strong) NSMutableIndexSet *heldISOKeys; /* subset recorded at first down */
+ - (void)sendEvent:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra;
+ - (void)noteKey:(uint32_t)code down:(BOOL)down;
+ - (NSWindowLevel)levelForActive:(BOOL)active;
+@@ -1018,8 +1019,17 @@
+ - (void)key:(NSEvent *)e down:(BOOL)down {
+   if ([self editingKey:e]) return;
+   /* A late release after resigning key was already sent by releaseHeldKeys. */
+-  if (!down && ![self.ww.heldKeys containsIndex:e.keyCode]) return;
+-  uint32_t flags = [self iso:e] | (down && e.isARepeat ? WSD_KEY_REPEAT : 0);
++  WsdWindow *w = self.ww;
++  BOOL held = [w.heldKeys containsIndex:e.keyCode];
++  if (!down && !held) return;
++  /* The keyboard type can change while a key is held. Pair repeats and
++   * either form of key-up with the layout used for the original down. */
++  if (!held && ([self iso:e] & WSD_KEY_ISO)) {
++    if (!w.heldISOKeys) w.heldISOKeys = [NSMutableIndexSet indexSet];
++    [w.heldISOKeys addIndex:e.keyCode];
++  }
++  uint32_t flags = [w.heldISOKeys containsIndex:e.keyCode] ? WSD_KEY_ISO : 0;
++  if (down && e.isARepeat) flags |= WSD_KEY_REPEAT;
+   NSData *chars = [e.characters dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+   [self postKey:e.keyCode down:down modifiers:FWMacCommandFlags(&commandKeys, e.modifierFlags)
+           event:e flags:flags text:chars];
+@@ -1028,15 +1038,18 @@
+ - (void)keyUp:(NSEvent *)e { [self key:e down:NO]; }
+ - (void)flagsChanged:(NSEvent *)e {
+   NSEventModifierFlags mods = e.modifierFlags, bit;
+-  /* A generic modifier stays set when the other side is still held. */
++  /* Side bits take precedence. With only a generic bit, flagsChanged
++   * identifies the changed side, not whether that side went down. */
+   switch (e.keyCode) {
+   case kVK_Shift: case kVK_RightShift:
+     bit = (mods & (NX_DEVICELSHIFTKEYMASK | NX_DEVICERSHIFTKEYMASK)) ?
+-          (e.keyCode == kVK_Shift ? NX_DEVICELSHIFTKEYMASK : NX_DEVICERSHIFTKEYMASK) : NSEventModifierFlagShift;
++          (e.keyCode == kVK_Shift ? NX_DEVICELSHIFTKEYMASK : NX_DEVICERSHIFTKEYMASK) :
++          ([self.ww.heldKeys containsIndex:e.keyCode] ? 0 : NSEventModifierFlagShift);
+     break;
+   case kVK_Control: case kVK_RightControl:
+     bit = (mods & (NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK)) ?
+-          (e.keyCode == kVK_Control ? NX_DEVICELCTLKEYMASK : NX_DEVICERCTLKEYMASK) : NSEventModifierFlagControl;
++          (e.keyCode == kVK_Control ? NX_DEVICELCTLKEYMASK : NX_DEVICERCTLKEYMASK) :
++          ([self.ww.heldKeys containsIndex:e.keyCode] ? 0 : NSEventModifierFlagControl);
+     break;
+   case kVK_Option: case kVK_RightOption:
+     if (!guest_modifier(e.keyCode)) return;
+@@ -1267,12 +1280,15 @@
+   if (!self.heldKeys) self.heldKeys = [NSMutableIndexSet indexSet];
+   if (down)
+     [self.heldKeys addIndex:code];
+-  else
++  else {
+     [self.heldKeys removeIndex:code];
++    [self.heldISOKeys removeIndex:code];
++  }
+ }
+ - (void)sendKey:(uint32_t)code down:(BOOL)down {
+   struct wsd_ev_key k = {self.windowId, down ? WSD_KEY_DOWN : 0, code, (uint32_t)(NSEvent.modifierFlags >> 16),
+                          now_ns()};
++  if (!down && [self.heldISOKeys containsIndex:code]) k.flags |= WSD_KEY_ISO;
+   [self noteKey:code down:down];
+   [self sendEvent:WSD_EV_KEY payload:&k len:sizeof(k) extra:nil];
+ }

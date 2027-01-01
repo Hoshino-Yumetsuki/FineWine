@@ -1,0 +1,22 @@
+wineobelisk: distinguish right Shift in Wine's hardware input queue
+
+Wine 12 queue_keyboard_message chooses the Shift side from EXTENDEDKEY,
+not wVk. Use the same internal 0x136 encoding as map_scan_to_kbd_vkey;
+send_key still transmits scan 0x36 and marks both press and release.
+
+Test: tests/winemac/fex-key-handoff.py <wsd> <wine>
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -1482,7 +1482,7 @@
+     {VK_OEM_PERIOD,0x34},                                                                              /* 0x28 */
+     {VK_TAB,0x0f},{VK_SPACE,0x39},{VK_OEM_3,0x29},{VK_BACK,0x0e},{0,0},{VK_ESCAPE,0x01},{VK_RWIN,0x15c},
+     {VK_LWIN,0x15b},                                                                                   /* 0x30 */
+-    {VK_LSHIFT,0x2a},{VK_CAPITAL,0x3a},{VK_LMENU,0x38},{VK_LCONTROL,0x1d},{VK_RSHIFT,0x36},{VK_RMENU,0x138},
++    {VK_LSHIFT,0x2a},{VK_CAPITAL,0x3a},{VK_LMENU,0x38},{VK_LCONTROL,0x1d},{VK_RSHIFT,0x136},{VK_RMENU,0x138},
+     {VK_RCONTROL,0x11d},{0,0} /* Fn */,                                                                 /* 0x38 */
+     {VK_F17,0x68},{VK_DECIMAL,0x53},{0,0},{VK_MULTIPLY,0x37},{0,0},{VK_ADD,0x4e},{0,0},{VK_OEM_CLEAR,0x59}, /* 0x40 */
+     {VK_VOLUME_UP,0x100},{VK_VOLUME_DOWN,0x100},{VK_VOLUME_MUTE,0x100},{VK_DIVIDE,0x135},{VK_RETURN,0x11c},
