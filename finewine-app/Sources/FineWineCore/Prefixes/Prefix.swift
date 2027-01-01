@@ -177,6 +177,8 @@ public struct PrefixStore {
     /// The drives prefixes can also be kept on.
     public let drives: PrefixDriveStore
     private let fm = FileManager.default
+    // Test seam for an isolated runner HOME and a simulated capacity, never a prefix setting.
+    var fexCreationVolume: DarwinFEXCreationVolume?
 
     public init(paths: FineWinePaths, volumes: VolumeProviding = SystemVolumes()) {
         self.paths = paths
@@ -278,6 +280,15 @@ public struct PrefixStore {
     public func create(name: String, runtimeID: String?, profile: SettingsProfile? = nil,
                        place: PrefixPlace = .thisMac) throws -> Prefix {
         let name = try Self.validatedName(name)
+        let fex = runtimeID == RuntimeStore.fexRunnerID
+        let destination = drives.prefixesFolder(for: place)
+        // Only metadata goes to the selected folder. Check the actual Windows volume before
+        // registering a custom folder or creating anything, even on the very first launch.
+        if fex, let destination {
+            let volume = fexCreationVolume ?? DarwinFEXCreationVolume()
+            let free = try volume.freeBytes(metadataFolder: destination)
+            try Self.requireSpace(free, on: "FEX " + tr("tools.c_drive_label"))
+        }
         guard !takenNames().contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) else {
             throw FineWineError(tr("error.prefix_exists", name))
         }
@@ -285,18 +296,15 @@ public struct PrefixStore {
             try drives.addCustomFolder(url)
         }
         try paths.ensureDirectories()
-        guard let folder = drives.prefixesFolder(for: place) else {
+        guard let folder = destination else {
             let driveName = { if case .drive(let uuid) = place { return drives.drive(uuid)?.name ?? "" }; return "" }()
             throw FineWineError(tr("location.err_not_connected", driveName))
         }
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         // A new prefix is about 750 MB before anything is installed in it. On a full drive Wine
         // fails part way with errors that never mention space, so say so first.
-        if let volume = drives.volumes.volume(containing: folder), let free = volume.availableBytes,
-           free < Self.minimumFreeBytes {
-            let format = { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
-            let where_ = place == .thisMac ? tr("drive.this_mac") : volume.name
-            throw FineWineError(tr("location.err_low_space", where_, format(free), format(Self.minimumFreeBytes)))
+        if !fex, let volume = drives.volumes.volume(containing: folder), let free = volume.availableBytes {
+            try Self.requireSpace(free, on: place == .thisMac ? tr("drive.this_mac") : volume.name)
         }
         let metadata = PrefixMetadata(name: name, runtimeID: runtimeID, profileID: profile?.id,
                                       createdAt: Self.now(), settings: profile?.settings ?? PrefixSettings())
@@ -305,6 +313,12 @@ public struct PrefixStore {
         let prefix = Prefix(metadata: metadata, directory: directory, place: place)
         try save(prefix)
         return prefix
+    }
+
+    private static func requireSpace(_ free: Int64, on volume: String) throws {
+        guard free < minimumFreeBytes else { return }
+        let format = { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
+        throw FineWineError(tr("location.err_low_space", volume, format(free), format(minimumFreeBytes)))
     }
 
     public func save(_ prefix: Prefix) throws {
