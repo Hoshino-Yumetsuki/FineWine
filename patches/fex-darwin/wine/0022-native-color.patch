@@ -1,0 +1,81 @@
+wineobelisk: route Wine 0109 color requests through the existing WSD reader
+
+Append a fixed-width PE call for both architectures. No change to alert,
+file panel or progress layouts. Only wait for the presentation handshake.
+
+Test: tests/test-fex-x64-native-picker-series.py
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/unixlib.h b/dlls/wineobelisk.drv/unixlib.h
+--- a/dlls/wineobelisk.drv/unixlib.h
++++ b/dlls/wineobelisk.drv/unixlib.h
+@@ -23,6 +23,7 @@
+ #include "finewine-progress.h"
+ #include "finewine-alert.h"
+ #include "finewine-file.h"
++#include "finewine-picker.h"
+
+ enum obeliskdrv_unix_func
+ {
+@@ -31,6 +32,7 @@
+     obeliskdrv_unix_func_set_app_icon,
+     obeliskdrv_unix_func_progress,
+     obeliskdrv_unix_func_file,
++    obeliskdrv_unix_func_color,
+     obeliskdrv_unix_func_count,
+ };
+
+@@ -65,6 +67,14 @@
+ };
+ C_ASSERT( sizeof(struct obeliskdrv_file_call) == 4112 );
+
++enum { OBELISK_COLOR_POLL = 0 };
++struct obeliskdrv_color_call
++{
++    UINT64 token;
++    UINT op, status, owner, color;
++};
++C_ASSERT( sizeof(struct obeliskdrv_color_call) == 24 );
++
+ struct obeliskdrv_alert_submit
+ {
+     struct obeliskdrv_progress_params args;
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -212,6 +212,7 @@
+
+ #include "progress.h"
+ #include "obelisk-file.h"
++#include "obelisk-picker.h"
+
+ static BOOL read_all( void *data, size_t size )
+ {
+@@ -2007,8 +2008,10 @@
+         if (hdr.type == FW_WSD_PROGRESS_EVENT || hdr.type == FW_WSD_ALERT_EVENT)
+             progress_event( hdr.type, payload, hdr.len );
+         else if (hdr.type == FW_WSD_FILE_EVENT) file_event( payload, hdr.len );
++        else if (hdr.type == FW_WSD_COLOR_EVENT) color_event( payload, hdr.len );
+         else handle_event( &hdr, payload );
+     }
++    color_disconnect();
+     file_disconnect();
+     progress_disconnect();
+     pthread_mutex_lock( &win_lock );
+@@ -2053,6 +2056,7 @@
+     obeliskdrv_set_app_icon,
+     obeliskdrv_progress,
+     obeliskdrv_file,
++    obeliskdrv_color,
+ };
+
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == obeliskdrv_unix_func_count );
+@@ -2084,6 +2088,7 @@
+     wow64_obeliskdrv_set_app_icon,
+     obeliskdrv_progress,
+     obeliskdrv_file,
++    obeliskdrv_color,
+ };
+
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == obeliskdrv_unix_func_count );

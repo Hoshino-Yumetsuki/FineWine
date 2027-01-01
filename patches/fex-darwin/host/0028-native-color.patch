@@ -1,0 +1,64 @@
+wsd: present 0109 RGB selections on the shared AppKit color panel
+
+Claim the singleton on the main queue; per-connection state owns the token.
+No changes to the file, alert, cursor or Dock handlers.
+
+Test: tests/winemac/fex-pickers.sh <prepared-wsd>
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -608,7 +608,7 @@
+   dispatch_async(g_audio_clock_queue, ^{ audio_clock_follow(a, NO); });
+ }
+
+-@class WineProgress, FWNativeAlert, FWNativeFiles;
++@class WineProgress, FWNativeAlert, FWNativeFiles, FWNativeColor;
+ @interface WsdClient : NSObject
+ @property int fd;
+ @property pid_t pid;
+@@ -625,6 +625,7 @@
+ @property(strong) NSMutableDictionary<NSNumber *, WineProgress *> *progressPanels;
+ @property(strong) NSMutableDictionary<NSNumber *, FWNativeAlert *> *nativeAlerts;
+ @property(strong) NSMutableDictionary<NSNumber *, FWNativeFiles *> *nativeFiles;
++@property(strong) NSMutableDictionary<NSNumber *, FWNativeColor *> *nativeColors;
+ @property(nonatomic) uint64_t progressBytesWritten; /* delivery boundary for queued progress events */
+ @property IOPMAssertionID displayAssertion; /* SCREEN_SAVER 0 holds the display on, kIOPMNullAssertionID otherwise */
+ @property BOOL dead;
+@@ -2135,6 +2136,7 @@
+ #import "FineWineProgress.h"
+ #import "FineWineAlerts.h"
+ #import "FineWineFiles.h"
++#import "FineWinePickers.h"
+
+ @implementation WsdClient
+ - (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
+@@ -2185,6 +2187,7 @@
+ - (void)close {
+   if (self.dead) return;
+   self.dead = YES;
++  for (FWNativeColor *color in self.nativeColors.allValues) [color end];
+   for (FWNativeFiles *files in self.nativeFiles.allValues) [files end];
+   for (FWNativeAlert *alert in self.nativeAlerts.allValues) [alert end];
+   for (WineProgress *progress in self.progressPanels.allValues) [progress end];
+@@ -2536,6 +2539,7 @@
+     /* Only clients that request this extension get the extra word. */
+     uint32_t query = 0, caps = FW_WSD_CAP_MENU | FW_WSD_CAP_PROGRESS | FW_WSD_CAP_ALERT;
+     if (getenv("FINEWINE_FEX_DRIVE_C")) caps |= FW_WSD_CAP_FILE;
++    if (fw_color_labels()) caps |= FW_WSD_CAP_COLOR;
+     if (n == sizeof(*m) + sizeof(query)) memcpy(&query, d + sizeof(*m), sizeof(query));
+     NSData *extra = query == FW_WSD_CAP_QUERY ? [NSData dataWithBytes:&caps length:sizeof(caps)] : nil;
+     [self send:WSD_EV_HELLO payload:&r len:sizeof(r) extra:extra];
+@@ -2807,6 +2811,10 @@
+     }
+     break;
+   }
++  case FW_WSD_COLOR_BEGIN:
++  case FW_WSD_COLOR_END:
++    [self handleColor:type data:d len:n];
++    break;
+   case FW_WSD_FILE_BEGIN:
+   case FW_WSD_FILE_END:
+     [self handleFiles:type data:d len:n];

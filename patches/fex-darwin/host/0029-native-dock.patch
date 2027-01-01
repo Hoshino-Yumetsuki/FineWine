@@ -1,0 +1,75 @@
+wsd: render 0108 taskbar progress on the active application icon
+
+Keep the latest live exported root across sockets. A real APP_ICON change
+repaints the tile inside 0027's existing identity guard. No new icon writes.
+
+Test: tests/winemac/fex-dock.sh <prepared-wsd>
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -626,6 +626,7 @@
+ @property(strong) NSMutableDictionary<NSNumber *, FWNativeAlert *> *nativeAlerts;
+ @property(strong) NSMutableDictionary<NSNumber *, FWNativeFiles *> *nativeFiles;
+ @property(strong) NSMutableDictionary<NSNumber *, FWNativeColor *> *nativeColors;
++@property(nonatomic) BOOL dockProgressLogged; /* once per connection, not per window or update */
+ @property(nonatomic) uint64_t progressBytesWritten; /* delivery boundary for queued progress events */
+ @property IOPMAssertionID displayAssertion; /* SCREEN_SAVER 0 holds the display on, kIOPMNullAssertionID otherwise */
+ @property BOOL dead;
+@@ -2137,6 +2138,7 @@
+ #import "FineWineAlerts.h"
+ #import "FineWineFiles.h"
+ #import "FineWinePickers.h"
++#import "FineWineDock.h"
+
+ @implementation WsdClient
+ - (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
+@@ -2187,6 +2189,7 @@
+ - (void)close {
+   if (self.dead) return;
+   self.dead = YES;
++  fw_dock_forget(self, nil);
+   for (FWNativeColor *color in self.nativeColors.allValues) [color end];
+   for (FWNativeFiles *files in self.nativeFiles.allValues) [files end];
+   for (FWNativeAlert *alert in self.nativeAlerts.allValues) [alert end];
+@@ -2399,6 +2402,7 @@
+       if (icon && icon != dockIcon) {
+         NSApp.applicationIconImage = icon;
+         dockIcon = icon;
++        if (fw_dock_entries.count) fw_dock_refresh(YES);
+       }
+       return;
+     }
+@@ -2540,6 +2544,7 @@
+     uint32_t query = 0, caps = FW_WSD_CAP_MENU | FW_WSD_CAP_PROGRESS | FW_WSD_CAP_ALERT;
+     if (getenv("FINEWINE_FEX_DRIVE_C")) caps |= FW_WSD_CAP_FILE;
+     if (fw_color_labels()) caps |= FW_WSD_CAP_COLOR;
++    caps |= FW_WSD_CAP_DOCK;
+     if (n == sizeof(*m) + sizeof(query)) memcpy(&query, d + sizeof(*m), sizeof(query));
+     NSData *extra = query == FW_WSD_CAP_QUERY ? [NSData dataWithBytes:&caps length:sizeof(caps)] : nil;
+     [self send:WSD_EV_HELLO payload:&r len:sizeof(r) extra:extra];
+@@ -2562,7 +2567,11 @@
+   case WSD_WINDOW_DESTROY: {
+     NEED(wsd_window);
+     WsdWindow *w = [self win:m->window_id req:type];
+-    if (w) { [w destroy]; [self.windows removeObjectForKey:@(m->window_id)]; }
++    if (w) {
++      fw_dock_forget(self, w);
++      [w destroy];
++      [self.windows removeObjectForKey:@(m->window_id)];
++    }
+     break;
+   }
+   case WSD_WINDOW_SHOW: {
+@@ -2811,6 +2820,9 @@
+     }
+     break;
+   }
++  case FW_WSD_DOCK_PROGRESS:
++    fw_dock_progress(self, d, n);
++    break;
+   case FW_WSD_COLOR_BEGIN:
+   case FW_WSD_COLOR_END:
+     [self handleColor:type data:d len:n];

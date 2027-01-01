@@ -1,0 +1,80 @@
+wineobelisk: send per-window 0108 taskbar progress on the existing WSD connection
+
+Append a pointer-free Unix call for native and WoW64 clients. Keep the
+state/value pair in the live Obelisk window. WSD owns selection across
+connections, removal and Dock display. No overlays or notifications.
+
+Test: tests/test-fex-x64-native-dock-series.py and tests/runtime/fex-x64-dock.c
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/unixlib.h b/dlls/wineobelisk.drv/unixlib.h
+--- a/dlls/wineobelisk.drv/unixlib.h
++++ b/dlls/wineobelisk.drv/unixlib.h
+@@ -24,6 +24,7 @@
+ #include "finewine-alert.h"
+ #include "finewine-file.h"
+ #include "finewine-picker.h"
++#include "finewine-dock.h"
+
+ enum obeliskdrv_unix_func
+ {
+@@ -33,6 +34,7 @@
+     obeliskdrv_unix_func_progress,
+     obeliskdrv_unix_func_file,
+     obeliskdrv_unix_func_color,
++    obeliskdrv_unix_func_dock,
+     obeliskdrv_unix_func_count,
+ };
+
+@@ -75,6 +77,14 @@
+ };
+ C_ASSERT( sizeof(struct obeliskdrv_color_call) == 24 );
+
++/* PE sends one delta. The Unix side publishes a complete fw_dock_progress. */
++enum { OBELISK_DOCK_STATE = 1, OBELISK_DOCK_VALUE };
++struct obeliskdrv_dock_call
++{
++    UINT owner, op, data;
++};
++C_ASSERT( sizeof(struct obeliskdrv_dock_call) == 12 );
++
+ struct obeliskdrv_alert_submit
+ {
+     struct obeliskdrv_progress_params args;
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -103,6 +103,7 @@
+     BOOL  external;  /* a D3D swapchain (nptunix) presents into this window, GDI flushes are not shown */
+     UINT  style;     /* WSD_STYLE_* frame of the wsd window */
+     UINT64 menu_cookie;
++    UINT dock_state, dock_value;
+     UINT bar_serial, sub_serial, open_serial;
+     struct native_menu *bar, *submenu;
+     struct fw_surface owner; /* GW_OWNER, including the exported generation */
+@@ -293,6 +294,8 @@
+ {
+     return hwnd != NtUserGetDesktopWindow() && NtUserGetAncestor( hwnd, GA_PARENT ) == NtUserGetDesktopWindow();
+ }
++
++#include "obelisk-dock.h"
+
+ /* The wsd frame of a Win32 window: a window with a caption gets the macOS title bar and the buttons its system
+  * menu, minimize box and sizing border ask for (the same rule as winemac.drv); any other one is borderless. A topmost
+@@ -2057,6 +2060,7 @@
+     obeliskdrv_progress,
+     obeliskdrv_file,
+     obeliskdrv_color,
++    obeliskdrv_dock,
+ };
+
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == obeliskdrv_unix_func_count );
+@@ -2089,6 +2093,7 @@
+     obeliskdrv_progress,
+     obeliskdrv_file,
+     obeliskdrv_color,
++    obeliskdrv_dock,
+ };
+
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == obeliskdrv_unix_func_count );

@@ -114,6 +114,19 @@ class MenuResources(unittest.TestCase):
         header = (SCRIPTS.parents[1] / 'runtime-extras/mac-host/FineWineFiles.h').read_text()
         self.assertEqual(set(re.findall(r'@"(FW_FILE_[A-Z_]+)"', header)), set(MENUS['FILE_MESSAGES']))
 
+    def test_picker_and_file_cancel_share_the_same_wine_translation(self):
+        driver = self.source / 'dlls/wineobelisk.drv'
+        driver.mkdir()
+        (driver / 'finewine-file.h').touch()
+        (driver / 'finewine-picker.h').touch()
+        self.catalog('de', ['msgid "OK"\nmsgstr "Bestätigen"', 'msgid "Cancel"\nmsgstr "Abbrechen"'])
+        self.catalog('es', ['msgid "OK"\nmsgstr "%@"', '#, fuzzy\nmsgid "Cancel"\nmsgstr "Test"'])
+        self.assertEqual(generate(self.source, self.out), ['de', 'en'])
+        table = read_table(self.out, 'de')
+        self.assertEqual(table['FW_PICKER_OK'], 'Bestätigen')
+        self.assertEqual(table['FW_PICKER_CANCEL'], 'Abbrechen')
+        self.assertEqual(table['FW_PICKER_CANCEL'], table['FW_FILE_CANCEL'])
+
     def test_new_output_only(self):
         self.catalog('es', [self.entry(KEYS[6], 'test')])
         self.out.parent.mkdir(parents=True)
@@ -188,6 +201,8 @@ class MenuResources(unittest.TestCase):
             expected = set(KEYS)
             if (source / 'dlls/wineobelisk.drv/finewine-file.h').is_file():
                 expected.update(MENUS['FILE_MESSAGES'])
+            if (source / 'dlls/wineobelisk.drv/finewine-picker.h').is_file():
+                expected.update(MENUS['PICKER_MESSAGES'])
             self.assertEqual(set(table), expected)
             for key, text in table.items():
                 self.assertTrue(text.strip())

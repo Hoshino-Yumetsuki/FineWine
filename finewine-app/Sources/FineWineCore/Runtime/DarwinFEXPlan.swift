@@ -17,6 +17,8 @@ extension RunnerHello {
         case nativeFont = "fex.native-font.v1"
         case nativeAlerts = "fex.native-alerts.v1"
         case nativeFiles = "fex.native-files.v1"
+        case nativeColor = "fex.native-color.v1"
+        case nativeDockProgress = "fex.native-dock-progress.v1"
     }
 
     /// Per-prefix controls require a matching settings adapter and its backend.

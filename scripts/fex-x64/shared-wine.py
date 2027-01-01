@@ -29,11 +29,14 @@ MENU = runpy.run_path(str(HERE / 'native-menu-series.py'))
 PROGRESS = runpy.run_path(str(HERE / 'native-progress-series.py'))
 FONT = runpy.run_path(str(HERE / 'native-font-series.py'))
 PANELS = runpy.run_path(str(HERE / 'native-file-series.py'))
+DOCK = runpy.run_path(str(HERE / 'native-dock-series.py'))
+PICKER = runpy.run_path(str(HERE / 'native-picker-series.py'))
 ALERT = runpy.run_path(str(HERE / 'native-alert-series.py'))
 HEAP = runpy.run_path(str(HERE / 'heap-series.py'))
 ADAPTERS = {'driver-series.py': WDM, 'native-menu-series.py': MENU, 'native-progress-series.py': PROGRESS,
             'native-font-series.py': FONT, 'heap-series.py': HEAP,
-            'native-alert-series.py': ALERT, 'native-file-series.py': PANELS}
+            'native-alert-series.py': ALERT, 'native-file-series.py': PANELS,
+            'native-picker-series.py': PICKER, 'native-dock-series.py': DOCK}
 git = PREP['git']
 
 # This is a selection, not an application order. The native build owns the
@@ -49,6 +52,8 @@ PORTABLE = {
     'diagnostics': '0093 0251 0275 0276',
     'native files': ' '.join(PANELS['SERIES']),
     'native alerts': ' '.join(ALERT['SERIES']),
+    'native dock': ' '.join(DOCK['SERIES']),
+    'native color': ' '.join(PICKER['SERIES']),
     'native menus': ' '.join(MENU['SERIES']),
     'native progress': ' '.join(PROGRESS['SERIES']),
     'native fonts': ' '.join(FONT['SERIES']),
@@ -58,7 +63,7 @@ PORTABLE = {
 # the CPU-count cap. Omit the Mach-only Unix parts of 0161 and 0174.
 # Share 0192's validated source-alpha and position-only flags, not the
 # winemac Objective-C implementation. The FEX presenter consumes them in WSD.
-FILES = {**MENU['FILES'], **PROGRESS['FILES'], **FONT['FILES'],
+FILES = {**MENU['FILES'], **PROGRESS['FILES'], **FONT['FILES'], **PICKER['FILES'], **DOCK['FILES'],
          **PANELS['FILES'], **ALERT['FILES'], **HEAP['FILES'], '0161': 'dlls/ntdll/sync.c', '0174': 'dlls/ntdll/sync.c',
          '0184': 'dlls/win32u/window.c',
          '0192': ('dlls/win32u/window.c', 'include/wine/gdi_driver.h')}

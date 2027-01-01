@@ -33,6 +33,9 @@ FILE_MESSAGES = {
 }
 
 
+PICKER_MESSAGES = {'FW_PICKER_OK': 'OK', 'FW_PICKER_CANCEL': 'Cancel'}
+
+
 def localization(stem):
     # Wine uses POSIX names; use script-level Chinese resources so that e.g.
     # Hong Kong and Singapore aren't restricted to a particular territory.
@@ -107,6 +110,8 @@ def generate(source, output):
     original = menu_source(source / 'dlls/winemac.drv/winemac.rc')
     if (source / 'dlls/wineobelisk.drv/finewine-file.h').is_file():
         original.update(FILE_MESSAGES)
+    if (source / 'dlls/wineobelisk.drv/finewine-picker.h').is_file():
+        original.update(PICKER_MESSAGES)
     catalogs = sorted((source / 'po').glob('*.po'))
     if not catalogs:
         raise ValueError(f'{source}: no Wine PO catalogs')

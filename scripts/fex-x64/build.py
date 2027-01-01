@@ -67,9 +67,20 @@ def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=Fal
         wine = output / runner['WINE_LIB']
         if wine.is_dir():
             images = sorted({path for group in runner['NATIVE_UI'].values() for path in group})
+            modules = {path: (wine / path).read_bytes() for path in images}
             config['presentation']['nativeUI'] = {
-                path: hashlib.sha256((wine / path).read_bytes()).hexdigest() for path in images
+                path: hashlib.sha256(image).hexdigest() for path, image in modules.items()
             }
+            # Both sides of each extension and its actual PE caller must be
+            # present. Older releases already shipped comdlg32 / wineobelisk.
+            extensions = []
+            host = signed_display.read_bytes()
+            for feature, (name, client) in runner['NATIVE_MARKERS'].items():
+                parts = (('WSD', host), ('Unix', modules['x86_64-unix/wineobelisk.so']), ('PE', modules[client]))
+                if all(f'FineWine.{name}.{kind}.v1\0'.encode() in image for kind, image in parts):
+                    extensions.append(feature)
+            if extensions:
+                config['presentation']['nativeExtensions'] = extensions
         if settings:
             paths = set(runner['SETTINGS_COMMON']).union(runner['INSTALLER_CONSUMERS'])
             for feature, consumers in runner['SETTINGS_CONSUMERS'].items():

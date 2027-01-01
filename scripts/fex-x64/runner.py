@@ -704,6 +704,9 @@ def launch(command, args, prefix, state, waiters, config, previous, context, exi
 # fixed here, never read from a manifest supplied by a prefix or application.
 WINE_LIB = 'opt/wine-devel/lib/wine/'
 NATIVE_UI = {
+    'fex.native-dock-progress.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv',
+                                    'x86_64-windows/explorerframe.dll'),
+    'fex.native-color.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv', 'x86_64-windows/comdlg32.dll'),
     'fex.native-files.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv',
                             'x86_64-windows/comdlg32.dll', 'x86_64-windows/shell32.dll'),
     'fex.native-alerts.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv', 'x86_64-windows/user32.dll'),
@@ -712,6 +715,14 @@ NATIVE_UI = {
                             'x86_64-windows/user32.dll', 'x86_64-windows/comctl32_v6.dll'),
     'fex.native-progress.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv',
                                'x86_64-windows/wineboot.exe', 'x86_64-windows/browseui.dll'),
+}
+
+
+# New extensions reuse existing UI modules. Do not infer their presence from
+# a verified file panel or another contract with the same set of filenames.
+NATIVE_MARKERS = {
+    'fex.native-dock-progress.v1': ('Dock', 'x86_64-windows/explorerframe.dll'),
+    'fex.native-color.v1': ('Color', 'x86_64-windows/comdlg32.dll'),
 }
 
 
@@ -798,7 +809,10 @@ def presentation_features(record):
             features.append('fex.dxmt-recipes.v1')
     ui = record.get('nativeUI')
     if isinstance(ui, dict):
+        extensions = record.get('nativeExtensions')
         for feature, images in NATIVE_UI.items():
+            if feature in NATIVE_MARKERS and (not isinstance(extensions, list) or feature not in extensions):
+                continue
             # Wine loads guest images as data, including 0644 PE files.
             if all(component_matches(WINE_LIB + path, ui.get(path), executable=False) for path in images):
                 features.append(feature)
