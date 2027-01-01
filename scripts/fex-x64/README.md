@@ -187,9 +187,23 @@ for a prefix will provision the framework at its next Wine setup/update.
    **Add**, then launch the saved entry. This records a guest path; it neither
    copies the files nor checks that the executable exists. An existing entry
    for the same path is not overwritten.
-4. Use **Run File** for a standalone AMD64 `.exe` on the Mac. Only that file
-   is staged, not its siblings. For software with sidecar files, use the
-   installed program's path in step 3 instead.
+4. **Run File** stages one standalone AMD64 `.exe`, or a local `.msi` when
+   the selected runner advertises `fex.msi.v1`. MSI accepts no additional
+   commands or properties, only optional `/qn` or `/quiet`. No sibling files
+   are staged. External CABs or an EXE that needs a directory of sidecars
+   must not be assumed to work. Use the installed path in step 3 instead.
+5. Finder respects the open-file policy. An existing owner is never replaced
+   by a new prefix if it is busy or unavailable. Automatic creation prefers
+   a compatible Wine runtime; **Ask** can target a verified x64 prefix.
+   Choosing an icon imports a private copy; it does not bind its folder.
+
+**Run Command** can write an invocation-specific host log for an installed
+C: executable or one local AMD64 EXE on a runner with `fex.launch-policy.v1`.
+Extra channels append to the effective `WINEDEBUG` for that run only. A custom
+log does not expose its directory to Wine. Existing targets must be ordinary,
+owned `.log` or `.txt` files, not links, executables or runner state. Launch
+results remain in the managed logs directory. Switching prefixes clears the
+selection. MSI, app-key probes and general shell associations are not covered.
 
 For a **custom test home**, launch the app executable with `FINEWINE_HOME`
 set to a private absolute directory. The app stores metadata under
@@ -364,8 +378,12 @@ and guest images. Rebuild both sides, not just the Swift app or `wsd`.
   the display host cannot confirm presentation.
   A missing capability, timeout or disconnect must not count as success.
   A normal graphical launch does **not** turn off wineboot's wait window.
-- The first Wine initialization of a new FEX prefix seeds FineWine's Mac
-  colors. Later font/DPI repairs never overwrite that palette.
+- `fex.appearance.v1` controls the Windows system palette, not whether
+  AppKit windows exist. FineWineCore uses the same Mac colors and theme as
+  the ARM build. It imports changes at launch, including returning managed
+  colors to Wine when disabled. A legacy untracked palette is not claimed
+  until the user launches with the setting off, then on. Font and DPI
+  repairs alone do not reapply a previously managed palette.
   The 0137 projection selects the system font for Wine's own templates and
   builtins, not the game's private dialogs. `SFNS.ttf` is optional, read
   from the system binding, and never distributed in the bundle.
@@ -373,9 +391,20 @@ and guest images. Rebuild both sides, not just the Swift app or `wsd`.
   view or inactive Space cannot own it. Relative capture additionally needs
   a real clip or fullscreen request; hiding alone is not confinement.
 
-These are individual bridges. Other dialog families (including native file
-panels, alerts and Mono/Gecko prompts), arbitrary third-party controls and
-full IME support are not implied by the three features.
+- `fex.native-alerts.v1` and `fex.native-files.v1` use shared Wine 0103
+  and 0056 for supported messages and file requests. The AppKit file panel
+  is confined to the active C: drive and any explicitly shared Downloads.
+  It cannot authorize new host folders. Text and filters come from the
+  application and Wine's translated resources, not title matching.
+- `fex.native-color.v1` covers ordinary RGB selection, not every Win32 flag.
+  Hook/template requests and custom palettes stay with Wine. A displayed
+  panel that closes or loses its owner is cancelled, never auto-confirmed.
+- `fex.native-dock-progress.v1` carries per-window `ITaskbarList3` progress.
+  It is not a claim of tray notifications or arbitrary icon overlays.
+
+These are independent, built-in bridges, not troubleshooting switches. They
+are not proof of native font pickers, Mono/Gecko prompts, arbitrary custom
+controls or full IME support.
 
 ### Renderer activity and performance
 
@@ -395,6 +424,14 @@ Linked shaders take the original path. This is **not** an MTLBinaryArchive.
 Cold creation of a single pipeline can cost more; measure repeated batches
 separately. The compilation toggle controls Metal concurrency, not a game's
 configuration files.
+
+`fex.dxmt-recipes.v1` and `fex.pipeline-archive.v1` together support local
+background preparation. Both the global background preference and the
+prefix's archive must be enabled. The native renderer can capture eligible
+compute/render descriptors and their binary libraries into the private UUID
+state. The idle worker checks the driver, OS, GPU and prefix ownership, then
+verifies Metal archive-only lookups before publishing. These are not portable
+MSL lists. Enabling iCloud sharing alone does not record or upload them.
 
 WSD can use one otherwise idle display tick to encode a late D3D frame. It
 still waits for GPU reads to finish before releasing the buffer. Neptune
@@ -490,6 +527,11 @@ for test in tests/test-fex-x64-*.py tests/runtime/fex-x64-cross-test.py; do
         python3 -IB "$test" || exit 1
 done
 python3 -IB tests/runtime/fex-x64-webview-flags.py "$RT" --work "$(mktemp -d)/flags"
+python3 -IB tests/runtime/fex-x64-settings.py "$RT" --work "$(mktemp -d)/settings"
+python3 -IB tests/runtime/fex-x64-msi.py "$RT" --work "$(mktemp -d)/msi"
+python3 -IB tests/runtime/fex-x64-dock.py "$RT" --work "$(mktemp -d)/dock"
+# Local Metal, after building the FineWineCore debug objects:
+python3 -IB tests/runtime/fex-x64-shader-prep.py "$RT" --work "$(mktemp -d)/prep"
 ```
 
 `FINEWINE_RUNNER_PLAN` enables the native locale-policy cases, including a
@@ -533,6 +575,12 @@ progress, not pixels. Check `ProcessFailed`, `renderer_AV`, renderer exits
 and `BrowserProcessExited` separately. A missing or abnormal browser exit
 fails the final summary even when all pages progressed normally. A browser
 `0x80000003` after `Close` is not a renderer `0xc0000005` during navigation.
+
+For an existing complete capture, run
+`python3 -IB tests/runtime/fex-x64-webview-lifecycle.py LOG --result RESULT.json`.
+Exit 0 means a passing observed lifecycle, 1 a failure, 2 incomplete evidence
+and 3 recovered presentation. A launcher without WebView process callbacks
+can establish presentation only, not normal browser process exit.
 
 #### Windows locale
 

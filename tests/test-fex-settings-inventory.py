@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Audit the current worktree (default) or --baseline against the two settings inventories."""
+"""Read-only source audit: merged current inventory, pinned pre-integration ref or frozen baseline."""
 import argparse
 import ast
 from collections import Counter, defaultdict
@@ -14,10 +14,15 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCUMENT = ROOT / 'docs/fex-settings-parity.md'
+SIDECARS = ROOT / 'docs/fex-settings-sidecars.md'
 SWIFT = 'finewine-app/Sources'
 RUNNER = 'scripts/fex-x64'
-HELPERS = ('runner.py', 'run-fex', 'wine-session.sh', 'shared-wine.py', 'graphics.py', 'heap-series.py',
-           'display-identity.py', 'native-alert-series.py', 'build-host.sh', 'build.py')
+SCRIPTS = ('runner.py', 'run-fex', 'wine-session.sh', 'shared-wine.py', 'graphics.py', 'heap-series.py',
+           'display-identity.py', 'native-alert-series.py', 'native-file-series.py', 'msi.py', 'build-host.sh',
+           'build.py', 'stage-files.sh', 'wine12-display.py', 'obelisk-file.h', 'build-dxmt-native.py', 'shader-recipes.py')
+EXTRA_SOURCES = ('runtime-extras/mac-host/FineWineFiles.h', 'patches/fex-darwin/host/0026-native-files.patch',
+                 'patches/dxmt/0022-winemetal-per-prefix-mtl-binary-archive.patch')
+HELPERS = {Path(path).name for path in (*SCRIPTS, *EXTRA_SOURCES)}
 STATES = {'supported', 'builtin', 'unrelated', 'missing'}
 # Scope -> (source, type). Include backing metadata and nested records, not only controls.
 MODELS = {
@@ -58,10 +63,11 @@ def git(*args, data=None):
 
 def sources(rev):
     """No checkout, generated runtime, prefix, app preferences, SDK or network required."""
-    helpers = [f'{RUNNER}/{name}' for name in HELPERS]
+    helpers = [f'{RUNNER}/{name}' for name in SCRIPTS] + list(EXTRA_SOURCES)
     if rev == 'worktree':
         paths = [p for p in (ROOT / SWIFT).rglob('*.swift') if not p.is_symlink()]
-        items = [(p, p.read_text(encoding='utf-8')) for p in paths + [ROOT / f for f in helpers if (ROOT / f).is_file()]]
+        paths.extend(ROOT / f for f in helpers if not (ROOT / f).is_symlink() and (ROOT / f).is_file())
+        items = [(p, p.read_text(encoding='utf-8')) for p in paths]
     else:
         oid = rev
         tree = git('ls-tree', '-r', '--name-only', oid, '--', SWIFT, *helpers).decode().splitlines()
@@ -169,37 +175,48 @@ class Inventory(unittest.TestCase):
         if cls.rev != 'worktree':
             cls.rev = git('rev-parse', '--verify', '--end-of-options', cls.rev + '^{commit}').decode().strip()
         cls.candidate = cls.rev != baseline
+        # Only the exact integration parent uses its own published matrix. Do not infer
+        # a historical audit from missing files in a broken worktree or a later commit.
+        parent = re.search(r'(?m)^Integration base: `([0-9a-f]{40})`', current)[1]
+        cls.integrated = cls.candidate and cls.rev != parent
+        if cls.rev == parent:
+            current = git('cat-file', 'blob', f'{parent}:docs/fex-settings-parity.md').decode().split(HISTORY, 1)[0]
+        review = 'current' if cls.integrated else ('pre-integration' if cls.candidate else 'historical baseline')
         cls.code = sources(cls.rev)
         cls.inventory = defaultdict(dict)
         cls.choices = {}
         cls.read_inventory(base)
         cls.published = current.partition(CURRENT)[2].partition(END_CURRENT)[0].strip()
         if cls.candidate:
-            cls.read_inventory(current.split('## Current evidence updates', 1)[1], overlay=True)
+            current_rows = set()
+            cls.read_inventory(current.split('## Current evidence updates', 1)[1], current_rows)
+            if cls.integrated:
+                cls.read_inventory(SIDECARS.read_text(encoding='utf-8'), current_rows, SIDECARS)
         if REPORT == 'summary':
             print(current_table(cls.inventory))
         elif REPORT == 'json':
             print(json.dumps({
-                'source': cls.rev, 'baseline': baseline, 'choices': cls.choices,
+                'source': cls.rev, 'review': review, 'baseline': baseline, 'choices': cls.choices,
                 'entries': [{'scope': scope, 'key': key, 'state': row[0], 'arm': row[1],
                              'fex': row[2], 'acceptance': row[3]}
                             for scope, items in sorted(cls.inventory.items()) for key, row in sorted(items.items())]
             }, ensure_ascii=False, indent=2))
         else:
-            print('Inventory source:', cls.rev, '(current)' if cls.candidate else '(historical baseline)')
+            print('Inventory source:', cls.rev, f'({review})')
             for scope, items in sorted(cls.inventory.items()):
                 print(f'{scope}: {len(items)}', dict(sorted(Counter(row[0] for row in items.values()).items())))
 
     def test_published_current_inventory(self):
         if self.candidate:
             self.assertEqual(self.published, current_table(self.inventory),
-                             'Review changes, then refresh the current table with --summary')
+                             'Review both evidence files, then regenerate the merged table with --summary')
         else:
             self.assertNotIn('keepFEXDownloadsInPrefix', self.inventory['prefix'])
 
     @classmethod
-    def read_inventory(cls, doc, overlay=False):
-        seen = set()
+    def read_inventory(cls, doc, current_rows=None, source=DOCUMENT):
+        # A key may override its historical row once, not once per current document.
+        seen = set() if current_rows is None else current_rows
         for number, cells in rows(doc):
             if len(cells) == 2:
                 name, values = cells
@@ -208,14 +225,18 @@ class Inventory(unittest.TestCase):
                 cls.choices[name] = tokens(values)
                 continue
             if len(cells) != 6:
-                raise ValueError(f'{DOCUMENT.name}:{number}: expected six columns')
-            scope, names, arm, state, fex, check = cells
+                raise ValueError(f'{source.name}:{number}: expected six columns')
+            scope, names, arm_cell, state, fex, check_cell = cells
             for name in tokens(names):
+                # Each member of a grouped row inherits its own ARM witness and acceptance.
+                arm, check = arm_cell, check_cell
                 if (scope, name) in seen:
-                    raise ValueError(f'{DOCUMENT.name}:{number}: duplicate {scope}.{name}')
+                    raise ValueError(f'{source.name}:{number}: duplicate {scope}.{name}')
                 seen.add((scope, name))
-                if overlay and arm == 'same':
-                    _, arm, _, previous_check = cls.inventory[scope][name]
+                if current_rows is not None and 'same' in (arm, check):
+                    _, previous_arm, _, previous_check = cls.inventory[scope][name]
+                    if arm == 'same':
+                        arm = previous_arm
                     if check == 'same':
                         check = previous_check
                 cls.inventory[scope][name] = (state, arm, fex, check)
@@ -274,6 +295,12 @@ class Inventory(unittest.TestCase):
                             self.assertTrue(1 <= int(line) <= len(self.code[file].splitlines()), evidence)
                     if state == 'unrelated':
                         self.assertIn('only', fex.lower(), 'Explain why this is outside the target')
+
+    def test_grouped_evidence_preserves_individual_checks(self):
+        for keys in (('windowsVersion', 'windowsBuild', 'virtualDesktop', 'dllOverrides'),
+                     ('leftOptionIsAlt', 'rightOptionIsAlt', 'rawMouse')):
+            for column in (1, 3):  # ARM witness, acceptance
+                self.assertEqual(len({self.inventory['prefix'][key][column] for key in keys}), len(keys), keys)
 
     def test_plan_and_negotiation(self):
         # Require every actual plan field and display capability to appear *in the FEX evidence*.
@@ -356,7 +383,7 @@ class Inventory(unittest.TestCase):
             self.assertNotIn('FEXDiscordIdentity', self.code['AppModel'])
             return
         # Source witnesses, never run user code, examine real state, or infer a system effect.
-        witnesses = {
+        self.witnesses({
             'DarwinFEXPlan': ['ntSync = settings.syncMode != .standard', 'gameMode = settings.gameMode'],
             'run-fex': ["options.get('ntSync') is False", "env['LKD_NTSYNC'] = '0'",
                         "variables['FINEWINE_UNREAL_ENGINE_VIDEOS'] = '1'"],
@@ -367,11 +394,197 @@ class Inventory(unittest.TestCase):
             'AppModel': ['FEXDiscordIdentity.executableNames(in: prefix.metadata, running: running)',
                          'fexNames ?? service.value.runningExecutableNames', 'fexNames ?? plannedExe'],
             'FEXDiscordIdentity': ['FEXProgramDraft.supports', 'matches.count == 1', '!program.isCommand'],
-        }
-        for source, needles in witnesses.items():
-            for needle in needles:
-                with self.subTest(file=source, witness=needle):
-                    self.assertTrue(needle in self.code[source], f'Review {source}: {needle}')
+        })
+
+    def witnesses(self, checks):
+        for file, markers in checks.items():
+            for marker in markers:
+                with self.subTest(file=file, witness=marker):
+                    self.assertTrue(marker in self.code.get(file, ''), f'Review {file}: {marker}')
+
+    def test_finder_route_has_both_an_entrypoint_and_a_destination(self):
+        state = self.inventory['app']['OpenedFilePolicy'][0]
+        if not self.integrated:
+            self.assertEqual(state, 'missing')
+            self.assertIn('usableWineRuntimes.first', self.code['AppModel'])
+            return
+        self.assertEqual(state, 'supported')
+        self.witnesses({
+            'MainWindow': ['model.openedFilePolicy = $0'],
+            'FineWineApp': ['await AppModel.shared.open(executable: url)'],
+            'OpenedFilePresenter': ['switch route', 'ask(choices,', 'model.canOpenFile(in: current)', 'current.metadata.runnerTarget',
+                                    'model.runInstaller(file, in: current)', 'support.accepts(file)'],
+            'AppModel': ['let policy = openedFilePolicy', 'policy.route(for: url', 'OpenedFilePresenter.choose(route',
+                         'runInstaller(url, in: prefix)', 'makePrefix(name: name, runtime: runtime, runnerTarget: target)',
+                         'current.metadata.runnerTarget == target', 'runInstaller(url, in: current)'],
+            'OpenedFile': ['guard let destination = existing(owner) else { return .unavailable }',
+                           'guard !excluded.contains(prefix.id)', 'listed?.contains(prefix.id)',
+                           'targets.count == 1', 'targets[0].isAvailable', 'client.check(prefix:',
+                           'guard self == .ask', 'if self == .autoCreate'],
+        })
+        route = self.code['OpenedFile'].split('func route(for url:', 1)[1].split('\n    }', 1)[0]
+        self.assertLess(route.index('WindowsExecutable.owningPrefix'), route.index('for runtime in runtimes'))
+        self.assertLess(route.index('runnerTarget: nil'), route.index('runnerTarget: RuntimeStore.fexTarget'))
+
+    def test_builtin_file_panels_and_separate_installer_receipt(self):
+        if not self.integrated:
+            self.assertEqual(self.inventory['prefix']['macFileDialogs'][0], 'missing')
+            self.assertEqual(self.inventory['action']['installer'][0], 'missing')
+            return
+        panels = self.inventory['prefix']['macFileDialogs']
+        installer = self.inventory['action']['installer']
+        self.assertEqual(panels[0], 'builtin')
+        self.assertIn('fex.native-files.v1', panels[2])
+        self.assertNotIn('settings.macFileDialogs', self.code['DarwinFEXPlan'])
+        self.assertEqual(installer[0], 'supported')
+        self.assertIn('fex.msi.v1', installer[2])
+        # MSI is a run-file capability, not an FEXSettingsFeature or a profile preference.
+        runner = ast.parse(self.code['runner.py'])
+        assignments = {node.targets[0].id: node.value for node in runner.body if isinstance(node, ast.Assign)
+                       and isinstance(node.targets[0], ast.Name)}
+        native = ast.literal_eval(assignments['NATIVE_UI'])
+        self.assertEqual({Path(part).name for part in native['fex.native-files.v1']},
+                         {'wineobelisk.so', 'wineobelisk.drv', 'comdlg32.dll', 'shell32.dll'})
+        consumers = {Path(node.value).name for node in ast.walk(assignments['INSTALLER_CONSUMERS'])
+                     if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+        self.assertEqual(consumers, {'msi.py', 'msiexec.exe', 'msi.dll'})
+        self.witnesses({
+            'build-host.sh': ['stage-files.sh'], 'shared-wine.py': ['native-file-series.py'],
+            'stage-files.sh': ['FineWineFiles.h'], 'wine12-display.py': ['0021-native-files.patch'],
+            '0026-native-files.patch': ['FW_WSD_FILE_BEGIN', 'FW_WSD_FILE_END'],
+            'FineWineFiles.h': ['FW_WSD_FILE_EVENT', 'FW_FILE_CANCELLED', 'mounts.shared'],
+            'obelisk-file.h': ['wsd_send( FW_WSD_FILE_BEGIN', 'FW_FILE_CHOSEN'],
+            'native-file-series.py': ['FW_WSD_FILE_BEGIN', 'FW_WSD_FILE_END'],
+            'build.py': ["runner['INSTALLER_CONSUMERS']", "runner['NATIVE_UI']", "'msi.py'"],
+            'run-fex': ["installer['verify_msi'](package)", "installer['msi_arguments'](flags)"],
+            'PrefixService': ['return try launchOnRunner(executable: executable'],
+            'runner.py': ["features.append('fex.msi.v1')", "'fex.msi.v1' not in display_features()",
+                          "parser['verify_msi'](dest)", 'for p in INSTALLER_CONSUMERS'],
+            'OpenedFile': ['.fex(msi: hello.has("fex.msi.v1"))', 'input.kind != .msi || msi', 'input.canStageOnFEX'],
+            'PrefixService+Runner': ['runnerHello?.has("fex.msi.v1")', 'ext == "msi" ? nil', 'environment.isEmpty'],
+            'msi.py': ["[MSIEXEC, '/i', PACKAGE]", "('/qn', '/quiet')", 'check_tables(storage)'],
+        })
+
+    def test_partial_palette_is_not_live_control_parity(self):
+        if not self.integrated:
+            self.assertIn('initialColors', fields(self.code['DarwinFEXPlan'], 'DarwinFEXPlan'))
+            return
+        self.assertEqual(self.inventory['prefix']['macAppearance'][0], 'missing')
+        self.assertEqual(self.inventory['prefix']['liveMacControls'][0], 'missing')
+        self.assertNotIn('initialColors', fields(self.code['DarwinFEXPlan'], 'DarwinFEXPlan'))
+        self.witnesses({
+            'RunnerViews': ['settingsFeatures.contains(.appearance)'],
+            'FEXProfileApplication': [r'features.contains(.appearance) { take(\.macAppearance)'],
+            'ConfigurationTab': ['runner.showsMacAppearance', '$draft.macAppearance'],
+            'DarwinFEXRegistry': ['enabled: settings.macAppearance', 'return .preserved', 'MacStyle.removalEdits()'],
+            'run-fex': ["wine_registry['state']", "options.get('wineRegistry')"],
+            'wine-session.sh': ['wine regedit.exe /S', 'registry-owner'],
+        })
+
+    def test_legacy_arm_scope_and_diagnostic_boundaries(self):
+        if not self.integrated:
+            return
+        self.assertEqual(self.inventory['prefix']['aceKernelCallbacks'][0], 'unrelated')
+        self.assertNotIn('aceKernelCallbacks', self.code['DarwinFEXPlan'])
+        self.assertEqual(self.inventory['prefix']['debugLogging'][0], 'missing')
+        self.assertEqual(self.inventory['app']['LaunchLogLimitMiB'][0], 'supported')
+        self.assertEqual(self.inventory['app']['LaunchLogsUnlimited'][0], 'supported')
+        self.assertEqual(self.inventory['prefix']['debugChannels'][0], 'supported')
+        self.witnesses({
+            'ConfigurationTab': ['$draft.debugChannels', '$draft.debugLogging', 'if runner.showsWineSettings { HangSnapshotCard'],
+            'LaunchLogLimit': ['LogCollector.isLaunchLogName', 'defaultMiB = 100'],
+            'AppModel': ['limit.apply(to: logs)'],
+            'DarwinFEXGraphics': ['settings.metalPipelineArchive && settings.debugLogging'],
+            'Runner': ['O_APPEND', 'runtimeID == RuntimeStore.fexRunnerID ? DarwinFEXLaunchLog.header('],
+            'run-fex': ["'WINEDEBUG': options['debugChannels']"],
+            'PrefixService+Runner': ['DarwinFEXLaunchLog(prefix:', 'audit?.record(line)', 'audit?.finish(outcome)', 'DarwinFEXCommand.environment(for:', 'commandOutput: output'],
+            'DarwinFEXLaunchLog': ['FEXProgramDraft.supports(', 'limit()?.bytes', 'outcome.result?.status == "exited"',
+                                   'outcome=unconfirmed', 'Self.shorten(', 'PrefixService.debugLogFoldersKept'],
+            'RunCommandSheet': ['target.commandLog(for:', 'runner.allowsCommandLog(', 'CommandLog(file: logFile ?? defaultFile()'],
+            'DarwinFEXCommand': ['log.wineDebugChannels(appendingTo: base)', 'DarwinFEXPlan(settings:', 'name: "WINEDEBUG"'],
+        })
+        for key in ('file', 'extraChannels'):
+            self.assertEqual(self.inventory['command'][key][0], 'supported')
+        self.assertIn('DarwinFEXLaunchLog.openCommandOutput(', self.code['Runner'])
+        drained = self.code['Runner'].split('group.notify(queue: .global())', 1)[1]
+        self.assertLess(drained.index('handle.close()'), drained.index('onExit(outcome)'))
+
+    def test_icon_metadata_has_a_dedicated_reader_and_editor(self):
+        if not self.integrated:
+            self.assertEqual(self.inventory['program']['iconPath'][0], 'missing')
+            return
+        self.assertEqual(self.inventory['program']['iconPath'][0], 'supported')
+        read = self.code['PrefixService'].split('func iconData(for program:', 1)[1].split('\n    }', 1)[0]
+        self.assertLess(read.index('return DarwinFEXProgramIcon.data('), read.index('WindowsPath.macURL('))
+        self.assertNotIn('WindowsPath.macURL(', self.code['DarwinFEXProgramIcon'])
+        self.witnesses({
+            'PrefixDetailView': ['DarwinFEXProgramIcon.importIcon(', 'program.iconPath = token', 'program.iconPath = nil',
+                                 'program.runnerKey == nil', '!program.isCommand', 'FEXProgramDraft.supports(',
+                                 'model.update(program, in: prefix)', 'PrefixService.iconData(for: program, in: prefix)'],
+            'AppModel': ['updated.metadata.programs[index] = program', 'try service.prefixes.save(updated)'],
+            'PrefixService': ['Self.iconData(for: program, in: prefix)'],
+            'DarwinFEXProgramIcon': ['return token + name', 'Self.isToken(path)', 'state.read("runner.owner"',
+                                     'return ICNS.data(fromICO:', 'Self.guestPicture(program.windowsPath'],
+        })
+
+    def test_background_dxmt_requires_capture_replay_and_actual_archive_consumer(self):
+        row = self.inventory['app']['PrepareShadersInBackground']
+        if not self.integrated:
+            self.assertEqual(row[0], 'missing')
+            self.assertNotIn('fex.dxmt-recipes.v1', self.code['runner.py'])
+            return
+        self.assertEqual(row[0], 'supported')
+        self.assertIn('fex.dxmt-recipes.v1', row[2])
+        self.assertIn('FINEWINE_FEX_PREPARE_SHADERS', row[2])
+        # A built recorder, an opt-in, an archive, or a scheduler by itself is not sufficient.
+        self.witnesses({
+            'ShaderPreparationCard': ['@AppStorage(ShaderPreparation.prepareKey)'],
+            'ShaderPreparation': ['defaults.bool(forKey: prepareKey)'],
+            'Runner': ['ShaderPreparation.prepares', 'DarwinFEXShaderPreparation.supports(hello)',
+                       'env[DarwinFEXGraphics.prepareVariable] = "1"'],
+            'DarwinFEXGraphics': ['"FINEWINE_FEX_PREPARE_SHADERS"'],
+            'build-dxmt-native.py': ["runpy.run_path(str(RECIPE_ADAPTER))['apply'](src)"],
+            'build.py': ["['dxmtRecipes'] = True", 'FW_DXMT_RECIPES_DIR', '.dxmtrecipe'],
+            'runner.py': ["record.get('dxmtRecipes') is True", "'fex.pipeline-archive.v1' in features",
+                          "features.append('fex.dxmt-recipes.v1')", "config.pop('recordDXMT', None)",
+                          "os.getenv('FINEWINE_FEX_PREPARE_SHADERS') == '1'", "config['recordDXMT'] = True",
+                          "'pipelineArchiveMiB' in dxmt", 'claim(prefix, state) as lock, shader_session(state, config)'],
+            'run-fex': ["graphics_env.update(", "['renderer_environment']("],
+            'graphics.py': ["options.get('recordDXMT') is True", "safe_directory(state / 'dxmt-recipes')",
+                            "env['FW_DXMT_RECIPES_DIR'] = str(recipes)"],
+            'shader-recipes.py': ['getenv("FW_DXMT_RECIPES_DIR")', 'fw_dxmt_save(blob, @".metallib")',
+                                  'fw_dxmt_save(data, @".dxmtrecipe")', 'fw_dxmt_capture_compute(', 'fw_dxmt_capture_render('],
+            'AppModel': ['ShaderPreparationScheduler.shared.start()'],
+            'ShaderPreparationScheduler': ['ShaderPreparation.prepares && onPower', 'idleSeconds >= idleNeeded',
+                                           'DarwinFEXShaderPreparation.pending(', '"--prepare-shaders", "--dxmt-local-v1"',
+                                           'writer.write(contentsOf: data)', 'job.terminate()'],
+            'App.main': ['PrepareShadersCommand.run('],
+            'PrepareShadersCommand': ['"--dxmt-local-v1"', 'decode(DarwinFEXShaderPreparation.self', 'request.run {'],
+            'DarwinFEXShaderPreparation': ['"fex.dxmt-recipes.v1"', 'hello.has(feature)', 'hello.has("fex.pipeline-archive.v1")',
+                                           's.fits(st.st_size)', 'RENAME_EXCL', 'current.markPrepared()', 'local.prepare('],
+            'DXMTShaderRecipes': ['addComputePipelineFunctions(', 'addRenderPipelineFunctions(', 'output.serialize(',
+                                  'replay([reloaded] + lookup, verify: true)', 'try publish(path)'],
+            '0022-winemetal-per-prefix-mtl-binary-archive.patch': ['hasSuffix:@".mtlarchive"',
+                                                                   'descriptor.binaryArchives = fw_dxmt_archive.lookup_archives'],
+        })
+
+    def test_local_shader_work_is_not_icloud_sharing_or_shared_cache_deletion(self):
+        for key in ('SyncShaderListsWithICloud', 'ShaderListOffersShown', 'ShaderCacheLimitsPerPrefix'):
+            self.assertEqual(self.inventory['app'][key][0], 'missing')
+        if not self.integrated:
+            return
+        self.assertEqual(self.inventory['action']['clearCache'][0], 'supported')
+        self.witnesses({
+            'ShaderRecipePolicy': ['!runtime.isRunner', '!prefix.metadata.looksLikeRunnerPrefix'],
+            'ShaderPreparationScheduler': ['ShaderPreparation.kosmicKrispRecipeDriver(', 'guard !eligible.isEmpty',
+                                           'let driver = driverBuild(for: prefix)'],
+            'ConfigurationTab': ['DarwinFEXShaderCaches.clear(for: prefix)'],
+            'DarwinFEXShaderCaches': ['"dxmt-cache", "dxmt-pipelines", "dxmt-recipes"', 'LOCK_EX', 'Self.verifyOwner('],
+        })
+        launch = self.code['Runner'].split('func startEnvironment(', 1)[1].split('\n    }', 1)[0]
+        self.assertNotIn('ShaderPreparation.syncs', launch)
+        self.assertNotIn('ShaderPreparation.records', launch)
+        self.assertNotIn('ShaderListSync', self.code['DarwinFEXShaderPreparation'])
 
     def test_tools_agree_with_the_actual_dispatch_table(self):
         aliases = dict(re.findall(r'case \.(\w+): return "(\w+)"', self.code['PrefixService+Runner']))
@@ -401,7 +614,7 @@ if __name__ == '__main__':
     source.add_argument('--worktree', dest='revision', action='store_const', const='worktree')
     source.add_argument('--baseline', dest='revision', action='store_const', const='baseline',
                         help='compare the original inventory with its pinned commit')
-    source.add_argument('--ref', dest='revision', help='audit a local Git revision (other refs use the current matrix)')
+    source.add_argument('--ref', dest='revision', help='audit a local Git revision (pinned historical refs use their own matrices)')
     output = parser.add_mutually_exclusive_group()
     output.add_argument('--summary', dest='report', action='store_const', const='summary', help='print the Markdown table')
     output.add_argument('--json', dest='report', action='store_const', const='json', help='print the expanded audit to stdout')
