@@ -85,6 +85,14 @@ int wmain(int argc, WCHAR **argv)
     SYSTEM_INFO system;
     WCHAR value[128];
     BOOL custom, shared;
+    if (argc == 2 && !wcscmp(argv[1], L"topology"))
+    {
+        GetSystemInfo(&system);
+        REQUIRE(system.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64);
+        REQUIRE(system.dwNumberOfProcessors && GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) == system.dwNumberOfProcessors);
+        printf("topology: %lu\n", system.dwNumberOfProcessors);
+        return 0;
+    }
     if (argc == 4 && !wcscmp(argv[1], L"palette"))
     {
         const WCHAR *colors = L"Control Panel\\Colors";

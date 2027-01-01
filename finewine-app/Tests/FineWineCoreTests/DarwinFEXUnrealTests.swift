@@ -148,6 +148,50 @@ final class DarwinFEXUnrealTests: XCTestCase {
         XCTAssertEqual(try apply(settings, path: #"C:\Steam\steamapps\common\Delta\start.exe"#), 2)
     }
 
+    func testInstalledManifestMatchesNonUnrealFixesButDoesNotGuessAnAmbiguousTitle() throws {
+        let steam = drive.appendingPathComponent("Steam/steamapps")
+        let path = #"C:\Steam\steamapps\common\Example\bin\Demo.exe"#
+        try write(steam.appendingPathComponent("common/Example/bin/Demo.exe"))
+        func detected() throws -> String? {
+            var found: String?
+            try DarwinFEXUnreal.apply(input: request(.init(), path: path), stateFD: descriptor) { found = $0 }
+            return found
+        }
+        let manifest = Data(#""installdir" "EXAMPLE""#.utf8)
+        try write(steam.appendingPathComponent("appmanifest_11440.acf"), manifest)
+        XCTAssertEqual(try detected(), "11440")
+        try write(steam.appendingPathComponent("appmanifest_10150.acf"), manifest)
+        XCTAssertNil(try detected())
+        try write(steam.appendingPathComponent("common/Example/steam_appid.txt"), Data("500810".utf8))
+        XCTAssertEqual(try detected(), "500810")
+    }
+
+    func testInstalledMarkerOnlyReportsGuestFixesForTheClaimedProgram() throws {
+        try install()
+        var settings = PrefixSettings()
+        settings.gameFixChanges.off = [.unrealEngine]
+        let path = #"C:\Games\Demo\game.exe"#
+        let folder = drive.appendingPathComponent("Games/Demo")
+        let marker = folder.appendingPathComponent("steam_appid.txt")
+        func detected(_ id: String? = nil) throws -> String? {
+            var result: String?
+            try DarwinFEXUnreal.apply(input: request(settings, path: path, id: id), stateFD: descriptor) { result = $0 }
+            return result
+        }
+        try write(marker, Data("553850\n".utf8))
+        XCTAssertNil(try detected(), "no installed executable")
+        try write(folder.appendingPathComponent("game.exe"))
+        XCTAssertEqual(try detected(), "553850")
+        XCTAssertNil(try detected("1"), "explicit prefix ID wins")
+        try write(marker, Data("500810".utf8))
+        XCTAssertEqual(try detected(), "500810")
+        for id in ["1", "2620", "3280350", "553850=1", "５５３８５０"] {
+            try write(marker, Data(id.utf8))
+            XCTAssertNil(try detected(), id)
+        }
+        XCTAssertFalse(fm.fileExists(atPath: user.appendingPathComponent("AppData").path))
+    }
+
     func testRejectsEscapingPathsAndDerivedProjectsWithoutTouchingOtherProfiles() throws {
         try install()
         for path in [#"Z:\Games\Demo.exe"#, #"C:Demo.exe"#, #"C:\..\Demo.exe"#, #"C:\.\Demo.exe"#,

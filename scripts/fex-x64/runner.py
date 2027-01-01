@@ -576,7 +576,8 @@ def run(command, args, prefix, state, metadata):
         # No receipt does not mean a new prefix. Never adopt an untracked
         # palette after an upgrade, a lost receipt or a concurrent bootstrap.
         existing = os.path.lexists(state / 'home/prefix')
-        config = options(command, args, metadata.get('settings', {}), context=context, previous=previous, existing=existing)
+        settings = metadata.get('settings', {})
+        config = options(command, args, settings, context=context, previous=previous, existing=existing)
         # No path is accepted. Require BOTH the new private-by-default prefix
         # preference and a grant from this invocation (not a profile).
         if args.share_downloads:
@@ -589,7 +590,7 @@ def run(command, args, prefix, state, metadata):
             label = saved_display_name(metadata, args.path)
             if label:
                 config['programName'] = label
-        return launch(command, args, prefix, state, waiters, config, previous, context, existing)
+        return launch(command, args, prefix, state, waiters, config, previous, context, existing, settings)
     finally:
         # Do not acknowledge a stop until the state lock is released.
         for conn in waiters:
@@ -658,9 +659,13 @@ def apply_unreal(lock, path, context, policy):
         raise Failure('runner', 'Unreal Engine settings timed out') from exc
     if result.returncode:
         raise Failure('refused', 'could not safely apply Unreal Engine settings')
+    if result.stdout:
+        if not re.fullmatch(rb'[1-9][0-9]{0,11}', result.stdout):
+            raise Failure('runner', 'invalid installed game identifier')
+        return result.stdout.decode('ascii')
 
 
-def launch(command, args, prefix, state, waiters, config, previous, context, existing):
+def launch(command, args, prefix, state, waiters, config, previous, context, existing, settings):
     name, argv, cwd = program(command, args)
     defaults = config.pop('prependArguments', [])
     if not isinstance(defaults, list) or any(not isinstance(a, str) or '\0' in a for a in defaults):
@@ -685,7 +690,16 @@ def launch(command, args, prefix, state, waiters, config, previous, context, exi
         if os.path.lexists(state / 'home/prefix') != existing or previous_registry(state) != previous:
             raise Failure('refused', 'registry settings changed during launch; retry')
         if command == 'launch' and args.path and config.get('gameCandidate') and 'unreal' in config:
-            apply_unreal(lock, argv[0], context, config['unreal'])
+            detected = apply_unreal(lock, argv[0], context, config['unreal'])
+            if detected and 'steamAppID' not in context and settings.get('gameFixes') is not False:
+                # Only the installed EXE's locked lookup can supply a missing ID. Reuse
+                # the original policy and override order, never export or persist the ID.
+                resolved = options(command, args, settings, context=dict(context, steamAppID=detected),
+                                   previous=previous, existing=existing)
+                for key in ('guestEnvironment', 'dllOverrides'):
+                    if not isinstance(resolved.get(key), dict):
+                        raise Failure('runner', 'invalid installed game policy')
+                    config[key] = resolved[key]
         with tempfile.TemporaryDirectory(dir=state, prefix='request-') as directory:
             request = Path(directory)
             stage_windows_environment(request, config.pop('windowsEnvironment', {}))

@@ -151,6 +151,31 @@ final class DarwinFEXLaunchPolicyTests: XCTestCase {
         }
     }
 
+    func testSavedFixChangesReachTheGuestAndIniIndependently() throws {
+        var prefix = PrefixMetadata(name: "Guest", runtimeID: RuntimeStore.fexRunnerID)
+        prefix.runnerTarget = "x64"
+        prefix.settings.gameFixChanges = GameFixChanges(off: [.heapZeroMemory, .unrealEngine, .startupDialogs],
+            added: [.heapDelayFree, .kosmicKrispFakeDepthBounds], processorLimit: 3)
+        prefix.settings.gameFixes = false
+        let saved = try JSONDecoder().decode(PrefixMetadata.self, from: JSONEncoder().encode(prefix))
+        var settings = saved.settings
+        XCTAssertFalse(settings.gameFixes)
+        XCTAssertEqual(settings.gameFixChanges, prefix.settings.gameFixChanges)
+        let key = "WINE_HEAP_TOP_DOWN"
+        let off = try launch(settings, id: "553850", variables: [(key, "1")])
+        XCTAssertEqual(off["guestEnvironment"] as? [String: String], [key: "1"])
+        settings.gameFixes = true
+        let guest = ["WINE_HEAP_DELAY_FREE": "1", "WINE_CPU_TOPOLOGY": "3"]
+        for enableIni in [false, true] {
+            if enableIni { settings.gameFixChanges.off.remove(.unrealEngine) }
+            let plan = try launch(settings, id: "553850")
+            XCTAssertEqual(plan["guestEnvironment"] as? [String: String], guest)
+            let unreal = try XCTUnwrap(plan["unreal"] as? [String: Any])
+            XCTAssertEqual((unreal["ini"] as? [String: Bool])?["gameFixes"], enableIni)
+        }
+        XCTAssertEqual(try launch(settings, id: "553850", command: true)["guestEnvironment"] as? [String: String], [:])
+    }
+
     func testOnlySupportedSwitchesAndLastExplicitValuesWin() throws {
         var settings = PrefixSettings()
         settings.gameFixChanges = GameFixChanges(added: [.kosmicKrispFakeDepthBounds])

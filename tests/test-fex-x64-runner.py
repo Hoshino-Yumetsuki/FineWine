@@ -771,6 +771,64 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         self.assertEqual(len({c['request'] for c in calls}), len(calls))
         self.assertTrue(all(c['cwd'] == '' and not Path(c['request']).exists() for c in calls))
 
+    def test_installed_game_lookup_reprojects_only_guest_defaults(self):
+        apply_guest = runpy.run_path(str(RUNNER.with_name('run-fex')))['apply_guest_settings']
+        plan = self.root / 'bin/FineWineRunnerPlan'
+        plan.write_text('#!' + sys.executable + '\n' + r'''
+import json, os, sys
+from pathlib import Path
+request = json.load(sys.stdin)
+if len(sys.argv) > 1:
+    assert sys.argv[1] == '--apply-unreal' and os.path.isdir(int(sys.argv[2]))
+    assert request['windowsPath'] == r'C:\Games\game.exe'
+    sys.stdout.write(Path('marker').read_text())
+    sys.exit(0)
+launch = request['launch']
+assert request['settings']['gameFixChanges']['off'] == ['unrealEngine']
+app = launch.get('steamAppID')
+guest = {'WINE_HEAP_ZERO_MEMORY': '1'} if app == '553850' else {}
+dlls = {'ddraw': 'n,b'} if app == '500810' else {}
+print(json.dumps(dict(unreal={}, guestEnvironment=guest, dllOverrides=dlls,
+                      prependArguments=['-from-id'] if app else ['-original'], probeOnly=bool(app))))
+''')
+        path = r'C:\Games\game.exe'
+        marker = self.root / 'marker'
+        settings = dict(gameFixChanges={'off': ['unrealEngine']})
+        self.write_prefix(self.prefix, settings=settings)
+        original = (self.prefix / 'finewine.json').read_bytes()
+        for app in ('553850', '500810', ''):
+            marker.write_text(app)
+            self.call('launch', '--path', path, '--arg', '-original')
+            call = self.calls()[-1]
+            self.assertEqual(call['argv'], path + '\0-original\0')
+            self.assertFalse(call['settings']['probeOnly'])
+            guest = {'WINEDLLOVERRIDES': 'winemenubuilder.exe=d;winedbg.exe=d'}
+            expected = guest.copy()
+            if app == '553850':
+                expected['WINE_HEAP_ZERO_MEMORY'] = '1'
+            if app == '500810':
+                expected['WINEDLLOVERRIDES'] += ';ddraw=n,b'
+            apply_guest(call['settings'], guest)
+            self.assertEqual(guest, expected)
+            self.assertNotIn('steamAppID', call['settings'])
+        self.assertEqual((self.prefix / 'finewine.json').read_bytes(), original)
+        marker.write_text('553850')
+        self.write_prefix(self.prefix, settings=settings, steamAppID='500810')
+        self.call('launch', '--path', path)
+        self.assertEqual(self.calls()[-1]['settings']['dllOverrides'], {'ddraw': 'n,b'})
+        self.write_prefix(self.prefix, settings=dict(settings, gameFixes=False))
+        self.call('launch', '--path', path)
+        self.assertEqual(self.calls()[-1]['settings']['guestEnvironment'], {})
+        marker.write_text('553850\nextra')
+        self.write_prefix(self.prefix, settings=settings)
+        policy = self.base / f'finewine-fex-launch-{uuid.uuid4()}.json'
+        policy.write_text(json.dumps(dict(isCommand=True, arguments=[], environment=[])))
+        policy.chmod(0o600)
+        self.call('launch', '--path', path, '--launch-policy', policy)
+        self.assertEqual(self.calls()[-1]['settings']['guestEnvironment'], {})
+        self.call('launch', '--path', path, status=125)
+        self.assertEqual(len(self.calls()), 6)
+
     def test_planner_receives_only_its_own_prefix_settings(self):
         self.write_prefix(self.prefix, settings={'testID': 'first', 'unknown': 'not transported'})
         self.call('launch', '--app-key', 'architecture')

@@ -148,6 +148,25 @@ final class FEXProfileApplicationTests: XCTestCase {
         XCTAssertEqual(result.profile.settings, settings)
     }
 
+    func testGameFixMasterAndKnownOnlyIniOptOutFollowTheirConsumers() throws {
+        var ini = PrefixSettings(), other = PrefixSettings()
+        ini.gameFixes = false
+        ini.gameFixChanges.off = [.unrealEngine]
+        other.gameFixChanges = GameFixChanges(off: [.startupDialogs, .dllOverrides],
+                                              added: [.heapDelayFree, .kosmicKrispFakeDepthBounds], processorLimit: 3)
+        var settings = other
+        settings.gameFixes = false
+        settings.gameFixChanges.off.insert(.unrealEngine)
+        let review = try application(settings, features: [.unrealSettings])
+        XCTAssertEqual(review.changes, SettingsChanges.summary(from: target.settings, to: ini))
+        XCTAssertEqual(review.storedOnly, SettingsChanges.summary(from: target.settings, to: other))
+        XCTAssertTrue(try application(settings, features: [.unrealVideos]).changes.isEmpty)
+        let full = try application(settings, features: [.unrealSettings, .launchPolicy])
+        other.gameFixChanges = GameFixChanges(off: [.startupDialogs], added: [.kosmicKrispFakeDepthBounds])
+        XCTAssertEqual(full.storedOnly, SettingsChanges.summary(from: target.settings, to: other))
+        XCTAssertEqual(full.profile.settings, settings)
+    }
+
     func testCompatibilityOptionsArePreviewedOnlyWithTheirOwnReceipt() throws {
         var options = PrefixSettings()
         options.environment = [EnvironmentVariable(name: "FINEWINE_COMMAND_SHORTCUTS", value: "0"),

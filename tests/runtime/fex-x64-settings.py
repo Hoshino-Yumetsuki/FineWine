@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import re
 import runpy
+import shutil
 import subprocess
 import tempfile
 import uuid
@@ -69,6 +70,8 @@ def exercise(smoke, home):
         smoke.require(tag, marker.read_bytes() == (b'marker' if tag == 'private' else b'marker!'),
                       'incorrect scoped Downloads binding')
         smoke.require(tag, not (guest / 'drive_c/users/user/Downloads').is_symlink(), 'persistent Downloads link')
+    if 'fex.unreal-settings.v1' in features:
+        installed_fixes(smoke, guest, exe, meta, data)
     if 'fex.appearance.v1' in features:
         # Resolve the actual Mac palette under the same isolated HOME. Never
         # change the system appearance, even for the dark/light controls.
@@ -92,6 +95,38 @@ def exercise(smoke, home):
             if tag == 'palette-repeat':
                 smoke.require(tag, stamp == previous, 'palette removal repeated')
             previous = stamp
+
+
+def installed_fixes(smoke, guest, exe, meta, data):
+    """Use an installed test EXE, not a commercial game or a request with a supplied ID."""
+    game = guest / 'drive_c/Games/Probe'
+    dest = game / 'Bin/Win64/Probe.exe'
+    dest.parent.mkdir(parents=True)
+    shutil.copyfile(exe, dest)
+    marker = game / 'steam_appid.txt'
+    baseline = None
+    # Table fixture 11440 has a processor limit of four. The effective CPU
+    # count can be lower on a small host, so compare to the uncapped run.
+    cases = [('no-marker', {}, None), ('known', {}, 4),
+             ('disabled', dict(gameFixChanges=dict(off=['processorLimit'])), None),
+             ('replace', dict(gameFixChanges=dict(processorLimit=2)), 2),
+             ('master-off', dict(gameFixes=False, gameFixChanges=dict(processorLimit=2)), None)]
+    for tag, settings, cap in cases:
+        if tag == 'known':
+            marker.write_text('11440\n')
+        data['settings'] = settings
+        before = json.dumps(data).encode()
+        meta.write_bytes(before)
+        smoke.start(tag, 'launch', 'A', '--path', r'C:\Games\Probe\Bin\Win64\Probe.exe', args=['topology'])
+        out = smoke.finish(tag)
+        match = re.fullmatch(rb'topology: ([1-9]\d*)', out.strip())
+        smoke.require(tag, match and meta.read_bytes() == before, 'missing topology or modified prefix metadata')
+        actual = int(match[1])
+        if baseline is None:
+            baseline = actual
+        expected = min(baseline, cap) if cap else baseline
+        smoke.require(tag, actual == expected, f'expected {expected} CPUs, got {actual}')
+        print(f'[{tag}] observed {actual} processors', flush=True)
 
 
 def dualstack(smoke, home):

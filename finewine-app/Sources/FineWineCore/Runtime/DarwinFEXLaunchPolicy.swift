@@ -76,15 +76,32 @@ public struct DarwinFEXLaunchPolicy: Encodable {
     /// The processor limit is numeric, not an entry in GameFixChanges.added.
     public static let switches: [GameFixKind] = [.heapDelayFree, .heapZeroMemory, .heapTopDown, .processorLimit,
                                                  .noSHAInOpenSSL, .ignoreStartupShowWindow]
+
+    /// The picker and profile preview must describe the same consumers. The installed
+    /// game's Engine.ini policy reads the master switch and its own opt-out separately.
+    public static func gameFixKinds(for features: Set<RunnerHello.FEXSettingsFeature>) -> [GameFixKind] {
+        var kinds: [GameFixKind] = features.contains(.launchPolicy) ? [.launchArguments, .dllOverrides] + switches : []
+        if features.contains(.unrealSettings) { kinds.append(.unrealEngine) }
+        return kinds
+    }
+
+    private static let guestNames = Set(switches.compactMap { $0.variable?.name })
     private static let locales: Set<String> = ["LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES"]
     /// Known controls for suggestions, not the list of ordinary Windows variable names.
     public static let allowedNames: Set<String> = locales.union(["WINEDEBUG", "WINEDLLOVERRIDES"])
-        .union(switches.compactMap { $0.variable?.name })
+        .union(guestNames)
     public static let compatibilityOptionNames: Set<String> = [
         "FINEWINE_COMMAND_SHORTCUTS", "FINEWINE_KEEP_CAMERA_ROWS", "FINEWINE_DUALSTACK_IPV4_OPTIONS"
     ]
     private static let extendedNames = allowedNames.union(compatibilityOptionNames)
     private static let libraries: Set<String> = ["ddraw", "dinput", "gameinput", "winmm"]
+
+    /// A local Steam marker is a lookup key, not a variable to export. Only request
+    /// another projection for table entries with a guest consumer.
+    static func hasGuestFixes(_ id: String) -> Bool {
+        let fixes = GameFixes.fixes(forSteamAppID: id)
+        return !guestNames.isDisjoint(with: fixes.environment.keys) || !libraries.isDisjoint(with: fixes.dllOverrides.keys)
+    }
 
     /// The original API remains the baseline for runners with only launch-policy.v1.
     public static func allowedNames(compatibilityOptions: Bool) -> Set<String> {

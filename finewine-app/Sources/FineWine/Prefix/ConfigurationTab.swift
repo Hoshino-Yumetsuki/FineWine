@@ -87,8 +87,9 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
                             "shadercache.kind.dxmt", "shadercache.total", "shadercache.none", "shadercache.clear",
                             "shadercache.running", "shadercache.footnote", "runtime_dl.refresh"]
             }
-            if runner.showsLaunchPolicy {
-                visible += ["config.game_fixes_title", "gamefix.choose_label", "app.default", "profile.on", "profile.off"]
+            if !runner.fexGameFixKinds.isEmpty {
+                visible += ["config.game_fixes_title", "gamefix.choose_label", "app.default", "profile.off"]
+                if runner.showsLaunchPolicy { visible.append("profile.on") }
             }
             if runner.showsGameMode { visible.append("config.game_mode_title") }
             if runner.showsUnrealSettings { visible += ["config.skip_unreal_setup_title", "config.skip_unreal_setup_desc"] }
@@ -153,11 +154,9 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
            SyncMode.allCases.contains(where: { runner.syncModeName($0).localizedCaseInsensitiveContains(needle) }) { return true }
         if self == .advanced, runner.usesFEX,
            runner.environmentSuggestions.contains(where: { $0.localizedCaseInsensitiveContains(needle) }) { return true }
-        if runner.usesFEX && runner.showsLaunchPolicy {
-            if self == .graphics && FEXLaunchControls.fixes.contains(where: {
-                FEXLaunchControls.title($0).localizedCaseInsensitiveContains(needle)
-            }) { return true }
-        }
+        if self == .graphics && runner.fexGameFixKinds.contains(where: {
+            FEXLaunchControls.title($0).localizedCaseInsensitiveContains(needle)
+        }) { return true }
         if self == .folders && runner.usesFEX {
             let downloads = ProtectedMacFolder.downloads.displayName
             if ["config.folder_keep_title", "config.folder_keep_desc"].contains(where: {
@@ -755,7 +754,7 @@ struct ConfigurationTab: View {
                 }
                 .disabled(lacks(.starRailWorkarounds))
             }
-            if runner.showsLaunchPolicy {
+            if runner.showsWineSettings || !runner.fexGameFixKinds.isEmpty {
                 if fex && (runner.showsDisplay || runner.showsRegistry || runner.showsPipelineArchive) { Divider() }
                 Toggle(isOn: $draft.gameFixes) {
                     Text(l10n.tr("config.game_fixes_title"))
@@ -809,7 +808,7 @@ struct ConfigurationTab: View {
     /// discovered by scanning a local game directory. Keep edits in the settings draft.
     private var fexGameFixControls: some View {
         DisclosureGroup(l10n.tr("gamefix.choose_label")) {
-            ForEach(FEXLaunchControls.fixes, id: \.self) { kind in
+            ForEach(runner.fexGameFixKinds, id: \.self) { kind in
                 let label = FEXLaunchControls.title(kind)
                 Row(label: label) {
                     Picker(label, selection: FEXLaunchControls.choice(kind, in: $draft.gameFixChanges)) {

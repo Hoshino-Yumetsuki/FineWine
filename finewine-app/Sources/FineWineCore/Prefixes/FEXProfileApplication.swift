@@ -90,17 +90,16 @@ public struct FEXProfileApplication {
                 other.pipelineArchiveLimit = PrefixSettings().pipelineArchiveLimit
                 other.useGlobalPipelineArchiveLimit = true
             }
-            let launch = features.contains(.launchPolicy)
-            if launch {
+            let fixes = Set(DarwinFEXLaunchPolicy.gameFixKinds(for: features))
+            if !fixes.isEmpty {
                 take(\.gameFixes)
-                var switches = Set(DarwinFEXLaunchPolicy.switches)
-                if features.contains(.unrealSettings) { switches.insert(.unrealEngine) }
-                if switches.contains(.processorLimit) { take(\.gameFixChanges.processorLimit) }
-                used.gameFixChanges.added = source.gameFixChanges.added.intersection(switches)
-                used.gameFixChanges.off = source.gameFixChanges.off.intersection(switches.union([.launchArguments, .dllOverrides]))
+                if fixes.contains(.processorLimit) { take(\.gameFixChanges.processorLimit) }
+                used.gameFixChanges.added = source.gameFixChanges.added.intersection(fixes).intersection(GameFixKind.switches)
+                used.gameFixChanges.off = source.gameFixChanges.off.intersection(fixes)
                 other.gameFixChanges.added.subtract(used.gameFixChanges.added)
                 other.gameFixChanges.off.subtract(used.gameFixChanges.off)
             }
+            let launch = features.contains(.launchPolicy)
             let locale = display?.contains(.locale) == true
             let compatibility = features.contains(.compatibilityOptions)
             other.environment = []

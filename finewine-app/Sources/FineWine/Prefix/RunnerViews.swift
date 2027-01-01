@@ -39,6 +39,7 @@ enum RunnerSettings: Equatable, Sendable {
     var showsWineSettings: Bool { self == .standard }
     var showsRegistry: Bool { showsWineSettings || settingsFeatures.contains(.registry) }
     var showsLaunchPolicy: Bool { showsWineSettings || settingsFeatures.contains(.launchPolicy) }
+    var fexGameFixKinds: [GameFixKind] { DarwinFEXLaunchPolicy.gameFixKinds(for: settingsFeatures) }
     var showsCompatibilityOptions: Bool { settingsFeatures.contains(.compatibilityOptions) }
     var environmentSuggestions: Set<String> {
         if showsLaunchPolicy { return DarwinFEXLaunchPolicy.allowedNames(compatibilityOptions: showsCompatibilityOptions) }
@@ -163,8 +164,6 @@ enum RunnerSettings: Equatable, Sendable {
 /// carry other fixes and variables; editing a supported one must not discard those.
 enum FEXLaunchControls {
     static let switches = DarwinFEXLaunchPolicy.switches.filter(GameFixKind.switches.contains)
-    static let knownOnly: [GameFixKind] = [.launchArguments, .dllOverrides]
-    static let fixes = knownOnly + DarwinFEXLaunchPolicy.switches
 
     enum Choice: Hashable { case automatic, enabled, disabled, processors(Int) }
 
@@ -173,6 +172,7 @@ enum FEXLaunchControls {
         case .launchArguments: return tr("gamefix.title_arguments")
         case .dllOverrides: return tr("gamefix.title_dlls")
         case .processorLimit: return tr("gamefix.title_processors")
+        case .unrealEngine: return tr("gamefix.title_unreal")
         default: return kind.summary("")
         }
     }

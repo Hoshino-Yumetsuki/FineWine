@@ -24,7 +24,8 @@ public struct DarwinFEXUnreal: Codable, Equatable, Sendable {
     /// The inherited directory descriptor is the only authority. Never resolve dosdevices,
     /// enumerate Mac profiles or use a path supplied by a preset to locate the prefix.
     @discardableResult
-    public static func apply(input: Data, stateFD: Int32, performanceCores: Int = HostMachine.performanceCores) throws -> Int {
+    public static func apply(input: Data, stateFD: Int32, performanceCores: Int = HostMachine.performanceCores,
+                             detectedGame: (String) -> Void = { _ in }) throws -> Int {
         guard stateFD >= 3, input.count <= 32 * 1024,
               let request = try? JSONDecoder().decode(Request.self, from: input) else { throw invalid }
         if request.isCommand == true { return 0 }
@@ -42,6 +43,9 @@ public struct DarwinFEXUnreal: Codable, Equatable, Sendable {
               let folder = try drive.directory(parts), try folder.regular(exe) != nil else { return 0 }
 
         let id = try request.steamAppID ?? steamID(in: parts, drive: drive)
+        // Reuse this locked lookup even for non-Unreal games. The ini opt-out
+        // is independent of ordinary guest fixes; the prefix ID always wins.
+        if request.steamAppID == nil, let id, DarwinFEXLaunchPolicy.hasGuestFixes(id) { detectedGame(id) }
         guard let edits = try request.unreal.ini.edits(steamAppID: id, performanceCores: performanceCores, detectProject: {
             try project(for: String(exe.dropLast(4)), in: folder, path: parts)
         }) else { return 0 }
@@ -76,7 +80,7 @@ public struct DarwinFEXUnreal: Codable, Equatable, Sendable {
     }
 
     /// Like SteamAppIDFinder, but never walk above drive_c. Only probe manifests
-    /// of games with an actual ini fix; don't scan the rest of a Steam library.
+    /// of games with an actual guest or INI fix, never enumerate a Steam library.
     private static func steamID(in parts: [String], drive: Directory) throws -> String? {
         for depth in 0...min(2, parts.count) {
             if let parent = try drive.directory(Array(parts.dropLast(depth))),
@@ -86,14 +90,18 @@ public struct DarwinFEXUnreal: Codable, Equatable, Sendable {
         guard let common = parts.lastIndex(where: { $0.lowercased() == "common" }), common > 0,
               parts[common - 1].lowercased() == "steamapps", common + 1 < parts.count,
               let steam = try drive.directory(Array(parts.prefix(common))) else { return nil }
-        for (id, fixes) in GameFixTable.bundled.games where fixes.unrealEngine != nil {
+        var matched: String?
+        for (id, fixes) in GameFixTable.bundled.games where fixes.unrealEngine != nil || DarwinFEXLaunchPolicy.hasGuestFixes(id) {
             if let manifest = try steam.read("appmanifest_\(id).acf", limit: 1 << 20),
                let text = String(data: manifest.data, encoding: .utf8),
                SteamAppIDFinder.installDir(inManifest: text)?.caseInsensitiveCompare(parts[common + 1]) == .orderedSame {
-                return id
+                // Two manifests claiming one directory are ambiguous. Never choose
+                // an override according to dictionary enumeration order.
+                guard matched == nil else { return nil }
+                matched = id
             }
         }
-        return nil
+        return matched
     }
 
     private static func edit(_ edits: LaunchPlanner.UnrealPolicy.Edits, drive: Directory) throws -> Int {

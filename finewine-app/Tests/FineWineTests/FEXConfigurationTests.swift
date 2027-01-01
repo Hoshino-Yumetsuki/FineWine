@@ -41,8 +41,8 @@ final class FEXConfigurationTests: XCTestCase {
             ("fex.registry.v1", .general, ["config.win_version_label", "config.build_number_label", "config.build_number_detail"]),
             ("fex.registry.v1", .advanced, ["config.dll_overrides_card", "config.add_override", "config.order_label"]),
             ("fex.registry.v1", .graphics, ["config.virtual_desktop_title", "config.virtual_desktop_desc"]),
-            ("fex.launch-policy.v1", .graphics, ["config.game_fixes_title", "gamefix.choose_label", "gamefix.title_arguments",
-                                              "gamefix.title_dlls", "gamefix.kind_show_window", "gamefix.kind_no_sha"]),
+            ("fex.launch-policy.v1", .graphics, ["gamefix.title_arguments", "gamefix.title_dlls",
+                                                "gamefix.kind_show_window", "gamefix.kind_no_sha"]),
             ("fex.launch-policy.v1", .advanced, ["config.env_card", "editor.add_variable"]),
             ("fex.folders.v1", .folders, ["config.folder_keep_title", "config.folder_keep_desc"]),
             ("fex.input.v1", .input, ["config.left_opt_alt", "config.right_opt_alt", "config.raw_mouse_title", "config.raw_mouse_desc"]),
@@ -188,7 +188,7 @@ final class FEXConfigurationTests: XCTestCase {
                 XCTAssertTrue(category.matches(tr(key), runner: .standard), key)
             }
         }
-        for key in ["gamefix.kind_depth_bounds", "gamefix.title_unreal", "gamefix.kind_dialogs"] {
+        for key in ["gamefix.kind_depth_bounds", "gamefix.kind_dialogs"] {
             XCTAssertFalse(ConfigCategory.graphics.matches(tr(key), runner: runner), key)
         }
     }
@@ -245,22 +245,40 @@ final class FEXConfigurationTests: XCTestCase {
         }
     }
 
+    func testGameFixSearchAndPickerUseTheSameIndependentReceipts() {
+        let launch = "fex.launch-policy.v1", ini = "fex.unreal-settings.v1"
+        for features in [[], [launch], [ini], [launch, ini], ["fex.unreal-videos.v1"], [ini + "0"]] {
+            let runner = mode([darwin] + features)
+            var expected: Set<GameFixKind> = features.contains(launch) ?
+                [.heapDelayFree, .heapZeroMemory, .heapTopDown, .processorLimit, .noSHAInOpenSSL,
+                 .ignoreStartupShowWindow, .dllOverrides, .launchArguments] : []
+            if features.contains(ini) { expected.insert(.unrealEngine) }
+            XCTAssertEqual(Set(runner.fexGameFixKinds), expected)
+            for key in ["config.game_fixes_title", "gamefix.choose_label"] {
+                XCTAssertEqual(ConfigCategory.graphics.matches(tr(key), runner: runner), !expected.isEmpty)
+            }
+            XCTAssertEqual(ConfigCategory.graphics.matches(tr("gamefix.title_unreal"), runner: runner), features.contains(ini))
+            XCTAssertEqual(runner.showsLaunchPolicy, features.contains(launch))
+        }
+    }
+
     func testGameFixChoicesPreserveUnrelatedProfileChanges() {
-        let original = GameFixChanges(off: [.unrealEngine], added: [.kosmicKrispFakeDepthBounds], processorLimit: 4)
+        let original = GameFixChanges(off: [.startupDialogs], added: [.kosmicKrispFakeDepthBounds], processorLimit: 4)
         var changes = original
         let binding = Binding(get: { changes }, set: { changes = $0 })
         XCTAssertTrue(FEXLaunchControls.switches.contains(.ignoreStartupShowWindow))
         XCTAssertTrue(FEXLaunchControls.switches.contains(.noSHAInOpenSSL))
         XCTAssertTrue(Set(FEXLaunchControls.switches).isSubset(of: DarwinFEXLaunchPolicy.switches))
-        XCTAssertEqual(Set(FEXLaunchControls.knownOnly), [.launchArguments, .dllOverrides])
-        for kind in FEXLaunchControls.switches + FEXLaunchControls.knownOnly {
+        for kind in mode([darwin] + policies).fexGameFixKinds where kind != .processorLimit {
             let selection = FEXLaunchControls.choice(kind, in: binding)
             selection.wrappedValue = .disabled
             XCTAssertTrue(changes.off.contains(kind))
+            selection.wrappedValue = .enabled
             if FEXLaunchControls.switches.contains(kind) {
-                selection.wrappedValue = .enabled
                 XCTAssertTrue(changes.added.contains(kind))
                 XCTAssertFalse(changes.off.contains(kind))
+            } else {
+                XCTAssertEqual(selection.wrappedValue, .disabled, "known-only fixes cannot be added")
             }
             selection.wrappedValue = .automatic
             XCTAssertEqual(changes, original)

@@ -10,7 +10,9 @@ do {
        let state = Int32(CommandLine.arguments[2]) {
         // The supervisor holds the prefix lock; no filesystem path from a
         // profile or an environment variable is used as the state directory.
-        _ = try DarwinFEXUnreal.apply(input: input, stateFD: state)
+        var detected: String?
+        try DarwinFEXUnreal.apply(input: input, stateFD: state) { detected = $0 }
+        if let detected { FileHandle.standardOutput.write(Data(detected.utf8)) }
         exit(0)
     }
     guard CommandLine.arguments.count == 1 else { throw FineWineError("invalid runner plan mode") }
