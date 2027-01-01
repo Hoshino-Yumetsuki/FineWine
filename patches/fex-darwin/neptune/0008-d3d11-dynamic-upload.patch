@@ -1,0 +1,45 @@
+Neptune: track the paired Unmap of the first dynamic texture upload.
+
+A synchronous Map learns the pitches, but Unmap still queues a read of
+slot zero. Record its actual ring and sequence just like subsequent
+rename uploads, without changing the paired wire command or waiting on
+every frame. Staging maps keep their synchronous path.
+
+Base: Zagrios/neptune 17da695fa814c14e78874fb47b1497ab1a9a43d1.
+Tests: tests/test-fex-x64-dynamic-upload.py, tests/runtime/fex-x64-dynamic-upload.c.
+
+Generated-by: LLM
+
+diff --git a/mesa/src/virtio/neptune/npt_overrides_d3d11_context.c b/mesa/src/virtio/neptune/npt_overrides_d3d11_context.c
+--- a/mesa/src/virtio/neptune/npt_overrides_d3d11_context.c
++++ b/mesa/src/virtio/neptune/npt_overrides_d3d11_context.c
+@@ -791,9 +791,12 @@
+    const uint32_t access_flags = npt_d3d11_texture_get_last_map_access_flags(t);
+    const uint32_t slot = npt_d3d11_texture_get_current_slot(t);
+
+-   uint32_t seqno = 0;
+-   if (access_flags) {
+-      npt_dispatch_resource_unmap_seqno(ring,
++   /* The first dynamic Map waits for pitches, not for the later Unmap.
++    * Keep access_flags == 0 for that paired host Unmap, but protect its
++    * slot from the next cached DISCARD until the ring consumes it. */
++   if (access_flags || npt_d3d11_texture_get_usage(t) == D3D11_USAGE_DYNAMIC) {
++      uint32_t seqno;
++      const bool submitted = npt_dispatch_resource_unmap_seqno(ring,
+          ((struct npt_com_base *)self)->base.id,
+          ((struct npt_com_base *)t)->base.id,
+          npt_d3d11_texture_get_last_map_subresource(t),
+@@ -802,7 +805,12 @@
+          /*shmem_offset=*/npt_d3d11_texture_slot_offset(t, slot),
+          access_flags,
+          &seqno);
+-      npt_d3d11_texture_mark_slot_submitted(t, slot, seqno, ring);
++      /* A wrapped sequence of zero is valid. On failure, force the next
++       * Map through the host instead of trusting the cached fast path. */
++      if (submitted)
++         npt_d3d11_texture_mark_slot_submitted(t, slot, seqno, ring);
++      else
++         npt_d3d11_texture_set_cached_pitches(t, 0, 0);
+    } else {
+       npt_dispatch_resource_unmap(ring,
+          ((struct npt_com_base *)self)->base.id,
