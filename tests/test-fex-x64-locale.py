@@ -189,6 +189,21 @@ class LocaleTransport(unittest.TestCase):
                              ['WINEARCH=win64'] if cmd[0].name == 'fexdarwin-run' else [])
         self.assertEqual(processes, defaults)
 
+    def test_native_syscalls_require_explicit_guest_opt_in(self):
+        key = 'WINE_HACK_NATIVE_SYSCALLS'
+        cases = [({}, '1', []), (dict(nativeSyscalls=True), '0', [key + '=1'])]
+        cases.extend((dict(nativeSyscalls=value), '1', []) for value in (False, None, 1, '1', 'true'))
+        for graphics in (False, True):
+            for options, inherited, expected in cases:
+                with self.subTest(graphics=graphics, options=options), patch.dict(os.environ, {key: inherited}):
+                    processes = self.launch(graphics=graphics, **options)
+                    for _, env in processes:
+                        self.assertNotIn(key, env)
+                    cmd, _ = processes[-1]
+                    self.assertEqual(cmd[0].name, 'fexdarwin-run')
+                    guest = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '--env']
+                    self.assertEqual([v for v in guest if v.partition('=')[0] == key], expected)
+
     def test_native_shader_activity_and_effects_are_not_guest_environment(self):
         channel = 'finewine.shaderoverlay.DualDev'
         options = dict(graphics=True, shaderFile='.shader-123test', shaderOverlay='detailed', shaderNotify=channel,

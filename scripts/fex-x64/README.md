@@ -247,6 +247,12 @@ Wine driver's capabilities.
   `LC_ALL`, leaving the UI language independent. Explicit prefix variables
   `LANG`, `LC_CTYPE`, `LC_MESSAGES` and `LC_ALL` apply last; an explicit
   `LC_ALL` overrides the categories. Arbitrary shell variables are not forwarded.
+- For an x64 application with companion Linux libraries that make system calls
+  from a Windows callback, set `WINE_HACK_NATIVE_SYSCALLS=1` in the prefix and
+  restart it. This reserves the upper part of the guest address space for those
+  libraries, reducing the address range available to Windows. Calls still run
+  inside the translated Linux guest, not on macOS. Leave it unset for ordinary
+  applications. A shell variable alone does not enable it.
 - Before Wine starts, `run-fex` binds the Linux ABI's `C.utf8` data read-only
   under the selected UTF-8 names so glibc can load them. Wine uses `locale.nls`
   for Windows locale IDs and code pages. This does not install regional Linux
