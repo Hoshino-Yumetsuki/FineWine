@@ -187,6 +187,33 @@ final class DarwinFEXShaderCachesTests: XCTestCase {
         XCTAssertEqual(try caches.entries(for: prefix).count, 2)
     }
 
+    func testLocalCaptureRequiresTheMatchingRunnerAndBackgroundPreference() throws {
+        let domain = "FEXCaptureTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        let saved = ShaderPreparation.defaults
+        ShaderPreparation.defaults = defaults
+        defer { ShaderPreparation.defaults = saved; defaults.removePersistentDomain(forName: domain) }
+        let key = DarwinFEXGraphics.prepareVariable
+        let source = [key: "1", "FW_DXMT_RECIPES_DIR": "/untrusted"]
+        let full = ["fex.darwin.v1", "fex.pipeline-archive.v1", "fex.dxmt-recipes.v1"]
+        for features in [full, Array(full.dropLast()), [full[0], full[2]]] {
+            let box = Sandbox()
+            let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: features)
+            let runner = FakeRunner(in: box, hello: String(decoding: try JSONEncoder().encode(hello), as: UTF8.self))
+            let client = RunnerClient(executable: runner.executable, runtimeID: RuntimeStore.fexRunnerID)
+            defaults.set(true, forKey: ShaderPreparation.iCloudKey)
+            defaults.set(false, forKey: ShaderPreparation.prepareKey)
+            XCTAssertNil(client.startEnvironment(for: "launch", from: source)[key])
+            defaults.set(true, forKey: ShaderPreparation.prepareKey)
+            for command in ["hello", "running", "launch", "run-file", "tool"] {
+                let env = client.startEnvironment(for: command, from: source)
+                let optedIn = features == full && ["launch", "run-file", "tool"].contains(command)
+                XCTAssertEqual(env[key], optedIn ? "1" : nil)
+                XCTAssertNil(env["FW_DXMT_RECIPES_DIR"])
+            }
+        }
+    }
+
     func testGlobalApplyReachesTheNextPlanWithoutReplacingManualLimits() throws {
         let domain = "FEXShaderCachesTests-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))

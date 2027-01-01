@@ -27,6 +27,15 @@ def renderer_environment(options, state, safe_directory):
             path.unlink()
     env = {'FW_DXMT_PIPELINE_ARCHIVE_DIR': str(archive),
            'FW_DXMT_PIPELINE_ARCHIVE_MAX_MB': str(mib)}
+    if options.get('recordDXMT') is True:
+        # No Mac file-provider paths, guest paths, shared shader lists or
+        # arbitrary environment overrides. The recorder also checks MNT_LOCAL.
+        path = state.as_posix().casefold() + '/'
+        if '/library/mobile documents/' not in path and '/library/cloudstorage/' not in path:
+            recipes = safe_directory(state / 'dxmt-recipes')
+            if recipes.lstat().st_mode & 0o077:
+                raise ValueError('non-private DXMT recording directory')
+            env['FW_DXMT_RECIPES_DIR'] = str(recipes)
     if dxmt.get('logArchive'):
         env['FW_DXMT_PIPELINE_ARCHIVE_LOG'] = '1'
     return env

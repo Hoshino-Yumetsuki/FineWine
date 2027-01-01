@@ -168,6 +168,8 @@ def check_archive(work, image, mode):
             raise RuntimeError(f'{mode} {phase}: no complete archive: {result.stderr}')
         if (phase == 'cold' and (hits or not misses)) or (phase == 'warm' and not hits):
             raise RuntimeError(f'{mode} {phase}: unexpected archive counters: {result.stderr}')
+        if result.stderr.count('dxmt-archive: first Metal lookup hit') != int(hits > 0):
+            raise RuntimeError(f'{mode} {phase}: inconsistent live archive hit diagnostic')
         previous = current
         print(f'archive {mode} {phase}: hits={hits} misses={misses} chunks={len(current)}', flush=True)
 

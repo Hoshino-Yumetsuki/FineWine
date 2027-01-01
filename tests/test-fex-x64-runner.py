@@ -312,6 +312,52 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         self.assertEqual(active(), set())
         self.assertFalse(self.state_root.exists())
 
+    def test_local_dxmt_recording_requires_opt_in_archive_and_verified_writer(self):
+        runner = runpy.run_path(str(self.runner))
+        manifest = runpy.run_path(str(RUNNER.with_name('build.py')))['graphics_manifest']
+        feature = 'fex.dxmt-recipes.v1'
+        host = self.root / 'bin/wsd'
+        host.write_bytes(b'signed')
+        app = self.root / 'FineWine FEX Display.app/Contents/MacOS/wsd'
+        app.parent.mkdir(parents=True)
+        shutil.copy(host, app)
+        for groups in (runner['NATIVE_UI'].values(), runner['SETTINGS_CONSUMERS'].values(),
+                       (runner['INSTALLER_CONSUMERS'], runner['SETTINGS_COMMON'])):
+            for paths in groups:
+                for name in paths:
+                    if name.startswith(('x86_64-windows/', 'x86_64-unix/')):
+                        name = runner['WINE_LIB'] + name
+                    path = self.root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if not path.exists() or not path.stat().st_size:
+                        path.write_bytes(name.encode())
+                        path.chmod(0o700)
+        image = self.root / runner['RENDERER']
+        def enabled(value, *, graphics=True, archive=True):
+            config = dict(graphics=graphics, tuneShaderCompilation=False, recordDXMT=True,
+                          dxmt={'pipelineArchiveMiB': 0} if archive else {})
+            with patch.dict(os.environ, FINEWINE_FEX_PREPARE_SHADERS=value, FINEWINE_SHADER_OVERLAY='off'), \
+                    runner['shader_session'](self.home, config):
+                self.assertNotIn('shaderFile', config)
+                return config.get('recordDXMT') is True
+
+        for data in (b'old', b'FW_DXMT_RECIPES_DIR\0', b'FW_DXMT_RECIPES_DIR\0.dxmtrecipe\0'):
+            image.write_bytes(data)
+            manifest(self.root, False, signed_display=host, shader_activity=True, settings=True)
+            features = self.query('hello')['features']
+            self.assertIn('fex.pipeline-archive.v1', features)
+            self.assertIn('fex.shader-overlay.v1', features)
+            self.assertEqual(feature in features, b'.dxmtrecipe' in data)
+            self.assertEqual(enabled('1'), feature in features)
+        self.assertFalse(enabled('1', archive=False))
+        self.assertFalse(enabled('1', graphics=False))
+        for false in ('', '0', 'yes', '/tmp'):
+            self.assertFalse(enabled(false))
+        image.write_bytes(b'unmatched')
+        self.assertNotIn(feature, self.query('hello')['features'])
+        self.assertFalse(enabled('1'))
+        self.assertFalse(self.state_root.exists())
+
     def test_shader_counters_are_fresh_private_and_supervised(self):
         from unittest.mock import patch
         import struct

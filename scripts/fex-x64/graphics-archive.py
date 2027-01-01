@@ -20,6 +20,13 @@ def _native_body(hunk, side):
     text = re.sub(r'FW_GAME_COMPILE\(([^;]+)\);', r'\1;', text)
     if 'FW_GAME_COMPILE' in text or 'WMT_HOSTPTR' in text:
         raise ValueError('unexpected DXMT Wine pipeline wrapper')
+    # Neptune workers do not necessarily run atexit. A successful Metal
+    # FailOnBinaryArchiveMiss lookup is proof; loading a chunk is not.
+    if side == '+':
+        hit = 'atomic_fetch_add(&fw_dxmt_archive.hits, 1);'
+        if text.count(hit) != 1:
+            raise ValueError('unexpected DXMT archive hit path')
+        text = text.replace(hit, 'fw_dxmt_archive_hit();')
     # Never bind the archive created by the first device to a different one.
     return text.replace('use_fw_archive = fw_dxmt_archive.on;',
                         'use_fw_archive = fw_dxmt_archive.on && fw_dxmt_archive.device == device;')
@@ -61,6 +68,12 @@ def _archive(hunk):
   if (fw_dxmt_archive.log_enabled)
     fprintf(stderr, "dxmt-archive: finished hits=%u misses=%u\n",
             atomic_load(&fw_dxmt_archive.hits), atomic_load(&fw_dxmt_archive.misses));""")
+    code += r"""
+static inline void fw_dxmt_archive_hit(void) {
+  if (atomic_fetch_add(&fw_dxmt_archive.hits, 1) == 0 && fw_dxmt_archive.log_enabled)
+    fprintf(stderr, "dxmt-archive: first Metal lookup hit\n");
+}
+"""
     return '#include <errno.h>\n' + code.replace('error:nil', 'error:NULL')
 
 

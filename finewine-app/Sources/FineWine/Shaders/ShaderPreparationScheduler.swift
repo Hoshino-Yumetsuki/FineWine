@@ -14,7 +14,9 @@ import FineWineCore
 /// here there is nothing to do until macOS is updated, the caches are cleared or another Mac's
 /// lists are taken in.
 ///
-/// The shared lists: this Mac's finished lists go up when their game is not running; lists of
+/// FEX DXMT is strictly local. The worker replays captured metallibs into an
+/// independent 0022 archive chunk, never the app's or another prefix's caches.
+/// The shared KK lists: this Mac's finished lists go up when their game is not running; lists of
 /// another Mac that this one does not have, made with the same driver build, are offered (a
 /// notification, and in Settings) and only taken in when the user says so.
 @MainActor
@@ -30,7 +32,7 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
     private var timer: Timer?
     private var watch: Timer?
     private var job: Process?
-    private var jobPrefix: UUID?
+    private var scan: Task<Void, Never>?
     private var turn = 0
     private static let offersShownKey = "ShaderListOffersShown"
     private static let category = "SHADER_LISTS"
@@ -83,33 +85,76 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
         ShaderPreparation.stamp(osBuild: ShaderPreparation.osBuild, gpuName: MTLCreateSystemDefaultDevice()?.name ?? "?")
     }()
 
+    private struct Work: Sendable {
+        let arguments: [String]
+        let count: Int
+        var input: Data?
+    }
+
     func tick() {
         if ShaderPreparation.syncs { syncLists() }
-        guard job == nil, mayPrepare else {
+        else if !offers.isEmpty { offers = [:] }
+        guard job == nil, scan == nil, mayPrepare else {
             if !ShaderPreparation.prepares { status = "" }
             return
         }
-        // One prefix at a time, taking turns, and only one that has something cold.
-        let prefixes = AppModel.shared.prefixes.filter { FileManager.default.fileExists(atPath: store(for: $0).root.path) }
-        guard !prefixes.isEmpty else { return }
-        for i in 0..<prefixes.count {
-            let prefix = prefixes[(turn + i) % prefixes.count]
-            let cold = store(for: prefix).coldRecipes(stamp: stamp)
-            guard let setting = cold.first?.setting else { continue }
-            turn = (turn + i + 1) % prefixes.count
-            run(prefix: prefix, setting: setting, count: cold.filter { $0.setting == setting }.count)
-            return
+        // No filesystem walk, runner handshake or driver hashing on the UI thread.
+        let model = AppModel.shared
+        let candidates = model.prefixes.map { ($0, model.runtime(for: $0)) }
+        guard !candidates.isEmpty else { status = ""; return }
+        scan = Task {
+            defer { scan = nil }
+            guard !Task.isCancelled else { return }
+            var knownWarm = false
+            let stamp = self.stamp
+            let threads = max(1, HostMachine.performanceCores / 2)
+            for i in 0..<candidates.count {
+                let index = (turn + i) % candidates.count
+                let (prefix, runtime) = candidates[index]
+                let work = await Task.detached(priority: .background) {
+                    Self.work(for: prefix, runtime: runtime, stamp: stamp, threads: threads)
+                }.value
+                guard !Task.isCancelled, mayPrepare, job == nil else { return }
+                guard let work, model.prefix(prefix.id) == prefix, model.runtime(for: prefix) == runtime else { continue }
+                if work.count == 0 { knownWarm = true; continue }
+                turn = (index + 1) % candidates.count
+                run(prefix: prefix, work: work)
+                return
+            }
+            // A missing recorder, a busy prefix and a full archive are not proof
+            // that FEX shaders are warm. Keep its last actual run status instead.
+            if candidates.contains(where: { FEXProgramDraft.supports($0.0.metadata) }) {
+                if status == tr("shaderprep.status_ready") { status = "" }
+            } else {
+                status = knownWarm ? tr("shaderprep.status_ready") : ""
+            }
         }
-        status = tr("shaderprep.status_ready")
     }
 
-    private func run(prefix: Prefix, setting: ShaderRecipeStore.Setting, count: Int) {
+    nonisolated private static func work(for prefix: Prefix, runtime: WineRuntime?, stamp: String, threads: Int) -> Work? {
+        if FEXProgramDraft.supports(prefix.metadata) {
+            guard let job = try? DarwinFEXShaderPreparation.pending(for: prefix, runtime: runtime, stamp: stamp),
+                  let input = try? JSONEncoder().encode(job), input.count <= 16384 else { return nil }
+            return Work(arguments: ["--prepare-shaders", "--dxmt-local-v1"], count: job.count, input: input)
+        }
+        guard ShaderPreparation.kosmicKrispRecipeDriver(for: prefix, runtime: runtime) != nil else { return nil }
+        let store = ShaderRecipeStore(root: ShaderPreparation.recipesDirectory(inPrefix: prefix.directory))
+        let cold = store.coldRecipes(stamp: stamp)
+        guard let setting = cold.first?.setting else {
+            return store.listFiles().isEmpty ? nil : Work(arguments: [], count: 0)
+        }
+        return Work(arguments: ["--prepare-shaders", store.root.path, setting.cacheFolder, String(threads),
+                                setting.resourceFolder ?? "-", setting.modulesPath ?? "-"],
+                    count: cold.filter { $0.setting == setting }.count)
+    }
+
+    private func run(prefix: Prefix, work: Work) {
         guard let exe = Bundle.main.executableURL else { return }
         let process = Process()
         process.executableURL = exe
-        let threads = max(1, HostMachine.performanceCores / 2)
-        process.arguments = ["--prepare-shaders", store(for: prefix).root.path, setting.cacheFolder, String(threads),
-                             setting.resourceFolder ?? "-", setting.modulesPath ?? "-"]
+        process.arguments = work.arguments
+        let pipe = work.input == nil ? nil : Pipe()
+        if let pipe { process.standardInput = pipe }
         process.qualityOfService = .background
         let log = AppModel.shared.service.logFile(for: prefix, name: "shader preparation")
         try? FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -118,20 +163,27 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
             process.standardOutput = handle
             process.standardError = handle
         }
-        process.terminationHandler = { _ in
+        process.terminationHandler = { child in
             Task { @MainActor in
                 let s = ShaderPreparationScheduler.shared
                 s.job = nil
-                s.jobPrefix = nil
                 s.watch?.invalidate()
                 s.watch = nil
-                s.status = tr("shaderprep.status_last", prefix.metadata.name, Date().formatted(date: .omitted, time: .shortened))
+                s.status = child.terminationStatus == 0
+                    ? tr("shaderprep.status_last", prefix.metadata.name, Date().formatted(date: .omitted, time: .shortened)) : ""
             }
         }
         do { try process.run() } catch { return }
         job = process
-        jobPrefix = prefix.id
-        status = tr("shaderprep.status_running", prefix.metadata.name, "\(count)")
+        if let pipe, let data = work.input {
+            let writer = pipe.fileHandleForWriting
+            _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
+            DispatchQueue.global(qos: .utility).async {
+                try? writer.write(contentsOf: data)
+                try? writer.close()
+            }
+        }
+        status = tr("shaderprep.status_running", prefix.metadata.name, "\(work.count)")
         // Stops the moment the Mac is needed again.
         watch = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
             Task { @MainActor in
@@ -139,7 +191,7 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
                 guard let job = s.job, job.isRunning else { return }
                 let thermal = ProcessInfo.processInfo.thermalState
                 if !ShaderPreparation.prepares || !s.onPower || s.idleSeconds < 5 || s.anythingRuns
-                    || thermal == .serious || thermal == .critical {
+                    || thermal == .serious || thermal == .critical || ProcessInfo.processInfo.isLowPowerModeEnabled {
                     job.terminate()
                 }
             }
@@ -147,29 +199,38 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
     }
 
     /// Stops a running preparation (a game is starting, or the setting went off).
-    func stop() { job?.terminate() }
+    func stop() {
+        scan?.cancel()
+        if let job, job.isRunning { job.terminate() }
+    }
 
     // MARK: Shared lists
 
     private func driverBuild(for prefix: Prefix) -> String? {
-        guard let runtime = AppModel.shared.runtime(for: prefix)
-        else { return nil }
-        return ShaderPreparation.machOUUID(of: runtime.root.appendingPathComponent("lib/kosmickrisp/libvulkan_kosmickrisp.dylib"))
+        guard !prefix.metadata.looksLikeRunnerPrefix,
+              FileManager.default.fileExists(atPath: store(for: prefix).root.path) else { return nil }
+        return ShaderPreparation.kosmicKrispRecipeDriver(for: prefix, runtime: AppModel.shared.runtime(for: prefix))
     }
 
     private func syncLists() {
-        guard let cloud = ShaderListSync.defaultCloudRoot() else { return }
+        // Do not even resolve the cloud folder when all prefixes are local-only.
+        let eligible = AppModel.shared.prefixes.compactMap { prefix in
+            driverBuild(for: prefix).map { (prefix, $0) }
+        }
+        let ids = Set(eligible.map { $0.0.id })
+        offers = offers.filter { ids.contains($0.key) }
+        guard !eligible.isEmpty, let cloud = ShaderListSync.defaultCloudRoot() else { return }
         let sync = ShaderListSync(cloudRoot: cloud)
         let machine = ShaderPreparation.machineID
         var shown = UserDefaults.standard.dictionary(forKey: Self.offersShownKey) as? [String: String] ?? [:]
-        for prefix in AppModel.shared.prefixes {
+        for (prefix, driver) in eligible {
             let store = store(for: prefix)
-            guard FileManager.default.fileExists(atPath: store.root.path) else { continue }
             let game = sync.gameFolder(for: prefix)
             // A list is still being written while its game runs.
-            if !AppModel.shared.isRunning(prefix) { sync.upload(from: store, game: game, machine: machine) }
-            guard let driver = driverBuild(for: prefix),
-                  let offer = sync.offer(for: store, game: game, machine: machine, driver: driver) else {
+            if !AppModel.shared.isRunning(prefix) {
+                sync.upload(from: store, game: game, machine: machine, driver: driver)
+            }
+            guard let offer = sync.offer(for: store, game: game, machine: machine, driver: driver) else {
                 offers[prefix.id] = nil
                 continue
             }
@@ -201,14 +262,22 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
 
     /// Takes another Mac's lists into a prefix; preparing then builds them when the Mac is idle.
     func takeOffer(for prefixID: UUID) {
-        guard let prefix = AppModel.shared.prefixes.first(where: { $0.id == prefixID }),
+        guard ShaderPreparation.syncs, let prefix = AppModel.shared.prefix(prefixID),
+              !AppModel.shared.isRunning(prefix), let driver = driverBuild(for: prefix),
               let offer = offers[prefixID], let cloud = ShaderListSync.defaultCloudRoot() else { return }
         let sync = ShaderListSync(cloudRoot: cloud)
         let store = store(for: prefix)
+        let game = sync.gameFolder(for: prefix)
+        // A notification can outlive a driver update or a change of runtime.
+        guard sync.offer(for: store, game: game, machine: ShaderPreparation.machineID, driver: driver) == offer else {
+            offers[prefixID] = nil
+            return
+        }
         try? FileManager.default.createDirectory(at: store.listsDirectory, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: store.libsDirectory, withIntermediateDirectories: true)
-        let taken = sync.take(offer, into: store, game: sync.gameFolder(for: prefix))
-        if taken == offer.files.count { offers[prefixID] = nil }
+        let taken = sync.take(offer, into: store, game: game)
+        guard taken == offer.files.count else { return }
+        offers[prefixID] = nil
         status = tr("shaderprep.status_taken", "\(offer.pipelines)", prefix.metadata.name)
     }
 }

@@ -2,7 +2,7 @@
 import Darwin
 import Foundation
 
-/// The two private directories owned by run-fex, not Wine's per-executable or
+/// The private directories owned by run-fex, not Wine's per-executable or
 /// system-wide caches. Both operations read disk and belong off the main thread.
 public struct DarwinFEXShaderCaches: Sendable {
     public enum Failure: Error, Equatable, Sendable { case busy, unsafeState }
@@ -55,19 +55,24 @@ public struct DarwinFEXShaderCaches: Sendable {
         try inspect(prefix, removing: true).map(\.url)
     }
 
-    private func inspect(_ prefix: Prefix, removing: Bool) throws -> [ShaderCaches.Entry] {
-        guard FEXProgramDraft.supports(prefix.metadata), prefix.directory.isFileURL else { throw Failure.unsafeState }
-        let path = try Self.plainPath(prefix.directory.path)
+    /// The scheduler and manual clear share the exact same trust boundary. No
+    /// directory is created, and no missing owner record is ever adopted.
+    func withState<T>(id: UUID, directory: URL, exclusive: Bool,
+                      _ body: (Int32, URL, Data, () throws -> Void) throws -> T) throws -> T? {
+        guard ShaderPreparation.isLocalShaderPath(directory), ShaderPreparation.isLocalShaderPath(root) else {
+            throw Failure.unsafeState
+        }
+        let path = try Self.plainPath(directory.path)
         let base = root.path.lowercased() + "/", folder = path.lowercased() + "/"
         guard !base.hasPrefix(folder), !folder.hasPrefix(base) else { throw Failure.unsafeState }
-        let uuid = prefix.id.uuidString.lowercased()
+        let uuid = id.uuidString.lowercased()
         let parent = open(root.path, Self.directoryFlags)
-        if parent < 0 && errno == ENOENT { return [] }
+        if parent < 0 && errno == ENOENT { return nil }
         guard parent >= 0 else { throw Failure.unsafeState }
         defer { close(parent) }
         let parentInfo = try Self.privateDirectory(parent)
         let state = openat(parent, uuid, Self.directoryFlags)
-        if state < 0 && errno == ENOENT { return [] } // Never create or claim state.
+        if state < 0 && errno == ENOENT { return nil } // Never create or claim state.
         guard state >= 0 else { throw Failure.unsafeState }
         defer { close(state) }
         let info = try Self.privateDirectory(state)
@@ -75,30 +80,39 @@ public struct DarwinFEXShaderCaches: Sendable {
 
         // claim() in runner.py holds this exact flock across the entire process
         // group, including shutdown. A stale socket is not a substitute for it.
-        if removing && flock(state, LOCK_EX | LOCK_NB) != 0 {
+        if exclusive && flock(state, LOCK_EX | LOCK_NB) != 0 {
             throw errno == EWOULDBLOCK ? Failure.busy : Failure.unsafeState
         }
-        try Self.verifyOwner(state: state, path: path, uuid: uuid)
+        let data = try Self.verifyOwner(state: state, path: path, uuid: uuid)
         let url = root.appendingPathComponent(uuid, isDirectory: true)
-        var caches: [Node] = []
-        for name in ["dxmt-cache", "dxmt-pipelines"] {
-            guard let file = try Self.lookup(name, at: state) else { continue }
-            guard file.st_mode & S_IFMT == S_IFDIR, file.st_mode & 0o077 == 0 else { throw Failure.unsafeState }
-            caches.append(try Node(name, at: state, info: file, device: info.st_dev, depth: 0))
-        }
-        if removing {
-            // Preflight both complete trees before the first unlink. Recheck the
-            // association after a potentially long walk, still holding the lock.
+        return try body(state, url, data) {
             let check = open(url.path, Self.directoryFlags)
             guard check >= 0 else { throw Failure.unsafeState }
             defer { close(check) }
             let current = try Self.privateDirectory(check)
-            guard current.st_ino == info.st_ino, current.st_dev == info.st_dev else { throw Failure.unsafeState }
-            try Self.verifyOwner(state: state, path: path, uuid: uuid)
-            for cache in caches { try cache.remove(at: state, device: info.st_dev) }
+            guard current.st_ino == info.st_ino, current.st_dev == info.st_dev,
+                  try Self.verifyOwner(state: state, path: path, uuid: uuid) == data else { throw Failure.unsafeState }
         }
-        return caches.map { ShaderCaches.Entry(kind: .dxmt, url: url.appendingPathComponent($0.name, isDirectory: true),
-                                               bytes: $0.bytes, shared: false) }
+    }
+
+    private func inspect(_ prefix: Prefix, removing: Bool) throws -> [ShaderCaches.Entry] {
+        guard FEXProgramDraft.supports(prefix.metadata) else { throw Failure.unsafeState }
+        return try withState(id: prefix.id, directory: prefix.directory, exclusive: removing) { state, url, _, verify in
+            let info = try Self.privateDirectory(state)
+            var caches: [Node] = []
+            for name in ["dxmt-cache", "dxmt-pipelines", "dxmt-recipes"] {
+                guard let file = try Self.lookup(name, at: state) else { continue }
+                guard file.st_mode & S_IFMT == S_IFDIR, file.st_mode & 0o077 == 0 else { throw Failure.unsafeState }
+                caches.append(try Node(name, at: state, info: file, device: info.st_dev, depth: 0))
+            }
+            if removing {
+                // Preflight all trees and recheck ownership before the first unlink.
+                try verify()
+                for cache in caches { try cache.remove(at: state, device: info.st_dev) }
+            }
+            return caches.map { ShaderCaches.Entry(kind: .dxmt, url: url.appendingPathComponent($0.name, isDirectory: true),
+                                                   bytes: $0.bytes, shared: false) }
+        } ?? []
     }
 
     private static func privateDirectory(_ fd: Int32) throws -> stat {
@@ -111,7 +125,7 @@ public struct DarwinFEXShaderCaches: Sendable {
 
     private struct Identity: Decodable { let id, runtimeID, runnerTarget: String }
 
-    private static func verifyOwner(state: Int32, path: String, uuid: String) throws {
+    private static func verifyOwner(state: Int32, path: String, uuid: String) throws -> Data {
         let prefix = open(path, directoryFlags)
         guard prefix >= 0 else { throw Failure.unsafeState }
         defer { close(prefix) }
@@ -132,6 +146,7 @@ public struct DarwinFEXShaderCaches: Sendable {
               saved.runtimeID == RuntimeStore.fexRunnerID, saved.runnerTarget == RuntimeStore.fexTarget else {
             throw Failure.unsafeState
         }
+        return data
     }
 
     private static func record(_ name: String, at parent: Int32, limit: Int, privateFile: Bool) throws -> Data {

@@ -61,6 +61,7 @@ PATCHES = (
 )
 ARCHIVE_PATCH = HERE.parents[1] / 'patches/dxmt/0022-winemetal-per-prefix-mtl-binary-archive.patch'
 ARCHIVE_ADAPTER = HERE / 'graphics-archive.py'
+RECIPE_ADAPTER = HERE / 'shader-recipes.py'
 NATIVE_PATCHES = HERE.parents[1] / 'patches/fex-darwin/dxmt'
 D3D12 = NATIVE_PATCHES  # build.py also reads the D3D12 header adapter from this directory.
 SHADER_IPC = HERE.parents[1] / 'runtime-extras/mac-host/FineWineShaderIPC.h'
@@ -132,10 +133,12 @@ def sources(src, repo, headers, mingw=None):
             raise ValueError(f'expected regular patch: {patch}')
         print(f"{PREP['sha256'](patch)}  {patch.name}", flush=True)
         if patch == ARCHIVE_PATCH:
-            if ARCHIVE_ADAPTER.is_symlink() or not ARCHIVE_ADAPTER.is_file():
-                raise ValueError(f'expected regular archive adapter: {ARCHIVE_ADAPTER}')
-            print(f"{PREP['sha256'](ARCHIVE_ADAPTER)}  {ARCHIVE_ADAPTER.name}", flush=True)
+            for adapter in (ARCHIVE_ADAPTER, RECIPE_ADAPTER):
+                if adapter.is_symlink() or not adapter.is_file():
+                    raise ValueError(f'expected regular DXMT adapter: {adapter}')
+                print(f"{PREP['sha256'](adapter)}  {adapter.name}", flush=True)
             runpy.run_path(str(ARCHIVE_ADAPTER))['apply'](src, patch)
+            runpy.run_path(str(RECIPE_ADAPTER))['apply'](src)
         else:
             git(src, 'apply', '--whitespace=error', patch)
     return re.findall(r'^_\w+', exports, re.M)

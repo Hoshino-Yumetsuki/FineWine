@@ -9,6 +9,27 @@ enum PrepareShadersCommand {
     nonisolated(unsafe) static var stopRequested = false
 
     static func run(_ args: [String]) -> Int32 {
+        if args.first == "--dxmt-local-v1" {
+            guard args.count == 1 else { return 2 }
+            signal(SIGTERM) { _ in PrepareShadersCommand.stopRequested = true }
+            do {
+                var data = Data()
+                while let part = try FileHandle.standardInput.read(upToCount: 16385 - data.count), !part.isEmpty {
+                    data.append(part)
+                    if data.count > 16384 { return 2 }
+                }
+                let request = try JSONDecoder().decode(DarwinFEXShaderPreparation.self, from: data)
+                let result = try request.run { PrepareShadersCommand.stopRequested }
+                print("prepare-shaders: DXMT built=\(result.built) skipped=\(result.skipped) failed=\(result.failed)")
+                return result.stopped || result.failed > 0 ? 1 : 0
+            } catch DarwinFEXShaderCaches.Failure.busy {
+                print("prepare-shaders: DXMT state busy or changed")
+                return 1
+            } catch {
+                print("prepare-shaders: cannot prepare the local DXMT archive")
+                return 1
+            }
+        }
         guard args.count >= 2 else {
             FileHandle.standardError.write(Data("usage: FineWine --prepare-shaders <lists folder> <cache folder> [threads] [resource folder] [modules path]\n".utf8))
             return 2

@@ -585,6 +585,14 @@ def run(command, args, prefix, state, metadata):
 def shader_session(state, config):
     # This supervisor survives a forced stop. Do not put writable native
     # telemetry in the guest's /request, /tmp, or /run/obelisk mounts.
+    # Never take a path or a recording request from prefix settings. Check the
+    # opt-in separately from the live overlay, which may be completely off.
+    config.pop('recordDXMT', None)
+    dxmt = config.get('dxmt')
+    if (config['graphics'] and isinstance(dxmt, dict) and 'pipelineArchiveMiB' in dxmt
+            and os.getenv('FINEWINE_FEX_PREPARE_SHADERS') == '1'
+            and 'fex.dxmt-recipes.v1' in presentation_features(verified_display().get('presentation'))):
+        config['recordDXMT'] = True
     if not config['graphics'] or 'tuneShaderCompilation' not in config:
         yield
         return
@@ -780,8 +788,10 @@ def presentation_features(record):
     features = settings_features(record.get('settings'))
     if record.get('metalFX') is True:
         features.append('fex.metalfx.v1')
-    if component_matches('graphics/dxmt-native.framework/Versions/A/dxmt-native', record.get('shaderIPC')):
+    if component_matches(RENDERER, record.get('shaderIPC')):
         features.append('fex.shader-overlay.v1')
+        if record.get('dxmtRecipes') is True and 'fex.pipeline-archive.v1' in features:
+            features.append('fex.dxmt-recipes.v1')
     ui = record.get('nativeUI')
     if isinstance(ui, dict):
         for feature, images in NATIVE_UI.items():

@@ -343,6 +343,11 @@ public struct RunnerClient: Sendable {
         if hello.fexSettingsFeatures?.contains(.pipelineArchive) == true {
             env[DarwinFEXGraphics.globalArchiveVariable] = DarwinFEXGraphics.globalArchiveGiB
         }
+        // Only local background preparation opts a DXMT renderer in. Unlike KK,
+        // sharing shader lists alone must never collect binary libraries.
+        if ShaderPreparation.prepares, DarwinFEXShaderPreparation.supports(hello) {
+            env[DarwinFEXGraphics.prepareVariable] = "1"
+        }
         return env
     }
 

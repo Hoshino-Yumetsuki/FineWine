@@ -80,13 +80,21 @@ def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=Fal
             }
         if shader_activity:
             dxmt = output / 'graphics/dxmt-native.framework/Versions/A/dxmt-native'
-            config['presentation']['shaderIPC'] = hashlib.sha256(dxmt.read_bytes()).hexdigest()
+            image = dxmt.read_bytes()
+            config['presentation']['shaderIPC'] = hashlib.sha256(image).hexdigest()
+            # Reuse this exact digest. Counters and 0022 predate the writer, so
+            # neither is enough to qualify an older renderer for local replay.
+            if settings and all(marker in image for marker in (b'FW_DXMT_RECIPES_DIR\0', b'.dxmtrecipe\0')):
+                config['presentation']['dxmtRecipes'] = True
     if d3d12:
         # Match the exact host and client verified at build time. The stock
         # D3D11-only framework has the same name, ID and CPU architecture.
         files = ['graphics/dxmt-native.framework/Versions/A/dxmt-native', 'windows/d3d12.dll']
         config['d3d12'] = {Path(f).name: hashlib.sha256((output / f).read_bytes()).hexdigest() for f in files}
-    (output / 'backend.json').write_text(json.dumps(config, indent=2) + '\n')
+    manifest = json.dumps(config, separators=(',', ':')) + '\n'
+    if len(manifest.encode()) > 4096:
+        raise ValueError('backend receipt exceeds the runner preflight limit')
+    (output / 'backend.json').write_text(manifest)
 
 
 def finish(output, target, d3d12, wine_source, *, shader_activity=False, wow64=False):
@@ -220,7 +228,7 @@ def package(args):
                 dxmt = runpy.run_path(str(HERE / 'build-dxmt-native.py'))
                 sha256 = dxmt['PREP']['sha256']
                 source = dict(commit=dxmt['DXMT'][0], headers=dxmt['DIRECTX'][0], shaderIPC=sha256(dxmt['SHADER_IPC']),
-                              archiveAdapter=sha256(dxmt['ARCHIVE_ADAPTER']),
+                              archiveAdapter=sha256(dxmt['ARCHIVE_ADAPTER']), recipeAdapter=sha256(dxmt['RECIPE_ADAPTER']),
                               patches=[dict(name=p.name, sha256=sha256(p)) for p in dxmt['patches'](args.d3d12)])
                 if args.d3d12:
                     source.update(d3d12Header=dxmt['D3D12_SHA'], headerAdapter=sha256(dxmt['D3D12'] / 'd3d12.h'))

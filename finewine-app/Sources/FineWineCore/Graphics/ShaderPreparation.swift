@@ -480,12 +480,16 @@ public struct ShaderListSync {
     /// Copies this Mac's finished list files, and the libraries they name, that the cloud folder
     /// does not have yet. Lists of other Macs are never sent back. Returns how many files went up.
     @discardableResult
-    public func upload(from store: ShaderRecipeStore, game: URL, machine: String) -> Int {
+    public func upload(from store: ShaderRecipeStore, game: URL, machine: String, driver: String? = nil) -> Int {
         let cloudLists = game.appendingPathComponent("lists"), cloudLibs = game.appendingPathComponent("libs")
         let haveLists = Self.names(in: cloudLists, suffix: ".jsonl")
         let haveLibs = Self.names(in: cloudLibs, suffix: ".msl.z")
         var sent = 0
         for list in store.listFiles() where list.lastPathComponent.hasPrefix(machine + "-") && !haveLists.contains(list.lastPathComponent) {
+            if let driver {
+                guard let header = ShaderRecipeStore.header(of: list), header.driver == driver, header.machine == machine
+                else { continue }
+            }
             // Libraries first: a list on the other Mac never names a library that is not there.
             var complete = true
             for lib in Self.libraries(of: list) where !haveLibs.contains("\(lib).msl.z") {

@@ -9,6 +9,9 @@ public struct DarwinFEXGraphics: Encodable, Equatable, Sendable {
     public let pipelineArchiveMiB: Int?
     public let logArchive: Bool
 
+    /// A binary capture is local to the renderer. Never inherit a host-specified directory.
+    static let prepareVariable = "FINEWINE_FEX_PREPARE_SHADERS"
+
     /// The app and FineWineRunnerPlan have separate UserDefaults domains. Only
     /// pass the selected global size through the runner, never its cache path.
     public static let globalArchiveVariable = "FINEWINE_FEX_DXMT_ARCHIVE_GIB"

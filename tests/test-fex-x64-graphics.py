@@ -36,6 +36,31 @@ class GraphicsEnvironment(unittest.TestCase):
         self.assertNotIn('FW_DXMT_PIPELINE_ARCHIVE_LOG',
                          renderer_environment({'dxmt': {'pipelineArchiveMiB': 0}}, self.state, safe_directory))
 
+    def test_recording_only_uses_a_private_state_sibling_with_a_real_archive(self):
+        recipes = self.state / 'dxmt-recipes'
+        key = 'FW_DXMT_RECIPES_DIR'
+        options = {'dxmt': {key: '/tmp', 'recordDXMT': True, 'pipelineArchiveMiB': 0}}
+        for value in (None, False, 1, '1', '/tmp'):
+            self.assertNotIn(key, renderer_environment(dict(options, recordDXMT=value), self.state, safe_directory))
+        self.assertNotIn(key, renderer_environment({'recordDXMT': True, 'dxmt': {}}, self.state, safe_directory))
+        self.assertFalse(recipes.exists())
+        options['recordDXMT'] = True
+        env = renderer_environment(options, self.state, safe_directory)
+        self.assertEqual(env[key], str(recipes))
+        self.assertEqual(recipes.stat().st_mode & 0o777, 0o700)
+        recipes.chmod(0o755)
+        with self.assertRaises(ValueError):
+            renderer_environment(options, self.state, safe_directory)
+        recipes.rmdir()
+        recipes.symlink_to(self.archive)
+        with self.assertRaises(ValueError):
+            renderer_environment(options, self.state, safe_directory)
+        for path in ('Library/Mobile Documents', 'library/CloudStorage'):
+            dest = self.state / path / 'home'
+            dest.mkdir(parents=True)
+            self.assertNotIn(key, renderer_environment(options, dest, safe_directory))
+            self.assertFalse((dest / 'dxmt-recipes').exists())
+
     def test_invalid_budget_never_degrades_to_unlimited_or_creates_a_directory(self):
         invalid = [None, [], '0', True, {'logArchive': 1}]
         invalid += [{'pipelineArchiveMiB': mib} for mib in (None, True, False, '0', 0.0, -1024, 1, 1 << 43)]
