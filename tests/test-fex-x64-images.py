@@ -1,5 +1,6 @@
 """Static Darwin host and Wine image checks. No inspected code is run."""
 
+import hashlib
 import importlib.util
 import json
 import runpy
@@ -374,6 +375,13 @@ class LayoutTests(unittest.TestCase):
             path.write_bytes(data)
             if path.name in ('wsd', 'FineWineRunnerPlan', 'virgl_test_server', 'virgl_render_server'):
                 path.chmod(0o755)
+        (self.unix / 'nptunix.so').write_bytes(elf(62))
+        (self.windows / 'nptunix.dll').write_bytes(pe())
+        self.build = runpy.run_path(str(REPO / 'scripts/fex-x64/build.py'))
+        self.neptune = self.build['neptune_bridge'](self.root)
+        self.neptune.update({name: hashlib.sha256(files['windows/' + name]).hexdigest()
+                             for name in ('d3d11.dll', 'dxgi.dll')})
+        self.build['graphics_manifest'](self.root, False, neptune=self.neptune)
         return files
 
     def test_graphics_required_files_and_architectures(self):
@@ -396,6 +404,38 @@ class LayoutTests(unittest.TestCase):
                 images.verify(self.root, graphics=True)
             path.write_bytes(data)
 
+    def test_neptune_requires_both_verified_clients_and_their_wine_bridge(self):
+        self.graphics()
+        record = self.root / 'backend.json'
+        config = json.loads(record.read_bytes())
+        self.assertEqual(config['neptune'], self.neptune)
+        for path in (self.root / 'windows/d3d11.dll', self.root / 'windows/dxgi.dll',
+                     self.windows / 'nptunix.dll', self.unix / 'nptunix.so'):
+            saved = path.read_bytes()
+            path.write_bytes(saved + b'old build')
+            # Even before packaging, recomputing the manifest must not bless the wrong file.
+            self.build['graphics_manifest'](self.root, False, neptune=self.neptune)
+            with self.subTest(stale=path), self.assertRaisesRegex(ValueError, path.name + '.*Neptune'):
+                images.verify(self.root, graphics=True)
+            path.unlink()
+            with self.subTest(missing=path), self.assertRaisesRegex(ValueError, path.name):
+                images.verify(self.root, graphics=True)
+            original = self.root / 'original'
+            original.write_bytes(saved)
+            path.symlink_to(original)
+            with self.subTest(link=path), self.assertRaisesRegex(ValueError, path.name):
+                images.verify(self.root, graphics=True)
+            path.unlink()
+            original.rename(path)
+        images.verify(self.root, graphics=True)
+        for bad in (None, {}, {**self.neptune, 'nptunix.so': None}, {**self.neptune, 'extra': 'abc'}):
+            record.write_text(json.dumps(dict(config, neptune=bad)))
+            with self.assertRaisesRegex(ValueError, 'invalid Neptune'):
+                images.verify(self.root, graphics=True)
+        record.unlink()
+        with self.assertRaisesRegex(ValueError, 'invalid Neptune'):
+            images.verify(self.root, graphics=True)
+
     def test_optional_d3d12_requires_a_matched_native_host_and_client(self):
         self.graphics()
         vtest = self.root / 'graphics/bin/virgl_test_server'
@@ -408,8 +448,13 @@ class LayoutTests(unittest.TestCase):
         client.write_bytes(pe())
         with self.assertRaisesRegex(ValueError, 'without matching'):
             images.verify(self.root, graphics=True)
-        manifest = runpy.run_path(str(REPO / 'scripts/fex-x64/build.py'))['graphics_manifest']
-        manifest(self.root, True)
+        self.neptune['d3d12.dll'] = hashlib.sha256(pe()).hexdigest()
+        manifest = self.build['graphics_manifest']
+        client.write_bytes(pe() + b'stale before packaging')
+        manifest(self.root, True, neptune=self.neptune)
+        with self.assertRaisesRegex(ValueError, 'd3d12.dll.*D3D12 build'):
+            images.verify(self.root, graphics=True)
+        client.write_bytes(pe())
         images.verify(self.root, graphics=True)
         record = self.root / 'backend.json'
         metadata = json.loads(record.read_bytes())
@@ -417,7 +462,7 @@ class LayoutTests(unittest.TestCase):
         record.write_text(json.dumps(metadata))
         with self.assertRaisesRegex(ValueError, 'invalid D3D12 build'):
             images.verify(self.root, graphics=True)
-        manifest(self.root, True)
+        manifest(self.root, True, neptune=self.neptune)
         for path, replacement, error in ((vtest, macho() + b'older vtest', 'D3D12 build'),
                                           (worker, macho() + b'older worker', 'D3D12 build'),
                                           (host, macho(kind=6) + b'mismatch', 'D3D12 build'),
@@ -436,7 +481,7 @@ class LayoutTests(unittest.TestCase):
             record.write_text(json.dumps({'d3d12': bad}))
             with self.assertRaisesRegex(ValueError, 'invalid D3D12'):
                 images.verify(self.root, graphics=True)
-        manifest(self.root, False)
+        manifest(self.root, False, neptune=self.neptune)
         images.verify(self.root, graphics=True)
 
     def test_graphics_rejects_x64_directory_and_wrong_library_type(self):

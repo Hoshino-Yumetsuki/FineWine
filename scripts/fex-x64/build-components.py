@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+import json
 import os
 from pathlib import Path
 import platform
@@ -91,8 +92,9 @@ def snapshot(args, src):
 
 
 def apply_patches(src, directories):
+    applied = []
     if not directories:
-        return
+        return applied
     # Never let git apply discover the enclosing FineWine checkout.
     subprocess.run([*GIT, 'init', '-q', '--template=', src], check=True)
     cmd = [*GIT, '-C', src, 'apply', '-p1']
@@ -102,8 +104,11 @@ def apply_patches(src, directories):
         for patch in patches:
             require(not patch.is_symlink() and patch.is_file(), f'not a regular patch: {patch}')
             diff = patch.read_bytes()
-            print(f'Applying {patch}  sha256={hashlib.sha256(diff).hexdigest()}', flush=True)
+            digest = hashlib.sha256(diff).hexdigest()
+            print(f'Applying {patch}  sha256={digest}', flush=True)
             subprocess.run(cmd, input=diff, check=True)
+            applied.append(dict(name=patch.name, sha256=digest))
+    return applied
 
 
 def check_compilers(tools, binaries):
@@ -142,7 +147,8 @@ def build_neptune(args):
     ninja = shutil.which('ninja', path=f"{python.parent}:{os.environ.get('PATH', '')}")
     require(ninja, 'ninja not found in PATH')
     ninja = Path(ninja).absolute()
-    with workspace(args, DLLS, tools.parent, pyroot) as work:
+    outputs = (*DLLS, 'neptune-source.json') if args.receipt else DLLS
+    with workspace(args, outputs, tools.parent, pyroot) as work:
         (work / 'bin/ninja').symlink_to(ninja)
         os.environ.update(PATH=f'{work}/bin:{python.parent}:{SYSTEM_PATH}',
                           CC_FOR_BUILD='/usr/bin/clang', CXX_FOR_BUILD='/usr/bin/clang++')
@@ -155,12 +161,18 @@ def build_neptune(args):
         for dll in DLLS:
             definition = (src / 'mesa' / DRIVER / dll).with_suffix('.def')
             exports[dll] = neptune_exports(definition.read_text())
-        apply_patches(src, args.patch_dir)
+        patches = apply_patches(src, args.patch_dir)
         compile_neptune(work, tools, python, ninja, args.jobs)
+        images = {}
         for dll in DLLS:
             built = work / 'client' / DRIVER / dll
-            verify_neptune(tools, built, exports[dll])
+            images[dll] = verify_neptune(tools, built, exports[dll])
             os.link(built, work / 'result' / dll)
+        if args.receipt:
+            # The digests printed by the export check, not a later scan of the install tree.
+            with (work / 'result/neptune-source.json').open('x') as stream:
+                json.dump(dict(commit=args.pin.commit, patches=patches, sha256=images), stream, indent=2)
+                stream.write('\n')
 
 
 def compile_neptune(work, tools, python, ninja, jobs):
@@ -205,7 +217,9 @@ def verify_neptune(tools, path, exports):
     if (len(entries) != len(exports) or actual.keys() != exports.keys() or
             any(ordinal is not None and actual[name] != ordinal for name, ordinal in exports.items())):
         raise ValueError(f'{path}: exports differ from pinned .def')
-    print(f'{sha256(path)}  {path.name}  ({len(exports)} exports)')
+    digest = sha256(path)
+    print(f'{digest}  {path.name}  ({len(exports)} exports)')
+    return digest
 
 
 # Build tools common to the Wine and graphics targets. Never execute a
@@ -228,6 +242,7 @@ def bison():
 def arguments(argv):
     parser = argparse.ArgumentParser(prog='build-neptune.sh', description=__doc__, allow_abbrev=False)
     parser.set_defaults(target='neptune', pin=NEPTUNE)
+    parser.add_argument('--receipt', action='store_true', help='include neptune-source.json for the runner packager')
     parser.add_argument('--output', type=Path, required=True, help='new directory for verified outputs only')
     parser.add_argument('--source', type=Path, default=LOCAL / NEPTUNE.path, help=f'local checkout of {NEPTUNE.commit}')
     parser.add_argument('--patch-dir', type=Path, action='append', default=[], help='trusted *.patch or *.diff files')

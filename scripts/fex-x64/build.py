@@ -54,7 +54,8 @@ def probes(out, d3d12=False):
         check_pe((out / dest).read_bytes())
 
 
-def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=False, wow64=False, settings=False):
+def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shader_activity=False,
+                      wow64=False, settings=False):
     config = dict(graphics=True, engine='fex-darwin')
     if wow64:
         config['wow64'] = True
@@ -111,20 +112,27 @@ def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=Fal
             # neither is enough to qualify an older renderer for local replay.
             if settings and all(marker in image for marker in (b'FW_DXMT_RECIPES_DIR\0', b'.dxmtrecipe\0')):
                 config['presentation']['dxmtRecipes'] = True
+    if neptune is not None:
+        # Preserve the D3D12 receipt shape, with exactly one digest for each client.
+        config['neptune'] = {name: digest for name, digest in neptune.items() if name != 'd3d12.dll'}
     if d3d12:
         # A stock worker has the same CPU architecture and path but different
         # D3D12 support-query semantics. Bind the final, signed image too.
-        files = ['graphics/dxmt-native.framework/Versions/A/dxmt-native', 'windows/d3d12.dll',
+        files = ['graphics/dxmt-native.framework/Versions/A/dxmt-native',
                  'graphics/libexec/virgl_render_server', 'graphics/bin/virgl_test_server']
         config['d3d12'] = {Path(f).name: hashlib.sha256((output / f).read_bytes()).hexdigest() for f in files}
+        if not neptune or 'd3d12.dll' not in neptune:
+            raise ValueError('missing Neptune D3D12 client receipt')
+        config['d3d12']['d3d12.dll'] = neptune['d3d12.dll']
     manifest = json.dumps(config, separators=(',', ':')) + '\n'
-    if len(manifest.encode()) > 4096:
+    if len(manifest.encode()) > 8192:
         raise ValueError('backend receipt exceeds the runner preflight limit')
     (output / 'backend.json').write_text(manifest)
 
 
-def finish(output, target, d3d12, wine_source, *, shader_activity=False, wow64=False):
-    graphics_manifest(output, d3d12, wow64=wow64)
+def finish(output, target, d3d12, wine_source, *, neptune, shader_activity=False, wow64=False):
+    # Do not let either manifest pass re-seal unrelated DLLs copied into the runtime.
+    graphics_manifest(output, d3d12, neptune=neptune, wow64=wow64)
     run(sys.executable, '-IB', HERE / 'verify-images.py', '--graphics', output)
     for name in ('fex-x64-echo.exe', 'fex-x64-cjk.exe'):
         (output / 'probes' / name).rename(output / name)
@@ -150,7 +158,8 @@ def finish(output, target, d3d12, wine_source, *, shader_activity=False, wow64=F
     # Use a single verified binary for both paths, including after signing.
     (output / 'bin/wsd').unlink()
     os.link(path, output / 'bin/wsd')
-    graphics_manifest(output, d3d12, signed_display=path, shader_activity=shader_activity, wow64=wow64, settings=True)
+    graphics_manifest(output, d3d12, neptune=neptune, signed_display=path, shader_activity=shader_activity,
+                      wow64=wow64, settings=True)
     manifest = dict(formatVersion=3, kind='runner', id='fex-darwin-x64', version='0.2.0',
                     name='FineWine FEX x64 · Darwin', root=str(target.resolve()), runner='runner.py', runnerProtocol=1)
     (output / 'runtime.json').write_text(json.dumps(manifest, indent=2) + '\n')
@@ -168,12 +177,21 @@ def build_plan(output):
     shutil.copy(path, output)
 
 
+def neptune_bridge(stage):
+    # Read the just-verified Wine DESTDIR, before the package is assembled.
+    images = runpy.run_path(str(HERE / 'verify-images.py'))
+    lib = stage / images['WINE'] / 'lib/wine'
+    return {name: hashlib.sha256((lib / arch / name).read_bytes()).hexdigest()
+            for name, arch in images['NEPTUNE_BRIDGE'].items()}
+
+
 def build_wine(work, output, driver_fixtures=False, *, wow64=False):
     # No Wine binaries in the dependency archive. Rebuild server, loader,
     # Windows DLLs, Unix modules and drivers together from one source export.
     run(HERE / 'compile-wine.sh', '--source', work / 'src', '--runtime', output,
         '--dev', work / 'dev', '--output', work / 'wine', *(['--driver-fixtures'] if driver_fixtures else []),
         *(['--wow64'] if wow64 else []))
+    bridge = neptune_bridge(work / 'wine')
     (work / 'wine/opt').rename(output / 'opt')
     if driver_fixtures:
         # Not a probe mount. Only the isolated test harness stages these files.
@@ -182,6 +200,7 @@ def build_wine(work, output, driver_fixtures=False, *, wow64=False):
     licenses.mkdir()
     for name in ('LICENSE', 'COPYING.LIB', 'AUTHORS', 'finewine-source.json'):
         shutil.copy(work / 'src' / name, licenses)
+    return bridge
 
 
 def stage_kmdf(output, provider, digest):
@@ -275,7 +294,7 @@ def package(args):
             host = pool.submit(run, '/usr/bin/nice', '-n', '10', HERE / 'build-host.sh', work / 'host')
             plan = pool.submit(build_plan, work / 'FineWineRunnerPlan')
             windows = pool.submit(probes, work / 'probes', args.d3d12)
-            neptune = pool.submit(run, HERE / 'build-neptune.sh', '--patch-dir', PATCHES / 'neptune',
+            neptune = pool.submit(run, HERE / 'build-neptune.sh', '--receipt', '--patch-dir', PATCHES / 'neptune',
                                   '--output', work / 'neptune')
             aliases = pool.submit(run, HERE / 'export-fonts.sh', work / 'font-aliases.reg')
             run(*deps, '--output', output)
@@ -284,7 +303,7 @@ def package(args):
                 renderer = pool.submit(build_render_server, work, args.cache, output)
             source.result()
             headers.result()
-            build_wine(work, output, args.driver_fixtures, wow64=args.wow64)
+            bridge = build_wine(work, output, args.driver_fixtures, wow64=args.wow64)
             if args.kmdf_provider:
                 stage_kmdf(output, args.kmdf_provider, args.kmdf_sha256)
             for task in (host, windows, aliases, neptune, plan):
@@ -302,6 +321,8 @@ def package(args):
                 if args.d3d12:
                     source.update(d3d12Header=dxmt['D3D12_SHA'], headerAdapter=sha256(dxmt['D3D12'] / 'd3d12.h'))
                 (output / 'licenses/dxmt-source.json').write_text(json.dumps(source, indent=2) + '\n')
+        receipt = (work / 'neptune/neptune-source.json').rename(output / 'licenses/neptune-source.json')
+        clients = json.loads(receipt.read_bytes())['sha256']
         if not args.d3d12:
             (work / 'neptune/d3d12.dll').unlink()
         (work / 'neptune').rename(output / 'windows')
@@ -310,7 +331,8 @@ def package(args):
         (work / 'FineWineRunnerPlan').rename(output / 'bin/FineWineRunnerPlan')
         (work / 'host/licenses/fex-darwin').rename(output / 'licenses/fex-darwin')
         (work / 'probes').rename(output / 'probes')
-        finish(output, target, args.d3d12, work / 'src', shader_activity=metal is not None, wow64=args.wow64)
+        finish(output, target, args.d3d12, work / 'src', neptune={**clients, **bridge},
+               shader_activity=metal is not None, wow64=args.wow64)
         runpy.run_path(str(HERE / 'prepare-display.py'))['publish'](output, target)
     print(f'Built {target}. No app or prefix was changed.')
 

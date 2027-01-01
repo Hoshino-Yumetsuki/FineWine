@@ -17,6 +17,8 @@ WINE = 'opt/wine-devel'
 UNIX = 'x86_64-unix'
 WINDOWS = 'x86_64-windows'
 WOW64 = 'i386-windows'
+NEPTUNE_BRIDGE = {'nptunix.dll': WINDOWS, 'nptunix.so': UNIX}
+NEPTUNE_CLIENTS = ('d3d11.dll', 'dxgi.dll')
 UNIX_LOADERS = {'wine', 'wine-preloader', 'wine64', 'wine64-preloader'}
 SYSTEM_PE = {
     'ntdll.dll', 'kernel32.dll', 'kernelbase.dll', 'advapi32.dll', 'user32.dll',
@@ -247,7 +249,7 @@ def check_image(name, role, data):
     return 1
 
 
-def check_file(folder, name, role, expected=None):
+def check_file(folder, name, role, expected=None, *, build='D3D12'):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
     try:
         info = os.fstat(fd)
@@ -260,7 +262,7 @@ def check_file(folder, name, role, expected=None):
         with mmap.mmap(fd, 0, access=mmap.ACCESS_READ) as data:
             result = check_image(name, role, data)
             if expected is not None and hashlib.sha256(data).hexdigest() != expected:
-                raise ValueError('does not match the D3D12 build')
+                raise ValueError(f'does not match the {build} build')
             return result
     except ValueError as error:
         raise ValueError(f'{name}: {error}') from error
@@ -321,20 +323,32 @@ def backend_config(base):
     fd = os.open('backend.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=base)
     with os.fdopen(fd, 'rb') as stream:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 4096:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 8192:
             raise ValueError('invalid backend.json')
-        config = json.load(stream)
+        data = stream.read(8193)
+        if len(data) > 8192:
+            raise ValueError('invalid backend.json')
+        config = json.loads(data)
     if not isinstance(config, dict) or not isinstance(config.get('wow64', False), bool):
         raise ValueError('invalid backend.json')
     return config
 
 
 def check_graphics(base, config=None):
-    pair = (backend_config(base) if config is None else config).get('d3d12', {})
+    if config is None:
+        config = backend_config(base)
+    pair = config.get('d3d12', {})
     required = {'dxmt-native', 'd3d12.dll', 'virgl_render_server', 'virgl_test_server'}
     if not isinstance(pair, dict) or (pair and (set(pair) != required or
                                                not all(isinstance(v, str) for v in pair.values()))):
         raise ValueError('invalid D3D12 build record')
+    neptune = config.get('neptune')
+    if (not isinstance(neptune, dict) or set(neptune) != {*NEPTUNE_CLIENTS, *NEPTUNE_BRIDGE}
+            or not all(isinstance(v, str) for v in neptune.values())):
+        raise ValueError('invalid Neptune build record')
+    for name, arch in NEPTUNE_BRIDGE.items():
+        with directory(base, f'{WINE}/lib/wine/{arch}') as folder:
+            check_file(folder, name, arch, neptune[name], build='Neptune')
     with directory(base, 'graphics') as graphics:
         if any(name.lower() == 'x86_64' for name in os.listdir(graphics)):
             raise ValueError('unexpected graphics/x86_64')
@@ -347,8 +361,8 @@ def check_graphics(base, config=None):
         with directory(graphics, 'dxmt-native.framework/Versions/A') as framework:
             check_file(framework, 'dxmt-native', 'dylib', pair.get('dxmt-native'))
     with directory(base, 'windows') as windows:
-        for name in ('d3d11.dll', 'dxgi.dll'):
-            check_file(windows, name, WINDOWS)
+        for name in NEPTUNE_CLIENTS:
+            check_file(windows, name, WINDOWS, neptune[name], build='Neptune')
         if pair:
             check_file(windows, 'd3d12.dll', WINDOWS, pair['d3d12.dll'])
             with directory(base, 'probes') as probes:

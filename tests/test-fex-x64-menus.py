@@ -185,7 +185,7 @@ class MenuResources(unittest.TestCase):
 
         # No real codesigning, runtime invocation, Wine or display server.
         with patch.dict(finish.__globals__, run=intercept):
-            finish(output, self.work / 'target', False, self.source)
+            finish(output, self.work / 'target', False, self.source, neptune={})
         backend = json.loads((output / 'backend.json').read_text())
         self.assertEqual(backend['fullscreen'], hashlib.sha256(b'sealed display').hexdigest())
         self.assertEqual((output / 'bin/wsd').read_bytes(), b'sealed display')

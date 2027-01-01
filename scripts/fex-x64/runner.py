@@ -799,8 +799,8 @@ def verified_display():
     # A copied display bundle can lose its hard link. Verify both files.
     try:
         with regular_file(ROOT / 'backend.json') as stream:
-            data = stream.read(4097)
-        config = json.loads(data) if len(data) <= 4096 else None
+            data = stream.read(8193)
+        config = json.loads(data) if len(data) <= 8192 else None
         if isinstance(config, dict) and all(component_matches(name, config.get('fullscreen'))
                 for name in ('bin/wsd', 'FineWine FEX Display.app/Contents/MacOS/wsd')):
             return config

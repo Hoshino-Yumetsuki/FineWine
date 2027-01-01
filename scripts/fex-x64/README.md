@@ -125,7 +125,14 @@ python3 -IB scripts/fex-x64/build.py --output "$RT" --d3d12
 ```
 
 The build checks PE exports and pinned ordinals as well as both sets of native
-exports. `runner.py hello` advertises `fex.d3d12.v1` only when the graphics
+exports. `build-neptune.sh --receipt` records the exact client digests printed at
+export verification, the pinned commit and the applied patches. The packager
+moves that file to `licenses/neptune-source.json`. Graphics preflight requires
+`backend.json` (at most 8192 bytes) to match the installed D3D11 and DXGI clients
+and the `nptunix.dll` / `nptunix.so` pair from the Wine build. Older packages
+without the pair receipt need to be rebuilt before bundling with this verifier.
+
+`runner.py hello` advertises `fex.d3d12.v1` only when the graphics
 preflight verifies both signed servers, native DXMT and AMD64 `d3d12.dll` hashes in `backend.json`
 and the D3D12 probe image. This is a **package check**, not a GPU capability
 query. FineWine shows an experimental DXMT status, not a renderer selector.
