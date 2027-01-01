@@ -12,7 +12,7 @@ Generated-by: LLM
 diff --git a/wsd/wsd.m b/wsd/wsd.m
 --- a/wsd/wsd.m
 +++ b/wsd/wsd.m
-@@ -215,10 +215,24 @@
+@@ -215,8 +215,22 @@
  @interface WsdNSWindow : NSWindow
  /* WSD_STYLE_NOACTIVATE (WS_EX_NOACTIVATE): a click on the window leaves the keyboard where it was */
  @property BOOL noActivate, clientRestore;
@@ -35,8 +35,6 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 +  return rect;
 +}
  @end
- 
- @class FWMenuBridge;
 @@ -1358,6 +1372,7 @@
      owner = nil;
      break;
