@@ -1648,8 +1648,10 @@ struct PrefixDiagnosticsCard: View {
                             HStack(alignment: .top, spacing: 8) {
                                 Image(systemName: finding.severity == .problem
                                       ? "exclamationmark.octagon.fill"
-                                      : "exclamationmark.triangle.fill")
-                                    .foregroundStyle(finding.severity == .problem ? .red : .orange)
+                                      : finding.kind == .fexLocalInitialized ? "checkmark.circle.fill"
+                                      : finding.kind == .fexBusy ? "clock" : "exclamationmark.triangle.fill")
+                                    .foregroundStyle(finding.severity == .problem ? Color.red :
+                                                     finding.kind == .fexLocalInitialized ? Color.green : Color.orange)
                                 Text(finding.detail)
                                     .font(.callout)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -1737,6 +1739,8 @@ struct PrefixDiagnosticsCard: View {
                 }
             }
         }
-        .task(id: "\(prefix.id)|\(model.isOnRunner(prefix))") { await reload() }
+        .task(id: "\(prefix.id)|\(model.isOnRunner(prefix))|\(prefix.isFEXMetadataPrefix && model.isRunning(prefix))") {
+            await reload()
+        }
     }
 }

@@ -1,18 +1,19 @@
 import Foundation
 
-/// What can be told about a prefix's state from its folder alone, without starting Wine: the
+/// What can be told about a prefix's local files without starting Wine or a runner: the
 /// things that make programs fail to start, or that are known to make one fail, put in words
 /// for a bug report (`LogCollector`'s `summary.txt`). It only reads; nothing is repaired.
 public struct PrefixHealth {
     public enum Severity: String, Sendable {
         /// Programs cannot start until it is dealt with.
         case problem
-        /// Not wrong in itself, but known to go with a failure.
+        /// Informational, including the scope or limitations of a local check.
         case notice
     }
 
     public enum Kind: String, CaseIterable, Sendable {
         case notInitialized, missingDriveC, driveCLink, microsoftVisualCpp, lowDiskSpace, runnerNotChecked
+        case fexLocalInitialized, fexIdentityConflict, fexBusy, fexUntrusted
     }
 
     public struct Finding: Equatable, Sendable {
@@ -23,6 +24,8 @@ public struct PrefixHealth {
 
     /// The free space on the volume that holds a folder, or nil when it cannot be read.
     public var freeBytes: (URL) -> Int64?
+    /// Tests can supply an isolated home without changing the process environment.
+    var fexHealth: DarwinFEXHealth?
 
     public init(freeBytes: @escaping (URL) -> Int64? = PrefixHealth.volumeFreeBytes) {
         self.freeBytes = freeBytes
@@ -53,10 +56,15 @@ public struct PrefixHealth {
     /// `runtime` is the one the prefix runs on, when there is one: it tells whether Microsoft's
     /// Visual C++ libraries are still a problem.
     public func check(_ prefix: Prefix, runtime: WineRuntime? = nil) -> [Finding] {
+        // Manifest identity only: even querying runnerHello or isUsable can start a process.
+        if prefix.isFEXMetadataPrefix, let runtime, runtime.isRunner, runtime.id == RuntimeStore.fexRunnerID,
+           runtime.manifest.runnerProtocol == RuntimeManifest.runnerProtocolVersion {
+            return (fexHealth ?? DarwinFEXHealth()).check(prefix, freeBytes: freeBytes)
+        }
         // The UI may supply bundled Wine when the named runtime is missing. Only
         // a matching Wine runtime overrides old runner metadata after a switch.
         let missingRuntime = runtime == nil || runtime?.id != prefix.metadata.runtimeID
-        if runtime?.isRunner == true || (missingRuntime && prefix.metadata.looksLikeRunnerPrefix) {
+        if prefix.isFEXMetadataPrefix || runtime?.isRunner == true || (missingRuntime && prefix.metadata.looksLikeRunnerPrefix) {
             // An empty list would tell both diagnostic summaries that nothing was wrong.
             return [Finding(kind: .runnerNotChecked, severity: .notice,
                             detail: "Not checked: the runner manages the C: drive separately from this metadata folder.")]

@@ -24,6 +24,12 @@ public struct DarwinFEXShaderCaches: Sendable {
     init(environment: [String: String] = ProcessInfo.processInfo.environment,
          home: URL = FileManager.default.homeDirectoryForCurrentUser,
          isolated: Bool = FineWinePaths.isIsolatedDevelopment) throws {
+        root = try Self.stateRoot(environment: environment, home: home, isolated: isolated).url
+    }
+
+    // Health checks walk from this same home one component at a time, without creating the root.
+    static let statePath = "Library/Application Support/FineWine-FEX-Darwin"
+    static func stateRoot(environment: [String: String], home: URL, isolated: Bool) throws -> (home: URL, url: URL) {
         let path: String
         if let override = environment[FineWinePaths.homeOverrideVariable], override.hasPrefix("/") {
             path = override
@@ -32,8 +38,8 @@ public struct DarwinFEXShaderCaches: Sendable {
         } else {
             path = environment["HOME"] ?? home.path
         }
-        root = URL(fileURLWithPath: try Self.plainPath(path), isDirectory: true)
-            .appendingPathComponent("Library/Application Support/FineWine-FEX-Darwin", isDirectory: true)
+        let base = URL(fileURLWithPath: try Self.plainPath(path), isDirectory: true)
+        return (base, base.appendingPathComponent(statePath, isDirectory: true))
     }
 
     /// runner.py expands just these two Darwin aliases before writing runner.owner.
