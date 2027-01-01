@@ -1,0 +1,66 @@
+wsd: present connection-owned native MessageBox alerts asynchronously
+
+Use the existing optional HELLO word, WSD writer and delivery counter.
+Release native alerts before their owners at disconnect. Reuse 0103's
+NSAlert layout separately from its modal loop and response handling.
+
+Test: tests/winemac/fex-alerts.sh <prepared-wsd>
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -591,7 +591,7 @@
+   dispatch_async(g_audio_clock_queue, ^{ audio_clock_follow(a, NO); });
+ }
+
+-@class WineProgress;
++@class WineProgress, FWNativeAlert;
+ @interface WsdClient : NSObject
+ @property int fd;
+ @property pid_t pid;
+@@ -606,6 +606,7 @@
+ @property(strong) NSArray *pendingIconImages; /* APP_ICON before the first eligible window */
+ @property(strong) NSImage *programIcon;
+ @property(strong) NSMutableDictionary<NSNumber *, WineProgress *> *progressPanels;
++@property(strong) NSMutableDictionary<NSNumber *, FWNativeAlert *> *nativeAlerts;
+ @property(nonatomic) uint64_t progressBytesWritten; /* delivery boundary for queued progress events */
+ @property IOPMAssertionID displayAssertion; /* SCREEN_SAVER 0 holds the display on, kIOPMNullAssertionID otherwise */
+ @property BOOL dead;
+@@ -2107,6 +2108,7 @@
+ }
+
+ #import "FineWineProgress.h"
++#import "FineWineAlerts.h"
+
+ @implementation WsdClient
+ - (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
+@@ -2157,6 +2159,7 @@
+ - (void)close {
+   if (self.dead) return;
+   self.dead = YES;
++  for (FWNativeAlert *alert in self.nativeAlerts.allValues) [alert end];
+   for (WineProgress *progress in self.progressPanels.allValues) [progress end];
+   for (WsdClient *host in g_clients.allObjects)
+     for (WsdWindow *w in host.windows.allValues)
+@@ -2498,7 +2501,7 @@
+     g_display = r;
+     LOG("client %d hello version %u", self.pid, m->version);
+     /* Only clients that request this extension get the extra word. */
+-    uint32_t query = 0, caps = FW_WSD_CAP_MENU | FW_WSD_CAP_PROGRESS;
++    uint32_t query = 0, caps = FW_WSD_CAP_MENU | FW_WSD_CAP_PROGRESS | FW_WSD_CAP_ALERT;
+     if (n == sizeof(*m) + sizeof(query)) memcpy(&query, d + sizeof(*m), sizeof(query));
+     NSData *extra = query == FW_WSD_CAP_QUERY ? [NSData dataWithBytes:&caps length:sizeof(caps)] : nil;
+     [self send:WSD_EV_HELLO payload:&r len:sizeof(r) extra:extra];
+@@ -2770,6 +2773,10 @@
+     }
+     break;
+   }
++  case FW_WSD_ALERT_BEGIN:
++  case FW_WSD_ALERT_END:
++    [self handleAlert:type data:d len:n];
++    break;
+   case FW_WSD_PROGRESS_BEGIN:
+   case FW_WSD_PROGRESS_UPDATE:
+   case FW_WSD_PROGRESS_END:

@@ -1,0 +1,141 @@
+wineobelisk: share the acknowledged WSD panel transport with native alerts
+
+Match tokens, message class and response range on the sole WSD reader.
+Only the owner of this socket can end a panel. Neither late replies nor
+an interrupted connection can become a successful button press.
+
+Test: tests/runtime/fex-x64-alert.c and tests/test-fex-x64-native-alert-series.py
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/unixlib.h b/dlls/wineobelisk.drv/unixlib.h
+--- a/dlls/wineobelisk.drv/unixlib.h
++++ b/dlls/wineobelisk.drv/unixlib.h
+@@ -22,4 +22,5 @@
+ #include "wine/unixlib.h"
+ #include "finewine-progress.h"
++#include "finewine-alert.h"
+
+ enum obeliskdrv_unix_func
+@@ -54,4 +55,12 @@
+ };
+
++struct obeliskdrv_alert_submit
++{
++    struct obeliskdrv_progress_params args;
++    struct macdrv_alert_request request;
++    WCHAR strings[(4096 - sizeof(struct fw_progress) - sizeof(struct macdrv_alert_request)) / sizeof(WCHAR)];
++};
++
++C_ASSERT( sizeof(struct obeliskdrv_alert_submit) == 4104 );
+ C_ASSERT( sizeof(struct obeliskdrv_progress_params) == 16 );
+ C_ASSERT( sizeof(struct obeliskdrv_progress_submit) == 4104 );
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -2004,5 +2004,6 @@
+     while (wsd_read( &hdr, payload ))
+     {
+-        if (hdr.type == FW_WSD_PROGRESS_EVENT) progress_event( payload, hdr.len );
++        if (hdr.type == FW_WSD_PROGRESS_EVENT || hdr.type == FW_WSD_ALERT_EVENT)
++            progress_event( hdr.type, payload, hdr.len );
+         else handle_event( &hdr, payload );
+     }
+diff --git a/dlls/wineobelisk.drv/progress.h b/dlls/wineobelisk.drv/progress.h
+--- a/dlls/wineobelisk.drv/progress.h
++++ b/dlls/wineobelisk.drv/progress.h
+@@ -6,5 +6,5 @@
+ {
+     struct fw_progress id;
+-    UINT status;
++    UINT status, buttons; /* zero buttons denotes an ordinary progress panel */
+     BOOL pending;
+ };
+@@ -24,5 +24,5 @@
+ }
+
+-static void progress_event( const void *data, UINT len )
++static void progress_event( UINT type, const void *data, UINT len )
+ {
+     struct fw_progress_event event;
+@@ -31,10 +31,11 @@
+     if (len != sizeof(event)) return;
+     memcpy( &event, data, sizeof(event) );
+-    if (!event.token || event.reserved || event.status > FW_PROGRESS_CANCELLED) return;
++    if (!event.token || event.reserved) return;
+     pthread_mutex_lock( &progress_lock );
+     panel = progress_find( event.token );
+-    if (panel && (event.status == FW_PROGRESS_FAILED ||
+-                  (panel->pending && event.status == FW_PROGRESS_SHOWN) ||
+-                  (panel->status == FW_PROGRESS_SHOWN && event.status == FW_PROGRESS_CANCELLED)))
++    if (panel && type == (panel->buttons ? FW_WSD_ALERT_EVENT : FW_WSD_PROGRESS_EVENT) &&
++        (event.status == FW_PROGRESS_FAILED || (panel->pending && event.status == FW_PROGRESS_SHOWN) ||
++         (panel->status == FW_PROGRESS_SHOWN && event.status >= FW_ALERT_ANSWERED &&
++          event.status - FW_ALERT_ANSWERED < (panel->buttons ? panel->buttons : 1))))
+     {
+         panel->status = event.status;
+@@ -54,5 +55,6 @@
+ }
+
+-static NTSTATUS progress_begin( struct obeliskdrv_progress_params *args, const struct macdrv_progress_request *req )
++static NTSTATUS progress_begin( struct obeliskdrv_progress_params *args, const void *req,
++                                UINT size, UINT buttons )
+ {
+     struct progress_panel *panel;
+@@ -69,5 +71,5 @@
+     }
+     id.token = ++progress_serial;
+-    *panel = (struct progress_panel){ .id = id, .pending = TRUE };
++    *panel = (struct progress_panel){ .id = id, .pending = TRUE, .buttons = buttons };
+     pthread_mutex_unlock( &progress_lock );
+
+@@ -76,5 +78,5 @@
+     until.tv_sec += FW_PROGRESS_TIMEOUT_MS / 1000 + until.tv_nsec / 1000000000;
+     until.tv_nsec %= 1000000000;
+-    sent = wsd_send( FW_WSD_PROGRESS_BEGIN, &id, sizeof(id), req, req->size, -1 );
++    sent = wsd_send( args->op, &id, sizeof(id), req, size, -1 );
+     pthread_mutex_lock( &progress_lock );
+     while (sent && panel->pending && panel->id.token == id.token)
+@@ -86,5 +88,6 @@
+
+     /* Ordered after BEGIN, even if a late SHOWN is already in flight. */
+-    if (!shown && sent) wsd_send( FW_WSD_PROGRESS_END, &id, sizeof(id), NULL, 0, -1 );
++    if (!shown && sent) wsd_send( buttons ? FW_WSD_ALERT_END : FW_WSD_PROGRESS_END,
++                                  &id, sizeof(id), NULL, 0, -1 );
+     return shown ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+ }
+@@ -97,20 +100,30 @@
+     struct fw_progress id = { args->token };
+
+-    if (!(fw_wsd_caps & FW_WSD_CAP_PROGRESS)) return STATUS_NOT_SUPPORTED;
++    if (args->op == FW_WSD_ALERT_BEGIN)
++    {
++        const struct macdrv_alert_request *alert = &((struct obeliskdrv_alert_submit *)arg)->request;
++        if (!(fw_wsd_caps & FW_WSD_CAP_ALERT)) return STATUS_NOT_SUPPORTED;
++        if (alert->size < sizeof(*alert) || alert->size > WSD_MAX_PAYLOAD - sizeof(id) ||
++            !alert->button_count || alert->button_count > MACDRV_ALERT_MAX_BUTTONS) return STATUS_INVALID_PARAMETER;
++        return progress_begin( args, alert, alert->size, alert->button_count );
++    }
+     if (args->op == FW_WSD_PROGRESS_BEGIN || args->op == FW_WSD_PROGRESS_UPDATE)
+     {
++        if (!(fw_wsd_caps & FW_WSD_CAP_PROGRESS)) return STATUS_NOT_SUPPORTED;
+         req = &((struct obeliskdrv_progress_submit *)arg)->request;
+         if (req->size < sizeof(*req) || req->size > WSD_MAX_PAYLOAD - sizeof(id)) return STATUS_INVALID_PARAMETER;
+-        if (args->op == FW_WSD_PROGRESS_BEGIN) return progress_begin( args, req );
++        if (args->op == FW_WSD_PROGRESS_BEGIN) return progress_begin( args, req, req->size, 0 );
+     }
+     if (!id.token) return STATUS_INVALID_PARAMETER;
+     pthread_mutex_lock( &progress_lock );
+     panel = progress_find( id.token );
++    if (panel && args->op != OBELISK_PROGRESS_POLL &&
++        (!!panel->buttons != (args->op == FW_WSD_ALERT_END))) panel = NULL;
+     args->status = panel && !panel->pending ? panel->status : FW_PROGRESS_FAILED;
+-    if (panel && args->op == FW_WSD_PROGRESS_END) panel->id.token = 0;
++    if (panel && (args->op == FW_WSD_PROGRESS_END || args->op == FW_WSD_ALERT_END)) panel->id.token = 0;
+     pthread_mutex_unlock( &progress_lock );
+     if (args->op == OBELISK_PROGRESS_POLL) return STATUS_SUCCESS;
+     if (!panel) return STATUS_UNSUCCESSFUL;
+-    if (args->op == FW_WSD_PROGRESS_END)
++    if (args->op == FW_WSD_PROGRESS_END || args->op == FW_WSD_ALERT_END)
+         return wsd_send( args->op, &id, sizeof(id), NULL, 0, -1 ) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+     if (!req || args->status == FW_PROGRESS_FAILED) return STATUS_UNSUCCESSFUL;

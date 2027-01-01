@@ -28,9 +28,11 @@ WDM = runpy.run_path(str(HERE / 'driver-series.py'))
 MENU = runpy.run_path(str(HERE / 'native-menu-series.py'))
 PROGRESS = runpy.run_path(str(HERE / 'native-progress-series.py'))
 FONT = runpy.run_path(str(HERE / 'native-font-series.py'))
+ALERT = runpy.run_path(str(HERE / 'native-alert-series.py'))
 HEAP = runpy.run_path(str(HERE / 'heap-series.py'))
 ADAPTERS = {'driver-series.py': WDM, 'native-menu-series.py': MENU, 'native-progress-series.py': PROGRESS,
-            'native-font-series.py': FONT, 'heap-series.py': HEAP}
+            'native-font-series.py': FONT, 'heap-series.py': HEAP,
+            'native-alert-series.py': ALERT}
 git = PREP['git']
 
 # This is a selection, not an application order. The native build owns the
@@ -44,6 +46,7 @@ PORTABLE = {
     'graphics, audio and media': '0067 0068 0073 0074 0078 0079 0082 0083 0090 0121 0124 0184 0192 0274 0286',
     'device and service interfaces': '0069 0241 0256',
     'diagnostics': '0093 0251 0275 0276',
+    'native alerts': ' '.join(ALERT['SERIES']),
     'native menus': ' '.join(MENU['SERIES']),
     'native progress': ' '.join(PROGRESS['SERIES']),
     'native fonts': ' '.join(FONT['SERIES']),
@@ -54,7 +57,7 @@ PORTABLE = {
 # Share 0192's validated source-alpha and position-only flags, not the
 # winemac Objective-C implementation. The FEX presenter consumes them in WSD.
 FILES = {**MENU['FILES'], **PROGRESS['FILES'], **FONT['FILES'],
-         **HEAP['FILES'], '0161': 'dlls/ntdll/sync.c', '0174': 'dlls/ntdll/sync.c',
+         **ALERT['FILES'], **HEAP['FILES'], '0161': 'dlls/ntdll/sync.c', '0174': 'dlls/ntdll/sync.c',
          '0184': 'dlls/win32u/window.c',
          '0192': ('dlls/win32u/window.c', 'include/wine/gdi_driver.h')}
 
