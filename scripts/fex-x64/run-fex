@@ -348,6 +348,8 @@ def session(state, request, scratch, lock):
                  'PATH': '/opt/wine/bin:/usr/bin:/bin', 'WINEARCH': 'win64', 'WINEPREFIX': '/home/user/prefix',
                  'WINEDEBUG': options['debugChannels'],
                  'WINEDLLOVERRIDES': 'winemenubuilder.exe=d;winedbg.exe=d'}
+    if options.get('nativeSyscalls') is True:
+        variables['WINE_HACK_NATIVE_SYSCALLS'] = '1'
     variables.update(prepare_locale(options.get('locale'), bindings))
     variables.update(prepare_timezone(bindings))
     with ExitStack() as stack:

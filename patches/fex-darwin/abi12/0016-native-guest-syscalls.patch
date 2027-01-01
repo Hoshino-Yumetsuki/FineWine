@@ -1,0 +1,363 @@
+ntdll: separate x64 Windows and Linux guest syscall ranges on request
+
+Linux libraries can issue syscalls from callbacks entered with the Windows
+selector active. Use the syscall user dispatch range for guest ELF code
+when WINE_HACK_NATIVE_SYSCALLS=1, as in Valve Wine. Keep the signal
+restorer in range or fall back to the libc-only interval.
+
+Fit the Windows limit to the FEX guest window and keep a guard above
+Wine's randomized 8 GiB EXE interval. Exclude the upper range from fixed
+views, reservations and queries too. Preserve WoW64's native limit and
+ordinary Windows dispatch.
+
+Generated-by: LLM
+
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -58,6 +58,13 @@
+ static const ULONG_PTR limit_2g = (ULONG_PTR)1 << 31;
+ static const ULONG_PTR limit_4g = (ULONG_PTR)((ULONGLONG)1 << 32);
+ 
++#if defined(__linux__) && defined(__x86_64__)
++/* Leave the server's full 8 GiB randomized EXE range and one guard unit to Wine. */
++#define NATIVE_SYSCALL_START 0x700200010000UL
++#define NATIVE_SYSCALL_END   0x7fffffff0000UL
++extern BOOL native_syscalls_requested;  /* sampled once, before the first Windows mapping */
++#endif
++
+ static inline BOOL is_machine_64bit( WORD machine )
+ {
+     return (machine == IMAGE_FILE_MACHINE_AMD64 || machine == IMAGE_FILE_MACHINE_ARM64);
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -32,6 +32,7 @@
+ #include <stdlib.h>
+ #include <stdarg.h>
+ #include <stdio.h>
++#include <string.h>
+ #include <sys/types.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+@@ -2758,6 +2759,7 @@
+ #endif
+ 
+ #ifdef __linux__
++static BOOL native_syscalls;
+ static uintptr_t libc_addr, libc_size;
+ 
+ static int libc_addr_cb( struct dl_phdr_info *info, size_t info_size, void *arg )
+@@ -2775,6 +2777,18 @@
+     libc_size = size;
+     TRACE_(seh)( "found signal trampoline in %s\n", info->dlpi_name);
+     return 1;
++}
++
++static void enable_syscall_dispatch( char *selector )
++{
++    if (native_syscalls)
++    {
++        if (!prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, NATIVE_SYSCALL_START,
++                    NATIVE_SYSCALL_END - NATIVE_SYSCALL_START, selector )) return;
++        WARN_(seh)( "could not enable native syscall range, using libc only\n" );
++    }
++    if (prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON, libc_addr, libc_size, selector ) < 0)
++        WARN_(seh)( "could not enable syscall user dispatch\n" );
+ }
+ #endif
+ 
+@@ -2851,6 +2865,14 @@
+         {
+             WARN_(seh)( "could not find library containing signal restorer trampoline\n" );
+             syscall_dispatch_enabled = FALSE;
++        }
++        else
++        {
++            /* Linux allows one dispatch interval. Keep the entire signal restorer library in it. */
++            native_syscalls = native_syscalls_requested && !wow_teb && libc_addr >= NATIVE_SYSCALL_START &&
++                              libc_addr < NATIVE_SYSCALL_END && libc_size <= NATIVE_SYSCALL_END - libc_addr;
++            if (native_syscalls_requested && !native_syscalls)
++                WARN_(seh)( "signal restorer outside native syscall range, using libc only\n" );
+         }
+     }
+ #endif
+@@ -2885,9 +2907,7 @@
+         arch_prctl( ARCH_GET_FS, &thread_data->pthread_teb );
+         alloc_fs_sel( fs32_sel >> 3, get_wow_teb( teb ));
+     }
+-    if (syscall_dispatch_enabled && prctl( PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON,
+-                                           libc_addr, libc_size, &thread_data->syscall_dispatch ) < 0)
+-        WARN_(seh)( "could not enable syscall user dispatch\n" );
++    if (syscall_dispatch_enabled) enable_syscall_dispatch( &thread_data->syscall_dispatch );
+ #elif defined (__FreeBSD__) || defined (__FreeBSD_kernel__)
+     amd64_set_gsbase( teb );
+     amd64_get_fsbase( &thread_data->pthread_teb );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -184,13 +184,14 @@
+ static const UINT_PTR host_page_mask = 0xfff;
+ #endif
+ 
+-/* Note: these are Windows limits, you cannot change them. */
++/* Default Windows limits. */
+ static void *dos_space_start     = (void *)0x10000;         /* start of available DOS space (between 0 and 64K) */
+ static void *address_space_start = (void *)0x10000;
+ #ifdef _WIN64
+-static void *address_space_limit = (void *)0x7fffffff0000;  /* top of the total available address space */
+-static void *user_space_limit    = (void *)0x7fffffff0000;  /* top of the user address space */
+-static void *working_set_limit   = (void *)0x7fffffff0000;  /* top of the current working set */
++#define WIN64_ADDRESS_SPACE_LIMIT ((void *)0x7fffffff0000)
++static void *address_space_limit = WIN64_ADDRESS_SPACE_LIMIT;  /* top of the total available address space */
++static void *user_space_limit    = WIN64_ADDRESS_SPACE_LIMIT;  /* top of the user address space */
++static void *working_set_limit   = WIN64_ADDRESS_SPACE_LIMIT;  /* top of the current working set */
+ #else
+ static void *address_space_limit = (void *)0xc0000000;
+ static void *user_space_limit    = (void *)0x7fff0000;
+@@ -198,7 +199,14 @@
+ #endif
+ 
+ static void *host_addr_space_limit;  /* top of the host virtual address space */
++static void *reservation_limit;       /* top of the ranges Wine can reserve for Windows */
+ static ULONG_PTR top_down_wow_offset;  /* offset for top-down randomization in wow64 */
++
++#ifdef NATIVE_SYSCALL_START
++BOOL native_syscalls_requested;
++#else
++static const BOOL native_syscalls_requested = FALSE;
++#endif
+ 
+ static struct file_view *arm64ec_view;
+ 
+@@ -283,7 +291,7 @@
+ 
+ static inline BOOL is_beyond_limit( const void *addr, size_t size, const void *limit )
+ {
+-    return (addr >= limit || (const char *)addr + size > (const char *)limit);
++    return addr >= limit || size > (UINT_PTR)limit - (UINT_PTR)addr;
+ }
+ 
+ static inline BOOL is_vprot_exec_write( BYTE vprot )
+@@ -682,7 +690,7 @@
+     size_t size = (char *)end - (char *)addr;
+ 
+     if (!size) return;
+-    if (addr >= host_addr_space_limit) return;
++    if (addr >= reservation_limit) return;
+ 
+     if (anon_mmap_tryfixed( addr, size, PROT_NONE, MAP_NORESERVE ) != MAP_FAILED)
+     {
+@@ -2010,7 +2018,7 @@
+ 
+         if (limit_high < high_range.start) return NULL;
+         if (limit_low >= high_range.start) return NULL;
+-        if ((UINT_PTR)high_range.start <= (UINT_PTR)host_addr_space_limit / 2) return NULL;
++        if ((UINT_PTR)high_range.start <= (UINT_PTR)reservation_limit / 2) return NULL;
+ 
+         TRACE( "reserving %p-%p\n", (char *)high_range.start - reserve_size, high_range.start );
+         reserve_area( (char *)high_range.start - reserve_size, high_range.start );
+@@ -2035,7 +2043,7 @@
+ 
+         if (limit_low > low_range.end) return NULL;
+         if (limit_high <= low_range.end) return NULL;
+-        if ((UINT_PTR)low_range.end >= (UINT_PTR)host_addr_space_limit / 2) return NULL;
++        if ((UINT_PTR)low_range.end >= (UINT_PTR)reservation_limit / 2) return NULL;
+ 
+         TRACE( "reserving %p-%p\n", low_range.end, (char *)low_range.end + reserve_size );
+         reserve_area( low_range.end, (char *)low_range.end + reserve_size );
+@@ -2185,7 +2193,7 @@
+         {
+             TRACE( "got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
+         }
+-        else if (start > address_space_start || end < host_addr_space_limit || top_down)
++        else if (start > address_space_start || end < host_addr_space_limit || top_down || native_syscalls_requested)
+         {
+             if (!(ptr = alloc_free_area( start, end, host_size, top_down, unix_prot, align_mask )))
+                 return STATUS_NO_MEMORY;
+@@ -3460,6 +3468,14 @@
+         ULONG64 prev = 0;
+         struct thread_data *data = get_thread_data();
+         TEB64 *teb64 = get_teb64( data->teb );
++
++        /* Unlike ordinary sections, images may retry at a different address. */
++        if (native_syscalls_requested && *addr_ptr &&
++            is_beyond_limit( *addr_ptr, pe_mapping->image.map_size, user_space_limit ))
++        {
++            free_pe_mapping_info( pe_mapping );
++            return STATUS_INVALID_PARAMETER;
++        }
+ 
+         if (teb64)
+         {
+@@ -3570,7 +3586,22 @@
+ #endif
+     host_addr_space_limit = get_host_addr_space_limit();
+     TRACE( "host addr space limit: %p\n", host_addr_space_limit );
++    reservation_limit = host_addr_space_limit;
+ 
++#ifdef NATIVE_SYSCALL_START
++    {
++        const char *env = getenv( "WINE_HACK_NATIVE_SYSCALLS" );
++        native_syscalls_requested = env && !strcmp( env, "1" );
++    }
++    if (native_syscalls_requested)
++    {
++        /* Linux checks the return IP. Leave a gap even for a syscall at the very end of a view.
++         * Apply this before the image type is known. Native images keep it even on libc fallback. */
++        reservation_limit = min( host_addr_space_limit, (void *)(NATIVE_SYSCALL_START - (granularity_mask + 1)) );
++        address_space_limit = user_space_limit = working_set_limit = reservation_limit;
++    }
++#endif
++
+     mem_areas = anon_mmap_alloc( mem_areas_size * sizeof(*mem_areas), PROT_READ | PROT_WRITE );
+     memcpy( mem_areas, initial_mem_areas, mem_areas_count * sizeof(*mem_areas) );
+ 
+@@ -3579,6 +3610,11 @@
+         void *addr = preload_info[i].addr;
+         size_t size = preload_info[i].size;
+ 
++        if (native_syscalls_requested)
++        {
++            if (addr >= reservation_limit) continue;
++            size = min( size, (UINT_PTR)reservation_limit - (UINT_PTR)addr );
++        }
+         dos_space_start = min( dos_space_start, addr );
+         if (addr < low_64k)
+         {
+@@ -3595,8 +3631,8 @@
+         if (!is_win64) reserve_area( high_range.start, high_range.end );
+     }
+ 
+-    if (high_range.start > host_addr_space_limit)
+-        high_range.start = high_range.end = ROUND_ADDR( host_addr_space_limit, limit_4g - 1 );
++    if (high_range.start > reservation_limit)
++        high_range.start = high_range.end = ROUND_ADDR( reservation_limit, limit_4g - 1 );
+ 
+ #ifdef _WIN64
+     pages_vprot_size = ((size_t)host_addr_space_limit >> page_shift >> pages_vprot_shift) + 1;
+@@ -3963,6 +3999,17 @@
+ 
+     if (is_win64)
+     {
++#ifdef NATIVE_SYSCALL_START
++        /* WoW64 never enables the native dispatch range. Restore the normal native
++         * limit here: GetNativeSystemInfo truncates its last address to 32 bits,
++         * independently of the image's large-address-aware flag. */
++        if (native_syscalls_requested)
++        {
++            native_syscalls_requested = FALSE;
++            reservation_limit = host_addr_space_limit;
++            address_space_limit = WIN64_ADDRESS_SPACE_LIMIT;
++        }
++#endif
+         if (main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE)
+         {
+             user_space_wow_limit = limit_4g - 1;
+@@ -4059,7 +4106,6 @@
+     struct thread_data *thread_data;
+     struct file_view *view;
+     size_t size = signal_stack_mask + 1 + kernel_stack_size;
+-    void *ptr;
+ 
+     /* Reserve an entire allocation unit before the first TEB exists. Track
+      * the two committed pages in the same view as their real protections. */
+@@ -4076,10 +4122,35 @@
+         exit(1);
+     }
+ 
+-    ptr = map_anon_area( size, PROT_READ | PROT_WRITE, granularity_mask );
+-    assert( ptr != MAP_FAILED );
+-    status = create_view( &view, ptr, size, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
+-    assert( !status );
++    /* This stack is registered as a private Wine view, like later thread stacks. */
++#ifdef NATIVE_SYSCALL_START
++    if (native_syscalls_requested)
++    {
++        const ULONG_PTR low = 2 * limit_4g;
++        ULONG_PTR high = min( (ULONG_PTR)user_space_limit, 0x700000000000UL );
++        UINT offset = 0;
++
++        /* The main image isn't mapped yet. Randomize the top-down search
++         * between the low 8 GiB pool and the server's EXE range. */
++        get_random( &offset, sizeof(offset) );
++        offset &= ~granularity_mask;
++        if (high >= low + size + offset) high -= offset;
++        status = map_view( &view, NULL, size, MEM_TOP_DOWN, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED,
++                           low, high - 1, 0 );
++        if (status)
++        {
++            ERR( "wine: failed to allocate the initial thread stack: %08x\n", status );
++            exit(1);
++        }
++    }
++    else
++#endif
++    {
++        void *ptr = map_anon_area( size, PROT_READ | PROT_WRITE, granularity_mask );
++        assert( ptr != MAP_FAILED );
++        status = create_view( &view, ptr, size, VPROT_READ | VPROT_WRITE | VPROT_COMMITTED );
++        assert( !status );
++    }
+     VIRTUAL_DEBUG_DUMP_VIEW( view );
+ 
+     thread_data = init_thread_data( view->base );
+@@ -5620,6 +5691,13 @@
+ }
+ 
+ 
++/* ELF-backed system views can lie above the Windows limit. Don't extend a query into that range. */
++static inline char *visible_region_end( char *end )
++{
++    if (native_syscalls_requested && end > (char *)working_set_limit) return working_set_limit;
++    return end;
++}
++
+ static struct file_view *get_memory_region_size( char *base, char **region_start, char **region_end,
+                                                  BOOL *fake_reserved )
+ {
+@@ -5636,7 +5714,7 @@
+         view = WINE_RB_ENTRY_VALUE( ptr, struct file_view, entry );
+         if ((char *)view->base > base)
+         {
+-            *region_end = view->base;
++            *region_end = visible_region_end( view->base );
+             ptr = ptr->left;
+         }
+         else if ((char *)view->base + view->size <= base)
+@@ -5647,7 +5725,7 @@
+         else
+         {
+             *region_start = view->base;
+-            *region_end = (char *)view->base + view->size;
++            *region_end = visible_region_end( (char *)view->base + view->size );
+             return view;
+         }
+     }
+@@ -5771,7 +5849,7 @@
+         BYTE vprot;
+ 
+         info->AllocationBase = alloc_base;
+-        info->RegionSize = get_committed_size( view, base, ~(size_t)0, &vprot, ~VPROT_WRITEWATCH );
++        info->RegionSize = get_committed_size( view, base, info->RegionSize, &vprot, ~VPROT_WRITEWATCH );
+         info->State = (vprot & VPROT_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
+         info->Protect = (vprot & VPROT_COMMITTED) ? get_win32_prot( vprot, view->protect ) : 0;
+         info->AllocationProtect = get_win32_prot( view->protect, view->protect );
+@@ -5862,7 +5940,7 @@
+         info->AllocationProtect = get_win32_prot( view->protect, view->protect );
+         info->RegionType = 0; /* FIXME */
+         if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, CommitSize))
+-            info->RegionSize = view->size;
++            info->RegionSize = region_end - region_start;
+         if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, PartitionId))
+         {
+             base = region_start;
+@@ -5870,7 +5948,7 @@
+             vprot_mask = VPROT_COMMITTED;
+             if (!is_view_valloc( view )) vprot_mask |= PAGE_WRITECOPY;
+             while (base != region_end &&
+-                   (size = get_committed_size( view, base, ~(size_t)0, &vprot, vprot_mask )))
++                   (size = get_committed_size( view, base, region_end - base, &vprot, vprot_mask )))
+             {
+                 if ((vprot & vprot_mask) == vprot_mask) info->CommitSize += size;
+                 base += size;
