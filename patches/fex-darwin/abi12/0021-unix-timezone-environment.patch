@@ -1,0 +1,28 @@
+ntdll: keep the FEX zoneinfo environment on the Unix side
+
+run-fex supplies a validated IANA zone and a read-only zoneinfo directory
+for glibc and ntdll's Unix timezone lookup. The Microsoft CRT instead
+interprets a nonempty TZ as tzn[+|-]hh[:mm[:ss]][dzn]. With an IANA name,
+localtime can return UTC and even invent a daylight saving offset.
+
+Only filter initial Unix imports. Do not unset the Unix variables or
+modify Windows environment blocks supplied to CreateProcess: programs
+can still set their own CRT-format TZ. This is a Darwin FEX ABI patch,
+not a change to other Wine builds.
+
+Test: python3 -IB tests/runtime/fex-x64-clock.py ROOT --work NEW_DIRECTORY
+
+Generated-by: LLM
+
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -356,5 +356,8 @@ static BOOL is_ignored_env_var( const char *var )
+             STARTS_WITH( var, "SDL_VIDEODRIVER=" ) ||
+             STARTS_WITH( var, "SDL_VIDEO_DRIVER=" ) ||
++            /* IANA names are Unix input, not Microsoft CRT timezone strings. */
++            STARTS_WITH( var, "TZ=" ) ||
++            STARTS_WITH( var, "TZDIR=" ) ||
+             STARTS_WITH( var, "WAYLAND_DISPLAY=" ) ||
+             STARTS_WITH( var, "VK_" ));
+ }
