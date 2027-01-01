@@ -119,6 +119,13 @@ struct DarwinFEXDuplicate {
         let isDir = info.st_mode & S_IFMT == S_IFDIR
         guard isDir || (info.st_mode & S_IFMT == S_IFREG && info.st_nlink == 1),
               info.st_mode & 0o7002 == 0 else { throw Failure.unsafeState }
+        let history = path.first == GameFileBackups.folderName
+        let key = history && !isDir ? DarwinFEXGameFiles.BackupName(name) : nil
+        if let key {
+            // Never turn an interrupted editor swap into a valid restore point.
+            guard info.st_ino == key.inode else { return }
+            guard info.st_mode & 0o022 == 0, info.st_size <= TextFileContents.sizeLimit else { throw Failure.unsafeState }
+        }
         let flags = O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK
         let input = openat(src, name, flags | (isDir ? O_DIRECTORY : 0))
         guard input >= 0 else { throw Failure.unsafeState }
@@ -154,6 +161,14 @@ struct DarwinFEXDuplicate {
             defer { close(output) }
             guard fcopyfile(input, output, nil, copyfile_flags_t(COPYFILE_STAT | COPYFILE_DATA | COPYFILE_XATTR)) == 0
             else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
+        }
+        if let key {
+            var copied = stat()
+            guard fstatat(dst, name, &copied, AT_SYMLINK_NOFOLLOW) == 0, copied.st_mode & S_IFMT == S_IFREG,
+                  copied.st_dev == device, copied.st_uid == getuid(), copied.st_nlink == 1,
+                  copied.st_size == opened.st_size, copied.st_ino != opened.st_ino,
+                  renameatx_np(dst, name, dst, key.filename(for: copied.st_ino), UInt32(RENAME_EXCL)) == 0
+            else { throw Failure.unsafeState }
         }
         var current = stat()
         guard fstatat(src, name, &current, AT_SYMLINK_NOFOLLOW) == 0, current.st_ino == opened.st_ino,

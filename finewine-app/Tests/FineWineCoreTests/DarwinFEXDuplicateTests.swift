@@ -15,6 +15,9 @@ final class DarwinFEXDuplicateTests: XCTestCase {
     private var state: URL { state(source) }
     private var drive: URL { state.appendingPathComponent("home/prefix/drive_c") }
     private let text = "存档/test.ini"
+    private var files: DarwinFEXGameFiles { DarwinFEXGameFiles(environment: [:], home: box.root, isolated: false) }
+    private let original = Data("Mode=1\r\n".utf8)
+    private let edited = Data("Mode=2\r\n".utf8)
 
     override func setUpWithError() throws {
         let env = ["HOME": box.root.path]
@@ -35,7 +38,6 @@ final class DarwinFEXDuplicateTests: XCTestCase {
             box.write(file, to: state.appendingPathComponent("home/prefix/" + file))
         }
         box.write("save", to: drive.appendingPathComponent(text))
-        box.write("history", to: state.appendingPathComponent(GameFileBackups.folderName + "/backup.ini"))
         box.write("cached", to: state.appendingPathComponent("dxmt-cache/cache"))
         box.write("transient", to: state.appendingPathComponent("request-other/input.exe"))
         box.write("icon", to: source.directory.appendingPathComponent("fex-program-icons/saved.png"))
@@ -59,6 +61,8 @@ final class DarwinFEXDuplicateTests: XCTestCase {
     }
 
     func testIndependentOwnerGuestHistoryAndPrograms() throws {
+        let before = try saveConfig()
+        let sourceBackup = try XCTUnwrap(before.backups.first)
         source.metadata.programs.removeAll() // stale caller; copy what is on disk
         let saved = try XCTUnwrap(store.load(directory: source.directory))
         let copy = try duplicate()
@@ -74,7 +78,20 @@ final class DarwinFEXDuplicateTests: XCTestCase {
         let guest = state(copy)
         XCTAssertEqual(Set(try fm.contentsOfDirectory(atPath: guest.path)), ["runner.owner", "home", GameFileBackups.folderName])
         XCTAssertEqual(try Data(contentsOf: guest.appendingPathComponent("runner.owner")), Data(copy.directory.path.utf8))
-        XCTAssertEqual(try Data(contentsOf: guest.appendingPathComponent(GameFileBackups.folderName + "/backup.ini")), Data("history".utf8))
+        let opened = try openConfig(in: copy)
+        XCTAssertEqual(opened.data, edited)
+        XCTAssertEqual(opened.backups.count, 1)
+        let backup = try XCTUnwrap(opened.backups.first)
+        XCTAssertTrue(backup.url.path.hasPrefix(guest.appendingPathComponent(GameFileBackups.folderName).path + "/"))
+        XCTAssertEqual(backup.date, sourceBackup.date)
+        let restored = try files.restore(backup, replacing: opened, in: copy)
+        XCTAssertEqual(restored.data, original)
+        XCTAssertEqual(restored.backups.count, 2)
+        XCTAssertEqual(try openConfig(in: copy).data, original)
+        let unchanged = try openConfig(in: saved)
+        XCTAssertEqual(unchanged.data, edited)
+        XCTAssertEqual(unchanged.backups, before.backups)
+        XCTAssertEqual(try Data(contentsOf: sourceBackup.url), original)
         XCTAssertEqual(try Data(contentsOf: guest.appendingPathComponent("home/prefix/user.reg")), Data("user.reg".utf8))
         let cloned = try XCTUnwrap(DarwinFEXDrive(environment: ["HOME": box.root.path], isolated: false).url(for: copy))
         XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: cloned.appendingPathComponent("windows/Fonts/Test.ttf").path),
@@ -85,6 +102,46 @@ final class DarwinFEXDuplicateTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: drive.appendingPathComponent(text)), Data("save".utf8))
         XCTAssertEqual(store.load(directory: source.directory), saved)
         XCTAssertThrowsError(try self.duplicate())
+    }
+
+    private func openConfig(in prefix: Prefix) throws -> DarwinFEXGameFiles.Snapshot {
+        let rows = try files.scan(.documents, in: prefix).flatMap(\.files)
+        let file = try XCTUnwrap(rows.first { $0.url.lastPathComponent == "video.ini" })
+        return try files.open(file, in: prefix)
+    }
+
+    private func saveConfig() throws -> DarwinFEXGameFiles.Snapshot {
+        box.write(original, to: drive.appendingPathComponent("users/user/Documents/My Games/示例/video.ini"))
+        let first = try openConfig(in: source)
+        XCTAssertTrue(first.backups.isEmpty)
+        return try files.save(edited, replacing: first, in: source)
+    }
+
+    func testDuplicateDoesNotPromoteUncommittedOrMismatchedBackups() throws {
+        let saved = try saveConfig()
+        let committed = try XCTUnwrap(saved.backups.first)
+        let folder = committed.url.deletingLastPathComponent()
+        // Before RENAME_SWAP the draft names the live file's inode, not its own.
+        let live = try XCTUnwrap(saved.file.fexIdentity?.inode)
+        let draft = folder.appendingPathComponent("2222222222222222-\(live)-\(UUID().uuidString).bak")
+        // A second record claims the inode of a different, committed backup.
+        var info = stat()
+        XCTAssertEqual(lstat(committed.url.path, &info), 0)
+        let mismatch = folder.appendingPathComponent("2222222222222223-\(info.st_ino)-\(UUID().uuidString).bak")
+        box.write("partial", to: draft)
+        box.write("wrong", to: mismatch)
+        XCTAssertEqual(try openConfig(in: source).backups, [committed])
+
+        let ordinary = DarwinFEXDuplicate(states: states) { _, _, _ in errno = ENOTSUP; return -1 }
+        let copy = try duplicate(using: ordinary)
+        let opened = try openConfig(in: copy)
+        XCTAssertEqual(opened.backups.map(\.date), [committed.date])
+        let backup = try XCTUnwrap(opened.backups.first)
+        XCTAssertEqual(try files.restore(backup, replacing: opened, in: copy).data, original)
+        XCTAssertEqual(try openConfig(in: source).data, edited)
+        XCTAssertEqual(try openConfig(in: source).backups, [committed])
+        XCTAssertEqual(try Data(contentsOf: draft), Data("partial".utf8))
+        XCTAssertEqual(try Data(contentsOf: mismatch), Data("wrong".utf8))
     }
 
     func testCannotClaimBusyOrUnownedState() throws {

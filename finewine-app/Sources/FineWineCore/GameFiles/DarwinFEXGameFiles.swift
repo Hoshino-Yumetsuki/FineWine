@@ -9,6 +9,32 @@ public struct DarwinFEXGameFiles: Sendable {
         case busy, unavailable, changed, tooLarge, cancelled, budgetExceeded
     }
 
+    /// A history entry is committed only when the swap puts the named inode
+    /// there. A duplicate must verify this on the source *before* rebinding it.
+    struct BackupName {
+        let stamp: Int64
+        let inode: ino_t
+        let id: UUID
+
+        init(inode: ino_t) {
+            self.inode = inode
+            stamp = Int64(Date().timeIntervalSince1970 * 1_000_000)
+            id = UUID()
+        }
+
+        init?(_ name: String) {
+            let fields = name.split(separator: "-", maxSplits: 2)
+            guard fields.count == 3, let stamp = Int64(fields[0]), stamp > 0, let inode = ino_t(fields[1]),
+                  fields[2].hasSuffix(".bak"), let id = UUID(uuidString: String(fields[2].dropLast(4))) else { return nil }
+            self.stamp = stamp
+            self.inode = inode
+            self.id = id
+            guard name == filename(for: inode) else { return nil }
+        }
+
+        func filename(for inode: ino_t) -> String { "\(stamp)-\(inode)-\(id.uuidString).bak" }
+    }
+
     public struct Snapshot: Sendable {
         public let file: GameFile
         public let data: Data
@@ -375,15 +401,12 @@ public struct DarwinFEXGameFiles: Sendable {
                 // The name describes the *previous* inode. Only RENAME_SWAP can
                 // place it here. A crash before the swap leaves a draft with a
                 // different inode, never a partial or empty restore point.
-                let fields = name.split(separator: "-", maxSplits: 2)
-                guard fields.count == 3, let stamp = Int64(fields[0]), stamp > 0, let original = ino_t(fields[1]),
-                      fields[2].hasSuffix(".bak"), let uuid = UUID(uuidString: String(fields[2].dropLast(4))),
-                      name == "\(stamp)-\(original)-\(uuid.uuidString).bak" else { return true }
+                guard let key = BackupName(name) else { return true }
                 let saved = try entry(name, in: folder)
-                guard saved.info.st_ino == original else { return true }
+                guard saved.info.st_ino == key.inode else { return true }
                 guard !saved.isDirectory, saved.info.st_size <= TextFileContents.sizeLimit else { throw Failure.unavailable }
                 let backup = Backup(url: base.appendingPathComponent(name, isDirectory: false),
-                                    date: Date(timeIntervalSince1970: Double(stamp) / 1_000_000), sequence: 1)
+                                    date: Date(timeIntervalSince1970: Double(key.stamp) / 1_000_000), sequence: 1)
                 result.append((backup, saved.identity))
                 return true
             }
@@ -412,8 +435,7 @@ public struct DarwinFEXGameFiles: Sendable {
             guard let folder = try backupFolder(target.parts, create: true) else { throw Failure.unavailable }
             // A single swap both publishes the new text and retains the original
             // inode. Never truncate an existing file or recreate a vanished target.
-            let stamp = Int64(Date().timeIntervalSince1970 * 1_000_000)
-            let stage = "\(stamp)-\(target.info.st_ino)-\(UUID().uuidString).bak"
+            let stage = BackupName(inode: target.info.st_ino).filename(for: target.info.st_ino)
             let fd = openat(folder.fd, stage, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW_ANY | O_CLOEXEC, 0o600)
             guard fd >= 0 else { throw Failure.unavailable }
             var staged = stat(), published = false
