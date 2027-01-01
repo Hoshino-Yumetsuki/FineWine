@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * AMD64 D3D11 back-buffer and DXGI submission smoke test. Link with
- * -ld3d11 -ldxguid -ld3dcompiler_47 -luser32.
+ * -ld3d11 -ldxguid -ld3dcompiler_47 -lgdi32 -luser32.
  */
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
@@ -72,6 +72,49 @@ done:
 } while (0)
 #define RELEASE(obj) do { if (obj) IUnknown_Release((IUnknown *)(obj)); } while (0)
 
+/* Exercise the GDI surface before a swap chain completely covers it. A
+ * default STATIC paint followed by immediate device creation may never
+ * reach a visible display tick. The supervisor checks the same window's
+ * actual base and overlay presentations separately from these readbacks. */
+static LRESULT CALLBACK paint_base(HWND window, UINT message, WPARAM wp, LPARAM lp)
+{
+    if (message == WM_PAINT)
+    {
+        PAINTSTRUCT paint;
+        HDC dc = BeginPaint(window, &paint);
+        RECT left = {0, 0, WIDTH / 2, HEIGHT}, right = {WIDTH / 2, 0, WIDTH, HEIGHT};
+        SetDCBrushColor(dc, RGB(255, 0, 0));
+        FillRect(dc, &left, GetStockObject(DC_BRUSH));
+        SetDCBrushColor(dc, RGB(0, 255, 0));
+        FillRect(dc, &right, GetStockObject(DC_BRUSH));
+        EndPaint(window, &paint);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wp, lp);
+}
+
+static BOOL check_base(HWND window)
+{
+    MSG message;
+    DWORD start = GetTickCount();
+    HDC dc;
+    BOOL valid;
+    if (!RedrawWindow(window, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW)) return FALSE;
+    /* Cover the independent WSD show+1s observation, pumping Wine's idle
+     * surface flush. Never wait for a D3D frame to satisfy a GDI test. */
+    do
+    {
+        while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+        if (!IsWindowVisible(window)) return FALSE;
+        MsgWaitForMultipleObjects(0, NULL, FALSE, 16, QS_ALLINPUT);
+    } while (GetTickCount() - start < 1200);
+    if (!(dc = GetDC(window))) return FALSE;
+    valid = GetPixel(dc, WIDTH / 4, HEIGHT / 2) == RGB(255, 0, 0) &&
+            GetPixel(dc, WIDTH * 3 / 4, HEIGHT / 2) == RGB(0, 255, 0);
+    ReleaseDC(window, dc);
+    return valid;
+}
+
 int main(void)
 {
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
@@ -89,19 +132,29 @@ int main(void)
     ID3D11PixelShader *ps = NULL;
     ID3DBlob *v = NULL, *p = NULL;
     HWND window;
+    WNDCLASSW cls = {0};
     MSG msg;
     DWORD start;
     int ok = 0;
 
     SetProcessDPIAware();
-    window = CreateWindowW(L"STATIC", L"FineWine D3D11", WS_POPUP | WS_VISIBLE,
+    cls.lpfnWndProc = paint_base;
+    cls.hInstance = GetModuleHandleW(NULL);
+    cls.lpszClassName = L"FineWineD3D11Base";
+    if (!RegisterClassW(&cls)) return 1;
+    window = CreateWindowW(cls.lpszClassName, L"FineWine D3D11", WS_POPUP | WS_VISIBLE,
                            96, 96, WIDTH, HEIGHT, NULL, NULL, GetModuleHandleW(NULL), NULL);
     if (!window)
     {
         fprintf(stderr, "fex-x64-d3d: CreateWindow failed: %lu\n", GetLastError());
         goto done;
     }
-    UpdateWindow(window);
+    if (!check_base(window))
+    {
+        fprintf(stderr, "fex-x64-d3d: GDI base readback failed\n");
+        goto done;
+    }
+    fprintf(stderr, "fex-x64-d3d: GDI base readback passed before swap chain\n");
     swap.OutputWindow = window;
     swap.Windowed = TRUE;
     swap.BufferCount = 2;
