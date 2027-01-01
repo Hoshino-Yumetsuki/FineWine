@@ -163,6 +163,22 @@ public struct BuildIdentity: Equatable, Sendable {
     }
 }
 
+/// App replacement follows bundle identity, not release channel, runtime choice or file name.
+/// Either isolation signal is sufficient, even if a locally built plist is inconsistent.
+public struct AppUpdateIdentity: Equatable, Sendable {
+    public static let running = AppUpdateIdentity(info: Bundle.main.infoDictionary ?? [:])
+
+    let identifier: String?
+    public let isIsolated: Bool
+
+    public init(info: [String: Any]) {
+        identifier = info["CFBundleIdentifier"] as? String
+        let flag = info["FineWineIsolatedDevelopment"]
+        isIsolated = identifier == UpdateInstaller.bundleIdentifier + ".DualDev"
+            || (flag as? NSNumber)?.boolValue == true || (flag as? NSString)?.boolValue == true
+    }
+}
+
 /// An update that can be installed.
 public struct UpdateOffer: Equatable, Sendable {
     public var release: ReleaseInfo
@@ -214,6 +230,7 @@ public enum UpdateChecker {
 
     /// Fetches the releases from GitHub. Nothing about the user or the Mac is sent.
     public static func fetchReleases(session: URLSession = .shared) async throws -> [ReleaseInfo] {
+        guard !AppUpdateIdentity.running.isIsolated else { return [] }
         var request = URLRequest(url: feedURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("FineWine-Updater", forHTTPHeaderField: "User-Agent")
@@ -357,7 +374,8 @@ public enum UpdateInstaller {
         let found = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil))?
             .first { $0.pathExtension == "app" }
         guard let app = found, let bundle = Bundle(url: app) else { throw FineWineError(tr("update.err_no_app")) }
-        guard bundle.bundleIdentifier == bundleIdentifier else {
+        guard bundle.bundleIdentifier == bundleIdentifier,
+              !AppUpdateIdentity(info: bundle.infoDictionary ?? [:]).isIsolated else {
             throw FineWineError(tr("update.err_wrong_app", bundle.bundleIdentifier ?? "?"))
         }
         if let minimum = bundle.infoDictionary?["LSMinimumSystemVersion"] as? String {
@@ -392,9 +410,32 @@ public enum UpdateInstaller {
         return tr("update.err_signature", codesignOutput)
     }
 
+    /// Check before stopping programs, and again at the actual replacement boundary.
+    /// Bundle(url:) can return cached metadata for a path whose contents changed after unpacking.
+    public static func validateReplacement(installed: URL, with newApp: URL) throws {
+        func identity(at app: URL) throws -> AppUpdateIdentity {
+            guard app.isFileURL, app.pathExtension == "app",
+                  let data = try? Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")),
+                  let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
+                throw FineWineError(tr("update.err_no_app"))
+            }
+            return AppUpdateIdentity(info: info)
+        }
+
+        let current = try identity(at: installed)
+        guard !AppUpdateIdentity.running.isIsolated, !current.isIsolated, current.identifier == bundleIdentifier else {
+            throw FineWineError(tr("update.err_not_an_app"))
+        }
+        let incoming = try identity(at: newApp)
+        guard incoming == current else {
+            throw FineWineError(tr("update.err_wrong_app", incoming.identifier ?? "?"))
+        }
+    }
+
     /// Puts `newApp` where `installed` is. The old app is moved aside first and put back if the
     /// new one cannot be moved in; when all went well it goes to the Trash.
     public static func replace(installed: URL, with newApp: URL, log: (String) -> Void) throws {
+        try validateReplacement(installed: installed, with: newApp)
         let fm = FileManager.default
         let parent = installed.deletingLastPathComponent()
         guard fm.isWritableFile(atPath: parent.path) else {

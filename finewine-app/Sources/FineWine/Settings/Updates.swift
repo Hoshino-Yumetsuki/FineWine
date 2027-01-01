@@ -11,7 +11,9 @@ import FineWineCore
 /// the user asks for shows it.
 @MainActor
 final class UpdateModel: ObservableObject {
-    static let shared = UpdateModel()
+    static let shared = UpdateModel(identity: .running, defaults: .standard) {
+        try await UpdateChecker.fetchReleases()
+    }
 
     enum Phase: Equatable {
         case idle
@@ -39,6 +41,9 @@ final class UpdateModel: ObservableObject {
     @Published private(set) var lastChecked: Date?
 
     let current = BuildIdentity.of()
+    let canUpdate: Bool
+    private let defaults: UserDefaults
+    private let fetchReleases: () async throws -> [ReleaseInfo]
 
     /// Set by the menu bar label, which is the one view that always exists.
     var openUpdateWindow: () -> Void = {}
@@ -53,37 +58,42 @@ final class UpdateModel: ObservableObject {
     private var timer: Timer?
     private var download: UpdateDownload?
 
-    private init() {
-        lastChecked = UserDefaults.standard.object(forKey: Self.lastCheckedKey) as? Date
+    init(identity: AppUpdateIdentity, defaults: UserDefaults, fetchReleases: @escaping () async throws -> [ReleaseInfo]) {
+        canUpdate = !identity.isIsolated
+        self.defaults = defaults
+        self.fetchReleases = fetchReleases
+        if canUpdate { lastChecked = defaults.object(forKey: Self.lastCheckedKey) as? Date }
     }
 
     // MARK: Settings
 
     var channel: UpdateChannel {
         get {
-            UserDefaults.standard.string(forKey: Self.channelKey).flatMap(UpdateChannel.init)
+            defaults.string(forKey: Self.channelKey).flatMap(UpdateChannel.init)
                 ?? UpdateChannel.natural(for: current.channel)
         }
         set {
+            guard canUpdate else { return }
             objectWillChange.send()
-            UserDefaults.standard.set(newValue.rawValue, forKey: Self.channelKey)
+            defaults.set(newValue.rawValue, forKey: Self.channelKey)
             // what was found, or skipped, on another channel says nothing about this one
             if phase == .available || phase == .upToDate { phase = .idle; offer = nil }
         }
     }
 
     var checksAutomatically: Bool {
-        get { UserDefaults.standard.object(forKey: Self.automaticKey) as? Bool ?? true }
+        get { canUpdate && (defaults.object(forKey: Self.automaticKey) as? Bool ?? true) }
         set {
+            guard canUpdate else { return }
             objectWillChange.send()
-            UserDefaults.standard.set(newValue, forKey: Self.automaticKey)
+            defaults.set(newValue, forKey: Self.automaticKey)
             schedule()
         }
     }
 
     private var skippedTag: String? {
-        get { UserDefaults.standard.string(forKey: Self.skippedKey) }
-        set { UserDefaults.standard.set(newValue, forKey: Self.skippedKey) }
+        get { defaults.string(forKey: Self.skippedKey) }
+        set { defaults.set(newValue, forKey: Self.skippedKey) }
     }
 
     var isBusy: Bool { phase == .checking || phase == .downloading || phase == .installing }
@@ -122,7 +132,8 @@ final class UpdateModel: ObservableObject {
     /// skipped, opens the window with whatever the answer is, and reports a failure; a check
     /// FineWine makes by itself only speaks up when there is something new.
     func check(manual: Bool) async {
-        guard !isBusy else {
+        // An explicit menu request can still show the releases link, without contacting the feed.
+        guard canUpdate, !isBusy else {
             if manual { openUpdateWindow() }
             return
         }
@@ -130,9 +141,9 @@ final class UpdateModel: ObservableObject {
         phase = .checking
         if manual { openUpdateWindow() }
         do {
-            let releases = try await UpdateChecker.fetchReleases()
+            let releases = try await fetchReleases()
             lastChecked = Date()
-            UserDefaults.standard.set(lastChecked, forKey: Self.lastCheckedKey)
+            defaults.set(lastChecked, forKey: Self.lastCheckedKey)
             let found = UpdateChecker.offer(from: releases, channel: channel, current: current,
                                             skippedTag: skippedTag, includingSkipped: manual)
             if let found {
@@ -184,7 +195,7 @@ final class UpdateModel: ObservableObject {
     /// Programs still running in a prefix are closed first when `closingPrograms` is set; the
     /// caller asks the user before passing that.
     func install(closingPrograms: Bool) async {
-        guard let offer, !isBusy else { return }
+        guard canUpdate, let offer, !isBusy else { return }
         log = []
         received = 0
         expected = offer.asset.size
@@ -225,7 +236,9 @@ final class UpdateModel: ObservableObject {
                 try UpdateInstaller.verify(zip: zip, expectedSHA256: checksum) { logger.say($0) }
                 let workspace = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask,
                                                             appropriateFor: installed, create: true)
-                return try UpdateInstaller.unpack(zip: zip, into: workspace.appendingPathComponent("unpacked")) { logger.say($0) }
+                let app = try UpdateInstaller.unpack(zip: zip, into: workspace.appendingPathComponent("unpacked")) { logger.say($0) }
+                try UpdateInstaller.validateReplacement(installed: installed, with: app)
+                return app
             }.value
 
             if AppModel.shared.hasRunningPrograms {
@@ -303,6 +316,10 @@ struct UpdateWindow: View {
                     Text(l10n.tr("update.checking"))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .idle where !updates.canUpdate:
+                UpdatesCard()
+                Spacer()
+                Button(l10n.tr("app.close")) { dismiss() }.fwProminentButton().keyboardShortcut(.defaultAction)
             case .upToDate, .idle:
                 quiet(l10n.tr("update.up_to_date_title"))
             }
@@ -485,6 +502,20 @@ struct UpdatesCard: View {
     }
 
     var body: some View {
+        if updates.canUpdate {
+            standardCard
+        } else {
+            Card(title: l10n.tr("update.card"), symbol: "arrow.triangle.2.circlepath") {
+                Row(label: l10n.tr("update.current_build", updates.current.summary), detail: l10n.tr("about.channel_dev")) {
+                    Button(l10n.tr("update.open_releases")) { NSWorkspace.shared.open(UpdateChecker.releasesPageURL) }.fwButton()
+                }
+                Divider()
+                Toggle(l10n.tr("update.automatic_title"), isOn: .constant(false)).disabled(true)
+            }
+        }
+    }
+
+    private var standardCard: some View {
         Card(title: l10n.tr("update.card"), symbol: "arrow.triangle.2.circlepath", footnote: l10n.tr("update.card_footnote")) {
             Row(label: l10n.tr("update.channel_label"), detail: l10n.tr("update.channel_detail")) {
                 Picker(l10n.tr("update.channel_label"), selection: Binding(get: { updates.channel }, set: { updates.channel = $0 })) {
