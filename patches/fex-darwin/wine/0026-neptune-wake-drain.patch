@@ -1,0 +1,119 @@
+nptunix: stop submissions and interrupt WSD waits on quiesce
+
+Keep outstanding serials eligible for their real callbacks. A queued
+present that did not publish a serial still consumes its fence and
+returns the unsent image once. Neither control consumes pending releases.
+Ordinary drains and normal presentation retain their wire layout.
+
+Test: tests/runtime/fex-x64-wsipacing.c
+
+Generated-by: LLM
+
+diff --git a/dlls/nptunix/npt_unix_wsi_wsd.c b/dlls/nptunix/npt_unix_wsi_wsd.c
+--- a/dlls/nptunix/npt_unix_wsi_wsd.c
++++ b/dlls/nptunix/npt_unix_wsi_wsd.c
+@@ -73,6 +73,8 @@
+    struct wsi_frame *frames;
+    uint32_t count, capacity, sending;
+    bool closing;
++   bool stopped;                /* no more submissions or pacing; sent frames still retire */
++   bool wake_drain;             /* cancel one timed drain, even if it hasn't parked yet */
+    struct wsi_waits *waits;
+    /* statistics, logged every 60 presents (and the first three) */
+    uint64_t stat_fence_timeouts, stat_fence_ns, stat_pace_ns, stat_last_ns, stat_interval_ns, stat_pace_timeouts, stat_no_fence;
+@@ -418,6 +420,7 @@
+    deadline_in_ms(&deadline, 100);
+    for (;;) {
+       if (s->handle != handle || s->closing) return false;
++      if (s->stopped) break;
+       if (latch) {
+          struct wsi_frame *f = frame_of(s, latch->buffer_id, latch->serial);
+          if (!f || f->released) break;
+@@ -484,8 +487,12 @@
+       goto done;
+    }
+ 
++   if (s->stopped) goto stopped;
+    mode = pacing_mode(p);
+-   if (mode == 1 && !pace_wait(s, p->wsi, NULL)) goto done;
++   if (mode == 1) {
++      if (!pace_wait(s, p->wsi, NULL)) goto done;
++      if (s->stopped) goto stopped;
++   }
+    r.present.window_id = s->window_id;
+    r.present.buffer_id = s->buffer_ids[p->image_index];
+    r.width = w = s->width;
+@@ -503,13 +510,15 @@
+    r.present.serial = p_next_serial();
+    pthread_mutex_lock(&g_lock);
+    if (s->handle != p->wsi || s->closing) goto done;
++   if (s->stopped) goto stopped;
++   /* Publishing the serial commits this send. A later STOP only cancels its wait. */
+    if (!track_frame(s, &r.present)) {
+       return_image(s, p->image_index);
+       goto done;
+    }
+    s->sending++;
+-   pthread_mutex_unlock(&g_lock);
+    r.present.client_time_ns = now_ns();
++   pthread_mutex_unlock(&g_lock);
+    sent = p_send(WSD_PRESENT_REGION, &r, sizeof(r), -1);
+    pthread_mutex_lock(&g_lock);
+    s->sending--;
+@@ -563,6 +572,10 @@
+    }
+    return STATUS_SUCCESS;
+ 
++stopped:
++   /* The producer charged this image, but no serial was published for it. */
++   return_image(s, p->image_index);
++   p->result = 0;
+ done:
+    pthread_mutex_unlock(&g_lock);
+    return STATUS_SUCCESS;
+@@ -575,8 +588,30 @@
+    struct timespec deadline;
+    bool any = false, timedout = false, log_stats;
+ 
++   /* Only a zero-time request on invalid handle 0 can be WAKE or STOP.
++    * Ordinary drains never interpret output slots or padding as inputs.
++    * Save the target (low word first) before clearing the reply. */
++   uint32_t command = !p->wsi && !p->timeout_ms ? p->pad : 0;
++   bool stop = command == 0x53544f50u;
++   uint64_t target = stop || command == 0x57414b45u
++      ? ((uint64_t)p->released_count[1] << 32) | p->released_count[0] : 0;
+    for (uint32_t i = 0; i < NPT_WSI_MAX_IMAGES; i++) p->released_count[i] = 0;
+    p->result = -1;
++   if (target) {
++      pthread_mutex_lock(&g_lock);
++      if ((s = state_of(target))) {
++         if (stop) {
++            s->stopped = true;
++            wake_waiters(s);
++         } else {
++            s->wake_drain = true;
++            pthread_cond_broadcast(&s->waits->release);
++         }
++         p->result = 0;
++      }
++      pthread_mutex_unlock(&g_lock);
++      return STATUS_SUCCESS;
++   }
+    clock_gettime(CLOCK_REALTIME, &deadline);
+    deadline.tv_sec += p->timeout_ms / 1000;
+    deadline.tv_nsec += (long)(p->timeout_ms % 1000) * 1000000;
+@@ -586,6 +621,14 @@
+    for (;;) {
+       /* looked up again after every wait: a state destroyed meanwhile (and maybe reused) ends the drain */
+       if (!(s = state_of(p->wsi))) { pthread_mutex_unlock(&g_lock); return STATUS_SUCCESS; }
++      /* Like an empty timeout, not a RELEASE. Even a callback that beat
++       * us to the lock leaves its counts available to an ordinary drain. */
++      if (p->timeout_ms && s->wake_drain) {
++         s->wake_drain = false;
++         p->result = 0;
++         pthread_mutex_unlock(&g_lock);
++         return STATUS_SUCCESS;
++      }
+       for (uint32_t i = 0; i < s->num_images; i++) if (s->released[i]) any = true;
+       if (any || !p->timeout_ms || timedout) break;
+       timedout = pthread_cond_timedwait(&s->waits->release, &g_lock, &deadline) == ETIMEDOUT;
