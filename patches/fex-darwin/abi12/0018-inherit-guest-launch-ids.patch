@@ -1,0 +1,122 @@
+ntdll: relay parent-supplied launch IDs to Linux guest helpers
+
+A Windows child receives its launch environment from the server, while
+its Linux libraries still see the earlier Unix environment. With native
+guest callbacks enabled, synchronize the two public numeric launch IDs
+at child startup. Remove stale aliases when the parent omits or clears a
+field. Do not change the initial process or export arbitrary variables.
+
+Generated-by: LLM
+
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -31,6 +31,7 @@
+ #include <langinfo.h>
+ #include <fcntl.h>
+ #include <stdarg.h>
++#include <stdint.h>
+ #include <sys/types.h>
+ #include <sys/ioctl.h>
+ #include <sys/stat.h>
+@@ -2050,9 +2051,90 @@
+     if (session_key) NtClose( session_key );
+     if (ifeo_key) NtClose( ifeo_key );
+     return params;
++}
++
++
++#ifdef __linux__
++static const struct
++{
++    char name[sizeof("SteamGameId")];
++    unsigned int digits;
++    uint64_t limit;
++} launch_ids[] =
++{
++    { "SteamAppId",  10, UINT32_MAX },
++    { "SteamGameId", 20, UINT64_MAX }
++};
++
++/* Preserve the parent's decimal spelling, including leading zeroes. */
++static BOOL copy_launch_id( char *dst, const WCHAR *src, unsigned int digits, uint64_t limit )
++{
++    uint64_t value = 0;
++    unsigned int i, digit;
++
++    for (i = 0; src[i]; i++)
++    {
++        digit = src[i] - '0';
++        if (i == digits || digit > 9 || value > (limit - digit) / 10) return FALSE;
++        value = value * 10 + digit;
++        dst[i] = src[i];
++    }
++    dst[i] = 0;
++    return i != 0;
+ }
+ 
++/* Remove all other spellings so a later Wine import cannot pick up a stale ID. */
++static void set_unix_launch_id( const char *name, size_t len, const char *value )
++{
++    char key[sizeof(launch_ids[0].name)], **e = environ;
++    BOOL found = FALSE;
++    size_t i;
+ 
++    while (e && *e)
++    {
++        const char *var = *e++;
++
++        for (i = 0; i < len; i++)
++            if (ntdll_towupper( (unsigned char)var[i] ) != ntdll_towupper( name[i] )) break;
++        if (i != len || var[len] != '=') continue;
++        if (!found && value && !memcmp( var, name, len ) && !strcmp( var + len + 1, value ))
++        {
++            found = TRUE;
++            continue;
++        }
++        memcpy( key, var, len );
++        key[len] = 0;
++        if (unsetenv( key )) return;
++        e = environ;  /* unsetenv may relocate the array and remove duplicates */
++        found = FALSE;
++    }
++    if (value && !found) setenv( name, value, 0 );
++}
++
++static void init_launch_env( WCHAR *env, SIZE_T size )
++{
++    const char *enabled = getenv( "WINE_HACK_NATIVE_SYSCALLS" );
++    unsigned int i;
++
++    if (!enabled || strcmp( enabled, "1" )) return;
++    for (i = 0; i < ARRAY_SIZE(launch_ids); i++)
++    {
++        const char *name = launch_ids[i].name;
++        size_t len = strlen( name );
++        WCHAR nameW[sizeof(launch_ids[i].name)];
++        const WCHAR *var;
++        char value[20 + 1];
++        BOOL valid;
++
++        ascii_to_unicode( nameW, name, len );
++        var = find_env_var( env, size, nameW, len );
++        valid = var && copy_launch_id( value, var + len + 1, launch_ids[i].digits, launch_ids[i].limit );
++        set_unix_launch_id( name, len, valid ? value : NULL );
++    }
++}
++#endif
++
++
+ /*************************************************************************
+  *		init_startup_info
+  */
+@@ -2092,6 +2174,9 @@
+     env = malloc( env_size * sizeof(WCHAR) );
+     memcpy( env, (char *)info + info_size, env_size * sizeof(WCHAR) );
+     env_pos = env_size - 1;
++#ifdef __linux__
++    init_launch_env( env, env_pos );
++#endif
+     add_dynamic_environment( &env, &env_pos, &env_size );
+     is_prefix_bootstrap = !!find_env_var( env, env_pos, bootstrapW, ARRAY_SIZE(bootstrapW) );
+     env[env_pos++] = 0;

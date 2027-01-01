@@ -279,6 +279,10 @@ Wine driver's capabilities.
   libraries, reducing the address range available to Windows. Calls still run
   inside the translated Linux guest, not on macOS. Leave it unset for ordinary
   applications. A shell variable alone does not enable it.
+  With this setting, Linux helpers in a Windows child also receive the
+  numeric `SteamAppId` and `SteamGameId` supplied by its parent. Clearing or
+  omitting either field removes it for that child. This does not export the
+  rest of the Windows environment.
 - Before Wine starts, `run-fex` binds the Linux ABI's `C.utf8` data read-only
   under the selected UTF-8 names so glibc can load them. Wine uses `locale.nls`
   for Windows locale IDs and code pages. This does not install regional Linux
