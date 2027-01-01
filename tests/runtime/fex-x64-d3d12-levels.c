@@ -1,10 +1,11 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
  * A minimum level asks for at least that much capability, not a change to
- * the adapter. Check creation and a sparse feature query against one device.
+ * the adapter. Check sparse feature queries and probe both adapter paths.
  */
 #define COBJMACROS
 #include <windows.h>
 #include <d3d12.h>
+#include <dxgi.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -33,13 +34,64 @@ static int check_options9(ID3D12Device *device)
     return hr != E_INVALIDARG;
 }
 
+static int check_probes(IUnknown *adapter)
+{
+    static const struct {
+        D3D_FEATURE_LEVEL minimum;
+        HRESULT expected;
+    } probes[] = {
+        {(D3D_FEATURE_LEVEL)0x1000, S_FALSE},
+        {D3D_FEATURE_LEVEL_11_0, S_FALSE},
+        {D3D_FEATURE_LEVEL_11_1, S_FALSE},
+        {D3D_FEATURE_LEVEL_12_0, DXGI_ERROR_UNSUPPORTED},
+        {D3D_FEATURE_LEVEL_10_0, E_INVALIDARG},
+    };
+    ID3D12Device *device = NULL;
+    ID3D12Fence *fence = NULL;
+    HRESULT hr;
+    int failed = 0;
+
+    for (UINT i = 0; i < ARRAYSIZE(probes); ++i) {
+        hr = D3D12CreateDevice(adapter, probes[i].minimum, &IID_ID3D12Device, NULL);
+        printf("%s probe %#x: expected %#lx, got %#lx\n", adapter ? "explicit" : "default",
+               probes[i].minimum, probes[i].expected, hr);
+        failed |= hr != probes[i].expected;
+        if (FAILED(probes[i].expected)) {
+            hr = D3D12CreateDevice(adapter, probes[i].minimum, &IID_ID3D12Device, (void **)&device);
+            printf("create %#x: hr %#lx, device %p\n", probes[i].minimum, hr, (void *)device);
+            if (device) {
+                ID3D12Device_Release(device);
+                return 1;
+            }
+            failed |= hr != probes[i].expected;
+        }
+    }
+
+    /* A real device must still work after both successful and rejected probes. */
+    hr = D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_1, &IID_ID3D12Device, (void **)&device);
+    printf("create 11_1 after probes: hr %#lx\n", hr);
+    if (hr == S_OK && device) {
+        hr = ID3D12Device_CreateFence(device, 7, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence);
+        printf("create fence: hr %#lx\n", hr);
+        failed |= hr != S_OK || !fence || ID3D12Fence_GetCompletedValue(fence) != 7;
+        if (fence) ID3D12Fence_Release(fence);
+    } else {
+        failed = 1;
+    }
+    if (device) ID3D12Device_Release(device);
+    return failed;
+}
+
 int main(void)
 {
     static const D3D_FEATURE_LEVEL levels[] = {0xc200, 0xc000, 0xb000, 0xb100};
-    ID3D12Device *device = NULL, *other = NULL;
+    ID3D12Device *device = NULL;
+    IDXGIFactory1 *factory = NULL;
+    IDXGIAdapter1 *adapter = NULL;
     HRESULT hr;
     int failed;
 
+    /* Exercise default creation before the application creates any DXGI factory. */
     hr = D3D12CreateDevice(NULL, (D3D_FEATURE_LEVEL)0x1000, &IID_ID3D12Device, (void **)&device);
     if (hr != S_OK || !device) {
         printf("compute minimum failed: %#lx\n", hr);
@@ -52,13 +104,20 @@ int main(void)
     failed |= check_list(device, levels, 2, 0);
     failed |= check_options9(device);
     ID3D12Device_Release(device);
+    failed |= check_probes(NULL);
 
-    hr = D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_12_0, &IID_ID3D12Device, (void **)&other);
-    printf("unsupported minimum: %#lx\n", hr);
-    if (SUCCEEDED(hr) || other) return 1;
-    hr = D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_10_0, &IID_ID3D12Device, (void **)&other);
-    printf("invalid minimum: %#lx\n", hr);
-    if (hr != E_INVALIDARG || other || failed) return 1;
+    hr = CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&factory);
+    printf("factory: hr %#lx\n", hr);
+    if (hr != S_OK || !factory) return 1;
+    hr = IDXGIFactory1_EnumAdapters1(factory, 0, &adapter);
+    printf("adapter 0: hr %#lx\n", hr);
+    if (hr == S_OK && adapter)
+        failed |= check_probes((IUnknown *)adapter);
+    else
+        failed = 1;
+    if (adapter) IDXGIAdapter1_Release(adapter);
+    IDXGIFactory1_Release(factory);
+    if (failed) return 1;
     puts("fex-x64-d3d12-levels: ok");
     return 0;
 }
