@@ -1,0 +1,121 @@
+wsd: preserve oversized client frames across display changes
+
+When a mode change makes a window taller than the desktop, AppKit can
+reduce its height below the application's minimum. Wine then retries the
+same resize. Keep the requested size for client frame changes while
+letting AppKit position the title bar and constrain native resizing.
+
+Test: tests/winemac/run-fex-oversize.sh <prepared wsd>
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -215,10 +215,24 @@
+ @interface WsdNSWindow : NSWindow
+ /* WSD_STYLE_NOACTIVATE (WS_EX_NOACTIVATE): a click on the window leaves the keyboard where it was */
+ @property BOOL noActivate, clientRestore;
++@property NSSize clientFrameSize; /* outer points of a titled root, zero when AppKit owns the size */
+ @end
+ @implementation WsdNSWindow
+ - (BOOL)canBecomeKeyWindow { return !self.noActivate && !self.clientRestore; }
+ - (BOOL)canBecomeMainWindow { return !self.noActivate && !self.clientRestore && !self.parentWindow; }
++/* AppKit can constrain the same frame again at order-in or after setFrame:
++ * returns. Keep its title-bar placement, but don't trim that client size.
++ * A different proposed size or a live resize gets the normal constraints. */
++- (NSRect)constrainFrameRect:(NSRect)frame toScreen:(NSScreen *)screen {
++  NSRect rect = [super constrainFrameRect:frame toScreen:screen];
++  if (!NSEqualSizes(frame.size, _clientFrameSize) || self.inLiveResize) return rect;
++  if (NSHeight(rect) < NSHeight(frame)) {
++    rect.origin.y = NSMaxY(rect) - NSHeight(frame);
++    rect.size.height = NSHeight(frame);
++  }
++  rect.size.width = MAX(NSWidth(rect), NSWidth(frame));
++  return rect;
++}
+ @end
+ 
+ @class FWMenuBridge;
+@@ -1358,6 +1372,7 @@
+     owner = nil;
+     break;
+   }
++  if (self.ownerTarget.cookie) ((WsdNSWindow *)self.window).clientFrameSize = NSZeroSize;
+   if (owner == self.popupOwner) return;
+   self.popupOwner = owner;
+   fw_update_menu_bar();
+@@ -1545,6 +1560,8 @@
+ - (void)windowDidResize:(NSNotification *)n {
+   sync_cursor();
+   if (self.transitioning || self.spaceEntering || self.spaceExiting) return;
++  WsdNSWindow *w = (WsdNSWindow *)self.window;
++  if (!NSEqualSizes(w.frame.size, w.clientFrameSize)) w.clientFrameSize = NSZeroSize;
+   [self sendResize];
+   [self sendFrame];
+ }
+@@ -1678,6 +1695,11 @@
+   [self updateAppearance];
+   [CATransaction commit];
+   LOG("window %u composition: layered=%d alpha=%u source=%d key=%d", self.windowId, layered, alpha, source, keyed);
++}
++- (void)setClientFrame:(NSRect)frame display:(BOOL)display {
++  WsdNSWindow *w = (WsdNSWindow *)self.window;
++  w.clientFrameSize = (w.styleMask & NSWindowStyleMaskTitled) && !self.ownerTarget.cookie ? frame.size : NSZeroSize;
++  [w setFrame:frame display:display];
+ }
+ /* Notifications were suppressed while changing the frame or style.
+  * AppKit may constrain a title bar or move the window to another screen. */
+@@ -1708,7 +1730,7 @@
+   WsdScale s = backing_scale_xy(w);
+   self.transitioning = YES;
+   w.styleMask = mask;
+-  [w setFrame:[w frameRectForContentRect:content] display:YES];
++  [self setClientFrame:[w frameRectForContentRect:content] display:YES];
+   [w makeFirstResponder:self.view];
+   self.transitioning = NO;
+   [self updateAppearance];
+@@ -2090,7 +2112,7 @@
+       NSEqualSizes(frame.size, w.frame.size) ? [w.childWindows copy] : nil;
+   self.transitioning = YES;
+   for (NSWindow *child in children) [w removeChildWindow:child];
+-  [w setFrame:frame display:YES];
++  [self setClientFrame:frame display:YES];
+   for (NSWindow *child in children) [w addChildWindow:child ordered:NSWindowAbove];
+   self.transitioning = NO;
+   BOOL restoring = self.restorePending;
+@@ -2256,6 +2278,7 @@
+   BOOL restoring = self.restorePending && !self.fullscreen;
+   self.transitioning = YES;
+   if (self.fullscreen) {
++    ((WsdNSWindow *)window).clientFrameSize = NSZeroSize;
+     window.styleMask = NSWindowStyleMaskBorderless;
+     [window setFrame:(window.screen ?: primary_screen()).frame display:YES];
+   } else if (restoring) {
+@@ -2533,7 +2556,16 @@
+   WsdWindow *w = [WsdWindow new];
+   w.windowId = c->window_id;
+   w.client = self;
+-  w.window = [[WsdNSWindow alloc] initWithContentRect:r styleMask:style backing:NSBackingStoreBuffered defer:NO];
++  WsdNSWindow *window = [[WsdNSWindow alloc] initWithContentRect:r styleMask:style backing:NSBackingStoreBuffered defer:NO];
++  w.window = window;
++  /* Initialization may already have shortened the window. Even when it
++   * hasn't, the first show must preserve the requested size. */
++  if (style & NSWindowStyleMaskTitled) {
++    NSRect frame = window.frame, want = [window frameRectForContentRect:r];
++    if (NSHeight(frame) < NSHeight(want) || NSWidth(frame) < NSWidth(want))
++      [w setClientFrame:want display:NO];
++    else window.clientFrameSize = want.size;
++  }
+   /* CREATE supplies only a size. Observe AppKit's placement on first use. */
+   w.savedContent = (NSRect){.size = r.size};
+   w.savedScale = s;
+@@ -2547,7 +2579,7 @@
+   w.window.acceptsMouseMovedEvents = YES;
+   w.appWindow = (c->style & FW_WSD_APPWINDOW) != 0;
+   w.topmost = (c->style & WSD_STYLE_TOPMOST) != 0;
+-  ((WsdNSWindow *)w.window).noActivate = (c->style & WSD_STYLE_NOACTIVATE) != 0;
++  window.noActivate = (c->style & WSD_STYLE_NOACTIVATE) != 0;
+   w.window.level = [w levelForActive:NO];
+   w.window.delegate = w;
+   w.view = [[WsdView alloc] initWithFrame:NSMakeRect(0, 0, r.size.width, r.size.height)];
