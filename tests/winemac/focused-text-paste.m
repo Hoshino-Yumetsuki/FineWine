@@ -8,13 +8,18 @@
 @property(getter=isActive) BOOL active;
 @property(getter=isKeyWindow) BOOL key;
 @property(getter=isVisible) BOOL visible;
+@property(getter=isOnActiveSpace) BOOL onActiveSpace;
+@property(getter=isMiniaturized) BOOL miniaturized;
+@property CGFloat alphaValue;
+@property NSWindowOcclusionState occlusionState;
 @property NSInteger windowNumber;
 @property NSInteger changeCount;
 @property NSResponder *firstResponder;
 @property NSEvent *currentEvent;
 @property NSString *text;
 @property NSString *replacement;
-@property BOOL offersText, loseFocus;
+@property BOOL offersText;
+@property(copy) void (^onRead)(void);
 @end
 static PasteFixture *fixture;
 static unsigned reads, contentReads;
@@ -40,7 +45,7 @@ static void setBoard(NSString *text, BOOL offersText) {
         setBoard(self.replacement, YES);
         self.replacement = nil;
     }
-    if (self.loseFocus) self.key = NO;
+    if (self.onRead) self.onRead();
     return text;
 }
 @end
@@ -162,6 +167,9 @@ int main(void) {
         fixture = [PasteFixture new];
         window.window = view.window;
         fixture.active = fixture.key = fixture.visible = YES;
+        fixture.onActiveSpace = YES;
+        fixture.alphaValue = 1;
+        fixture.occlusionState = NSWindowOcclusionStateVisible;
         fixture.firstResponder = view;
         setBoard(@"A\n\u03b2\r\U0001d11e\r\nx", YES);
         const unichar normalized[] = {'A','\r','\n',0x03b2,'\r','\n',0xd834,0xdd1e,'\r','\n','x',0};
@@ -271,14 +279,38 @@ int main(void) {
         assert(!frames.count && !window.heldKeys.count);
         commandKey(view, kVK_ANSI_V, [@"replacement\0" dataUsingEncoding:NSUTF16LittleEndianStringEncoding]);
 
-        setBoard(@"private", YES);
-        fixture.loseFocus = YES;
-        [view keyDown:(fixture.currentEvent = v)];
-        assert(!fixture.key && !frames.count && !window.heldKeys.count);
-        fixture.key = YES;
-        [view keyDown:(fixture.currentEvent = key(kVK_ANSI_V, cmd, YES, YES, hid, 0))];
-        [view keyUp:(fixture.currentEvent = key(kVK_ANSI_V, cmd, NO, NO, hid, 0))];
-        assert(!frames.count && !window.heldKeys.count);
+        /* A hidden target must not sample the board. Losing it in a nested
+         * provider callback must also suppress the remainder of the chord. */
+        void (^changes[])(BOOL) = {
+            ^(BOOL lost) { fixture.key = !lost; },
+            ^(BOOL lost) { fixture.visible = !lost; },
+            ^(BOOL lost) { fixture.onActiveSpace = !lost; },
+            ^(BOOL lost) { fixture.miniaturized = lost; },
+            ^(BOOL lost) { fixture.alphaValue = lost ? 0 : 1; },
+            ^(BOOL lost) { fixture.occlusionState = lost ? 0 : NSWindowOcclusionStateVisible; },
+            ^(BOOL lost) { window.minimizedOut = lost; },
+            ^(BOOL lost) { window.pendingHide = lost; },
+        };
+        for (unsigned i = 0; i < sizeof(changes) / sizeof(changes[0]); ++i) {
+            void (^change)(BOOL) = changes[i];
+            unsigned before = reads;
+            setBoard(@"new", YES);
+            change(YES);
+            [view keyDown:(fixture.currentEvent = v)];
+            [view keyUp:(fixture.currentEvent = key(kVK_ANSI_V, cmd, NO, NO, hid, 0))];
+            chord(kVK_ANSI_V, nil, nil);
+            assert(reads == before);
+            change(NO);
+            fixture.onRead = ^{ change(YES); };
+            [view keyDown:(fixture.currentEvent = v)];
+            fixture.onRead = nil;
+            assert(reads == before + 1 && !frames.count && !window.heldKeys.count);
+            change(NO);
+            [view keyDown:(fixture.currentEvent = key(kVK_ANSI_V, cmd, YES, YES, hid, 0))];
+            [view keyUp:(fixture.currentEvent = key(kVK_ANSI_V, cmd, NO, NO, hid, 0))];
+            assert(!frames.count && !window.heldKeys.count);
+            commandKey(view, kVK_ANSI_V, fresh);
+        }
         puts("WSD focused text paste: PASS");
     }
     return 0;
