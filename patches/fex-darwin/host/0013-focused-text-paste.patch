@@ -98,13 +98,16 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
  @implementation WsdView
  - (BOOL)acceptsFirstResponder { return YES; }
  - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
-@@ -870,11 +923,29 @@
+@@ -870,11 +923,32 @@
    commandKeys = (FWMacCommandKeys){0};
    commandSides = 0;
  }
 +- (BOOL)pasteTarget:(NSEvent *)e {
 +  NSWindow *window = self.ww.window;
-+  return NSApp.active && NSApp.currentEvent == e && self.ww.shown && window.isKeyWindow &&
++  return NSApp.active && NSApp.currentEvent == e && window == self.window &&
++         self.ww.shown && !self.ww.minimizedOut && !window.miniaturized &&
++         window.onActiveSpace && window.alphaValue > 0 &&
++         (window.occlusionState & NSWindowOcclusionStateVisible) && window.isKeyWindow &&
 +         window.firstResponder == self && e.windowNumber == window.windowNumber;
 +}
  - (void)postKey:(uint16_t)code down:(BOOL)down modifiers:(NSEventModifierFlags)mods
@@ -128,7 +131,7 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
    [w noteKey:code down:down];
    [w sendEvent:WSD_EV_KEY payload:&k len:sizeof(k) extra:text];
  }
-@@ -893,10 +964,32 @@
+@@ -893,10 +967,32 @@
    }
  }
  - (BOOL)editingKey:(NSEvent *)e {
@@ -162,7 +165,7 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
    });
  }
  - (BOOL)performKeyEquivalent:(NSEvent *)e {
-@@ -2290,6 +2383,16 @@
+@@ -2290,6 +2386,16 @@
  - (void)handle:(uint32_t)type data:(const uint8_t *)d len:(uint32_t)n {
  #define NEED(T) if (n < sizeof(struct T)) { [self error:type code:-EMSGSIZE]; return; } const struct T *m = (const void *)d
    switch (type) {
