@@ -1,0 +1,70 @@
+wineobelisk: use the display connection to present 0056 file panels
+
+Append one pointer-free Unix call for both PE widths. The existing reader
+owns the connection; bound the handshake, not the user's decision. Late
+responses and stale session tokens cannot answer another request.
+
+Test: tests/test-fex-x64-native-file-series.py and tests/runtime/fex-x64-file-panel.c
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/unixlib.h b/dlls/wineobelisk.drv/unixlib.h
+--- a/dlls/wineobelisk.drv/unixlib.h
++++ b/dlls/wineobelisk.drv/unixlib.h
+@@ -23,4 +23,5 @@
+ #include "finewine-progress.h"
+ #include "finewine-alert.h"
++#include "finewine-file.h"
+
+ enum obeliskdrv_unix_func
+@@ -30,4 +31,5 @@
+     obeliskdrv_unix_func_set_app_icon,
+     obeliskdrv_unix_func_progress,
++    obeliskdrv_unix_func_file,
+     obeliskdrv_unix_func_count,
+ };
+@@ -55,4 +57,13 @@
+ };
+
++enum { OBELISK_FILE_POLL = 0, OBELISK_FILE_BYTES = 4096 - sizeof(struct fw_file) };
++struct obeliskdrv_file_call
++{
++    UINT64 token;
++    UINT op, status, size, filter;
++    char bytes[OBELISK_FILE_BYTES];
++};
++C_ASSERT( sizeof(struct obeliskdrv_file_call) == 4112 );
++
+ struct obeliskdrv_alert_submit
+ {
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -212,4 +212,5 @@
+
+ #include "progress.h"
++#include "obelisk-file.h"
+
+ static BOOL read_all( void *data, size_t size )
+@@ -2006,6 +2007,8 @@
+         if (hdr.type == FW_WSD_PROGRESS_EVENT || hdr.type == FW_WSD_ALERT_EVENT)
+             progress_event( hdr.type, payload, hdr.len );
++        else if (hdr.type == FW_WSD_FILE_EVENT) file_event( payload, hdr.len );
+         else handle_event( &hdr, payload );
+     }
++    file_disconnect();
+     progress_disconnect();
+     pthread_mutex_lock( &win_lock );
+@@ -2050,4 +2053,5 @@
+     obeliskdrv_set_app_icon,
+     obeliskdrv_progress,
++    obeliskdrv_file,
+ };
+
+@@ -2080,5 +2084,6 @@
+     wow64_obeliskdrv_set_app_icon,
+     obeliskdrv_progress,
++    obeliskdrv_file,
+ };
+
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == obeliskdrv_unix_func_count );

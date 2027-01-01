@@ -20,6 +20,19 @@ KEYS = (
 )
 
 
+# Existing context-free Wine PO message identifiers, not application labels.
+# The signed WSD is shared by all programs. A private display bundle copies
+# this same table; the host never guesses the language from a window title.
+FILE_MESSAGES = {
+    'FW_FILE_OPEN': 'Open', 'FW_FILE_OPEN_TITLE': 'Open File',
+    'FW_FILE_SAVE': 'Save', 'FW_FILE_SAVE_AS': 'Save As',
+    'FW_FILE_SELECT_FOLDER': 'Select Folder', 'FW_FILE_CANCEL': 'Cancel',
+    'FW_FILE_BACK': 'Back', 'FW_FILE_UP': 'Up One Level', 'FW_FILE_DOWNLOADS': 'Downloads',
+    'FW_FILE_NAME': 'File name:', 'FW_FILE_TYPES': 'Files of type:',
+    'FW_FILE_REPLACE': 'Replace', 'FW_FILE_OVERWRITE': 'Confirm file overwrite',
+}
+
+
 def localization(stem):
     # Wine uses POSIX names; use script-level Chinese resources so that e.g.
     # Hong Kong and Singapore aren't restricted to a particular territory.
@@ -92,6 +105,8 @@ def generate(source, output):
     if os.path.lexists(output.parent / '_CodeSignature'):
         raise ValueError('refusing to add resources to a signed bundle')
     original = menu_source(source / 'dlls/winemac.drv/winemac.rc')
+    if (source / 'dlls/wineobelisk.drv/finewine-file.h').is_file():
+        original.update(FILE_MESSAGES)
     catalogs = sorted((source / 'po').glob('*.po'))
     if not catalogs:
         raise ValueError(f'{source}: no Wine PO catalogs')
@@ -112,7 +127,7 @@ def generate(source, output):
         folder = output / (tag + '.lproj')
         folder.mkdir()
         with (folder / 'Localizable.strings').open('x', encoding='utf-8', newline='\n') as strings:
-            for key in KEYS:
+            for key in original:
                 strings.write(f'"{key}" = {json.dumps(table[key], ensure_ascii=False)};\n')
     return sorted(tables)
 

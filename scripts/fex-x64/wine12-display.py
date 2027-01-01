@@ -31,8 +31,9 @@ PATCHES = ('wine/0001-child-surfaces.patch', 'wine/0002-work-area.patch',
            'wine/0013-neptune-wsi-return.patch', 'wine/0014-child-refresh.patch',
            'wine/0015-window-cursor-ownership.patch', 'wine/0016-native-menus.patch',
            'wine/0017-native-progress.patch', 'wine/0018-child-presenter.patch',
-           'wine/0019-render-period.patch', 'wine/0020-native-alerts.patch')
-DRIVER_HEADERS = ('finewine-surface.h', 'finewine-menu.h', 'obelisk-menu.h', 'finewine-progress.h', 'finewine-alert.h')
+           'wine/0019-render-period.patch', 'wine/0020-native-alerts.patch', 'wine/0021-native-files.patch')
+DRIVER_HEADERS = ('finewine-surface.h', 'finewine-menu.h', 'obelisk-menu.h', 'finewine-progress.h', 'finewine-alert.h',
+                  'finewine-file.h', 'obelisk-file.h')
 
 
 def adapt(src, repo):
@@ -76,6 +77,12 @@ def adapt(src, repo):
                         '--no-mac-metadata', '-C', stage], check=True)
         for name in DRIVER_HEADERS:
             shutil.copyfile(HERE / name, stage / 'dlls/wineobelisk.drv' / name)
+        # Use the original shared 0056 layout even in a standalone driver export.
+        source, = (ROOT / 'patches/runtime').glob('0056-*.patch')
+        if source.is_symlink() or not source.is_file():
+            raise ValueError('missing shared panel layout')
+        git(stage, 'apply', '--include=dlls/winemac.drv/filepanel.h', source)
+        (stage / 'dlls/winemac.drv/filepanel.h').rename(stage / 'dlls/wineobelisk.drv/filepanel.h')
         for name in PATCHES:
             git(stage, 'apply', '--whitespace=error', ROOT / 'patches/fex-darwin' / name)
         for name in DRIVERS:

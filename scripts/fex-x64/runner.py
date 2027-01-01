@@ -667,6 +667,8 @@ def launch(command, args, prefix, state, waiters, config, previous, context):
 # fixed here, never read from a manifest supplied by a prefix or application.
 WINE_LIB = 'opt/wine-devel/lib/wine/'
 NATIVE_UI = {
+    'fex.native-files.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv',
+                            'x86_64-windows/comdlg32.dll', 'x86_64-windows/shell32.dll'),
     'fex.native-alerts.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv', 'x86_64-windows/user32.dll'),
     'fex.native-font.v1': ('x86_64-unix/win32u.so', 'x86_64-windows/user32.dll'),
     'fex.native-menus.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-unix/win32u.so',

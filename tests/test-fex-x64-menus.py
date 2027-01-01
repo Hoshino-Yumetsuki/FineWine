@@ -102,6 +102,18 @@ class MenuResources(unittest.TestCase):
             generate(self.source, self.out)
         self.assertFalse(self.out.exists())
 
+    def test_file_panel_uses_translated_catalog_and_safe_fallbacks(self):
+        panel = self.source / 'dlls/wineobelisk.drv/finewine-file.h'
+        panel.parent.mkdir()
+        panel.touch()
+        self.catalog('ja', ['msgid "Open"\nmsgstr "開く"', 'msgid "Cancel"\nmsgstr "%s"'])
+        self.assertEqual(generate(self.source, self.out), ['en', 'ja'])
+        table = read_table(self.out, 'ja')
+        self.assertEqual(table['FW_FILE_OPEN'], '開く')
+        self.assertEqual(table['FW_FILE_CANCEL'], MENUS['FILE_MESSAGES']['FW_FILE_CANCEL'])
+        header = (SCRIPTS.parents[1] / 'runtime-extras/mac-host/FineWineFiles.h').read_text()
+        self.assertEqual(set(re.findall(r'@"(FW_FILE_[A-Z_]+)"', header)), set(MENUS['FILE_MESSAGES']))
+
     def test_new_output_only(self):
         self.catalog('es', [self.entry(KEYS[6], 'test')])
         self.out.parent.mkdir(parents=True)
@@ -169,7 +181,10 @@ class MenuResources(unittest.TestCase):
         self.assertTrue({'en', 'zh-Hans', 'zh-Hant', 'ja', 'ko', 'pt-BR', 'pt-PT'} <= set(tags))
         for tag in tags:
             table = read_table(self.out, tag)
-            self.assertEqual(set(table), set(KEYS))
+            expected = set(KEYS)
+            if (source / 'dlls/wineobelisk.drv/finewine-file.h').is_file():
+                expected.update(MENUS['FILE_MESSAGES'])
+            self.assertEqual(set(table), expected)
             for key, text in table.items():
                 self.assertTrue(text.strip())
                 self.assertEqual(re.findall(r'%.?', text), ['%@'] if key.endswith('_APPNAME') else [])

@@ -265,7 +265,7 @@ def diagnostics():
             sys.stderr.buffer.flush()
 
 
-def spawn_graphics(stack, env, scratch, cache, options, *, input_file=None):
+def spawn_graphics(stack, env, scratch, cache, options, *, input_file=None, downloads=None):
     graphics = ROOT / 'graphics'
     wsd = display_executable(ROOT)
     if options.get('programName') or options.get('programIdentity'):
@@ -282,6 +282,11 @@ def spawn_graphics(stack, env, scratch, cache, options, *, input_file=None):
     display_env = dict(env, MTL_HUD_ENABLED='1',
                        FINEWINE_METAL_HUD='1' if options['metalHUD'] else '0',
                        FINEWINE_ROUNDED_WINDOWS='1' if options['roundedWindows'] else '0')
+    # These are host paths derived from the locked state, not from any guest
+    # path, filename, environment override or a user-supplied mount list.
+    display_env['FINEWINE_FEX_DRIVE_C'] = str(cache.parent / 'home/prefix/drive_c')
+    if downloads:
+        display_env['FINEWINE_FEX_DOWNLOADS'] = str(downloads['/home/user/prefix/drive_c/users/user/Downloads'])
     if 'input' in options:
         for key, variable in (('leftOptionIsAlt', 'FINEWINE_LEFT_OPTION_IS_ALT'),
                               ('rightOptionIsAlt', 'FINEWINE_RIGHT_OPTION_IS_ALT'), ('rawMouse', 'FINEWINE_RAW_MOUSE')):
@@ -419,12 +424,12 @@ def session(state, request, scratch, lock):
     variables.update(prepare_timezone(bindings))
     with ExitStack() as stack:
         helpers = []
+        downloads = shared_downloads(options, home)
         if options['graphics']:
             helpers = spawn_graphics(stack, env, scratch, safe_directory(state / 'dxmt-cache'), options,
-                                     input_file=request / 'input.exe' if input_file else None)
+                                     input_file=request / 'input.exe' if input_file else None, downloads=downloads)
             bindings['/run/obelisk'] = scratch
             variables.update(VTEST_SOCKET_NAME='/tmp/.virgl_test', NPT_DEBUG='force_vtest')
-        downloads = shared_downloads(options, home)
         bindings.update(downloads)
         writable = {'/home/user', '/result', '/run/obelisk', *downloads}
         binds = ';'.join(f'{name}={host_path(path)}' + ('' if name in writable else ':ro')

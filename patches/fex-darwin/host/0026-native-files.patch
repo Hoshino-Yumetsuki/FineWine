@@ -1,0 +1,64 @@
+wsd: offer a native file picker confined to explicit Wine mounts
+
+Share Wine 0056's file panel ABI, filters and popup. Only guest paths
+cross this socket. Close each client's panels before destroying its windows.
+
+Test: tests/winemac/fex-files.sh <prepared-wsd>
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -608,7 +608,7 @@
+   dispatch_async(g_audio_clock_queue, ^{ audio_clock_follow(a, NO); });
+ }
+
+-@class WineProgress, FWNativeAlert;
++@class WineProgress, FWNativeAlert, FWNativeFiles;
+ @interface WsdClient : NSObject
+ @property int fd;
+ @property pid_t pid;
+@@ -624,6 +624,7 @@
+ @property(strong) NSImage *programIcon;
+ @property(strong) NSMutableDictionary<NSNumber *, WineProgress *> *progressPanels;
+ @property(strong) NSMutableDictionary<NSNumber *, FWNativeAlert *> *nativeAlerts;
++@property(strong) NSMutableDictionary<NSNumber *, FWNativeFiles *> *nativeFiles;
+ @property(nonatomic) uint64_t progressBytesWritten; /* delivery boundary for queued progress events */
+ @property IOPMAssertionID displayAssertion; /* SCREEN_SAVER 0 holds the display on, kIOPMNullAssertionID otherwise */
+ @property BOOL dead;
+@@ -2133,6 +2134,7 @@
+
+ #import "FineWineProgress.h"
+ #import "FineWineAlerts.h"
++#import "FineWineFiles.h"
+
+ @implementation WsdClient
+ - (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
+@@ -2183,6 +2185,7 @@
+ - (void)close {
+   if (self.dead) return;
+   self.dead = YES;
++  for (FWNativeFiles *files in self.nativeFiles.allValues) [files end];
+   for (FWNativeAlert *alert in self.nativeAlerts.allValues) [alert end];
+   for (WineProgress *progress in self.progressPanels.allValues) [progress end];
+   for (WsdClient *host in g_clients.allObjects)
+@@ -2526,6 +2529,7 @@
+     LOG("client %d hello version %u", self.pid, m->version);
+     /* Only clients that request this extension get the extra word. */
+     uint32_t query = 0, caps = FW_WSD_CAP_MENU | FW_WSD_CAP_PROGRESS | FW_WSD_CAP_ALERT;
++    if (getenv("FINEWINE_FEX_DRIVE_C")) caps |= FW_WSD_CAP_FILE;
+     if (n == sizeof(*m) + sizeof(query)) memcpy(&query, d + sizeof(*m), sizeof(query));
+     NSData *extra = query == FW_WSD_CAP_QUERY ? [NSData dataWithBytes:&caps length:sizeof(caps)] : nil;
+     [self send:WSD_EV_HELLO payload:&r len:sizeof(r) extra:extra];
+@@ -2797,6 +2801,10 @@
+     }
+     break;
+   }
++  case FW_WSD_FILE_BEGIN:
++  case FW_WSD_FILE_END:
++    [self handleFiles:type data:d len:n];
++    break;
+   case FW_WSD_ALERT_BEGIN:
+   case FW_WSD_ALERT_END:
+     [self handleAlert:type data:d len:n];
