@@ -351,7 +351,14 @@ class Inventory(unittest.TestCase):
             selected = set(re.findall(r'take\(\\\.(\w+)|used\.(\w+)', partition))
             selected = {a or b for a, b in selected} & stored
             self.assertEqual(selected, inputs - {'keepFEXDownloadsInPrefix'})
-        self.assertTrue('if isOnRunner(prefix) { return prefix }' in self.code['PrefixService'])
+        service = self.code['PrefixService']
+        if self.integrated:
+            apply = service.split('func applySettings(to prefix:', 1)[1].split('\n    }', 1)[0]
+            guard = 'if prefix.metadata.runtimeID == RuntimeStore.fexRunnerID || isOnRunner(prefix) { return prefix }'
+            self.assertLess(apply.index('try validateSettingsRuntime(prefix)'), apply.index(guard))
+            self.assertLess(apply.index(guard), apply.index('try saveSettings(updated)'))
+        else:
+            self.assertIn('if isOnRunner(prefix) { return prefix }', service)
 
     def test_negotiated_settings_and_payload_readers(self):
         if not self.candidate:
@@ -413,18 +420,40 @@ class Inventory(unittest.TestCase):
             'MainWindow': ['model.openedFilePolicy = $0'],
             'FineWineApp': ['await AppModel.shared.open(executable: url)'],
             'OpenedFilePresenter': ['switch route', 'ask(choices,', 'model.canOpenFile(in: current)', 'current.metadata.runnerTarget',
-                                    'model.runInstaller(file, in: current)', 'support.accepts(file)'],
+                                    'await model.runOpenedFile(file, in: current)', 'filter.accepts(file)', 'support.accepts(url)',
+                                    'DarwinFEXDrive.windowsPath(for: url, in: prefix)', 'WindowsPath.directory(path)'],
             'AppModel': ['let policy = openedFilePolicy', 'policy.route(for: url', 'OpenedFilePresenter.choose(route',
-                         'runInstaller(url, in: prefix)', 'makePrefix(name: name, runtime: runtime, runnerTarget: target)',
+                         'await runOpenedFile(url, in: prefix)', 'case .external: runInstaller(url, in: current)',
+                         'start(program, in: current, memoryTrace: false, driverTrace: false)',
+                         'DarwinFEXDrive.url(for: prefix)', 'makePrefix(name: name, runtime: runtime, runnerTarget: target)',
                          'current.metadata.runnerTarget == target', 'runInstaller(url, in: current)'],
             'OpenedFile': ['guard let destination = existing(owner) else { return .unavailable }',
                            'guard !excluded.contains(prefix.id)', 'listed?.contains(prefix.id)',
                            'targets.count == 1', 'targets[0].isAvailable', 'client.check(prefix:',
                            'guard self == .ask', 'if self == .autoCreate'],
         })
-        route = self.code['OpenedFile'].split('func route(for url:', 1)[1].split('\n    }', 1)[0]
+        route = self.code['OpenedFile'].split('drive: DarwinFEXDrive) -> OpenedFileRoute {', 1)[1].split('\n    }', 1)[0]
+        self.assertLess(route.index('DarwinFEXDrive.isInState(url)'), route.index('OpenedFileInput(url)'))
+        self.assertLess(route.index('drive.owner(of: url'), route.index('WindowsExecutable.owningPrefix'))
         self.assertLess(route.index('WindowsExecutable.owningPrefix'), route.index('for runtime in runtimes'))
         self.assertLess(route.index('runnerTarget: nil'), route.index('runnerTarget: RuntimeStore.fexTarget'))
+
+    def test_fex_directory_and_runtime_guards(self):
+        if not self.integrated:
+            return
+        self.witnesses({
+            'Prefix': ['func requireDirectoryOperation(', 'hasFEXMetadata(at: prefix.directory)'],
+            'PrefixService+Copies': ['try prefixes.requireDirectoryOperation(prefix)'],
+            'PrefixService': ['try prepareForCopy(prefix, requireIdle: false)', 'policy.allows(runtimeID, in: available)'],
+            'PrefixSnapshots': ['try requireDirectoryOperation(prefix)', 'try requireDirectoryOperation(saved)'],
+            'DarwinFEXDrive': ['withState(id: prefix.id', 'exclusive: true', 'O_NOFOLLOW_ANY', 'try verify()'],
+            'AppModel': ['try service.validateSettingsSelection(', 'guard !prefix.isFEXMetadataPrefix'],
+            'FineWineApp': ['model.showDriveC(prefix)', 'directoryIdle'],
+            'MainWindow': ['model.showDriveC(prefix)', 'prefix.isFEXMetadataPrefix'],
+            'ShellViews': ['model.showDriveC(p)', 'p?.isFEXMetadataPrefix'],
+        })
+        for key in ('duplicate', 'movePrefix', 'snapshots'):
+            self.assertEqual(self.inventory['action'][key][0], 'missing', 'a guard is not full guest backup')
 
     def test_builtin_file_panels_and_separate_installer_receipt(self):
         if not self.integrated:
