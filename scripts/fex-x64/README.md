@@ -240,6 +240,24 @@ The UUID is bound to one metadata path. Moving, copying or deleting a metadata
 folder does not move, clone or erase Wine state.
 Stop the prefix before making a backup. Never reuse a UUID in another directory.
 
+**Snapshots** in the prefix details use the same UUID lock as launch. An archive
+contains `snapshot.json`, `Prefix/` (settings and icons, marked `.finewine-snapshot`)
+and `FEX/` (versioned manifest, private `home/`, and any file-editor backups).
+The guest includes C: and its registry. It does not include host Downloads,
+per-machine sharing grants, local runtime sources, session files or DXMT caches.
+FineWine verifies portable SHA-256 checksums when restoring, not when
+listing snapshots. Verification reads the guest files, even for APFS clones.
+This detects damaged copies; it does not authenticate an untrusted archive.
+A metadata-only backup is *not* a restorable FEX snapshot. Use Restore as New
+to get a separate owner, UUID and program IDs; do not launch the archived listing.
+
+For in-place restoration, leave **Keep current** enabled to save an undo snapshot.
+The existing UUID directory stays locked while the app stages both trees. If
+restoration is interrupted, reconnect the original storage and reopen FineWine.
+The app checks the journal and rolls back interrupted exchanges; a mismatched
+file or volume blocks recovery rather than guessing which copy to discard.
+Do not remove `.finewine-restore` or hidden staging directories by hand.
+
 ```sh
 # Example for a custom test home. P is the metadata directory, not WINEPREFIX.
 P="${FINEWINE_HOME:?set the absolute test home used by the app}/Support/Prefixes/FEX x64"
@@ -304,7 +322,12 @@ Wine driver's capabilities.
   independently of language and region. The runner shares the public system
   zone database read-only so Wine can look up the zone by name and Linux
   can apply historical daylight-saving rules. It ignores shell `TZ` and
-  `TZDIR`. Restart the prefix after changing the Mac's time zone. If the
+  `TZDIR`. The Unix side keeps these settings, but does not copy the IANA
+  name into the Windows environment: UCRT and MSVCRT expect a different
+  `TZ` format. Explicit Windows child environment blocks are unchanged.
+  `tests/runtime/fex-x64-clock.py RT --work NEW_DIR` compares both CRTs,
+  Win32 and monotonic clocks with the Mac in a headless parent and child.
+  Restart the prefix after changing the Mac's time zone. If the
   system zone is missing or unsafe, the guest keeps its default (UTC).
 
 ### Display and windows

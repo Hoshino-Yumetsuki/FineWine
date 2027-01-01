@@ -446,7 +446,8 @@ class Inventory(unittest.TestCase):
             'Prefix': ['func requireDirectoryOperation(', 'hasFEXMetadata(at: prefix.directory)'],
             'PrefixService+Copies': ['try prefixes.requireDirectoryOperation(prefix)'],
             'PrefixService': ['try prepareForCopy(prefix, requireIdle: false)', 'policy.allows(runtimeID, in: available)'],
-            'PrefixSnapshots': ['try requireDirectoryOperation(prefix)', 'try requireDirectoryOperation(saved)'],
+            'PrefixSnapshots': ['try requireDirectoryOperation(prefix)', 'try requireDirectoryOperation(restored)',
+                                'entry.exists(DarwinFEXSnapshot.sentinel)', 'directory.contents(for: snapshot)'],
             'DarwinFEXDrive': ['withState(id: prefix.id', 'exclusive: true', 'O_NOFOLLOW_ANY', 'try verify()'],
             'AppModel': ['try service.validateSettingsSelection(', 'guard !prefix.isFEXMetadataPrefix'],
             'FineWineApp': ['model.showDriveC(prefix)', 'directoryIdle'],
@@ -457,13 +458,34 @@ class Inventory(unittest.TestCase):
         self.witnesses({
             'Prefix': ['return try duplicateFEX(', 'copy.metadata.settings.keepFEXDownloadsInPrefix = true'],
             'DarwinFEXDuplicate': ['states.withState(', 'exclusive: true', 'try verify()', 'try guest.publish(',
-                                   'try entry.publish(', 'RENAME_EXCL', 'fclonefileat(', 'fcopyfile(', '"runner.owner"'],
+                                   'try entry.publish(', 'RENAME_EXCL', 'DarwinFEXTreeCopy(', '"runner.owner"'],
+            'DarwinFEXTreeCopy': ['fclonefileat(', 'fcopyfile(', 'key.filename(for:', 'checkCancellation()', 'func fingerprint('],
             'AppModel': ['guard canDuplicate(prefix)', 'duplicatePrefix(prefix, as: name)'],
             'FineWineApp': ['prefix.map(model.canDuplicate)'], 'ShellViews': ['p.map(model.canDuplicate)'],
             'MainWindow': ['!model.canDuplicate(prefix)'], 'PrefixDetailView': ['!model.canDuplicate(prefix)'],
         })
-        for key in ('movePrefix', 'snapshots'):
-            self.assertEqual(self.inventory['action'][key][0], 'missing', 'a guard is not full guest backup')
+        self.assertEqual(self.inventory['action']['movePrefix'][0], 'missing', 'a guard is not a full guest move')
+
+    def test_full_fex_snapshots_require_a_guest_and_recovery(self):
+        if not self.integrated:
+            return
+        self.assertEqual(self.inventory['action']['snapshots'][0], 'supported')
+        self.witnesses({
+            'PrefixSnapshots': ['DarwinFEXSnapshot.open(', 'takeFEXSnapshot(', 'restoreNewFEXSnapshot(',
+                                'restoreFEXSnapshot(', 'recoverFEXRestore(of:', 'checkedSnapshotFolder('],
+            'PrefixService+Copies': ['prefixes.restoreFEXSnapshot(', 'keepingCurrent: keepingCurrent'],
+            'DarwinFEXSnapshot': ['states.withState(', 'exclusive: true', '"home", GameFileBackups.folderName',
+                                  'DarwinFEXTreeCopy(', 'metadataDigest', 'try trees.bootstrap()', 'try stage.publish('],
+            'PrefixStore+FEXRestore': ['try saveFEXSnapshot(', 'try archive.verify(', 'DarwinFEXRestoreTransaction.begin(',
+                                       'copy.metadata.settings.keepFEXDownloadsInPrefix = true', '"runner.owner"',
+                                       'DarwinFEXSnapshotDownloads.validate(', 'archive.manifest.digests'],
+            'DarwinFEXRestoreTransaction': ['".finewine-restore"', 'RENAME_SWAP', 'RENAME_EXCL', 'try rollback()'],
+            'runner.py': ["'.finewine-snapshot'", "'.finewine-restore'", "check_no_pending_restore(Path('.'))"],
+            'AppModel+Copies': ['canTakeSnapshot(', 'SnapshotKind(snapshot)', 'service.prefixes.restoreAsNew('],
+            'SnapshotViews': ['model.canTakeSnapshot(', 'snapshot.isFEXMetadataOnly', 'model.restoreAsNew('],
+            'FineWineApp': ['prefix.map(model.canTakeSnapshot)'], 'ShellViews': ['p.map(model.canTakeSnapshot)'],
+            'MainWindow': ['!model.canTakeSnapshot(prefix)'],
+        })
 
     def test_built_in_font_picker_is_not_0137_or_the_color_contract(self):
         if not self.integrated:
@@ -549,7 +571,6 @@ class Inventory(unittest.TestCase):
         if not self.integrated:
             return
         self.assertEqual(self.inventory['action']['gameFiles'][0], 'supported')
-        self.assertEqual(self.inventory['action']['snapshots'][0], 'missing')
         self.witnesses({
             'GameFilesViews': ['DarwinFEXGameFiles.scan', 'DarwinFEXGameFiles.finderURL', 'target.current(in: model)'],
             'ConfigEditorSheet': ['DarwinFEXGameFiles.open', 'DarwinFEXGameFiles.save', 'DarwinFEXGameFiles.restore'],
@@ -702,7 +723,7 @@ class Inventory(unittest.TestCase):
             return
         self.assertEqual(self.inventory['action']['health'][0], 'supported')
         self.witnesses({
-            'PrefixDetailView': ['DarwinFEXRegistrySnapshot.read(for: prefix)', '[.general, .storage, .windows]'],
+            'PrefixDetailView': ['DarwinFEXRegistrySnapshot.read(for: prefix)', '$0 != .snapshots || prefix.supportsSnapshots'],
             'StorageView': ['DarwinFEXStorage.report(for: prefix', 'DarwinFEXStorage.finderURL(for: prefix',
                             'DarwinFEXStorage.freeBytes(for: prefix)'],
             'DarwinFEXRegistrySnapshot': ['caches.withState(', 'exclusive: true', 'try verify()'],
