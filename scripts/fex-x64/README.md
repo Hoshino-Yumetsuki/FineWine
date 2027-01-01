@@ -418,12 +418,17 @@ See the [baseline and limitations](../../docs/fex-darwin-parity.md).
 ### Embedded WebView2 on Darwin FEX
 
 `shared-wine.py` applies shared kernelbase patches 0015/0191, then
-`patches/fex-darwin/abi12/0007-embedded-webview-compilers.patch`. The browser
+`abi12/0007-embedded-webview-compilers.patch` and `abi12/0011-webview-gpu-process.patch`
+under `patches/fex-darwin`. The browser
 must load `msedge_elf.dll` and have the exact `--embedded-browser-webview=1`
 switch. A `--type=` child (including a renderer) is left alone. The runner
 does not append another set of switches.
 
-- The graphics defaults add `--in-process-gpu` if absent and merge
+- The embedded browser keeps its dedicated GPU process unless the application
+  explicitly supplies `--in-process-gpu`. Neptune passes the full child HWND
+  to the driver; a worker may present to a child owned by its direct creator,
+  not to a foreign top-level slot. WSD still verifies the root generation and
+  keeps buffers, input and acknowledgements on their own connections. We merge
   `ForceSWDCompWhenDCompFallbackRequired` into the last `--disable-features=`
   list without duplicating the feature or dropping other entries.
 - **Only the FEX embedded-browser defaults** add
@@ -433,7 +438,7 @@ does not append another set of switches.
   compilation or WebAssembly. It is **not** `--jitless`, a general FEX JIT
   fix or a policy for native Wine, CEF or standalone browsers.
 - In the Windows browser process, `FINEWINE_CHROMIUM_FLAGS=none` opts out of
-  **all** defaults. A custom list replaces them, including the GPU defaults,
+  **all** defaults. A custom list replaces them, including the fallback feature,
   not the application's original arguments. An empty value uses the defaults;
   a value of 256 or more UTF-16 code units suppresses injection. The runner
   does not forward this variable or `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS`
@@ -490,9 +495,9 @@ python3 -IB tests/runtime/fex-x64-webview-flags.py "$RT" --work "$(mktemp -d)/fl
 `FINEWINE_RUNNER_PLAN` enables the native locale-policy cases, including a
 redirected `HOME`. The headless WebView2 probe builds its own AMD64
 `msedge_elf.dll`, mock browser and controller in a disposable prefix. Expect
-`fex-x64-webview-flags: PASS (26/26)` and exit code zero. It checks both
+`fex-x64-webview-flags: PASS (29/29)` and exit code zero. It checks both
 `GetCommandLineW` and `GetCommandLineA` after import or late loading, including
-renderer and non-WebView controls, quoting, duplicate prevention, feature-list
+renderer/GPU and non-WebView controls, explicit GPU selection, quoting, feature-list
 merging and overrides. It does **not** start WebView2, prove that a renderer
 accepted a V8 flag, measure performance or verify presentation.
 

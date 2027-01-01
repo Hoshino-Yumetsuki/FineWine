@@ -38,6 +38,8 @@ WINDOWS = r'''
 #define HandleToULong(h) ((UINT)(h))
 #define IsRectEmpty(r) ((r)->left >= (r)->right || (r)->top >= (r)->bottom)
 #define GetCurrentProcessId() 1u
+#define NtCurrentProcess() ((HANDLE)-1)
+#define ProcessBasicInformation 0
 #define WS_CHILD 0x40000000u
 #define WS_VISIBLE 0x10000000u
 #define GWL_STYLE (-16)
@@ -48,6 +50,14 @@ typedef unsigned short WCHAR;
 typedef uintptr_t HANDLE, ULONG_PTR;
 typedef struct { int left, top, right, bottom; } RECT;
 typedef struct { int x, y; } POINT;
+typedef struct { ULONG_PTR InheritedFromUniqueProcessId; } PROCESS_BASIC_INFORMATION;
+static int query_error = 1;
+static int NtQueryInformationProcess(HANDLE proc, int kind, PROCESS_BASIC_INFORMATION *info, UINT size, void *ret)
+{
+    CHECK(proc == NtCurrentProcess() && kind == ProcessBasicInformation && size == sizeof(*info) && !ret);
+    info->InheritedFromUniqueProcessId = 3;
+    return query_error;
+}
 static int wsd_fd, peer;
 static pthread_mutex_t write_lock = PTHREAD_MUTEX_INITIALIZER;
 static DWORD last_error;
@@ -89,7 +99,7 @@ static BOOL NtUserIsChild(HWND parent, HWND w)
 }
 static BOOL NtUserGetClientRect(HWND w, RECT *r, UINT dpi)
 {
-    CHECK(!dpi && win[w].pid == GetCurrentProcessId());
+    CHECK(!dpi && (win[w].pid == GetCurrentProcessId() || win[w].pid == 3));
     *r = (RECT){0, 0, 320, 200};
     return TRUE;
 }
@@ -171,6 +181,19 @@ int main(void)
     CHECK(!frame(PANE, 640) && !frame(DECOY, 640));
     empty();
 
+    /* The GPU worker owns neither the root nor its creator's child. A failed
+     * process query and a window from an unrelated process are not grants. */
+    win[CHILD].pid = 3;
+    CHECK(!frame(CHILD, 640));
+    empty();
+    query_error = 0;
+    present(A, FALSE, 13, 24);
+    win[CHILD].pid = 2;
+    CHECK(!frame(CHILD, 640));
+    expect(FW_CHILD_DETACH, CHILD, A, win[A].cookie, 2, 0, 0, 0);
+    CHECK(!frame(PANE, 640) && !frame(B, 640));
+    empty();
+    win[CHILD].pid = 1;
     present(A, FALSE, 13, 24);
     win[A].style = WS_VISIBLE;
     present(A, TRUE, 13, 24);
@@ -274,7 +297,7 @@ def main():
     code = '\n'.join((WINDOWS, writer('write_all'), writer('wsd_send'),
                       block('static const WCHAR obelisk_window_propW[]', '\n'),
                       block('static const WCHAR surface_propW[]', 'static void export_surface('), PROPERTIES,
-                      block('static BOOL describe_child(', 'static void set_frame_style('),
+                      block('static BOOL child_presenter(', 'static void set_frame_style('),
                       block('OBELISK_EXPORT BOOL obelisk_wsd_send(', 'OBELISK_EXPORT void obelisk_wsd_set_release_listener('),
                       '#line 1 "child-checks"', TEST))
     with tempfile.TemporaryDirectory(prefix='child-refresh-') as tmp:

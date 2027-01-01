@@ -1,0 +1,34 @@
+neptune: let the display driver validate child swap chains from a worker
+
+A GPU subprocess can render into a WS_CHILD owned by its creator. Only
+an owned top-level HWND may reference a connection-local WSD slot. Pass
+full child handles, never bare foreign slots, to the Wine driver.
+
+Test: tests/runtime/fex-x64-child-planes.c and fex-x64-webview.cpp
+
+Generated-by: LLM
+
+diff --git a/mesa/src/virtio/neptune/npt_renderer_wine_common.c b/mesa/src/virtio/neptune/npt_renderer_wine_common.c
+--- a/mesa/src/virtio/neptune/npt_renderer_wine_common.c
++++ b/mesa/src/virtio/neptune/npt_renderer_wine_common.c
+@@ -63,15 +63,15 @@
+    uint32_t x11_window = 0;
+ #ifdef NPT_WSI_WSD
+    /* Top-level slots are connection-local. Never interpret another process's
+-    * slot on this socket. For an owned child, pass the exact Win32 handle;
+-    * wineobelisk resolves its parent and tracks changes in client geometry. */
++    * slot on this socket. For children, wineobelisk validates the presenter
++    * and the root generation and resolves geometry on each frame. */
+    if (hwnd) {
+       DWORD owner = 0;
+       HWND top = GetAncestor(hwnd, GA_ROOT);
+-      if (top && GetWindowThreadProcessId(hwnd, &owner) && owner == GetCurrentProcessId()) {
+-         if (top == hwnd)
++      if (top && GetWindowThreadProcessId(hwnd, &owner)) {
++         if (top == hwnd && owner == GetCurrentProcessId())
+             x11_window = (uint32_t)(uintptr_t)GetPropW(hwnd, L"__wine_obelisk_window");
+-         else if (GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD)
++         else if (top != hwnd && (GetWindowLongW(hwnd, GWL_STYLE) & WS_CHILD))
+             x11_window = (uint32_t)(uintptr_t)hwnd;
+       }
+    }

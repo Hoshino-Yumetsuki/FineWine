@@ -1,0 +1,47 @@
+kernelbase: keep the dedicated WebView2 GPU process on Darwin FEX
+
+With a separate display host, the embedded browser no longer needs to
+own the GPU thread. Forcing the two into the same process made a plain
+WebView2 host exit with a breakpoint in browser teardown after successful
+navigation. Preserve explicit host arguments, the DirectComposition list
+merge and V8 defaults. Leave standalone browsers and CEF unchanged.
+
+Test: tests/runtime/fex-x64-webview-flags.py and fex-x64-webview.cpp
+
+Generated-by: LLM
+
+diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -1373,15 +1373,13 @@
+     static const WCHAR fallback[] = L"ForceSWDCompWhenDCompFallbackRequired";
+     const WCHAR *list = webview_switch( L"--disable-features=" ), *p;
+
++    /* The Darwin bridge can present a foreign child through its root's
++     * WSD surface. Let WebView2 own the GPU process lifetime. Forcing
++     * --in-process-gpu can abort the browser after controller shutdown.
++     * Do not remove switches explicitly supplied by the application. */
+     flags[0] = 0;
+-    if (!webview_switch( L"--in-process-gpu" )) wcscpy( flags, L"--in-process-gpu" );
+-    /* Keep baseline JS compilation and WebAssembly available. Do not
+-     * overwrite a host's explicit V8 options or touch renderer argv. */
+     if (!webview_switch( L"--js-flags=" ) && !webview_switch( L"--js-flags" ))
+-    {
+-        if (flags[0]) wcscat( flags, L" " );
+-        wcscat( flags, L"--js-flags=--disable-optimizing-compilers" );
+-    }
++        wcscpy( flags, L"--js-flags=--disable-optimizing-compilers" );
+     if (!list)
+     {
+         if (flags[0]) wcscat( flags, L" " );
+@@ -1402,8 +1400,8 @@
+     return wcschr( L"\" \t", *list ) ? fallback : L"ForceSWDCompWhenDCompFallbackRequired,";
+ }
+
+-/* DXMT cannot present into another process's window. Keep Chromium's GPU work in the
+- * window owner and use its HWND swap chain instead of a DirectComposition visual tree.
++/* Keep the existing CEF/Electron defaults. WebView2 on the Darwin driver has
++ * its own cross-process presentation path and must not inherit those defaults.
+  * Detect the engine in the process: updaters beside it may reject Chromium switches. */
+ void finewine_check_chromium(void)
+ {

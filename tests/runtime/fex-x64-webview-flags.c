@@ -31,7 +31,7 @@ __declspec(dllimport) int finewine_mock_engine(void);
 #endif
 
 enum engine { IMPORT, LATE, ABSENT };
-enum additions { ADD_GPU = 1, ADD_JS = 2, ADD_FEATURES = 4, ADD_CUSTOM = 8, DEFAULTS = 7 };
+enum additions { ADD_GPU = 1, ADD_JS = 2, ADD_FEATURES = 4, ADD_CUSTOM = 8, DEFAULTS = ADD_JS | ADD_FEATURES };
 struct test {
     const char *name;
     enum engine engine;
@@ -50,23 +50,26 @@ static const struct test cases[] = {
     {"quoted-label", IMPORT, " --label=\"not a switch" EMBED "\"", 0, NULL, NULL},
     {"after-terminator", IMPORT, " --" EMBED, 0, NULL, NULL},
     {"renderer", IMPORT, EMBED " --type=renderer", 0, NULL, NULL},
+    {"gpu-child", IMPORT, EMBED " --type=gpu-process", 0, NULL, NULL},
+    {"explicit-in-process", IMPORT, EMBED GPU LABEL, DEFAULTS, NULL, NULL},
+    {"custom-in-process", IMPORT, EMBED LABEL, ADD_GPU, NULL, GPU + 1},
     {"renderer-existing", IMPORT, " --type=renderer" EMBED JS LABEL, 0, NULL, NULL},
     {"utility", IMPORT, EMBED " --type=utility", 0, NULL, NULL},
     {"quoted-switches", IMPORT, EMBED " --label=\"text --type=renderer --js-flags=abc\"", DEFAULTS, NULL, NULL},
     {"similar-name", IMPORT, EMBED " --js-flags-extra=1", DEFAULTS, NULL, NULL},
-    {"js-default-present", IMPORT, EMBED JS, ADD_GPU | ADD_FEATURES, NULL, NULL},
-    {"js-explicit", IMPORT, " --js-flags=--jitless" EMBED LABEL, ADD_GPU | ADD_FEATURES, NULL, NULL},
-    {"js-empty", IMPORT, EMBED " --js-flags=", ADD_GPU | ADD_FEATURES, NULL, NULL},
-    {"js-bare", IMPORT, EMBED " --js-flags", ADD_GPU | ADD_FEATURES, NULL, NULL},
-    {"js-quoted", IMPORT, EMBED " \"--js-flags=--no-opt --no-maglev\"" LABEL, ADD_GPU | ADD_FEATURES, NULL, NULL},
-    {"js-with-list", IMPORT, EMBED " --js-flags=\"--no-opt --no-maglev\"" FEATURES "Alpha,Beta" LABEL, ADD_GPU,
+    {"js-default-present", IMPORT, EMBED JS, ADD_FEATURES, NULL, NULL},
+    {"js-explicit", IMPORT, " --js-flags=--jitless" EMBED LABEL, ADD_FEATURES, NULL, NULL},
+    {"js-empty", IMPORT, EMBED " --js-flags=", ADD_FEATURES, NULL, NULL},
+    {"js-bare", IMPORT, EMBED " --js-flags", ADD_FEATURES, NULL, NULL},
+    {"js-quoted", IMPORT, EMBED " \"--js-flags=--no-opt --no-maglev\"" LABEL, ADD_FEATURES, NULL, NULL},
+    {"js-with-list", IMPORT, EMBED " --js-flags=\"--no-opt --no-maglev\"" FEATURES "Alpha,Beta" LABEL, 0,
      EMBED " --js-flags=\"--no-opt --no-maglev\"" FEATURES FALLBACK ",Alpha,Beta" LABEL, NULL},
-    {"empty-list", IMPORT, EMBED FEATURES, ADD_GPU | ADD_JS, EMBED FEATURES FALLBACK, NULL},
+    {"empty-list", IMPORT, EMBED FEATURES, ADD_JS, EMBED FEATURES FALLBACK, NULL},
     {"merge-list", IMPORT, EMBED FEATURES "Alpha,Beta" GPU LABEL, ADD_JS,
      EMBED FEATURES FALLBACK ",Alpha,Beta" GPU LABEL, NULL},
-    {"quoted-list", IMPORT, EMBED FEATURES "\"Alpha,Beta\"", ADD_GPU | ADD_JS,
+    {"quoted-list", IMPORT, EMBED FEATURES "\"Alpha,Beta\"", ADD_JS,
      EMBED FEATURES "\"" FALLBACK ",Alpha,Beta\"", NULL},
-    {"last-list", IMPORT, EMBED FEATURES "Alpha" FEATURES "Beta", ADD_GPU | ADD_JS,
+    {"last-list", IMPORT, EMBED FEATURES "Alpha" FEATURES "Beta", ADD_JS,
      EMBED FEATURES "Alpha" FEATURES FALLBACK ",Beta", NULL},
     {"fallback-present", IMPORT, EMBED FEATURES "Alpha," FALLBACK GPU, ADD_JS, NULL, NULL},
     {"all-present", IMPORT, EMBED GPU FEATURES FALLBACK ",Alpha" JS LABEL, 0, NULL, NULL},

@@ -1,0 +1,52 @@
+wineobelisk: support child swap chains submitted by a GPU subprocess
+
+A windowless worker has its own WSD socket, buffers and acknowledgements.
+Permit a child HWND owned by its direct parent, not an arbitrary process.
+Keep validating the root export, layout and visibility on presentation.
+Never map foreign window slots, input, or menu commands to this socket.
+
+Test: tests/runtime/fex-x64-child-refresh.py and fex-x64-child-planes.c
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -662,8 +662,26 @@
+     if (wsd_send( FW_WSD_OWNER, &msg, sizeof(msg), NULL, 0, -1 )) win->owner = msg.target;
+ }
+
+-/* Resolve only the actual root of a child owned by this process. The server
+- * already tracks the offset of that root's client within its native frame. */
++/* A GPU worker may submit to its creator's child HWND. The parent id
++ * is fixed at process creation. All callers hold child_lock, so query it
++ * just once, and never for the ordinary in-process presentation path. */
++static BOOL child_presenter( DWORD owner )
++{
++    static DWORD parent;
++    PROCESS_BASIC_INFORMATION info;
++
++    if (!owner) return FALSE;
++    if (owner == GetCurrentProcessId()) return TRUE;
++    if (!parent)
++    {
++        if (NtQueryInformationProcess( NtCurrentProcess(), ProcessBasicInformation, &info, sizeof(info), NULL ))
++            return FALSE;
++        parent = info.InheritedFromUniqueProcessId;
++    }
++    return owner == parent;
++}
++
++/* The server tracks the offset of the exported root's client within its native frame. */
+ static BOOL describe_child( HWND hwnd, struct fw_child *child )
+ {
+     HWND root;
+@@ -671,7 +689,7 @@
+     DWORD pid = 0;
+     RECT rect;
+
+-    if (!NtUserGetWindowThread( hwnd, &pid ) || pid != GetCurrentProcessId() ||
++    if (!NtUserGetWindowThread( hwnd, &pid ) || !child_presenter( pid ) ||
+         !(NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_CHILD) ||
+         !(root = NtUserGetAncestor( hwnd, GA_ROOT )) || root == hwnd) return FALSE;
+     child->target.cookie = (ULONG_PTR)NtUserGetProp( root, surface_propW );

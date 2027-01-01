@@ -100,7 +100,11 @@ class WineSources(unittest.TestCase):
             self.assertNotIn('hide_wine_exports', (src / 'dlls/ntdll/loader.c').read_text())
             self.assertIn('struct heap_lfh', (src / 'dlls/ntdll/heap.c').read_text())
             self.assertIn('KeTryToAcquireGuardedMutex', (src / 'dlls/ntoskrnl.exe/sync.c').read_text())
-            self.assertIn('webview_defaults', (src / 'dlls/kernelbase/process.c').read_text())
+            process = (src / 'dlls/kernelbase/process.c').read_text()
+            defaults = process.split('static const WCHAR *webview_defaults(', 1)[1].split('void finewine_check_chromium(', 1)[0]
+            self.assertNotIn('L"--in-process-gpu', defaults)
+            self.assertIn('L"--js-flags=--disable-optimizing-compilers"', defaults)
+            self.assertIn('child_presenter( pid )', (src / 'dlls/wineobelisk.drv/obelisk.c').read_text())
             kernel = (src / 'dlls/ntoskrnl.exe/ntoskrnl.c').read_text()
             self.assertIn('driver_object->DriverInit( driver_object, keyname )', kernel)
             self.assertIn('call_driver_init( driver_object, keyname, driver_object->DriverInit )', kernel)
