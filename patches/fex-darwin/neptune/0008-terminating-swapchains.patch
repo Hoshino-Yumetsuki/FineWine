@@ -1,0 +1,130 @@
+neptune: avoid blocking swapchain release during process termination
+
+After ExitProcess the threads that would retire presents and signal the
+application queue may be gone. Check the real loader shutdown state
+before entering the teardown path. Live unload, final Release during
+normal execution and ResizeBuffers must still drain GPU work.
+
+Test: tests/runtime/d3d12-detach-host.c
+
+Generated-by: LLM
+
+diff --git a/mesa/src/virtio/neptune/npt_swapchain_common.h b/mesa/src/virtio/neptune/npt_swapchain_common.h
+--- a/mesa/src/virtio/neptune/npt_swapchain_common.h
++++ b/mesa/src/virtio/neptune/npt_swapchain_common.h
+@@ -157,6 +157,29 @@
+ /* ------------------------------------------------------------------ */
+ /* lifecycle                                                           */
+ /* ------------------------------------------------------------------ */
++
++/* Resolve once per swapchain implementation before publishing its vtbl.
++ * Release can run under the loader lock after other threads have died;
++ * it must not perform a lookup or wait for a concurrent initializer. */
++static BOOLEAN (WINAPI *npt_gsc_dll_shutdown_in_progress)(void);
++
++static inline void
++npt_gsc_init_shutdown_check(void)
++{
++   static _Atomic int state;
++   NPT_CALL_ONCE(state, {
++      HMODULE ntdll = GetModuleHandleA("ntdll.dll");
++      if (ntdll)
++         npt_gsc_dll_shutdown_in_progress =
++            (void *)GetProcAddress(ntdll, "RtlDllShutdownInProgress");
++   });
++}
++
++static inline bool
++npt_gsc_process_terminating(void)
++{
++   return npt_gsc_dll_shutdown_in_progress && npt_gsc_dll_shutdown_in_progress();
++}
+ 
+ void
+ npt_gsc_init(struct npt_guest_swapchain_common *c, struct npt_com_base *com,
+@@ -265,6 +288,21 @@
+ npt_gsc_AddRef(void *self);
+ ULONG NPT_STDMETHODCALLTYPE
+ npt_gsc_Release(void *self);
++
++/* Default COM destruction touches the device cache and rings before
++ * aux_destroy. During process termination only retire the public ref:
++ * leave private holds and all resources to process teardown. A live DLL
++ * unload still needs the full release, including the GPU drain. */
++static inline ULONG NPT_STDMETHODCALLTYPE
++npt_gsc_public_Release(void *self)
++{
++   if (npt_gsc_process_terminating()) {
++      struct npt_com_base *com = self;
++      return atomic_fetch_sub(&com->base.pub_ref, 1) - 1;
++   }
++   return npt_gsc_Release(self);
++}
++
+ HRESULT NPT_STDMETHODCALLTYPE
+ npt_gsc_SetPrivateData(void *self, const GUID *Name, UINT DataSize,
+                        const void *pData);
+diff --git a/mesa/src/virtio/neptune/npt_swapchain.c b/mesa/src/virtio/neptune/npt_swapchain.c
+--- a/mesa/src/virtio/neptune/npt_swapchain.c
++++ b/mesa/src/virtio/neptune/npt_swapchain.c
+@@ -783,7 +783,7 @@
+ static const struct npt_idxgiswapchain4_client_vtbl gsc_vtbl = {
+    .QueryInterface = npt_gsc_QueryInterface,
+    .AddRef = npt_gsc_AddRef,
+-   .Release = npt_gsc_Release,
++   .Release = npt_gsc_public_Release,
+    .SetPrivateData = npt_gsc_SetPrivateData,
+    .SetPrivateDataInterface = npt_gsc_SetPrivateDataInterface,
+    .GetPrivateData = npt_gsc_GetPrivateData,
+@@ -831,6 +831,10 @@
+ static void
+ gsc_aux_destroy(void *aux)
+ {
++   /* Internal and forced destruction bypass the public Release slot. */
++   if (npt_gsc_process_terminating())
++      return;
++
+    struct npt_guest_swapchain *s = aux;
+    struct npt_guest_swapchain_common *c = &s->base;
+    struct npt_device *dev = c->com ? c->com->base.device : NULL;
+@@ -968,6 +972,8 @@
+       return NPT_E_OUTOFMEMORY;
+    }
+ 
++   npt_gsc_init_shutdown_check();
++
+    /* Not published to any other thread yet; safe to swap the vtbl and
+     * attach aux without ordering concerns. */
+    com->aux = s;
+diff --git a/mesa/src/virtio/neptune/npt_swapchain12.c b/mesa/src/virtio/neptune/npt_swapchain12.c
+--- a/mesa/src/virtio/neptune/npt_swapchain12.c
++++ b/mesa/src/virtio/neptune/npt_swapchain12.c
+@@ -749,7 +749,7 @@
+ static const struct npt_idxgiswapchain4_client_vtbl gsc12_vtbl = {
+    .QueryInterface = npt_gsc_QueryInterface,
+    .AddRef = npt_gsc_AddRef,
+-   .Release = npt_gsc_Release,
++   .Release = npt_gsc_public_Release,
+    .SetPrivateData = npt_gsc_SetPrivateData,
+    .SetPrivateDataInterface = npt_gsc_SetPrivateDataInterface,
+    .GetPrivateData = npt_gsc_GetPrivateData,
+@@ -797,6 +797,10 @@
+ static void
+ gsc12_aux_destroy(void *aux)
+ {
++   /* Internal and forced destruction bypass the public Release slot. */
++   if (npt_gsc_process_terminating())
++      return;
++
+    struct npt_guest_swapchain12 *s = aux;
+    struct npt_guest_swapchain_common *c = &s->base;
+    struct npt_device *dev = c->com ? c->com->base.device : NULL;
+@@ -918,6 +922,8 @@
+       return NPT_E_OUTOFMEMORY;
+    }
+ 
++   npt_gsc_init_shutdown_check();
++
+    /* Not published to any other thread yet; safe to swap the vtbl and
+     * attach aux without ordering concerns. */
+    com->aux = s;
