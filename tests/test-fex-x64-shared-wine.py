@@ -123,7 +123,7 @@ class WineSources(unittest.TestCase):
             self.assertNotIn('@ stdcall -private ZwOpenProcess(ptr long ptr ptr) NtOpenProcess', spec)
             self.assertIn('__wine_wdf_bind(', (src / 'dlls/wdfldr.sys/main.c').read_text())
             self.assertNotIn('wdf_function_stub', (src / 'dlls/wdfldr.sys/main.c').read_text())
-            self.assertIn('#define SERVER_PROTOCOL_VERSION 1012',
+            self.assertIn('#define SERVER_PROTOCOL_VERSION 1013',
                           (src / 'include/wine/server_protocol.h').read_text().splitlines())
             for path in info['modules']:
                 self.assertTrue((src / path / 'Makefile.in').is_file())

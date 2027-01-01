@@ -1,0 +1,120 @@
+wineobelisk: import focused paste text before dispatching Ctrl+V.
+
+The standard Windows paste shortcut reads the guest clipboard. Allow the
+host to attach bounded UTF-16 text to that key press without granting the
+guest a clipboard query. Publish it through wineserver for applications
+with multiple processes. Drop the key press on validation or import failure
+so it cannot paste the previous text. Confirm successful imports by
+echoing only the original event time. Leave unmarked input unchanged.
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -48,6 +48,7 @@
+ #define WIN32_NO_STATUS
+ #include "windef.h"
+ #include "winbase.h"
++#include "winnls.h"
+ #include "ntgdi.h"
+ #include "ntuser.h"
+ #include "wine/gdi_driver.h"
+@@ -1328,6 +1329,38 @@
+     {0,0},                                                                                             /* 0x78 */
+ };
+ 
++static BOOL valid_paste_text( const WCHAR *text, size_t size )
++{
++    size_t i, count = size / sizeof(*text);
++
++    if (size % sizeof(*text) || count < 2 || text[count - 1]) return FALSE;
++    for (i = 0; i < count - 1; i++)
++    {
++        if (text[i] == '\r')
++        {
++            if (text[i + 1] != '\n') return FALSE;
++            i++;
++        }
++        else if (IS_HIGH_SURROGATE( text[i] ))
++        {
++            if (!IS_LOW_SURROGATE( text[i + 1] )) return FALSE;
++            i++;
++        }
++        else if (!text[i] || text[i] == '\n' || IS_LOW_SURROGATE( text[i] )) return FALSE;
++    }
++    return TRUE;
++}
++
++static BOOL import_paste( HWND hwnd, struct wsd_ev_key *ev, UINT size )
++{
++    enum { caps_lock = 1u << 0, control = 1u << 2 }; /* NSEventModifierFlags >> 16 */
++
++    if (!hwnd || ev->mac_keycode != 9 /* kVK_ANSI_V */ || ev->flags != (WSD_KEY_DOWN | WSD_KEY_PASTE) ||
++        (ev->modifiers & ~caps_lock) != control || !valid_paste_text( (const WCHAR *)(ev + 1), size )) return FALSE;
++
++    return __wine_import_clipboard_text( hwnd, (const WCHAR *)(ev + 1), size );
++}
++
+ static void send_key( HWND hwnd, const struct wsd_ev_key *ev )
+ {
+     INPUT input = { .type = INPUT_KEYBOARD };
+@@ -1414,7 +1447,7 @@
+     return *wheel_x || *wheel_y;
+ }
+ 
+-static void handle_event( const struct wsd_hdr *hdr, const char *payload )
++static void handle_event( const struct wsd_hdr *hdr, char *payload )
+ {
+     const struct wsd_window *w = (const struct wsd_window *)payload;
+     struct obelisk_win *win = NULL;
+@@ -1470,8 +1503,17 @@
+     }
+     case WSD_EV_KEY:
+     {
+-        const struct wsd_ev_key *ev = (const void *)payload;
++        struct wsd_ev_key *ev = (void *)payload;
+         UINT64 rx = latency_trace ? now_ns() : 0;
++        if (hdr->len < sizeof(*ev)) break; /* wsd_read already checked WSD_MAX_PAYLOAD */
++        if (ev->flags & WSD_KEY_PASTE)
++        {
++            UINT size = hdr->len - sizeof(*ev);
++            BOOL imported = import_paste( hwnd, ev, size );
++            RtlSecureZeroMemory( ev + 1, size );
++            if (!imported) break; /* never paste stale guest data */
++            wsd_send( FW_WSD_PASTE_IMPORTED, &ev->time_ns, sizeof(ev->time_ns), NULL, 0, -1 );
++        }
+         if (hwnd) send_key( hwnd, ev );
+         /* guest CLOCK_MONOTONIC is the host CLOCK_UPTIME_RAW under LKD, so these are comparable to wsd times */
+         if (latency_trace)
+@@ -1809,7 +1851,7 @@
+ 
+ static NTSTATUS obeliskdrv_read_events( void *arg )
+ {
+-    char payload[WSD_MAX_PAYLOAD];
++    DECLSPEC_ALIGN(8) char payload[WSD_MAX_PAYLOAD];
+     struct wsd_hdr hdr;
+     const char *env = getenv( "WINE_OBELISK_KEEP_FOREGROUND" );
+ 
+@@ -1825,6 +1867,7 @@
+     }
+ 
+     while (wsd_read( &hdr, payload )) handle_event( &hdr, payload );
++    RtlSecureZeroMemory( payload, sizeof(payload) ); /* connection lost mid-record */
+     return STATUS_UNSUCCESSFUL;
+ }
+ 
+diff --git a/dlls/wineobelisk.drv/wsd_protocol.h b/dlls/wineobelisk.drv/wsd_protocol.h
+--- a/dlls/wineobelisk.drv/wsd_protocol.h
++++ b/dlls/wineobelisk.drv/wsd_protocol.h
+@@ -97,7 +97,9 @@
+ /* wsd_ev_key.flags / modifiers mirror NSEventModifierFlags bits 16..23 shifted down by 16. */
+ /* WSD_KEY_ISO: the key comes from an ISO keyboard, where kVK_ISO_Section is the key left of 1 and kVK_ANSI_Grave the
+  * one right of the left Shift (their places are the other way round on an ANSI keyboard). */
+-enum { WSD_KEY_DOWN = 1u << 0, WSD_KEY_REPEAT = 1u << 1, WSD_KEY_ISO = 1u << 2, WSD_KEY_SYNTHETIC = 1u << 31 };
++/* WSD_KEY_PASTE: Ctrl+V down followed by nonempty UTF-16LE text with CRLF and one terminating NUL. */
++enum { WSD_KEY_DOWN = 1u << 0, WSD_KEY_REPEAT = 1u << 1, WSD_KEY_ISO = 1u << 2,
++       WSD_KEY_PASTE = 1u << 3, WSD_KEY_SYNTHETIC = 1u << 31 };
+ 
+ struct wsd_hello { uint32_t version, client_pid; };
+ struct wsd_hello_reply {
