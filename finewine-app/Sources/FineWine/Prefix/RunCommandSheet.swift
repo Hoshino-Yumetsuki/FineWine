@@ -40,7 +40,7 @@ struct RunCommandTarget {
         do {
             let visible = variables.filter { runner.showsFEXVariable($0.name) }
             if let problem = EnvironmentVariable.perProgramProblems(visible).first { throw FineWineError(problem) }
-            try DarwinFEXLaunchPolicy.validateProgramEnvironment(visible, hello: hello)
+            try DarwinFEXLaunchPolicy.validateProgramEnvironment(visible, hello: hello, prefix: prefix.metadata.settings)
             return FEXCandidate(program: program, allowsOptions: true, problem: nil)
         } catch {
             return FEXCandidate(program: program, allowsOptions: true, problem: error.localizedDescription)
@@ -55,30 +55,6 @@ struct RunCommandTarget {
     }
 }
 
-/// Both command editors need MSI and launch-policy support from the same hello.
-/// A runtime refresh can replace its receipt even when its manifest is unchanged.
-struct FEXCommandReceipt: DynamicProperty {
-    @State private var confirmed: (runtime: WineRuntime, hello: RunnerHello)?
-
-    func hello(for runtime: WineRuntime?) -> RunnerHello? {
-        guard let confirmed, confirmed.runtime == runtime else { return nil }
-        return confirmed.hello
-    }
-
-    @MainActor func observe(in model: AppModel) async {
-        for await runtimes in model.$runtimes.values {
-            guard !Task.isCancelled else { return }
-            confirmed = nil
-            guard let runtime = runtimes.first(where: { $0.id == RuntimeStore.fexRunnerID && $0.isRunner }) else { continue }
-            let hello = await Task.detached(priority: .userInitiated) {
-                runtime.isUsable ? runtime.runnerHello : nil
-            }.value
-            guard !Task.isCancelled else { return }
-            if let hello, hello.isDarwinFEX { confirmed = (runtime, hello) }
-        }
-    }
-}
-
 struct RunCommandSheet: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -86,7 +62,7 @@ struct RunCommandSheet: View {
     @State private var target: RunCommandTarget
     @State private var command = ""
     @State private var browsing = false
-    private var receipt = FEXCommandReceipt()
+    private var presentation = RunnerPresentation()
     @State private var error: String?
     @FocusState private var commandFocused: Bool
 
@@ -100,9 +76,11 @@ struct RunCommandSheet: View {
     private var fex: Bool { prefix?.isFEXMetadataPrefix == true }
     private var fexHello: RunnerHello? {
         guard let prefix, prefix.isFEXMetadataPrefix else { return nil }
-        return receipt.hello(for: model.runtime(for: prefix))
+        return presentation.hello(for: model.runtime(for: prefix))
     }
-    private var runner: RunnerSettings { fex ? RunnerSettings(fexHello: fexHello) : .standard }
+    private var runner: RunnerSettings {
+        presentation.settings(for: prefix.flatMap { model.runtime(for: $0) }, selectedID: prefix?.metadata.runtimeID)
+    }
 
     var body: some View {
         let empty = command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -167,7 +145,7 @@ struct RunCommandSheet: View {
         .padding(22)
         .frame(width: 590)
         .background { Backdrop() }
-        .task(id: prefix?.metadata.runtimeID) { if fex { await receipt.observe(in: model) } }
+        .task(id: prefix?.metadata.runtimeID) { await presentation.observe(prefix?.metadata.runtimeID, in: model) }
         .onAppear { commandFocused = true }
         .onChange(of: command) { error = nil }
         .onChange(of: prefixID) { error = nil }

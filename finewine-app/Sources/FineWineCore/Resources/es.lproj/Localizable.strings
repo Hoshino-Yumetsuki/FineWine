@@ -250,6 +250,7 @@
 "config.runtime_label" = "Runtime de Wine";
 "config.graphics_card" = "Gráficos";
 "config.direct3d_label" = "Direct3D";
+"config.fex_mesa_desc" = "WineD3D usa la CPU para renderizar por software. Para usar DirectX 12, selecciona DXMT.";
 "config.retina_title" = "Modo de alta resolución";
 "config.retina_desc" = "Los programas dibujan a la resolución real en píxeles de la pantalla, así que se ven tan nítidos como las apps de Mac. Desactívalo si un programa va demasiado lento a resolución completa.";
 "config.retina_desc_scaled" = "Los programas dibujan a los %d × %d píxeles completos de esta pantalla (%d× más píxeles que %d × %d), así que se ven tan nítidos como las apps de Mac. En juegos 3D esto aumenta la carga de GPU, el uso de memoria y la temperatura — desactívalo (o baja la resolución dentro del juego) si notas tirones o pocos FPS, y MetalFX lo escalará automáticamente.";
@@ -296,10 +297,12 @@
 "config.rounded_windows_desc" = "Las ventanas que dibujan su propia barra de título, como hacen los lanzadores y muchos juegos, reciben las esquinas redondeadas de una ventana de Mac. Las ventanas a pantalla completa, los menús y las ventanas con forma propia se quedan como están.";
 "config.restore_gamma_title" = "Restaurar el brillo del juego al cambiar de app";
 "config.restore_gamma_desc" = "Un juego que fija su propia gamma o brillo la recupera cuando vuelves a él con Cmd-Tab, en lugar de verse desvaído o demasiado oscuro. Activado por omisión.";
+"config.fex_gamma_desc" = "Al volver al juego, FineWine restaura el brillo del juego sin cambiar el de la pantalla del Mac.";
 "config.game_mode_title" = "Modo Juego";
 "config.game_mode_desc" = "Los programas que usan Direct3D, Vulkan u OpenGL se inician como juegos, así que macOS activa el Modo Juego mientras uno está a pantalla completa. Un programa iniciado por un lanzador se reconoce a partir de su segunda ejecución.";
 "config.start_wine_ahead_title" = "Iniciar Wine por adelantado";
 "config.start_wine_ahead_desc" = "Wine arranca al seleccionar este prefijo (no en discos externos) y se queda listo durante dos minutos después de cerrarse su último programa. Así Wine arranca unos dos segundos y medio antes, medido con un programa vacío. Usa unos 120 MB de memoria mientras espera. No es para prefijos creados por Steam.";
+"config.fex_warm_desc" = "Inicializa Wine al seleccionar este prefijo. Los programas no se quedan en ejecución en segundo plano.";
 "config.hoyoverse_steam_title" = "Iniciar los juegos de HoYoverse como lo hace Steam";
 "config.hoyoverse_steam_desc" = "Genshin Impact, Zenless Zone Zero, Honkai Impact 3rd y el lanzador HoYoPlay se inician mediante un sustituto del cliente de Steam, como se ejecutan en Linux. Al juego se le dice que lo inició Steam, que no es una plataforma que HoYoverse admita en Mac; úsalo bajo el riesgo de tu propia cuenta.";
 "config.star_rail_title" = "Soluciones de arranque para Honkai: Star Rail";
@@ -362,6 +365,7 @@
 "config.env_card" = "Variables de entorno";
 "config.env_footnote" = "Se aplican a todos los programas de este prefijo.";
 "winetricks.detail" = "Usa Winetricks para instalar DLL y fuentes o cambiar los ajustes de Wine en este prefijo.";
+"winetricks.fex_detail" = "Aplica sin conexión los ajustes de suavizado de fuentes de Winetricks en este prefijo x64. No se pueden descargar DLL ni fuentes.";
 "winetricks.loading" = "Cargando el catálogo de Winetricks…";
 "winetricks.fonts" = "Fuentes";
 "winetricks.general" = "General";
@@ -395,7 +399,7 @@
 "command.reserved" = "FineWine establece %@ para el prefijo seleccionado. No se puede cambiar para un solo programa.";
 "config.debug_card" = "Depuración";
 "config.debug_footnote" = "Canales de depuración de Wine (WINEDEBUG). “-all” es silencioso y el más rápido; “err+all” registra los errores. La salida va a los registros del prefijo.";
-"config.fex_debug_detail" = "FEX (WINEDEBUG): Deja el campo en blanco o escribe -all para desactivar los canales. Si activas el registro de depuración, se usan los canales de diagnóstico predeterminados. Los canales personalizados tienen prioridad.";
+"config.fex_debug_detail" = "FEX (WINEDEBUG): Deja el campo en blanco o escribe -all para desactivar los canales. El registro de depuración usa los canales predeterminados salvo que indiques otros. Guarda un registro de eventos de tamaño limitado por cada capa activa. Los mensajes originales se conservan en el registro de inicio.";
 "config.fex_debug_invalid" = "Los canales de depuración de Wine no son válidos. Sepáralos con comas, por ejemplo: +seh,+tid. Máximo: 1024 bytes.";
 "config.streamline_log_title" = "Registrar la capa de DLSS (NVIDIA Streamline)";
 "config.streamline_log_desc" = "Los juegos llegan a DLSS y a la generación de fotogramas mediante Streamline de NVIDIA, que puede anotar cada comprobación que hace y cuál falla. Con esto activado, un juego que lo usa escribe “%@” en la raíz del disco C: de este prefijo. Sirve para averiguar por qué un juego no ofrece DLSS; si no, déjalo desactivado.";
@@ -594,11 +598,9 @@
 "runner.vm.restarting" = "Windows no inició. Reiniciando %@…";
 "runner.vm.updating_tools" = "Actualizando las Seemless Tools a %@…";
 "runner.vm.ready" = "Windows está listo.";
-"runner.fex.target_label" = "Entorno de ejecución";
 "runner.fex.target_help" = "FEX ejecuta los programas x64 de este prefijo en este Mac. Cada prefijo conserva sus propios archivos y ajustes.";
 "runner.fex.target_loading" = "Cargando entornos de FEX…";
 "runner.fex.targets_err" = "No se pudieron cargar los entornos de FEX";
-"runner.fex.programs_button" = "Agregar programas de FEX…";
 "runner.fex.programs_loading" = "Cargando programas de FEX…";
 "runner.fex.programs_err" = "No se pudieron listar los programas de FEX";
 "runner.fex.report_title" = "Informe de sesión de FEX";
@@ -832,6 +834,9 @@
 "bottle.import_btn" = "Importar botella de CrossOver…";
 "bottle.sheet_title" = "Importar una botella de CrossOver";
 "bottle.sheet_desc" = "FineWine crea un prefijo a partir de una copia de la botella, con sus programas, archivos y registro. La botella de CrossOver no cambia. Antes, sal de los programas de la botella. Los programas de 32 bits que contenga no funcionarán en FineWine.";
+"bottle.fex_desc" = "Cierra los programas de la botella de 64 bits y elige un EXE x64 de la botella. FineWine solo copia la carpeta del programa y el ajuste de versión de Windows a un nuevo prefijo privado en este Mac. No se importan el registro ni las carpetas de usuario. Puede que tengas que reinstalar algunos programas.";
+"bottle.fex_invalid" = "Elige un EXE x64 en una carpeta exclusiva del programa en la unidad C: de la botella. No se pueden importar carpetas del sistema o de usuario, enlaces ni archivos compartidos.";
+"bottle.fex_folder" = "Carpeta que se copiará";
 "bottle.card_title" = "Botella";
 "bottle.none_found" = "No se encontraron botellas en la carpeta de CrossOver.";
 "bottle.choose_other" = "Elegir otra carpeta…";
@@ -890,6 +895,12 @@
 "runtime_regen.subtitle" = "Compila, empaqueta o copia el runtime de Wine y colócalo en cualquier disco";
 "runtime_regen.action_btn" = "Regenerar el runtime de Wine…";
 "runtime_regen.row_button" = "Regenerar";
+"runtime.fex_install" = "Instalar FEX x64";
+"runtime.fex_repair" = "Regenerar el runtime de FEX x64";
+"runtime.fex_install_detail" = "Instala una copia local del runtime de FEX en este Mac. Debe coincidir exactamente con la copia verificada de la app. Todos los prefijos de FEX x64 usarán la copia instalada.";
+"runtime.fex_repair_detail" = "Regenera el runtime gestionado a partir de la copia verificada de esta app. Solo se reemplazará el runtime, no los prefijos ni sus archivos.";
+"runtime.fex_unverified" = "El paquete de FEX no coincide con la copia firmada de esta app o no se puede reemplazar la instalación gestionada de forma segura.";
+"runtime.fex_in_use" = "Detén todos los prefijos de FEX x64 y espera a que terminen sus operaciones con archivos.";
 "runtime_regen.repo_card" = "Repositorio de origen";
 "runtime_regen.has_packaged" = "Runtime empaquetado";
 "runtime_regen.has_built" = "Wine compilado";
@@ -1516,6 +1527,8 @@
 "config.hang_card" = "Programa congelado";
 "config.hang_desc" = "Cuando un juego o programa deja de responder, toma una instantánea de congelamiento antes de forzar su cierre. FineWine pausa cada uno de sus hilos un momento, 20 veces, para ver qué código está ejecutando y qué lo llamó, y agrega una muestra breve de macOS. El programa sigue en ejecución.";
 "config.hang_footnote" = "Se guarda en los registros de este prefijo y se muestra en el Finder; Recopilar registros agrega las dos más recientes. Una instantánea lista los archivos del programa y las direcciones de código en las que estaba, nada de tus documentos.";
+"config.fex_hang_desc" = "Toma una muestra breve del motor FEX que se ejecuta en este prefijo. La instantánea registra su actividad y las pilas de llamadas de macOS, no las de Windows. El programa sigue en ejecución.";
+"config.fex_hang_footnote" = "Las instantáneas se guardan en los registros de este prefijo. «Reunir registros» incluye las dos instantáneas más recientes. Revísalas antes de compartirlas.";
 "config.hang_capture" = "Tomar instantánea de congelamiento";
 "config.hang_show" = "Mostrar instantáneas";
 "config.hang_not_running" = "No hay nada en ejecución en este prefijo. Toma la instantánea mientras el programa congelado siga abierto.";

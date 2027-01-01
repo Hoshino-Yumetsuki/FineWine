@@ -491,7 +491,6 @@ struct NewPrefixSheet: View {
     @State private var runtimeID: String?
     /// For a runner runtime: the target the new prefix's programs run in.
     @State private var runnerTarget: String?
-    private var presentation = RunnerPresentation()
     /// The profile chosen ("" for FineWine's defaults).
     @State private var profileID: String
 
@@ -522,7 +521,10 @@ struct NewPrefixSheet: View {
         return [l10n.tr("drive.folder_on_drive", volume.name), freeSpace(volume.availableBytes)]
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }
-    private var runtime: WineRuntime? { model.usableRuntimes.first { $0.id == runtimeID } ?? model.usableRuntimes.first }
+    private var runtime: WineRuntime? {
+        guard let runtimeID else { return model.usableRuntimes.first }
+        return model.usableRuntimes.first { $0.id == runtimeID }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -601,16 +603,14 @@ struct NewPrefixSheet: View {
                         .foregroundStyle(.orange)
                 } else {
                     Row(label: l10n.tr("sheet.runtime_label")) {
-                        Picker(l10n.tr("sheet.runtime_label"), selection: Binding(get: { runtime?.id }, set: { runtimeID = $0 })) {
-                            ForEach(model.usableRuntimes) { Text($0.name).tag(Optional($0.id)) }
-                        }
+                        RuntimePicker(label: l10n.tr("sheet.runtime_label"), choices: model.usableRuntimes,
+                                      selection: Binding(get: { runtimeID ?? runtime?.id }, set: { runtimeID = $0; runnerTarget = nil }))
                         .labelsHidden()
                         .fixedSize()
                     }
-                    if let runtime, runtime.isRunner {
+                    if let runtime, runtime.requiresTargetPicker {
                         Divider()
-                        RunnerTargetPicker(runtime: runtime, fex: presentation.usesFEX(runtime), selection: $runnerTarget)
-                            .task(id: runtime) { await presentation.load(runtime) }
+                        RunnerTargetPicker(runtime: runtime, selection: $runnerTarget)
                     }
                 }
             }
@@ -639,7 +639,7 @@ struct NewPrefixSheet: View {
                     }
                     Task {
                         if await model.createPrefix(name: name, runtime: runtime, profile: profile, place: place,
-                                                    runnerTarget: runtime.isRunner ? runnerTarget : nil) { dismiss() }
+                                                    runnerTarget: runtime.creationTarget(selected: runnerTarget)) { dismiss() }
                     }
                 }
                 .fwProminentButton()
@@ -1095,13 +1095,16 @@ private struct RuntimeRow: View {
                 }
             }
             Spacer()
+            let fex = runtime.id == RuntimeStore.fexRunnerID && runtime.isRunner
+            if !fex && runtime.kind != .bundled {
+                Button(l10n.tr("runtime_move.button")) { showingMoveSheet = true }.fwButton().controlSize(.small)
+            }
+            if fex ? runtime.kind != .external : runtime.kind != .bundled {
+                Button(l10n.tr(fex && runtime.kind == .bundled ? "runtime.fex_install" : "runtime_regen.row_button")) {
+                    if !model.requestFEXRuntimeMaintenance(for: runtime) { showingRegenSheet = true }
+                }.fwButton().controlSize(.small)
+            }
             if runtime.kind != .bundled {
-                Button(l10n.tr("runtime_move.button")) { showingMoveSheet = true }
-                    .fwButton()
-                    .controlSize(.small)
-                Button(l10n.tr("runtime_regen.row_button")) { showingRegenSheet = true }
-                    .fwButton()
-                    .controlSize(.small)
                 Button(l10n.tr("app.remove")) { confirmingRemoval = true }
                     .fwButton()
                     .controlSize(.small)
@@ -1189,7 +1192,7 @@ struct PrefixContextMenu: View {
         Button(l10n.tr("context.duplicate")) { Task { await model.duplicate(prefix) } }
             .disabled(!model.canDuplicate(prefix))
         Menu(l10n.tr("move.menu")) { MoveDestinations(prefix: prefix) }
-            .disabled(busy || prefix.isFEXMetadataPrefix || model.isRunning(prefix))
+            .disabled(!model.canMove(prefix))
         Button(l10n.tr("snapshot.take_now")) { Task { await model.takeSnapshot(of: prefix) } }
             .disabled(!model.canTakeSnapshot(prefix))
         if let copy = model.copies[prefix.id] {

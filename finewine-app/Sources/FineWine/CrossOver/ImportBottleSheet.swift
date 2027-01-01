@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import FineWineCore
 
 /// Picks a CrossOver bottle and makes a FineWine prefix from a copy of it.
@@ -16,12 +18,27 @@ struct ImportBottleSheet: View {
     @State private var importing: UUID?
 
     private var bottle: CrossOverBottle? { bottles.first { $0.id == selected } }
-    private var runtime: WineRuntime? { model.usableWineRuntimes.first }
+    @State private var runtimeID: String?
+    @State private var program: FEXBottleProgram?
+    @State private var inspecting = false
+    private var runtimes: [WineRuntime] {
+        model.usableRuntimes.filter { !$0.isRunner || $0.id == RuntimeStore.fexRunnerID }
+    }
+    // Do not fall back to a full Wine import if a chosen runner disappears mid-sheet.
+    private var runtime: WineRuntime? { runtimes.first { $0.id == runtimeID } }
+    private var useFEX: Bool { runtimeID == RuntimeStore.fexRunnerID }
+    private var busy: Bool { importing != nil || inspecting }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(l10n.tr("bottle.sheet_title")).font(.title2.weight(.semibold))
-            Text(l10n.tr("bottle.sheet_desc"))
+            RuntimePicker(label: l10n.tr("sheet.runtime_label"), choices: runtimes, selection: $runtimeID)
+                .disabled(busy)
+                .onChange(of: runtimeID) {
+                    program = nil
+                    if !useFEX { measure(bottles) }
+                }
+            Text(l10n.tr(useFEX ? "bottle.fex_desc" : "bottle.sheet_desc"))
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -37,19 +54,38 @@ struct ImportBottleSheet: View {
                 .frame(maxHeight: 180)
                 Button(l10n.tr("bottle.choose_other")) { chooseOther() }
                     .fwButton().controlSize(.small)
+                if useFEX {
+                    Divider()
+                    Row(label: l10n.tr("editor.executable_label")) {
+                        if inspecting { ProgressView().controlSize(.small) }
+                        if let program { Text(program.executable.lastPathComponent).lineLimit(1).truncationMode(.middle) }
+                        Button(l10n.tr("editor.choose_executable")) { chooseProgram() }
+                            .fwButton().disabled(bottle?.is64Bit != true)
+                    }
+                    if let program {
+                        Text(l10n.tr("bottle.fex_folder") + ": " + program.folder.path)
+                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
+            .disabled(busy)
 
             Card(title: l10n.tr("sheet.name_title"), symbol: "textformat") {
                 TextField(l10n.tr("sheet.name_placeholder"), text: $name)
                     .textFieldStyle(.roundedBorder)
                 Divider()
                 Row(label: l10n.tr("drive.label")) {
-                    Picker(l10n.tr("drive.label"), selection: $placeChoice) {
-                        ForEach(places) { Label($0.name, systemImage: $0.symbol).tag($0.id) }
+                    if useFEX {
+                        Text(l10n.tr("drive.this_mac"))
+                    } else {
+                        Picker(l10n.tr("drive.label"), selection: $placeChoice) {
+                            ForEach(places) { Label($0.name, systemImage: $0.symbol).tag($0.id) }
+                        }
+                        .labelsHidden().fixedSize()
                     }
-                    .labelsHidden().fixedSize()
                 }
             }
+            .disabled(busy)
 
             HStack {
                 if let importing {
@@ -65,7 +101,7 @@ struct ImportBottleSheet: View {
                 Button(l10n.tr("bottle.import")) { start() }
                     .fwProminentButton()
                     .keyboardShortcut(.defaultAction)
-                    .disabled(bottle?.is64Bit != true || runtime == nil || importing != nil
+                    .disabled(bottle?.is64Bit != true || runtime == nil || busy || (useFEX && program == nil)
                               || name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
@@ -74,6 +110,7 @@ struct ImportBottleSheet: View {
         .background { Backdrop() }
         .interactiveDismissDisabled(importing != nil)
         .onAppear {
+            runtimeID = runtimes.first?.id
             places = model.placeChoices()
             placeChoice = model.choiceID(model.preferredPlace)
             if !places.contains(where: { $0.id == placeChoice }) { placeChoice = "" }
@@ -97,7 +134,7 @@ struct ImportBottleSheet: View {
                         .lineLimit(1).truncationMode(.middle)
                 }
                 Spacer()
-                if let size = sizes[bottle.id] {
+                if !useFEX, let size = sizes[bottle.id] {
                     Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
                         .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
@@ -112,6 +149,7 @@ struct ImportBottleSheet: View {
         guard let bottle else { return }
         // The name follows the bottle until the user has typed one of their own.
         if name.isEmpty || name == self.bottle?.name { name = bottle.name }
+        if selected != bottle.id { program = nil }
         selected = bottle.id
     }
 
@@ -135,7 +173,8 @@ struct ImportBottleSheet: View {
     }
 
     private func measure(_ bottles: [CrossOverBottle]) {
-        for bottle in bottles {
+        guard !useFEX else { return }
+        for bottle in bottles where sizes[bottle.id] == nil {
             Task.detached(priority: .utility) {
                 let bytes = FolderCopy.measure(bottle.driveC).allocated
                 await MainActor.run { sizes[bottle.id] = bytes }
@@ -143,12 +182,53 @@ struct ImportBottleSheet: View {
         }
     }
 
+    private func chooseProgram() {
+        guard !busy, let bottle, bottle.is64Bit, useFEX else { return }
+        let panel = NSOpenPanel()
+        panel.directoryURL = bottle.driveC
+        panel.message = l10n.tr("bottle.fex_desc")
+        panel.allowedContentTypes = [UTType(filenameExtension: "exe")].compactMap { $0 }
+        panel.canChooseDirectories = false
+        panel.resolvesAliases = false
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        inspecting = true
+        program = nil
+        Task {
+            defer { inspecting = false }
+            let checked = await Task.detached(priority: .userInitiated) {
+                FEXBottleProgram(bottle: bottle, executable: file)
+            }.value
+            guard useFEX, self.bottle == bottle else { return }
+            guard let checked else {
+                model.alert = AppAlert(title: l10n.tr("bottle.err_title"), message: l10n.tr("bottle.fex_invalid"))
+                return
+            }
+            program = checked
+        }
+    }
+
     private func start() {
-        guard let bottle, let runtime, let place = model.resolve(placeChoice) else { return }
-        let key = UUID()
+        guard !busy, let bottle, bottle.is64Bit, let runtime else { return }
+        let key = UUID(), title = name
+        let work: @MainActor () async -> Bool
+        if useFEX {
+            guard let program, program.bottle == bottle, runtime.isRunner else { return }
+            work = {
+                let made = await model.copyWork(on: key, title: title, tr("bottle.stage_measuring"),
+                                                failure: tr("bottle.err_title")) { service, progress, stage in
+                    try service.importFEXBottleProgram(program, name: title, runtime: runtime, progress: progress, stage: stage)
+                }
+                model.reload()
+                if let made { model.selection = made.id }
+                return made != nil
+            }
+        } else {
+            guard !runtime.isRunner, let place = model.resolve(placeChoice) else { return }
+            work = { await model.importBottle(bottle, name: title, runtime: runtime, place: place, key: key) }
+        }
         importing = key
         Task {
-            let done = await model.importBottle(bottle, name: name, runtime: runtime, place: place, key: key)
+            let done = await work()
             importing = nil
             if done { dismiss() }
         }

@@ -21,6 +21,7 @@ struct WinetricksSheet: View {
     @State private var error: String?
     @State private var finished = false
     @State private var closed = false
+    @State private var revision: Int?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -51,20 +52,29 @@ struct WinetricksSheet: View {
         .frame(minWidth: 760, idealWidth: 760, minHeight: 520, idealHeight: 600)
         .task(id: attempt) {
             error = nil
-            do { catalog = try await model.service.winetricksCatalog(in: prefix) }
-            catch { self.error = error.localizedDescription }
+            revision = model.restoreRevisions[prefix.id, default: 0]
+            do {
+                let loaded = try await model.service.winetricksCatalog(in: prefix)
+                if loaded.offlineSettings { category = .settings }
+                catalog = loaded
+            } catch { self.error = error.localizedDescription }
         }
         .onDisappear { closed = true }
     }
 
     private var controls: some View {
         HStack(spacing: 12) {
-            Picker(l10n.tr("editor.view_label"), selection: $category) {
-                Text("DLL").tag(WinetricksCatalog.Category.dlls)
-                Text(l10n.tr("winetricks.fonts")).tag(WinetricksCatalog.Category.fonts)
-                Text(l10n.tr("menu.settings")).tag(WinetricksCatalog.Category.settings)
+            if catalog?.offlineSettings == true {
+                Text(l10n.tr("winetricks.fex_detail")).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Picker(l10n.tr("editor.view_label"), selection: $category) {
+                    Text("DLL").tag(WinetricksCatalog.Category.dlls)
+                    Text(l10n.tr("winetricks.fonts")).tag(WinetricksCatalog.Category.fonts)
+                    Text(l10n.tr("menu.settings")).tag(WinetricksCatalog.Category.settings)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
             }
-            .pickerStyle(.segmented).labelsHidden().fixedSize()
             Spacer(minLength: 0)
             Menu {
                 Picker(sortTitle, selection: $sort) {
@@ -124,7 +134,9 @@ struct WinetricksSheet: View {
         .onKeyPress(.space) {
             let targets = rows.filter { highlighted.contains($0.id) && !$0.manualDownload }.map(\.id)
             guard !targets.isEmpty, !installing else { return .ignored }
-            if checked.isSuperset(of: targets) { checked.subtract(targets) } else { checked.formUnion(targets) }
+            if checked.isSuperset(of: targets) { checked.subtract(targets) }
+            else if catalog.offlineSettings, targets.count == 1 { checked = Set(targets) }
+            else { checked.formUnion(targets) }
             return .handled
         }
     }
@@ -133,7 +145,9 @@ struct WinetricksSheet: View {
         ForEach(rows) { verb in
             HStack(alignment: .top, spacing: 12) {
                 Toggle(isOn: Binding(get: { checked.contains(verb.id) }, set: { on in
-                    if on { checked.insert(verb.id) } else { checked.remove(verb.id) }
+                    if !on { checked.remove(verb.id) }
+                    else if catalog.offlineSettings { checked = [verb.id] }
+                    else { checked.insert(verb.id) }
                 })) {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
@@ -171,7 +185,7 @@ struct WinetricksSheet: View {
         return HStack(spacing: 8) {
             if installing {
                 ProgressView().controlSize(.small)
-                Text(l10n.tr("splash.installing")).foregroundStyle(.secondary)
+                Text(l10n.tr(catalog.offlineSettings ? "splash.applying_settings" : "splash.installing")).foregroundStyle(.secondary)
             } else if let message = conflict ?? error ?? (running ? l10n.tr("winetricks.running") : nil) {
                 Label(message, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange).lineLimit(2).help(message).textSelection(.enabled)
@@ -180,14 +194,14 @@ struct WinetricksSheet: View {
                 Text(l10n.tr("winetricks.selected", checked.count, names))
                     .lineLimit(1).foregroundStyle(.secondary).help(names)
             } else if finished {
-                Label(l10n.tr("winetricks.success"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                Label(l10n.tr(catalog.offlineSettings ? "config.settings_applied" : "winetricks.success"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
             }
             if let log, FileManager.default.fileExists(atPath: log.path) {
                 Button(l10n.tr("winetricks.log")) { NSWorkspace.shared.open(log) }.buttonStyle(.link).fixedSize()
             }
             Spacer(minLength: 4)
             closeButton
-            Button(l10n.tr("winetricks.install")) { install(catalog) }
+            Button(l10n.tr(catalog.offlineSettings ? "app.apply" : "winetricks.install")) { install(catalog) }
                 .fwProminentButton().keyboardShortcut(.defaultAction)
                 .disabled(checked.isEmpty || conflict != nil || installing || running || model.busy[prefix.id] != nil)
         }
@@ -196,6 +210,10 @@ struct WinetricksSheet: View {
 
     private func install(_ catalog: WinetricksCatalog) {
         guard !installing else { return }
+        guard !catalog.offlineSettings || revision == model.restoreRevisions[prefix.id, default: 0] else {
+            error = l10n.tr("winetricks.unavailable")
+            return
+        }
         let file = model.service.logFile(for: prefix, name: "Winetricks \(UUID().uuidString.prefix(8))")
         log = file
         finished = false
@@ -209,7 +227,7 @@ struct WinetricksSheet: View {
                 self.error = error.localizedDescription
             }
             if closed {
-                model.alert = AppAlert(title: "Winetricks — \(prefix.name)", message: error ?? l10n.tr("winetricks.success"))
+                model.alert = AppAlert(title: "Winetricks — \(prefix.name)", message: error ?? l10n.tr(catalog.offlineSettings ? "config.settings_applied" : "winetricks.success"))
             } else {
                 self.catalog = await catalog.refreshed(in: prefix)
             }

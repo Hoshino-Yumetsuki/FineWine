@@ -74,7 +74,6 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
             if runner.showsRegistry {
                 visible += ["config.windows_card", "config.win_version_label", "config.build_number_label", "config.build_number_detail", "app.default"]
             }
-            if runner.usesFEX { visible += ["runner.fex.target_label", "runner.fex.target_help", "runner.fex.programs_button"] }
             return visible
         case .graphics:
             var visible: [String] = []
@@ -91,6 +90,7 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
                 visible += ["config.game_fixes_title", "gamefix.choose_label", "app.default", "profile.off"]
                 if runner.showsLaunchPolicy { visible.append("profile.on") }
             }
+            if runner.showsWineAhead { visible += ["config.start_wine_ahead_title", "config.fex_warm_desc"] }
             if runner.showsGameMode { visible.append("config.game_mode_title") }
             if runner.showsUnrealSettings { visible += ["config.skip_unreal_setup_title", "config.skip_unreal_setup_desc"] }
             if runner.showsUnrealVideos { visible += ["config.unreal_engine_videos_title", "config.unreal_engine_videos_desc"] }
@@ -99,6 +99,9 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
                             "config.auto_dpi_title", "config.auto_dpi_desc_normal", "config.auto_dpi_desc_retina",
                             "config.screen_dpi_label", "config.screen_dpi_detail", "config.render_size_title"]
             }
+            if runner.showsMesaGraphics { visible += ["config.direct3d_label", "config.fex_mesa_desc", "shadercache.mesa_limit"] }
+            if runner.showsNativeDisplayMode { visible += ["config.native_display_mode_title", "config.native_display_mode_desc"] }
+            if runner.showsRestoreGamma { visible += ["config.restore_gamma_title", "config.fex_gamma_desc"] }
             if runner.showsFullScreenModes { visible += ["config.fullscreen_label", "config.fullscreen_detail"] }
             if runner.showsRoundedWindows { visible += ["config.rounded_windows_title", "config.rounded_windows_desc"] }
             if runner.showsMetalHUD { visible += ["config.metal_hud_title", "runner.fex.metal_hud_desc"] }
@@ -115,11 +118,13 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
                            "runner.fex.fast_x87_desc", "config.check_code_title", "config.check_code_desc",
                            "config.single_blocks_title", "config.single_blocks_desc",
                            "runner.fex.report_title", "runner.fex.report_start", "runner.fex.report_scope"]
+            if runner.showsZeroPages { visible += ["config.zero_pages_title", "config.zero_pages_desc"] }
             if runner.showsAudioPeriod { visible.append("config.audio_period_title") }
             if runner.showsSyncMode { visible += ["config.sync_label", "config.sync_detail"] }
             return visible
         case .advanced:
             var visible = ["command.title", "command.fex_detail"]
+            if runner.showsFEXWinetricks { visible.append("winetricks.fex_detail") }
             if runner.showsRegistry {
                 visible += ["config.dll_overrides_card", "config.dll_overrides_footnote", "config.add_override",
                             "config.remove_override", "config.order_label"]
@@ -132,16 +137,24 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
             return visible
         case .diagnostics:
             guard runner.usesFEX else { return nil }
-            return keys.filter { $0.hasPrefix("config.health_") } + ["config.debug_card", "config.fex_debug_detail", "config.debug_logging_title"]
+            var visible = keys.filter { $0.hasPrefix("config.health_") }
+            visible += ["config.debug_card", "config.fex_debug_detail", "config.debug_logging_title", "config.hang_card",
+                        "config.fex_hang_desc", "config.fex_hang_footnote", "config.hang_show", "config.hang_capture"]
+            if runner.showsStreamlineLog { visible.append("config.streamline_log_title") }
+            return visible
         case .appearance:
             var visible: [String] = []
             if runner.showsMacAppearance { visible.append("config.mac_appearance_title") }
+            if runner.showsNativeShell { visible += ["config.mac_shell_title", "config.mac_shell_desc"] }
+            if runner.showsLiveControls { visible += ["config.live_controls_title", "config.live_controls_desc"] }
             if runner.drawsMacControls { visible.append("config.mac_appearance_desc") }
             if runner.showsMacIcons { visible += ["config.mac_icons_title", "runner.fex.mac_icons_desc"] }
             return visible.isEmpty ? nil : visible
         case .folders:
             return runner.showsFolders ? ["config.folders_card", "config.folder_keep_title", "config.folder_keep_desc"] : nil
         case .input:
+            if runner.showsDualSense && runner.showsInput { return keys }
+            if runner.showsDualSense { return keys.filter { $0.hasPrefix("config.ds_") } }
             guard runner.showsInput else { return nil }
             return ["config.keyboard_card", "config.left_opt_alt", "config.right_opt_alt", "config.raw_mouse_title", "config.raw_mouse_desc"]
         }
@@ -322,7 +335,7 @@ struct ConfigurationTab: View {
             // A profile can equal the saved settings after AppModel preserves folder consent.
             // In that case there will be no subsequent metadata change to correct the draft.
             if runtimeID == RuntimeStore.fexRunnerID || prefix.metadata.runtimeID == RuntimeStore.fexRunnerID {
-                settings.keepFEXDownloadsInPrefix = prefix.metadata.settings.keepFEXDownloadsInPrefix
+                settings.preserveFEXFolders(from: prefix.metadata.settings)
             }
             load(settings)
             profileID = used.profile.id
@@ -473,25 +486,16 @@ struct ConfigurationTab: View {
                 Divider()
             }
             Row(label: l10n.tr("config.runtime_label")) {
-                if runtimePolicy.isFEX {
-                    if let runtime = selectedRuntime, fex { Text(runtime.name) }
-                    else { Text(prefix.metadata.runtimeID ?? l10n.tr("detail.no_runtime")).foregroundStyle(.secondary) }
-                } else {
-                    Picker(l10n.tr("config.runtime_label"), selection: $runtimeID) {
-                        if selectedRuntime == nil, runtimeID != RuntimeStore.fexRunnerID {
-                            Text(runtimeID ?? l10n.tr("app.none")).tag(runtimeID)
-                        }
-                        ForEach(runtimeChoices) { Text($0.name).tag(Optional($0.id)) }
-                    }
-                    .labelsHidden().fixedSize()
-                }
+                RuntimePicker(label: l10n.tr("config.runtime_label"), choices: runtimeChoices, selection: $runtimeID)
+                .labelsHidden().fixedSize()
+                .disabled(runtimeChoices.count == 1 && selectedRuntime != nil)
             }
             // The runner target is stored immediately, independently of the draft.
-            if let runtime = selectedRuntime, runtime.isRunner, runtimeID == startingRuntimeID, canApplyRuntime {
+            if let runtime = selectedRuntime, runtime.requiresTargetPicker, runtimeID == startingRuntimeID, canApplyRuntime {
                 Divider()
-                RunnerTargetPicker(runtime: runtime, fex: fex, selection: targetBinding(for: runtime))
+                RunnerTargetPicker(runtime: runtime, selection: targetBinding(for: runtime))
                 Divider()
-                let addPrograms = fex ? l10n.tr("runner.fex.programs_button") : l10n.tr("runner.programs_button")
+                let addPrograms = l10n.tr("runner.programs_button")
                 Row(label: addPrograms) {
                     Button(addPrograms) {
                         model.runnerProgramsRequest = RunnerProgramsRequest(id: prefix.id)
@@ -591,18 +595,18 @@ struct ConfigurationTab: View {
 
     @ViewBuilder private var graphicsCards: some View {
         Card(title: l10n.tr("config.graphics_card"), symbol: "display", footnote: runner.showsWineSettings ? graphicsNote : nil) {
-            if let status = runner.fexD3D12StatusKey {
+            if let status = runner.fexD3D12StatusKey, !runner.usesMesa(for: draft) {
                 Row(label: l10n.tr("config.d3d12_label")) {
                     Text(l10n.tr(status)).foregroundStyle(.secondary)
                 }
                 Divider()
             }
-            if runner.showsWineSettings {
-                Row(label: l10n.tr("config.direct3d_label"), detail: GraphicsBackend.scopeNote) {
-                    Picker(l10n.tr("config.direct3d_label"), selection: $draft.graphicsBackend) {
-                        ForEach(GraphicsBackend.allCases, id: \.self) { backend in
+            if runner.showsWineSettings || runner.showsMesaGraphics {
+                Row(label: l10n.tr("config.direct3d_label"), detail: fex ? l10n.tr("config.fex_mesa_desc") : GraphicsBackend.scopeNote) {
+                    Picker(l10n.tr("config.direct3d_label"), selection: runner.graphicsBinding($draft)) {
+                        ForEach(fex ? DarwinFEXGraphics.supportedBackends : GraphicsBackend.allCases, id: \.self) { backend in
                             Text(backend.displayName).tag(backend)
-                                .disabled(selectedRuntime.map { !$0.offersGraphicsBackend(backend) } ?? false)
+                                .disabled(!runner.offers(backend, runtime: selectedRuntime))
                         }
                     }
                     .labelsHidden().fixedSize()
@@ -676,7 +680,7 @@ struct ConfigurationTab: View {
                 }
                 if let problem = vkd3dProtonProblem { settingNote(problem) }
             }
-            if runner.showsPipelineArchive {
+            if runner.showsPipelineArchive && !runner.usesMesa(for: draft) {
                 if fex && (runner.showsDisplay || runner.showsRegistry) { Divider() }
                 Toggle(isOn: $draft.metalPipelineArchive) {
                     Text(l10n.tr("config.pipeline_archive_title"))
@@ -713,12 +717,12 @@ struct ConfigurationTab: View {
                 }
                 .disabled(runner.showsWineSettings && lacks(.fullScreenModes))
             }
-            if runner.showsWineSettings {
+            if runner.showsNativeDisplayMode {
                 Toggle(isOn: $draft.nativeDisplayMode) {
                     Text(l10n.tr("config.native_display_mode_title"))
                     Text(l10n.tr("config.native_display_mode_desc"))
                 }
-                .disabled(lacks(.nativeDisplayMode))
+                .disabled(fex ? draft.retinaMode : lacks(.nativeDisplayMode))
             }
             if runner.showsRoundedWindows {
                 if fex { Divider() }
@@ -728,12 +732,12 @@ struct ConfigurationTab: View {
                 }
                 .disabled(runner.showsWineSettings && lacks(.roundedWindows))
             }
-            if runner.showsWineSettings {
+            if runner.showsRestoreGamma {
                 Toggle(isOn: $draft.restoreGamma) {
                     Text(l10n.tr("config.restore_gamma_title"))
-                    Text(l10n.tr("config.restore_gamma_desc"))
+                    Text(l10n.tr(fex ? "config.fex_gamma_desc" : "config.restore_gamma_desc"))
                 }
-                .disabled(lacks(.restoreGamma))
+                .disabled(!fex && lacks(.restoreGamma))
             }
             if runner.showsGameMode {
                 Toggle(isOn: $draft.gameMode) {
@@ -742,11 +746,13 @@ struct ConfigurationTab: View {
                 }
                 .disabled(runner.showsWineSettings && lacks(.gameMode))
             }
-            if runner.showsWineSettings {
+            if runner.showsWineAhead {
                 Toggle(isOn: $draft.startWineAhead) {
                     Text(l10n.tr("config.start_wine_ahead_title"))
-                    Text(l10n.tr("config.start_wine_ahead_desc"))
+                    Text(l10n.tr(fex ? "config.fex_warm_desc" : "config.start_wine_ahead_desc"))
                 }
+            }
+            if runner.showsWineSettings {
                 Toggle(isOn: $draft.steamForHoYoverse) {
                     Text(l10n.tr("config.hoyoverse_steam_title"))
                     Text(l10n.tr("config.hoyoverse_steam_desc"))
@@ -799,11 +805,8 @@ struct ConfigurationTab: View {
         if runner.showsShaderOverlay {
             ShaderOverlayCard(showsScope: true, fex: fex)
         }
-        if runner.showsWineSettings {
-            ShaderCacheCard(prefix: prefix, settings: $draft, runtime: selectedRuntime)
-                .id(prefix.id)
-        } else if runner.showsPipelineArchive {
-            FEXArchiveCard(prefix: prefix, settings: $draft)
+        if runner.showsPipelineArchive || runner.showsMesaGraphics {
+            ShaderCacheCard(prefix: prefix, settings: $draft, runtime: selectedRuntime, runner: runner)
                 .id(prefix.id)
         }
     }
@@ -895,11 +898,13 @@ struct ConfigurationTab: View {
                     }
                     .disabled(lacks(.emulator))
                     Divider()
+                }
+                if runner.showsZeroPages {
                     Toggle(isOn: $draft.zeroPages) {
                         Text(l10n.tr("config.zero_pages_title"))
                         Text(l10n.tr("config.zero_pages_desc"))
                     }
-                    .disabled(lacks(.zeroPages))
+                    .disabled(!fex && lacks(.zeroPages))
                     Divider()
                 }
                 Group {
@@ -935,69 +940,8 @@ struct ConfigurationTab: View {
             }
             }
 
-            if category == .appearance && fex && (runner.showsMacAppearance || runner.showsMacIcons) {
-                Card(title: l10n.tr("config.appearance_card"), symbol: "paintbrush") {
-                    if runner.showsMacAppearance {
-                        Toggle(isOn: $draft.macAppearance) {
-                            Text(l10n.tr("config.mac_appearance_title"))
-                            if runner.drawsMacControls { Text(l10n.tr("config.mac_appearance_desc")) }
-                        }
-                    }
-                    if runner.showsMacIcons {
-                        if runner.showsMacAppearance { Divider() }
-                        macIconStyleToggle
-                    }
-                }
-            }
-
-            if category == .appearance && runner.showsWineSettings {
-            Card(title: l10n.tr("config.appearance_card"), symbol: "paintbrush",
-                 footnote: l10n.tr("config.appearance_footnote")) {
-                macIconStyleToggle.disabled(lacks(.macIcons))
-                Divider()
-                // Wine's own interface uses the Mac's components, always on by default (user
-                // decision 2026-12-07). These switches are only for a program that misbehaves
-                // with one of them, so they are tucked away.
-                DisclosureGroup(l10n.tr("config.native_troubleshooting_title")) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(l10n.tr("config.native_troubleshooting_desc"))
-                            .font(.callout).foregroundStyle(.secondary)
-                        Toggle(isOn: $draft.macAppearance) {
-                            Text(l10n.tr("config.mac_appearance_title"))
-                            Text(l10n.tr("config.mac_appearance_desc"))
-                        }
-                        macSystemFontToggle.disabled(lacks(.macSystemFont))
-                        Toggle(isOn: $draft.macFileDialogs) {
-                            Text(l10n.tr("config.mac_file_dialogs_title"))
-                            Text(l10n.tr("config.mac_file_dialogs_desc"))
-                        }
-                        .disabled(lacks(.macFileDialogs))
-                        Toggle(isOn: $draft.macMessageBoxes) {
-                            Text(l10n.tr("config.mac_message_boxes_title"))
-                            Text(l10n.tr("config.mac_message_boxes_desc"))
-                        }
-                        .disabled(lacks(.macMessageBoxes))
-                        macProgressToggle.disabled(lacks(.macProgress))
-                        macMenuToggles.disabled(lacks(.macMenus))
-                        Toggle(isOn: $draft.macColorFontPanels) {
-                            Text(l10n.tr("config.mac_pickers_title"))
-                            Text(l10n.tr("config.mac_pickers_desc"))
-                        }
-                        .disabled(lacks(.macPickers))
-                        Toggle(isOn: $draft.macDockAndNotifications) {
-                            Text(l10n.tr("config.mac_shell_title"))
-                            Text(l10n.tr("config.mac_shell_desc"))
-                        }
-                        .disabled(lacks(.macShell))
-                        Toggle(isOn: $draft.liveMacControls) {
-                            Text(l10n.tr("config.live_controls_title"))
-                            Text(l10n.tr("config.live_controls_desc"))
-                        }
-                        .disabled(lacks(.liveControls) || !draft.macAppearance)
-                    }
-                    .padding(.top, 6)
-                }
-            }
+            if category == .appearance {
+                appearanceCard
             }
 
             if category == .folders && runner.showsFolders {
@@ -1022,14 +966,18 @@ struct ConfigurationTab: View {
                     }
                     .disabled(runner.showsWineSettings && lacks(.rawMouse))
                 }
-                if runner.showsWineSettings { dualSenseCard }
+            }
+            if category == .input && runner.showsDualSense {
+                dualSenseCard
             }
 
             if category == .advanced { advancedCards }
 
             if category == .diagnostics {
             PrefixDiagnosticsCard(prefix: prefix)
-            if runner.showsWineSettings { HangSnapshotCard(prefix: prefix) }
+            if runner.showsWineSettings || (runner.usesFEX && FEXProgramDraft.supports(prefix.metadata)) {
+                HangSnapshotCard(prefix: prefix)
+            }
 
             Card(title: l10n.tr("config.debug_card"), symbol: "ladybug",
                  footnote: l10n.tr(fex ? "config.fex_debug_detail" : "config.debug_footnote")) {
@@ -1041,7 +989,7 @@ struct ConfigurationTab: View {
                     Text(l10n.tr("config.debug_logging_title"))
                     if runner.showsWineSettings { Text(l10n.tr("config.debug_logging_desc")) }
                 }
-                if runner.showsWineSettings {
+                if runner.showsStreamlineLog {
                     Divider()
                     Toggle(isOn: $draft.streamlineLog) {
                         Text(l10n.tr("config.streamline_log_title"))
@@ -1053,11 +1001,68 @@ struct ConfigurationTab: View {
         }
     }
 
+    private var appearanceCard: some View {
+        Card(title: l10n.tr("config.appearance_card"), symbol: "paintbrush",
+             footnote: runner.showsWineSettings ? l10n.tr("config.appearance_footnote") : nil) {
+            if runner.showsMacIcons { macIconStyleToggle.disabled(!fex && lacks(.macIcons)) }
+            if runner.showsMacAppearance || runner.showsNativeShell || runner.showsLiveControls {
+                if runner.showsMacIcons { Divider() }
+                DisclosureGroup(l10n.tr("config.native_troubleshooting_title")) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(l10n.tr("config.native_troubleshooting_desc"))
+                            .font(.callout).foregroundStyle(.secondary)
+                        if runner.showsMacAppearance {
+                            Toggle(isOn: $draft.macAppearance) {
+                                Text(l10n.tr("config.mac_appearance_title"))
+                                if !fex || runner.drawsMacControls { Text(l10n.tr("config.mac_appearance_desc")) }
+                            }
+                        }
+                        if runner.showsWineSettings {
+                            macSystemFontToggle.disabled(lacks(.macSystemFont))
+                            Toggle(isOn: $draft.macFileDialogs) {
+                                Text(l10n.tr("config.mac_file_dialogs_title"))
+                                Text(l10n.tr("config.mac_file_dialogs_desc"))
+                            }
+                            .disabled(lacks(.macFileDialogs))
+                            Toggle(isOn: $draft.macMessageBoxes) {
+                                Text(l10n.tr("config.mac_message_boxes_title"))
+                                Text(l10n.tr("config.mac_message_boxes_desc"))
+                            }
+                            .disabled(lacks(.macMessageBoxes))
+                            macProgressToggle.disabled(lacks(.macProgress))
+                            macMenuToggles.disabled(lacks(.macMenus))
+                            Toggle(isOn: $draft.macColorFontPanels) {
+                                Text(l10n.tr("config.mac_pickers_title"))
+                                Text(l10n.tr("config.mac_pickers_desc"))
+                            }
+                            .disabled(lacks(.macPickers))
+                        }
+                        if runner.showsNativeShell {
+                            Toggle(isOn: $draft.macDockAndNotifications) {
+                                Text(l10n.tr("config.mac_shell_title"))
+                                Text(l10n.tr("config.mac_shell_desc"))
+                            }
+                            .disabled(!fex && lacks(.macShell))
+                        }
+                        if runner.showsLiveControls {
+                            Toggle(isOn: $draft.liveMacControls) {
+                                Text(l10n.tr("config.live_controls_title"))
+                                Text(l10n.tr("config.live_controls_desc"))
+                            }
+                            .disabled((!fex && lacks(.liveControls)) || !draft.macAppearance)
+                        }
+                    }.padding(.top, 6)
+                }
+            }
+        }
+    }
+
     @ViewBuilder private var advancedCards: some View {
-        if runner.showsWineSettings && !model.isOnRunner(prefix) {
+        if (runner.showsWineSettings && !model.isOnRunner(prefix)) ||
+            (runner.showsFEXWinetricks && FEXProgramDraft.supports(prefix.metadata)) {
             HStack(spacing: 12) {
                 Image(systemName: "shippingbox").foregroundStyle(Look.accent)
-                Text(l10n.tr("winetricks.detail"))
+                Text(l10n.tr(fex ? "winetricks.fex_detail" : "winetricks.detail"))
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer()
@@ -1130,7 +1135,7 @@ struct ConfigurationTab: View {
                 Text(l10n.tr("config.ds_bluetooth_title"))
                 Text(l10n.tr("config.ds_bluetooth_desc"))
             }
-            .disabled(lacks(.dualSense))
+            .disabled((!fex && lacks(.dualSense)))
             Divider()
             Row(label: l10n.tr("config.ds_xinput_label"), detail: l10n.tr("config.ds_xinput_detail")) {
                 Picker(l10n.tr("config.ds_xinput_label"), selection: $draft.dualSenseXInput) {
@@ -1141,7 +1146,7 @@ struct ConfigurationTab: View {
                 }
                 .labelsHidden().fixedSize()
             }
-            .disabled(lacks(.dualSense))
+            .disabled((!fex && lacks(.dualSense)))
             if draft.dualSenseXInput == .pad {
                 Label(l10n.tr("config.ds_xinput_pad_note"), systemImage: "info.circle")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -1157,18 +1162,18 @@ struct ConfigurationTab: View {
                 Text(l10n.tr("config.ds_trigger_replace_title"))
                 Text(l10n.tr("config.ds_trigger_replace_desc"))
             }
-            .disabled(lacks(.dualSense))
+            .disabled((!fex && lacks(.dualSense)))
             Divider()
             Toggle(isOn: $draft.dualSenseEdgeAsDualSense) {
                 Text(l10n.tr("config.ds_edge_title"))
                 Text(l10n.tr("config.ds_edge_desc"))
             }
-            .disabled(lacks(.dualSense) || draft.dualSenseAsDualShock4)
+            .disabled((!fex && lacks(.dualSense)) || draft.dualSenseAsDualShock4)
             Toggle(isOn: $draft.dualSenseAsDualShock4) {
                 Text(l10n.tr("config.ds_ds4_title"))
                 Text(l10n.tr("config.ds_ds4_desc"))
             }
-            .disabled(lacks(.dualSense))
+            .disabled((!fex && lacks(.dualSense)))
             .onChange(of: draft.dualSenseAsDualShock4) { _, on in
                 // As a DualShock 4 the pad is not also an XInput controller.
                 if on, draft.dualSenseXInput == .pad { draft.dualSenseXInput = .off }
@@ -1178,7 +1183,7 @@ struct ConfigurationTab: View {
                 Text(l10n.tr("config.ds_rumble_improved_title"))
                 Text(l10n.tr("config.ds_rumble_improved_desc"))
             }
-            .disabled(lacks(.dualSense))
+            .disabled((!fex && lacks(.dualSense)))
         }
     }
 
@@ -1207,7 +1212,7 @@ struct ConfigurationTab: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .disabled(lacks(.dualSense))
+        .disabled((!fex && lacks(.dualSense)))
     }
 
     private var syncNote: String? {
@@ -1369,90 +1374,14 @@ private func renderSizeLabel(_ percent: Int, screen: NSScreen?, runner: RunnerSe
 }
 
 
-/// A runner's private cache has a different owner and lock from local Wine caches.
-private struct FEXArchiveCard: View {
-    @EnvironmentObject private var model: AppModel
-    @ObservedObject private var l10n = LanguageManager.shared
-    @AppStorage(ShaderPreparation.cacheLimitsKey) private var storedLimits = Data()
-    let prefix: Prefix
-    @Binding var settings: PrefixSettings
-    @State private var entries: [ShaderCaches.Entry] = []
-    @State private var errorKey: String?
-    @State private var busy = false
-
-    private func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
-
-    private func refresh(clearing: Bool = false) async {
-        guard !busy, FEXProgramDraft.supports(prefix.metadata), !clearing || !model.isRunning(prefix) else { return }
-        busy = true
-        defer { busy = false }
-        do {
-            entries = try await Task.detached(priority: .utility) { [prefix] in
-                if clearing { _ = try DarwinFEXShaderCaches.clear(for: prefix) }
-                return try DarwinFEXShaderCaches.entries(for: prefix)
-            }.value
-            errorKey = nil
-        } catch DarwinFEXShaderCaches.Failure.busy {
-            errorKey = "shadercache.running"
-        } catch {
-            entries = []
-            errorKey = "error.destination_unavailable"
-        }
-    }
-
-    var body: some View {
-        let defaults = ShaderPreparation.cacheLimits(from: storedLimits)
-        Card(title: l10n.tr("shadercache.card"), symbol: "cpu", footnote: l10n.tr("shadercache.footnote")) {
-            ShaderCacheLimitRow(label: l10n.tr("shadercache.archive_limit"), limit: $settings.pipelineArchiveLimit,
-                                useDefault: $settings.useGlobalPipelineArchiveLimit, defaultLimit: defaults.archive)
-                .disabled(!settings.metalPipelineArchive && settings.shaderCacheLimits(defaults: defaults).archive.gib != nil)
-            Text(l10n.tr("shadercache.inherit"))
-                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            Text(l10n.tr("shadercache.limits"))
-                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            // Merely picking FEX in a Wine draft must not expose any filesystem actions.
-            if FEXProgramDraft.supports(prefix.metadata) {
-                Divider()
-                ForEach(entries) { entry in
-                    HStack {
-                        Text(l10n.tr("shadercache.kind.dxmt"))
-                        Text(entry.url.lastPathComponent).font(.footnote).foregroundStyle(.secondary)
-                        Spacer()
-                        Text(size(entry.bytes)).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                }
-                if let message = errorKey ?? (model.isRunning(prefix) ? "shadercache.running" : nil) {
-                    Label(l10n.tr(message), systemImage: "info.circle").font(.footnote).foregroundStyle(.secondary)
-                } else if entries.isEmpty && !busy {
-                    Text(l10n.tr("shadercache.none")).foregroundStyle(.secondary)
-                }
-                HStack {
-                    if busy {
-                        ProgressView().controlSize(.small)
-                    } else if errorKey == nil {
-                        Text(l10n.tr("shadercache.total", size(entries.reduce(Int64(0)) { $0 + $1.bytes })))
-                            .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }
-                        .fwButton().disabled(busy).help(l10n.tr("runtime_dl.refresh"))
-                        .accessibilityLabel(l10n.tr("runtime_dl.refresh"))
-                    Button(l10n.tr("shadercache.clear")) { Task { await refresh(clearing: true) } }
-                        .fwButton().disabled(entries.isEmpty || busy || errorKey != nil || model.isRunning(prefix))
-                }
-                .task(id: model.isRunning(prefix)) { await refresh() }
-            }
-        }
-    }
-}
-
-/// The compiled shaders kept for a prefix, with their sizes, and a way to remove them.
 struct ShaderCacheCard: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var l10n = LanguageManager.shared
     let prefix: Prefix
     @Binding var settings: PrefixSettings
     let runtime: WineRuntime?
+    let runner: RunnerSettings
+    @State private var errorKey: String?
     @AppStorage(ShaderPreparation.cacheLimitsKey) private var storedLimits = Data()
     @State private var refresh = 0
     @State private var entries: [ShaderCaches.Entry]?
@@ -1468,7 +1397,8 @@ struct ShaderCacheCard: View {
     private func clear(includingShared: Bool) {
         busy = true
         Task {
-            await model.clearShaderCaches(for: prefix, includingShared: includingShared)
+            do { try await model.clearShaderCaches(for: prefix, includingShared: includingShared) }
+            catch { errorKey = (error as? DarwinFEXShaderCaches.Failure) == .busy ? "shadercache.running" : "error.destination_unavailable" }
             busy = false
             refresh += 1
         }
@@ -1477,25 +1407,28 @@ struct ShaderCacheCard: View {
     var body: some View {
         let defaults = ShaderPreparation.cacheLimits(from: storedLimits)
         let limits = settings.shaderCacheLimits(defaults: defaults)
-        let dxmt = (runtime?.effectiveGraphicsBackend(for: settings.graphicsBackend) ?? settings.graphicsBackend) == .dxmt
-        let kk = settings.vulkanDriver == .kosmickrisp
-        let dxmtLimits = dxmt && runtime?.supportsDXMTArchiveLimits == true
-        let kkLimits = kk && runtime?.supportsShaderCacheLimits == true
-        let legacy = (dxmt && !dxmtLimits) || (kk && !kkLimits)
+        let fex = runner.usesFEX
+        let mesa = fex ? runner.usesMesa(for: settings) : settings.vulkanDriver == .kosmickrisp
+        let dxmt = fex ? runner.showsPipelineArchive && !mesa
+            : (runtime?.effectiveGraphicsBackend(for: settings.graphicsBackend) ?? settings.graphicsBackend) == .dxmt
+        let dxmtLimits = dxmt && (fex || runtime?.supportsDXMTArchiveLimits == true)
+        let mesaLimits = mesa && (fex || runtime?.supportsShaderCacheLimits == true)
+        let legacy = (dxmt && !dxmtLimits) || (mesa && !mesaLimits)
+        let invalid = fex ? (dxmt && settings.metalPipelineArchive && limits.archive.gib == nil) || (mesa && limits.mesa.gib == nil) : !limits.isValid
         Card(title: l10n.tr("shadercache.card"), symbol: "cpu", footnote: l10n.tr("shadercache.footnote")) {
-            if dxmt || kk || !limits.isValid {
-                if dxmt || kk || limits.archive.gib == nil {
+            if dxmt || mesa || invalid {
+                if dxmt || (!fex && (mesa || limits.archive.gib == nil)) {
                     ShaderCacheLimitRow(label: l10n.tr("shadercache.archive_limit"), limit: $settings.pipelineArchiveLimit,
-                                        supportsLimits: dxmtLimits || kkLimits, useDefault: $settings.useGlobalPipelineArchiveLimit,
+                                        supportsLimits: dxmtLimits || mesaLimits, useDefault: $settings.useGlobalPipelineArchiveLimit,
                                         defaultLimit: defaults.archive)
                         .disabled(!settings.metalPipelineArchive && limits.archive.gib != nil)
                 }
-                if kk || limits.mesa.gib == nil {
+                if mesa || (!fex && limits.mesa.gib == nil) {
                     ShaderCacheLimitRow(label: l10n.tr("shadercache.mesa_limit"), limit: $settings.mesaShaderLimit,
-                                        supportsLimits: kkLimits, useDefault: $settings.useGlobalMesaShaderLimit,
+                                        supportsLimits: mesaLimits, useDefault: $settings.useGlobalMesaShaderLimit,
                                         defaultLimit: defaults.mesa)
                 }
-                if !limits.isValid {
+                if invalid {
                     Text(l10n.tr("validation.shader_cache_limit", String(ShaderCacheLimit.maximumGiB)))
                         .font(.footnote).foregroundStyle(.orange)
                 }
@@ -1504,6 +1437,9 @@ struct ShaderCacheCard: View {
                 Text(l10n.tr(legacy ? "shadercache.legacy" : "shadercache.limits"))
                     .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Divider()
+            }
+            if let errorKey {
+                Label(l10n.tr(errorKey), systemImage: "info.circle").font(.footnote).foregroundStyle(.secondary)
             }
             if let entries {
                 if entries.isEmpty {
@@ -1527,8 +1463,10 @@ struct ShaderCacheCard: View {
                     .accessibilityLabel(l10n.tr("runtime_dl.refresh"))
                     Button(l10n.tr("shadercache.clear")) { clear(includingShared: false) }
                         .fwButton().disabled(own.isEmpty || busy || model.isRunning(prefix))
-                    Button(l10n.tr("shadercache.clear_all")) { confirmShared = true }
-                        .fwButton().disabled(shared.isEmpty || busy || model.hasRunningPrograms)
+                    if !fex {
+                        Button(l10n.tr("shadercache.clear_all")) { confirmShared = true }
+                            .fwButton().disabled(shared.isEmpty || busy || model.hasRunningPrograms)
+                    }
                 }
                 if model.isRunning(prefix) || (!shared.isEmpty && model.hasRunningPrograms) {
                     Label(l10n.tr(model.isRunning(prefix) ? "shadercache.running" : "shadercache.shared_running"), systemImage: "info.circle")
@@ -1541,9 +1479,16 @@ struct ShaderCacheCard: View {
         .task(id: [refresh, model.isRunning(prefix) ? 1 : 0, busy ? 1 : 0]) {
             guard !busy else { return }
             repeat {
-                let updated = await model.shaderCacheEntries(for: prefix)
-                guard !Task.isCancelled else { return }
-                entries = updated
+                do {
+                    let updated = try await model.shaderCacheEntries(for: prefix)
+                    guard !Task.isCancelled else { return }
+                    entries = updated
+                    errorKey = nil
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    entries = []
+                    errorKey = (error as? DarwinFEXShaderCaches.Failure) == .busy ? "shadercache.running" : "error.destination_unavailable"
+                }
                 guard model.isRunning(prefix) else { return }
                 try? await Task.sleep(for: .seconds(15))
             } while !Task.isCancelled
@@ -1583,12 +1528,13 @@ struct HangSnapshotCard: View {
     let prefix: Prefix
 
     var body: some View {
+        let desc = l10n.tr(prefix.isFEXMetadataPrefix ? "config.fex_hang_desc" : "config.hang_desc")
         let blocker = model.hangSnapshotBlocker(for: prefix)
         let busy = model.busy[prefix.id] != nil
         let folder = model.service.hangSnapshotFolder(for: prefix)
         Card(title: l10n.tr("config.hang_card"), symbol: "waveform.path.ecg",
-             footnote: l10n.tr("config.hang_footnote")) {
-            Text(l10n.tr("config.hang_desc"))
+             footnote: l10n.tr(prefix.isFEXMetadataPrefix ? "config.fex_hang_footnote" : "config.hang_footnote")) {
+            Text(desc)
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1600,7 +1546,7 @@ struct HangSnapshotCard: View {
                 }
                 .fwProminentButton()
                 .disabled(blocker != nil || busy)
-                .help(blocker ?? l10n.tr("config.hang_desc"))
+                .help(blocker ?? desc)
                 Button(l10n.tr("config.hang_show")) { NSWorkspace.shared.open(folder) }
                     .fwButton()
                     .disabled(!FileManager.default.fileExists(atPath: folder.path))

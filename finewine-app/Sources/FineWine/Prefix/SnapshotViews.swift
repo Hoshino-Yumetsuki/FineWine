@@ -11,7 +11,7 @@ struct MoveDestinations: View {
     @State private var places: [PlaceChoice] = []
 
     var body: some View {
-        if !prefix.isFEXMetadataPrefix {
+        if model.canMove(prefix) {
             let here = model.choiceID(prefix.place)
             let choices = places.filter { $0.id != here }
             Group {
@@ -48,7 +48,7 @@ struct MoveMenu: View {
         .menuStyle(.button)
         .fwButton()
         .fixedSize()
-        .disabled(prefix.isFEXMetadataPrefix || model.isRunning(prefix))
+        .disabled(!model.canMove(prefix))
         .help(model.isRunning(prefix) ? l10n.tr("move.help_running") : l10n.tr("move.help"))
     }
 }

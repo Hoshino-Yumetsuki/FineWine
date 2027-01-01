@@ -75,10 +75,7 @@ struct ProgramEditTarget: Identifiable {
             switch draft.program(in: current.metadata, replacing: program) {
             case .success(let checked): program = checked
             case .failure(.unsupportedPrefix): throw unavailable
-            case .failure(.executable): throw FineWineError(tr("editor.executable_label") + ": " + tr("command.fex_placeholder"))
-            case .failure(.name): throw FineWineError(tr("editor.name_label") + ": " + draft.suggestedName)
-            case .failure(.workingDirectory): throw FineWineError(tr("editor.start_in_label") + ": " + draft.suggestedDirectory)
-            case .failure(.alreadyAdded(let name)): throw FineWineError(tr("error.path_exists", name))
+            case .failure(let problem): throw FineWineError(draft.pathHint(problem))
             }
             guard FEXCommandTarget.acceptsCommandLine(executable: program.windowsPath, arguments: parsed) else { throw invalid }
         }
@@ -89,8 +86,20 @@ struct ProgramEditTarget: Identifiable {
             guard program.environment.filter(hidden) == original.environment.filter(hidden) else { throw invalid }
             let visible = program.environment.filter { runner.showsFEXVariable($0.name) }
             if let problem = EnvironmentVariable.perProgramProblems(visible).first { throw FineWineError(problem) }
-            try DarwinFEXLaunchPolicy.validateProgramEnvironment(visible, hello: hello)
+            try DarwinFEXLaunchPolicy.validateProgramEnvironment(visible, hello: hello, prefix: current.metadata.settings)
         } else if program.environment != original.environment { throw unavailable }
         return ProgramIconEditor.edited(program, original: original)
+    }
+}
+
+extension FEXProgramDraft {
+    func pathHint(_ problem: Problem) -> String {
+        switch problem {
+        case .unsupportedPrefix: return tr("runner.fex.targets_err")
+        case .executable: return tr("editor.executable_label") + ": " + tr("command.fex_placeholder")
+        case .name: return tr("editor.name_label") + ": " + suggestedName
+        case .workingDirectory: return tr("editor.start_in_label") + ": " + suggestedDirectory
+        case .alreadyAdded(let name): return tr("error.path_exists", name)
+        }
     }
 }

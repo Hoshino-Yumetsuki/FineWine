@@ -388,3 +388,66 @@ struct RegenerateRuntimeSheet: View {
         }
     }
 }
+
+// FEX uses the ordinary Add and Regenerate actions. Its only supported source
+// is the signed companion, so do not present a second repository/destination UI.
+extension AppModel {
+    /// Return true even on refusal; a reserved ID must never fall through to a
+    /// generic installer that would probe a user-selected absolute runner path.
+    func requestFEXRuntimeInstall(from folder: URL) -> Bool {
+        guard RuntimeStore.isFEXPackage(folder) else { return false }
+        guard let runtime = service.runtimes.bundledFEXRuntime else {
+            show(FineWineError(tr("runtime.fex_unverified")), title: tr("runtime.fex_install"))
+            return true
+        }
+        confirmFEXRuntimeMaintenance(runtime, selection: folder)
+        return true
+    }
+
+    func requestFEXRuntimeMaintenance(for runtime: WineRuntime) -> Bool {
+        guard runtime.id == RuntimeStore.fexRunnerID else { return false }
+        confirmFEXRuntimeMaintenance(runtime, selection: runtime.kind == .bundled ? runtime.folder : nil)
+        return true
+    }
+
+    private func confirmFEXRuntimeMaintenance(_ runtime: WineRuntime, selection: URL?) {
+        let store = service.runtimes
+        let title = selection == nil ? tr("runtime.fex_repair") : tr("runtime.fex_install")
+        guard let source = store.bundledFEXRuntime, runtime.isRunner, runtime.kind != .external,
+              store.runtime(id: runtime.id) == runtime else {
+            show(FineWineError(tr("runtime.fex_unverified")), title: title)
+            return
+        }
+        let detail = selection == nil ? tr("runtime.fex_repair_detail") : tr("runtime.fex_install_detail")
+        let paths = [(selection ?? source.folder).path, store.managedFEXFolder.path].joined(separator: "\n")
+        guard Panels.confirm(title: title, message: detail + "\n\n" + paths, action: title) else { return }
+        Task {
+            do { try await maintainFEXRuntime(runtime, selection: selection) }
+            catch { show(error, title: title) }
+        }
+    }
+
+    private func maintainFEXRuntime(_ runtime: WineRuntime, selection: URL?) async throws {
+        let store = service.runtimes
+        guard runtime.id == RuntimeStore.fexRunnerID, runtime.isRunner,
+              runtime.kind == (selection == nil ? .managed : .bundled), store.runtime(id: runtime.id) == runtime else {
+            throw FineWineError(tr("runtime.fex_unverified"))
+        }
+        let users = prefixesUsing(runtime)
+        guard users.allSatisfy({ !isRunning($0) && busy[$0.id] == nil && copies[$0.id] == nil }) else {
+            throw FineWineError(tr("runtime.fex_in_use"))
+        }
+        let title = selection == nil ? tr("runtime.fex_repair") : tr("runtime.fex_install")
+        let token = StatusSplash.shared.show(title: title, message: tr("runtime_regen.working"))
+        for prefix in users { busy[prefix.id] = title }
+        defer {
+            StatusSplash.shared.hide(token)
+            for prefix in users where busy[prefix.id] == title { busy[prefix.id] = nil }
+        }
+        _ = try await Task.detached(priority: .userInitiated) {
+            if let selection { return try store.installFEX(from: selection) }
+            return try store.regenerateFEX()
+        }.value
+        reload()
+    }
+}

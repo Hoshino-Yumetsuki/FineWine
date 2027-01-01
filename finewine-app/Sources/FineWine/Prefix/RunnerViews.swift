@@ -71,6 +71,35 @@ enum RunnerSettings: Equatable, Sendable {
         return nil
     }
 
+    var showsWineAhead: Bool { showsWineSettings || settingsFeatures.contains(.wineAhead) }
+    var showsZeroPages: Bool { showsWineSettings || settingsFeatures.contains(.zeroPages) }
+    var showsStreamlineLog: Bool { showsWineSettings || settingsFeatures.contains(.streamlineLog) }
+    var showsNativeDisplayMode: Bool { showsWineSettings || settingsFeatures.contains(.nativeDisplayMode) }
+    var showsRestoreGamma: Bool { showsWineSettings || settingsFeatures.contains(.restoreGamma) }
+    var showsNativeShell: Bool { showsWineSettings || settingsFeatures.contains(.nativeShell) }
+    var showsLiveControls: Bool { showsWineSettings || settingsFeatures.contains(.liveControls) }
+    var showsFEXWinetricks: Bool { settingsFeatures.contains(.winetricksSettings) }
+    var showsDualSense: Bool { showsWineSettings || settingsFeatures.contains(.dualSense) }
+    var showsMesaGraphics: Bool { settingsFeatures.contains(.mesaGraphics) }
+    func offers(_ backend: GraphicsBackend, runtime: WineRuntime?) -> Bool {
+        if showsWineSettings { return runtime?.offersGraphicsBackend(backend) ?? true }
+        return showsMesaGraphics && DarwinFEXGraphics.supportedBackends.contains(backend)
+    }
+
+    func usesMesa(for settings: PrefixSettings) -> Bool {
+        DarwinFEXGraphics.effectiveBackend(for: settings.graphicsBackend, mesaAvailable: showsMesaGraphics) == .wined3d
+    }
+
+    /// Show the active fallback, without rewriting an unsupported saved selection on refresh.
+    func graphicsBinding(_ settings: Binding<PrefixSettings>) -> Binding<GraphicsBackend> {
+        guard usesFEX else { return settings.graphicsBackend }
+        return Binding(get: {
+            DarwinFEXGraphics.effectiveBackend(for: settings.wrappedValue.graphicsBackend, mesaAvailable: showsMesaGraphics)
+        }, set: { backend in
+            if offers(backend, runtime: nil) { settings.wrappedValue.graphicsBackend = backend }
+        })
+    }
+
     var showsFolders: Bool { showsWineSettings || settingsFeatures.contains(.folders) }
     var showsInput: Bool { showsWineSettings || settingsFeatures.contains(.input) }
     var showsAudioPeriod: Bool { showsWineSettings || settingsFeatures.contains(.audioPeriod) }
@@ -138,7 +167,9 @@ enum RunnerSettings: Equatable, Sendable {
             visible.automaticDPI = settings.automaticDPI
             visible.dpi = settings.dpi
         }
-        if showsPipelineArchive && !settings.useGlobalPipelineArchiveLimit {
+        if usesMesa(for: settings) {
+            if !settings.useGlobalMesaShaderLimit { visible.mesaShaderLimit = settings.mesaShaderLimit }
+        } else if showsPipelineArchive && settings.metalPipelineArchive && !settings.useGlobalPipelineArchiveLimit {
             visible.pipelineArchiveLimit = settings.pipelineArchiveLimit
         }
         var problems = visible.validationProblems()
@@ -152,12 +183,14 @@ enum RunnerSettings: Equatable, Sendable {
             catch { problems.append(error.localizedDescription) }
         }
         if let problem = fileMemoryProblem(in: settings.environment) { problems.append(problem) }
+        do { try DarwinFEXLaunchPolicy.validatePrefixEnvironment(settings, features: settingsFeatures) }
+        catch { problems.append(error.localizedDescription) }
         return problems
     }
 
     /// FEX starts private. Never infer permission to share Downloads from the ARM folder list.
     func downloadsBinding(_ settings: Binding<PrefixSettings>) -> Binding<Bool> {
-        if !showsWineSettings { return settings.keepFEXDownloadsInPrefix }
+        if !showsWineSettings { return settings.keepsFEXDownloadsPrivate }
         return Binding(
             get: { settings.wrappedValue.foldersKeptInPrefix.contains(.downloads) },
             set: { keep in
@@ -228,20 +261,30 @@ enum FEXLaunchControls {
 }
 
 extension WineRuntime {
-    fileprivate var isFEXCandidate: Bool { isRunner && id == RuntimeStore.fexRunnerID }
+    // A fixed-target runner is a single choice in the standard runtime picker.
+    // PrefixService still verifies the target before creating the listing.
+    var requiresTargetPicker: Bool { isRunner && !isFEXCandidate }
 
-    var runnerSettings: RunnerSettings {
-        guard isFEXCandidate else { return .standard }
-        guard manifest.runnerProtocol == RuntimeManifest.runnerProtocolVersion else { return .unconfirmedFEX }
-        return RunnerSettings(fexHello: runnerHello)
+    func creationTarget(selected: String?) -> String? {
+        guard isRunner else { return nil }
+        return isFEXCandidate ? RuntimeStore.fexTarget : selected
     }
 
+    fileprivate var isFEXCandidate: Bool { isRunner && id == RuntimeStore.fexRunnerID }
+
+    /// The shared cache can run an external process on a miss. Only query from a worker.
+    var fexHello: RunnerHello? {
+        guard isFEXCandidate, isUsable, let hello = runnerHello, hello.isDarwinFEX else { return nil }
+        return hello
+    }
+
+    var runnerSettings: RunnerSettings { isFEXCandidate ? RunnerSettings(fexHello: fexHello) : .standard }
     var isFEXDarwinRunner: Bool { runnerSettings.usesFEX }
 }
 
-/// Only use a hello for the runtime that supplied it, even if the picker changes mid-query.
+/// A single reply supplies both the settings and actions such as MSI dispatch.
 struct RunnerPresentation: DynamicProperty {
-    @State private var confirmed: (runtime: WineRuntime, settings: RunnerSettings)?
+    @State private var confirmed: (runtime: WineRuntime, hello: RunnerHello)?
 
     /// A missing FEX runner must not silently select bundled Wine in the settings picker.
     static func configurationRuntimeID(_ id: String?, in runtimes: [WineRuntime]) -> String? {
@@ -249,28 +292,55 @@ struct RunnerPresentation: DynamicProperty {
         return runtimes.runtime(forPrefixRuntimeID: id)?.id ?? id
     }
 
+    func hello(for runtime: WineRuntime?) -> RunnerHello? {
+        guard let confirmed, confirmed.runtime == runtime else { return nil }
+        return confirmed.hello
+    }
+
     func settings(for runtime: WineRuntime?, selectedID: String? = nil) -> RunnerSettings {
-        guard let runtime else { return selectedID == RuntimeStore.fexRunnerID ? .unconfirmedFEX : .standard }
-        guard runtime.isFEXCandidate else { return .standard }
-        guard let confirmed, confirmed.runtime == runtime else { return .unconfirmedFEX }
-        return confirmed.settings
+        guard runtime?.isFEXCandidate == true else {
+            return selectedID == RuntimeStore.fexRunnerID ? .unconfirmedFEX : .standard
+        }
+        return RunnerSettings(fexHello: hello(for: runtime))
     }
 
     func usesFEX(_ runtime: WineRuntime?) -> Bool { settings(for: runtime).usesFEX }
 
-    /// A refresh can replace the FEX receipt without changing the runtime manifest.
+    /// A refresh can replace the receipt without changing the runtime manifest.
+    /// Keep observing during a slow lookup and never publish the superseded reply.
     @MainActor func observe(_ id: String?, in model: AppModel) async {
         guard id == RuntimeStore.fexRunnerID else { confirmed = nil; return }
+        var pending: Task<Void, Never>?
+        defer { pending?.cancel() }
         for await runtimes in model.$runtimes.values {
-            await load(runtimes.first { $0.id == id && $0.isRunner })
+            guard !Task.isCancelled else { return }
+            pending?.cancel()
+            confirmed = nil
+            guard let runtime = runtimes.runtime(forPrefixRuntimeID: id) else { continue }
+            pending = Task {
+                let hello = await Task.detached(priority: .userInitiated) { runtime.fexHello }.value
+                guard !Task.isCancelled, let hello else { return }
+                confirmed = (runtime, hello)
+            }
         }
     }
+}
 
-    @MainActor func load(_ runtime: WineRuntime?) async {
-        guard let runtime, runtime.isFEXCandidate else { confirmed = nil; return }
-        // A cold lookup in the shared hello cache can start a process.
-        let settings = await Task.detached(priority: .userInitiated) { runtime.runnerSettings }.value
-        if !Task.isCancelled { confirmed = (runtime, settings) }
+/// All container flows use the same runtime selector. A missing explicit
+/// selection stays visible until the user chooses a replacement.
+struct RuntimePicker: View {
+    let label: String
+    let choices: [WineRuntime]
+    @Binding var selection: String?
+    @ObservedObject private var l10n = LanguageManager.shared
+
+    var body: some View {
+        Picker(label, selection: $selection) {
+            if !choices.contains(where: { $0.id == selection }) {
+                Text(selection ?? l10n.tr("app.none")).tag(selection)
+            }
+            ForEach(choices) { Text($0.name).tag(Optional($0.id)) }
+        }
     }
 }
 
@@ -279,15 +349,14 @@ struct RunnerTargetPicker: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var l10n = LanguageManager.shared
     let runtime: WineRuntime
-    let fex: Bool
     @Binding var selection: String?
     @State private var targets: [RunnerTarget]?
     @State private var error: String?
 
     var body: some View {
-        let label = fex ? l10n.tr("runner.fex.target_label") : l10n.tr("runner.target_label")
-        let help = fex ? l10n.tr("runner.fex.target_help") : l10n.tr("runner.target_help")
-        let errorTitle = fex ? l10n.tr("runner.fex.targets_err") : l10n.tr("runner.targets_err")
+        let label = l10n.tr("runner.target_label")
+        let help = l10n.tr("runner.target_help")
+        let errorTitle = l10n.tr("runner.targets_err")
         Row(label: label, detail: error.map { errorTitle + ": " + $0 } ?? help) {
             if let targets {
                 Picker(label, selection: $selection) {
@@ -305,12 +374,14 @@ struct RunnerTargetPicker: View {
                 .fixedSize()
             } else {
                 ProgressView().controlSize(.small)
-                    .help(fex ? l10n.tr("runner.fex.target_loading") : l10n.tr("runner.target_loading", runtime.name))
+                    .help(l10n.tr("runner.target_loading", runtime.name))
             }
         }
         .task(id: runtime.id) {
             targets = nil
-            switch await model.runnerTargets(for: runtime) {
+            let result = await model.runnerTargets(for: runtime)
+            guard !Task.isCancelled else { return }
+            switch result {
             case .success(let list):
                 targets = list
                 error = nil
@@ -352,8 +423,8 @@ struct RunnerProgramsSheet: View {
         let entry = canAddPath && byPath ? prefix.map { draft.program(in: $0.metadata) } : nil
         VStack(alignment: .leading, spacing: 14) {
             Text(l10n.tr("runner.programs_title", prefix?.name ?? "")).font(.title2.weight(.semibold))
-            if let prefix, let runtime {
-                RunnerTargetPicker(runtime: runtime, fex: fex, selection: Binding(get: { target ?? prefix.metadata.runnerTarget }, set: { new in
+            if let prefix, let runtime, runtime.requiresTargetPicker {
+                RunnerTargetPicker(runtime: runtime, selection: Binding(get: { target ?? prefix.metadata.runnerTarget }, set: { new in
                     target = new
                     if new != prefix.metadata.runnerTarget { model.setRunnerTarget(new, for: prefix) }
                 }))
@@ -441,7 +512,7 @@ struct RunnerProgramsSheet: View {
         .interactiveDismissDisabled(saving)
         .padding(22)
         .frame(width: 520)
-        .task(id: runtime) { await presentation.load(runtime) }
+        .task(id: runtime?.id) { await presentation.observe(runtime?.id, in: model) }
         .task(id: prefix?.metadata.runnerTarget) {
             programs = nil
             installed = []
@@ -481,28 +552,17 @@ struct RunnerProgramsSheet: View {
     }
 
     private func pathFields(_ entry: Result<Program, FEXProgramDraft.Problem>) -> some View {
-        let example = #"C:\Program Files\Example\Example.exe"#
-        return VStack(alignment: .leading, spacing: 12) {
-            LabeledField(l10n.tr("editor.executable_label"), text: $draft.executable, prompt: example)
+        VStack(alignment: .leading, spacing: 12) {
+            LabeledField(l10n.tr("editor.executable_label"), text: $draft.executable, prompt: l10n.tr("command.fex_placeholder"))
             LabeledField(l10n.tr("editor.name_label"), text: $draft.name, prompt: draft.suggestedName)
             LabeledField(l10n.tr("editor.start_in_label"), text: $draft.workingDirectory,
                          prompt: draft.suggestedDirectory.isEmpty ? l10n.tr("editor.start_in_prompt") : draft.suggestedDirectory)
             if let saveError {
                 Label(l10n.tr("dialog.err_prog_add") + ": " + saveError, systemImage: "exclamationmark.triangle")
             } else if case let .failure(problem) = entry, !draft.executable.isEmpty {
-                Label(pathHint(problem, example: example), systemImage: "exclamationmark.triangle")
+                Label(draft.pathHint(problem), systemImage: "exclamationmark.triangle")
             }
         }
         .onChange(of: draft) { saveError = nil }
-    }
-
-    private func pathHint(_ problem: FEXProgramDraft.Problem, example: String) -> String {
-        switch problem {
-        case .unsupportedPrefix: return l10n.tr("runner.fex.targets_err")
-        case .executable: return l10n.tr("editor.executable_label") + ": " + example
-        case .name: return l10n.tr("editor.name_label") + ": " + draft.suggestedName
-        case .workingDirectory: return l10n.tr("editor.start_in_label") + ": " + draft.suggestedDirectory
-        case .alreadyAdded(let name): return l10n.tr("error.path_exists", name)
-        }
     }
 }

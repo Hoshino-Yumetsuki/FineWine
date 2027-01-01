@@ -181,15 +181,35 @@ extension AppModel {
 
     // MARK: Moving
 
-    /// Moves a prefix to this Mac or a drive (see `PlaceChoice`).
+    func canMove(_ prefix: Prefix) -> Bool {
+        guard !isRunning(prefix), busy[prefix.id] == nil, copies[prefix.id] == nil else { return false }
+        return !prefix.isFEXMetadataPrefix || (FEXProgramDraft.supports(prefix.metadata) && runtime(for: prefix)?.isRunner == true)
+    }
+
+    /// Moves a prefix to this Mac or a drive (see `PlaceChoice`). The runner
+    /// receipt is checked off the UI thread, again at the point of use.
     func move(_ prefix: Prefix, toChoice choiceID: String) async {
-        guard !prefix.isFEXMetadataPrefix else { return }
+        guard canMove(prefix), let current = self.prefix(prefix.id),
+              OpenedFilePresenter.sameTarget(prefix, current), current.metadata == prefix.metadata else { return }
+        let runtime = runtime(for: current)
         guard let place = resolve(choiceID) else { return }
         let destination = placeName(place)
         guard await copyWork(on: prefix.id, title: prefix.name, tr("move.status", destination),
                              failure: tr("move.err_title", prefix.name), { service, progress, _ in
-            try service.movePrefix(prefix, to: place, progress: progress)
+            if prefix.isFEXMetadataPrefix {
+                guard let hello = runtime?.runnerHello, hello.isDarwinFEX, hello.has("fex.move-prefix.v1") else {
+                    throw FineWineError(tr("error.destination_unavailable"))
+                }
+            }
+            return try service.movePrefix(prefix, to: place, progress: progress)
         }) != nil else { return reload() }
+        if prefix.isFEXMetadataPrefix {
+            // The local Downloads grant must not come back on a subsequent round trip.
+            var privateCopy = prefix
+            privateCopy.metadata.settings.keepFEXDownloadsInPrefix = true
+            DarwinFEXDownloads.recordChoice(in: privateCopy)
+            restoreRevisions[prefix.id, default: 0] += 1
+        }
         reload()
         selection = prefix.id
     }

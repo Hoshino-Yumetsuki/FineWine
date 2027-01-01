@@ -324,13 +324,16 @@ final class AppModel: ObservableObject {
     /// The profile the prefix was made from or last switched to, if it still exists.
     func profile(for prefix: Prefix) -> SettingsProfile? { profiles.first { $0.id == prefix.metadata.profileID } }
     /// The prefix's shader caches on disk, with their sizes (read off the main thread).
-    func shaderCacheEntries(for prefix: Prefix) async -> [ShaderCaches.Entry] {
+    func shaderCacheEntries(for prefix: Prefix) async throws -> [ShaderCaches.Entry] {
+        if prefix.isFEXMetadataPrefix {
+            return try await Task.detached(priority: .utility) { try DarwinFEXShaderCaches.entries(for: prefix) }.value
+        }
         let caches = service.shaderCaches
         return await Task.detached(priority: .utility) { caches.entries(for: prefix) }.value
     }
 
     /// Removes the prefix's shader caches; Metal's shared ones too when asked.
-    func clearShaderCaches(for prefix: Prefix, includingShared: Bool) async {
+    func clearShaderCaches(for prefix: Prefix, includingShared: Bool) async throws {
         guard !isRunning(prefix), !includingShared || !hasRunningPrograms else { return }
         // A launcher might have started a game since the last process poll or confirmation.
         let targets = includingShared ? prefixes : [prefix]
@@ -339,6 +342,11 @@ final class AppModel: ObservableObject {
             targets.contains { !service.value.runningProgramNames(in: $0).isEmpty }
         }.value
         guard !active, !isRunning(prefix), !includingShared || !hasRunningPrograms else { return }
+        if prefix.isFEXMetadataPrefix {
+            guard !includingShared else { throw FineWineError(tr("error.destination_unavailable")) }
+            _ = try await Task.detached(priority: .utility) { try DarwinFEXShaderCaches.clear(for: prefix) }.value
+            return
+        }
         let caches = service.value.shaderCaches
         _ = await Task.detached(priority: .utility) { caches.clear(for: prefix, includingShared: includingShared) }.value
     }
@@ -591,7 +599,8 @@ final class AppModel: ObservableObject {
         updated.metadata.profileID = profileID
         if runtimeID == RuntimeStore.fexRunnerID && !explicitFEXFolders {
             // Applying a profile must not opt into sharing a Mac folder.
-            updated.metadata.settings.keepFEXDownloadsInPrefix = !DarwinFEXDownloads.isShared(in: prefix)
+            updated.metadata.settings.preserveFEXFolders(from: prefix.metadata.settings)
+            if !DarwinFEXDownloads.isShared(in: prefix) { updated.metadata.settings.keepsFEXDownloadsPrivate = true }
         }
         let toApply = updated
         if runtimeID == RuntimeStore.fexRunnerID {
@@ -601,7 +610,7 @@ final class AppModel: ObservableObject {
                 try $0.saveSettings(toApply)
                 return toApply
             }) else { return }
-            if explicitFEXFolders && settings.keepFEXDownloadsInPrefix != prefix.metadata.settings.keepFEXDownloadsInPrefix {
+            if explicitFEXFolders && saved.metadata.settings.keepsFEXDownloadsPrivate != prefix.metadata.settings.keepsFEXDownloadsPrivate {
                 DarwinFEXDownloads.recordChoice(in: saved)
             }
             replace(saved)
@@ -742,6 +751,11 @@ final class AppModel: ObservableObject {
     /// runtime has the tool. Nil when it can; otherwise why not, for the button's help.
     func hangSnapshotBlocker(for prefix: Prefix) -> String? {
         guard let runtime = runtime(for: prefix) else { return tr("config.hang_no_runtime") }
+        if prefix.isFEXMetadataPrefix {
+            guard FEXProgramDraft.supports(prefix.metadata), runtime.id == RuntimeStore.fexRunnerID,
+                  runtime.isRunner, runtime.isUsable else { return tr("config.hang_runtime_lacks", runtime.name) }
+            return RunnerProcesses.shared.pids(prefix: prefix.directory).count == 1 ? nil : tr("config.hang_not_running")
+        }
         guard runtime.hangSnapshotTool != nil else { return tr("config.hang_runtime_lacks", runtime.name) }
         guard isRunning(prefix) else { return tr("config.hang_not_running") }
         return nil
@@ -936,6 +950,10 @@ final class AppModel: ObservableObject {
 
     /// Whether Wine may be started ahead of time in a prefix (see `LaunchPlanner.startsWineAhead`).
     func allowsWineAhead(_ prefix: Prefix) -> Bool {
+        if prefix.isFEXMetadataPrefix {
+            guard let runtime = runtime(for: prefix) else { return false }
+            return LaunchPlanner.startsWineAhead(in: prefix, runtime: runtime)
+        }
         guard let runtime = try? service.runtime(for: prefix) else { return false }
         return LaunchPlanner.startsWineAhead(in: prefix, runtime: runtime)
     }
@@ -958,7 +976,7 @@ final class AppModel: ObservableObject {
                   FileManager.default.fileExists(atPath: prefix.directory.path) else { return }
             let service = UncheckedBox(service)
             let started = await Task.detached(priority: .utility) { service.value.startWineAhead(in: prefix) }.value
-            if started { warmPrefixes.insert(prefixID) }
+            if started && !prefix.isFEXMetadataPrefix { warmPrefixes.insert(prefixID) }
         }
     }
 
@@ -1130,7 +1148,7 @@ final class AppModel: ObservableObject {
                     : WindowsPath.macURL(for: target.original.windowsPath, inPrefix: prefix.directory)
             }.value
             guard let current = currentProgramTarget(target), let url,
-                  current.metadata.settings.keepFEXDownloadsInPrefix == prefix.metadata.settings.keepFEXDownloadsInPrefix else {
+                  current.metadata.settings.keepsFEXDownloadsPrivate == prefix.metadata.settings.keepsFEXDownloadsPrivate else {
                 show(FineWineError(tr("error.destination_unavailable")), title: tr("shell.show_exe"))
                 return
             }
@@ -1362,7 +1380,7 @@ final class AppModel: ObservableObject {
             })
             box.pid = pid
             track(pid, in: prefix.id)
-            if !driverTrace, allowsWineAhead(prefix) { warmPrefixes.insert(prefix.id) }
+            if !driverTrace, !prefix.isFEXMetadataPrefix, allowsWineAhead(prefix) { warmPrefixes.insert(prefix.id) }
             if !program.isCommand { notePlaying(program, in: prefix) }
         } catch {
             StatusSplash.shared.hide(status)
@@ -1565,6 +1583,7 @@ final class AppModel: ObservableObject {
     // MARK: Runtimes
 
     func addRuntime(from folder: URL) {
+        if requestFEXRuntimeInstall(from: folder) { return }
         do {
             // A folder with a runtime.json is a packaged FineWine runtime and is copied in;
             // any other Wine folder is used where it is.

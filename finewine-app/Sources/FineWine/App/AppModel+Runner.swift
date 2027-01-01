@@ -83,6 +83,31 @@ extension AppModel {
         catch { show(error, title: tr("dialog.err_settings_save")) }
     }
 
+    /// The menu bar and Add New use the same picker. FEX's listing isn't a
+    /// Wine prefix: only its verified drive can supply an installed executable.
+    func chooseProgram(in prefix: Prefix) {
+        if prefix.isFEXMetadataPrefix {
+            Task {
+                let path = await OpenedFilePresenter.browseCommand(
+                    in: prefix, model: self, installedOnly: true,
+                    missingDrive: { self.findInstalledPrograms(in: $0) })
+                guard let path, let current = OpenedFilePresenter.currentPrefix(prefix, in: self) else { return }
+                var draft = FEXProgramDraft()
+                draft.executable = path
+                switch draft.program(in: current.metadata) {
+                case .success(let program): addProgram(program, to: current)
+                case .failure(let problem): show(FineWineError(draft.pathHint(problem)), title: tr("dialog.err_prog_add"))
+                }
+            }
+        } else if isOnRunner(prefix) {
+            findInstalledPrograms(in: prefix)
+        } else if let url = Panels.chooseExecutable(in: prefix.driveC, message: tr("dialog.choose_program_in_prefix")),
+                  let current = OpenedFilePresenter.currentPrefix(prefix, in: self) {
+            addProgram(Program(name: url.deletingPathExtension().lastPathComponent,
+                               windowsPath: WindowsPath.windowsPath(for: url, inPrefix: current.directory)), to: current)
+        }
+    }
+
     /// Only an explicit picker request scans the guest's Start Menu and desktop.
     func runnerProgramChoices(in prefix: Prefix) async -> Result<(offered: [RunnerProgram], installed: [Program]), Error> {
         let service = UncheckedBox(service)

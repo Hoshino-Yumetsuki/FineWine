@@ -199,13 +199,9 @@ struct FineWineCommands: Commands {
         // Prefix: what is done to the prefix shown, as its right-click menu offers it.
         CommandMenu(l10n.tr("menu_bar.prefix")) {
             Button(l10n.tr("detail.add_program")) {
-                guard let prefix else { return }
-                if model.isOnRunner(prefix) { model.findInstalledPrograms(in: prefix); return }
-                guard let url = Panels.chooseExecutable(in: prefix.driveC, message: l10n.tr("dialog.choose_program_in_prefix")) else { return }
-                model.addProgram(Program(name: url.deletingPathExtension().lastPathComponent,
-                                         windowsPath: WindowsPath.windowsPath(for: url, inPrefix: prefix.directory)), to: prefix)
+                if let prefix { model.chooseProgram(in: prefix) }
             }
-            .disabled(!idle)
+            .disabled(prefix.map { !model.canOpenFile(in: $0) } ?? true)
             Button(l10n.tr("context.find_programs")) { if let prefix { model.findInstalledPrograms(in: prefix) } }
                 .disabled(!idle)
             Divider()

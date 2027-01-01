@@ -237,6 +237,7 @@
 "config.runtime_label" = "Wine 运行时";
 "config.graphics_card" = "图形与显示";
 "config.direct3d_label" = "Direct3D 后端";
+"config.fex_mesa_desc" = "WineD3D 使用 CPU 进行软件渲染。要使用 DirectX 12，请选择 DXMT。";
 "config.retina_title" = "高分辨率模式 (Retina)";
 "config.retina_desc" = "程序按显示屏的实际物理像素渲染，呈现 Mac 原生级清晰度。若全分辨率下运行吃力可将其关闭。";
 "config.metalfx_upscale_title" = "用 MetalFX 锐化较低分辨率（自动）";
@@ -280,10 +281,12 @@
 "config.rounded_windows_desc" = "对自行绘制标题栏的游戏启动器和窗口应用赋予 macOS 圆角风格。全屏窗口与异形窗口保持原样。";
 "config.restore_gamma_title" = "切换应用后恢复游戏亮度";
 "config.restore_gamma_desc" = "会自行设置伽马或亮度的游戏，在用 Cmd-Tab 切回时恢复其设置，画面不会发白或过暗。默认开启。";
+"config.fex_gamma_desc" = "切回游戏时，FineWine 会重新应用游戏的亮度设置。此设置仅影响游戏，不会改变 Mac 的屏幕亮度。";
 "config.game_mode_title" = "游戏模式 (Game Mode)";
 "config.game_mode_desc" = "使用 Direct3D、Vulkan 或 OpenGL 的程序将作为游戏进程启动，全屏时触发 macOS 游戏模式。由启动器拉起的游戏从第二次运行起自动识别。";
 "config.start_wine_ahead_title" = "提前启动 Wine";
 "config.start_wine_ahead_desc" = "选中此前缀时即启动 Wine（外置磁盘除外），并在最后一个程序关闭后保持就绪两分钟。Wine 本身因此启动快约 2.5 秒（以空程序测得）。等待期间约占用 120 MB 内存。不用于 Steam 创建的前缀。";
+"config.fex_warm_desc" = "选中容器时提前完成 Wine 初始化。不会让程序在后台保持运行。";
 "config.hoyoverse_steam_title" = "以 Steam 伪装方式启动米哈游 (HoYoverse) 游戏";
 "config.hoyoverse_steam_desc" = "《原神》、《绝区零》、《崩坏3》及 HoYoPlay 启动器将通过 Steam 客户端替身启动（与 Linux 运行方式相同）。游戏将判定运行于 Steam 环境；请自行评估账号风险。";
 "config.star_rail_title" = "《崩坏：星穹铁道》启动变通方法";
@@ -346,6 +349,7 @@
 "config.env_card" = "容器环境变量";
 "config.env_footnote" = "对该容器内的所有程序统一生效。";
 "winetricks.detail" = "使用 Winetricks 在此容器中安装 DLL 和字体，或更改 Wine 设置。";
+"winetricks.fex_detail" = "在此 x64 容器中离线应用 Winetricks 字体平滑设置。不支持下载 DLL 或字体。";
 "winetricks.loading" = "正在加载 Winetricks 组件列表…";
 "winetricks.fonts" = "字体";
 "winetricks.general" = "常规";
@@ -379,7 +383,7 @@
 "command.reserved" = "FineWine 根据所选容器设置 %@，不能为单个程序更改。";
 "config.debug_card" = "调试输出";
 "config.debug_footnote" = "Wine 调试输出通道 (WINEDEBUG)。“-all”完全静默且速度最快；“err+all”记录错误信息。";
-"config.fex_debug_detail" = "FEX (WINEDEBUG)：留空或输入 -all 时关闭调试通道；若已启用调试日志，则改用默认诊断通道。自定义通道优先。";
+"config.fex_debug_detail" = "FEX (WINEDEBUG)：留空或输入 -all 时关闭调试通道。启用调试日志后，优先使用自定义通道，未指定时使用默认通道。每个有活动的组件会单独记录事件，日志有大小限制。启动日志保留原始消息。";
 "config.fex_debug_invalid" = "Wine 调试通道无效。请用英文逗号分隔，例如 +seh,+tid，最多 1024 字节。";
 "config.streamline_log_title" = "记录 DLSS 层（NVIDIA Streamline）日志";
 "config.streamline_log_desc" = "游戏通过 NVIDIA 的 Streamline 使用 DLSS 和帧生成。Streamline 可以记录它所做的每一项检查以及哪一项失败。开启后，使用它的游戏会在此前缀 C: 盘的根目录写入“%@”。用于查明游戏为何不提供 DLSS；平时请保持关闭。";
@@ -738,6 +742,9 @@
 "bottle.import_btn" = "导入 CrossOver 容器…";
 "bottle.sheet_title" = "导入 CrossOver 容器";
 "bottle.sheet_desc" = "FineWine 会用 CrossOver 容器的副本创建一个 FineWine 容器，包含其中的程序、文件和注册表。CrossOver 中的原容器不会被更改。请先退出容器中的程序。其中的 32 位程序无法在 FineWine 中运行。";
+"bottle.fex_desc" = "请先退出 64 位 CrossOver 容器中的程序，再选择其中的 x64 EXE。FineWine 只将所选程序的文件夹和 Windows 版本设置复制到这台 Mac 上的新容器中，不导入注册表和用户文件夹。部分程序可能需要重新安装。";
+"bottle.fex_invalid" = "请选择原容器 C: 盘上独立程序文件夹中的 x64 EXE。无法导入系统文件夹、用户文件夹、链接或共享文件。";
+"bottle.fex_folder" = "要复制的文件夹";
 "bottle.card_title" = "CrossOver 容器";
 "bottle.none_found" = "在 CrossOver 的文件夹中未找到容器。";
 "bottle.choose_other" = "选择其他文件夹…";
@@ -1260,6 +1267,12 @@
 "runtime_regen.repo_card" = "源仓库";
 "runtime_regen.repo_not_found" = "未能自动找到 Endfield_FineWine 仓库，请手动定位仓库文件夹。";
 "runtime_regen.row_button" = "重建";
+"runtime.fex_install" = "安装 FEX x64";
+"runtime.fex_repair" = "重建 FEX x64 运行时";
+"runtime.fex_install_detail" = "在这台 Mac 上安装 FEX 运行时的本地副本。该副本必须与应用内已验证的副本完全一致。所有 FEX x64 容器都将使用安装后的副本。";
+"runtime.fex_repair_detail" = "使用应用内已验证的副本重建托管运行时。只替换运行时，不会替换容器或其中的文件。";
+"runtime.fex_unverified" = "FEX 包与应用内已签名的副本不匹配，或无法安全替换托管的运行时。";
+"runtime.fex_in_use" = "请先停止所有 FEX x64 容器，并等待文件操作完成。";
 "runtime_regen.start_button" = "重建并放置运行时";
 "runtime_regen.starting" = "正在开始重建…";
 "runtime_regen.subtitle" = "编译、打包或拷贝 Wine 运行时，并把它放到任意磁盘上";
@@ -1422,6 +1435,8 @@
 "config.hang_card" = "程序无响应";
 "config.hang_desc" = "游戏或程序无响应时，请在强制退出之前拍摄卡死快照。FineWine 会将它的每个线程短暂暂停 20 次，查看它正在运行哪段代码以及由谁调用，并附上一段简短的 macOS 采样。程序会继续运行。";
 "config.hang_footnote" = "保存在此前缀的日志中并在访达中显示；“收集日志”会附上最新的两份。快照只列出程序的文件和它所在的代码地址，不包含你的文稿内容。";
+"config.fex_hang_desc" = "短暂采样此容器中运行的 FEX 引擎。快照会记录引擎活动和 macOS 调用栈，不包含 Windows 调用栈。程序会继续运行。";
+"config.fex_hang_footnote" = "快照保存在此容器的日志中。“收集日志”会附上最近两份快照，分享前请先检查。";
 "config.hang_capture" = "拍摄卡死快照";
 "config.hang_show" = "显示快照";
 "config.hang_not_running" = "此前缀中没有正在运行的程序。请在无响应的程序仍然打开时拍摄快照。";
@@ -1560,11 +1575,9 @@
 "runner.err_usage" = "%1$@ 未接受 FineWine 的请求：%2$@";
 "runner.err_vm" = "虚拟机“%1$@”无法运行它：%2$@";
 "runner.err_wine_only" = "“%1$@”使用 %2$@ 而非 Wine 运行程序，因此此 Wine 步骤不适用。";
-"runner.fex.target_label" = "执行环境";
 "runner.fex.target_help" = "FEX 在这台 Mac 上运行此容器的 x64 程序。每个容器的文件和设置相互独立。";
 "runner.fex.target_loading" = "正在加载 FEX 执行环境…";
 "runner.fex.targets_err" = "无法加载 FEX 执行环境";
-"runner.fex.programs_button" = "添加 FEX 程序…";
 "runner.fex.programs_loading" = "正在加载 FEX 程序列表…";
 "runner.fex.programs_err" = "无法列出 FEX 程序";
 "runner.fex.report_title" = "FEX 运行报告";

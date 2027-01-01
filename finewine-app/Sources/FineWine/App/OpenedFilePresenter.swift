@@ -108,14 +108,17 @@ import UniformTypeIdentifiers
 
     /// A command may specify a local installer. An installed program may only
     /// store the guest path of a verified executable on its own C: drive.
-    static func browseCommand(in prefix: Prefix, model: AppModel, installedOnly: Bool = false) async -> String? {
+    static func browseCommand(in prefix: Prefix, model: AppModel, installedOnly: Bool = false,
+                              missingDrive: ((Prefix) -> Void)? = nil) async -> String? {
         let revision = model.restoreRevisions[prefix.id, default: 0], runtimes = model.runtimes
-        guard let file = await browse(in: prefix, model: model, installedOnly: installedOnly) else { return nil }
+        guard let file = await browse(in: prefix, model: model, installedOnly: installedOnly,
+                                      missingDrive: missingDrive) else { return nil }
         let choice = await Task.detached(priority: .userInitiated) {
             launchChoice(for: file, in: prefix, runtimes: runtimes)
         }.value
         guard !Task.isCancelled, model.restoreRevisions[prefix.id, default: 0] == revision,
               let current = currentPrefix(prefix, in: model),
+              !prefix.isFEXMetadataPrefix || current.metadata.settings.keepsFEXDownloadsPrivate == prefix.metadata.settings.keepsFEXDownloadsPrivate,
               model.runtime(for: current) == runtimes.runtime(forPrefixRuntimeID: prefix.metadata.runtimeID),
               let path = editorPath(for: file, choice: choice, installedOnly: installedOnly) else {
             report(file.lastPathComponent, unsupported: true, in: model)
@@ -132,15 +135,25 @@ import UniformTypeIdentifiers
         }
     }
 
-    private static func browse(in prefix: Prefix, model: AppModel, installedOnly: Bool = false) async -> URL? {
+    private static func browse(in prefix: Prefix, model: AppModel, installedOnly: Bool = false,
+                               missingDrive: ((Prefix) -> Void)? = nil) async -> URL? {
         let runtimes = model.runtimes
-        let support = await Task.detached(priority: .userInitiated) {
-            OpenedFileSupport.resolve(for: prefix, runtimes: runtimes)
+        let (support, drive) = await Task.detached(priority: .userInitiated) {
+            let support = OpenedFileSupport.resolve(for: prefix, runtimes: runtimes)
+            let drive = support != nil && prefix.isFEXMetadataPrefix ? DarwinFEXDrive.url(for: prefix) : nil
+            return (support, drive)
         }.value
         guard !Task.isCancelled else { return nil }
-        guard let support, currentPrefix(prefix, in: model) != nil,
-              model.runtime(for: prefix) == runtimes.runtime(forPrefixRuntimeID: prefix.metadata.runtimeID) else {
+        guard let support, let current = currentPrefix(prefix, in: model),
+              model.runtime(for: current) == runtimes.runtime(forPrefixRuntimeID: prefix.metadata.runtimeID) else {
             report(prefix.name, in: model)
+            return nil
+        }
+        // Before first launch Add can still offer diagnostics and manual
+        // paths. Editing stays in the editor rather than opening another sheet.
+        if installedOnly && drive == nil {
+            if let missingDrive { missingDrive(current) }
+            else { model.show(FineWineError(tr("error.destination_unavailable")), title: tr("context.show_drive_c")) }
             return nil
         }
         let panel = NSOpenPanel()
@@ -150,16 +163,7 @@ import UniformTypeIdentifiers
         panel.allowsOtherFileTypes = false
         panel.canChooseDirectories = false
         panel.resolvesAliases = false
-        let drive = prefix.isFEXMetadataPrefix ? await Task.detached(priority: .userInitiated) {
-            DarwinFEXDrive.url(for: prefix)
-        }.value : nil
-        if installedOnly {
-            guard let drive else {
-                model.show(FineWineError(tr("error.destination_unavailable")), title: tr("context.show_drive_c"))
-                return nil
-            }
-            panel.directoryURL = drive
-        }
+        if installedOnly { panel.directoryURL = drive }
         let filter = OpenedFilePanelFilter(support, drive: drive, installedOnly: installedOnly)
         panel.delegate = filter
         defer { panel.delegate = nil }

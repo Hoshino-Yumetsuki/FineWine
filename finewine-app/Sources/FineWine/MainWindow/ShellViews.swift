@@ -297,12 +297,9 @@ struct SpotlightPanel: View {
                      enabled: p.map { model.canOpenFile(in: $0) } ?? false) {
                     if let p { OpenedFilePresenter.runFile(in: p, model: model) }
                 },
-                Item(id: "program", title: l10n.tr("detail.add_program"), symbol: "plus.app", enabled: idle) {
-                    guard let p else { return }
-                    if model.isOnRunner(p) { model.findInstalledPrograms(in: p); return }
-                    guard let url = Panels.chooseExecutable(in: p.driveC, message: l10n.tr("dialog.choose_program_in_prefix")) else { return }
-                    let name = url.deletingPathExtension().lastPathComponent
-                    model.addProgram(Program(name: name, windowsPath: WindowsPath.windowsPath(for: url, inPrefix: p.directory)), to: p)
+                Item(id: "program", title: l10n.tr("detail.add_program"), symbol: "plus.app",
+                     enabled: p.map { model.canOpenFile(in: $0) } ?? false) {
+                    if let p { model.chooseProgram(in: p) }
                 },
                 Item(id: "find", title: l10n.tr("detail.find_installed"), symbol: "magnifyingglass",
                      detail: l10n.tr("detail.find_installed_help"), enabled: idle) {

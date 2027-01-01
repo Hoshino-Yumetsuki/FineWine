@@ -210,6 +210,67 @@ final class FEXConfigurationTests: XCTestCase {
         }
     }
 
+    func testDownloadsVetoDoesNotTransferConsentAndCanBeExplicitlyRemoved() throws {
+        var info = PrefixMetadata(name: "Guest", runtimeID: RuntimeStore.fexRunnerID)
+        info.runnerTarget = RuntimeStore.fexTarget
+        info.settings.keepFEXDownloadsInPrefix = false
+        info.settings.foldersKeptInPrefix = [.downloads, .desktop]
+        var prefix = Prefix(metadata: info, directory: URL(fileURLWithPath: "/example/Guest"))
+        let suite = "FineWineTests.FEXDownloads.\(prefix.id.uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let draft = Binding(get: { prefix.metadata.settings }, set: { prefix.metadata.settings = $0 })
+        let keep = mode([darwin, "fex.folders.v1"]).downloadsBinding(draft)
+        XCTAssertTrue(keep.wrappedValue)
+        XCTAssertTrue(try DarwinFEXPlan(settings: info.settings, displayScale: 1).keepDownloads)
+        DarwinFEXDownloads.recordChoice(in: prefix, defaults: defaults)
+        XCTAssertFalse(DarwinFEXDownloads.isShared(in: prefix, defaults: defaults))
+
+        keep.wrappedValue = false
+        XCTAssertEqual(info.settings.keepFEXDownloadsInPrefix, prefix.metadata.settings.keepFEXDownloadsInPrefix)
+        XCTAssertNotEqual(info.settings.keepsFEXDownloadsPrivate, prefix.metadata.settings.keepsFEXDownloadsPrivate)
+        XCTAssertEqual(prefix.metadata.settings.foldersKeptInPrefix, [.documents, .desktop])
+        XCTAssertFalse(try DarwinFEXPlan(settings: prefix.metadata.settings, displayScale: 1).keepDownloads)
+        XCTAssertFalse(DarwinFEXDownloads.isShared(in: prefix, defaults: defaults))
+        DarwinFEXDownloads.recordChoice(in: prefix, defaults: defaults)
+        XCTAssertTrue(DarwinFEXDownloads.isShared(in: prefix, defaults: defaults))
+        var other = prefix
+        other.directory = URL(fileURLWithPath: "/example/Other")
+        XCTAssertFalse(DarwinFEXDownloads.isShared(in: other, defaults: defaults))
+        other = prefix
+        other.metadata.id = UUID()
+        XCTAssertFalse(DarwinFEXDownloads.isShared(in: other, defaults: defaults))
+        prefix.metadata.settings.foldersKeptInPrefix.append(.downloads)
+        XCTAssertTrue(keep.wrappedValue)
+        XCTAssertFalse(DarwinFEXDownloads.isShared(in: prefix, defaults: defaults))
+        DarwinFEXDownloads.recordChoice(in: prefix, defaults: defaults)
+        keep.wrappedValue = false
+        XCTAssertFalse(DarwinFEXDownloads.isShared(in: prefix, defaults: defaults), "A revoked grant cannot be reused")
+    }
+
+    func testSharedSettingsUseIndependentRuntimeCapabilities() {
+        let checks: [(String, ConfigCategory, String)] = [
+            ("fex.wine-ahead.v1", .graphics, "config.start_wine_ahead_title"),
+            ("fex.zero-pages.v1", .performance, "config.zero_pages_title"),
+            ("fex.native-display-mode.v1", .graphics, "config.native_display_mode_title"),
+            ("fex.restore-gamma.v1", .graphics, "config.restore_gamma_title"),
+            ("fex.streamline-log.v1", .diagnostics, "config.streamline_log_title"),
+            ("fex.native-shell.v1", .appearance, "config.mac_shell_title"),
+            ("fex.live-controls.v1", .appearance, "config.live_controls_title"),
+            ("fex.dualsense.v1", .input, "config.ds_edge_title"),
+            ("fex.mesa-graphics.v1", .graphics, "config.direct3d_label")
+        ]
+        for (feature, category, key) in checks {
+            let title = tr(key)
+            XCTAssertNotEqual(title, key)
+            XCTAssertTrue(category.matches(title, runner: .standard), key)
+            XCTAssertTrue(category.matches(title, runner: mode([darwin, feature])), key)
+            XCTAssertFalse(category.matches(title, runner: mode([darwin, feature + "0"])), key)
+        }
+        XCTAssertFalse(RunnerSettings.fex.showsFEXWinetricks)
+        XCTAssertTrue(mode([darwin, "fex.winetricks-settings.v1"]).showsFEXWinetricks)
+    }
+
     func testFEXDownloadsArePrivateForOldMetadataAndIndependentOfWine() throws {
         var settings = try JSONDecoder().decode(PrefixSettings.self, from: Data("{}".utf8))
         settings.foldersKeptInPrefix = [.documents]
@@ -231,6 +292,34 @@ final class FEXConfigurationTests: XCTestCase {
         let label = tr("config.folder_keep_title", ProtectedMacFolder.downloads.displayName)
         XCTAssertTrue(ConfigCategory.folders.matches(label, runner: runner))
         XCTAssertFalse(ConfigCategory.folders.matches(label, runner: .fex))
+    }
+
+    func testBackendPickerUsesTheEffectiveChoiceWithoutRewritingImportedSettings() {
+        let runner = mode([darwin, "fex.pipeline-archive.v1", "fex.mesa-graphics.v1"])
+        var settings = PrefixSettings()
+        settings.graphicsBackend = .dxvk
+        let draft = Binding(get: { settings }, set: { settings = $0 })
+        let picker = runner.graphicsBinding(draft)
+        XCTAssertFalse(runner.offers(.dxvk, runtime: nil))
+        XCTAssertEqual(picker.wrappedValue, .dxmt)
+        XCTAssertEqual(settings.graphicsBackend, .dxvk)
+        settings.mesaShaderLimit.input = "bad"
+        XCTAssertTrue(runner.validationProblems(for: settings).isEmpty)
+        picker.wrappedValue = .wined3d
+        XCTAssertTrue(runner.usesMesa(for: settings))
+        XCTAssertFalse(runner.validationProblems(for: settings).isEmpty)
+        settings.mesaShaderLimit.input = "3"
+        settings.pipelineArchiveLimit.input = "bad"
+        XCTAssertTrue(runner.validationProblems(for: settings).isEmpty)
+        picker.wrappedValue = .dxvk
+        XCTAssertEqual(settings.graphicsBackend, .wined3d)
+        picker.wrappedValue = .dxmt
+        XCTAssertFalse(runner.usesMesa(for: settings))
+        XCTAssertFalse(runner.validationProblems(for: settings).isEmpty)
+        settings.metalPipelineArchive = false
+        XCTAssertTrue(runner.validationProblems(for: settings).isEmpty)
+        RunnerSettings.standard.graphicsBinding(draft).wrappedValue = .dxvk
+        XCTAssertEqual(settings.graphicsBackend, .dxvk)
     }
 
     func testOnlyEditableRegistryAndCacheFieldsBlockApply() {
@@ -372,6 +461,24 @@ final class FEXConfigurationTests: XCTestCase {
             XCTAssertTrue(ConfigCategory.advanced.matches(key, runner: policy), key)
             XCTAssertFalse(ConfigCategory.advanced.matches(key, runner: .fex), key)
         }
+    }
+
+    func testSettingsCheckTheWindowsBudgetOnlyForActiveLaunchOptions() {
+        let policy = "fex.launch-policy.v1", logging = "fex.streamline-log.v1"
+        let current = mode([darwin, policy, logging])
+        var settings = PrefixSettings()
+        settings.streamlineLog = true
+        settings.environment = (0..<61).map { EnvironmentVariable(name: "App\($0)", value: "ok") }
+        settings.environment += [.init(name: "app0", value: "override"), .init(name: "Sl_Log_Name", value: "ignored"),
+                                 .init(name: "FINEWINE_PRIVATE", value: "ignored")]
+        XCTAssertTrue(current.validationProblems(for: settings).isEmpty)
+        settings.environment.append(.init(name: "App61", value: "extra"))
+        XCTAssertEqual(current.validationProblems(for: settings).count, 1)
+        for runner in [mode([darwin, policy]), mode([darwin, logging]), .fex, .standard] {
+            XCTAssertTrue(runner.validationProblems(for: settings).isEmpty)
+        }
+        settings.streamlineLog = false
+        XCTAssertTrue(current.validationProblems(for: settings).isEmpty)
     }
 
     func testLaunchPolicyDoesNotLeakWineControlsOrEnableProbeEnvironments() {

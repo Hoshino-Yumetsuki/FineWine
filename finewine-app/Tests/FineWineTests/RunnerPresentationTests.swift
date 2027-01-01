@@ -38,6 +38,40 @@ final class RunnerPresentationTests: XCTestCase {
         return WineRuntime(manifest: manifest, root: folder, kind: .external)
     }
 
+    func testFEXSelectionNeedsNoSecondPickerAndIgnoresAPreviousRunnerTarget() throws {
+        let local = try runtime(features: ["fex.darwin.v1"])
+        XCTAssertFalse(local.requiresTargetPicker)
+        XCTAssertEqual(local.creationTarget(selected: nil), RuntimeStore.fexTarget)
+        XCTAssertEqual(local.creationTarget(selected: "old-runner"), RuntimeStore.fexTarget)
+    }
+
+    func testProgramActionsAndSettingsUseOneValidatedHello() throws {
+        let features = ["fex.darwin.v1", "fex.launch-policy.v1", "fex.msi.v1"]
+        var fex = try runtime(features: features)
+        let hello = try XCTUnwrap(fex.fexHello)
+        XCTAssertTrue(hello.has("fex.msi.v1"))
+        XCTAssertEqual(RunnerSettings(fexHello: hello), .fexSettings([.launchPolicy]))
+        XCTAssertEqual(fex.runnerSettings, RunnerSettings(fexHello: hello))
+
+        // A once-valid answer must not stand in for a now unusable manifest.
+        fex.manifest.root = nil
+        XCTAssertNil(fex.fexHello)
+        XCTAssertEqual(fex.runnerSettings, .unconfirmedFEX)
+    }
+
+    func testOtherRuntimeNeverRunsFEXPresentationQuery() throws {
+        var other = try runtime(features: ["fex.darwin.v1"])
+        other.manifest.id = "other-runner"
+        let runner = try XCTUnwrap(other.runnerExecutable)
+        let marker = other.root.appendingPathComponent("queried")
+        try "#!/bin/sh\n/usr/bin/touch \"${0%/*}/queried\"\nexit 1\n".write(to: runner, atomically: false, encoding: .utf8)
+        XCTAssertNotNil(other.runnerExecutable)
+        XCTAssertNil(other.fexHello)
+        XCTAssertEqual(other.runnerSettings, .standard)
+        XCTAssertEqual(RunnerPresentation().settings(for: other, selectedID: RuntimeStore.fexRunnerID), .unconfirmedFEX)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
+    }
+
     func testFEXRequiresAnExplicitFeatureOnTheDarwinRunner() throws {
         var fex = try runtime(features: ["play.v1", "fex.darwin.v1", "fex.display.v1"])
         XCTAssertTrue(fex.isFEXDarwinRunner)
@@ -298,10 +332,9 @@ final class RunnerPresentationTests: XCTestCase {
                         "config.single_blocks_title", "runner.fex.fast_x87_desc"] {
                 XCTAssertTrue(ConfigCategory.performance.matches(tr(key), runner: runner), key)
             }
-            for key in ["runner.fex.target_label", "runner.fex.programs_button"] {
-                XCTAssertTrue(ConfigCategory.general.matches(tr(key), runner: runner), key)
-                XCTAssertFalse(ConfigCategory.general.matches(tr(key)), key)
-            }
+            XCTAssertTrue(ConfigCategory.general.matches(tr("config.runtime_label"), runner: runner))
+            XCTAssertFalse(ConfigCategory.general.matches(tr("runner.target_label"), runner: runner))
+            XCTAssertFalse(ConfigCategory.general.matches(tr("detail.add_program"), runner: runner))
             XCTAssertTrue(ConfigCategory.diagnostics.matches("WINEDEBUG", runner: runner))
             XCTAssertTrue(ConfigCategory.diagnostics.matches(tr("config.debug_logging_title"), runner: runner))
             XCTAssertFalse(ConfigCategory.diagnostics.matches(tr("config.streamline_log_title"), runner: runner))

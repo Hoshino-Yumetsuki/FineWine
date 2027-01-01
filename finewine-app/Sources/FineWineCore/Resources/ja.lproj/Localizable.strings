@@ -237,6 +237,7 @@
 "config.runtime_label" = "Wine ランタイム";
 "config.graphics_card" = "グラフィックス";
 "config.direct3d_label" = "Direct3D";
+"config.fex_mesa_desc" = "WineD3D は CPU でソフトウェアレンダリングを行います。DirectX 12 を使用するには DXMT を選択してください。";
 "config.retina_title" = "高解像度モード (Retina)";
 "config.retina_desc" = "Mac アプリと同様に、ディスプレイの実ピクセル解像度で鮮明に描画します。全解像度で動作が重い場合はオフにしてください。";
 "config.metalfx_upscale_title" = "低い解像度を MetalFX で鮮明にする（自動）";
@@ -280,10 +281,12 @@
 "config.rounded_windows_desc" = "独自のタイトルバーを描画するゲームやランチャーのウィンドウに Mac 風の丸角を適用します。全画面や特殊形状のウィンドウには影響しません。";
 "config.restore_gamma_title" = "アプリ切り替え後にゲームの明るさを戻す";
 "config.restore_gamma_desc" = "独自のガンマや明るさを設定するゲームに Cmd-Tab で戻ったとき、その設定を元に戻します。画面が白っぽくなったり暗くなりすぎたりしません。既定ではオンです。";
+"config.fex_gamma_desc" = "ゲームに戻ると、そのゲームだけに明るさの設定を再適用します。Mac のディスプレイの明るさは変わりません。";
 "config.game_mode_title" = "ゲームモード (Game Mode)";
 "config.game_mode_desc" = "Direct3D、Vulkan、OpenGL を使用するプログラムをゲームとして起動し、全画面時に macOS のゲームモードを有効にします。";
 "config.start_wine_ahead_title" = "Wine を前もって起動";
 "config.start_wine_ahead_desc" = "このプレフィックスを選択すると Wine が起動し（外部ドライブを除く）、最後のプログラムを閉じてから 2 分間待機します。これにより Wine 自体の起動が約 2.5 秒速くなります（空のプログラムで測定）。待機中は約 120 MB のメモリを使います。Steam が作成したプレフィックスでは使われません。";
+"config.fex_warm_desc" = "このプレフィックスを選択した時点で Wine を初期化します。プログラムがバックグラウンドで動作し続けることはありません。";
 "config.hoyoverse_steam_title" = "HoYoverse ゲームを Steam 偽装で起動";
 "config.hoyoverse_steam_desc" = "原神、ゼンレスゾーンゼロ、崩壊3rd、HoYoPlay ランチャーを Steam スタンドイン経由で起動します（Linux と同様）。アカウントのリスクはご自身で判断してください。";
 "config.star_rail_title" = "「崩壊：スターレイル」の起動回避策";
@@ -346,6 +349,7 @@
 "config.env_card" = "環境変数";
 "config.env_footnote" = "このプレフィックス内の全プログラムに設定されます。";
 "winetricks.detail" = "Winetricks でこのプレフィックスに DLL やフォントをインストールしたり、Wine の設定を変更したりします。";
+"winetricks.fex_detail" = "この x64 プレフィックスに Winetricks のフォントスムージング設定をオフラインで適用します。DLL やフォントはダウンロードできません。";
 "winetricks.loading" = "Winetricks の一覧を読み込み中…";
 "winetricks.fonts" = "フォント";
 "winetricks.general" = "一般";
@@ -379,7 +383,7 @@
 "command.reserved" = "FineWine は選択したプレフィックスに合わせて %@ を設定します。アプリごとには変更できません。";
 "config.debug_card" = "デバッグ";
 "config.debug_footnote" = "Wine デバッグチャンネル (WINEDEBUG)。「-all」は完全非表示で最速、「err+all」はエラーを記録します。";
-"config.fex_debug_detail" = "FEX (WINEDEBUG)：空欄または -all でチャンネルを無効にします。ただし、デバッグログが有効な場合は既定の診断チャンネルを使用します。自分で指定したチャンネルが優先されます。";
+"config.fex_debug_detail" = "FEX (WINEDEBUG)：空欄または -all でチャンネルを無効にします。デバッグログを有効にすると、指定したチャンネルが優先され、未指定の場合は既定のチャンネルを使用します。動作中の各レイヤーのイベントをサイズ制限付きのログに個別に記録します。元のメッセージは起動ログに残ります。";
 "config.fex_debug_invalid" = "Wine のデバッグチャンネルが無効です。+seh,+tid のようにカンマで区切り、1024 バイト以内で入力してください。";
 "config.streamline_log_title" = "DLSS レイヤー（NVIDIA Streamline）のログを記録";
 "config.streamline_log_desc" = "ゲームは NVIDIA の Streamline を通じて DLSS とフレーム生成を利用します。Streamline は、行ったすべての確認と失敗した項目を記録できます。オンにすると、Streamline を使うゲームがこのプレフィックスの C: ドライブ直下に「%@」を書き出します。ゲームが DLSS を表示しない原因を調べるためのもので、通常はオフのままにしてください。";
@@ -738,6 +742,9 @@
 "bottle.import_btn" = "CrossOver ボトルを読み込む…";
 "bottle.sheet_title" = "CrossOver ボトルを読み込む";
 "bottle.sheet_desc" = "FineWine はボトルのコピーから、プログラム、ファイル、レジストリを含むプレフィックスを作成します。CrossOver 側のボトルは変更されません。先にボトルのプログラムを終了してください。32 ビットのプログラムは FineWine では動作しません。";
+"bottle.fex_desc" = "64 ビットのボトル内のプログラムを終了してから、その中の x64 EXE を選択してください。この Mac に新しいプレフィックスを作成し、プログラムのフォルダと Windows のバージョン設定だけをコピーします。レジストリとユーザフォルダは読み込みません。プログラムによっては再インストールが必要です。";
+"bottle.fex_invalid" = "ボトルの C: ドライブにあるプログラム専用のフォルダから x64 EXE を選択してください。システムフォルダ、ユーザフォルダ、リンク、共有ファイルは読み込めません。";
+"bottle.fex_folder" = "コピーするフォルダ";
 "bottle.card_title" = "ボトル";
 "bottle.none_found" = "CrossOver のフォルダにボトルが見つかりませんでした。";
 "bottle.choose_other" = "ほかのフォルダを選択…";
@@ -1138,6 +1145,12 @@
 "runtime_regen.subtitle" = "Wine ランタイムをビルド、パッケージ化、またはコピーして、任意のディスクに配置します";
 "runtime_regen.action_btn" = "Wine ランタイムを再生成…";
 "runtime_regen.row_button" = "再生成";
+"runtime.fex_install" = "FEX x64 をインストール";
+"runtime.fex_repair" = "FEX x64 ランタイムを再生成";
+"runtime.fex_install_detail" = "この Mac に FEX ランタイムのローカルコピーをインストールします。このアプリ内の検証済みのコピーと完全に一致する必要があります。すべての FEX x64 プレフィックスでインストールしたコピーを使用します。";
+"runtime.fex_repair_detail" = "このアプリ内の検証済みのコピーから管理対象のランタイムを再生成します。ランタイムだけを置き換えます。プレフィックスやその中のファイルは変更しません。";
+"runtime.fex_unverified" = "FEX パッケージがこのアプリ内の署名済みのコピーと一致しないか、管理対象のランタイムを安全に置き換えられません。";
+"runtime.fex_in_use" = "すべての FEX x64 プレフィックスを停止し、ファイル操作が完了するまでお待ちください。";
 "runtime_regen.repo_card" = "ソースリポジトリ";
 "runtime_regen.has_packaged" = "ランタイムはパッケージ化済み";
 "runtime_regen.has_built" = "Wine はコンパイル済み";
@@ -1406,6 +1419,8 @@
 "config.hang_card" = "応答しないプログラム";
 "config.hang_desc" = "ゲームやプログラムが応答しなくなったら、強制終了する前にハングスナップショットを撮ってください。FineWine は各スレッドを一瞬ずつ 20 回停止して、実行中のコードと呼び出し元を調べ、短い macOS サンプルを添えます。プログラムは動き続けます。";
 "config.hang_footnote" = "このプレフィックスのログに保存され、Finder に表示されます。「ログを収集」には最新の 2 つが含まれます。スナップショットにはプログラムのファイルとコードのアドレスだけが含まれ、書類の内容は含まれません。";
+"config.fex_hang_desc" = "このプレフィックスで実行中の FEX エンジンを短時間サンプリングします。エンジンの動作と macOS のコールスタックを記録します。Windows のコールスタックは含まれません。プログラムは実行を続けます。";
+"config.fex_hang_footnote" = "スナップショットはこのプレフィックスのログに保存されます。「ログを収集」には最新の 2 つが含まれます。共有する前に内容を確認してください。";
 "config.hang_capture" = "ハングスナップショットを撮る";
 "config.hang_show" = "スナップショットを表示";
 "config.hang_not_running" = "このプレフィックスでは何も実行されていません。応答しないプログラムが開いているうちに撮ってください。";
@@ -1544,11 +1559,9 @@
 "runner.err_usage" = "%1$@ が FineWine からの要求を受け付けませんでした：%2$@";
 "runner.err_vm" = "仮想マシン「%1$@」で実行できませんでした：%2$@";
 "runner.err_wine_only" = "「%1$@」は Wine ではなく %2$@ で実行するため、この Wine 操作は適用されません。";
-"runner.fex.target_label" = "実行環境";
 "runner.fex.target_help" = "FEX はこの Mac 上で、このプレフィックスの x64 アプリを実行します。ファイルと設定はプレフィックスごとに保存されます。";
 "runner.fex.target_loading" = "FEX の実行環境を読み込み中…";
 "runner.fex.targets_err" = "FEX の実行環境を読み込めませんでした";
-"runner.fex.programs_button" = "FEX アプリを追加…";
 "runner.fex.programs_loading" = "FEX アプリの一覧を読み込み中…";
 "runner.fex.programs_err" = "FEX アプリの一覧を取得できませんでした";
 "runner.fex.report_title" = "FEX セッションレポート";

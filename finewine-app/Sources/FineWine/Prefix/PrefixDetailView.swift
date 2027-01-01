@@ -132,12 +132,12 @@ struct PrefixTagLine: View {
         let busy = model.busy[prefix.id] != nil
         let fex = prefix.isFEXMetadataPrefix
         return FlowLayout(spacing: 6) {
-            // The metadata folder is neither the location nor the size of FEX's C: drive.
-            if !fex {
+            // This is the listing location. Show the verified C: separately for a runner.
+            if !fex || FEXProgramDraft.supports(prefix.metadata) {
                 PillMenu(text: model.placeName(prefix.place), symbol: model.placeSymbol(prefix.place)) {
                     Button(l10n.tr("app.show_in_finder")) { NSWorkspace.shared.activateFileViewerSelecting([prefix.directory]) }
                     Menu(l10n.tr("move.menu")) { MoveDestinations(prefix: prefix) }
-                        .disabled(busy || model.isRunning(prefix))
+                        .disabled(!model.canMove(prefix))
                     Button(l10n.tr("context.duplicate")) { Task { await model.duplicate(prefix) } }
                         .disabled(busy)
                 }
@@ -418,10 +418,10 @@ private struct ProgramEditor: View {
     @State private var importingIcon = false
     @State private var browsing = false
     @State private var saveError: String?
-    private var receipt = FEXCommandReceipt()
-    private var hello: RunnerHello? { receipt.hello(for: model.runtime(for: prefix)) }
+    private var presentation = RunnerPresentation()
+    private var hello: RunnerHello? { presentation.hello(for: model.runtime(for: prefix)) }
     private var runner: RunnerSettings {
-        isFEXPrefix ? RunnerSettings(fexHello: hello) : .standard
+        presentation.settings(for: model.runtime(for: prefix), selectedID: prefix.metadata.runtimeID)
     }
     /// Whether "OpenGL through Direct3D 9" is offered for the executable, worked out from it.
     @State private var glDirectOffer: GLDirect.Offer?
@@ -627,7 +627,7 @@ private struct ProgramEditor: View {
         .background { Backdrop() }
         .onChange(of: program) { saveError = nil }
         .onChange(of: arguments) { saveError = nil }
-        .task(id: prefix.metadata.runtimeID) { if isFEXPrefix { await receipt.observe(in: model) } }
+        .task(id: prefix.metadata.runtimeID) { await presentation.observe(prefix.metadata.runtimeID, in: model) }
         .task(id: program.windowsPath) {
             guard runner.showsWineSettings else { return }
             let windowsPath = program.windowsPath, prefix = prefix
@@ -1028,17 +1028,16 @@ private struct DetailsTab: View {
         }
         Card(title: l10n.tr("details.about_card"), symbol: "info.circle") {
             info(l10n.tr("details.created"), prefix.metadata.createdAt.formatted(date: .abbreviated, time: .shortened))
-            if prefix.isFEXMetadataPrefix {
-                Button(l10n.tr("context.show_drive_c")) { model.showDriveC(prefix) }
-                    .fwButton().disabled(!model.canShowDriveC(prefix))
-            } else {
-                info(l10n.tr("drive.stored_on_label"), model.placeName(prefix.place))
-                info(l10n.tr("details.location"), prefix.directory.path)
-                HStack {
-                    Button(l10n.tr("app.show_in_finder")) { NSWorkspace.shared.activateFileViewerSelecting([prefix.directory]) }
-                        .fwButton()
-                    MoveMenu(prefix: prefix)
+            info(l10n.tr("drive.stored_on_label"), model.placeName(prefix.place))
+            info(l10n.tr("details.location"), prefix.directory.path)
+            HStack {
+                Button(l10n.tr("app.show_in_finder")) { NSWorkspace.shared.activateFileViewerSelecting([prefix.directory]) }
+                    .fwButton()
+                if prefix.isFEXMetadataPrefix {
+                    Button(l10n.tr("context.show_drive_c")) { model.showDriveC(prefix) }
+                        .fwButton().disabled(!model.canShowDriveC(prefix))
                 }
+                MoveMenu(prefix: prefix)
             }
         }
         Card(title: l10n.tr(prefix.isFEXMetadataPrefix ? "details.duplicate_label" : "details.duplicate_delete_card"),
