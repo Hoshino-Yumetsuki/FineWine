@@ -57,7 +57,7 @@ class WineSources(unittest.TestCase):
         groups = {p.name[:4] for p in chosen if p.parent == MODULE['RUNTIME']}
         self.assertTrue({'0029', '0062', '0063', '0078', '0161', '0185', '0191', '0218', '0223', '0256'} <= groups)
         self.assertFalse({'0001', '0014', '0099', '0150', '0155'} & groups)
-        self.assertEqual(MODULE['FILES']['0058'], 'dlls/ntdll/heap.c')
+        self.assertEqual(MODULE['FILES']['0058'], MODULE['HEAP']['FILES']['0058'])
         self.assertEqual(MODULE['FILES']['0184'], 'dlls/win32u/window.c')
         self.assertEqual(MODULE['FILES']['0192'], ('dlls/win32u/window.c', 'include/wine/gdi_driver.h'))
         self.assertEqual(MODULE['BRIDGE']['DRIVERS'], ('dlls/wineobelisk.drv', 'dlls/wineobeliskaudio.drv', 'dlls/nptunix'))
@@ -98,6 +98,8 @@ class WineSources(unittest.TestCase):
             # Inspect the resulting sources, not just the file list. Excluded
             # loader policy must not leak in through the LFH prerequisite.
             self.assertNotIn('hide_wine_exports', (src / 'dlls/ntdll/loader.c').read_text())
+            self.assertIn('finewine_heap_init();', (src / 'dlls/ntdll/loader.c').read_text())
+            self.assertIn('cpu_count_limit = finewine_cpu_limit();', (src / 'dlls/ntdll/unix/system.c').read_text())
             self.assertIn('struct heap_lfh', (src / 'dlls/ntdll/heap.c').read_text())
             self.assertIn('KeTryToAcquireGuardedMutex', (src / 'dlls/ntoskrnl.exe/sync.c').read_text())
             process = (src / 'dlls/kernelbase/process.c').read_text()

@@ -1,0 +1,32 @@
+ntdll: honor the requested build alongside the Wine version preset
+
+Selecting a Wine version bypasses the HKLM build-number path. Keep the
+explicit build local to that preset, including the AppDefaults precedence,
+and let version_init initialize the PEB and RtlGetVersion consistently.
+
+Test: tests/runtime/fex-x64-settings.py
+
+Generated-by: LLM
+
+diff --git a/dlls/ntdll/version.c b/dlls/ntdll/version.c
+--- a/dlls/ntdll/version.c
++++ b/dlls/ntdll/version.c
+@@ -458,5 +458,18 @@
+         if (wcscmp( version_names[i].name, name )) continue;
+         current_version = &VersionData[version_names[i].ver];
+         TRACE( "got win version %s\n", debugstr_w(version_names[i].name) );
++
++        /* The Wine preset otherwise bypasses CurrentBuildNumber. Use an
++         * explicit build in the same scope as the preset, never the machine
++         * default for a different version or a different AppDefaults key. */
++        RtlInitUnicodeString( &valueW, L"VersionBuild" );
++        if (!NtQueryValueKey( hkey, &valueW, KeyValuePartialInformation, tmp, sizeof(tmp), &count ) &&
++            info->Type == REG_DWORD && info->DataLength == sizeof(DWORD))
++        {
++            static RTL_OSVERSIONINFOEXW selected;
++            selected = *current_version;
++            memcpy( &selected.dwBuildNumber, info->Data, sizeof(selected.dwBuildNumber) );
++            current_version = &selected;
++        }
+         return TRUE;
+     }

@@ -1,0 +1,98 @@
+wsd: respect per-side Option keys and sample captured motion without coalescing
+
+Gate both physical and focus-restored Alt transitions, not the original
+modifiers used to detect editing or paste gestures. Do not synthesize text.
+Keep relative motion, acceleration, warp compensation and ownership as-is.
+Avoid coalescing only during an existing successful capture, and put back
+AppKit's previous setting whenever that capture is relinquished.
+
+Test: tests/runtime/fex-x64-input.py and tests/winemac/run-fex-cursor.sh
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -779,9 +779,27 @@
+   return empty;
+ }
+
++static BOOL g_left_option_alt = YES, g_right_option_alt = YES;
++
++static BOOL guest_modifier(uint16_t code) {
++  if (code == kVK_Option) return g_left_option_alt;
++  if (code == kVK_RightOption) return g_right_option_alt;
++  return YES;
++}
++
++/* Main thread only. No tap, global monitor or additional pointer capture. */
++static void sample_relative_motion(BOOL captured) {
++  static BOOL active, previous;
++  if (active == captured) return;
++  if (captured) previous = [NSEvent isMouseCoalescingEnabled];
++  if (previous) [NSEvent setMouseCoalescingEnabled:!captured];
++  active = captured;
++}
++
+ /* Only the applied state is shared. A queued request belongs to a specific
+  * WsdWindow, not to a numeric slot that another connection can also use. */
+ static WsdWindow *g_cursor_owner;
++static void (*g_relative_sampling)(BOOL captured);
+ static NSCursor *g_applied_cursor;
+ static BOOL g_relative_global, g_cursor_resigning;
+ static unsigned g_cursor_menu_depth;
+@@ -813,10 +831,14 @@
+ }
+
+ static CGError cursor_capture(BOOL take) {
+-  if (take == g_relative_global) return kCGErrorSuccess;
+-  CGError error = CGAssociateMouseAndMouseCursorPosition(!take);
+-  if (error == kCGErrorSuccess) g_relative_global = take;
+-  else LOG("mouse association %d failed (%d)", !take, error);
++  CGError error = kCGErrorSuccess;
++  if (take != g_relative_global) {
++    error = CGAssociateMouseAndMouseCursorPosition(!take);
++    if (error == kCGErrorSuccess) g_relative_global = take;
++    else LOG("mouse association %d failed (%d)", !take, error);
++  }
++  /* Restore sampling even if reassociating the system cursor needs a retry. */
++  if (g_relative_sampling) g_relative_sampling(take && g_relative_global);
+   return error;
+ }
+
+@@ -996,8 +1018,12 @@
+           (e.keyCode == kVK_Control ? NX_DEVICELCTLKEYMASK : NX_DEVICERCTLKEYMASK) : NSEventModifierFlagControl;
+     break;
+   case kVK_Option: case kVK_RightOption:
+-    bit = (mods & (NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK)) ?
+-          (e.keyCode == kVK_Option ? NX_DEVICELALTKEYMASK : NX_DEVICERALTKEYMASK) : NSEventModifierFlagOption;
++    if (!guest_modifier(e.keyCode)) return;
++    if (mods & (NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK))
++      bit = e.keyCode == kVK_Option ? NX_DEVICELALTKEYMASK : NX_DEVICERALTKEYMASK;
++    else
++      /* A generic-only source can release one side with the other still pressed. */
++      bit = [self.ww.heldKeys containsIndex:e.keyCode] ? 0 : NSEventModifierFlagOption;
+     break;
+   case kVK_Command: case kVK_RightCommand:
+     /* Some sources give only the generic bit; the event identifies the changed side. */
+@@ -1254,7 +1280,7 @@
+   static const uint16_t modifiers[] = {kVK_Shift, kVK_RightShift, kVK_Control, kVK_RightControl, kVK_Option,
+                                        kVK_RightOption};
+   for (size_t i = 0; i < sizeof(modifiers) / sizeof(modifiers[0]); i++)
+-    if (CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, modifiers[i]) &&
++    if (guest_modifier(modifiers[i]) && CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, modifiers[i]) &&
+         ![self.heldKeys containsIndex:modifiers[i]])
+       [self sendKey:modifiers[i] down:YES];
+ }
+@@ -3360,6 +3386,11 @@
+     setvbuf(stderr, NULL, _IOLBF, 0);
+     if (render_percent) g_render_percent = parse_render_percent(render_percent);
+     g_probe_enabled = getenv("WSD_LATENCY_PROBE") != NULL;
++    const char *raw = getenv("FINEWINE_RAW_MOUSE");
++    const char *left = getenv("FINEWINE_LEFT_OPTION_IS_ALT"), *right = getenv("FINEWINE_RIGHT_OPTION_IS_ALT");
++    g_left_option_alt = !left || strcmp(left, "0");
++    g_right_option_alt = !right || strcmp(right, "0");
++    if (raw && !strcmp(raw, "1")) g_relative_sampling = sample_relative_motion;
+
+     g_fullscreen_mode = FWMacFullScreenModeForName(getenv("FINEWINE_FULLSCREEN"));
+     g_metal_hud = getenv("FINEWINE_METAL_HUD") && atoi(getenv("FINEWINE_METAL_HUD")) != 0;

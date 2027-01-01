@@ -1,0 +1,76 @@
+wineobeliskaudio: match longer default output blocks for shared playback
+
+The plan reports the default Mac output block as a duration, never a device
+identifier or a frame count at the wrong rate. Translate it to integral stream
+frames before sizing the buffer and opening the WSD ring. Use the same clock
+for refills and latency. Keep capture, exclusive, non-default explicit engine
+periods and GetDevicePeriod unchanged. No hardware writes or hotplug claims.
+
+Test: tests/runtime/fex-x64-input.py and tests/runtime/audio-period.c
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobeliskaudio.drv/obeliskaudio.c b/dlls/wineobeliskaudio.drv/obeliskaudio.c
+--- a/dlls/wineobeliskaudio.drv/obeliskaudio.c
++++ b/dlls/wineobeliskaudio.drv/obeliskaudio.c
+@@ -130,6 +130,36 @@
+     return ret;
+ }
+
++/* Only a default shared render stream may grow. Match the launch snapshot
++ * without interpreting the device's frames as frames at the client's rate. */
++static void match_render_period(struct obelisk_stream *stream)
++{
++    const char *p;
++    unsigned int ticks = 0, rate, frames;
++
++    if (stream->flow != eRender || stream->share != AUDCLNT_SHAREMODE_SHARED || stream->period != def_period)
++        return;
++    p = getenv("FINEWINE_FEX_RENDER_PERIOD_100NS");
++    if (!p || *p == '0') return;
++    for (; *p; ++p)
++    {
++        if (*p < '0' || *p > '9') return;
++        ticks = ticks * 10 + (*p - '0');
++        if (ticks > 1000000) return; /* same 100 ms bound as the plan */
++    }
++    if (ticks <= def_period) return;
++
++    rate = stream->fmt->nSamplesPerSec;
++    frames = muldiv(ticks, rate, 10000000);
++    /* Don't turn 512 frames at 44.1 kHz into 513 when rounding to 100 ns. */
++    if (muldiv(frames, 10000000, rate) < (int)ticks) ++frames;
++    if (frames <= stream->period_frames) return;
++    stream->period_frames = frames;
++    stream->period = muldiv(frames, 10000000, rate);
++    if (stream->bufsize_frames < 3 * frames) stream->bufsize_frames = 3 * frames;
++    TRACE("shared render period %u frames at %u Hz, buffer %u frames\n", frames, rate, stream->bufsize_frames);
++}
++
+ static const char *socket_path(void)
+ {
+     const char *path = getenv("WINE_OBELISK_SOCKET");
+@@ -539,6 +569,7 @@
+     }
+
+     stream->flow = params->flow;
++    stream->share = params->share;
+     pthread_mutex_init(&stream->lock, NULL);
+
+     fmtex = clone_format(params->fmt);
+@@ -554,6 +585,7 @@
+     stream->bufsize_frames = muldiv(params->duration, params->fmt->nSamplesPerSec, 10000000);
+     if(params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
+         stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
++    match_render_period(stream);
+     size = stream->bufsize_frames * params->fmt->nBlockAlign;
+     if(NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, zero_bits,
+                                &size, MEM_COMMIT, PAGE_READWRITE)){
+@@ -561,7 +593,6 @@
+         goto exit;
+     }
+
+-    stream->share = params->share;
+     stream->flags = params->flags;
+
+     if(FAILED(params->result = open_ring(stream)))

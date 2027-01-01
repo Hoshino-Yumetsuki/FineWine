@@ -30,7 +30,8 @@ PATCHES = ('wine/0001-child-surfaces.patch', 'wine/0002-work-area.patch',
            'wine/0007-neptune-wsi-pacing.patch', 'wine/0009-gdi-surface-damage.patch',
            'wine/0013-neptune-wsi-return.patch', 'wine/0014-child-refresh.patch',
            'wine/0015-window-cursor-ownership.patch', 'wine/0016-native-menus.patch',
-           'wine/0017-native-progress.patch', 'wine/0018-child-presenter.patch')
+           'wine/0017-native-progress.patch', 'wine/0018-child-presenter.patch',
+           'wine/0019-render-period.patch')
 DRIVER_HEADERS = ('finewine-surface.h', 'finewine-menu.h', 'obelisk-menu.h', 'finewine-progress.h')
 
 

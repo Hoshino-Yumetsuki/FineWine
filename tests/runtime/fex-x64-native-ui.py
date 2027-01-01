@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 
 
 HERE = Path(__file__).resolve().parent
@@ -117,7 +118,7 @@ def run(smoke, home, *, fonts=False, previous=None):
             # Their values must not turn off the FEX host's native UI.
             meta['settings'] = dict(nativeMacUIVersion=1, macProgressPanels=False, macSystemFont=False,
                                     macMenus=False, macMenuBar=False, environment=[
-                                        {'name': 'FINEWINE_MAC_DROPDOWNS', 'value': '0'}])
+                                        {'id': str(uuid.uuid4()), 'name': 'FINEWINE_MAC_DROPDOWNS', 'value': '0'}])
             config.write_text(json.dumps(meta), encoding='utf-8')
         prefix = home / 'Library/Application Support/FineWine-FEX-Darwin' / meta['id'] / 'home/prefix'
         if prefix.exists():
