@@ -70,11 +70,17 @@ static int check_icons(void)
 /* Drive the real APP_ICON decoder and focus policy, with only the application
  * and the window's visibility/key getters replaced. No socket or window server. */
 @interface IdentityApp : NSObject
-@property(strong) NSImage *applicationIconImage;
+@property(nonatomic, strong) NSImage *applicationIconImage;
+@property(nonatomic, readonly) NSUInteger iconWrites;
 @property(strong) NSWindow *keyWindow;
 @property(strong) NSMenu *mainMenu, *windowsMenu;
 @end
 @implementation IdentityApp
+- (void)setApplicationIconImage:(NSImage *)image
+{
+    _applicationIconImage = image;
+    ++_iconWrites;
+}
 @end
 @interface IdentityWindow : NSObject
 @property(getter=isVisible) BOOL visible;
@@ -130,7 +136,7 @@ static int check_wsd(void)
     CHECK(first.representations.count == 7);
     CHECK(red((NSBitmapImageRep *)first.representations.firstObject, 512, 512));
     [client updateAppIcon];
-    CHECK(testApp.applicationIconImage == first);
+    CHECK(testApp.applicationIconImage == first && testApp.iconWrites == 1);
     testApp.keyWindow = (NSWindow *)[IdentityWindow new];
     CHECK(!send_icon(client, 0xff0000ff));
     CHECK(testApp.applicationIconImage == first); /* another client has focus */
@@ -141,6 +147,29 @@ static int check_wsd(void)
     CHECK(next.pixelsWide == 1024 && [next colorAtX:512 y:512].blueComponent > 0.9);
     CHECK(!send_icon(client, 0xffff0000)); /* late update on the key window */
     CHECK(red((NSBitmapImageRep *)testApp.applicationIconImage.representations.firstObject, 512, 512));
+
+    /* The Dock follows clients, not individual windows. Restoring an older
+     * client's cached icon must still write it after a switch. */
+    NSImage *latest = testApp.applicationIconImage;
+    NSUInteger writes = testApp.iconWrites;
+    [client updateAppIcon];
+    CHECK(testApp.iconWrites == writes);
+    WsdClient *other = [WsdClient new];
+    other.programIcon = first;
+    WsdWindow *second = [WsdWindow new];
+    IdentityWindow *otherNative = [IdentityWindow new];
+    second.window = (NSWindow *)otherNative;
+    other.windows = [@{@1: second} mutableCopy];
+    native.keyWindow = NO;
+    otherNative.keyWindow = YES;
+    testApp.keyWindow = second.window;
+    [other updateAppIcon];
+    CHECK(testApp.applicationIconImage == first && testApp.iconWrites == writes + 1);
+    otherNative.keyWindow = NO;
+    native.keyWindow = YES;
+    testApp.keyWindow = window.window;
+    [client updateAppIcon];
+    CHECK(testApp.applicationIconImage == latest && testApp.iconWrites == writes + 2);
     return 0;
 }
 #endif
