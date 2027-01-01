@@ -1539,6 +1539,16 @@
 "runner.fex.programs_button" = "FEX 프로그램 추가…";
 "runner.fex.programs_loading" = "FEX 프로그램 목록을 불러오는 중…";
 "runner.fex.programs_err" = "FEX 프로그램 목록을 불러올 수 없습니다";
+"runner.fex.report_title" = "FEX 세션 보고서";
+"runner.fex.report_scope" = "현재 실행을 최대 1분간 기록합니다. 미리보기에는 이 Mac의 하드웨어 정보와 확인된 실행 시간이 표시됩니다. FPS, 렌더러, Direct3D 버전은 측정할 수 없습니다. 자동으로 전송되는 데이터는 없습니다.";
+"runner.fex.report_start" = "기록 시작";
+"runner.fex.report_unverified" = "세션을 확인하지 못했습니다. 다시 기록하세요.";
+"runner.fex.report_sent" = "보고서를 보냈습니다.";
+"runner.fex.report_consent" = "게임 이름과 하드웨어 정보를 포함한 미리보기 데이터를 FineWine 호환성 서비스에 보내는 데 동의합니다.";
+"runner.fex.report_ended" = "세션이 일찍 종료되어 확인된 시간만 포함됩니다.";
+"runner.fex.report_game" = "공개 게임 이름(경로나 개인 정보 제외)";
+"runner.fex.report_failed" = "보고서를 보내지 못했습니다. 내용을 확인하고 다시 시도하세요.";
+"runner.fex.report_submit" = "보고서 보내기";
 "runner.fex.busy" = "프리픽스가 사용 중입니다. 프로그램이 종료된 후 다시 시도하세요.";
 "runner.fex.storage_limit" = "파일이 너무 많거나 측정 시간이 초과되었습니다. 불완전한 결과는 표시하지 않습니다.";
 "runner.fex.no_registry" = "지금은 Windows 레지스트리를 읽을 수 없습니다. 첫 실행이 완료되면 이 프리픽스를 종료하고 다시 시도하세요.";

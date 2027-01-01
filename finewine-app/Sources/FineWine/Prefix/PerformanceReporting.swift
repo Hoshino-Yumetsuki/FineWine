@@ -66,7 +66,7 @@ enum PerformanceReportStore {
     private static func key(_ id: UUID) -> String { prefix + id.uuidString }
 }
 
-enum PerformanceMachineInfo {
+struct PerformanceMachineInfo {
     static func sysctlString(_ name: String) -> String? {
         var size = 0
         guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 1 else { return nil }
@@ -76,17 +76,31 @@ enum PerformanceMachineInfo {
         return value.isEmpty ? nil : value
     }
 
+    private let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unavailable"
+    private let model = sysctlString("hw.model") ?? "unavailable"
+    private let cpu = sysctlString("machdep.cpu.brand_string") ?? "unavailable"
+    private let gpu = MTLCreateSystemDefaultDevice()?.name ?? "unavailable"
+    private let ramGB = Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024))
+
     static func report(game: String, settings: PrefixSettings, durationSeconds: Int, avgFps: Double?) -> PerformanceReport {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unavailable"
-        let backend = settings.graphicsBackend.displayName
-        return PerformanceReport(
+        Self().makeReport(game: game, durationSeconds: durationSeconds,
+                          backend: settings.graphicsBackend.displayName, avgFps: avgFps)
+    }
+
+    // The runner reports a launch, not its renderer, graphics API or guest presents.
+    func fexReport(game: String, durationSeconds: Int) -> PerformanceReport {
+        makeReport(game: game, durationSeconds: durationSeconds, backend: "unavailable", avgFps: nil)
+    }
+
+    private func makeReport(game: String, durationSeconds: Int, backend: String, avgFps: Double?) -> PerformanceReport {
+        PerformanceReport(
             schemaVersion: 1,
             fineWineVersion: version,
             game: game,
-            macModel: sysctlString("hw.model") ?? "unavailable",
-            cpu: sysctlString("machdep.cpu.brand_string") ?? "unavailable",
-            gpu: MTLCreateSystemDefaultDevice()?.name ?? "unavailable",
-            ramGB: Int(ProcessInfo.processInfo.physicalMemory / (1024 * 1024 * 1024)),
+            macModel: model,
+            cpu: cpu,
+            gpu: gpu,
+            ramGB: ramGB,
             avgFps: avgFps,
             graphicsDriver: backend.isEmpty ? "unavailable" : backend,
             // The prefix setting tells us the configured renderer, but not the API actually
@@ -326,6 +340,296 @@ enum PerformanceReporting {
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               object["status"] as? String == "approved" else {
             throw PerformanceReportingError.server("The performance registry returned an unexpected response.")
+        }
+    }
+}
+
+// MARK: - FEX x64 runner observations
+
+/// Do not retain a prefix's settings, program list or name in a report. The runner
+/// verifies its owner binding; also check that the selected folder still has our ID.
+struct FEXPerformanceTarget: Equatable, Sendable {
+    let id: UUID
+    let directory: URL
+    let runtime: WineRuntime
+    private let runnerTarget: String
+
+    init?(_ prefix: Prefix, runtime: WineRuntime?) {
+        guard FEXProgramDraft.supports(prefix.metadata), let target = prefix.metadata.runnerTarget,
+              prefix.directory.isFileURL, [nil, "", "localhost"].contains(prefix.directory.host),
+              !prefix.directory.path.utf8.contains(0), !prefix.directory.pathComponents.contains(".."),
+              let runtime, runtime.isRunner, runtime.id == RuntimeStore.fexRunnerID else { return nil }
+        id = prefix.id
+        directory = prefix.directory
+        runnerTarget = target
+        self.runtime = runtime
+    }
+
+    private struct Identity: Decodable {
+        let id: UUID
+        let runtimeID: String
+        let runnerTarget: String
+    }
+
+    private func matchesSavedPrefix() -> Bool {
+        // Match the two system aliases and metadata bound used by DarwinFEXHealth.
+        let path = directory.appendingPathComponent(PrefixStore.metadataName).path
+        let local = path.hasPrefix("/tmp/") || path.hasPrefix("/var/") ? "/private" + path : path
+        let fd = open(local, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY)
+        guard fd >= 0 else { return false }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+              info.st_uid == getuid(), info.st_mode & 0o022 == 0, info.st_size > 0, info.st_size <= 16 << 20,
+              let data = try? file.read(upToCount: Int(info.st_size) + 1), data.count == info.st_size,
+              let saved = try? JSONDecoder().decode(Identity.self, from: data) else { return false }
+        return saved.id == id && saved.runtimeID == RuntimeStore.fexRunnerID && saved.runnerTarget == runnerTarget
+    }
+
+    /// Empty is distinct from a failed query or an ambiguous/malformed session.
+    /// `running` is available even without a display, debug logging or live MetalFX.
+    func session() async throws -> UUID? {
+        try await Task.detached(priority: .utility) {
+            guard matchesSavedPrefix(), runtime.isUsable, runtime.runnerHello?.isDarwinFEX == true,
+                  let client = runtime.runnerClient else { throw Unverified() }
+            let running = try client.running(prefix: directory)
+            guard matchesSavedPrefix() else { throw Unverified() }
+            return try Self.session(in: running)
+        }.value
+    }
+
+    struct Unverified: Error {}
+
+    static func session(in running: [RunnerClient.RunningLaunch]) throws -> UUID? {
+        guard !running.isEmpty else { return nil }
+        guard running.count == 1, let id = UUID(uuidString: running[0].launch),
+              id.uuidString.lowercased() == running[0].launch, id.uuid.6 >> 4 == 4,
+              id.uuid.8 & 0xc0 == 0x80 else { throw Unverified() }
+        return id
+    }
+}
+
+/// A review belongs to one observed launch and lives only while its card is open.
+/// Never restore the Wine defaults entry, consult a previous result file, or use
+/// the launcher PID, a display capability or a log line as a guest measurement.
+@MainActor
+final class FEXPerformanceCapture: ObservableObject {
+    typealias Target = FEXPerformanceTarget
+    enum Phase: Equatable {
+        case idle, observing(Int), notRunning, unverified, review, sending, failed, sent
+    }
+
+    private struct Observation {
+        let target: Target
+        let session: UUID
+        let seconds: Int
+        let ended: Bool
+        let machine = PerformanceMachineInfo()
+    }
+
+    @Published private(set) var phase = Phase.idle
+    @Published var title = "" { didSet { consent = false } }
+    @Published var consent = false
+    private var observation: Observation?
+    private var task: Task<Void, Never>?
+    private let lookup: (Target) async throws -> UUID?
+    private let now: () -> SuspendingClock.Instant
+    private let pause: () async throws -> Void
+    private let send: (PerformanceReport, URL) async throws -> Void
+
+    init(lookup: @escaping (Target) async throws -> UUID? = { try await $0.session() },
+         now: @escaping () -> SuspendingClock.Instant = { .now },
+         pause: @escaping () async throws -> Void = { try await Task.sleep(for: .seconds(1)) },
+         send: @escaping (PerformanceReport, URL) async throws -> Void = PerformanceReporting.send) {
+        self.lookup = lookup
+        self.now = now
+        self.pause = pause
+        self.send = send
+    }
+
+    /// Only a deliberately entered public title can replace the anonymous preview.
+    /// No automatic fallback to a launch name, executable, path or prefix label.
+    static func publicTitle(_ input: String) -> String? {
+        let allowed = CharacterSet.alphanumerics.union(.nonBaseCharacters)
+            .union(CharacterSet(charactersIn: " -–—_+&'’()!"))
+        guard input.utf8.count <= 128 else { return nil }
+        let name = input.trimmingCharacters(in: .whitespaces)
+        guard name.rangeOfCharacter(from: .letters) != nil,
+              name.unicodeScalars.allSatisfy(allowed.contains), UUID(uuidString: name) == nil else { return nil }
+        return name
+    }
+
+    var report: PerformanceReport? {
+        observation.map { $0.machine.fexReport(game: Self.publicTitle(title) ?? "unavailable", durationSeconds: $0.seconds) }
+    }
+    var ended: Bool { observation?.ended == true }
+    var canSubmit: Bool {
+        (phase == .review || phase == .failed) && consent && Self.publicTitle(title) != nil && PerformanceReporting.endpoint != nil
+    }
+
+    func reset() {
+        task?.cancel()
+        task = nil
+        observation = nil
+        title = ""
+        phase = .idle
+    }
+
+    @discardableResult
+    func start(_ target: Target) -> Task<Void, Never>? {
+        guard task == nil else { return nil }
+        reset()
+        phase = .observing(0)
+        let work = Task { @MainActor in
+            defer { if !Task.isCancelled { task = nil } }
+            do {
+                try Task.checkCancellation()
+                let initial = try await lookup(target)
+                try Task.checkCancellation()
+                guard let initial else { phase = .notRunning; return }
+                let start = now()
+                var seconds = 0
+                while seconds < 60 {
+                    try await pause()
+                    try Task.checkCancellation()
+                    let current = try await lookup(target)
+                    try Task.checkCancellation()
+                    // A disappearing launch only bounds the observation. It proves
+                    // neither successful gameplay nor a particular guest exit code.
+                    guard let current else { break }
+                    guard current == initial else { throw Target.Unverified() }
+                    seconds = min(60, Int(start.duration(to: now()).components.seconds))
+                    phase = .observing(seconds)
+                }
+                guard seconds > 0 else { throw Target.Unverified() }
+                observation = Observation(target: target, session: initial, seconds: seconds, ended: seconds < 60)
+                phase = .review
+            } catch {
+                if !Task.isCancelled { phase = .unverified }
+            }
+        }
+        task = work
+        return work
+    }
+
+    @discardableResult
+    func submit(_ target: Target) -> Task<Void, Never>? {
+        guard task == nil, canSubmit, let snapshot = observation, snapshot.target == target,
+              let report, let endpoint = PerformanceReporting.endpoint else { return nil }
+        consent = false
+        phase = .sending
+        let work = Task { @MainActor in
+            defer { if !Task.isCancelled { task = nil } }
+            do {
+                // A finished launch remains reviewable, but never reassign its
+                // measurements or consent to a new session in the same prefix.
+                try Task.checkCancellation()
+                let current = try await lookup(target)
+                try Task.checkCancellation()
+                guard self.report == report, current == nil || (!snapshot.ended && current == snapshot.session)
+                else { throw Target.Unverified() }
+            } catch {
+                guard !Task.isCancelled else { return }
+                observation = nil
+                title = ""
+                phase = .unverified
+                return
+            }
+            do {
+                try await send(report, endpoint)
+                guard !Task.isCancelled else { return }
+                observation = nil
+                title = ""
+                phase = .sent
+            } catch {
+                if !Task.isCancelled { phase = .failed }
+            }
+        }
+        task = work
+        return work
+    }
+}
+
+struct FEXPerformanceReportingCard: View {
+    @EnvironmentObject private var model: AppModel
+    let prefix: Prefix
+
+    var body: some View {
+        // A picker draft is not a saved FEX prefix. Reject ambiguous IDs, too.
+        let matches = model.prefixes.filter { $0.id == prefix.id }
+        if FEXProgramDraft.supports(prefix.metadata), matches.count == 1, let saved = matches.first,
+           saved.directory == prefix.directory,
+           let target = FEXPerformanceTarget(saved, runtime: model.runtime(for: saved)) {
+            FEXPerformancePanel(target: target, launches: model.running[prefix.id] ?? [])
+                .id(prefix.id)
+        }
+    }
+}
+
+private struct FEXPerformancePanel: View {
+    let target: FEXPerformanceTarget
+    let launches: Set<Int32>
+    @ObservedObject private var l10n = LanguageManager.shared
+    @StateObject private var capture = FEXPerformanceCapture()
+
+    var body: some View {
+        Card(title: l10n.tr("runner.fex.report_title"), symbol: "chart.line.uptrend.xyaxis") {
+            Text(l10n.tr("runner.fex.report_scope"))
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            switch capture.phase {
+            case .observing(let seconds):
+                HStack {
+                    ProgressView(value: Double(seconds), total: 60)
+                    Text(Duration.seconds(seconds).formatted(.time(pattern: .minuteSecond(padMinuteToLength: 1))))
+                        .monospacedDigit()
+                    Button(l10n.tr("app.cancel"), role: .cancel, action: capture.reset)
+                }
+            case .review, .sending, .failed:
+                if let report = capture.report { preview(report) }
+            case .idle, .notRunning, .unverified, .sent:
+                if capture.phase == .notRunning {
+                    Text(l10n.tr("error.hang_snapshot_not_running"))
+                } else if capture.phase == .unverified {
+                    Label(l10n.tr("runner.fex.report_unverified"), systemImage: "exclamationmark.triangle")
+                } else if capture.phase == .sent {
+                    Label(l10n.tr("runner.fex.report_sent"), systemImage: "checkmark.circle")
+                }
+                Button(l10n.tr("runner.fex.report_start")) { capture.start(target) }.fwProminentButton()
+            }
+        }
+        .onDisappear { capture.reset() }
+        .onChange(of: target) { _, _ in capture.reset() }
+        .onChange(of: launches) { old, new in
+            // A local relaunch invalidates a preview, but a PID disappearing
+            // does not establish that the runner session ended.
+            if !new.isSubset(of: old), capture.report != nil { capture.reset() }
+        }
+    }
+
+    @ViewBuilder private func preview(_ report: PerformanceReport) -> some View {
+        let disclosure = l10n.tr("runner.fex.report_consent")
+        if capture.ended { Text(l10n.tr("runner.fex.report_ended")).foregroundStyle(.secondary) }
+        TextField(l10n.tr("runner.fex.report_game"), text: $capture.title)
+            .disabled(capture.phase == .sending)
+        Toggle(disclosure, isOn: $capture.consent)
+            .disabled(capture.phase == .sending || FEXPerformanceCapture.publicTitle(capture.title) == nil ||
+                      disclosure == "runner.fex.report_consent")
+        ScrollView {
+            Text(verbatim: report.json).font(.system(.callout, design: .monospaced))
+                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .environment(\.layoutDirection, .leftToRight)
+        .frame(height: 230).border(.quaternary)
+        if capture.phase == .failed {
+            Label(l10n.tr("runner.fex.report_failed"), systemImage: "exclamationmark.triangle")
+        }
+        HStack {
+            Button(l10n.tr("app.cancel"), role: .cancel, action: capture.reset)
+            Spacer()
+            if capture.phase == .sending { ProgressView().controlSize(.small) }
+            Button(l10n.tr("runner.fex.report_submit")) { capture.submit(target) }
+                .fwProminentButton().disabled(!capture.canSubmit)
         }
     }
 }

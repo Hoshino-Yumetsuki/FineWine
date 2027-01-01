@@ -596,6 +596,16 @@
 "runner.fex.programs_button" = "Add FEX Programs…";
 "runner.fex.programs_loading" = "Loading FEX programs…";
 "runner.fex.programs_err" = "Couldn’t list FEX programs";
+"runner.fex.report_title" = "FEX session report";
+"runner.fex.report_scope" = "Observe the current launch for up to a minute. The preview shows this Mac’s hardware and the observed duration. FPS, renderer and Direct3D version cannot be measured here. Nothing is sent automatically.";
+"runner.fex.report_start" = "Record session";
+"runner.fex.report_unverified" = "The launch could not be verified. Start a new recording.";
+"runner.fex.report_sent" = "Report sent.";
+"runner.fex.report_consent" = "I agree to send the previewed data, including the game title and hardware details, to the FineWine compatibility service.";
+"runner.fex.report_ended" = "The session ended early. Only the verified time is included.";
+"runner.fex.report_game" = "Public game title (no paths or personal details)";
+"runner.fex.report_failed" = "Could not send the report. Review it before trying again.";
+"runner.fex.report_submit" = "Send report";
 "runner.fex.busy" = "This prefix is in use. Try again after its programs close.";
 "runner.fex.storage_limit" = "There are too many files or the scan timed out. Partial results aren’t shown.";
 "runner.fex.no_registry" = "The Windows registry can’t be read yet. After the first run finishes, shut down this prefix and try again.";

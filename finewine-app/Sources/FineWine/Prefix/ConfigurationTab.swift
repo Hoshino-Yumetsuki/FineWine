@@ -872,6 +872,7 @@ struct ConfigurationTab: View {
 
             if category == .performance {
             if runner.showsWineSettings { PerformanceReportingCard(prefix: prefix, settings: edited) }
+            else if fex { FEXPerformanceReportingCard(prefix: prefix) }
 
             Card(title: l10n.tr("config.perf_card"), symbol: "speedometer", footnote: fex ? nil : syncNote) {
                 if runner.showsSyncMode {

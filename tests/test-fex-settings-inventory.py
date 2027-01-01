@@ -465,6 +465,18 @@ class Inventory(unittest.TestCase):
         for key in ('movePrefix', 'snapshots'):
             self.assertEqual(self.inventory['action'][key][0], 'missing', 'a guard is not full guest backup')
 
+    def test_fex_report_observes_one_session_before_consent(self):
+        if not self.integrated:
+            return
+        self.assertEqual(self.inventory['action']['report'][0], 'supported')
+        self.witnesses({
+            'ConfigurationTab': ['else if fex { FEXPerformanceReportingCard(prefix: prefix) }'],
+            'PerformanceReporting': ['client.running(prefix: directory)', 'current == initial',
+                                     'backend: "unavailable", avgFps: nil', 'consent && Self.publicTitle(title)',
+                                     'snapshot.target == target', 'current == snapshot.session',
+                                     'try await send(report, endpoint)'],
+        })
+
     def test_builtin_file_panels_and_separate_installer_receipt(self):
         if not self.integrated:
             self.assertEqual(self.inventory['prefix']['macFileDialogs'][0], 'missing')

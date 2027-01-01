@@ -596,6 +596,16 @@
 "runner.fex.programs_button" = "Agregar programas de FEX…";
 "runner.fex.programs_loading" = "Cargando programas de FEX…";
 "runner.fex.programs_err" = "No se pudieron listar los programas de FEX";
+"runner.fex.report_title" = "Informe de sesión de FEX";
+"runner.fex.report_scope" = "Observa la ejecución actual durante un minuto como máximo. La vista previa muestra el hardware del Mac y la duración verificada. No se pueden medir los FPS, el renderizador ni la versión de Direct3D. No se envía nada automáticamente.";
+"runner.fex.report_start" = "Registrar sesión";
+"runner.fex.report_unverified" = "No se pudo verificar la sesión. Inicia una nueva grabación.";
+"runner.fex.report_sent" = "Informe enviado.";
+"runner.fex.report_consent" = "Acepto enviar los datos de la vista previa, incluidos el título del juego y el hardware, al servicio de compatibilidad de FineWine.";
+"runner.fex.report_ended" = "La sesión terminó antes de tiempo. Solo se incluye la duración verificada.";
+"runner.fex.report_game" = "Título público del juego (sin rutas ni datos personales)";
+"runner.fex.report_failed" = "No se pudo enviar el informe. Revísalo antes de volver a intentarlo.";
+"runner.fex.report_submit" = "Enviar informe";
 "runner.fex.busy" = "El prefijo está en uso. Vuelve a intentarlo cuando se cierren los programas.";
 "runner.fex.storage_limit" = "Hay demasiados archivos o se agotó el tiempo de cálculo. No se muestran resultados parciales.";
 "runner.fex.no_registry" = "Aún no se puede leer el registro de Windows. Cuando termine la primera ejecución, apaga el prefijo y vuelve a intentarlo.";

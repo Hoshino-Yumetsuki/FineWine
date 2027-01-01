@@ -1540,6 +1540,16 @@
 "runner.fex.programs_button" = "إضافة برامج FEX…";
 "runner.fex.programs_loading" = "جارٍ تحميل قائمة برامج FEX…";
 "runner.fex.programs_err" = "تعذّر عرض قائمة برامج FEX";
+"runner.fex.report_title" = "تقرير جلسة FEX";
+"runner.fex.report_scope" = "راقب التشغيل الحالي لمدة تصل إلى دقيقة. تعرض المعاينة مواصفات جهاز Mac والمدة التي تم التحقق منها. لا يمكن قياس معدل الإطارات أو محرّك العرض أو إصدار Direct3D هنا. لا تُرسل أي بيانات تلقائيًا.";
+"runner.fex.report_start" = "بدء التسجيل";
+"runner.fex.report_unverified" = "تعذّر التحقق من الجلسة. ابدأ تسجيلًا جديدًا.";
+"runner.fex.report_sent" = "تم إرسال التقرير.";
+"runner.fex.report_consent" = "أوافق على إرسال البيانات المعروضة، بما فيها اسم اللعبة ومواصفات الجهاز، إلى خدمة توافق FineWine.";
+"runner.fex.report_ended" = "انتهت الجلسة مبكرًا. يتضمن التقرير المدة التي تم التحقق منها فقط.";
+"runner.fex.report_game" = "اسم اللعبة للنشر (بلا مسارات أو بيانات شخصية)";
+"runner.fex.report_failed" = "تعذّر إرسال التقرير. راجعه قبل إعادة المحاولة.";
+"runner.fex.report_submit" = "إرسال التقرير";
 "runner.fex.busy" = "هذه الحاوية قيد الاستخدام. أعد المحاولة بعد إغلاق البرامج.";
 "runner.fex.storage_limit" = "عدد الملفات كبير جدًا أو انتهت مهلة حساب الحجم. لا تُعرض النتائج الجزئية.";
 "runner.fex.no_registry" = "تتعذّر قراءة سجل Windows حاليًا. بعد اكتمال التشغيل الأول، أوقف تشغيل هذه الحاوية وأعد المحاولة.";

@@ -1555,6 +1555,16 @@
 "runner.fex.programs_button" = "添加 FEX 程序…";
 "runner.fex.programs_loading" = "正在加载 FEX 程序列表…";
 "runner.fex.programs_err" = "无法列出 FEX 程序";
+"runner.fex.report_title" = "FEX 运行报告";
+"runner.fex.report_scope" = "观察本次运行，最长一分钟。预览会列出这台 Mac 的硬件信息和已确认的运行时长。这里无法测量帧率、渲染器或 Direct3D 版本。不会自动发送任何数据。";
+"runner.fex.report_start" = "开始记录";
+"runner.fex.report_unverified" = "无法确认本次运行，请重新记录。";
+"runner.fex.report_sent" = "报告已发送。";
+"runner.fex.report_consent" = "我同意将预览中的数据（包括游戏名称和硬件信息）发送至 FineWine 兼容性服务。";
+"runner.fex.report_ended" = "本次运行已提前结束，仅计入已确认的时长。";
+"runner.fex.report_game" = "公开的游戏名称（请勿填写路径或个人信息）";
+"runner.fex.report_failed" = "报告发送失败，请核对后重试。";
+"runner.fex.report_submit" = "发送报告";
 "runner.fex.busy" = "前缀正在使用中，请等程序关闭后重试。";
 "runner.fex.storage_limit" = "文件过多或测量超时，未显示不完整的数据。";
 "runner.fex.no_registry" = "暂时无法读取 Windows 注册表，首次运行完成后请关闭此前缀再重试。";

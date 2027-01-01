@@ -41,8 +41,8 @@ For a change, inspect the UI, persistence, effective launch policy, final reader
 | program | supported | 9 | `arguments` `environment` `iconPath` `id` `name` `runnerKey` `shortcutPath` `windowsPath` `workingDirectory` |
 | program | missing | 2 | `isCommand` `openGLThroughDirect3D9` |
 | profile | supported | 3 | `id` `name` `settings` |
-| action | supported | 23 | `associations` `clearCache` `command` `discoverPrograms` `duplicate` `gameFiles` `health` `installer` `liveUpscale` `login` `newWithProfile` `profileChoose` `profileDetach` `profileImportTarget` `profileKeep` `profileManage` `profilePreview` `profileSave` `profileShare` `profileUpdate` `steamChoice` `steamPage` `steamTool` |
-| action | missing | 8 | `hang` `importBottle` `movePrefix` `report` `runtimeInstall` `runtimeRegenerate` `snapshots` `winetricks` |
+| action | supported | 24 | `associations` `clearCache` `command` `discoverPrograms` `duplicate` `gameFiles` `health` `installer` `liveUpscale` `login` `newWithProfile` `profileChoose` `profileDetach` `profileImportTarget` `profileKeep` `profileManage` `profilePreview` `profileSave` `profileShare` `profileUpdate` `report` `steamChoice` `steamPage` `steamTool` |
+| action | missing | 7 | `hang` `importBottle` `movePrefix` `runtimeInstall` `runtimeRegenerate` `snapshots` `winetricks` |
 | action | unrelated | 2 | `runtimeMove` `runtimeRemove` |
 | bottle | unrelated | 5 | `backend` `fpsCap` `metalHUD` `msync` `upscaling` |
 | budget | supported | 2 | `input` `unlimited` |
