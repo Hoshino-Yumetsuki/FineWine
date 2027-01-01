@@ -77,6 +77,11 @@ fail:
 @property BOOL dynamic, pending;
 @end
 @implementation FWBarMenu
+/* Display the guest's shortcuts, but let the focused Windows control handle the keys. */
+- (BOOL)performKeyEquivalent:(NSEvent *)event
+{
+    return NO;
+}
 @end
 
 @interface FWMenuBridge : NSObject <NSMenuDelegate>
