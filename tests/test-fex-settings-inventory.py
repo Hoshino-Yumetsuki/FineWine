@@ -453,7 +453,16 @@ class Inventory(unittest.TestCase):
             'MainWindow': ['model.showDriveC(prefix)', 'prefix.isFEXMetadataPrefix'],
             'ShellViews': ['model.showDriveC(p)', 'p?.isFEXMetadataPrefix'],
         })
-        for key in ('duplicate', 'movePrefix', 'snapshots'):
+        self.assertEqual(self.inventory['action']['duplicate'][0], 'supported')
+        self.witnesses({
+            'Prefix': ['return try duplicateFEX(', 'copy.metadata.settings.keepFEXDownloadsInPrefix = true'],
+            'DarwinFEXDuplicate': ['states.withState(', 'exclusive: true', 'try verify()', 'try guest.publish(',
+                                   'try entry.publish(', 'RENAME_EXCL', 'fclonefileat(', 'fcopyfile(', '"runner.owner"'],
+            'AppModel': ['guard canDuplicate(prefix)', 'duplicatePrefix(prefix, as: name)'],
+            'FineWineApp': ['prefix.map(model.canDuplicate)'], 'ShellViews': ['p.map(model.canDuplicate)'],
+            'MainWindow': ['!model.canDuplicate(prefix)'], 'PrefixDetailView': ['!model.canDuplicate(prefix)'],
+        })
+        for key in ('movePrefix', 'snapshots'):
             self.assertEqual(self.inventory['action'][key][0], 'missing', 'a guard is not full guest backup')
 
     def test_builtin_file_panels_and_separate_installer_receipt(self):

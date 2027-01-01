@@ -966,11 +966,13 @@ private struct DetailsTab: View {
                 }
             }
         }
-        if !prefix.isFEXMetadataPrefix {
-            Card(title: l10n.tr("details.duplicate_delete_card"), symbol: "square.on.square") {
-                Row(label: l10n.tr("details.duplicate_label"), detail: l10n.tr("details.duplicate_detail")) {
-                    Button(l10n.tr("app.duplicate")) { Task { await model.duplicate(prefix) } }.fwButton()
-                }
+        Card(title: l10n.tr(prefix.isFEXMetadataPrefix ? "details.duplicate_label" : "details.duplicate_delete_card"),
+             symbol: "square.on.square") {
+            Row(label: l10n.tr("details.duplicate_label"), detail: l10n.tr("details.duplicate_detail")) {
+                Button(l10n.tr("app.duplicate")) { Task { await model.duplicate(prefix) } }.fwButton()
+                    .disabled(!model.canDuplicate(prefix))
+            }
+            if !prefix.isFEXMetadataPrefix {
                 Divider()
                 Row(label: l10n.tr("details.delete_label"), detail: l10n.tr("details.delete_detail")) {
                     Button(l10n.tr("app.delete"), role: .destructive) { confirmingDelete = true }.fwButton()

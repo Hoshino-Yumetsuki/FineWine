@@ -88,7 +88,7 @@ struct DarwinFEXHealth {
 
     // wine-session.sh publishes .finewine-ready only after the INF pass. A timestamp alone
     // may describe an interrupted install. Check file types and sizes, never DLL/registry contents.
-    private func bootstrap(in state: Directory, device: dev_t) throws -> PrefixHealth.Finding {
+    func bootstrap(in state: DarwinFEXLocalDirectory, device: dev_t) throws -> PrefixHealth.Finding {
         guard let wine = try child(["home", "prefix"], in: state, device: device) else { return notInitialized }
         let ready = try regular(".finewine-ready", in: wine, device: device)
         let stamp = try regular(".update-timestamp", in: wine, device: device)

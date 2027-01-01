@@ -627,8 +627,13 @@ final class AppModel: ObservableObject {
         catch { show(error, title: tr("dialog.err_prefix_rename")) }
     }
 
+    func canDuplicate(_ prefix: Prefix) -> Bool {
+        busy[prefix.id] == nil && (!prefix.isFEXMetadataPrefix ||
+            (FEXProgramDraft.supports(prefix.metadata) && !isRunning(prefix)))
+    }
+
     func duplicate(_ prefix: Prefix) async {
-        guard !prefix.isFEXMetadataPrefix else { return }
+        guard canDuplicate(prefix) else { return }
         let name = prefix.name + " copy"
         if let copy = await work(on: prefix.id, tr("splash.duplicating"), failure: tr("dialog.err_prefix_duplicate"), splash: true, {
             try $0.duplicatePrefix(prefix, as: name)

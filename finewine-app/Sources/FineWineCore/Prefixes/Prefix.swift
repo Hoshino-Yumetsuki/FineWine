@@ -348,11 +348,53 @@ public struct PrefixStore {
     /// Copies a prefix, Windows files included, under a new name and id, on the same drive.
     /// Programs come along without their shortcuts, which still point at the original.
     public func duplicate(_ prefix: Prefix, as newName: String) throws -> Prefix {
+        if prefix.isFEXMetadataPrefix {
+            return try duplicateFEX(prefix, as: newName)
+        }
         try requireDirectoryOperation(prefix)
         let name = try Self.validatedName(newName)
         guard !takenNames().contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) else {
             throw FineWineError(tr("error.prefix_exists", name))
         }
+        let copy = Self.copyIdentity(of: prefix, as: name)
+        try fm.copyItem(at: prefix.directory, to: copy.directory)
+        try save(copy)
+        return copy
+    }
+
+    func duplicateFEX(_ prefix: Prefix, as newName: String, using copier: DarwinFEXDuplicate? = nil) throws -> Prefix {
+        let name = try Self.validatedName(newName)
+        let parent = prefix.directory.deletingLastPathComponent().standardizedFileURL.path
+        guard FEXProgramDraft.supports(prefix.metadata), !prefix.directory.lastPathComponent.hasPrefix("."),
+              availableFolders().contains(where: { $0.place == prefix.place && $0.folder.standardizedFileURL.path == parent })
+        else { throw FineWineError(tr("runner.fex.health_conflict")) }
+        guard !takenNames().contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) else {
+            throw FineWineError(tr("error.prefix_exists", name))
+        }
+        do {
+            let operation = try copier ?? DarwinFEXDuplicate(states: DarwinFEXShaderCaches())
+            return try operation.copy(prefix) { data in
+                // Decode the actual bytes sealed by the owner check, not a possibly
+                // stale selection or an old draft of the prefix settings.
+                var saved = prefix
+                saved.metadata = try Self.decoder.decode(PrefixMetadata.self, from: data)
+                var copy = Self.copyIdentity(of: saved, as: name)
+                copy.metadata.settings.keepFEXDownloadsInPrefix = true
+                copy.metadata.appliedSettings?.keepFEXDownloadsInPrefix = true
+                return (copy, try Self.encoder.encode(copy.metadata))
+            }
+        } catch DarwinFEXShaderCaches.Failure.busy {
+            throw FineWineError(tr("runner.fex.busy"))
+        } catch let error as FineWineError {
+            throw error
+        } catch let error as POSIXError {
+            throw FineWineError(error.localizedDescription)
+        } catch {
+            throw FineWineError(tr("runner.fex.health_untrusted"))
+        }
+    }
+
+    private static func copyIdentity(of prefix: Prefix, as name: String) -> Prefix {
         var metadata = prefix.metadata
         metadata.id = UUID()
         metadata.name = name
@@ -367,10 +409,7 @@ public struct PrefixStore {
         }
         let directory = prefix.directory.deletingLastPathComponent().appendingPathComponent(
             Self.folderName(for: name, id: metadata.id), isDirectory: true)
-        try fm.copyItem(at: prefix.directory, to: directory)
-        let copy = Prefix(metadata: metadata, directory: directory, place: prefix.place)
-        try save(copy)
-        return copy
+        return Prefix(metadata: metadata, directory: directory, place: prefix.place)
     }
 
     /// Deletes the prefix folder for good. Refuses anything outside a Prefixes folder of

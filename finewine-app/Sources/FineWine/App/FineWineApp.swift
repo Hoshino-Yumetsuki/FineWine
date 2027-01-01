@@ -241,7 +241,7 @@ struct FineWineCommands: Commands {
             .disabled(!idle)
             Button(l10n.tr("context.duplicate")) { if let prefix { Task { await model.duplicate(prefix) } } }
                 .keyboardShortcut("d")
-                .disabled(!directoryIdle)
+                .disabled(prefix.map(model.canDuplicate) != true)
             // Menu-bar commands get no environment objects, and MoveDestinations reads the
             // model from the environment: without this the Prefix menu traps when it is built.
             Menu(l10n.tr("move.menu")) { if let prefix { MoveDestinations(prefix: prefix).environmentObject(model) } }

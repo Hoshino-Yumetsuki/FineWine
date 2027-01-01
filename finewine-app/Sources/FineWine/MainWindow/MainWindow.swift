@@ -1187,7 +1187,7 @@ struct PrefixContextMenu: View {
         }
         .disabled(busy)
         Button(l10n.tr("context.duplicate")) { Task { await model.duplicate(prefix) } }
-            .disabled(busy || prefix.isFEXMetadataPrefix)
+            .disabled(!model.canDuplicate(prefix))
         Menu(l10n.tr("move.menu")) { MoveDestinations(prefix: prefix) }
             .disabled(busy || prefix.isFEXMetadataPrefix || model.isRunning(prefix))
         Button(l10n.tr("snapshot.take_now")) { Task { await model.takeSnapshot(of: prefix) } }

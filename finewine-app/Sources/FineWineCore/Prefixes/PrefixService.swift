@@ -856,6 +856,8 @@ public struct PrefixService {
     /// copy then has the registry as it is now. Programs that are open are left alone.
     public func duplicatePrefix(_ prefix: Prefix, as name: String) throws -> Prefix {
         try withWineHeld(prefix) {
+            // The guest state, not the metadata directory, owns the FEX launch lock.
+            if prefix.isFEXMetadataPrefix { return try prefixes.duplicate(prefix, as: name) }
             try prepareForCopy(prefix, requireIdle: false)
             endWineStartedAhead(in: prefix)
             return try prefixes.duplicate(prefix, as: name)

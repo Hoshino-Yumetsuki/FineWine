@@ -9,7 +9,7 @@ import ImageIO
 public struct DarwinFEXProgramIcon {
     private typealias Directory = DarwinFEXLocalDirectory
     private static let token = "fex-icon:"
-    private static let pictures = "fex-program-icons"
+    static let pictures = "fex-program-icons"
     private static let imageLimit = 8 << 20
     private static let executableLimit = 64 << 20
     private static let programs = ["exe", "dll", "scr", "cpl", "ocx"]

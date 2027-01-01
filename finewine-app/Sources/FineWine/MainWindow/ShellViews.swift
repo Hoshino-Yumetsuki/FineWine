@@ -283,7 +283,7 @@ struct SpotlightPanel: View {
                 Item(id: "import", title: l10n.tr("bottle.import_btn"), symbol: "square.and.arrow.down",
                      enabled: !model.usableRuntimes.isEmpty, action: importBottle),
                 Item(id: "duplicate", title: l10n.tr("context.duplicate"), symbol: "plus.square.on.square",
-                     detail: l10n.tr("details.duplicate_detail"), enabled: idle && p?.isFEXMetadataPrefix == false) {
+                     detail: l10n.tr("details.duplicate_detail"), enabled: p.map(model.canDuplicate) == true) {
                     if let p { Task { await model.duplicate(p) } }
                 },
                 Item(id: "snapshot", title: l10n.tr("snapshot.take_now"), symbol: "clock.arrow.trianglehead.counterclockwise.rotate.90",

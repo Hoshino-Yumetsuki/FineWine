@@ -41,8 +41,8 @@ For a change, inspect the UI, persistence, effective launch policy, final reader
 | program | supported | 9 | `arguments` `environment` `iconPath` `id` `name` `runnerKey` `shortcutPath` `windowsPath` `workingDirectory` |
 | program | missing | 2 | `isCommand` `openGLThroughDirect3D9` |
 | profile | supported | 3 | `id` `name` `settings` |
-| action | supported | 22 | `associations` `clearCache` `command` `discoverPrograms` `gameFiles` `health` `installer` `liveUpscale` `login` `newWithProfile` `profileChoose` `profileDetach` `profileImportTarget` `profileKeep` `profileManage` `profilePreview` `profileSave` `profileShare` `profileUpdate` `steamChoice` `steamPage` `steamTool` |
-| action | missing | 9 | `duplicate` `hang` `importBottle` `movePrefix` `report` `runtimeInstall` `runtimeRegenerate` `snapshots` `winetricks` |
+| action | supported | 23 | `associations` `clearCache` `command` `discoverPrograms` `duplicate` `gameFiles` `health` `installer` `liveUpscale` `login` `newWithProfile` `profileChoose` `profileDetach` `profileImportTarget` `profileKeep` `profileManage` `profilePreview` `profileSave` `profileShare` `profileUpdate` `steamChoice` `steamPage` `steamTool` |
+| action | missing | 8 | `hang` `importBottle` `movePrefix` `report` `runtimeInstall` `runtimeRegenerate` `snapshots` `winetricks` |
 | action | unrelated | 2 | `runtimeMove` `runtimeRemove` |
 | bottle | unrelated | 5 | `backend` `fpsCap` `metalHUD` `msync` `upscaling` |
 | budget | supported | 2 | `input` `unlimited` |
@@ -128,7 +128,7 @@ For a change, inspect the UI, persistence, effective launch policy, final reader
 - **Deferred:** clock alignment (TODO only; outside this review).
 
 - **Game files:** the six guest places are available when the prefix is stopped. Only verified text files are editable. The history is private to that UUID and distinct from a whole-prefix snapshot. The creation space check uses the nearest safe existing directory on the actual state volume, not the space on the metadata drive.
-- **Storage and backup:** FEX saves a UUID-owned guest tree outside the metadata directory. `PrefixStore.requireDirectoryOperation`, the service preflight and the UI now refuse metadata-only copies, snapshots, restores, moves and deletion. Rename is a display-name edit. Full support still needs a stopped, locked, transactional operation for the guest data, owner records and rollback. Profiles retain settings only.
+- **Storage and backup:** FEX saves a UUID-owned guest tree outside the metadata directory. `PrefixStore.requireDirectoryOperation`, the service preflight and the UI refuse metadata-only copies, snapshots, restores, moves and deletion. Duplicate now stages the stopped guest and its new owner first, then publishes the copy in the prefix list. Rename is a display-name edit. Moves, snapshots and restores still require their own full-state operations. Profiles retain settings only.
 - **Tools:** The eight `WineTool` aliases now have dispatch entries. The interactive command prompt uses Wine's own x64 GUI console and does not change redirected `cmd.exe` launches. A dispatch entry is not proof that every tool operation succeeds. Local bootstrap diagnostics do not test any Windows program.
 - **Global reach:** the overlay detail is live IPC; the global DXMT limit is a typed per-launch value, not inherited preferences in a second process. Local DXMT recording and background replay are connected. Sharing those binary recipes through iCloud, Mesa capacity, Steam play/channel and complete guest child discovery for automatic presence remain distinct gaps. App language, theme, login, log retention and updater remain host services; they require no guest variables.
 
