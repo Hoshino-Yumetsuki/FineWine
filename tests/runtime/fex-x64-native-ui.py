@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Exercise native progress, controls and menu bars on a packaged x64 FEX runtime.
 
-Usage: python3 -IB tests/runtime/fex-x64-native-ui.py ROOT [--fonts] [--controls] [--upgrade-from OLD_ROOT] [--work NEW_DIR]
-Shows transient windows, without input automation. --work keeps logs, JSON results
+Usage: python3 -IB tests/runtime/fex-x64-native-ui.py ROOT [--fonts] [--controls] [--font-picker] [--upgrade-from OLD_ROOT] [--work NEW_DIR]
+Shows transient windows. Only --font-picker requires manual input. --work keeps logs, JSON results
 and control bitmaps; the two first boots use Smoke's disposable HOME.
 """
 
@@ -167,6 +167,35 @@ def check_controls(smoke, home):
           'and exact v6 restoration', flush=True)
 
 
+def verify_font_picker(log, output, tenths):
+    # A Win32 dialog can produce the same result. Require two presentations on
+    # the same WSD connection, not one native window followed by a fallback.
+    shown = re.findall(rb'^wsd: client ([1-9][0-9]*): native font panel shown owned=([01])\r?$', log, re.M)
+    if len(shown) != 2 or shown != [(shown[0][0], b'0'), (shown[0][0], b'1')] or b'FineWine font: fallback' in log:
+        raise ValueError(f'expected an unowned panel followed by its native sheet, got {shown!r}')
+    lines = output.splitlines()
+    if (not any(line.startswith(f'ownerless=1 tenths={tenths} dpi='.encode()) for line in lines) or
+            b'owned=0 enabled=1 pumped=1 error=0' not in lines or b'fex-x64-font-picker: PASS' not in lines):
+        raise ValueError('font selection, cancel, owner or Win32 hook probe failed')
+
+
+def check_font_picker(smoke, home):
+    exe = home / 'FineWineFontPicker.exe'
+    subprocess.run([compiler(), '-municode', '-Wall', '-Wextra', '-Werror', HERE / 'fex-x64-font-picker.c',
+                    '-o', exe, '-lcomdlg32', '-luser32', '-lgdi32'], check=True, env=smoke.env, cwd=home)
+    for tag, points, args in [('wide', 12, []), ('ansi', 18, ['--ansi', '--change'])]:
+        tag = 'font-picker-' + tag
+        print(f'[{tag}] Choose Helvetica {points} pt, confirm, then change the selection and cancel the sheet.',
+              flush=True)
+        smoke.start(tag, 'run-file', 'A', '--file', exe, args=args)
+        out = smoke.finish(tag)
+        try:
+            verify_font_picker(smoke.log(tag, 'stderr').read_bytes(), out, points * 10)
+        except ValueError as exc:
+            raise smoke.failure(tag, str(exc)) from exc
+        print(f'[{tag}] PASS', flush=True)
+
+
 def initialize_legacy(smoke, home, previous):
     # A real upgrade, not a modified .update-timestamp: both packages use the
     # same disposable UUID and the previous version must show classic Wine.
@@ -234,6 +263,7 @@ def main():
     parser.add_argument('runtime_root', type=Path)
     parser.add_argument('--upgrade-from', type=Path, help='trusted older FEX runner with classic Wine progress')
     parser.add_argument('--controls', action='store_true', help='exercise classic and v6 control styling on/off/on')
+    parser.add_argument('--font-picker', action='store_true', help='interactive: confirm and cancel both font APIs')
     parser.add_argument('--fonts', action='store_true',
                         help='also verify 0137 font isolation with legacy options; requires SFNS.ttf')
     parser.add_argument('--work', type=Path, help='new directory for logs and JSON results')
@@ -267,6 +297,8 @@ def main():
             run(smoke, home, fonts=args.fonts, previous=previous)
             if args.controls:
                 check_controls(smoke, home)
+            if args.font_picker:
+                check_font_picker(smoke, home)
         finally:
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 signal.signal(sig, signal.SIG_IGN)

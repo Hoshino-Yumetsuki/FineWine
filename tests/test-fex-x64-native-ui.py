@@ -8,7 +8,8 @@ import struct
 import unittest
 
 
-check_bitmap = runpy.run_path(str(Path(__file__).parent / 'runtime/fex-x64-native-ui.py'))['check_control_bitmap']
+probe = runpy.run_path(str(Path(__file__).parent / 'runtime/fex-x64-native-ui.py'))
+check_bitmap = probe['check_control_bitmap']
 WIDTH, HEIGHT = 464, 298
 DARK, LIGHT = b'\x42\x42\x42\xff', b'\xff' * 4
 YELLOW = b'\x00\xcc\xff\xff'  # BGR, reserved
@@ -77,6 +78,23 @@ class ControlBitmapTests(unittest.TestCase):
             bmp[offset] = value
             with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, 'BI_RGB'):
                 check_bitmap(bmp)
+
+
+class PickerEvidence(unittest.TestCase):
+    def test_requires_matching_host_and_guest_evidence(self):
+        ownerless = b'wsd: client 17: native font panel shown owned=0\n'
+        sheet = b'wsd: client 17: native font panel shown owned=1\n'
+        output = (b'ownerless=1 tenths=180 dpi=96 type=0x2400\r\nowned=0 enabled=1 pumped=1 error=0\r\n'
+                  b'fex-x64-font-picker: PASS\r\n')
+        verify = probe['verify_font_picker']
+        verify(ownerless + sheet, output, 180)
+        for log in (b'', ownerless, sheet + ownerless, ownerless + sheet * 2,
+                    ownerless + sheet.replace(b'17', b'18'), ownerless + sheet + b'FineWine font: fallback'):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                verify(log, output, 180)
+        for bad in (output.replace(b'180', b'120'), output.replace(b'pumped=1', b'pumped=0'), b''):
+            with self.subTest(output=bad), self.assertRaises(ValueError):
+                verify(ownerless + sheet, bad, 180)
 
 
 if __name__ == '__main__':

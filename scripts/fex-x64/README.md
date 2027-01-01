@@ -479,8 +479,8 @@ and guest images. Rebuild both sides, not just the Swift app or `wsd`.
   The panel accepts an initial LOGFONT and point limits; unsupported effects,
   hooks and templates stay in Wine. After the panel is shown a cancellation or
   lost owner never reopens a second dialog. An invalid or lossy ANSI result is
-  not committed. Test both orderings with `tests/runtime/fex-x64-font-picker.c`
-  and `--ansi --change`. Confirm 12 pt in the first run and 18 pt in the second,
+  not committed. Add `--font-picker` to `fex-x64-native-ui.py` to exercise
+  both orderings. Confirm 12 pt in the first run and 18 pt in the second,
   then cancel the owned panel each time. Require both WSD presentation records
   (`owned=0`, `owned=1`) and the probe’s PASS, not just an exit status.
 - `fex.native-tray.v1` maps Explorer's standard `pNotifyIcon` and `pCleanupIcons`
