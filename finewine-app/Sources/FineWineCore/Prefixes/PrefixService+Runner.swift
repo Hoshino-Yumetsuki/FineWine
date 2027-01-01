@@ -161,11 +161,45 @@ extension PrefixService {
         return prefix.directory.appendingPathComponent(runnerIconsFolder, isDirectory: true).appendingPathComponent("\(digest).png")
     }
 
-    /// Adds programs listed by `runnerPrograms`; one with the same key is updated in place.
+    /// Keyed runner entries are not installed paths. FEX offers its own probes
+    /// through the protocol; only a verified local drive can add ordinary EXEs.
+    public func runnerProgramChoices(in prefix: Prefix) throws -> (offered: [RunnerProgram], installed: [Program]) {
+        let offered = try runnerPrograms(in: prefix)
+        guard FEXProgramDraft.supports(prefix.metadata),
+              runnerRuntime(for: prefix)?.runnerHello?.isDarwinFEX == true else { return (offered, []) }
+        return (offered, DarwinFEXPrograms.scan(in: prefix))
+    }
+
+    /// Re-scan selections off the UI thread. Only import a path and label still
+    /// present in this guest. A stale link must not partially commit a batch.
     @discardableResult
-    public func addRunnerPrograms(_ found: [RunnerProgram], to prefix: Prefix) throws -> (prefix: Prefix, added: Int) {
+    public func addRunnerPrograms(_ found: [RunnerProgram], installed: [Program] = [],
+                                  to prefix: Prefix) throws -> (prefix: Prefix, added: Int) {
+        try addRunnerPrograms(found, installed: installed, to: prefix, drive: DarwinFEXDrive())
+    }
+
+    func addRunnerPrograms(_ found: [RunnerProgram], installed: [Program], to prefix: Prefix,
+                           drive: DarwinFEXDrive) throws -> (prefix: Prefix, added: Int) {
         var updated = prefix
         var added = 0
+        if !installed.isEmpty {
+            guard FEXProgramDraft.supports(prefix.metadata),
+                  runnerRuntime(for: prefix)?.runnerHello?.isDarwinFEX == true else {
+                throw FineWineError(tr("error.destination_unavailable"))
+            }
+            let candidates = DarwinFEXPrograms.scan(in: prefix, drive: drive)
+            var seen = Set<String>()
+            for selected in installed {
+                guard seen.insert(selected.windowsPath.lowercased()).inserted,
+                      let current = candidates.first(where: { $0.windowsPath == selected.windowsPath && $0.name == selected.name }),
+                      !found.contains(where: { $0.path.caseInsensitiveCompare(current.windowsPath) == .orderedSame }) else {
+                    throw FineWineError(tr("error.destination_unavailable"))
+                }
+                // Use the new scan, not potentially stale arguments, keys, icon paths or IDs.
+                updated.metadata.programs.append(current)
+                added += 1
+            }
+        }
         for program in found {
             if let index = updated.metadata.programs.firstIndex(where: { $0.runnerKey == program.key }) {
                 updated.metadata.programs[index].name = program.name
@@ -173,6 +207,11 @@ extension PrefixService {
             } else {
                 updated.metadata.programs.append(Program(name: program.name, windowsPath: program.path, runnerKey: program.key))
                 added += 1
+            }
+        }
+        if prefix.isFEXMetadataPrefix {
+            guard let stored = prefixes.load(directory: prefix.directory), stored.metadata == prefix.metadata else {
+                throw FineWineError(tr("error.destination_unavailable"))
             }
         }
         try prefixes.save(updated)

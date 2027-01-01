@@ -290,6 +290,9 @@ struct RunnerProgramsSheet: View {
     var presentation = RunnerPresentation()
     @State private var programs: [RunnerProgram]?
     @State private var chosen: Set<String> = []
+    @State private var installed: [Program] = []
+    @State private var selectedPaths: Set<String> = []
+    @State private var saving = false
     @State private var error: String?
     @State private var target: String?
     @State private var byPath = false
@@ -326,18 +329,23 @@ struct RunnerProgramsSheet: View {
                     Label(title + ": " + error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 } else if let programs {
-                    if programs.isEmpty {
+                    if programs.isEmpty && installed.isEmpty {
                         Text(fex ? l10n.tr("detail.no_programs_title") : l10n.tr("runner.programs_none"))
                             .foregroundStyle(.secondary)
                     } else {
-                        List(programs) { program in
-                            Toggle(isOn: Binding(get: { chosen.contains(program.key) },
-                                                 set: { if $0 { chosen.insert(program.key) } else { chosen.remove(program.key) } })) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(program.name)
-                                    Text(program.path.isEmpty ? l10n.tr("runner.programs_store") : program.path)
-                                        .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                        List {
+                            if !installed.isEmpty {
+                                Section(l10n.tr("detail.tab_programs")) {
+                                    ForEach(installed) { program in
+                                        choice(program.name, path: program.windowsPath, id: program.windowsPath,
+                                               selection: $selectedPaths)
+                                    }
                                 }
+                            }
+                            if fex {
+                                Section(l10n.tr("detail.diagnostics")) { offeredRows(programs) }
+                            } else {
+                                offeredRows(programs)
                             }
                         }
                         .frame(minHeight: 260)
@@ -351,6 +359,9 @@ struct RunnerProgramsSheet: View {
                     }
                 }
             }
+            if entry == nil, let saveError {
+                Label(saveError, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+            }
             HStack {
                 Spacer()
                 Button(l10n.tr("app.cancel")) { dismiss() }
@@ -361,30 +372,66 @@ struct RunnerProgramsSheet: View {
                         guard let prefix, case let .success(program) = draft.program(in: prefix.metadata) else { return }
                         do { model.replace(try model.service.addProgram(program, to: prefix)) }
                         catch { saveError = error.localizedDescription; return }
+                        dismiss()
                     } else if let prefix, let programs {
-                        model.addRunnerPrograms(programs.filter { chosen.contains($0.key) }, to: prefix)
+                        let keys = programs.filter { chosen.contains($0.key) }
+                        let paths = installed.filter { selectedPaths.contains($0.windowsPath) }
+                        guard !saving, !keys.isEmpty || !paths.isEmpty else { return }
+                        saving = true
+                        Task {
+                            defer { saving = false }
+                            do {
+                                try await model.addRunnerPrograms(keys, installed: paths, to: prefix)
+                                dismiss()
+                            } catch { saveError = error.localizedDescription }
+                        }
                     }
-                    dismiss()
                 }
                 .fwProminentButton()
                 .keyboardShortcut(.defaultAction)
-                .disabled(entry.map { (try? $0.get()) == nil || model.busy[prefixID] != nil } ?? chosen.isEmpty)
+                .disabled((prefix.map { !model.canOpenFile(in: $0) } ?? true) ||
+                          (entry.map { (try? $0.get()) == nil } ?? (chosen.isEmpty && selectedPaths.isEmpty)))
             }
         }
+        .disabled(saving)
+        .interactiveDismissDisabled(saving)
         .padding(22)
         .frame(width: 520)
         .task(id: runtime) { await presentation.load(runtime) }
         .task(id: prefix?.metadata.runnerTarget) {
-            guard let prefix, prefix.metadata.runnerTarget != nil else { return }
             programs = nil
+            installed = []
+            chosen.removeAll()
+            selectedPaths.removeAll()
             error = nil
-            switch await model.runnerPrograms(in: prefix) {
-            case .success(let list):
-                programs = list
-                let known = Set(prefix.metadata.programs.compactMap(\.runnerKey))
-                chosen = Set(list.map(\.key)).subtracting(known).intersection(chosen)
+            saveError = nil
+            guard let prefix, prefix.metadata.runnerTarget != nil else { return }
+            let result = await model.runnerProgramChoices(in: prefix)
+            guard !Task.isCancelled, let current = self.prefix, OpenedFilePresenter.sameTarget(prefix, current) else { return }
+            switch result {
+            case .success(let choices):
+                programs = choices.offered
+                installed = choices.installed
             case .failure(let failure):
                 error = failure.localizedDescription
+            }
+        }
+    }
+
+    private func offeredRows(_ programs: [RunnerProgram]) -> some View {
+        ForEach(programs) { program in
+            choice(program.name, path: program.path, id: program.key, selection: $chosen)
+        }
+    }
+
+    private func choice(_ name: String, path: String, id: String, selection: Binding<Set<String>>) -> some View {
+        Toggle(isOn: Binding(get: { selection.wrappedValue.contains(id) }, set: {
+            if $0 { selection.wrappedValue.insert(id) } else { selection.wrappedValue.remove(id) }
+        })) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name)
+                Text(path.isEmpty ? l10n.tr("runner.programs_store") : path)
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
         }
     }

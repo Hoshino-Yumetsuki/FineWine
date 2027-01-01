@@ -3,8 +3,8 @@ import Darwin
 import XCTest
 @testable import FineWineCore
 
-/// Synthetic shell links and PE headers in an isolated HOME. No host profile,
-/// real installed programs, runner invocation or metadata import.
+/// Synthetic shell links and PE headers in an isolated HOME. Batch tests use
+/// the real metadata store and a fake runner, never a real guest or application.
 final class DarwinFEXProgramsTests: XCTestCase {
     private let sandbox = Sandbox()
     private let fm = FileManager.default
@@ -225,5 +225,156 @@ final class DarwinFEXProgramsTests: XCTestCase {
         link[4] = 0 // not the shell link class
         try write(file, link)
         XCTAssertTrue(scan().isEmpty)
+    }
+}
+
+extension DarwinFEXProgramsTests {
+    private var preset: RunnerProgram {
+        RunnerProgram(key: "architecture", name: "Architecture", path: #"C:\windows\system32\fex-x64-guest.exe"#)
+    }
+    private var secondLink: URL { menu.appendingPathComponent("Programs/Second.lnk") }
+    private var secondExe: URL { c.appendingPathComponent("Tools/Second.exe") }
+    private var secondPath: String { #"C:\Tools\Second.exe"# }
+
+    private func batch() throws -> (PrefixService, [Program]) {
+        let hello = #"{"protocol":1,"runner":"fex-darwin-x64","features":["fex.darwin.v1"]}"#
+        let fake = FakeRunner(in: sandbox, hello: hello)
+        fake.install(in: sandbox, id: RuntimeStore.fexRunnerID)
+        addTeardownBlock {
+            XCTAssertTrue(fake.calls("launch").isEmpty)
+            XCTAssertTrue(fake.calls("run-file").isEmpty)
+        }
+        let volumes = FakeVolumes()
+        let store = RuntimeStore(paths: sandbox.paths, bundledRoot: nil, volumes: volumes)
+        let service = PrefixService(paths: sandbox.paths, runner: RecordingRunner(), runtimes: store, volumes: volumes)
+        try seed()
+        // The scanner-only fixtures use a plain JSONEncoder. Re-read the exact
+        // ISO-8601 snapshot that the service will compare just before saving.
+        try service.prefixes.save(prefix)
+        prefix = try XCTUnwrap(service.prefixes.load(directory: prefix.directory))
+        XCTAssertTrue(service.runnerRuntime(for: prefix)?.runnerHello?.isDarwinFEX == true)
+        try write(desktop.appendingPathComponent("First.lnk"), LinkBuilder.make(target: path, arguments: "--ignored"))
+        try write(secondExe, image())
+        try write(secondLink, LinkBuilder.make(target: secondPath))
+        let choices = scan()
+        let first = try XCTUnwrap(choices.first { $0.windowsPath == path })
+        let second = try XCTUnwrap(choices.first { $0.windowsPath == secondPath })
+        return (service, [first, second])
+    }
+
+    private func rejectBatch(_ service: PrefixService, _ selected: [Program],
+                             file: StaticString = #filePath, line: UInt = #line) throws {
+        let before = try Data(contentsOf: metadata)
+        XCTAssertThrowsError(try service.addRunnerPrograms([preset], installed: selected, to: prefix, drive: drive),
+                             file: file, line: line)
+        XCTAssertEqual(try Data(contentsOf: metadata), before, "No partial application or probe save",
+                       file: file, line: line)
+    }
+
+    func testManualBatchSavesOnlySelectedPathsAndKeepsTheProbeKeySeparate() throws {
+        let existing = Program(name: "Configured", windowsPath: #"C:\Apps\Saved.exe"#, arguments: ["--keep"],
+                               environment: [.init(name: "Existing", value: "keep")])
+        prefix.metadata.programs = [existing]
+        let (service, choices) = try batch()
+        try write(c.appendingPathComponent("Other.exe"), image())
+        try write(shared.appendingPathComponent("Other.lnk"), LinkBuilder.make(target: #"C:\Other.exe"#))
+        XCTAssertEqual(scan().count, 3)
+
+        var selected = choices
+        selected[0].id = existing.id
+        selected[0].runnerKey = preset.key
+        selected[0].arguments = ["--injected"]
+        selected[0].environment = [.init(name: "Injected", value: "not from this link")]
+        selected[0].workingDirectory = #"Z:\elsewhere"#
+        selected[0].shortcutPath = "/unused/Other.app"
+        selected[0].iconPath = "fex-icon:" + String(repeating: "a", count: 64) + ".png"
+        XCTAssertTrue(DarwinFEXProgramIcon.isToken(selected[0].iconPath))
+        selected[0].isCommand = true
+        selected[0].openGLThroughDirect3D9 = true
+        let result = try service.addRunnerPrograms([preset], installed: selected, to: prefix, drive: drive)
+        XCTAssertEqual(result.added, 3)
+        let saved = try XCTUnwrap(service.prefixes.load(directory: prefix.directory))
+        XCTAssertEqual(saved.metadata, result.prefix.metadata)
+        XCTAssertEqual(saved.program(id: existing.id), existing)
+        let programs = saved.metadata.programs
+        XCTAssertEqual(programs.count, 4)
+        XCTAssertEqual(Set(programs.map(\.id)).count, 4)
+        XCTAssertEqual(programs.compactMap(\.runnerKey), [preset.key])
+        XCTAssertEqual(programs.first { $0.runnerKey == preset.key }?.windowsPath, preset.path)
+        for choice in choices {
+            let app = try XCTUnwrap(programs.first { $0.windowsPath == choice.windowsPath })
+            XCTAssertNotEqual(app.id, choice.id)
+            XCTAssertEqual(app, Program(id: app.id, name: choice.name, windowsPath: choice.windowsPath,
+                                        workingDirectory: WindowsPath.directory(choice.windowsPath)))
+        }
+        XCTAssertEqual(DarwinFEXPrograms.scan(in: saved, drive: drive).map(\.name), ["Other"])
+    }
+
+    func testManualBatchRejectsStaleOwnerAndBusyStateWithoutWriting() throws {
+        let (service, selected) = try batch()
+        let original = try Data(contentsOf: owner)
+        try write(owner, Data(sandbox.root.appendingPathComponent("Previous owner").path.utf8))
+        try rejectBatch(service, selected)
+        try fm.removeItem(at: owner)
+        try rejectBatch(service, selected)
+        XCTAssertFalse(fm.fileExists(atPath: owner.path))
+        try write(owner, original)
+        let fd = open(state.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
+        try rejectBatch(service, selected)
+        XCTAssertEqual(flock(fd, LOCK_UN), 0)
+        XCTAssertEqual(scan().count, 2)
+    }
+
+    func testManualBatchRechecksSecondShortcutAndExecutableBeforeSavingAnything() throws {
+        let (service, selected) = try batch()
+        try fm.removeItem(at: secondLink)
+        XCTAssertEqual(scan().map(\.windowsPath), [path])
+        try rejectBatch(service, selected)
+        try write(secondLink, LinkBuilder.make(target: path))
+        try rejectBatch(service, selected)
+        try write(secondLink, LinkBuilder.make(target: secondPath))
+        try fm.removeItem(at: secondExe)
+        try rejectBatch(service, selected)
+        try fm.createSymbolicLink(at: secondExe, withDestinationURL: exe)
+        try rejectBatch(service, selected)
+        try fm.removeItem(at: secondExe)
+        try write(secondExe, image(machine: 0x14c))
+        try rejectBatch(service, selected)
+    }
+
+    func testManualBatchDoesNotRevertAnUnrelatedMetadataEditAfterSelection() throws {
+        let (service, selected) = try batch()
+        var newer = try XCTUnwrap(prefix)
+        newer.metadata.name = "Renamed while choosing"
+        try service.prefixes.save(newer)
+        XCTAssertEqual(scan().map(\.windowsPath), selected.map(\.windowsPath), "Both links still resolve")
+        try rejectBatch(service, selected)
+        XCTAssertEqual(service.prefixes.load(directory: prefix.directory)?.metadata, newer.metadata)
+    }
+
+    func testManualBatchRejectsDuplicateChangedAndAlreadyConfiguredSelections() throws {
+        let (service, selected) = try batch()
+        try rejectBatch(service, selected + [selected[0]])
+        var renamed = selected
+        renamed[1].name = "Changed after selection"
+        try rejectBatch(service, renamed)
+        var collision = preset
+        collision.path = secondPath.lowercased()
+        let before = try Data(contentsOf: metadata)
+        XCTAssertThrowsError(try service.addRunnerPrograms([collision], installed: selected, to: prefix, drive: drive))
+        XCTAssertEqual(try Data(contentsOf: metadata), before)
+
+        // Even with a fresh prefix snapshot, a stale selection must not replace
+        // a user's existing program at the same path or discard its options.
+        let existing = Program(name: "Custom", windowsPath: secondPath.lowercased(), arguments: ["--keep"])
+        prefix.metadata.programs = [existing]
+        try service.prefixes.save(prefix)
+        prefix = try XCTUnwrap(service.prefixes.load(directory: prefix.directory))
+        XCTAssertEqual(scan().map(\.windowsPath), [path])
+        try rejectBatch(service, selected)
+        XCTAssertEqual(service.prefixes.load(directory: prefix.directory)?.metadata.programs, [existing])
     }
 }

@@ -615,6 +615,19 @@ class Inventory(unittest.TestCase):
         self.assertNotIn('ShaderPreparation.records', launch)
         self.assertNotIn('ShaderListSync', self.code['DarwinFEXShaderPreparation'])
 
+    def test_installed_shortcuts_are_not_runner_probe_keys(self):
+        if not self.integrated:
+            return
+        self.assertEqual(self.inventory['action']['discoverPrograms'][0], 'supported')
+        self.witnesses({
+            'RunnerViews': ['model.runnerProgramChoices(in: prefix)', 'selection: $selectedPaths',
+                            'model.addRunnerPrograms(keys, installed: paths, to: prefix)'],
+            'PrefixService+Runner': ['DarwinFEXPrograms.scan(in: prefix)', 'DarwinFEXPrograms.scan(in: prefix, drive: drive)',
+                                     'updated.metadata.programs.append(current)', 'stored.metadata == prefix.metadata'],
+            'DarwinFEXPrograms': ['drive.withDrive(for: prefix)', 'ShellLink(data:', 'ProgramScanner.isProgram(',
+                                  'drive.executable(parts)', 'draft.program(in: metadata)'],
+        })
+
     def test_tools_agree_with_the_actual_dispatch_table(self):
         aliases = dict(re.findall(r'case \.(\w+): return "(\w+)"', self.code['PrefixService+Runner']))
         tree = ast.parse(self.code['runner.py'])

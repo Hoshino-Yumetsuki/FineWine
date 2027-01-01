@@ -69,22 +69,25 @@ extension AppModel {
         catch { show(error, title: tr("dialog.err_settings_save")) }
     }
 
-    /// The programs installed in the prefix's VM (may start it), asked off the main thread.
-    func runnerPrograms(in prefix: Prefix) async -> Result<[RunnerProgram], Error> {
+    /// Only an explicit picker request scans the guest's Start Menu and desktop.
+    func runnerProgramChoices(in prefix: Prefix) async -> Result<(offered: [RunnerProgram], installed: [Program]), Error> {
         let service = UncheckedBox(service)
         return await Task.detached(priority: .userInitiated) {
-            Result { try service.value.runnerPrograms(in: prefix) }
+            Result { try service.value.runnerProgramChoices(in: prefix) }
         }.value
     }
 
-    func addRunnerPrograms(_ programs: [RunnerProgram], to prefix: Prefix) {
-        do {
-            let result = try service.addRunnerPrograms(programs, to: self.prefix(prefix.id) ?? prefix)
-            replace(result.prefix)
-            iconRevision += 1
-        } catch {
-            let fex = runtime(for: prefix)?.isFEXDarwinRunner == true
-            show(error, title: fex ? tr("dialog.err_prog_add") : tr("runner.programs_err"))
+    func addRunnerPrograms(_ programs: [RunnerProgram], installed: [Program], to prefix: Prefix) async throws {
+        guard let current = OpenedFilePresenter.currentPrefix(prefix, in: self) else {
+            throw FineWineError(tr("error.destination_unavailable"))
         }
+        busy[current.id] = tr("runner.programs_add")
+        defer { busy[current.id] = nil }
+        let service = UncheckedBox(service)
+        let result = try await Task.detached(priority: .userInitiated) {
+            try service.value.addRunnerPrograms(programs, installed: installed, to: current)
+        }.value
+        replace(result.prefix)
+        iconRevision += 1
     }
 }
