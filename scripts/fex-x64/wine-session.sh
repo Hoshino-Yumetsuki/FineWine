@@ -48,49 +48,62 @@ bootstrap() {
 }
 
 invalid_proton_path() {
-    rm -f "$ready"
     echo "Missing or unsafe Proton runtime path: $1" >&2
     exit 4
 }
 
+# A read-only leaf bind must expose the request file itself, not a copy
+# (even one with identical bytes) or a hard link in the writable prefix.
+proton_file_id() {
+    [ ! -L "$1" ] && [ -f "$1" ] && [ -s "$1" ] && stat -c '%h:%d:%i' "$1"
+}
+
+check_proton_dll() {
+    source_id=$(proton_file_id "$1") || invalid_proton_path "$1"
+    case $source_id in 1:*:*) ;; *) invalid_proton_path "$1";; esac
+    mounted_id=$(proton_file_id "$2") || invalid_proton_path "$2"
+    [ "$mounted_id" = "$source_id" ] || invalid_proton_path "$2"
+}
+
+check_proton_mounts() {
+    runtime=/request/proton-eac
+    [ "$PROTON_EAC_RUNTIME" = "$runtime" ] &&
+        [ "${WINEDLLPATH:-}" = "$runtime/v2/lib32:$runtime/v2/lib64" ] ||
+        invalid_proton_path "$runtime"
+    windows=$WINEPREFIX/drive_c/windows
+    for dir in /request "$runtime" "$runtime/v2" "$runtime/v2/lib32" "$runtime/v2/lib64" \
+               "$HOME" "$WINEPREFIX" "$WINEPREFIX/drive_c" "$windows" "$windows/system32" "$windows/syswow64"; do
+        [ ! -L "$dir" ] && [ -d "$dir" ] || invalid_proton_path "$dir"
+    done
+    check_proton_dll "$runtime/v2/lib64/easyanticheat.dll" "$windows/system32/easyanticheat.dll"
+    check_proton_dll "$runtime/v2/lib64/easyanticheat_x64.dll" "$windows/system32/easyanticheat_x64.dll"
+    check_proton_dll "$runtime/v2/lib32/easyanticheat_x86.dll" "$windows/syswow64/easyanticheat_x86.dll"
+}
+
+if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then check_proton_mounts; fi
 read_stamp
-boot=no
-if [ -n "${PROTON_EAC_RUNTIME:-}" ] && [ -f /request/proton-refresh ]; then
-    case $recorded in
-        disable*) echo 'Cannot refresh Proton runtime DLLs: Wine updates are disabled' >&2; exit 4;;
-    esac
-    boot=yes
-elif [ ! -f "$ready" ] || needs_update; then
-    boot=yes
-fi
-if [ "$boot" = yes ]; then
+if [ ! -f "$ready" ] || needs_update; then
     # wineboot writes the timestamp *before* installing. Invalidate the old
     # marker first so a failed upgrade is retried even if the stamp advanced.
     rm -f "$ready"
     if [ -f /request/prepare ] || [ "$recorded" = "$inf_time" ]; then
-        # Preparation, interrupted bootstrap and runtime refresh need the INF
+        # Explicit preparation and an interrupted bootstrap both need the INF
         # pass. --restart avoids running startup programs under overrides.
-        bootstrap wineboot.exe --update --restart
+        set -- wineboot.exe --update --restart
     else
-        bootstrap cmd.exe /d /c exit 0
+        set -- cmd.exe /d /c exit 0
     fi
+    if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then
+        # Wine must not install the external runtime into the prefix. Limit
+        # the environment change to the bootstrap family, including its wait.
+        (unset WINEDLLPATH PROTON_EAC_RUNTIME; bootstrap "$@")
+    else
+        bootstrap "$@"
+    fi
+    # Readiness records Wine's successful update, independent of the mounts.
+    touch "$ready"
+    if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then check_proton_mounts; fi
 fi
-
-# The host verifies the runtime bytes. Check Wine's installation even on a
-# warm launch, before publishing readiness or starting another Wine process.
-if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then
-    windows=$WINEPREFIX/drive_c/windows
-    for dir in "$WINEPREFIX/drive_c" "$windows" "$windows/system32" "$windows/syswow64"; do
-        [ ! -L "$dir" ] || invalid_proton_path "$dir"
-    done
-    for dll in "$windows/system32/easyanticheat.dll" \
-               "$windows/system32/easyanticheat_x64.dll" \
-               "$windows/syswow64/easyanticheat_x86.dll"; do
-        [ ! -L "$dll" ] && [ -f "$dll" ] && [ -s "$dll" ] &&
-            [ "$(stat -c %h "$dll")" = 1 ] || invalid_proton_path "$dll"
-    done
-fi
-if [ "$boot" = yes ]; then touch "$ready"; fi
 
 cd "$WINEPREFIX/drive_c"
 [ "$(readlink ../dosdevices/c:)" = '../drive_c' ] && [ "$(readlink ../dosdevices/z:)" = / ] || exit 4

@@ -27,7 +27,8 @@ KEEP_CAMERA_ROWS = 'FINEWINE_KEEP_CAMERA_ROWS'
 DUALSTACK_IPV4_OPTIONS = 'FINEWINE_DUALSTACK_IPV4_OPTIONS'
 FILE_MEMORY_LIMITS = {'WINE_DISABLE_SFN': 1, 'WINE_RAM_REPORTING_BIAS': 1048576}
 
-# Steam's public Proton EasyAntiCheat Runtime, build 10437216.
+# Steam's public Proton EasyAntiCheat Runtime. Pin the selection and files together.
+PROTON_BUILD = b'10437216\n'
 PROTON_RUNTIME = {
     'v2/lib32/easyanticheat_x86.dll': '7a19573910e775dab97def92d7bea97125534a8c56b1849bf64e0224782125bb',
     'v2/lib32/easyanticheat_x86.so': 'c61646ca21bb33d0b738c8d86a540c8bdc7026d7027b069e5e9fcd80a20efc1a',
@@ -143,27 +144,41 @@ def proton_file(path, digest):
     return data
 
 
-def prepare_proton_runtime(state, request, home, options, variables):
+def prepare_proton_runtime(state, request, home, options, variables, bindings):
     if options.get('nativeSyscalls') is not True:
         return
     snapshot = None
     try:
-        if not proton_entries(state, {'proton-eac'}):
+        # Selection belongs to this UUID's host state, never the archived guest home.
+        marker = state / 'proton-eac.enabled'
+        if not proton_entries(state, {marker.name}):
             return
-        if proton_entries(request, {'proton-eac', 'proton-refresh'}):
+        info = marker.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size != len(PROTON_BUILD):
+            fail('invalid Proton runtime selection')
+        with regular_file(marker) as f:
+            opened = os.fstat(f.fileno())
+            if (not os.path.samestat(info, opened) or opened.st_uid != os.getuid() or
+                    opened.st_mode & 0o077 or opened.st_nlink != 1 or
+                    f.read(len(PROTON_BUILD) + 1) != PROTON_BUILD):
+                fail('unsafe or unrecognized Proton runtime selection')
+        if not proton_entries(state, {'proton-eac'}):
+            fail('missing Proton runtime')
+        if proton_entries(request, {'proton-eac'}):
             fail('conflicting Proton runtime request')
         source = state / 'proton-eac'
         proton_entries(source, {'v2'}, exact=True)
         proton_entries(source / 'v2', {'lib32', 'lib64'}, exact=True)
 
+        missing = []
         windows = home
         for name in ('prefix', 'drive_c', 'windows'):
-            if not proton_entries(windows, {name}):
-                windows = None
-                break
-            windows /= name
-        systems = proton_entries(windows, {'system32', 'syswow64'})
-        refresh = False
+            child = windows / name
+            if missing or not proton_entries(windows, {name}):
+                missing.append(child)
+            windows = child
+        systems = proton_entries(None if missing else windows, {'system32', 'syswow64'})
+        mounts = {}
         (request / 'proton-eac').mkdir(mode=0o700)
         snapshot = request / 'proton-eac'
         (snapshot / 'v2').mkdir(mode=0o700)
@@ -175,26 +190,39 @@ def prepare_proton_runtime(state, request, home, options, variables):
             dlls = {name for name in files if name.endswith('.dll')}
             destination = windows / system if system in systems else None
             present = proton_entries(destination, dlls)
-            if present != dlls:
-                refresh = True
+            if destination is None:
+                missing.append(windows / system)
             (snapshot / folder).mkdir(mode=0o700)
             for name, digest in files.items():
                 if name in present:
                     proton_file(destination / name, digest)
                 # Share only the bytes we hashed, never a link or a reopened source.
                 data = proton_file(source / folder / name, digest)
-                with (snapshot / folder / name).open('xb') as f:
+                staged = snapshot / folder / name
+                with staged.open('xb') as f:
                     f.write(data)
-        if refresh:
-            (request / 'proton-refresh').touch(mode=0o600, exist_ok=False)
+                if name in dlls:
+                    guest = f'/home/user/prefix/drive_c/windows/{system}/{name}'
+                    if guest in bindings:
+                        fail('conflicting Proton runtime binding')
+                    mounts[guest] = staged
+
+        # Synthetic LKD mount ancestors would prevent Wine creating real directories.
+        # Only create missing directories after validating every source and destination.
+        for directory in missing:
+            safe_directory(directory)
     except (OSError, RuntimeError, ValueError):
         # Only roll back a directory we successfully created in this request.
         if snapshot is not None:
-            shutil.rmtree(snapshot)
+            try:
+                shutil.rmtree(snapshot)
+            except OSError:
+                raise ValueError('could not remove incomplete Proton runtime snapshot') from None
         # Directory and file errors can include private host paths.
         raise ValueError('unsafe, incomplete or conflicting Proton EasyAntiCheat runtime') from None
     variables.update(PROTON_EAC_RUNTIME='/request/proton-eac',
                      WINEDLLPATH='/request/proton-eac/v2/lib32:/request/proton-eac/v2/lib64')
+    bindings.update(mounts)
 
 
 SYSTEM_FONTS = Path('/System/Library/Fonts')
@@ -639,7 +667,8 @@ def session(state, request, scratch, lock):
         variables[DUALSTACK_IPV4_OPTIONS] = '1' if compatibility[DUALSTACK_IPV4_OPTIONS] else '0'
     if options.get('nativeSyscalls') is True:
         variables['WINE_HACK_NATIVE_SYSCALLS'] = '1'
-    prepare_proton_runtime(state, request, home, options, variables)
+    file_bindings = {}
+    prepare_proton_runtime(state, request, home, options, variables, file_bindings)
     variables.update(prepare_locale(options.get('locale'), bindings))
     variables.update(prepare_timezone(bindings))
     with ExitStack() as stack:
@@ -671,6 +700,10 @@ def session(state, request, scratch, lock):
             # private backing file immediately; no host paths reach Wine.
             directory = stack.enter_context(tempfile.TemporaryDirectory(prefix='.zero-', dir=state))
             env.update(LKD_FINEWINE_ZERO_PAGES='1', LKD_FINEWINE_ZERO_DIR=directory)
+        if file_bindings:
+            # The separate regular-file transport is always read-only.
+            env['FEXDARWIN_FILE_BIND'] = ';'.join(
+                f'{name}={host_path(path)}' for name, path in file_bindings.items())
         if type(options.get('ntSync', True)) is not bool:
             fail('invalid synchronization mode')
         if options.get('ntSync') is False:

@@ -13,10 +13,16 @@ import unittest
 SESSION = Path(__file__).resolve().parents[1] / 'scripts/fex-x64/wine-session.sh'
 NORMAL = 'winemenubuilder.exe=d;winedbg.exe=d'
 BOOT = NORMAL + ';mscoree,mshtml='
-WINE = r'''
+TRACE = r'''
+record() {
+    printf '%s|%s%s%s\n' "$1" "$WINEDLLOVERRIDES" \
+        "${PROTON_EAC_RUNTIME+|$PROTON_EAC_RUNTIME}" "${WINEDLLPATH+|$WINEDLLPATH}" >> "$HOME/calls"
+}
+'''
+WINE = TRACE + r'''
 case "$1" in
     cmd.exe|wineboot.exe)
-        printf '%s|%s\n' "$*" "$WINEDLLOVERRIDES" >> "$HOME/calls"
+        record "$*"
         # Like wineboot, the timestamp can advance before installation fails.
         if [ "$MODE" != stale ]; then
             printf '%s\r\n' "$MTIME" > "$WINEPREFIX/.update-timestamp"
@@ -25,22 +31,19 @@ case "$1" in
         printf 'registry\n' > "$WINEPREFIX/system.reg"
         windows=$WINEPREFIX/drive_c/windows
         touch "$windows/system32/kernel32.dll"
-        if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then
-            mkdir -p "$windows/syswow64"
-            printf 'amd64\n' > "$windows/system32/easyanticheat.dll"
-            printf 'amd64\n' > "$windows/system32/easyanticheat_x64.dll"
-            if [ "$MODE" != incomplete ]; then
-                printf 'i386\n' > "$windows/syswow64/easyanticheat_x86.dll"
-            fi
+        if [ "$MODE" = detach ]; then
+            dll=$windows/syswow64/easyanticheat_x86.dll
+            mv "$dll" "$dll.mounted"
+            cp "$dll.mounted" "$dll"
         fi
         ;;
     'C:\windows\system32\fex-x64-launch.exe')
-        printf 'app|%s\n' "$WINEDLLOVERRIDES" >> "$HOME/calls" ;;
+        record app ;;
     *) exit 99 ;;
 esac
 '''
-SERVER = r'''
-printf 'server %s|%s\n' "$1" "$WINEDLLOVERRIDES" >> "$HOME/calls"
+SERVER = TRACE + r'''
+record "server $1"
 if [ "$MODE" = wait-fail ] && [ "$1" = -w ]; then exit 24; fi
 '''
 
@@ -55,8 +58,8 @@ class BootstrapTests(unittest.TestCase):
         self.ready = self.prefix / '.finewine-ready'
         self.windows = self.prefix / 'drive_c/windows'
         (self.windows / 'system32').mkdir(parents=True)
-        self.refresh = self.home / 'request/proton-refresh'
-        self.refresh.parent.mkdir()
+        self.runtime = self.home / 'request/proton-eac'
+        self.dllpath = f'{self.runtime}/v2/lib32:{self.runtime}/v2/lib64'
         devices = self.prefix / 'dosdevices'
         devices.mkdir()
         (devices / 'c:').symlink_to('../drive_c')
@@ -67,12 +70,18 @@ class BootstrapTests(unittest.TestCase):
         self.bin = self.home / 'bin'
         self.bin.mkdir()
         (self.bin / 'probe.exe').touch()
-        # Translate only the guest's absolute paths and GNU stat syntax.
+        # Translate guest paths and GNU stat syntax. Only the exact fixture
+        # inodes registered below report their bound file's identity.
         self.script = (SESSION.read_text().replace('/opt/finewine/', '"$HOME/bin"/')
-                       .replace('/request/', '"$HOME/request"/'))
+                       .replace('/request', '"$HOME/request"'))
         flags = '-f %m' if sys.platform == 'darwin' else '-c %Y'
-        links = '-f %l' if sys.platform == 'darwin' else '-c %h'
-        stat = f'''if [ "$1 $2" = '-c %h' ]; then exec /usr/bin/stat {links} "$3"; fi
+        identity = '-f %l:%d:%i' if sys.platform == 'darwin' else '-c %h:%d:%i'
+        stat = f'''if [ "$1 $2" = '-c %h:%d:%i' ]; then
+    id=$(/usr/bin/stat {identity} "$3")
+    if [ -f "$HOME/binds/$id" ]; then read -r id < "$HOME/binds/$id"; fi
+    echo "$id"
+    exit
+fi
 [ "$*" = '-c %Y /opt/wine/share/wine/wine.inf' ] || exit 98
 exec /usr/bin/stat {flags} "$HOME/wine.inf"\n'''
         for name, code in [('wine', WINE), ('wineserver', SERVER), ('stat', stat)]:
@@ -80,13 +89,37 @@ exec /usr/bin/stat {flags} "$HOME/wine.inf"\n'''
             tool.write_text('#!/bin/sh\nset -eu\n' + code)
             tool.chmod(0o700)
 
-    def session(self, mode='ok', status=0, overrides=NORMAL, proton=False):
+    def mount_runtime(self):
+        def identity(path):
+            info = path.stat()
+            return f'{info.st_nlink}:{info.st_dev}:{info.st_ino}'
+
+        # Model file binds without privileges or hard links. A replacement
+        # file has its own inode, even if it contains exactly the same bytes.
+        binds = self.home / 'binds'
+        binds.mkdir()
+        for lib, system, name in [
+            ('lib64', 'system32', 'easyanticheat.dll'),
+            ('lib64', 'system32', 'easyanticheat_x64.dll'),
+            ('lib32', 'syswow64', 'easyanticheat_x86.dll'),
+        ]:
+            source = self.runtime / 'v2' / lib / name
+            mounted = self.windows / system / name
+            source.parent.mkdir(parents=True, exist_ok=True)
+            mounted.parent.mkdir(exist_ok=True)
+            source.write_bytes(name.encode())
+            mounted.write_bytes(source.read_bytes())
+            (binds / identity(mounted)).write_text(identity(source) + '\n')
+
+    def session(self, mode='ok', status=0, overrides=NORMAL, proton=False, dllpath=None):
         calls = self.home / 'calls'
         calls.write_text('')
         env = dict(PATH=f'{self.bin}:/usr/bin:/bin', HOME=str(self.home), WINEPREFIX=str(self.prefix),
                    WINEDLLOVERRIDES=overrides, MTIME=str(int(self.inf.stat().st_mtime)), MODE=mode)
         if proton:
-            env['PROTON_EAC_RUNTIME'] = '/request/proton-eac'
+            env.update(PROTON_EAC_RUNTIME=str(self.runtime), WINEDLLPATH=self.dllpath)
+        if dllpath is not None:
+            env['WINEDLLPATH'] = dllpath
         shell = '/bin/dash' if Path('/bin/dash').is_file() else '/bin/sh'
         result = subprocess.run([shell, '-s'], input=self.script, text=True, env=env,
                                 cwd=self.home, capture_output=True, timeout=5)
@@ -141,78 +174,108 @@ exec /usr/bin/stat {flags} "$HOME/wine.inf"\n'''
                 self.assertEqual(self.session(), retry + self.launch)
                 self.assertEqual(self.session(), self.launch)
 
-    def test_proton_refreshes_current_prefix_once(self):
+    @property
+    def proton_launch(self):
+        return [f'{call}|{self.runtime}|{self.dllpath}' for call in self.launch]
+
+    def test_unselected_boot_keeps_inherited_dllpath(self):
+        dllpath = '/opt/custom/wine'
+        self.assertEqual(self.session(dllpath=dllpath),
+                         [f'{call}|{dllpath}' for call in self.boot + self.launch])
+
+    def test_proton_selection_never_updates_a_ready_prefix(self):
         self.session()
-        self.refresh.touch()
-        self.assertEqual(self.session(proton=True), self.update + self.launch)
-        self.assertTrue(self.ready.is_file())
-        # The next request has all three DLLs and no refresh marker.
-        self.refresh.unlink()
-        self.assertEqual(self.session(proton=True), self.launch)
-
-    def test_proton_uses_one_boot_for_fresh_stale_and_interrupted_prefixes(self):
-        self.refresh.touch()
-        self.assertEqual(self.session(proton=True), self.boot + self.launch)
-        x86 = self.windows / 'syswow64/easyanticheat_x86.dll'
-        x86.unlink()
-        self.stamp.write_bytes(b'123\r\n')
-        self.assertEqual(self.session(proton=True), self.boot + self.launch)
-        x86.unlink()
-        self.ready.unlink()
-        self.assertEqual(self.session(proton=True), self.update + self.launch)
-
-    def test_proton_refuses_refresh_when_wine_updates_are_disabled(self):
-        self.session(proton=True)
-        self.stamp.write_bytes(b'disable-by-user\r\n')
-        self.assertEqual(self.session(proton=True), self.launch)
+        self.mount_runtime()
+        for stamp in (b'1700000000\n', b'disable-by-user\r\n'):
+            with self.subTest(stamp=stamp):
+                self.stamp.write_bytes(stamp)
+                self.assertEqual(self.session(proton=True), self.proton_launch)
+                self.assertEqual(self.stamp.read_bytes(), stamp)
+                self.assertTrue(self.ready.is_file())
         (self.windows / 'system32/easyanticheat.dll').unlink()
-        self.refresh.touch()
         self.assertEqual(self.session(status=4, proton=True), [])
         self.assertTrue(self.ready.is_file())
-        self.ready.unlink()
-        self.assertEqual(self.session(status=4, proton=True), [])
-        self.assertFalse(self.ready.exists())
         self.assertEqual(self.stamp.read_bytes(), b'disable-by-user\r\n')
+        self.assertEqual(self.session(), self.launch)
 
-    def test_proton_retries_failed_and_partial_installations(self):
-        self.session()
-        self.refresh.touch()
-        for mode, status in [('fail', 23), ('incomplete', 4), ('wait-fail', 24)]:
-            with self.subTest(mode=mode):
-                self.assertEqual(self.session(mode, status, proton=True), self.update)
-                self.assertFalse(self.ready.exists())
-        # The files landed before the server wait failed. Readiness still
-        # requires another successful boot, even without a new refresh request.
-        self.refresh.unlink()
-        self.assertEqual(self.session(proton=True), self.update + self.launch)
-        self.assertEqual(self.session(proton=True), self.launch)
+    def test_proton_boot_isolated_for_fresh_stale_and_interrupted_prefixes(self):
+        self.mount_runtime()
+        policy = NORMAL + ';mscoree=n,b'
+        self.assertEqual(self.session(proton=True, overrides=policy),
+                         [call.replace(NORMAL, policy) for call in self.boot + self.proton_launch])
+        self.stamp.write_bytes(b'123\r\n')
+        self.assertEqual(self.session(proton=True), self.boot + self.proton_launch)
+        self.ready.unlink()
+        self.assertEqual(self.session(proton=True), self.update + self.proton_launch)
 
-    def test_proton_rechecks_dlls_before_warm_launch(self):
-        for name, damage in [
-            ('system32/easyanticheat.dll', Path.touch),
-            ('system32/easyanticheat_x64.dll', Path.mkdir),
-            ('syswow64/easyanticheat_x86.dll', lambda dll: dll.symlink_to(self.stamp)),
-            ('system32/easyanticheat_x64.dll', lambda dll: os.link(self.stamp, dll)),
-        ]:
-            with self.subTest(name=name):
-                self.session(proton=True)
-                dll = self.windows / name
-                dll.unlink()
-                damage(dll)
-                self.assertEqual(self.session(status=4, proton=True), [])
-                self.assertFalse(self.ready.exists())
-                if dll.is_dir():
-                    dll.rmdir()
-                else:
-                    dll.unlink()
-
-    def test_proton_rejects_linked_system_directory(self):
-        self.session(proton=True)
-        wow64 = self.windows / 'syswow64'
-        wow64.rename(self.windows / 'elsewhere')
-        wow64.symlink_to('elsewhere')
-        self.assertEqual(self.session(status=4, proton=True), [])
+    def test_proton_boot_failure_requires_a_successful_retry(self):
+        self.mount_runtime()
+        self.assertEqual(self.session('fail', 23, proton=True), self.boot)
         self.assertFalse(self.ready.exists())
+        self.assertEqual(self.session('wait-fail', 24, proton=True), self.update)
+        self.assertFalse(self.ready.exists())
+        self.assertEqual(self.session(proton=True), self.update + self.proton_launch)
+
+    def test_proton_requires_all_mounts_before_boot(self):
+        self.mount_runtime()
+        for name in ('system32/easyanticheat.dll', 'system32/easyanticheat_x64.dll',
+                     'syswow64/easyanticheat_x86.dll'):
+            with self.subTest(name=name):
+                dll = self.windows / name
+                bound = dll.rename(dll.with_suffix('.mounted'))
+                self.assertEqual(self.session(status=4, proton=True), [])
+                dll.write_bytes(bound.read_bytes())
+                self.assertEqual(self.session(status=4, proton=True), [])
+                bound.replace(dll)
+        self.assertFalse(self.stamp.exists())
+        self.assertFalse(self.ready.exists())
+        self.assertEqual(self.session(status=4, proton=True, dllpath='/other'), [])
+
+    def test_proton_rechecks_mounts_after_boot_before_launch(self):
+        self.mount_runtime()
+        self.assertEqual(self.session('detach', 4, proton=True), self.boot)
+        dll = self.windows / 'syswow64/easyanticheat_x86.dll'
+        dll.with_suffix('.dll.mounted').replace(dll)
+        self.assertEqual(self.session(proton=True), self.proton_launch)
+
+    def test_proton_rejects_hard_link_even_with_matching_identity(self):
+        self.mount_runtime()
+        dll = self.windows / 'system32/easyanticheat.dll'
+        dll.unlink()
+        os.link(self.runtime / 'v2/lib64/easyanticheat.dll', dll)
+        self.assertEqual(self.session(status=4, proton=True), [])
+
+    def test_proton_rechecks_both_files_before_warm_launch(self):
+        self.mount_runtime()
+        self.assertEqual(self.session(proton=True), self.boot + self.proton_launch)
+        for directory in (self.windows / 'system32', self.runtime / 'v2/lib64'):
+            dll = directory / 'easyanticheat_x64.dll'
+            data = dll.read_bytes()
+            with self.subTest(directory=directory):
+                dll.write_bytes(b'')
+                self.assertEqual(self.session(status=4, proton=True), [])
+                dll.write_bytes(data)
+                original = dll.rename(directory / 'original')
+                self.assertEqual(self.session(status=4, proton=True), [])
+                dll.symlink_to(original)
+                self.assertEqual(self.session(status=4, proton=True), [])
+                dll.unlink()
+                dll.mkdir()
+                self.assertEqual(self.session(status=4, proton=True), [])
+                dll.rmdir()
+                original.rename(dll)
+                self.assertTrue(self.ready.is_file())
+                self.assertEqual(self.session(proton=True), self.proton_launch)
+
+    def test_proton_rejects_redirected_directories(self):
+        self.mount_runtime()
+        for directory in (self.windows / 'syswow64', self.runtime / 'v2/lib64'):
+            with self.subTest(directory=directory):
+                elsewhere = directory.rename(directory.with_name('elsewhere'))
+                directory.symlink_to(elsewhere)
+                self.assertEqual(self.session(status=4, proton=True), [])
+                directory.unlink()
+                elsewhere.rename(directory)
 
     def test_reject_link_without_reading_or_replacing_it(self):
         self.stamp.symlink_to(self.inf)
