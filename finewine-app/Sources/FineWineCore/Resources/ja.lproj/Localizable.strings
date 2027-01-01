@@ -379,7 +379,7 @@
 "command.reserved" = "FineWine は選択したプレフィックスに合わせて %@ を設定します。アプリごとには変更できません。";
 "config.debug_card" = "デバッグ";
 "config.debug_footnote" = "Wine デバッグチャンネル (WINEDEBUG)。「-all」は完全非表示で最速、「err+all」はエラーを記録します。";
-"config.fex_debug_detail" = "FEX：空欄または -all でチャンネルを無効にします。ただし、デバッグログが有効な場合は既定の診断チャンネルを使用します。自分で指定したチャンネルが優先されます。";
+"config.fex_debug_detail" = "FEX (WINEDEBUG)：空欄または -all でチャンネルを無効にします。ただし、デバッグログが有効な場合は既定の診断チャンネルを使用します。自分で指定したチャンネルが優先されます。";
 "config.fex_debug_invalid" = "Wine のデバッグチャンネルが無効です。+seh,+tid のようにカンマで区切り、1024 バイト以内で入力してください。";
 "config.streamline_log_title" = "DLSS レイヤー（NVIDIA Streamline）のログを記録";
 "config.streamline_log_desc" = "ゲームは NVIDIA の Streamline を通じて DLSS とフレーム生成を利用します。Streamline は、行ったすべての確認と失敗した項目を記録できます。オンにすると、Streamline を使うゲームがこのプレフィックスの C: ドライブ直下に「%@」を書き出します。ゲームが DLSS を表示しない原因を調べるためのもので、通常はオフのままにしてください。";

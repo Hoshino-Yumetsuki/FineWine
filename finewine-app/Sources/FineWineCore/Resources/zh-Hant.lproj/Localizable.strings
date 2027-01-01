@@ -379,7 +379,7 @@
 "command.reserved" = "FineWine 會依所選容器設定 %@，無法為單一程式更改。";
 "config.debug_card" = "除錯輸出";
 "config.debug_footnote" = "Wine 除錯通道 (WINEDEBUG)。「-all」完全靜音且速度最快；「err+all」記錄錯誤資訊。";
-"config.fex_debug_detail" = "FEX：留白或輸入 -all 時會關閉除錯通道；若已啟用除錯記錄，則改用預設診斷通道。自訂通道優先。";
+"config.fex_debug_detail" = "FEX (WINEDEBUG)：留白或輸入 -all 時會關閉除錯通道；若已啟用除錯記錄，則改用預設診斷通道。自訂通道優先。";
 "config.fex_debug_invalid" = "Wine 除錯通道無效。請用半形逗號分隔，例如 +seh,+tid，最多 1024 位元組。";
 "config.streamline_log_title" = "記錄 DLSS 層（NVIDIA Streamline）日誌";
 "config.streamline_log_desc" = "遊戲透過 NVIDIA 的 Streamline 使用 DLSS 和畫格生成。Streamline 可以記錄它所做的每一項檢查以及哪一項失敗。開啟後，使用它的遊戲會在此前置環境 C: 磁碟的根目錄寫入「%@」。用於查明遊戲為何不提供 DLSS；平時請保持關閉。";

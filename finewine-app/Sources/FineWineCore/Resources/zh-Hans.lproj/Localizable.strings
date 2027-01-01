@@ -379,7 +379,7 @@
 "command.reserved" = "FineWine 根据所选容器设置 %@，不能为单个程序更改。";
 "config.debug_card" = "调试输出";
 "config.debug_footnote" = "Wine 调试输出通道 (WINEDEBUG)。“-all”完全静默且速度最快；“err+all”记录错误信息。";
-"config.fex_debug_detail" = "FEX：留空或输入 -all 时关闭调试通道；若已启用调试日志，则改用默认诊断通道。自定义通道优先。";
+"config.fex_debug_detail" = "FEX (WINEDEBUG)：留空或输入 -all 时关闭调试通道；若已启用调试日志，则改用默认诊断通道。自定义通道优先。";
 "config.fex_debug_invalid" = "Wine 调试通道无效。请用英文逗号分隔，例如 +seh,+tid，最多 1024 字节。";
 "config.streamline_log_title" = "记录 DLSS 层（NVIDIA Streamline）日志";
 "config.streamline_log_desc" = "游戏通过 NVIDIA 的 Streamline 使用 DLSS 和帧生成。Streamline 可以记录它所做的每一项检查以及哪一项失败。开启后，使用它的游戏会在此前缀 C: 盘的根目录写入“%@”。用于查明游戏为何不提供 DLSS；平时请保持关闭。";

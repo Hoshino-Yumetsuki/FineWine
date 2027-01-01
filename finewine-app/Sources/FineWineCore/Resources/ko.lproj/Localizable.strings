@@ -379,7 +379,7 @@
 "command.reserved" = "FineWine이 선택한 프리픽스에 맞게 %@ 변수를 설정합니다. 프로그램별로 변경할 수 없습니다.";
 "config.debug_card" = "디버그 출력";
 "config.debug_footnote" = "Wine 디버그 채널(WINEDEBUG). “-all”은 출력을 끄고 가장 빠르며, “err+all”은 오류만 기록합니다.";
-"config.fex_debug_detail" = "FEX: 비워 두거나 -all을 입력하면 채널이 꺼집니다. 단, 디버그 로그가 켜져 있으면 기본 진단 채널을 사용합니다. 직접 지정한 채널이 우선합니다.";
+"config.fex_debug_detail" = "FEX (WINEDEBUG): 비워 두거나 -all을 입력하면 채널이 꺼집니다. 단, 디버그 로그가 켜져 있으면 기본 진단 채널을 사용합니다. 직접 지정한 채널이 우선합니다.";
 "config.fex_debug_invalid" = "Wine 디버그 채널이 올바르지 않습니다. +seh,+tid처럼 쉼표로 구분하여 1024바이트 이내로 입력하세요.";
 "config.streamline_log_title" = "DLSS 레이어(NVIDIA Streamline) 로그 기록";
 "config.streamline_log_desc" = "게임은 NVIDIA의 Streamline을 통해 DLSS와 프레임 생성을 사용합니다. Streamline은 수행한 모든 확인과 실패한 항목을 기록할 수 있습니다. 켜면 Streamline을 쓰는 게임이 이 프리픽스의 C: 드라이브 최상위에 “%@” 파일을 기록합니다. 게임이 DLSS를 제공하지 않는 이유를 찾기 위한 것이며, 평소에는 꺼 두세요.";

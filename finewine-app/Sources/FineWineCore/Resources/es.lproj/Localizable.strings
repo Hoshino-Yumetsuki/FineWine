@@ -395,7 +395,7 @@
 "command.reserved" = "FineWine establece %@ para el prefijo seleccionado. No se puede cambiar para un solo programa.";
 "config.debug_card" = "Depuración";
 "config.debug_footnote" = "Canales de depuración de Wine (WINEDEBUG). “-all” es silencioso y el más rápido; “err+all” registra los errores. La salida va a los registros del prefijo.";
-"config.fex_debug_detail" = "FEX: Deja el campo en blanco o escribe -all para desactivar los canales. Si activas el registro de depuración, se usan los canales de diagnóstico predeterminados. Los canales personalizados tienen prioridad.";
+"config.fex_debug_detail" = "FEX (WINEDEBUG): Deja el campo en blanco o escribe -all para desactivar los canales. Si activas el registro de depuración, se usan los canales de diagnóstico predeterminados. Los canales personalizados tienen prioridad.";
 "config.fex_debug_invalid" = "Los canales de depuración de Wine no son válidos. Sepáralos con comas, por ejemplo: +seh,+tid. Máximo: 1024 bytes.";
 "config.streamline_log_title" = "Registrar la capa de DLSS (NVIDIA Streamline)";
 "config.streamline_log_desc" = "Los juegos llegan a DLSS y a la generación de fotogramas mediante Streamline de NVIDIA, que puede anotar cada comprobación que hace y cuál falla. Con esto activado, un juego que lo usa escribe “%@” en la raíz del disco C: de este prefijo. Sirve para averiguar por qué un juego no ofrece DLSS; si no, déjalo desactivado.";
