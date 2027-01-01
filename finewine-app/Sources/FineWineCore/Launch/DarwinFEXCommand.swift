@@ -10,21 +10,18 @@ public enum FEXCommandTarget: Equatable, Sendable {
         guard let hello, hello.isDarwinFEX, program.isCommand, program.runnerKey == nil else { return nil }
         let path = program.windowsPath
         guard path.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else { return nil }
-        // Match the argument budget of DarwinFEXLaunchPolicy.Invocation, including separators.
-        var remaining = 32767
-        for argument in program.arguments {
-            remaining -= argument.utf16.count + 1
-            guard remaining >= 0, !argument.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
-                return nil
-            }
-        }
-
         if path.hasPrefix("/") {
+            // run-file has no --cwd; never silently discard a guest working directory.
+            guard program.workingDirectory.isEmpty else { return nil }
             let parts = path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
             guard let file = parts.last, file.count > 4,
                   !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) else { return nil }
             switch file.suffix(4).lowercased() {
-            case ".exe": self = .localEXE
+            case ".exe":
+                // runner.py stages the selected Mac file; the host path isn't part of argv.
+                guard Self.acceptsCommandLine(executable: #"C:\FineWineInput\input.exe"#,
+                                              arguments: program.arguments) else { return nil }
+                self = .localEXE
             case ".msi":
                 guard hello.has("fex.msi.v1"), program.environment.isEmpty,
                       Self.acceptsMSIArguments(program.arguments) else { return nil }
@@ -37,9 +34,52 @@ public enum FEXCommandTarget: Equatable, Sendable {
             var draft = FEXProgramDraft()
             draft.executable = path
             guard WindowsPath.driveLetter(path) == "c", path.lowercased().hasSuffix(".exe"),
-                  !draft.suggestedName.isEmpty else { return nil }
+                  !draft.suggestedName.isEmpty,
+                  Self.acceptsCommandLine(executable: path, arguments: program.arguments) else { return nil }
+            let cwd = program.workingDirectory
+            if !cwd.isEmpty {
+                guard cwd.utf16.count <= Self.inputLimit, WindowsPath.driveLetter(cwd) == "c",
+                      cwd == cwd.trimmingCharacters(in: .whitespaces),
+                      let directory = FEXProgramDraft.guestPath(cwd, directory: true),
+                      directory.caseInsensitiveCompare(path) != .orderedSame else { return nil }
+            }
             self = .guestEXE
         }
+    }
+
+    /// Unlike legacy shortcut import, the editable argument field must not silently
+    /// convert a missing closing quote into a different saved command.
+    public static func parsedArguments(_ text: String) -> [String]? {
+        guard !text.contains("\0"), !text.contains(where: \.isNewline) else { return nil }
+        let parsed = ProgramScanner.parseArguments(text)
+        return parsed.balanced ? parsed.arguments : nil
+    }
+
+    // fex-x64-launch.c reserves a trailing NUL in each of its two UTF-16 buffers.
+    private static let inputLimit = 32767 - 1
+
+    /// Check both the NUL-delimited argv file (including its final NUL) and the
+    /// escaped CreateProcessW line. `executable` is the actual guest-side path.
+    public static func acceptsCommandLine(executable: String, arguments: [String]) -> Bool {
+        var records = 0, line = 0
+        func append(_ word: String) -> Bool {
+            if records != 0 { line += 1 } // separator
+            records += word.utf16.count + 1
+            guard records <= inputLimit else { return false }
+            // The helper examines code units, not composed Swift Characters. A
+            // space or quote with an adjoining combining mark still needs quoting.
+            var quoted = word.isEmpty, slashes = 0
+            for unit in word.utf16 {
+                guard unit >= 32, !(127...159).contains(unit) else { return false }
+                line += 1
+                if unit == 0x20 || unit == 0x22 { quoted = true }
+                if unit == 0x22 { line += slashes + 1 }
+                slashes = unit == 0x5c ? slashes + 1 : 0
+            }
+            if quoted { line += 2 + slashes }
+            return line <= inputLimit
+        }
+        return !executable.isEmpty && append(executable) && arguments.allSatisfy(append)
     }
 
     static func acceptsMSIArguments(_ arguments: [String]) -> Bool {

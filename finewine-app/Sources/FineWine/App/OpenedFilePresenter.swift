@@ -99,14 +99,40 @@ import UniformTypeIdentifiers
     /// chosen file in the specified prefix, never in an automatically created fallback.
     static func runFile(in prefix: Prefix, model: AppModel, selectPrefix: Bool = false) {
         Task {
-            guard let file = await browse(in: prefix, model: model, allowInstalled: true),
+            guard let file = await browse(in: prefix, model: model),
                   let current = currentPrefix(prefix, in: model) else { return }
             if selectPrefix { model.selection = current.id }
             await model.runOpenedFile(file, in: current)
         }
     }
 
-    static func browse(in prefix: Prefix, model: AppModel, allowInstalled: Bool = false) async -> URL? {
+    /// A command may specify a local installer. An installed program may only
+    /// store the guest path of a verified executable on its own C: drive.
+    static func browseCommand(in prefix: Prefix, model: AppModel, installedOnly: Bool = false) async -> String? {
+        let revision = model.restoreRevisions[prefix.id, default: 0], runtimes = model.runtimes
+        guard let file = await browse(in: prefix, model: model, installedOnly: installedOnly) else { return nil }
+        let choice = await Task.detached(priority: .userInitiated) {
+            launchChoice(for: file, in: prefix, runtimes: runtimes)
+        }.value
+        guard !Task.isCancelled, model.restoreRevisions[prefix.id, default: 0] == revision,
+              let current = currentPrefix(prefix, in: model),
+              model.runtime(for: current) == runtimes.runtime(forPrefixRuntimeID: prefix.metadata.runtimeID),
+              let path = editorPath(for: file, choice: choice, installedOnly: installedOnly) else {
+            report(file.lastPathComponent, unsupported: true, in: model)
+            return nil
+        }
+        return path
+    }
+
+    nonisolated static func editorPath(for file: URL, choice: LaunchChoice?, installedOnly: Bool) -> String? {
+        switch choice {
+        case .installed(let program): return program.windowsPath
+        case .external where !installedOnly: return file.path
+        default: return nil
+        }
+    }
+
+    private static func browse(in prefix: Prefix, model: AppModel, installedOnly: Bool = false) async -> URL? {
         let runtimes = model.runtimes
         let support = await Task.detached(priority: .userInitiated) {
             OpenedFileSupport.resolve(for: prefix, runtimes: runtimes)
@@ -118,18 +144,23 @@ import UniformTypeIdentifiers
             return nil
         }
         let panel = NSOpenPanel()
-        panel.message = tr("dialog.choose_executable", prefix.name)
-        if case let .fex(msi) = support { panel.message += msi ? " · AMD64 .exe / .msi" : " · AMD64 .exe" }
-        panel.allowedContentTypes = support.fileExtensions.compactMap { UTType(filenameExtension: $0) }
+        panel.message = installedOnly ? tr("dialog.choose_program_in_prefix") : tr("dialog.choose_executable", prefix.name)
+        if case let .fex(msi) = support { panel.message += msi && !installedOnly ? " · AMD64 .exe / .msi" : " · AMD64 .exe" }
+        panel.allowedContentTypes = (installedOnly ? ["exe"] : support.fileExtensions).compactMap { UTType(filenameExtension: $0) }
         panel.allowsOtherFileTypes = false
         panel.canChooseDirectories = false
         panel.resolvesAliases = false
-        // Only the Run File action accepts an installed C: program. Editors that
-        // return a host path must never store a private state path as a command.
-        let drive = allowInstalled && prefix.isFEXMetadataPrefix ? await Task.detached(priority: .userInitiated) {
+        let drive = prefix.isFEXMetadataPrefix ? await Task.detached(priority: .userInitiated) {
             DarwinFEXDrive.url(for: prefix)
         }.value : nil
-        let filter = OpenedFilePanelFilter(support, drive: drive)
+        if installedOnly {
+            guard let drive else {
+                model.show(FineWineError(tr("error.destination_unavailable")), title: tr("context.show_drive_c"))
+                return nil
+            }
+            panel.directoryURL = drive
+        }
+        let filter = OpenedFilePanelFilter(support, drive: drive, installedOnly: installedOnly)
         panel.delegate = filter
         defer { panel.delegate = nil }
         guard withExtendedLifetime(filter, { panel.runModal() }) == .OK, let file = panel.url else { return nil }
@@ -152,17 +183,19 @@ import UniformTypeIdentifiers
 @MainActor private final class OpenedFilePanelFilter: NSObject, NSOpenSavePanelDelegate {
     let support: OpenedFileSupport
     let drive: URL?
+    let installedOnly: Bool
 
-    init(_ support: OpenedFileSupport, drive: URL?) {
+    init(_ support: OpenedFileSupport, drive: URL?, installedOnly: Bool) {
         self.support = support
         self.drive = drive
+        self.installedOnly = installedOnly
     }
 
     func accepts(_ url: URL) -> Bool {
         // This is a row filter, not authorization. launchChoice does the descriptor
         // and ownership checks again after the modal event loop has returned.
         if let drive, url.path.hasPrefix(drive.path + "/") { return url.pathExtension.lowercased() == "exe" }
-        return support.accepts(url)
+        return !installedOnly && support.accepts(url)
     }
 
     func panel(_ sender: Any, shouldEnable url: URL) -> Bool {

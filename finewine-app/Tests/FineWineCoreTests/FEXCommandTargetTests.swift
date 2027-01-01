@@ -27,6 +27,55 @@ final class FEXCommandTargetTests: XCTestCase {
         }
     }
 
+    func testEditableArgumentsKeepEmptyAndEscapedValuesButRejectOpenQuotes() {
+        let arguments = ["", "two words", #"C:\A Folder\"#, #"before\"after"#]
+        let line = arguments.map(ProgramScanner.quotedArgument).joined(separator: " ")
+        XCTAssertEqual(FEXCommandTarget.parsedArguments(line), arguments)
+        XCTAssertEqual(FEXCommandTarget.parsedArguments(""), [])
+        XCTAssertNil(FEXCommandTarget.parsedArguments("two\0words"))
+        XCTAssertNil(FEXCommandTarget.parsedArguments("two\u{2028}words"))
+        XCTAssertNil(FEXCommandTarget.parsedArguments(#"--name "not closed"#))
+        XCTAssertNil(FEXCommandTarget.parsedArguments(#""C:\A Folder\""#))
+    }
+
+    func testCommandWorkingDirectoryIsASeparateGuestPathOnly() {
+        var program = command(#"C:\Game.exe"#)
+        for directory in ["", #"c:\"#, #"C:\Folder Name\"#] {
+            program.workingDirectory = directory
+            XCTAssertEqual(FEXCommandTarget(program, hello: hello), .guestEXE)
+        }
+        for directory in [#"Z:\"#, #"C:\folder\..\other"#, #"C:\GAME.EXE\"#, #"C:\folder "#,
+                          #""C:\folder""#, "/tmp", #"C:\"# + String(repeating: "x", count: 32764)] {
+            program.workingDirectory = directory
+            XCTAssertNil(FEXCommandTarget(program, hello: hello))
+        }
+        for file in ["/example/game.exe", "/example/setup.msi"] {
+            var local = command(file)
+            local.workingDirectory = #"C:\folder"#
+            XCTAssertNil(FEXCommandTarget(local, hello: hello))
+        }
+    }
+
+    func testBudgetIncludesGuestExecutableNULRecordsAndEscapedCommandLine() {
+        // Compute the limits by materializing the two formats the helper consumes.
+        func check(_ path: String, stagedAs guest: String? = nil, arguments: [String] = []) {
+            let words = [guest ?? path] + arguments
+            let records = words.map { $0 + "\0" }.joined()
+            let line = words.map(ProgramScanner.quotedArgument).joined(separator: " ")
+            // One more unquoted argument requires a record NUL and a separating space.
+            let room = 32766 - max(records.utf16.count, line.utf16.count) - 1
+            let filler = String(repeating: "x", count: room)
+            XCTAssertNotNil(FEXCommandTarget(command(path, arguments + [filler]), hello: hello))
+            XCTAssertNil(FEXCommandTarget(command(path, arguments + [filler + "x"]), hello: hello))
+        }
+        check(#"C:\a.exe"#)
+        check(#"C:\Program Files\工具🛠.exe"#, arguments: ["", "🛠", #"C:\Folder Name\\"#, #"three\\\"quotes"#])
+        check("/a.exe", stagedAs: #"C:\FineWineInput\input.exe"#)
+        check("/example/a very long Mac name not seen by CreateProcessW.exe", stagedAs: #"C:\FineWineInput\input.exe"#)
+        let combining = String(repeating: "\"\u{301}", count: 11_000)
+        XCTAssertNil(FEXCommandTarget(command(#"C:\game.exe"#, [combining]), hello: hello))
+    }
+
     func testMSIRequiresItsOwnFeatureAndOnlyOneOptionalQuietSwitch() {
         let path = "/example/Installer File.MsI"
         for args in [[], ["/qn"], ["/quiet"], ["/QN"], ["/Quiet"]] {
@@ -69,7 +118,9 @@ final class FEXCommandTargetTests: XCTestCase {
         var metadata = PrefixMetadata(name: "Commands", runtimeID: runtime.id)
         metadata.runnerTarget = setup.target
         metadata.programs = [command("notepad"), command(#"C:\file.txt"#), command(#"C:\Setup.msi"#),
-                             command("/example/Setup.msi", ["/bad"]), command("/example/.exe")]
+                             command("/example/Setup.msi", ["/bad"]), command("/example/.exe"),
+                             command(#"C:\tool.exe"#, [String(repeating: "x", count: 32766)]),
+                             command("/example/game.exe", [String(repeating: "x", count: 32766)])]
         let prefix = Prefix(metadata: metadata, directory: sandbox.root)
         let service = PrefixService(paths: sandbox.paths, runner: RecordingRunner())
         for program in metadata.programs {

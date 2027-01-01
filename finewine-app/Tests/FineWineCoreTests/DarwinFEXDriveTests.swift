@@ -79,6 +79,10 @@ final class DarwinFEXDriveTests: XCTestCase {
     private func refused(_ url: URL, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertTrue(DarwinFEXDrive.isInState(url), file: file, line: line)
         XCTAssertNil(drive.windowsPath(for: url, in: prefix), file: file, line: line)
+        if url.path.hasPrefix(c.path + "/") {
+            let path = "C:\\" + url.path.dropFirst(c.path.count + 1).replacingOccurrences(of: "/", with: "\\")
+            XCTAssertNil(drive.executableURL(for: Program(name: "Tool", windowsPath: path), in: prefix), file: file, line: line)
+        }
         XCTAssertFalse(OpenedFilePolicy.acceptsFile(url), file: file, line: line)
         XCTAssertFalse(OpenedFileSupport.fex(msi: true).accepts(url), file: file, line: line)
         XCTAssertFalse(OpenedFileSupport.wine(runs32Bit: true).accepts(url), file: file, line: line)
@@ -87,6 +91,30 @@ final class DarwinFEXDriveTests: XCTestCase {
             XCTAssertTrue(route == .unavailable || route == .unsupported, file: file, line: line)
             XCTAssertFalse(route.offersCreation, file: file, line: line)
         }
+    }
+
+    func testShowExecutableUsesOnlyTheVerifiedGuestDrive() throws {
+        try seed()
+        var program = Program(name: "Example", windowsPath: #"c:\Program Files\示例\Run Me.EXE"#)
+        XCTAssertEqual(drive.executableURL(for: program, in: prefix)?.path, exe.path)
+        program.runnerKey = "probe"
+        XCTAssertNil(drive.executableURL(for: program, in: prefix))
+        program.runnerKey = nil
+        program.isCommand = true
+        XCTAssertNil(drive.executableURL(for: program, in: prefix))
+        program.isCommand = false
+        for path in [exe.path, #"C:Run Me.EXE"#, #"Z:\Run Me.EXE"#, #"C:\..\Game.exe"#, #"C:\Program Files\\示例\Run Me.EXE"#] {
+            program.windowsPath = path
+            XCTAssertNil(drive.executableURL(for: program, in: prefix), path)
+        }
+        let downloads = c.appendingPathComponent("users/user/Downloads/Test.exe")
+        try write(downloads, image())
+        program.windowsPath = #"C:\users\user\Downloads\Test.exe"#
+        XCTAssertEqual(drive.executableURL(for: program, in: prefix)?.path, downloads.path)
+        prefix.metadata.settings.keepFEXDownloadsInPrefix = false
+        try write(metadata, JSONEncoder().encode(prefix.metadata))
+        XCTAssertNil(drive.executableURL(for: program, in: prefix))
+        XCTAssertNil(drive.windowsPath(for: downloads, in: prefix))
     }
 
     func testOnlyTheOwnedCDriveWinsBothPoliciesEvenWhenNotListed() throws {

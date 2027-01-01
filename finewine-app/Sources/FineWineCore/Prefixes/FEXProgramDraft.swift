@@ -28,22 +28,34 @@ public struct FEXProgramDraft: Equatable, Sendable {
     public var suggestedName: String { path.map { String(WindowsPath.lastComponent($0).dropLast(4)) } ?? "" }
     public var suggestedDirectory: String { path.map(WindowsPath.directory) ?? "" }
 
-    public func program(in prefix: PrefixMetadata) -> Result<Program, Problem> {
+    /// Editing is only allowed for an existing, unkeyed installed program. Keep
+    /// its identity, shortcut, launch options and artwork; update only these fields.
+    public func program(in prefix: PrefixMetadata, replacing item: Program? = nil) -> Result<Program, Problem> {
         guard Self.supports(prefix) else { return .failure(.unsupportedPrefix) }
-        guard let path else { return .failure(.executable) }
+        if let item {
+            guard !item.isCommand, item.runnerKey == nil,
+                  let saved = prefix.programs.first(where: { $0.id == item.id }),
+                  !saved.isCommand, saved.runnerKey == nil else { return .failure(.unsupportedPrefix) }
+            guard !name.isEmpty else { return .failure(.name) }
+        }
+        guard let path, FEXCommandTarget.acceptsCommandLine(executable: path, arguments: []) else { return .failure(.executable) }
         let title = (name.isEmpty ? suggestedName : name).trimmingCharacters(in: .whitespaces)
         guard !title.isEmpty, title != ".", title != "..", Self.singleLine(name),
               !title.contains("/"), !title.contains("\\") else { return .failure(.name) }
         let directory = workingDirectory.isEmpty ? WindowsPath.directory(path) : workingDirectory
-        guard let cwd = Self.guestPath(directory, directory: true),
+        guard let cwd = Self.guestPath(directory, directory: true), cwd.utf16.count < 32_767,
               cwd.caseInsensitiveCompare(path) != .orderedSame else { return .failure(.workingDirectory) }
 
         // addProgram merges installed entries by path. Never clear an existing
         // runner key (and its launch defaults) or overwrite a user's settings.
         if let existing = prefix.programs.first(where: {
-            !$0.isCommand && $0.windowsPath.caseInsensitiveCompare(path) == .orderedSame
+            $0.id != item?.id && !$0.isCommand && $0.windowsPath.caseInsensitiveCompare(path) == .orderedSame
         }) { return .failure(.alreadyAdded(existing.name)) }
-        return .success(Program(name: title, windowsPath: path, workingDirectory: cwd))
+        var program = item ?? Program(name: title, windowsPath: path)
+        program.name = title
+        program.windowsPath = path
+        program.workingDirectory = cwd
+        return .success(program)
     }
 
     private static func singleLine(_ text: String) -> Bool {
@@ -52,7 +64,7 @@ public struct FEXProgramDraft: Equatable, Sendable {
 
     /// `launch --path` and `--cwd` accept absolute C:\ paths only. Allow the
     /// surrounding quotes from Windows' Copy as Path, never arguments or a shell.
-    private static func guestPath(_ input: String, directory: Bool) -> String? {
+    static func guestPath(_ input: String, directory: Bool) -> String? {
         guard singleLine(input) else { return nil }
         var value = input.trimmingCharacters(in: .whitespaces)
         if value.first == "\"", value.last == "\"" { value = String(value.dropFirst().dropLast()) }

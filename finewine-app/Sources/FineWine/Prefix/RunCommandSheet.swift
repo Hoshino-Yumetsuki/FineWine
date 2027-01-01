@@ -15,14 +15,36 @@ struct RunCommandTarget {
         if prefixID != id { self = RunCommandTarget(prefixID: id) }
     }
 
-    func fexCommand(_ text: String, in prefix: Prefix, hello: RunnerHello?) -> (program: Program, allowsOptions: Bool)? {
+    // Bad options must not hide the editor that can fix them. Only an invalid
+    // destination removes the candidate and its options altogether.
+    struct FEXCandidate {
+        let program: Program
+        let allowsOptions: Bool
+        let problem: String?
+
+        func validated() throws -> Program {
+            if let problem { throw FineWineError(problem) }
+            return program
+        }
+    }
+
+    func fexCommand(_ text: String, in prefix: Prefix, hello: RunnerHello?) -> FEXCandidate? {
         guard prefix.id == prefixID, FEXProgramDraft.supports(prefix.metadata), let hello,
               var program = try? Program.command(text, in: prefix, onRunner: true),
               let destination = FEXCommandTarget(program, hello: hello) else { return nil }
         let runner = RunnerSettings(fexHello: hello)
-        let allowsOptions = destination != .localMSI && runner.showsLaunchPolicy
-        if allowsOptions { program.environment = runner.commandEnvironment(variables, onRunner: true) }
-        return (program, allowsOptions)
+        guard destination != .localMSI, runner.showsLaunchPolicy else {
+            return FEXCandidate(program: program, allowsOptions: false, problem: nil)
+        }
+        program.environment = runner.commandEnvironment(variables, onRunner: true)
+        do {
+            let visible = variables.filter { runner.showsFEXVariable($0.name) }
+            if let problem = EnvironmentVariable.perProgramProblems(visible).first { throw FineWineError(problem) }
+            try DarwinFEXLaunchPolicy.validateProgramEnvironment(visible, hello: hello)
+            return FEXCandidate(program: program, allowsOptions: true, problem: nil)
+        } catch {
+            return FEXCandidate(program: program, allowsOptions: true, problem: error.localizedDescription)
+        }
     }
 
     func commandLog(for program: Program, in prefix: Prefix, runner: RunnerSettings,
@@ -33,13 +55,38 @@ struct RunCommandTarget {
     }
 }
 
+/// Both command editors need MSI and launch-policy support from the same hello.
+/// A runtime refresh can replace its receipt even when its manifest is unchanged.
+struct FEXCommandReceipt: DynamicProperty {
+    @State private var confirmed: (runtime: WineRuntime, hello: RunnerHello)?
+
+    func hello(for runtime: WineRuntime?) -> RunnerHello? {
+        guard let confirmed, confirmed.runtime == runtime else { return nil }
+        return confirmed.hello
+    }
+
+    @MainActor func observe(in model: AppModel) async {
+        for await runtimes in model.$runtimes.values {
+            guard !Task.isCancelled else { return }
+            confirmed = nil
+            guard let runtime = runtimes.first(where: { $0.id == RuntimeStore.fexRunnerID && $0.isRunner }) else { continue }
+            let hello = await Task.detached(priority: .userInitiated) {
+                runtime.isUsable ? runtime.runnerHello : nil
+            }.value
+            guard !Task.isCancelled else { return }
+            if let hello, hello.isDarwinFEX { confirmed = (runtime, hello) }
+        }
+    }
+}
+
 struct RunCommandSheet: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var l10n = LanguageManager.shared
     @State private var target: RunCommandTarget
     @State private var command = ""
-    @State private var receipt: (runtime: WineRuntime, hello: RunnerHello)?
+    @State private var browsing = false
+    private var receipt = FEXCommandReceipt()
     @State private var error: String?
     @FocusState private var commandFocused: Bool
 
@@ -52,34 +99,18 @@ struct RunCommandSheet: View {
     private var onRunner: Bool { fex || (prefix.map(model.isOnRunner) ?? false) }
     private var fex: Bool { prefix?.isFEXMetadataPrefix == true }
     private var fexHello: RunnerHello? {
-        guard let prefix, prefix.isFEXMetadataPrefix, let receipt, receipt.runtime == model.runtime(for: prefix) else { return nil }
-        return receipt.hello
+        guard let prefix, prefix.isFEXMetadataPrefix else { return nil }
+        return receipt.hello(for: model.runtime(for: prefix))
     }
     private var runner: RunnerSettings { fex ? RunnerSettings(fexHello: fexHello) : .standard }
-
-    // MSI is not a RunnerSettings feature. Read it and the EXE launch policy from
-    // one hello, off the main actor, including refreshes of an unchanged manifest.
-    private func observeRunner() async {
-        receipt = nil
-        guard fex else { return }
-        for await runtimes in model.$runtimes.values {
-            guard !Task.isCancelled else { return }
-            receipt = nil
-            guard let runtime = runtimes.first(where: { $0.id == RuntimeStore.fexRunnerID && $0.isRunner }) else { continue }
-            let hello = await Task.detached(priority: .userInitiated) {
-                runtime.isUsable ? runtime.runnerHello : nil
-            }.value
-            guard !Task.isCancelled else { return }
-            if let hello, hello.isDarwinFEX { receipt = (runtime, hello) }
-        }
-    }
 
     var body: some View {
         let empty = command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let candidate = prefix.flatMap { target.fexCommand(command, in: $0, hello: fexHello) }
-        let invalid = fex && !empty && candidate == nil
+        let problem = fex && !empty && candidate == nil ? l10n.tr("command.fex_invalid") : candidate?.problem
         let showsOptions = fex ? candidate?.allowsOptions == true : !onRunner
-        let disabled = empty || invalid || prefix == nil || model.busy[prefixID] != nil
+        let disabled = browsing || empty || problem != nil || prefix == nil || model.busy[prefixID] != nil
+            || (fex && model.copies[prefixID] != nil)
             || (!onRunner && !EnvironmentVariable.perProgramProblems(target.variables).isEmpty)
         let canRun = prefix.map {
             model.canOpenFile(in: $0) && (!$0.isFEXMetadataPrefix || (FEXProgramDraft.supports($0.metadata) && fexHello != nil))
@@ -100,7 +131,8 @@ struct RunCommandSheet: View {
                               prompt: Text(fex ? l10n.tr("command.fex_placeholder") : #"notepad "C:\My Files\notes.txt""#))
                         .labelsHidden().textFieldStyle(.roundedBorder).font(.body.monospaced())
                         .focused($commandFocused)
-                    Button(l10n.tr("command.browse")) { Task { await browse() } }.fwButton().fixedSize().disabled(!canRun)
+                    Button(l10n.tr("command.browse")) { Task { await browse() } }
+                        .fwButton().fixedSize().disabled(browsing || !canRun)
                 }
                 if fex {
                     Text(l10n.tr("command.fex_detail")).font(.callout).foregroundStyle(.secondary)
@@ -119,7 +151,7 @@ struct RunCommandSheet: View {
             }
             .glassCard()
             if let prefix, showsOptions { logOptions(prefix).id(prefix.id) }
-            if let message = invalid ? l10n.tr("command.fex_invalid") : error {
+            if let message = problem ?? error {
                 Label(message, systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
             }
@@ -135,10 +167,12 @@ struct RunCommandSheet: View {
         .padding(22)
         .frame(width: 590)
         .background { Backdrop() }
-        .task(id: prefix?.metadata.runtimeID) { await observeRunner() }
+        .task(id: prefix?.metadata.runtimeID) { if fex { await receipt.observe(in: model) } }
         .onAppear { commandFocused = true }
         .onChange(of: command) { error = nil }
         .onChange(of: prefixID) { error = nil }
+        .onChange(of: target.variables) { error = nil }
+        .onChange(of: target.channels) { error = nil }
     }
 
     private var environmentEditor: some View {
@@ -146,12 +180,16 @@ struct RunCommandSheet: View {
     }
 
     private func browse() async {
-        guard let prefix else { return }
+        guard let prefix, !browsing else { return }
         let current = try? Program.command(command, in: prefix, onRunner: onRunner)
         let path: String
         if onRunner {
-            guard let url = await OpenedFilePresenter.browse(in: prefix, model: model), prefixID == prefix.id else { return }
-            path = url.path
+            let opened = target.opened, original = command
+            browsing = true
+            defer { browsing = false }
+            guard let selection = await OpenedFilePresenter.browseCommand(in: prefix, model: model),
+                  prefixID == prefix.id, target.opened == opened, command == original else { return }
+            path = selection
         } else {
             let start = WindowsPath.folderToBrowse(from: current?.windowsPath ?? "", inPrefix: prefix.directory)
             guard let url = Panels.chooseExecutable(in: start, message: l10n.tr("command.detail"), shellTarget: true) else { return }
@@ -210,7 +248,8 @@ struct RunCommandSheet: View {
     }
 
     private func submit(save: Bool) {
-        guard let prefix, model.busy[prefix.id] == nil, save || model.canOpenFile(in: prefix) else { return }
+        guard !browsing, let prefix, model.busy[prefix.id] == nil, save || model.canOpenFile(in: prefix),
+              !prefix.isFEXMetadataPrefix || model.copies[prefix.id] == nil else { return }
         do {
             let hello = fexHello
             var program: Program
@@ -218,21 +257,32 @@ struct RunCommandSheet: View {
                 guard let candidate = target.fexCommand(command, in: prefix, hello: hello) else {
                     throw FineWineError(l10n.tr("command.fex_invalid"))
                 }
-                program = candidate.program
+                program = try candidate.validated()
                 if program.windowsPath.hasPrefix("/"), DarwinFEXDrive.isInState(URL(fileURLWithPath: program.windowsPath)) {
                     throw FineWineError(l10n.tr("command.fex_invalid"))
                 }
-                if let problem = EnvironmentVariable.perProgramProblems(program.environment).first { throw FineWineError(problem) }
             } else {
                 program = try Program.command(command, in: prefix, onRunner: onRunner,
                                               environment: runner.commandEnvironment(target.variables, onRunner: onRunner))
             }
             if save {
+                let runtime = model.runtime(for: prefix), revision = model.restoreRevisions[prefix.id, default: 0]
                 guard let name = Panels.askForName(title: l10n.tr("command.save"), current: program.name,
                                                   action: l10n.tr("app.save"), allowUnchanged: true) else { return }
                 // The naming panel runs a modal event loop. Don't save into a stale prefix or receipt.
                 guard let current = self.prefix, OpenedFilePresenter.sameTarget(prefix, current),
                       model.busy[current.id] == nil, hello == fexHello else { return }
+                if current.isFEXMetadataPrefix {
+                    guard model.copies[current.id] == nil, runtime == model.runtime(for: current),
+                          revision == model.restoreRevisions[current.id, default: 0],
+                          model.service.prefixes.load(directory: current.directory)?.metadata == current.metadata else {
+                        throw FineWineError(l10n.tr("error.destination_unavailable"))
+                    }
+                    guard name != ".", name != "..", name.rangeOfCharacter(from:
+                        .controlCharacters.union(.newlines).union(CharacterSet(charactersIn: "/\\"))) == nil else {
+                        throw FineWineError(l10n.tr("editor.name_label"))
+                    }
+                }
                 program.name = name
                 model.replace(try model.service.addProgram(program, to: current))
             } else {

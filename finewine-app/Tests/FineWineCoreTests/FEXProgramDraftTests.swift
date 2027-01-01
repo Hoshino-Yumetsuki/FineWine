@@ -59,7 +59,7 @@ final class FEXProgramDraftTests: XCTestCase {
         }
         form.name = "  测试 工具  "
         for cwd in [" ", ".", "/tmp", "C:", #"D:\Tools"#, #"\\host\share"#, #"C:\..\bin"#,
-                    #"C:\Tools\*"#, #"C:\tools\example.exe"#, "C:\\dir\t"] {
+                    #"C:\Tools\*"#, #"C:\tools\example.exe"#, "C:\\dir\t", #"C:\"# + String(repeating: "a", count: 32_764)] {
             form.workingDirectory = cwd
             XCTAssertEqual(form.program(in: metadata), .failure(.workingDirectory), cwd.debugDescription)
         }
@@ -80,6 +80,34 @@ final class FEXProgramDraftTests: XCTestCase {
         prefix.programs = [try Program.command(form.executable, in: Prefix(metadata: prefix, directory: URL(fileURLWithPath: "/")),
                                                onRunner: true)]
         XCTAssertFalse(try form.program(in: prefix).get().isCommand, "saved commands are independent entries")
+    }
+
+    func testEditingValidatesAgainstOtherProgramsAndPreservesIdentity() throws {
+        var prefix = metadata
+        let original = Program(name: "Tool", windowsPath: #"C:\Tools\Example.exe"#, arguments: ["--option", ""],
+                               environment: [.init(name: "GAME_FLAG", value: "1")], shortcutPath: "/shortcuts/tool.app",
+                               iconPath: "custom.png")
+        let other = Program(name: "Preset", windowsPath: #"C:\Other.exe"#, runnerKey: "preset")
+        prefix.programs = [original, other]
+        var form = draft()
+        XCTAssertEqual(form.program(in: prefix, replacing: original), .failure(.name))
+        form.name = "  新名称  "
+        var expected = original
+        expected.name = "新名称"
+        expected.workingDirectory = #"C:\Tools"#
+        XCTAssertEqual(try form.program(in: prefix, replacing: original).get(), expected)
+        XCTAssertEqual(form.program(in: prefix, replacing: other), .failure(.unsupportedPrefix))
+        form.executable = #"c:\OTHER.exe"#
+        XCTAssertEqual(form.program(in: prefix, replacing: original), .failure(.alreadyAdded(other.name)))
+        form.executable = #""c:\测试 工具\Run.exe""#
+        form.workingDirectory = #"C:\..\Host"#
+        XCTAssertEqual(form.program(in: prefix, replacing: original), .failure(.workingDirectory))
+        form.workingDirectory = ""
+        expected.windowsPath = #"C:\测试 工具\Run.exe"#
+        expected.workingDirectory = #"C:\测试 工具"#
+        XCTAssertEqual(try form.program(in: prefix, replacing: original).get(), expected)
+        prefix.programs.removeFirst()
+        XCTAssertEqual(form.program(in: prefix, replacing: original), .failure(.unsupportedPrefix))
     }
 
     func testSaveReloadAndLaunchByPathThroughExistingRunner() throws {

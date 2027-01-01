@@ -40,6 +40,19 @@ final class OpenedFilePresentationTests: XCTestCase {
         XCTAssertEqual(OpenedFilePresenter.launchChoice(for: installer, in: prefix, runtimes: []), .external)
     }
 
+    func testProgramEditorOnlyStoresGuestPathsForInstalledPrograms() {
+        let file = URL(fileURLWithPath: "/example/Guest/drive_c/示例/Test App.exe")
+        let installed = Program(name: "Tool", windowsPath: #"C:\示例\Test App.exe"#)
+        for installedOnly in [true, false] {
+            XCTAssertEqual(OpenedFilePresenter.editorPath(for: file, choice: .installed(installed), installedOnly: installedOnly),
+                           installed.windowsPath)
+            XCTAssertNil(OpenedFilePresenter.editorPath(for: file, choice: nil, installedOnly: installedOnly))
+        }
+        let external = URL(fileURLWithPath: "/example/Setup.exe")
+        XCTAssertNil(OpenedFilePresenter.editorPath(for: external, choice: .external, installedOnly: true))
+        XCTAssertEqual(OpenedFilePresenter.editorPath(for: external, choice: .external, installedOnly: false), external.path)
+    }
+
     func testOnlyDedicatedFEXProgramsCanChooseHostArtwork() {
         var prefix = PrefixMetadata(name: "Game", runtimeID: RuntimeStore.fexRunnerID)
         prefix.runnerTarget = "x64"

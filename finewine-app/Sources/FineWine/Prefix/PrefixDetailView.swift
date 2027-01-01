@@ -251,7 +251,7 @@ struct ProgramTile: View {
     /// Set on Home: the right-click menu then also opens the program's prefix, and the tooltip
     /// names it.
     var openPrefix: (() -> Void)?
-    @State private var editing = false
+    @State private var editing: ProgramEditTarget?
     @State private var confirmingRemoval = false
     @State private var hovering = false
     @StateObject private var steamPlay = SteamPlayController()
@@ -297,8 +297,8 @@ struct ProgramTile: View {
         .disabled(model.busy[prefix.id] != nil)
         .contextMenu { menu }
         .steamPlayDialogs(steamPlay)
-        .sheet(isPresented: $editing) {
-            ProgramEditor(prefix: model.prefix(prefix.id) ?? prefix, program: program).environmentObject(model)
+        .sheet(item: $editing) { target in
+            ProgramEditor(target: target).environmentObject(model)
         }
         .confirmationDialog(l10n.tr("detail.remove_program_title", program.name), isPresented: $confirmingRemoval) {
             Button(l10n.tr("app.remove"), role: .destructive) { model.removeProgram(program, from: prefix) }
@@ -308,6 +308,7 @@ struct ProgramTile: View {
     }
 
     @ViewBuilder private var menu: some View {
+        let target = ProgramEditTarget(prefix: prefix, original: program, revision: model.restoreRevisions[prefix.id, default: 0])
         Button(l10n.tr("app.play")) { model.launch(program, in: prefix) }
         // A Steam game's prefix: Steam starts it, so its tool is picked here too.
         if let appID = prefix.metadata.steamAppID, model.steamClient.isInstalled {
@@ -317,7 +318,8 @@ struct ProgramTile: View {
             Button(l10n.tr("shell.open_prefix", prefix.name), action: openPrefix)
         }
         Divider()
-        Button(l10n.tr("shell.edit_program")) { editing = true }
+        Button(l10n.tr("shell.edit_program")) { editing = target }
+            .disabled(prefix.isFEXMetadataPrefix && !model.canShowDriveC(prefix))
         if hasShortcut {
             Button(l10n.tr("detail.show_shortcut")) {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: program.shortcutPath!)])
@@ -326,10 +328,9 @@ struct ProgramTile: View {
         } else {
             Button(l10n.tr("detail.make_shortcut")) { model.createShortcut(for: program.id, in: prefix) }
         }
-        Button(l10n.tr("shell.show_exe")) {
-            if let url = WindowsPath.macURL(for: program.windowsPath, inPrefix: prefix.directory) {
-                NSWorkspace.shared.activateFileViewerSelecting([url])
-            }
+        if !prefix.isFEXMetadataPrefix || (!program.isCommand && !target.keyed) {
+            Button(l10n.tr("shell.show_exe")) { model.showExecutable(target) }
+                .disabled(!model.canShowDriveC(prefix))
         }
         Menu(l10n.tr("detail.diagnostics")) {
             Button(l10n.tr("detail.play_memory_log")) { model.launch(program, in: prefix, memoryTrace: true) }
@@ -408,22 +409,26 @@ private struct ProgramEditor: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var l10n = LanguageManager.shared
     @Environment(\.dismiss) private var dismiss
-    let prefix: Prefix
+    let target: ProgramEditTarget
+    private var prefix: Prefix { target.prefix }
+    private var original: Program { target.original }
     @State var program: Program
     @State private var arguments: String
     @State private var icon: NSImage?
     @State private var importingIcon = false
-    private var presentation = RunnerPresentation()
+    @State private var browsing = false
+    @State private var saveError: String?
+    private var receipt = FEXCommandReceipt()
+    private var hello: RunnerHello? { receipt.hello(for: model.runtime(for: prefix)) }
     private var runner: RunnerSettings {
-        presentation.settings(for: model.runtime(for: prefix), selectedID: prefix.metadata.runtimeID)
+        isFEXPrefix ? RunnerSettings(fexHello: hello) : .standard
     }
     /// Whether "OpenGL through Direct3D 9" is offered for the executable, worked out from it.
     @State private var glDirectOffer: GLDirect.Offer?
-    private let original: Program
 
-    init(prefix: Prefix, program: Program) {
-        self.prefix = prefix
-        original = program
+    init(target: ProgramEditTarget) {
+        self.target = target
+        let program = target.original
         _program = State(initialValue: program)
         _arguments = State(initialValue: program.arguments.map(ProgramScanner.quotedArgument).joined(separator: " "))
     }
@@ -431,11 +436,16 @@ private struct ProgramEditor: View {
     /// Finder's panel, opened where the executable is now. The field stays editable for a
     /// path that cannot be picked.
     private func chooseExecutable() {
-        if model.isOnRunner(prefix) {
-            guard program.isCommand else { return }
+        if isFEXPrefix || model.isOnRunner(prefix) {
+            guard !browsing, !target.keyed, isFEXPrefix || program.isCommand,
+                  let current = model.currentProgramTarget(target) else { return }
+            browsing = true
             Task {
-                guard let url = await OpenedFilePresenter.browse(in: prefix, model: model) else { return }
-                program.windowsPath = url.path
+                defer { browsing = false }
+                guard let path = await OpenedFilePresenter.browseCommand(in: current, model: model, installedOnly: !program.isCommand),
+                      model.currentProgramTarget(target) != nil else { return }
+                if isFEXPrefix { ProgramEditTarget.replaceExecutable(path, in: &program) }
+                else { program.windowsPath = path }
                 if isFEXPackage { arguments = "" }
             }
             return
@@ -475,8 +485,7 @@ private struct ProgramEditor: View {
             let token = await Task.detached(priority: .userInitiated) { [prefix] in
                 try? DarwinFEXProgramIcon.importIcon(from: url, in: prefix)
             }.value
-            guard executable == program.windowsPath, let current = model.prefix(prefix.id),
-                  current.directory == prefix.directory,
+            guard executable == program.windowsPath, let current = model.currentProgramTarget(target),
                   ProgramIconEditor.canImport(program, in: current.metadata, runner: runner) else { return }
             guard let token, DarwinFEXProgramIcon.isToken(token) else {
                 model.alert = AppAlert(title: l10n.tr("editor.no_icon_title"),
@@ -557,51 +566,68 @@ private struct ProgramEditor: View {
         }
     }
 
+    private var validationProblem: String? {
+        guard let current = model.currentProgramTarget(target) else {
+            return l10n.tr(isFEXPrefix && model.isRunning(prefix) ? "runner.fex.busy" : "error.destination_unavailable")
+        }
+        do { _ = try target.validated(program, arguments: arguments, in: current, hello: hello, preview: true) }
+        catch { return error.localizedDescription }
+        return nil
+    }
+
     var body: some View {
+        let problem = validationProblem
         VStack(alignment: .leading, spacing: 16) {
             Text(l10n.tr("editor.title")).font(.title2.weight(.semibold))
             Card(title: l10n.tr("editor.program_card"), symbol: "macwindow") {
                 LabeledField(l10n.tr("editor.name_label"), text: $program.name)
                 HStack {
                     LabeledField(program.isCommand ? l10n.tr("command.line") : l10n.tr("editor.executable_label"), text: $program.windowsPath)
-                    if program.isCommand || !model.isOnRunner(prefix) {
+                        .disabled(target.keyed || browsing)
+                    if !target.keyed && (program.isCommand || isFEXPrefix || !model.isOnRunner(prefix)) {
                         Button(l10n.tr("editor.choose_executable")) { chooseExecutable() }.fwButton()
+                            .disabled(browsing || importingIcon || (isFEXPrefix && !runner.usesFEX))
                     }
                 }
                 iconRow
-                LabeledField(l10n.tr("editor.args_label"), text: $arguments, prompt: l10n.tr("editor.args_prompt"))
-                if !isFEXPrefix || !program.isCommand || !program.windowsPath.hasPrefix("/") {
+                if !target.keyed {
+                    LabeledField(l10n.tr("editor.args_label"), text: $arguments, prompt: l10n.tr("editor.args_prompt"))
+                }
+                if !target.keyed && (!isFEXPrefix || !program.isCommand || !program.windowsPath.hasPrefix("/")) {
                     LabeledField(l10n.tr("editor.start_in_label"), text: $program.workingDirectory, prompt: l10n.tr("editor.start_in_prompt"))
                 }
             }
             if runner.showsWineSettings { glDirectCard }
-            if !isFEXPackage && runner.showsProgramEnvironment(runnerKey: program.runnerKey) {
+            if !target.keyed && !isFEXPackage && runner.showsProgramEnvironment(runnerKey: program.runnerKey) {
                 Card(title: l10n.tr("editor.environment_card"), symbol: "terminal",
                      footnote: l10n.tr("editor.environment_footnote")) {
                     EnvironmentEditor(variables: $program.environment, refusesPrefixOnly: true, runner: runner)
                 }
             }
+            if let message = saveError ?? (isFEXPrefix && hello != nil ? problem : nil) {
+                Label(message, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Spacer()
                 Button(l10n.tr("app.cancel")) { dismiss() }.fwButton().keyboardShortcut(.cancelAction)
                 Button(l10n.tr("app.save")) {
-                    var program = edited
-                    if isFEXPackage { program.environment = [] }
-                    program.arguments = ProgramScanner.splitArguments(arguments)
-                    program.name = program.name.trimmingCharacters(in: .whitespaces)
-                    model.update(program, in: prefix)
-                    dismiss()
+                    do {
+                        try model.update(program, arguments: arguments, target: target, hello: hello)
+                        dismiss()
+                    } catch { saveError = l10n.tr("editor.err_save", error.localizedDescription) }
                 }
                 .fwProminentButton()
                 .keyboardShortcut(.defaultAction)
-                .disabled(importingIcon || program.name.trimmingCharacters(in: .whitespaces).isEmpty || program.windowsPath.isEmpty
-                          || (runner.showsWineSettings && !EnvironmentVariable.perProgramProblems(program.environment).isEmpty))
+                .disabled(importingIcon || browsing || problem != nil)
             }
         }
         .padding(22)
         .frame(width: 540)
         .background { Backdrop() }
-        .task(id: prefix.metadata.runtimeID) { await presentation.observe(prefix.metadata.runtimeID, in: model) }
+        .onChange(of: program) { saveError = nil }
+        .onChange(of: arguments) { saveError = nil }
+        .task(id: prefix.metadata.runtimeID) { if isFEXPrefix { await receipt.observe(in: model) } }
         .task(id: program.windowsPath) {
             guard runner.showsWineSettings else { return }
             let windowsPath = program.windowsPath, prefix = prefix
@@ -786,7 +812,7 @@ struct EnvironmentEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach($variables) { $variable in
-                if !fex || runner.supportsFEXVariable(variable.name) {
+                if !fex || runner.showsFEXVariable(variable.name) {
                     row($variable)
                 }
             }

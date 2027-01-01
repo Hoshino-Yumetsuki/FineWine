@@ -1116,16 +1116,40 @@ final class AppModel: ObservableObject {
         catch { show(error, title: tr("dialog.err_prog_add")) }
     }
 
-    func update(_ program: Program, in prefix: Prefix) {
-        var updated = prefix
-        guard let index = updated.metadata.programs.firstIndex(where: { $0.id == program.id }) else { return }
+    func currentProgramTarget(_ target: ProgramEditTarget) -> Prefix? {
+        let id = target.prefix.id
+        return target.current(prefix(id), revision: restoreRevisions[id, default: 0],
+                              busy: busy[id] != nil || copies[id] != nil || (target.prefix.isFEXMetadataPrefix && isRunning(target.prefix)))
+    }
+
+    func showExecutable(_ target: ProgramEditTarget) {
+        guard let prefix = currentProgramTarget(target) else { return }
+        Task {
+            let url = await Task.detached(priority: .userInitiated) {
+                prefix.isFEXMetadataPrefix ? DarwinFEXDrive.executableURL(for: target.original, in: prefix)
+                    : WindowsPath.macURL(for: target.original.windowsPath, inPrefix: prefix.directory)
+            }.value
+            guard let current = currentProgramTarget(target), let url,
+                  current.metadata.settings.keepFEXDownloadsInPrefix == prefix.metadata.settings.keepFEXDownloadsInPrefix else {
+                show(FineWineError(tr("error.destination_unavailable")), title: tr("shell.show_exe"))
+                return
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+    }
+
+    func update(_ input: Program, arguments: String, target: ProgramEditTarget, hello: RunnerHello?) throws {
+        guard var updated = currentProgramTarget(target),
+              let index = updated.metadata.programs.firstIndex(where: { $0.id == target.id }),
+              !updated.isFEXMetadataPrefix || service.prefixes.load(directory: updated.directory)?.metadata == updated.metadata
+        else { throw FineWineError(tr("error.destination_unavailable")) }
+        let program = try target.validated(input, arguments: arguments, in: updated, hello: hello)
         updated.metadata.programs[index] = program
-        do {
-            try service.prefixes.save(updated)
-            replace(updated)
-            // Keep the shortcut's name in step with the program's.
-            if program.shortcutPath != nil { createShortcut(for: program.id, in: updated) }
-        } catch { show(error, title: tr("dialog.err_prog_save")); return }
+        try service.prefixes.save(updated)
+        replace(updated)
+        // Keep the shortcut's name in step with the program's.
+        if program.shortcutPath != nil { createShortcut(for: program.id, in: updated) }
+        guard !updated.isFEXMetadataPrefix else { return }
         // GLDirect's files beside the program: placed when the choice was turned on, taken
         // away when it was turned off.
         do { try service.syncGLDirect(for: program.id, in: updated) }

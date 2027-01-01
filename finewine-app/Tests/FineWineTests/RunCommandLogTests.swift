@@ -108,6 +108,43 @@ final class RunCommandLogTests: XCTestCase {
         }
     }
 
+    func testInvalidFEXOptionsRemainEditableButCannotBeRunOrSaved() throws {
+        let x64 = prefix()
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                features: ["fex.darwin.v1", "fex.launch-policy.v1", "fex.msi.v1", "fex.file-memory-options.v1"])
+        var target = RunCommandTarget(prefixID: x64.id)
+        for (name, value) in [("WINEDEBUG", "invalid;private"), ("AppFlag", String(repeating: "x", count: 4097)),
+                              ("WINE_DISABLE_SFN", "2")] {
+            target.variables = [.init(name: name, value: value)]
+            for exe in [#"C:\Game.exe"#, "/example/game.exe"] {
+                let invalid = try XCTUnwrap(target.fexCommand(exe, in: x64, hello: hello))
+                XCTAssertTrue(invalid.allowsOptions)
+                XCTAssertNotNil(invalid.problem)
+                XCTAssertThrowsError(try invalid.validated()) {
+                    XCTAssertFalse($0.localizedDescription.contains("private"))
+                }
+            }
+            let installer = try XCTUnwrap(target.fexCommand("/example/setup.msi /quiet", in: x64, hello: hello))
+            XCTAssertFalse(installer.allowsOptions)
+            XCTAssertTrue(try installer.validated().environment.isEmpty)
+        }
+    }
+
+    func testFEXCommandValidatesWinningValuesWithoutChangingTheSavedRows() throws {
+        let x64 = prefix()
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: ["fex.darwin.v1", "fex.launch-policy.v1"])
+        var target = RunCommandTarget(prefixID: x64.id)
+        target.variables = [.init(name: "AppFlag", value: String(repeating: "x", count: 4097)),
+                            .init(name: "WINEDEBUG", value: "invalid;shadowed"),
+                            .init(name: "appflag", value: "ok"), .init(name: "WINEDEBUG", value: "+pid")]
+        let saved = try XCTUnwrap(target.fexCommand(#"C:\Game.exe"#, in: x64, hello: hello))
+        XCTAssertNil(saved.problem)
+        XCTAssertEqual(try saved.validated().environment, target.variables)
+        target.variables.reverse()
+        let invalid = try XCTUnwrap(target.fexCommand(#"C:\Game.exe"#, in: x64, hello: hello))
+        XCTAssertThrowsError(try invalid.validated())
+    }
+
     func testPastedExistingMSIWithSpacesUsesTheParsedPathNotTheFirstWord() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()) Setup.msi")
         try Data().write(to: file, options: .withoutOverwriting)

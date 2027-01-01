@@ -86,7 +86,7 @@ public struct DarwinFEXStorage: Sendable {
 
     // The runner can shadow this guest folder with a host binding. Never inspect
     // the host mapping or infer consent; only count the private guest variant.
-    private static func excluded(_ parts: [String], privateDownloads: Bool) -> Bool {
+    static func excluded(_ parts: [String], privateDownloads: Bool) -> Bool {
         !privateDownloads && parts.count >= 3 && parts[0].lowercased() == "users" &&
             parts[1].lowercased() == "user" && parts[2].lowercased() == "downloads"
     }

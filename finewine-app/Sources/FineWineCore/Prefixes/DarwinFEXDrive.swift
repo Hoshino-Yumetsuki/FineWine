@@ -24,6 +24,11 @@ public struct DarwinFEXDrive: Sendable {
         DarwinFEXDrive().windowsPath(for: file, in: prefix)
     }
 
+    /// The inverse Finder lookup is for installed executables, never app keys or host commands.
+    public static func executableURL(for program: Program, in prefix: Prefix) -> URL? {
+        DarwinFEXDrive().executableURL(for: program, in: prefix)
+    }
+
     // Reserve the entire namespace, even for another HOME, missing owners, invalid
     // UUIDs and links pointing out. Resolving an outside alias may only DENY access.
     private static func stateTail(_ path: String) -> Substring? {
@@ -65,7 +70,22 @@ public struct DarwinFEXDrive: Sendable {
         return withDrive(for: prefix) { drive in
             let base = try Directory.path(drive.url) + "/"
             guard path.hasPrefix(base) else { throw Directory.Failure.unsafe }
-            return try drive.executable(String(path.dropFirst(base.count)).components(separatedBy: "/"))
+            let parts = String(path.dropFirst(base.count)).components(separatedBy: "/")
+            guard !DarwinFEXStorage.excluded(parts, privateDownloads: prefix.metadata.settings.keepFEXDownloadsInPrefix)
+            else { throw Directory.Failure.unsafe }
+            return try drive.executable(parts)
+        }
+    }
+
+    func executableURL(for program: Program, in prefix: Prefix) -> URL? {
+        let path = program.windowsPath
+        guard !program.isCommand, program.runnerKey == nil, path.utf8.count <= 4096,
+              path.hasPrefix(#"C:\"#) || path.hasPrefix(#"c:\"#) else { return nil }
+        let parts = String(path.dropFirst(3)).components(separatedBy: "\\")
+        guard !DarwinFEXStorage.excluded(parts, privateDownloads: prefix.metadata.settings.keepFEXDownloadsInPrefix)
+        else { return nil }
+        return withDrive(for: prefix) { drive in
+            try drive.checkedExecutable(parts).url
         }
     }
 
@@ -83,6 +103,10 @@ public struct DarwinFEXDrive: Sendable {
         }
 
         func executable(_ parts: [String]) throws -> String {
+            try checkedExecutable(parts).path
+        }
+
+        fileprivate func checkedExecutable(_ parts: [String]) throws -> (path: String, url: URL) {
             let windowsPath = "C:\\" + parts.joined(separator: "\\")
             let forbidden = CharacterSet(charactersIn: #"\/:*?"<>|"#).union(.controlCharacters).union(.newlines)
             guard windowsPath.utf8.count <= 4096, parts.count <= 64,
@@ -101,7 +125,7 @@ public struct DarwinFEXDrive: Sendable {
             guard fstat(fd, &info) == 0, info.st_dev == device, info.st_nlink == 1,
                   info.st_uid == getuid(), info.st_mode & 0o022 == 0,
                   OpenedFileInput(file, descriptor: fd)?.kind == .amd64 else { throw Directory.Failure.unsafe }
-            return windowsPath
+            return (windowsPath, file)
         }
     }
 
