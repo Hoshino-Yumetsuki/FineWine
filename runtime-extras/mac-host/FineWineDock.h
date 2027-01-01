@@ -13,13 +13,22 @@ _Static_assert(sizeof(struct fw_dock_progress) == 12, "Dock progress ABI");
     uint32_t state;
     double value, phase;
     NSTimer *timer;
+    NSImage *overlay;
 }
 - (BOOL)update:(uint32_t)flag amount:(uint32_t)amount;
+- (BOOL)showBadge:(NSImage *)image;
 @end
 
 @implementation FWDockTileView
 /* Runtime 0108 draws the current application icon first, then its capsule. */
 #include "FineWineDockDrawing.inc"
+
+- (BOOL)showBadge:(NSImage *)image
+{
+    if (overlay == image) return NO;
+    overlay = image;
+    return YES;
+}
 
 - (BOOL)update:(uint32_t)flag amount:(uint32_t)amount
 {
@@ -67,6 +76,7 @@ static WsdWindow *fw_dock_owner(WsdClient *client, uint32_t owner)
 @property(weak) WsdWindow *window;
 @property struct fw_surface target;
 @property uint32_t state, value;
+@property(strong) NSImage *badge;
 @end
 @implementation FWDockEntry
 @end
@@ -74,6 +84,9 @@ static WsdWindow *fw_dock_owner(WsdClient *client, uint32_t owner)
 /* At most one entry per live window, newest last. Entries retain no client,
  * Cocoa window or image. An identical update still changes recency. */
 static NSMutableArray<FWDockEntry *> *fw_dock_entries;
+/* Badge and progress ordering are independent: changing one must not resurrect
+ * the other from an unrelated window or another client's numeric HWND. */
+static NSMutableArray<FWDockEntry *> *fw_badges;
 
 static void fw_dock_present(FWDockEntry *entry, BOOL iconChanged)
 {
@@ -81,7 +94,8 @@ static void fw_dock_present(FWDockEntry *entry, BOOL iconChanged)
     NSView *content = tile.contentView;
     if (content && ![content isKindOfClass:FWDockTileView.class]) return;
     FWDockTileView *view = (FWDockTileView *)content;
-    if (!entry) {
+    NSImage *badge = fw_badges.lastObject.badge;
+    if (!entry && !badge) {
         if (!view) return;
         [view update:MACDRV_DOCK_NOPROGRESS amount:0];
         tile.contentView = nil;
@@ -90,37 +104,50 @@ static void fw_dock_present(FWDockEntry *entry, BOOL iconChanged)
             view = [[FWDockTileView alloc] initWithFrame:(NSRect){NSZeroPoint, tile.size}];
             tile.contentView = view;
         }
-        if (![view update:entry.state amount:entry.value] && !iconChanged) return;
+        BOOL badgeChanged = [view showBadge:badge];
+        if (![view update:entry.state amount:entry.value] && !iconChanged && !badgeChanged) return;
     }
     [tile display];
 }
 
 /* Revalidate a cached target before revealing it again. Never look up a new
  * window by an old slot, even if the new export happens to use the same HWND. */
-static void fw_dock_refresh(BOOL iconChanged)
+static FWDockEntry *fw_dock_latest(NSMutableArray<FWDockEntry *> *items)
 {
     FWDockEntry *entry;
-    while ((entry = fw_dock_entries.lastObject)) {
+    while ((entry = items.lastObject)) {
         WsdWindow *w = entry.window;
         struct fw_surface s = entry.target;
         if (w && w.surface.cookie == s.cookie && w.surface.slot == s.slot &&
             fw_dock_owner(entry.client, s.root) == w) break;
-        [fw_dock_entries removeLastObject];
+        [items removeLastObject];
     }
-    fw_dock_present(entry, iconChanged);
+    return entry;
+}
+
+static void fw_dock_refresh(BOOL iconChanged)
+{
+    fw_dock_latest(fw_badges);
+    fw_dock_present(fw_dock_latest(fw_dock_entries), iconChanged);
 }
 
 /* A nil window means the entire connection is going away. Remove all its
  * records before redrawing so disconnect never flashes another dying root. */
+static BOOL fw_dock_drop(NSMutableArray<FWDockEntry *> *items, WsdClient *client, WsdWindow *window)
+{
+    FWDockEntry *current = items.lastObject;
+    for (NSUInteger i = items.count; i; --i) {
+        FWDockEntry *entry = items[i - 1];
+        if (entry.client == client && (!window || entry.window == window))
+            [items removeObjectAtIndex:i - 1];
+    }
+    return current != items.lastObject;
+}
+
 static void fw_dock_forget(WsdClient *client, WsdWindow *window)
 {
-    FWDockEntry *current = fw_dock_entries.lastObject;
-    for (NSUInteger i = fw_dock_entries.count; i; --i) {
-        FWDockEntry *entry = fw_dock_entries[i - 1];
-        if (entry.client == client && (!window || entry.window == window))
-            [fw_dock_entries removeObjectAtIndex:i - 1];
-    }
-    if (current != fw_dock_entries.lastObject) fw_dock_refresh(NO);
+    BOOL changed = fw_dock_drop(fw_dock_entries, client, window);
+    if (fw_dock_drop(fw_badges, client, window) || changed) fw_dock_refresh(NO);
 }
 
 static void fw_dock_progress(WsdClient *client, const uint8_t *bytes, uint32_t length)
@@ -139,7 +166,10 @@ static void fw_dock_progress(WsdClient *client, const uint8_t *bytes, uint32_t l
     }
     WsdWindow *window = fw_dock_owner(client, msg.owner);
     if (!window) return;
-    if (!msg.state) { fw_dock_forget(client, window); return; }
+    if (!msg.state) {
+        if (fw_dock_drop(fw_dock_entries, client, window)) fw_dock_refresh(NO);
+        return;
+    }
 
     if (!fw_dock_entries) fw_dock_entries = [NSMutableArray array];
     FWDockEntry *entry = nil;

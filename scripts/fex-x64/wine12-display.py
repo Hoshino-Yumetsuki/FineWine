@@ -36,11 +36,13 @@ PATCHES = ('wine/0001-child-surfaces.patch', 'wine/0002-work-area.patch',
            'wine/0022-native-color.patch', 'wine/0023-native-dock.patch', 'wine/0024-right-shift.patch',
            'wine/0026-neptune-wake-drain.patch', 'wine/0027-native-tray.patch',
            'wine/0028-native-controls.patch', 'wine/0029-frame-units.patch',
-           'wine/0030-native-font-picker.patch', 'wine/0032-minimized-hide.patch')
+           'wine/0030-native-font-picker.patch', 'wine/0032-minimized-hide.patch',
+           'wine/0033-native-shell.patch', 'wine/0034-display-gamma.patch')
 DRIVER_HEADERS = ('finewine-surface.h', 'finewine-menu.h', 'obelisk-menu.h', 'finewine-progress.h', 'finewine-alert.h',
                   'finewine-file.h', 'obelisk-file.h', 'finewine-picker.h', 'obelisk-picker.h',
                   'finewine-dock.h', 'obelisk-dock.h', 'finewine-tray.h', 'obelisk-tray.h',
-                  'finewine-control.h', 'obelisk-control.h', 'obelisk-font-picker.h')
+                  'finewine-control.h', 'obelisk-control.h', 'obelisk-font-picker.h',
+                  'finewine-shell.h', 'obelisk-live.h', 'finewine-gamma.h')
 
 
 def adapt(src, repo):

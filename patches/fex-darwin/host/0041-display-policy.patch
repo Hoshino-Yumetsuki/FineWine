@@ -1,0 +1,181 @@
+wsd: use shared opt-in 1x modes and present client-local gamma ramps
+
+Re-evaluate mode ownership after fullscreen, Space and activation events.
+Preserve the game's setting across focus switches unless disabled. Never
+capture a display or change system color calibration. Saved pixels are
+uncorrected so a redraw cannot apply the ramp a second time.
+
+Test: tests/winemac/run-fex-display-policy.sh /prepared/wsd
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -65,4 +65,5 @@
+ static id<MTLCommandQueue> g_queue;
+ static id<MTLRenderPipelineState> g_pipe, g_save_pipe;
++static id<MTLRenderPipelineState> g_gamma_pipe, g_gamma_save_pipe;
+ static BOOL g_exit_on_disconnect;
+ typedef struct { double x, y; } WsdScale; /* pixels per point on each axis, see scale_at() */
+@@ -109,5 +110,13 @@
+      "struct Saved { float4 drawable [[color(0)]]; float4 image [[color(1)]]; };\n"
+      "fragment Saved fsave(VO in [[stage_in]], texture2d<float> t [[texture(0)]]) {\n"
+-     "  float4 p = t.read(uint2(in.pos.xy)); return Saved{p, p}; }\n";
++     "  float4 p = t.read(uint2(in.pos.xy)); return Saved{p, p}; }\n"
++     "float4 corrected(float4 p, constant ushort *ramp) {\n"
++     "  uint3 i = uint3(round(clamp(p.rgb, 0.f, 1.f) * 255.f));\n"
++     "  float3 rgb = float3(ramp[i.x], ramp[256+i.y], ramp[512+i.z]) / 65535.f;\n"
++     "  return float4(rgb, p.a); }\n"
++     "fragment float4 fgamma(VO in [[stage_in]], texture2d<float> t [[texture(0)]], constant ushort *r [[buffer(0)]]) {\n"
++     "  return corrected(t.read(uint2(in.pos.xy)), r); }\n"
++     "fragment Saved fgammaSave(VO in [[stage_in]], texture2d<float> t [[texture(0)]], constant ushort *r [[buffer(0)]]) {\n"
++     "  float4 p = t.read(uint2(in.pos.xy)); return Saved{corrected(p, r), p}; }\n";
+
+ static BOOL create_pipelines(NSError **error) {
+@@ -123,5 +132,13 @@
+   pd.colorAttachments[1].pixelFormat = MTLPixelFormatBGRA8Unorm;
+   g_save_pipe = [g_dev newRenderPipelineStateWithDescriptor:pd error:error];
+-  return g_save_pipe != nil;
++  if (!g_save_pipe) return NO;
++  /* Keep the original no-ramp path, including the private uncorrected retry image. */
++  pd.fragmentFunction = [lib newFunctionWithName:@"fgammaSave"];
++  g_gamma_save_pipe = [g_dev newRenderPipelineStateWithDescriptor:pd error:error];
++  if (!g_gamma_save_pipe) return NO;
++  pd.colorAttachments[1].pixelFormat = MTLPixelFormatInvalid;
++  pd.fragmentFunction = [lib newFunctionWithName:@"fgamma"];
++  g_gamma_pipe = [g_dev newRenderPipelineStateWithDescriptor:pd error:error];
++  return g_gamma_pipe != nil;
+ }
+
+@@ -640,4 +657,6 @@
+ @property(strong) NSMutableDictionary<NSNumber *, NSCursor *> *cursors; /* CURSOR_DEFINE */
+ @property(strong) NSCursor *cursor; /* CURSOR_SET is local to this socket */
++@property(nonatomic) BOOL gammaNegotiated;
++@property(nonatomic, strong) id<MTLBuffer> gammaTable;
+ @property(strong) NSArray *pendingIconImages; /* APP_ICON before the first eligible window */
+ @property(strong) NSImage *programIcon;
+@@ -658,4 +677,6 @@
+ static void set_display_mode(WsdClient *client, uint32_t width, uint32_t height);
+ static BOOL update_display(WsdClient *joining, BOOL refit);
++static CGDirectDisplayID screen_number(NSScreen *screen);
++#import "FineWineDisplayPolicy.h"
+
+ /* Obelisk's game overlay (its Shift+Tab panel over the game, not an overlay plane) is not an app the user left wsd
+@@ -682,4 +703,5 @@
+  * Windows on other Spaces keep theirs until that Space is the active one. */
+ static void adjust_levels(BOOL active) {
++  fw_schedule_native_modes();
+   if (g_under_overlay) active = YES;
+   NSMutableDictionary<NSNumber *, WsdWindow *> *byNumber = [NSMutableDictionary dictionary];
+@@ -1611,4 +1633,5 @@
+ }
+ - (void)windowDidMove:(NSNotification *)n {
++  fw_schedule_native_modes();
+   [self alignSpaceView];
+   sync_cursor();
+@@ -1616,4 +1639,5 @@
+ }
+ - (void)windowDidChangeOcclusionState:(NSNotification *)n {
++  fw_schedule_native_modes();
+   sync_cursor();
+   BOOL shown = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+@@ -1622,8 +1646,10 @@
+ /* Also sent after WINDOW_MINIMIZE (the animation ends later): the client ignores a state it already has. */
+ - (void)windowWillMiniaturize:(NSNotification *)n {
++  fw_schedule_native_modes();
+   self.miniaturizing = YES;
+   sync_cursor();
+ }
+ - (void)windowDidMiniaturize:(NSNotification *)n {
++  fw_schedule_native_modes();
+   self.miniaturizing = NO;
+   sync_cursor();
+@@ -1983,5 +2009,12 @@
+   }
+   id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+-  [enc setRenderPipelineState:save ? g_save_pipe : g_pipe];
++  /* Presentation color is local to the producer, not the root's owner.
++   * Premultiplied/keyed planes must not acquire RGB in their clear pixels. */
++  WsdWindow *surface = self.base ?: self;
++  id<MTLBuffer> gamma = fw_display_active && !surface.sourceAlpha && !surface.keyed ? self.client.gammaTable : nil;
++  if (gamma) {
++    [enc setRenderPipelineState:save ? g_gamma_save_pipe : g_gamma_pipe];
++    [enc setFragmentBuffer:gamma offset:0 atIndex:0];
++  } else [enc setRenderPipelineState:save ? g_save_pipe : g_pipe];
+   [enc setFragmentTexture:source atIndex:0];
+   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+@@ -2241,4 +2274,5 @@
+ }
+ - (void)windowDidEnterFullScreen:(NSNotification *)notification {
++  fw_schedule_native_modes();
+   self.spaceEntering = NO;
+   [self syncFamily];
+@@ -2248,4 +2282,5 @@
+ }
+ - (void)windowWillExitFullScreen:(NSNotification *)notification {
++  fw_schedule_native_modes();
+   /* The user may leave the Space from Mission Control while Wine still
+    * wants a full-size window. Do not automatically push it back in. */
+@@ -2527,4 +2562,6 @@
+   LOG("client %d disconnected", self.pid);
+   [g_clients removeObject:self];
++  self.gammaTable = nil;
++  fw_schedule_native_modes();
+   if (g_mode_owner == self) set_display_mode(nil, 0, 0); /* the game that switched the display is gone */
+   if (g_terminate_pending && g_clients.count == 0) {
+@@ -2879,4 +2916,6 @@
+     if (fw_controls_enabled()) caps |= FW_WSD_CAP_CONTROL;
+     if (n == sizeof(*m) + sizeof(query)) memcpy(&query, d + sizeof(*m), sizeof(query));
++    self.gammaNegotiated = query == FW_WSD_CAP_QUERY && g_gamma_pipe && g_gamma_save_pipe;
++    if (self.gammaNegotiated) caps |= FW_WSD_CAP_GAMMA;
+     NSData *extra = query == FW_WSD_CAP_QUERY ? [NSData dataWithBytes:&caps length:sizeof(caps)] : nil;
+     [self send:WSD_EV_HELLO payload:&r len:sizeof(r) extra:extra];
+@@ -3357,4 +3396,7 @@
+     break;
+   }
++  case FW_WSD_GAMMA:
++    if (!fw_receive_gamma(self, d, n)) [self error:type code:-EINVAL];
++    break;
+   case WSD_SET_DISPLAY_MODE: {
+     NEED(wsd_display_mode);
+@@ -3514,4 +3556,5 @@
+  * the primary screen is unchanged: a window can be on another screen. */
+ static BOOL screens_changed(void) {
++  fw_schedule_native_modes();
+   return update_display(nil, YES);
+ }
+@@ -3649,4 +3692,5 @@
+  * once wsd is active again. They stay up under Obelisk's game overlay (see OVERLAY_NOTIFICATION). */
+ - (void)applicationWillResignActive:(NSNotification *)n {
++  fw_set_display_active(NO);
+   g_cursor_resigning = YES;
+   restore_input_state();
+@@ -3666,6 +3710,6 @@
+   if (!g_under_overlay) tell_deactivated();
+ }
+-- (void)applicationWillHide:(NSNotification *)n { restore_input_state(); }
+-- (void)applicationDidUnhide:(NSNotification *)n { sync_cursor(); }
++- (void)applicationWillHide:(NSNotification *)n { fw_set_display_active(NO); restore_input_state(); }
++- (void)applicationDidUnhide:(NSNotification *)n { fw_set_display_active(NSApp.active); sync_cursor(); }
+ - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)flag {
+   unminimize_if_none_visible();
+@@ -3673,4 +3717,5 @@
+ }
+ - (void)applicationDidBecomeActive:(NSNotification *)n {
++  fw_set_display_active(YES);
+   g_under_overlay = NO;
+   if (g_ever_active) unminimize_if_none_visible();
+@@ -3919,4 +3964,6 @@
+                                                        queue:nil usingBlock:^(NSNotification *note) {
+       LOG("application quit requested (Dock or menu), restoring input state");
++      fw_set_display_active(NO);
++      fw_update_native_modes();
+       restore_input_state();
+     }];
+@@ -3948,4 +3995,5 @@
+     fw_watch_menus();
+     [NSApp finishLaunching];
++    fw_set_display_active(NSApp.active);
+     FWShaderOverlayStart();
+     /* App Nap would slow wsd down while its windows are covered and nothing plays, with the game waiting on it (its

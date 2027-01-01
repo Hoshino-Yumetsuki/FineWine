@@ -35,7 +35,8 @@ def require(condition, reason):
 
 
 class Wire:
-    def __init__(self, dpi, request):
+    def __init__(self, dpi, request, capabilities=0):
+        self.capabilities = capabilities
         self.dpi = dpi
         self.request = request
         self.cases = {}
@@ -63,8 +64,10 @@ class Wire:
                 require(length <= 4096, f'oversize WSD request {length}')
                 data = await reader.readexactly(length)
                 if kind == HELLO:
-                    send(EV_HELLO, '12I', 1, os.getpid(), 2560, 1600, 60, 1000 * self.dpi // 96,
-                         0, 0, 2560, 1600, 2560, 1600)
+                    reply = (1, os.getpid(), 2560, 1600, 60, 1000 * self.dpi // 96, 0, 0, 2560, 1600, 2560, 1600)
+                    if self.capabilities and data[8:] == struct.pack('<I', 0x46574331):
+                        reply += (self.capabilities,)
+                    send(EV_HELLO, f'{len(reply)}I', *reply)
                 elif kind == PRESENT:
                     buf, serial = struct.unpack_from('<IQ', data, 4)
                     send(EV_RELEASE, 'IIQ', buf, 0, serial)
@@ -118,7 +121,7 @@ async def run(root, work, log, wire, guest):
         return log.with_suffix('.stdout').read_text()
 
 
-def main(script, description, executable, runs, request, verify):
+def main(script, description, executable, runs, request, verify, *, capabilities=None, libraries=()):
     source = Path(script).resolve()
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument('root', type=Path)
@@ -137,7 +140,7 @@ def main(script, description, executable, runs, request, verify):
         (work / 'bin').mkdir()
         exe = work / 'bin' / executable
         subprocess.run(['x86_64-w64-mingw32-gcc', '-O2', '-Wall', '-Wextra', '-Werror', '-s', '-Wl,--no-insert-timestamp',
-                        source.with_suffix('.c'), '-o', exe, '-luser32'], check=True, cwd=work, timeout=120,
+                        source.with_suffix('.c'), '-o', exe, '-luser32', *libraries], check=True, cwd=work, timeout=120,
                        env=dict(PATH=os.environ['PATH'], HOME=str(work), TMPDIR=str(work)))
         print(f'guest sha256={hashlib.sha256(exe.read_bytes()).hexdigest()}', flush=True)
         for baseline, path in ((True, args.baseline), (False, args.root)):
@@ -150,7 +153,7 @@ def main(script, description, executable, runs, request, verify):
             print(f'{root}: wineobelisk.so sha256={hashlib.sha256(driver.read_bytes()).hexdigest()}', flush=True)
             for dpi, *argv in runs:
                 label = ('old' if baseline else 'candidate') + str(dpi)
-                wire = Wire(dpi, request)
+                wire = Wire(dpi, request, (capabilities or {}).get(dpi, 0))
                 try:
                     guest = [rf'Z:\opt\probe\{exe.name}', *argv]
                     output = asyncio.run(run(root, work, work / label, wire, guest))

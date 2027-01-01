@@ -66,6 +66,12 @@ class NativeTray(unittest.TestCase):
     def test_capacity_and_slot_reuse(self):
         self.exercise('capacity')
 
+    def test_shell_balloon_opt_out_and_owner_events(self):
+        self.exercise('balloon')
+
+    def test_badge_shares_icon_copy_but_not_tray_state(self):
+        self.exercise('badge')
+
     def test_icon_descriptor_and_tooltip_lifetime(self):
         self.exercise('image')
 
@@ -93,6 +99,7 @@ typedef int BOOL;
 enum { FALSE, TRUE, MAX_PATH = 260, ERROR_INVALID_WINDOW_HANDLE = 1400, NtUserSendNotifyMessage = 17 };
 enum { NIM_ADD, NIM_MODIFY, NIM_DELETE, NIM_SETFOCUS, NIM_SETVERSION };
 enum { NIF_MESSAGE=1, NIF_ICON=2, NIF_TIP=4, NIF_STATE=8, NIS_HIDDEN=1, NOTIFYICON_VERSION_4=4 };
+enum { NIF_INFO=16, NIIF_NOSOUND=16, NOTIFYICON_VERSION=3, NIN_BALLOONSHOW=0x402, NIN_BALLOONUSERCLICK=0x405 };
 enum { WM_CONTEXTMENU=0x7b, WM_LBUTTONDOWN=0x201, WM_LBUTTONUP, WM_LBUTTONDBLCLK,
        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
        WM_MBUTTONDBLCLK, NIN_SELECT=0x400 };
@@ -105,7 +112,8 @@ typedef struct {
     HWND hWnd;
     UINT uID, uFlags, uCallbackMessage, uVersion, dwState, dwStateMask;
     HICON hIcon;
-    WCHAR szTip[128];
+    WCHAR szTip[128], szInfoTitle[64], szInfo[256];
+    UINT dwInfoFlags;
 } NOTIFYICONDATAW;
 
 /* Mock only the GDI inputs. The production code owns the temporary bitmaps,
@@ -159,6 +167,21 @@ static int observed_wait(pthread_cond_t *cond, pthread_mutex_t *lock, const stru
 #ifndef __NR_memfd_create
 #define __NR_memfd_create 1
 #endif
+typedef int NTSTATUS;
+typedef uint32_t DWORD;
+enum { STATUS_SUCCESS, STATUS_UNSUCCESSFUL, STATUS_NOT_SUPPORTED, STATUS_INVALID_PARAMETER, STATUS_INVALID_HANDLE };
+#define ULongToHandle(h) (h)
+#define GetCurrentProcessId() 65
+#define WS_CHILD 0x40000000u
+#define NtUserGetWindowLongW(h,i) ((h) == 6 ? WS_CHILD : 0)
+#define is_toplevel(h) ((h) != 7)
+static unsigned NtUserGetWindowThread(HWND h, DWORD *pid) { *pid = h == 5 ? 77 : 65; return 1; }
+struct obeliskdrv_badge_call { UINT owner, icon; };
+struct obelisk_win { UINT created, menu_cookie; };
+static struct obelisk_win root = {1, 0x123456};
+static struct obelisk_win *get_win(HWND h) { return h == 4 ? &root : NULL; }
+static UINT win_id(struct obelisk_win *w) { assert(w == &root); return 2; }
+static pthread_mutex_t win_lock = PTHREAD_MUTEX_INITIALIZER;
 #define syscall mock_memfd
 #define pthread_cond_timedwait observed_wait
 #include "obelisk-tray.h"
@@ -170,12 +193,29 @@ static int observed_wait(pthread_cond_t *cond, pthread_mutex_t *lock, const stru
 struct packet { UINT type; struct fw_tray_update update; };
 static struct packet wire[2 * FW_TRAY_LIMIT + 16];
 static unsigned sent;
+static struct fw_balloon notice;
+static unsigned balloons, badges;
 static BOOL fail_send;
 static pthread_mutex_t peer = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t received = PTHREAD_COND_INITIALIZER;
 static BOOL wsd_send(UINT type, const void *data, UINT len, const void *extra, UINT extra_len, int fd)
 {
     assert(!extra && !extra_len && data);
+    if (type == FW_WSD_BALLOON) {
+        assert(fd == -1 && len == sizeof(notice));
+        memcpy(&notice, data, len);
+        ++balloons;
+        return TRUE;
+    }
+    if (type == FW_WSD_BADGE || type == FW_WSD_BADGE_CLEAR) {
+        const struct fw_badge *b = data;
+        assert(len == sizeof(*b) && b->owner == 4 && b->slot == 2 && b->cookie == 0x123456);
+        assert(pthread_mutex_trylock(&win_lock) == EBUSY);
+        if (type == FW_WSD_BADGE_CLEAR) assert(fd == -1 && !b->width && !b->height);
+        else assert(fd == image_fd && fd >= 0 && b->width == 3 && b->height == 2);
+        ++badges;
+        return !fail_send;
+    }
     if (type == FW_WSD_TRAY_IMAGE) {
         UINT px[6];
         assert(fd == image_fd && fd >= 0 && pread(fd, px, sizeof(px), 0) == sizeof(px));
@@ -576,13 +616,59 @@ static void image(void)
     assert(fcntl(image_fd, F_GETFD) == -1 && errno == EBADF && deleted == 7);
 }
 
+static void balloon(void)
+{
+    NOTIFYICONDATAW a = icon(A, ID);
+    uint64_t token = add(a);
+    a.uFlags |= NIF_INFO;
+    a.szInfoTitle[0] = 0x4e2d;
+    a.szInfo[0] = 0x4e00;
+    a.dwInfoFlags = NIIF_NOSOUND;
+    assert(notify(NIM_MODIFY, a) && !balloons);
+    fw_wsd_caps |= FW_WSD_CAP_SHELL;
+    assert(notify(NIM_MODIFY, a) && balloons == 1 && !notice.sound && !notice.reserved);
+    assert(notice.token == token && notice.title[0] == 0x4e2d && notice.body[0] == 0x4e00);
+    a.dwInfoFlags = 0;
+    a.szInfo[0] = 0;
+    assert(notify(NIM_MODIFY, a) && balloons == 2 && !notice.body[0] && notice.sound);
+    struct fw_balloon_event e = {token, FW_BALLOON_SHOWN};
+    tray_event(FW_WSD_BALLOON_EVENT, &e, sizeof(e));
+    assert(!count); /* a version-zero icon does not get NIN_BALLOONSHOW */
+    version(a, 3);
+    tray_event(FW_WSD_BALLOON_EVENT, &e, sizeof(e));
+    expect(0, A, MSG, ID, NIN_BALLOONSHOW);
+    version(a, 4);
+    e.action = FW_BALLOON_CLICK;
+    tray_event(FW_WSD_BALLOON_EVENT, &e, sizeof(e));
+    expect(1, A, MSG, 0, MAKELPARAM(NIN_BALLOONUSERCLICK, ID));
+    assert(notify(NIM_DELETE, a));
+    tray_event(FW_WSD_BALLOON_EVENT, &e, sizeof(e));
+    assert(count == 2);
+}
+
+static void badge(void)
+{
+    struct obeliskdrv_badge_call call = {4, COLOR};
+    assert(obeliskdrv_badge(&call) == STATUS_NOT_SUPPORTED && !badges);
+    fw_wsd_caps |= FW_WSD_CAP_SHELL;
+    assert(obeliskdrv_badge(&call) == STATUS_SUCCESS && badges == 1);
+    assert(fcntl(image_fd, F_GETFD) == -1 && errno == EBADF);
+    call.icon = 0;
+    assert(obeliskdrv_badge(&call) == STATUS_SUCCESS && badges == 2);
+    call.icon = BAD_IMAGE;
+    assert(obeliskdrv_badge(&call) == STATUS_INVALID_PARAMETER && badges == 2);
+    call.icon = COLOR;
+    for (call.owner = 5; call.owner < 9; ++call.owner) assert(obeliskdrv_badge(&call) == STATUS_INVALID_HANDLE);
+    assert(!sent && !count && badges == 2);
+}
+
 int main(int argc, char **argv)
 {
     assert(argc == 2);
     if (!strcmp(argv[1], "timeout")) { timeout(); return 0; }
 #define CASE(name) if (!strcmp(argv[1], #name)) { name(); assert(!timeouts); return 0; }
     CASE(fallback) CASE(reject) CASE(disconnect) CASE(reverse) CASE(pending)
-    CASE(classic) CASE(v4) CASE(filter) CASE(identity) CASE(owner) CASE(capacity) CASE(image)
+    CASE(classic) CASE(v4) CASE(filter) CASE(identity) CASE(owner) CASE(capacity) CASE(image) CASE(balloon) CASE(badge)
     return 2;
 }
 '''

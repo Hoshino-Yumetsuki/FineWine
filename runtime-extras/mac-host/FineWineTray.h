@@ -7,9 +7,13 @@
 
 static const char fw_tray_wsd_marker[] __attribute__((used)) = "FineWine.Tray.WSD.v1";
 
+@class FWTrayItem;
+static void fw_cancel_balloon(FWTrayItem *entry);
+
 @interface FWTrayItem : NSObject
 @property(nonatomic, weak) WsdClient *client;
 @property(nonatomic) uint64_t token;
+@property(nonatomic, copy) NSString *balloonID;
 @property(nonatomic, strong) NSStatusItem *status;
 - (void)postMouseButtonEvent:(NSEvent *)event;
 @end
@@ -35,6 +39,7 @@ static const char fw_tray_wsd_marker[] __attribute__((used)) = "FineWine.Tray.WS
 
 - (void)remove
 {
+    fw_cancel_balloon(self);
     if (!self.status) return;
     self.status.button.target = nil;
     [NSStatusBar.systemStatusBar removeStatusItem:self.status];

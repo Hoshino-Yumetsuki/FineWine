@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Project only Wine 0108's two ITaskbarList3 progress methods onto Obelisk.
+"""Project 0108's two progress methods and SetOverlayIcon onto Obelisk.
 
 Keep the original 64-bit calculation and HRESULTs. Obelisk owns the state
 for each live HWND and WSD chooses between windows on different connections.
-No winemac loader, overlay pixels, systray code or extra imports are needed.
+The guest user driver reads HICON pixels synchronously with its existing tray helper.
 """
 from hashlib import sha256
 from pathlib import Path
@@ -62,5 +62,24 @@ def adapt(path: Path):
 +
 '''
     result = source[:start] + client + source[end:overlay]
+    # Keep HICON on the guest side; only its pixels cross the WSD connection.
+    result += source[overlay:source.index('+    struct macdrv_dock_overlay_params', overlay)] + r'''+    static const char marker[] __attribute__((used)) = "FineWine.Shell.PE.v1";
++    struct obeliskdrv_badge_call call = { HandleToUlong( hwnd ), HandleToUlong( hIcon ) };
++    unixlib_handle_t handle = 0;
++    HMODULE module;
++    DWORD pid;
++
++    if (hwnd && GetWindowThreadProcessId( hwnd, &pid ) && pid == GetCurrentProcessId() &&
++        !(GetWindowLongW( hwnd, GWL_STYLE ) & WS_CHILD) && GetAncestor( hwnd, GA_ROOT ) == hwnd &&
++        GetAncestor( hwnd, GA_PARENT ) == GetDesktopWindow() &&
++        (module = GetModuleHandleW( L"wineobelisk.drv" )) &&
++        !NtQueryVirtualMemory( GetCurrentProcess(), module, MemoryWineLoadUnixLib, &handle, sizeof(handle), NULL ) &&
++        handle && !__wine_unix_call( handle, obeliskdrv_unix_func_badge, &call ))
++        TRACE( "%s owner %#x\n", marker, call.owner );
+
+     return S_OK;
+ }
+
+'''
     return result.replace('hwnd, FALSE, 0, TRUE, value', 'hwnd, OBELISK_DOCK_VALUE, value').replace(
         'hwnd, TRUE, tbpFlags, FALSE, 0', 'hwnd, OBELISK_DOCK_STATE, tbpFlags')

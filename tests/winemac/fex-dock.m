@@ -171,6 +171,55 @@ static void invalid_messages(WsdClient *client, WsdWindow *first, WsdClient *oth
     expect(first, 2, 2500);
 }
 
+#ifdef FINEWINE_SHELL_H
+/* No real Dock or application. Verify the actual descriptor parser and
+ * independent per-owner badge/progress arbitration on the Dock double. */
+static void badge(WsdWindow *root, BOOL clear, BOOL stale)
+{
+    struct fw_surface target = root.surface;
+    struct fw_badge packet = {target.cookie + stale, target.root, target.slot, 0, 0};
+    WsdClient *c = root.client;
+    int fd = -1;
+    if (!clear) {
+        char path[] = "badge.XXXXXX";
+        fd = mkstemp(path);
+        assert(fd >= 0 && !unlink(path));
+        uint32_t px = 0xff102030;
+        assert(write(fd, &px, sizeof(px)) == sizeof(px));
+        packet.width = packet.height = 1;
+        if (!c.fdQueue) c.fdQueue = [NSMutableArray array];
+        [c.fdQueue addObject:@(fd)];
+    }
+    [c handle:clear ? FW_WSD_BADGE_CLEAR : FW_WSD_BADGE data:(void *)&packet len:sizeof(packet)];
+    if (!clear) assert(!c.fdQueue.count && fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+}
+
+static void badges(WsdWindow *one, WsdWindow *two)
+{
+    setenv("FINEWINE_MAC_SHELL", "0", 1);
+    badge(one, NO, NO);
+    progress(one.client, one.surface.root, 2, 1);
+    assert(!fw_badges.count && !fw_dock_entries.count && !app.dockTile.contentView);
+    unsetenv("FINEWINE_MAC_SHELL");
+    badge(one, NO, YES);
+    assert(!fw_badges.count);
+    badge(one, NO, NO);
+    assert(fw_badges.lastObject.window == one && [app.dockTile.contentView valueForKey:@"overlay"]);
+    badge(two, NO, NO);
+    assert(fw_badges.lastObject.window == two);
+    progress(one.client, one.surface.root, 2, 1);
+    assert(fw_badges.lastObject.window == two && fw_dock_entries.lastObject.window == one);
+    badge(two, YES, YES);
+    assert(fw_badges.lastObject.window == two);
+    badge(two, YES, NO);
+    assert(fw_badges.lastObject.window == one);
+    progress(one.client, one.surface.root, 0, 0);
+    assert(!fw_dock_entries.count && fw_badges.lastObject.window == one && app.dockTile.contentView);
+    badge(one, YES, NO);
+    assert(!fw_badges.count && !app.dockTile.contentView);
+}
+#endif
+
 int main(void)
 {
     @autoreleasepool {
@@ -200,6 +249,11 @@ int main(void)
         for (int i = 0; i < 1000; ++i) progress(one, a, 2, 2500);
         [one updateAppIcon];
         assert(app.writes == 1 && app.dockTile.displays == 1);
+#ifdef FINEWINE_SHELL_H
+        progress(one, a, 0, 0);
+        badges(first, second);
+        progress(one, a, 2, 2500);
+#endif
         progress(one, b, 4, 10000);
         expect(second, 4, 10000);
         assert(paint(red) > quarter * 3);

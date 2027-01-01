@@ -108,6 +108,7 @@ static void submit(Producer *c, uint32_t pixel)
     REQUEST(c, WSD_PRESENT, p);
 }
 
+#ifndef FW_REDISPLAY_FIXTURE_ONLY
 int main(void)
 {
     @autoreleasepool {
@@ -200,3 +201,4 @@ int main(void)
         return 0;
     }
 }
+#endif

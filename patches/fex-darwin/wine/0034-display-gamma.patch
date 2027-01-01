@@ -1,0 +1,84 @@
+wineobelisk: relay validated display gamma to the owning presentation client
+
+Use the normal display DC callbacks only for a WSD advertising the new
+extension. Keep the process-wide table coherent with the socket order;
+old servers and emulated display modes keep win32u's existing behavior.
+
+Test: tests/runtime/fex-x64-gamma.py ROOT --work NEW_DIRECTORY
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -57,4 +57,5 @@
+ #include "wsd_protocol.h"
+ #include "finewine-surface.h"
++#include "finewine-gamma.h"
+ #include "finewine-menu.h"
+
+@@ -1988,6 +1989,64 @@
+  *           unix calls
+  */
++#if defined(__ELF__) && __has_attribute(retain)
++__attribute__((retain))
++#endif
++static const char fw_gamma_abi[] __attribute__((used)) = "FineWine.RestoreGamma.Unix.v1";
++static const struct user_driver_funcs obeliskdrv_funcs;
++static pthread_mutex_t gamma_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct fw_gamma gamma_table;
++static BOOL gamma_set;
++
++static BOOL OBELISK_CreateDC( PHYSDEV *dev, LPCWSTR device, LPCWSTR output, const DEVMODEW *mode )
++{
++    PHYSDEV physdev;
++
++    if (!(fw_wsd_caps & FW_WSD_CAP_GAMMA)) return TRUE;
++    if (!(physdev = calloc( 1, sizeof(*physdev) ))) return FALSE;
++    push_dc_driver( dev, physdev, &obeliskdrv_funcs.dc_funcs );
++    return TRUE;
++}
++
++static BOOL OBELISK_DeleteDC( PHYSDEV dev )
++{
++    free( dev );
++    return TRUE;
++}
++
++static UINT OBELISK_GetDeviceGammaRamp( PHYSDEV dev, void *data )
++{
++    BOOL valid;
++
++    pthread_mutex_lock( &gamma_lock );
++    if ((valid = gamma_set)) memcpy( data, &gamma_table, sizeof(gamma_table) );
++    pthread_mutex_unlock( &gamma_lock );
++    return valid ? TRUE : -1; /* win32u's initial ramp */
++}
++
++/* win32u already checked the ramp and rejected memory DCs. Do not also
++ * apply it through Wine's software GL path: WSD handles the final colors. */
++static UINT OBELISK_SetDeviceGammaRamp( PHYSDEV dev, void *data )
++{
++    struct fw_gamma ramp;
++    BOOL sent;
++
++    memcpy( &ramp, data, sizeof(ramp) );
++    pthread_mutex_lock( &gamma_lock );
++    if ((sent = wsd_send( FW_WSD_GAMMA, &ramp, sizeof(ramp), NULL, 0, -1 )))
++    {
++        gamma_table = ramp;
++        gamma_set = TRUE;
++    }
++    pthread_mutex_unlock( &gamma_lock );
++    return sent;
++}
++
+ static const struct user_driver_funcs obeliskdrv_funcs =
+ {
++    .dc_funcs.pCreateDC = OBELISK_CreateDC,
++    .dc_funcs.pDeleteDC = OBELISK_DeleteDC,
++    .dc_funcs.pGetDeviceGammaRamp = OBELISK_GetDeviceGammaRamp,
++    .dc_funcs.pSetDeviceGammaRamp = OBELISK_SetDeviceGammaRamp,
++    .dc_funcs.priority = GDI_PRIORITY_GRAPHICS_DRV,
+     .pActivateWindow = OBELISK_ActivateWindow,
+     .pChangeDisplaySettings = OBELISK_ChangeDisplaySettings,

@@ -53,8 +53,10 @@ class NativeDock(unittest.TestCase):
         projection = DOCK['adapt'](PATCH)
         self.assertEqual(re.findall(r'^\+\+\+ b/(.*)$', projection, re.M), [CLIENT])
         for forbidden in ('winemac', 'LoadLibrary', 'FINEWINE_', 'GetEnvironmentVariable', 'dock_windows',
-                          'Overlay', 'overlay', 'Shell_NotifyIcon', 'systray', 'icon_pixels', 'gdi32'):
+                          'Shell_NotifyIcon', 'systray', 'icon_pixels', 'gdi32'):
             self.assertNotIn(forbidden, projection)
+        self.assertIn('FineWine.Shell.PE.v1', projection)
+        self.assertIn('obeliskdrv_unix_func_badge', projection)
         series = DISPLAY['PATCHES']
         self.assertLess(series.index('wine/0022-native-color.patch'), series.index('wine/' + BRIDGE.name))
         self.assertTrue({'finewine-dock.h', 'obelisk-dock.h'} <= set(DISPLAY['DRIVER_HEADERS']))
@@ -80,10 +82,11 @@ class NativeDock(unittest.TestCase):
         # Rebuild the new side of each hunk, supplying just the two method
         # signature prefixes outside the diff and mocks for external calls.
         hunks = re.split(r'^@@ .*\n', DOCK['adapt'](PATCH), flags=re.M)[1:]
-        client, value, state = (''.join(s[1:] for s in h.splitlines(True) if s.startswith((' ', '+')))
+        client, value, state, badge = (''.join(s[1:] for s in h.splitlines(True) if s.startswith((' ', '+')))
                                 for h in hunks)
         client = client[client.index('static const char fw_dock_pe_marker'):client.index('#define WM_WINE_DELETE_TAB')]
         client += 'static int set_value(void *iface, HWND hwnd,\n' + value + 'static int set_state(void *iface,\n' + state
+        client += 'static int overlay(void *iface, HWND hwnd,\n' + badge
         unix = BRIDGE.read_text().split('+++ b/' + DRIVER + '/unixlib.h\n')[1].split('diff --git')[0]
         params = ''.join(s[1:] for s in unix.splitlines(True) if s.startswith('+'))
         code = HARNESS.replace('/* params */', params[params.index('enum { OBELISK_DOCK_STATE'):])
@@ -106,8 +109,9 @@ class NativeDock(unittest.TestCase):
             replay(work, wine, voile)
             pe = (work / CLIENT).read_text()
             self.assertEqual(pe.count('update_dock_progress( hwnd,'), 2)
-            self.assertEqual(pe.split('taskbar_list_RegisterTab(')[1],
-                             (wine / CLIENT).read_text().split('taskbar_list_RegisterTab(')[1])
+            self.assertIn('obeliskdrv_unix_func_badge', pe)
+            self.assertEqual(pe.split('taskbar_list_SetThumbnailTooltip(')[1],
+                             (wine / CLIENT).read_text().split('taskbar_list_SetThumbnailTooltip(')[1])
             driver = (work / DRIVER / 'obelisk.c').read_text()
             self.assertEqual(driver.count('    obeliskdrv_color,\n    obeliskdrv_dock,'), 2)
             self.assertIn('    obeliskdrv_unix_func_color,\n    obeliskdrv_unix_func_dock,',
@@ -125,11 +129,13 @@ HARNESS = r'''
 #define S_OK 0
 typedef uint32_t UINT, DWORD, TBPFLAG;
 typedef uint64_t ULONGLONG, unixlib_handle_t;
-typedef uintptr_t HWND, HMODULE;
+typedef uintptr_t HWND, HMODULE, HICON;
+typedef const void *LPCWSTR;
+struct obeliskdrv_badge_call { UINT owner, icon; };
 typedef int NTSTATUS;
 enum { STATUS_SUCCESS, STATUS_UNSUCCESSFUL, STATUS_NOT_SUPPORTED, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER };
 enum { TBPF_NOPROGRESS=0, TBPF_INDETERMINATE=1, TBPF_NORMAL=2, TBPF_ERROR=4, TBPF_PAUSED=8 };
-enum { GA_ROOT, GA_PARENT, obeliskdrv_unix_func_dock, MemoryWineLoadUnixLib };
+enum { GA_ROOT, GA_PARENT, obeliskdrv_unix_func_dock, obeliskdrv_unix_func_badge, MemoryWineLoadUnixLib };
 /* params */
 C_ASSERT(FW_WSD_CAP_DOCK == 0x20 && FW_WSD_DOCK_PROGRESS == 0x46570060);
 C_ASSERT(sizeof(struct fw_dock_progress) == 12 && sizeof(struct obeliskdrv_dock_call) == 12);
@@ -180,12 +186,18 @@ static int wsd_send(UINT type, const void *payload, UINT size, const void *extra
     return 1;
 }
 #include "obelisk-dock.h"
-static UINT driver_loaded = 1, query_failure;
+static UINT driver_loaded = 1, query_failure, badges;
 #define GetModuleHandleW(name) driver_loaded
 #define GetCurrentProcess() 0
 #define NtQueryVirtualMemory(p,m,q,h,n,r) (*(h) = 17, query_failure)
 static NTSTATUS __wine_unix_call(unixlib_handle_t lib, UINT op, void *arg)
 {
+    if (op == obeliskdrv_unix_func_badge) {
+        struct obeliskdrv_badge_call *call = arg;
+        assert(lib == 17 && call->owner == A && call->icon == (badges ? 0 : 23));
+        ++badges;
+        return STATUS_SUCCESS;
+    }
     assert(lib == 17 && op == obeliskdrv_unix_func_dock);
     ++calls;
     return obeliskdrv_dock(arg);
@@ -203,6 +215,8 @@ int main(void)
 {
     HWND bad[] = {0, 0xdead, A & 0xffff, CHILD, DESKTOP_CHILD, MESSAGE, FOREIGN};
     for (unsigned i = 0; i < sizeof(bad)/sizeof(*bad); ++i) VALUE(bad[i], 1, 2);
+    for (unsigned i = 0; i < sizeof(bad)/sizeof(*bad); ++i) assert(overlay(NULL, bad[i], 23, NULL) == S_OK);
+    assert(!badges && overlay(NULL, A, 23, NULL) == S_OK && overlay(NULL, A, 0, NULL) == S_OK && badges == 2);
     STATE(A, 3);
     driver_loaded = 0; VALUE(A, 1, 2); driver_loaded = 1;
     query_failure = 1; STATE(A, 2); query_failure = 0;

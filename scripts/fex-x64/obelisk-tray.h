@@ -2,6 +2,7 @@
  * Included after cursor_pixels(). As in winemac.drv, intercept Explorer's
  * system tray call, not the fallback window's title, size or contents. */
 #include "finewine-tray.h"
+#include "finewine-shell.h"
 
 #if defined(__ELF__) && __has_attribute(retain)
 __attribute__((retain))
@@ -53,6 +54,40 @@ static int tray_pixels( HICON image, struct fw_tray_update *update )
     if (info.hbmColor) NtGdiDeleteObjectApp( info.hbmColor );
     NtGdiDeleteObjectApp( info.hbmMask );
     return fd;
+}
+
+#if defined(__ELF__) && __has_attribute(retain)
+__attribute__((retain))
+#endif
+static const char fw_shell_unix_marker[] __attribute__((used)) = "FineWine.Shell.Unix.v1";
+
+static NTSTATUS obeliskdrv_badge( void *arg )
+{
+    struct obeliskdrv_badge_call call;
+    struct fw_tray_update pixels = {0};
+    struct obelisk_win *win;
+    NTSTATUS status = STATUS_INVALID_HANDLE;
+    DWORD pid;
+    HWND hwnd;
+    int fd = -1;
+
+    if (!(fw_wsd_caps & FW_WSD_CAP_SHELL)) return STATUS_NOT_SUPPORTED;
+    if (!arg) return STATUS_INVALID_PARAMETER;
+    memcpy( &call, arg, sizeof(call) );
+    hwnd = ULongToHandle( call.owner );
+    if (!hwnd || !NtUserGetWindowThread( hwnd, &pid ) || pid != GetCurrentProcessId() ||
+        (NtUserGetWindowLongW( hwnd, GWL_STYLE ) & WS_CHILD) || !is_toplevel( hwnd )) return STATUS_INVALID_HANDLE;
+    if (call.icon && (fd = tray_pixels( ULongToHandle( call.icon ), &pixels )) < 0) return STATUS_INVALID_PARAMETER;
+    pthread_mutex_lock( &win_lock );
+    if ((win = get_win( hwnd )) && win->created && win->menu_cookie)
+    {
+        struct fw_badge badge = {win->menu_cookie, call.owner, win_id( win ), pixels.width, pixels.height};
+        status = wsd_send( fd >= 0 ? FW_WSD_BADGE : FW_WSD_BADGE_CLEAR, &badge, sizeof(badge), NULL, 0, fd )
+                 ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    }
+    pthread_mutex_unlock( &win_lock );
+    if (fd >= 0) close( fd );
+    return status;
 }
 
 /* Called with tray_lock held. A timed-out add must not leave both the
@@ -140,6 +175,14 @@ static LRESULT OBELISK_NotifyIcon( HWND sender, UINT msg, NOTIFYICONDATAW *nid )
         if (icon->token != update.token) goto done;
         if (!icon->accepted) { tray_remove( icon ); goto done; }
     }
+    if ((fw_wsd_caps & FW_WSD_CAP_SHELL) && (nid->uFlags & NIF_INFO))
+    {
+        struct fw_balloon notice = {icon->token, !(nid->dwInfoFlags & NIIF_NOSOUND)};
+        for (i = 0; i + 1 < ARRAY_SIZE(notice.title) && nid->szInfoTitle[i]; ++i)
+            notice.title[i] = nid->szInfoTitle[i];
+        for (i = 0; i + 1 < ARRAY_SIZE(notice.body) && nid->szInfo[i]; ++i) notice.body[i] = nid->szInfo[i];
+        wsd_send( FW_WSD_BALLOON, &notice, sizeof(notice), NULL, 0, -1 );
+    }
     ret = TRUE;
 done:
     pthread_mutex_unlock( &tray_lock );
@@ -182,6 +225,20 @@ static void tray_event( UINT type, const void *data, UINT len )
                 break;
             }
         pthread_mutex_unlock( &tray_lock );
+        return;
+    }
+    if (type == FW_WSD_BALLOON_EVENT)
+    {
+        struct fw_balloon_event event;
+        if (len != sizeof(event) || !(fw_wsd_caps & FW_WSD_CAP_SHELL)) return;
+        memcpy( &event, data, sizeof(event) );
+        if (!event.token || event.reserved || (event.action != FW_BALLOON_SHOWN && event.action != FW_BALLOON_CLICK)) return;
+        pthread_mutex_lock( &tray_lock );
+        for (i = 0; i < FW_TRAY_LIMIT; ++i)
+            if (tray_icons[i].token == event.token) { icon = tray_icons[i]; break; }
+        pthread_mutex_unlock( &tray_lock );
+        if (icon.accepted && icon.message && (event.action == FW_BALLOON_CLICK || icon.version >= NOTIFYICON_VERSION))
+            tray_notify_owner( &icon, event.action == FW_BALLOON_CLICK ? NIN_BALLOONUSERCLICK : NIN_BALLOONSHOW, 0, 0 );
         return;
     }
     if (len != sizeof(ev)) return;

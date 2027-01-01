@@ -47,11 +47,14 @@ with tempfile.TemporaryDirectory(prefix='fw-dock-') as tmp:
             sys.exit(f'{name} differs from source; --restage to test the current headers')
     source = host.read_text()
     hello = source.split('case WSD_HELLO:', 1)[1].split('break;', 1)[0]
-    assert 'caps |= FW_WSD_CAP_DOCK;' in hello and 'query == FW_WSD_CAP_QUERY ?' in hello
+    assert 'caps |= FW_WSD_CAP_DOCK' in hello and 'query == FW_WSD_CAP_QUERY ?' in hello
+    if 'FineWineShell.h' in source:
+        assert 'if (fw_shell_enabled()) caps |= FW_WSD_CAP_DOCK | FW_WSD_CAP_SHELL;' in hello
     assert 'if (icon && icon != dockIcon)' in source and source.count('NSApp.applicationIconImage =') == 1
     drawing = (wsd / 'FineWineDockDrawing.inc').read_text()
     assert '[[NSApp applicationIconImage] drawInRect:' in drawing and 'controlAccentColor' in drawing
-    for token in ('overlay', 'Notification', 'setApplicationIconImage', 'applicationIconImage =', 'getenv('):
+    assert '[overlay drawInRect:' in drawing
+    for token in ('Notification', 'setApplicationIconImage', 'applicationIconImage =', 'getenv('):
         assert token not in drawing + (wsd / 'FineWineDock.h').read_text(), token
     clang = ['/usr/bin/clang', '-arch', 'arm64', '-fobjc-arc', '-Wall', '-Werror', '-Wno-deprecated-declarations']
     run(*clang, '-fsyntax-only', host)

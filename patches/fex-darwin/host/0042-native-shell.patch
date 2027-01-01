@@ -1,0 +1,97 @@
+wsd: negotiate shell integration and live AppKit overlays separately
+
+Only the packaged executable links Notification Center. In-memory hosts
+can exercise the same ownership and cleanup path without posting anything.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -648,4 +648,5 @@
+ @property(strong) FWNativeFont *nativeFont;
+ @property(strong) NSMutableDictionary<NSNumber *, FWTrayItem *> *trayItems;
++@property(strong) NSMutableDictionary<NSNumber *, NSView *> *liveControls;
+ @property(nonatomic) BOOL dockProgressLogged; /* once per connection, not per window or update */
+ @property(nonatomic) uint64_t progressBytesWritten; /* delivery boundary for queued progress events */
+@@ -1337,4 +1338,6 @@
+ #import "FineWineMenus.h"
+
++static void fw_live_layout(WsdWindow *root);
++
+ @implementation WsdWindow {
+   NSSize _reportedSize; /* view points at the last EV_RESIZE, not the requested pixels */
+@@ -1442,4 +1445,5 @@
+   [self.overlay layoutPlane];
+   for (WsdWindow *plane in self.childPlanes) [plane layoutPlane];
++  fw_live_layout(self);
+   NSSize sz = self.view.bounds.size;
+   WsdScale s = [self clientScale];
+@@ -2442,4 +2446,6 @@
+ #import "FineWineTray.h"
+ #import "FineWineControls.h"
++#import "FineWineShell.h"
++#import "FineWineLiveControls.h"
+
+ @implementation WsdClient
+@@ -2492,4 +2498,5 @@
+   if (self.dead) return;
+   self.dead = YES;
++  fw_live_forget(self, nil);
+   for (FWTrayItem *entry in self.trayItems.allValues) [entry remove];
+   [self.trayItems removeAllObjects];
+@@ -2721,5 +2728,5 @@
+         NSApp.applicationIconImage = icon;
+         dockIcon = icon;
+-        if (fw_dock_entries.count) fw_dock_refresh(YES);
++        if (fw_dock_entries.count || fw_badges.count) fw_dock_refresh(YES);
+       }
+       return;
+@@ -2875,5 +2882,6 @@
+     if (getenv("FINEWINE_FEX_DRIVE_C")) caps |= FW_WSD_CAP_FILE;
+     if (fw_color_labels()) caps |= FW_WSD_CAP_COLOR | FW_WSD_CAP_FONT;
+-    caps |= FW_WSD_CAP_DOCK;
++    if (fw_shell_enabled()) caps |= FW_WSD_CAP_DOCK | FW_WSD_CAP_SHELL;
++    if (fw_live_enabled()) caps |= FW_WSD_CAP_LIVE;
+     caps |= FW_WSD_CAP_TRAY;
+     if (fw_controls_enabled()) caps |= FW_WSD_CAP_CONTROL;
+@@ -2901,4 +2909,5 @@
+     WsdWindow *w = [self win:m->window_id req:type];
+     if (w) {
++      fw_live_forget(self, w);
+       fw_dock_forget(self, w);
+       [w destroy];
+@@ -3154,4 +3163,14 @@
+     break;
+   }
++  case FW_WSD_LIVE:
++    fw_live_handle(self, d, n);
++    break;
++  case FW_WSD_BALLOON:
++    fw_balloon_handle(self, d, n);
++    break;
++  case FW_WSD_BADGE:
++  case FW_WSD_BADGE_CLEAR:
++    fw_badge_handle(self, type, d, n);
++    break;
+   case FW_WSD_DRAW_CONTROL:
+     fw_control_draw(self, d, n);
+@@ -3163,5 +3182,5 @@
+     break;
+   case FW_WSD_DOCK_PROGRESS:
+-    fw_dock_progress(self, d, n);
++    if (fw_shell_enabled()) fw_dock_progress(self, d, n);
+     break;
+   case FW_WSD_FONT_BEGIN:
+diff --git a/wsd/build.sh b/wsd/build.sh
+--- a/wsd/build.sh
++++ b/wsd/build.sh
+@@ -4,6 +4,6 @@
+ S=$(cd "$(dirname "$0")" && pwd)
+ mkdir -p "$S/bin"
+-clang -arch arm64 -fobjc-arc -O2 -Wall -Wno-deprecated-declarations -o "$S/bin/wsd" "$S/wsd.m" "$S/FineWineMacHost.m" \
+-  -framework Cocoa -framework Metal -framework MetalFX -framework QuartzCore -framework Carbon -framework AudioToolbox -framework CoreAudio -framework IOKit
++clang -DFW_NOTIFICATION_CENTER=1 -arch arm64 -fobjc-arc -O2 -Wall -Wno-deprecated-declarations -o "$S/bin/wsd" "$S/wsd.m" "$S/FineWineMacHost.m" \
++  -framework Cocoa -framework Metal -framework MetalFX -framework QuartzCore -framework Carbon -framework AudioToolbox -framework CoreAudio -framework IOKit -framework UserNotifications
+ codesign -s - -f "$S/bin/wsd"
+ codesign -d --entitlements - "$S/bin/wsd" 2>&1 | tail -2

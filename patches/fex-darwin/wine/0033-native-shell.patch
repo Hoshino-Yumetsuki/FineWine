@@ -1,0 +1,83 @@
+wineobelisk: bridge 0110 live controls and 0108 shell events
+
+Extend the Unix table at its tail. Wire messages carry only fixed-size
+values and existing root ownership. Supported clients fall back to the
+ordinary paint path unless a matching view has been accepted by WSD.
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/unixlib.h b/dlls/wineobelisk.drv/unixlib.h
+--- a/dlls/wineobelisk.drv/unixlib.h
++++ b/dlls/wineobelisk.drv/unixlib.h
+@@ -38,4 +38,6 @@
+     obeliskdrv_unix_func_control,
+     obeliskdrv_unix_func_font,
++    obeliskdrv_unix_func_live,
++    obeliskdrv_unix_func_badge,
+     obeliskdrv_unix_func_count,
+ };
+@@ -117,4 +119,6 @@
+ C_ASSERT( sizeof(struct obeliskdrv_dock_call) == 12 );
+
++struct obeliskdrv_badge_call { UINT owner, icon; };
++
+ struct obeliskdrv_alert_submit
+ {
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -720,4 +720,6 @@
+ }
+
++#include "obelisk-live.h"
++
+ static BOOL detach_child( struct fw_child *child )
+ {
+@@ -836,5 +838,5 @@
+
+     update_children( hwnd, FALSE );
+-    if (!is_toplevel( hwnd )) return;
++    if (!is_toplevel( hwnd )) { update_live_controls( hwnd, FALSE ); return; }
+     /* The portable part of FineWine 0184 clipped a client-drawn caption
+      * to its client area. Use a resizable borderless Cocoa frame, as in
+@@ -962,4 +964,5 @@
+     if (warp) warp_after_relative( hwnd );
+     if (new_window) update_menu_bar( hwnd );
++    update_live_controls( hwnd, FALSE );
+ }
+
+@@ -1032,4 +1035,5 @@
+     struct obelisk_win *win;
+
++    update_live_controls( hwnd, TRUE );
+     update_children( hwnd, TRUE );
+     NtUserRemoveProp( hwnd, surface_propW );
+@@ -2073,9 +2077,12 @@
+         else if (hdr.type == FW_WSD_COLOR_EVENT) color_event( payload, hdr.len );
+         else if (hdr.type == FW_WSD_FONT_EVENT) font_event( payload, hdr.len );
+-        else if (hdr.type == FW_WSD_TRAY_RECEIPT || hdr.type == FW_WSD_TRAY_BUTTON)
++        else if (hdr.type == FW_WSD_LIVE_RECEIPT) live_receipt( payload, hdr.len );
++        else if (hdr.type == FW_WSD_TRAY_RECEIPT || hdr.type == FW_WSD_TRAY_BUTTON ||
++                 hdr.type == FW_WSD_BALLOON_EVENT)
+             tray_event( hdr.type, payload, hdr.len );
+         else handle_event( &hdr, payload );
+     }
+     control_disconnect();
++    live_disconnect();
+     tray_disconnect();
+     color_disconnect();
+@@ -2130,4 +2137,6 @@
+     obeliskdrv_control,
+     obeliskdrv_font,
++    obeliskdrv_live,
++    obeliskdrv_badge,
+ };
+
+@@ -2165,5 +2174,7 @@
+     obeliskdrv_control,
+     obeliskdrv_font,
++    obeliskdrv_live,
++    obeliskdrv_badge,
+ };
+
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == obeliskdrv_unix_func_count );
