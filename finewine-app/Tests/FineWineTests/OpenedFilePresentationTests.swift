@@ -30,6 +30,16 @@ final class OpenedFilePresentationTests: XCTestCase {
         XCTAssertFalse(OpenedFilePresenter.sameTarget(original, switched))
     }
 
+    func testPrivateStateNeverBecomesAnExternalInstallerOnFailedRevalidation() {
+        let root = URL(fileURLWithPath: "/example/Library/Application Support/FineWine-FEX-Darwin")
+        let metadata = PrefixMetadata(name: "Game", runtimeID: "wine")
+        let prefix = Prefix(metadata: metadata, directory: URL(fileURLWithPath: "/example/Wine"))
+        let file = root.appendingPathComponent("unowned/home/prefix/drive_c/App.exe")
+        XCTAssertNil(OpenedFilePresenter.launchChoice(for: file, in: prefix, runtimes: []))
+        let installer = root.deletingLastPathComponent().appendingPathComponent("Setup.exe")
+        XCTAssertEqual(OpenedFilePresenter.launchChoice(for: installer, in: prefix, runtimes: []), .external)
+    }
+
     func testOnlyDedicatedFEXProgramsCanChooseHostArtwork() {
         var prefix = PrefixMetadata(name: "Game", runtimeID: RuntimeStore.fexRunnerID)
         prefix.runnerTarget = "x64"

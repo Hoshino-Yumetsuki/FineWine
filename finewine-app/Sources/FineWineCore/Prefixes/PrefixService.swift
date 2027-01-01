@@ -931,6 +931,7 @@ public struct PrefixService {
     public func launch(executable: URL, in prefix: Prefix,
                        runnerEvents: (@Sendable (RunnerEvent) -> Void)? = nil,
                        onExit: @escaping @Sendable (Int32) -> Void = { _ in }) throws -> Int32 {
+        guard !DarwinFEXDrive.isInState(executable) else { throw FineWineError(tr("error.destination_unavailable")) }
         if let setup = try runnerSetup(for: prefix) {
             return try launchOnRunner(executable: executable, in: prefix, setup: setup, events: runnerEvents, onExit: onExit)
         }

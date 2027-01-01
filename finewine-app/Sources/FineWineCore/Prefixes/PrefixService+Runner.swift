@@ -277,6 +277,9 @@ extension PrefixService {
                         setup: (runtime: WineRuntime, client: RunnerClient, target: String),
                         events: (@Sendable (RunnerEvent) -> Void)?,
                         onExit: @escaping @Sendable (Int32) -> Void) throws -> Int32 {
+        // Saved commands can reach this helper without the Finder presenter. The
+        // user's private guest files are never transferable installer payloads.
+        guard !DarwinFEXDrive.isInState(executable) else { throw FineWineError(tr("error.destination_unavailable")) }
         let ext = executable.pathExtension.lowercased()
         guard ext == "exe" || ext == "msi" else { throw FineWineError(tr("runner.err_file_kind", executable.lastPathComponent)) }
         let log = logFile(for: prefix, name: executable.lastPathComponent)

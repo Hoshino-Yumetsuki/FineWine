@@ -141,6 +141,7 @@ struct FineWineCommands: Commands {
     /// The prefix shown in the manager, as the model has it now.
     private var prefix: Prefix? { shell?.prefix.flatMap { model.prefix($0.id) } }
     private var idle: Bool { prefix.map { model.busy[$0.id] == nil } ?? false }
+    private var directoryIdle: Bool { idle && prefix?.isFEXMetadataPrefix == false }
 
     var body: some Commands {
         CommandGroup(after: .appInfo) {
@@ -240,13 +241,13 @@ struct FineWineCommands: Commands {
             .disabled(!idle)
             Button(l10n.tr("context.duplicate")) { if let prefix { Task { await model.duplicate(prefix) } } }
                 .keyboardShortcut("d")
-                .disabled(!idle)
+                .disabled(!directoryIdle)
             // Menu-bar commands get no environment objects, and MoveDestinations reads the
             // model from the environment: without this the Prefix menu traps when it is built.
             Menu(l10n.tr("move.menu")) { if let prefix { MoveDestinations(prefix: prefix).environmentObject(model) } }
-                .disabled(!idle || (prefix.map(model.isRunning) ?? true))
+                .disabled(!directoryIdle || (prefix.map(model.isRunning) ?? true))
             Button(l10n.tr("snapshot.take_now")) { if let prefix { Task { await model.takeSnapshot(of: prefix) } } }
-                .disabled(!idle || (prefix.map(model.isRunning) ?? true))
+                .disabled(!directoryIdle || (prefix.map(model.isRunning) ?? true))
             Button(l10n.tr("profile.save_from_prefix")) {
                 if let prefix { model.saveProfile(prefix.metadata.settings, suggestedName: prefix.name, markingPrefix: prefix) }
             }
@@ -255,8 +256,8 @@ struct FineWineCommands: Commands {
             Button(l10n.tr("app.show_in_finder")) { if let prefix { NSWorkspace.shared.activateFileViewerSelecting([prefix.directory]) } }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(prefix == nil)
-            Button(l10n.tr("context.show_drive_c")) { if let prefix { NSWorkspace.shared.open(prefix.driveC) } }
-                .disabled(prefix == nil)
+            Button(l10n.tr("context.show_drive_c")) { if let prefix { model.showDriveC(prefix) } }
+                .disabled(!(prefix.map(model.canShowDriveC) ?? false))
             Button(l10n.tr("context.show_logs")) {
                 guard let prefix else { return }
                 let logs = model.service.logFile(for: prefix, name: "x").deletingLastPathComponent()
@@ -273,7 +274,7 @@ struct FineWineCommands: Commands {
                                                  action: l10n.tr("context.delete_action")) else { return }
                 Task { await model.delete(prefix) }
             }
-            .disabled(!idle)
+            .disabled(!directoryIdle)
         }
 
         // Window: FineWine's utility windows, above the list of open windows.

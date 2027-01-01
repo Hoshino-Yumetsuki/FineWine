@@ -254,8 +254,9 @@ struct SpotlightPanel: View {
                 },
             ]),
             ItemGroup(id: "files", title: l10n.tr("tools.files_card"), items: [
-                Item(id: "drivec", title: l10n.tr("tools.c_drive_label"), symbol: "internaldrive") {
-                    NSWorkspace.shared.open(p.driveC)
+                Item(id: "drivec", title: l10n.tr("tools.c_drive_label"), symbol: "internaldrive",
+                     enabled: model.canShowDriveC(p)) {
+                    model.showDriveC(p)
                 },
                 Item(id: "logs", title: l10n.tr("tools.logs_label"), symbol: "doc.text", detail: l10n.tr("tools.logs_detail")) {
                     try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
@@ -282,11 +283,11 @@ struct SpotlightPanel: View {
                 Item(id: "import", title: l10n.tr("bottle.import_btn"), symbol: "square.and.arrow.down",
                      enabled: !model.usableRuntimes.isEmpty, action: importBottle),
                 Item(id: "duplicate", title: l10n.tr("context.duplicate"), symbol: "plus.square.on.square",
-                     detail: l10n.tr("details.duplicate_detail"), enabled: idle) {
+                     detail: l10n.tr("details.duplicate_detail"), enabled: idle && p?.isFEXMetadataPrefix == false) {
                     if let p { Task { await model.duplicate(p) } }
                 },
                 Item(id: "snapshot", title: l10n.tr("snapshot.take_now"), symbol: "clock.arrow.trianglehead.counterclockwise.rotate.90",
-                     enabled: idle && stopped) {
+                     enabled: idle && stopped && p?.isFEXMetadataPrefix == false) {
                     if let p { Task { await model.takeSnapshot(of: p) } }
                 },
             ]),

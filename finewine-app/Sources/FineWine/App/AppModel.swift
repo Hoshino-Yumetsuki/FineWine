@@ -1367,8 +1367,34 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Finder and Run File may select an installed FEX program. It needs its sibling
+    /// DLLs and data: launch by guest path, never copy the EXE into installer staging.
+    func runOpenedFile(_ url: URL, in prefix: Prefix) async {
+        let available = runtimes
+        let choice = await Task.detached(priority: .userInitiated) {
+            OpenedFilePresenter.launchChoice(for: url, in: prefix, runtimes: available)
+        }.value
+        guard !Task.isCancelled else { return }
+        guard let current = OpenedFilePresenter.currentPrefix(prefix, in: self),
+              runtime(for: current) == available.runtime(forPrefixRuntimeID: prefix.metadata.runtimeID),
+              prefixes.filter({ $0.id == current.id }).count == 1, let choice else {
+            OpenedFilePresenter.report(url.lastPathComponent, in: self)
+            return
+        }
+        switch choice {
+        case .external: runInstaller(url, in: current)
+        case .installed(let program):
+            ShaderPreparationScheduler.shared.stop()
+            start(program, in: current, memoryTrace: false, driverTrace: false)
+        }
+    }
+
     /// Runs an installer, then looks for the programs it added.
     func runInstaller(_ url: URL, in prefix: Prefix) {
+        guard !DarwinFEXDrive.isInState(url) else {
+            OpenedFilePresenter.report(url.lastPathComponent, in: self)
+            return
+        }
         // A 32-bit installer made with NSIS is carried out by FineWine itself, as before. Any
         // other 32-bit program is run when the prefix's runtime can run 32-bit programs, and
         // explained when it cannot.
@@ -1604,7 +1630,7 @@ final class AppModel: ObservableObject {
                                                            runtimes: available, in: self) else { return }
         switch destination {
         case .existing(let prefix):
-            runInstaller(url, in: prefix)
+            await runOpenedFile(url, in: prefix)
         case .new(let runtime, let target):
             guard let hint else { return }
             // Another Finder event may have reserved this name during the modal picker.
@@ -1635,6 +1661,25 @@ final class AppModel: ObservableObject {
     /// other hand, can open a second program and must remain in the picker.
     func canOpenFile(in prefix: Prefix) -> Bool {
         busy[prefix.id] == nil && (prefix.metadata.runtimeID != RuntimeStore.fexRunnerID || !isRunning(prefix))
+    }
+
+    func canShowDriveC(_ prefix: Prefix) -> Bool {
+        !prefix.isFEXMetadataPrefix || (FEXProgramDraft.supports(prefix.metadata) && canOpenFile(in: prefix))
+    }
+
+    /// An FEX metadata directory has no Wine drive_c. Resolve the owning state
+    /// off the UI thread, then re-check the selection before handing it to Finder.
+    func showDriveC(_ prefix: Prefix) {
+        Task {
+            let drive = await Task.detached(priority: .userInitiated) {
+                prefix.isFEXMetadataPrefix ? DarwinFEXDrive.url(for: prefix) : prefix.driveC
+            }.value
+            guard let current = self.prefix(prefix.id), OpenedFilePresenter.sameTarget(prefix, current),
+                  canShowDriveC(current), let drive, NSWorkspace.shared.open(drive) else {
+                show(FineWineError(tr("error.destination_unavailable")), title: tr("context.show_drive_c"))
+                return
+            }
+        }
     }
 
     // MARK: File association

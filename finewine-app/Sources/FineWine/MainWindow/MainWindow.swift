@@ -1164,7 +1164,8 @@ struct PrefixContextMenu: View {
         }
         .disabled(busy)
         Divider()
-        Button(l10n.tr("context.show_drive_c")) { NSWorkspace.shared.open(prefix.driveC) }
+        Button(l10n.tr("context.show_drive_c")) { model.showDriveC(prefix) }
+            .disabled(!model.canShowDriveC(prefix))
         Button(l10n.tr("context.show_logs")) {
             let logs = model.service.logFile(for: prefix, name: "x").deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
@@ -1181,11 +1182,12 @@ struct PrefixContextMenu: View {
             if let name = Panels.askForName(title: l10n.tr("dialog.rename_title", prefix.name), current: prefix.name) { model.rename(prefix, to: name) }
         }
         .disabled(busy)
-        Button(l10n.tr("context.duplicate")) { Task { await model.duplicate(prefix) } }.disabled(busy)
+        Button(l10n.tr("context.duplicate")) { Task { await model.duplicate(prefix) } }
+            .disabled(busy || prefix.isFEXMetadataPrefix)
         Menu(l10n.tr("move.menu")) { MoveDestinations(prefix: prefix) }
-            .disabled(busy || model.isRunning(prefix))
+            .disabled(busy || prefix.isFEXMetadataPrefix || model.isRunning(prefix))
         Button(l10n.tr("snapshot.take_now")) { Task { await model.takeSnapshot(of: prefix) } }
-            .disabled(busy || model.isRunning(prefix))
+            .disabled(busy || prefix.isFEXMetadataPrefix || model.isRunning(prefix))
         Button(l10n.tr("context.delete"), role: .destructive) {
             if Panels.confirm(title: l10n.tr("context.delete_confirm_title", prefix.name),
                               message: l10n.tr("context.delete_confirm_msg"),
@@ -1193,7 +1195,7 @@ struct PrefixContextMenu: View {
                 Task { await model.delete(prefix) }
             }
         }
-        .disabled(busy)
+        .disabled(busy || prefix.isFEXMetadataPrefix)
     }
 }
 

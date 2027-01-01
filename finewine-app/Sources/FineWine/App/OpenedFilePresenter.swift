@@ -82,18 +82,31 @@ import UniformTypeIdentifiers
         return item.tag
     }
 
+    enum LaunchChoice: Equatable, Sendable {
+        case external
+        case installed(Program)
+    }
+
+    nonisolated static func launchChoice(for url: URL, in prefix: Prefix, runtimes: [WineRuntime]) -> LaunchChoice? {
+        guard DarwinFEXDrive.isInState(url) else { return .external }
+        guard let path = DarwinFEXDrive.windowsPath(for: url, in: prefix),
+              case .fex = OpenedFileSupport.resolve(for: prefix, runtimes: runtimes) else { return nil }
+        return .installed(Program(name: url.deletingPathExtension().lastPathComponent, windowsPath: path,
+                                  workingDirectory: WindowsPath.directory(path)))
+    }
+
     /// Right-click, the File menu, the empty Programs page and Add New all run the
     /// chosen file in the specified prefix, never in an automatically created fallback.
     static func runFile(in prefix: Prefix, model: AppModel, selectPrefix: Bool = false) {
         Task {
-            guard let file = await browse(in: prefix, model: model),
+            guard let file = await browse(in: prefix, model: model, allowInstalled: true),
                   let current = currentPrefix(prefix, in: model) else { return }
             if selectPrefix { model.selection = current.id }
-            model.runInstaller(file, in: current)
+            await model.runOpenedFile(file, in: current)
         }
     }
 
-    static func browse(in prefix: Prefix, model: AppModel) async -> URL? {
+    static func browse(in prefix: Prefix, model: AppModel, allowInstalled: Bool = false) async -> URL? {
         let runtimes = model.runtimes
         let support = await Task.detached(priority: .userInitiated) {
             OpenedFileSupport.resolve(for: prefix, runtimes: runtimes)
@@ -111,11 +124,16 @@ import UniformTypeIdentifiers
         panel.allowsOtherFileTypes = false
         panel.canChooseDirectories = false
         panel.resolvesAliases = false
-        let filter = OpenedFilePanelFilter(support)
+        // Only the Run File action accepts an installed C: program. Editors that
+        // return a host path must never store a private state path as a command.
+        let drive = allowInstalled && prefix.isFEXMetadataPrefix ? await Task.detached(priority: .userInitiated) {
+            DarwinFEXDrive.url(for: prefix)
+        }.value : nil
+        let filter = OpenedFilePanelFilter(support, drive: drive)
         panel.delegate = filter
         defer { panel.delegate = nil }
         guard withExtendedLifetime(filter, { panel.runModal() }) == .OK, let file = panel.url else { return nil }
-        guard support.accepts(file), currentPrefix(prefix, in: model) != nil,
+        guard filter.accepts(file), currentPrefix(prefix, in: model) != nil,
               model.runtime(for: prefix) == runtimes.runtime(forPrefixRuntimeID: prefix.metadata.runtimeID) else {
             report(file.lastPathComponent, unsupported: true, in: model)
             return nil
@@ -133,11 +151,22 @@ import UniformTypeIdentifiers
 
 @MainActor private final class OpenedFilePanelFilter: NSObject, NSOpenSavePanelDelegate {
     let support: OpenedFileSupport
+    let drive: URL?
 
-    init(_ support: OpenedFileSupport) { self.support = support }
+    init(_ support: OpenedFileSupport, drive: URL?) {
+        self.support = support
+        self.drive = drive
+    }
+
+    func accepts(_ url: URL) -> Bool {
+        // This is a row filter, not authorization. launchChoice does the descriptor
+        // and ownership checks again after the modal event loop has returned.
+        if let drive, url.path.hasPrefix(drive.path + "/") { return url.pathExtension.lowercased() == "exe" }
+        return support.accepts(url)
+    }
 
     func panel(_ sender: Any, shouldEnable url: URL) -> Bool {
         if url.hasDirectoryPath || (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true { return true }
-        return support.accepts(url)
+        return accepts(url)
     }
 }
