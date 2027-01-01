@@ -20,19 +20,22 @@ public struct DarwinFEXLaunchPolicy: Encodable {
     private struct Input: Decodable {
         var settings: PrefixSettings
         let previousRegistry: DarwinFEXRegistry.State?
+        let existingPrefix: Bool
         let launch: Launch?
 
-        private enum CodingKeys: CodingKey { case settings, previousRegistry, launch }
+        private enum CodingKeys: CodingKey { case settings, previousRegistry, launch, existingPrefix }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             if c.contains(.settings) {
                 settings = try c.decode(PrefixSettings.self, forKey: .settings)
                 previousRegistry = try c.decodeIfPresent(DarwinFEXRegistry.State.self, forKey: .previousRegistry)
+                existingPrefix = try c.decodeIfPresent(Bool.self, forKey: .existingPrefix) ?? false
                 launch = try c.decodeIfPresent(Launch.self, forKey: .launch)
             } else {
                 settings = try PrefixSettings(from: decoder)
                 previousRegistry = nil
+                existingPrefix = false
                 launch = nil
             }
         }
@@ -60,7 +63,7 @@ public struct DarwinFEXLaunchPolicy: Encodable {
             projection = nil
         }
         plan = try DarwinFEXPlan(settings: request.settings, displayScale: displayScale, initialAppearance: initialAppearance,
-                                 previousRegistry: request.previousRegistry)
+                                 previousRegistry: request.previousRegistry, existingPrefix: request.existingPrefix)
     }
 
     public func encode(to encoder: Encoder) throws {

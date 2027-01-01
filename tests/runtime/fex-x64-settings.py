@@ -5,8 +5,10 @@
 python3 -IB tests/runtime/fex-x64-settings.py PACKAGED_RUNNER --work NEW_DIRECTORY
 """
 import argparse
+import base64
 import json
 from pathlib import Path
+import re
 import runpy
 import subprocess
 import tempfile
@@ -28,7 +30,7 @@ def exercise(smoke, home):
     marker.write_bytes(b'marker')
     exe = home / 'settings.exe'
     subprocess.run(['x86_64-w64-mingw32-gcc', '-O2', '-Wall', '-Wextra', '-Werror', '-municode', '-s',
-                    HERE / 'fex-x64-settings.c', '-o', exe, '-ladvapi32', '-lntdll'], env=smoke.env, check=True)
+                    HERE / 'fex-x64-settings.c', '-o', exe, '-ladvapi32', '-lntdll', '-luser32'], env=smoke.env, check=True)
     meta = smoke.prefixes['A'] / 'finewine.json'
     data = json.loads(meta.read_bytes())
     state = home / 'Library/Application Support/FineWine-FEX-Darwin' / data['id']
@@ -65,6 +67,28 @@ def exercise(smoke, home):
         smoke.require(tag, marker.read_bytes() == (b'marker' if tag == 'private' else b'marker!'),
                       'incorrect scoped Downloads binding')
         smoke.require(tag, not (guest / 'drive_c/users/user/Downloads').is_symlink(), 'persistent Downloads link')
+    if 'fex.appearance.v1' in features:
+        # Resolve the actual Mac palette under the same isolated HOME. Never
+        # change the system appearance, even for the dark/light controls.
+        settings = dict(nativeMacUIVersion=1, macAppearance=True)
+        plan = subprocess.check_output([smoke.runner.parent / 'bin/FineWineRunnerPlan'],
+                                       input=json.dumps(settings).encode(), env=smoke.env, timeout=10)
+        script = base64.b64decode(json.loads(plan)['wineRegistry']['data']).decode('utf-16')
+        face, = re.findall(r'"ButtonFace"="([0-9 ]+)"', script)
+        theme, = re.findall(r'"ThemeActive"="([01])"', script)
+        for tag, enabled in [('palette-on', True), ('palette-off', False), ('palette-repeat', False),
+                             ('palette-restore', True)]:
+            data['settings'] = dict(settings, macAppearance=enabled)
+            meta.write_text(json.dumps(data))
+            smoke.start(tag, 'run-file', 'A', '--file', exe,
+                        args=('palette', face if enabled else '-', theme if enabled else '1'))
+            out = smoke.finish(tag)
+            smoke.require(tag, b'palette: PASS' in out, 'system palette did not reach the guest')
+            print(out.decode('ascii').strip(), flush=True)
+            stamp = (guest / '.finewine-fonts').stat().st_mtime_ns
+            if tag == 'palette-repeat':
+                smoke.require(tag, stamp == previous, 'palette removal repeated')
+            previous = stamp
 
 
 def main():

@@ -162,9 +162,8 @@ def prepare_fonts(home, request, aliases, system=SYSTEM_FONTS, *, display=b'', i
             if (os.fstat(f.fileno()).st_nlink == 1 and f.read(65) == stamp and
                     all((folder / font.name).is_symlink() for font in files)):
                 return
-    # Only the UUID lock holder can seed a brand-new prefix. Do not include
-    # the palette in the font/DPI stamp: repair and theme changes must never
-    # replay it over user-customized system colors in an existing prefix.
+    # Legacy plan helpers seeded the palette only at first boot. New ones
+    # include the palette delta and its durable ownership in wineRegistry.
     if initial_colors and not os.path.lexists(home / 'prefix'):
         if not initial_colors.startswith(header) or not registry.startswith(header):
             fail('invalid initial appearance plan')

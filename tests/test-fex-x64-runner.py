@@ -575,6 +575,22 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         self.assertEqual(b['settings'], dict(plan='second', graphics=False, probe=True))
         self.assertNotEqual(a['state'], b['state'])
 
+    def test_missing_receipt_does_not_make_an_existing_prefix_new(self):
+        plan = self.root / 'bin/FineWineRunnerPlan'
+        plan.write_text('#!' + sys.executable + '\n' + r'''
+import json, sys
+request = json.load(sys.stdin)
+print(json.dumps(dict(legacy=request.get('existingPrefix', False))))
+''')
+        self.call('launch', '--app-key', 'architecture')
+        (self.state / 'home/prefix').mkdir(parents=True, mode=0o700)
+        self.call('launch', '--app-key', 'architecture')
+        self.assertEqual([c['settings']['legacy'] for c in self.calls()], [False, True])
+        for value in (False, True):
+            self.write_prefix(self.prefix, settings={'existingPrefix': value})
+            self.call('launch', '--app-key', 'architecture', status=126)
+        self.assertEqual(len(self.calls()), 2)
+
     def test_bad_settings_never_reach_the_engine(self):
         self.write_prefix(self.prefix, settings={'bad': True})
         self.call('launch', '--app-key', 'driver', status=126)

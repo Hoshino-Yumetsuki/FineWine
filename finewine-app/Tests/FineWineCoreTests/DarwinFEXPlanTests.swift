@@ -8,7 +8,7 @@ final class DarwinFEXPlanTests: XCTestCase {
         let dpiOnly = RegistryFile.data([dpi])
         let regular = try DarwinFEXPlan(settings: settings, displayScale: 2)
         XCTAssertEqual(regular.registry, dpiOnly)
-        XCTAssertNil(regular.initialColors)
+        XCTAssertNil(regular.wineRegistry.state.palette)
         for dark in [false, true] {
             let appearance = MacAppearance(isDark: dark, accentRed: 9, accentGreen: 81, accentBlue: 201)
             let plan = try DarwinFEXPlan(settings: settings, displayScale: 2, initialAppearance: appearance)
@@ -16,7 +16,13 @@ final class DarwinFEXPlanTests: XCTestCase {
                 $0.key == MacStyle.colorsKey || ($0.key == MacStyle.themeKey && $0.name == "ThemeActive")
             }
             XCTAssertEqual(plan.registry, dpiOnly)
-            XCTAssertEqual(plan.initialColors, RegistryFile.data(palette))
+            let script = try XCTUnwrap(String(data: plan.wineRegistry.data, encoding: .utf16))
+            let expected = RegistryFile.render(palette)
+            for line in expected.components(separatedBy: "\r\n") where line.hasPrefix("\"") {
+                XCTAssertTrue(script.contains(line), line)
+            }
+            XCTAssertEqual(plan.wineRegistry.state.palette, .managed(appearance))
+            XCTAssertFalse(script.contains("FontSubstitutes"))
             XCTAssertTrue(palette.allSatisfy { if case .setString = $0.action { return true }; return false })
             XCTAssertTrue(palette.contains(.string(MacStyle.colorsKey, "ButtonFace", dark ? "50 50 50" : "236 236 236")))
             XCTAssertTrue(palette.contains(.string(MacStyle.colorsKey, "InfoWindow", dark ? "60 60 60" : "246 246 246")))
@@ -85,10 +91,13 @@ final class DarwinFEXPlanTests: XCTestCase {
         }
         // The shared settings still carry the user's choices for ARM Wine.
         XCTAssertFalse(saved.macAppearance || saved.macSystemFont || saved.macProgressPanels || saved.macMenus || saved.macMenuBar)
-        let defaults = try DarwinFEXPlan(settings: PrefixSettings(), displayScale: 2, initialAppearance: .standard)
+        var paletteOnly = PrefixSettings()
+        paletteOnly.macAppearance = false
+        let expected = try DarwinFEXPlan(settings: paletteOnly, displayScale: 2, initialAppearance: .standard)
         let plan = try DarwinFEXPlan(settings: saved, displayScale: 2, initialAppearance: .standard)
-        XCTAssertEqual(plan, defaults)
-        XCTAssertNotNil(plan.initialColors)
+        XCTAssertEqual(plan, expected)
+        XCTAssertEqual(plan.wineRegistry.state.palette, .disabled)
+        XCTAssertFalse(try XCTUnwrap(String(data: plan.wineRegistry.data, encoding: .utf16)).contains("ButtonFace"))
         XCTAssertEqual(plan.registry, RegistryFile.data([saved.dpiEdit(displayScale: 2)]))
 
         let data = try JSONEncoder().encode(plan)

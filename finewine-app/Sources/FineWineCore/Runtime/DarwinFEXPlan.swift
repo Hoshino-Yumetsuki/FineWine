@@ -23,6 +23,7 @@ extension RunnerHello {
     /// Do not infer them from the display contract or the Wine version.
     public enum FEXSettingsFeature: String, CaseIterable, Sendable {
         case registry = "fex.registry.v1"
+        case appearance = "fex.appearance.v1"
         case launchPolicy = "fex.launch-policy.v1"
         case folders = "fex.folders.v1"
         case input = "fex.input.v1"
@@ -70,14 +71,13 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
     public let ntSync: Bool
     public let gameMode: Bool
     public let unreal: DarwinFEXUnreal
-    public let initialColors: Data?
     public let debugChannels: String
     public let fex: [String]
     public let locale: [String: String]
 
-    /// Only the runner knows whether the prefix is new. Keep the seed separate from recurring DPI edits.
+    /// Only the runner knows whether the prefix predates palette ownership.
     public init(settings: PrefixSettings, displayScale: Double, initialAppearance: MacAppearance? = nil,
-                previousRegistry: DarwinFEXRegistry.State? = nil) throws {
+                previousRegistry: DarwinFEXRegistry.State? = nil, existingPrefix: Bool = false) throws {
         guard displayScale.isFinite, displayScale > 0,
               settings.automaticDPI || PrefixSettings.dpiRange.contains(settings.dpi) else {
             throw FineWineError("invalid display scale or manual DPI")
@@ -95,7 +95,8 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
         // Leave the DPI-only field readable by legacy launchers. The versioned
         // settings adapter imports the combined script, not both copies.
         registry = RegistryFile.data([settings.dpiEdit(displayScale: displayScale)])
-        wineRegistry = try DarwinFEXRegistry(settings: settings, displayScale: displayScale, replacing: previousRegistry)
+        wineRegistry = try DarwinFEXRegistry(settings: settings, displayScale: displayScale, replacing: previousRegistry,
+                                             appearance: initialAppearance, existingPrefix: existingPrefix)
         input = DarwinFEXInput(settings: settings)
         dxmt = try DarwinFEXGraphics(settings: settings)
         keepDownloads = settings.keepFEXDownloadsInPrefix
@@ -104,12 +105,6 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
         ntSync = settings.syncMode != .standard
         gameMode = settings.gameMode
         unreal = DarwinFEXUnreal(settings: settings)
-        if let initialAppearance {
-            initialColors = RegistryFile.data(MacStyle.colorEdits(for: initialAppearance) +
-                                               [MacStyle.themeEdit(for: initialAppearance)])
-        } else {
-            initialColors = nil
-        }
         debugChannels = settings.defaultWineDebugChannels
         guard debugChannels.utf8.count <= 1024,
               debugChannels.range(of: #"\A(?:(?:trace|warn|err|fixme)?[+-][a-zA-Z0-9_]+)(?:,(?:trace|warn|err|fixme)?[+-][a-zA-Z0-9_]+)*\z"#,

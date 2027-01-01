@@ -32,6 +32,59 @@ final class DarwinFEXRegistryTests: XCTestCase {
         }
     }
 
+    func testPaletteSeedingRefreshAndRemovalAreSeparateFromSystemFontAndDPI() throws {
+        var settings = PrefixSettings()
+        let dark = MacAppearance(isDark: true, accentRed: 1, accentGreen: 2, accentBlue: 3)
+        func next(_ previous: Plan.State?, appearance: MacAppearance) throws -> Plan {
+            try Plan(settings: settings, displayScale: appearance.displayScale, replacing: previous, appearance: appearance)
+        }
+        let first = try next(nil, appearance: .standard)
+        XCTAssertTrue(try text(first.data).contains(#""ButtonFace"="236 236 236""#))
+        let changed = try next(first.state, appearance: dark)
+        XCTAssertNotEqual(changed.cacheData, first.cacheData)
+        XCTAssertTrue(try text(changed.data).contains(#""Hilight"="1 2 3""#))
+        XCTAssertTrue(try text(changed.data).contains(#""ThemeActive"="0""#))
+        var scale = dark
+        scale.displayScale = 1
+        let dpi = try next(changed.state, appearance: scale)
+        XCTAssertFalse(try text(dpi.data).contains("Hilight"))
+        XCTAssertNotEqual(dpi.cacheData, changed.cacheData)
+        let same = try next(dpi.state, appearance: scale)
+        XCTAssertEqual(same.cacheData, dpi.cacheData)
+        XCTAssertEqual(same.state, dpi.state)
+        settings.macAppearance = false
+        let off = try next(changed.state, appearance: dark)
+        XCTAssertTrue(try text(off.data).contains(#""ButtonFace"=-"#))
+        XCTAssertTrue(try text(off.data).contains(#""ThemeActive"="1""#))
+        for key in ["FontSubstitutes", "WindowMetrics", "MenuFont", "FontSmoothing", "Codepages"] {
+            XCTAssertFalse(try text(off.data).contains(key))
+        }
+        let repeatOff = try next(off.state, appearance: .standard)
+        XCTAssertEqual(repeatOff.data, off.cacheData)
+        XCTAssertFalse(try text(repeatOff.data).contains("ButtonFace"))
+        settings.macAppearance = true
+        XCTAssertEqual(try next(off.state, appearance: .standard).data, first.data)
+    }
+
+    func testOldOrLostReceiptsDoNotAssumeOwnershipOfExistingColors() throws {
+        let legacy = try JSONDecoder().decode(Plan.State.self, from: Data(
+            #"{"version":1,"overrides":[],"managedBuild":false,"managedDesktop":false}"#.utf8))
+        for old in [nil, legacy] {
+            var settings = PrefixSettings()
+            let kept = try Plan(settings: settings, displayScale: 2, replacing: old, appearance: .standard,
+                                existingPrefix: true)
+            XCTAssertEqual(kept.state.palette, .preserved)
+            XCTAssertFalse(try text(kept.data).contains("ButtonFace"))
+            settings.macAppearance = false
+            let off = try Plan(settings: settings, displayScale: 2, replacing: kept.state, appearance: .standard)
+            XCTAssertEqual(off.state.palette, .disabled)
+            XCTAssertFalse(try text(off.data).contains("ButtonFace"))
+            settings.macAppearance = true
+            let on = try Plan(settings: settings, displayScale: 2, replacing: off.state, appearance: .standard)
+            XCTAssertTrue(try text(on.data).contains("ButtonFace"))
+        }
+    }
+
     func testBuildRollbackIsOneShotAndUsesTheDestinationVersion() throws {
         var settings = PrefixSettings()
         let initial = try Plan(settings: settings, displayScale: 1)

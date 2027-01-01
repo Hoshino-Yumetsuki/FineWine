@@ -1,11 +1,26 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 import Foundation
 
-/// Recurring Wine registry policy for a single Darwin FEX prefix. Fonts and the
-/// first-boot palette belong to the runner, not to this settings projection.
+/// Recurring Wine registry policy for a single Darwin FEX prefix. The native
+/// controls, system font and font-file aliases are managed separately.
 public struct DarwinFEXRegistry: Encodable, Equatable, Sendable {
     public static let feature = "fex.registry.v1"
     public static let version = 1
+
+    // Old runners seeded untracked colors. A legacy prefix may have customized
+    // them: take ownership only after an explicit off → on transition.
+    enum Palette: Codable, Equatable, Sendable {
+        case preserved, disabled, managed(MacAppearance)
+
+        static func next(_ appearance: MacAppearance?, enabled: Bool, existing: Bool, previous: Palette?) -> Palette? {
+            guard let appearance else { return previous }
+            guard enabled else { return .disabled }
+            if existing && (previous == nil || previous == .preserved) { return .preserved }
+            // A change in scale belongs to DPI, not to the color domain.
+            return .managed(MacAppearance(isDark: appearance.isDark, accentRed: appearance.accentRed,
+                                          accentGreen: appearance.accentGreen, accentBlue: appearance.accentBlue))
+        }
+    }
 
     /// Only the ownership needed to undo edits. Commit this under the UUID lock
     /// after the guest has imported the script, not when the user saves a draft.
@@ -14,6 +29,7 @@ public struct DarwinFEXRegistry: Encodable, Equatable, Sendable {
         public let managedBuild: Bool
         public let overrides: [String]
         public let managedDesktop: Bool
+        var palette: Palette? = nil
     }
 
     /// Import `data` with regedit /S. Hash `cacheData` instead: it represents the
@@ -24,7 +40,8 @@ public struct DarwinFEXRegistry: Encodable, Equatable, Sendable {
 
     /// A legacy FEX prefix has no ownership record. Do not infer one from the
     /// ordinary Wine prefix's appliedSettings or delete values observed in user.reg.
-    public init(settings: PrefixSettings, displayScale: Double, replacing previous: State? = nil) throws {
+    public init(settings: PrefixSettings, displayScale: Double, replacing previous: State? = nil,
+                appearance: MacAppearance? = nil, existingPrefix: Bool = false) throws {
         if let previous {
             guard previous.version == Self.version,
                   previous.overrides == Set(previous.overrides).sorted(),
@@ -55,8 +72,10 @@ public struct DarwinFEXRegistry: Encodable, Equatable, Sendable {
             throw FineWineError("invalid FEX desktop dimensions")
         }
 
+        let palette = Palette.next(appearance, enabled: settings.macAppearance,
+                                   existing: existingPrefix || previous != nil, previous: previous?.palette)
         state = State(version: Self.version, managedBuild: policy.effectiveWindowsBuild != nil,
-                      overrides: overrides.map { $0.name }, managedDesktop: policy.virtualDesktop != nil)
+                      overrides: overrides.map { $0.name }, managedDesktop: policy.virtualDesktop != nil, palette: palette)
 
         func script(replacing old: State?) -> Data {
             var edits = policy.windowsRegistryEdits(replacingBuild: old?.managedBuild == true,
@@ -70,10 +89,18 @@ public struct DarwinFEXRegistry: Encodable, Equatable, Sendable {
             }
             edits.append(policy.dpiEdit(displayScale: displayScale))
             edits += policy.virtualDesktopEdits(removeIfDisabled: old?.managedDesktop == true)
+            if palette != old?.palette {
+                if case let .managed(current) = palette {
+                    edits += MacStyle.colorEdits(for: current) + [MacStyle.themeEdit(for: current)]
+                } else if case .managed = old?.palette {
+                    // 0137 and the file aliases own fonts; never clear them on a palette rollback.
+                    edits += MacStyle.removalEdits().filter { $0.key == MacStyle.colorsKey || $0.key == MacStyle.themeKey }
+                }
+            }
             return RegistryFile.data(edits)
         }
         cacheData = script(replacing: nil)
-        data = previous == nil || previous == state ? cacheData : script(replacing: previous)
+        data = previous == nil ? cacheData : script(replacing: previous)
     }
 
     // RegistryFile escapes quotes and backslashes. A literal line break or NUL

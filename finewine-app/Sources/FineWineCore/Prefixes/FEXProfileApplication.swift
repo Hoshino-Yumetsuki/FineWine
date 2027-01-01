@@ -65,6 +65,7 @@ public struct FEXProfileApplication {
                 take(\.virtualDesktop)
             }
             if features.contains(.syncMode) { take(\.syncMode) }
+            if features.contains(.appearance) { take(\.macAppearance) }
             if features.contains(.gameMode) { take(\.gameMode) }
             if features.contains(.unrealSettings) { take(\.skipUnrealShaderSetup) }
             if features.contains(.unrealVideos) { take(\.unrealEngineVideos) }

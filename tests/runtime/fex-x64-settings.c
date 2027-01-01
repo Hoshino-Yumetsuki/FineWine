@@ -27,6 +27,26 @@ int wmain(int argc, WCHAR **argv)
     SYSTEM_INFO system;
     WCHAR value[128];
     BOOL custom, shared;
+    if (argc == 4 && !wcscmp(argv[1], L"palette"))
+    {
+        const WCHAR *colors = L"Control Panel\\Colors";
+        const WCHAR *theme = L"Software\\Microsoft\\Windows\\CurrentVersion\\ThemeManager";
+        BOOL enabled = wcscmp(argv[2], L"-") != 0;
+        DWORD bytes = sizeof(value);
+        LONG rc = RegGetValueW(HKEY_CURRENT_USER, colors, L"ButtonFace", RRF_RT_REG_SZ, NULL, value, &bytes);
+        printf("palette: registry=%ld button=%ls system=%06lx\n", rc, rc ? L"-" : value,
+               (unsigned long)GetSysColor(COLOR_BTNFACE));
+        REQUIRE(reg_string(HKEY_CURRENT_USER, colors, L"ButtonFace", enabled ? argv[2] : NULL));
+        REQUIRE(reg_string(HKEY_CURRENT_USER, theme, L"ThemeActive", argv[3]));
+        if (enabled)
+        {
+            unsigned r, g, b;
+            REQUIRE(swscanf(argv[2], L"%u %u %u", &r, &g, &b) == 3);
+            REQUIRE(GetSysColor(COLOR_BTNFACE) == RGB(r, g, b));
+        }
+        puts("palette: PASS");
+        return 0;
+    }
     REQUIRE(argc == 3);
     custom = !wcscmp(argv[1], L"custom");
     shared = !wcscmp(argv[2], L"shared");

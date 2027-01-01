@@ -508,7 +508,7 @@ def launch_context(command, args, metadata):
     return context
 
 
-def options(command, args, settings, *, context=None, previous=None):
+def options(command, args, settings, *, context=None, previous=None, existing=False):
     # The app and CLI must use one decoder and one settings policy. Only the
     # explicit projection made by FineWineCore crosses the FEX host boundary.
     if not isinstance(settings, dict):
@@ -516,10 +516,10 @@ def options(command, args, settings, *, context=None, previous=None):
     # FineWineCore merges the same two inherited locale variables as LaunchPlanner.
     # Never decode a prefix-supplied nested 'launch' or 'previousRegistry' as
     # runner authority. Both are separate from the user's settings document.
-    if {'settings', 'launch', 'previousRegistry'} & settings.keys():
+    if {'settings', 'launch', 'previousRegistry', 'existingPrefix'} & settings.keys():
         raise Failure('refused', 'unexpected settings envelope')
-    if context is not None or previous is not None:
-        settings = dict(settings=settings, launch=context, previousRegistry=previous)
+    if context is not None or previous is not None or existing:
+        settings = dict(settings=settings, launch=context, previousRegistry=previous, existingPrefix=existing)
     env = {k: os.environ[k] for k in ('HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'FINEWINE_FEX_DXMT_ARCHIVE_GIB')
            if k in os.environ}
     try:
@@ -561,7 +561,10 @@ def run(command, args, prefix, state, metadata):
         previous = previous_registry(state) if check_owner(state, prefix) else None
         if installer(command, args) and 'fex.msi.v1' not in display_features():
             raise Failure('refused', 'missing Windows Installer support')
-        config = options(command, args, metadata.get('settings', {}), context=context, previous=previous)
+        # No receipt does not mean a new prefix. Never adopt an untracked
+        # palette after an upgrade, a lost receipt or a concurrent bootstrap.
+        existing = os.path.lexists(state / 'home/prefix')
+        config = options(command, args, metadata.get('settings', {}), context=context, previous=previous, existing=existing)
         # No path is accepted. Require BOTH the new private-by-default prefix
         # preference and a grant from this invocation (not a profile).
         if args.share_downloads:
@@ -574,7 +577,7 @@ def run(command, args, prefix, state, metadata):
             label = saved_display_name(metadata, args.path)
             if label:
                 config['programName'] = label
-        return launch(command, args, prefix, state, waiters, config, previous, context)
+        return launch(command, args, prefix, state, waiters, config, previous, context, existing)
     finally:
         # Do not acknowledge a stop until the state lock is released.
         for conn in waiters:
@@ -644,7 +647,7 @@ def apply_unreal(lock, path, context, policy):
         raise Failure('refused', 'could not safely apply Unreal Engine settings')
 
 
-def launch(command, args, prefix, state, waiters, config, previous, context):
+def launch(command, args, prefix, state, waiters, config, previous, context, existing):
     name, argv, cwd = program(command, args)
     defaults = config.pop('prependArguments', [])
     if not isinstance(defaults, list) or any(not isinstance(a, str) or '\0' in a for a in defaults):
@@ -666,7 +669,7 @@ def launch(command, args, prefix, state, waiters, config, previous, context):
     with source as exe, claim(prefix, state) as lock, shader_session(state, config):
         # Validation precedes the first claim. Recheck the version we planned
         # against under the UUID lock so an intervening run cannot lose removals.
-        if previous_registry(state) != previous:
+        if os.path.lexists(state / 'home/prefix') != existing or previous_registry(state) != previous:
             raise Failure('refused', 'registry settings changed during launch; retry')
         if command == 'launch' and args.path and config.get('gameCandidate') and 'unreal' in config:
             apply_unreal(lock, argv[0], context, config['unreal'])
@@ -719,6 +722,7 @@ SETTINGS_COMMON = ('runner.py', 'run-fex', 'probes/wine-session.sh')
 SETTINGS_CONSUMERS = {
     'fex.registry.v1': (WINE_LIB + 'x86_64-windows/regedit.exe', WINE_LIB + 'x86_64-windows/explorer.exe',
                         WINE_LIB + 'x86_64-windows/ntdll.dll'),
+    'fex.appearance.v1': (WINE_LIB + 'x86_64-windows/regedit.exe',),
     'fex.sync-mode.v1': ('bin/fexdarwin-run', WINE_LIB + 'x86_64-unix/ntdll.so', 'opt/wine-devel/bin/wineserver'),
     'fex.game-mode.v1': ('display-identity.py',),
     'fex.unreal-settings.v1': (),  # FineWineRunnerPlan owns the complete ini policy.

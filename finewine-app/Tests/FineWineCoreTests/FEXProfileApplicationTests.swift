@@ -68,6 +68,37 @@ final class FEXProfileApplicationTests: XCTestCase {
         XCTAssertTrue(try application(profile).changes.isEmpty)
     }
 
+    func testAppearanceReceiptOnlyMakesTheSystemPaletteEffective() throws {
+        let baseline = PrefixSettings()
+        var palette = baseline
+        palette.macAppearance = false
+        var other = baseline
+        other.macStyleIcons = false
+        other.macMenus = false
+        other.macMenuBar = false
+        other.macProgressPanels = false
+        other.macSystemFont = false
+        other.macFileDialogs = false
+        other.macMessageBoxes = false
+        other.macColorFontPanels = false
+        other.liveMacControls = true
+        var profile = other
+        profile.macAppearance = false
+
+        let native: Set<RunnerHello.FEXDisplayFeature> = [.nativeMenus, .nativeProgress, .nativeFont, .nativeFiles, .nativeAlerts]
+        let old = try application(profile, display: native)
+        XCTAssertTrue(old.changes.isEmpty)
+        XCTAssertEqual(old.storedOnly, SettingsChanges.summary(from: baseline, to: profile))
+        let supported = try application(profile, display: native, features: [.appearance])
+        XCTAssertEqual(supported.changes, SettingsChanges.summary(from: baseline, to: palette))
+        XCTAssertEqual(supported.storedOnly, SettingsChanges.summary(from: baseline, to: other))
+        XCTAssertEqual(supported.profile.settings, profile)
+
+        let draftOnly = try application(baseline, draft: palette, features: [.appearance])
+        XCTAssertEqual(draftOnly.changes, SettingsChanges.summary(from: palette, to: baseline))
+        XCTAssertTrue(draftOnly.storedOnly.isEmpty)
+    }
+
     func testRegistryAndCompilerReachPlanWhileInactiveValuesSurvive() throws {
         var settings = PrefixSettings()
         settings.windowsVersion = .win10

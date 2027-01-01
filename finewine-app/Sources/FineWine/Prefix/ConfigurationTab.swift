@@ -132,7 +132,10 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
             guard runner.usesFEX else { return nil }
             return keys.filter { $0.hasPrefix("config.health_") } + ["config.debug_card", "config.debug_footnote", "config.debug_logging_title"]
         case .appearance:
-            return runner.showsMacIcons ? ["config.mac_icons_title", "runner.fex.mac_icons_desc"] : nil
+            var visible: [String] = []
+            if runner.showsMacAppearance { visible.append("config.mac_appearance_title") }
+            if runner.showsMacIcons { visible += ["config.mac_icons_title", "runner.fex.mac_icons_desc"] }
+            return visible.isEmpty ? nil : visible
         case .folders:
             return runner.showsFolders ? ["config.folders_card", "config.folder_keep_title", "config.folder_keep_desc"] : nil
         case .input:
@@ -898,9 +901,15 @@ struct ConfigurationTab: View {
             }
             }
 
-            if category == .appearance && fex && runner.showsMacIcons {
+            if category == .appearance && fex && (runner.showsMacAppearance || runner.showsMacIcons) {
                 Card(title: l10n.tr("config.appearance_card"), symbol: "paintbrush") {
-                    macIconStyleToggle
+                    if runner.showsMacAppearance {
+                        Toggle(l10n.tr("config.mac_appearance_title"), isOn: $draft.macAppearance)
+                    }
+                    if runner.showsMacIcons {
+                        if runner.showsMacAppearance { Divider() }
+                        macIconStyleToggle
+                    }
                 }
             }
 

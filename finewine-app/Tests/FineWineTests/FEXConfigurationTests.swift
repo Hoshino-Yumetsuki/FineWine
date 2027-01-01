@@ -13,7 +13,7 @@ final class FEXConfigurationTests: XCTestCase {
     private let display = "fex.display.v1"
     private let policies = ["fex.registry.v1", "fex.launch-policy.v1", "fex.folders.v1", "fex.input.v1",
                             "fex.audio-period.v1", "fex.pipeline-archive.v1", "fex.sync-mode.v1", "fex.game-mode.v1",
-                            "fex.unreal-settings.v1", "fex.unreal-videos.v1"]
+                            "fex.unreal-settings.v1", "fex.unreal-videos.v1", "fex.appearance.v1"]
 
     func testNoSettingsInferredFromRunnerIDDisplayOrSimilarFeatureNames() {
         let all = [darwin, display] + policies
@@ -26,6 +26,7 @@ final class FEXConfigurationTests: XCTestCase {
         for old in [RunnerSettings.unconfirmedFEX, .fex, .fexDisplay([]), .fexDisplay([.shaderOverlay, .metalFX, .locale])] {
             XCTAssertFalse(old.showsRegistry || old.showsLaunchPolicy || old.showsFolders || old.showsInput)
             XCTAssertFalse(old.showsAudioPeriod || old.showsPipelineArchive)
+            XCTAssertFalse(old.showsMacAppearance)
             XCTAssertFalse(old.showsSyncMode || old.showsGameMode || old.showsUnrealSettings || old.showsUnrealVideos)
             XCTAssertFalse(ConfigCategory.performance.matches("NTSync", runner: old))
             XCTAssertFalse(ConfigCategory.performance.matches(tr("config.sync_label"), runner: old))
@@ -50,7 +51,8 @@ final class FEXConfigurationTests: XCTestCase {
             ("fex.sync-mode.v1", .performance, ["config.sync_label", "config.sync_detail", "sync.standard"]),
             ("fex.game-mode.v1", .graphics, ["config.game_mode_title"]),
             ("fex.unreal-settings.v1", .graphics, ["config.skip_unreal_setup_title", "config.skip_unreal_setup_desc"]),
-            ("fex.unreal-videos.v1", .graphics, ["config.unreal_engine_videos_title", "config.unreal_engine_videos_desc"])
+            ("fex.unreal-videos.v1", .graphics, ["config.unreal_engine_videos_title", "config.unreal_engine_videos_desc"]),
+            ("fex.appearance.v1", .appearance, ["config.mac_appearance_title"])
         ]
         for displayEnabled in [false, true] {
             let base = displayEnabled ? [darwin, display] : [darwin]
@@ -59,6 +61,7 @@ final class FEXConfigurationTests: XCTestCase {
                 XCTAssertTrue(runner.usesFEX)
                 XCTAssertFalse(runner.showsWineSettings)
                 XCTAssertEqual(runner.showsDisplay, displayEnabled)
+                XCTAssertEqual(runner.showsMacAppearance, feature == "fex.appearance.v1")
                 XCTAssertEqual(runner.showsSyncMode, feature == "fex.sync-mode.v1")
                 XCTAssertEqual(runner.showsGameMode, feature == "fex.game-mode.v1")
                 XCTAssertEqual(runner.showsUnrealSettings, feature == "fex.unreal-settings.v1")
@@ -71,6 +74,38 @@ final class FEXConfigurationTests: XCTestCase {
                     }
                 }
             }
+        }
+    }
+
+    func testPaletteAndIconControlsAreIndependentOfEachOtherAndOfNativeUI() {
+        let base = [darwin, display, "fex.native-menus.v1", "fex.native-progress.v1", "fex.native-font.v1",
+                    "fex.native-files.v1", "fex.native-alerts.v1"]
+        let palette = "fex.appearance.v1", icons = "fex.metalfx.v1"
+        let category = ConfigCategory.appearance
+        for extra in [[], [palette + "0"], [palette], [icons], [palette, icons]] {
+            let runner = mode(base + extra)
+            XCTAssertEqual(runner.showsMacAppearance, extra.contains(palette))
+            XCTAssertEqual(runner.showsMacIcons, extra.contains(icons))
+            XCTAssertEqual(category.matches("", runner: runner), extra.contains(palette) || extra.contains(icons))
+            XCTAssertEqual(category.matches(tr("config.mac_appearance_title"), runner: runner), extra.contains(palette))
+            XCTAssertEqual(category.matches(tr("config.mac_icons_title"), runner: runner), extra.contains(icons))
+            for key in ["config.mac_appearance_desc", "config.appearance_footnote", "config.live_controls_title",
+                        "config.native_troubleshooting_title", "config.mac_font_title", "config.mac_progress_title",
+                        "config.mac_menus_title", "config.mac_menu_bar_title", "config.mac_file_dialogs_title",
+                        "config.mac_message_boxes_title", "config.mac_pickers_title", "config.mac_shell_title"] {
+                XCTAssertFalse(category.matches(tr(key), runner: runner), key)
+                XCTAssertTrue(category.matches(tr(key), runner: .standard), key)
+            }
+        }
+        XCTAssertTrue(RunnerSettings.standard.showsMacAppearance)
+    }
+
+    func testPaletteTitleUsesTheShippedLocalizationInEveryLanguage() {
+        let key = "config.mac_appearance_title"
+        for language in AppLanguage.allCases where language != .system {
+            let title = LanguageManager.shared.tr(key, language: language.rawValue)
+            XCTAssertNotEqual(title, key, language.rawValue)
+            XCTAssertFalse(title.isEmpty, language.rawValue)
         }
     }
 
