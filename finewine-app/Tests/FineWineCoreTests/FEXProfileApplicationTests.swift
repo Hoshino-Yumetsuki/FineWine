@@ -45,6 +45,9 @@ final class FEXProfileApplicationTests: XCTestCase {
         let imported = try application(proposed, prefix: existing, features: [.folders])
         XCTAssertTrue(imported.profile.settings.keepFEXDownloadsInPrefix)
         XCTAssertFalse(try application(proposed, prefix: existing, shared: false).profile.settings.keepFEXDownloadsInPrefix)
+        existing.settings.foldersKeptInPrefix.append(.downloads)
+        let blocked = try application(proposed, prefix: existing, shared: false, features: [.folders])
+        XCTAssertTrue(blocked.profile.settings.keepsFEXDownloadsPrivate)
         XCTAssertFalse(proposed.keepFEXDownloadsInPrefix)
     }
 
@@ -119,6 +122,21 @@ final class FEXProfileApplicationTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(String(data: plan.wineRegistry.data, encoding: .utf16LittleEndian)).contains("19045"))
         settings.windowsBuild = "invalid"
         XCTAssertNotNil(try application(settings, features: [.registry]).problem)
+        XCTAssertNil(try application(settings).problem)
+    }
+
+    func testProfileUsesOnlyNegotiatedWindowsVariablesInTheLaunchBudget() throws {
+        let features: Set<RunnerHello.FEXSettingsFeature> = [.launchPolicy, .streamlineLog]
+        var settings = PrefixSettings()
+        settings.streamlineLog = true
+        settings.environment = (0..<61).map { EnvironmentVariable(name: "App\($0)", value: "ok") }
+        settings.environment += [.init(name: "aPP0", value: "override"), .init(name: "sl_log_level", value: "off"),
+                                 .init(name: "FINEWINE_PRIVATE", value: "ignored")]
+        XCTAssertNil(try application(settings, features: features).problem)
+        settings.environment.append(.init(name: "App61", value: "extra"))
+        XCTAssertNotNil(try application(settings, features: features).problem)
+        XCTAssertNil(try application(settings, features: [.launchPolicy]).problem)
+        XCTAssertNil(try application(settings, features: [.streamlineLog]).problem)
         XCTAssertNil(try application(settings).problem)
     }
 
@@ -270,6 +288,32 @@ final class FEXProfileApplicationTests: XCTestCase {
         XCTAssertEqual(guest["WINE_IGNORE_STARTUP_SHOW_WINDOW"], "1")
         XCTAssertNil(guest["EXAMPLE_SETTING"])
         XCTAssertFalse(String(decoding: output, as: UTF8.self).contains("private-test-value"))
+    }
+
+    func testGraphicsPreviewSeparatesUnsupportedBackendsAndInactiveBudgets() throws {
+        let features: Set<RunnerHello.FEXSettingsFeature> = [.mesaGraphics, .pipelineArchive]
+        var settings = PrefixSettings()
+        settings.graphicsBackend = .dxvk
+        settings.mesaShaderLimit.input = "invalid"
+        let dxvk = try application(settings, features: features)
+        XCTAssertTrue(dxvk.changes.isEmpty)
+        XCTAssertEqual(dxvk.storedOnly, SettingsChanges.summary(from: target.settings, to: settings))
+        XCTAssertNil(dxvk.problem)
+        XCTAssertEqual(dxvk.profile.settings, settings)
+
+        settings.graphicsBackend = .wined3d
+        XCTAssertNotNil(try application(settings, features: features).problem)
+        settings.mesaShaderLimit.input = "4"
+        var unsupported = PrefixSettings()
+        unsupported.pipelineArchiveLimit.input = "invalid"
+        var software = settings
+        software.pipelineArchiveLimit = unsupported.pipelineArchiveLimit
+        let active = try application(software, features: features)
+        XCTAssertNil(active.problem)
+        XCTAssertEqual(active.changes, SettingsChanges.summary(from: target.settings, to: settings))
+        XCTAssertEqual(active.storedOnly, SettingsChanges.summary(from: target.settings, to: unsupported))
+        XCTAssertEqual(active.profile.settings, software)
+        XCTAssertNotNil(try application(software, features: [.pipelineArchive]).problem)
     }
 
     func testInheritedArchiveBudgetDoesNotValidateTheDormantManualInput() throws {

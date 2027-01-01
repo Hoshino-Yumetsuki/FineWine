@@ -121,8 +121,7 @@ public enum OpenedFileSupport: Equatable, Sendable {
 
     fileprivate static func verifiedFEX(_ runtime: WineRuntime) -> Self? {
         guard runtime.isUsable, let hello = runtime.runnerHello, hello.isDarwinFEX,
-              let targets = try? runtime.runnerClient?.targets(), targets.count == 1,
-              targets[0].id == RuntimeStore.fexTarget, targets[0].isAvailable else { return nil }
+              let targets = try? runtime.runnerClient?.targets(), targets.hasSingleFEXTarget else { return nil }
         return .fex(msi: hello.has("fex.msi.v1"))
     }
 

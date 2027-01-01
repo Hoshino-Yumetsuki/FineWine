@@ -26,7 +26,7 @@ struct DarwinFEXDuplicate {
             guard finding.kind == .fexLocalInitialized else { throw FineWineError(finding.detail) }
             let (copy, encoded) = try makeCopy(data)
             let metadataRoot = prefix.directory.deletingLastPathComponent()
-            let stateRoot = url.deletingLastPathComponent()
+            let stateRoot = states.root
             let listing = try Directory(metadataRoot), root = try Directory(stateRoot)
             let metadata = try listing.directory(prefix.directory.lastPathComponent)
             let newID = copy.id.uuidString.lowercased(), name = copy.directory.lastPathComponent
@@ -50,7 +50,7 @@ struct DarwinFEXDuplicate {
                 try tree.copyTree(child, from: metadata, to: entry.folder)
             }
             try entry.folder.create(PrefixStore.metadataName, data: encoded)
-            guard try health.bootstrap(in: guest.folder, device: drive.device).kind == .fexLocalInitialized,
+            guard try health.bootstrap(in: guest.folder, device: guest.folder.device()).kind == .fexLocalInitialized,
                   try Self.same(root, Directory(stateRoot)), try Self.same(listing, Directory(metadataRoot))
             else { throw Failure.unsafeState }
             try verify()

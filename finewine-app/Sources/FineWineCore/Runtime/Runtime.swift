@@ -631,7 +631,7 @@ public struct RuntimeStore {
     public static let manifestName = "runtime.json"
     /// Stable metadata identity, not an assertion about an installed runner’s capabilities.
     public static let fexRunnerID = "fex-darwin-x64"
-    static let fexTarget = "x64"
+    public static let fexTarget = "x64"
 
     /// The folder of the runtime built into the app, inside its Resources.
     public static let bundledFolderName = "Runtime"
@@ -665,7 +665,7 @@ public struct RuntimeStore {
 
     /// Only the fixed sibling of the app's Runtime is relocatable. Never search
     /// beside an installed Wine, follow a link, or execute a runner during discovery.
-    private func bundledFEX(beside wine: WineRuntime) -> WineRuntime? {
+    func bundledFEX(beside wine: WineRuntime) -> WineRuntime? {
         let root = wine.folder
         let resources = root.deletingLastPathComponent()
         let contents = resources.deletingLastPathComponent()
@@ -835,6 +835,19 @@ public struct RuntimeStore {
             throw FineWineError(tr("error.runtime_bad_id", manifest.id))
         }
 
+        // An ordinary runner may be a reference to a separate application. The FEX
+        // identity is different: a copied absolute root must never launch the old tree.
+        if Self.isFEXPackage(source, manifest: manifest) {
+            guard manifest.id == Self.fexRunnerID,
+                  try DarwinFEXLocalDirectory.path(destination) == DarwinFEXLocalDirectory.path(managedFEXFolder) else {
+                throw FineWineError(tr("runtime.fex_unverified"))
+            }
+            return try installFEX(from: source)
+        }
+        guard destination.lastPathComponent.caseInsensitiveCompare(Self.fexRunnerID) != .orderedSame else {
+            throw FineWineError(tr("runtime.fex_unverified"))
+        }
+
         let parent = destination.deletingLastPathComponent()
         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
         try? paths.ensureDirectories()
@@ -929,6 +942,10 @@ public struct RuntimeStore {
         guard Self.isSafeIdentifier(id) else { throw FineWineError(tr("error.runtime_not_managed", id)) }
         let dir = paths.runtimes.appendingPathComponent(id, isDirectory: true)
         guard fm.fileExists(atPath: dir.path) else { return }
+        if id.caseInsensitiveCompare(Self.fexRunnerID) == .orderedSame {
+            guard id == Self.fexRunnerID else { throw FineWineError(tr("runtime.fex_unverified")) }
+            return try FEXRuntimeMaintenance.removeManaged(from: self)
+        }
         try fm.removeItem(at: dir)
     }
 

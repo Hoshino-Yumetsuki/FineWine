@@ -115,6 +115,10 @@ final class DarwinFEXDriveTests: XCTestCase {
         try write(metadata, JSONEncoder().encode(prefix.metadata))
         XCTAssertNil(drive.executableURL(for: program, in: prefix))
         XCTAssertNil(drive.windowsPath(for: downloads, in: prefix))
+        prefix.metadata.settings.foldersKeptInPrefix.append(.downloads)
+        try write(metadata, JSONEncoder().encode(prefix.metadata))
+        XCTAssertEqual(drive.executableURL(for: program, in: prefix)?.path, downloads.path)
+        XCTAssertEqual(drive.windowsPath(for: downloads, in: prefix), program.windowsPath)
     }
 
     func testOnlyTheOwnedCDriveWinsBothPoliciesEvenWhenNotListed() throws {

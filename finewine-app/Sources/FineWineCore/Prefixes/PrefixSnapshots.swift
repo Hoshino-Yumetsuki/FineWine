@@ -195,6 +195,9 @@ extension PrefixStore {
         guard Self.activity.isIdle else { return }
         let fm = FileManager.default
         var folders = availableFolders().map(\.folder)
+        if let states = try? fexSnapshotStates ?? DarwinFEXShaderCaches() {
+            DarwinFEXMoveTransaction.recover(in: states.root, folders: folders)
+        }
         for place in [PrefixPlace.thisMac] + drives.drives.map({ PrefixPlace.drive($0.uuid) }) + drives.customFolders.map({ PrefixPlace.customFolder($0) }) {
             guard let snapshots = snapshotsFolder(for: place) else { continue }
             folders.append(snapshots)
@@ -234,6 +237,9 @@ extension PrefixStore {
     /// volumes the prefix is copied and the original deleted only once the copy is complete.
     public func move(_ prefix: Prefix, to place: PrefixPlace, progress: CopyProgress = CopyProgress()) throws -> Prefix {
         try longOperation {
+            if prefix.isFEXMetadataPrefix {
+                return try fexSnapshotOperation { try moveFEX(prefix, to: place, progress: progress) }
+            }
             try requireDirectoryOperation(prefix)
             guard place != prefix.place else { throw FineWineError(tr("move.err_already_there", prefix.name, placeName(place))) }
             guard let folder = drives.prefixesFolder(for: place) else {

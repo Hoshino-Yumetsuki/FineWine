@@ -10,9 +10,8 @@ public enum DarwinFEXDownloads {
     }
 
     public static func recordChoice(in prefix: Prefix, defaults: UserDefaults = .standard) {
-        guard prefix.metadata.runtimeID == RuntimeStore.fexRunnerID,
-              prefix.metadata.runnerTarget == RuntimeStore.fexTarget else { return }
-        if prefix.metadata.settings.keepFEXDownloadsInPrefix {
+        guard FEXProgramDraft.supports(prefix.metadata) else { return }
+        if prefix.metadata.settings.keepsFEXDownloadsPrivate {
             defaults.removeObject(forKey: key(prefix))
         } else {
             defaults.set(prefix.directory.standardizedFileURL.path, forKey: key(prefix))
@@ -20,8 +19,7 @@ public enum DarwinFEXDownloads {
     }
 
     public static func isShared(in prefix: Prefix, defaults: UserDefaults = .standard) -> Bool {
-        prefix.metadata.runtimeID == RuntimeStore.fexRunnerID && prefix.metadata.runnerTarget == RuntimeStore.fexTarget &&
-            !prefix.metadata.settings.keepFEXDownloadsInPrefix &&
+        FEXProgramDraft.supports(prefix.metadata) && !prefix.metadata.settings.keepsFEXDownloadsPrivate &&
             defaults.string(forKey: key(prefix)) == prefix.directory.standardizedFileURL.path
     }
 }

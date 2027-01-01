@@ -169,6 +169,9 @@ public actor RuntimeRegenerator {
             throw FineWineError(tr("error.regen_no_manifest", packagedRuntimeDir.path))
         }
 
+        guard !manifest.isRunner, manifest.id.caseInsensitiveCompare(RuntimeStore.fexRunnerID) != .orderedSame else {
+            throw FineWineError(tr("error.regen_no_manifest", packagedRuntimeDir.path))
+        }
         guard let targetDir = runtimeStore.targetDirectory(for: destinationPlace, runtimeID: manifest.id, volumes: volumes) else {
             throw FineWineError(tr("error.regen_destination"))
         }

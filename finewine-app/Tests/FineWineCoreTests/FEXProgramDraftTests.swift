@@ -110,6 +110,30 @@ final class FEXProgramDraftTests: XCTestCase {
         XCTAssertEqual(form.program(in: prefix, replacing: original), .failure(.unsupportedPrefix))
     }
 
+    func testAddingFromAStalePickerCannotReplaceSettingsOrRecreateAMissingListing() throws {
+        let sandbox = Sandbox()
+        let service = PrefixService(paths: sandbox.paths, volumes: FakeVolumes())
+        var opened = try service.prefixes.create(name: "Guest", runtimeID: RuntimeStore.fexRunnerID)
+        opened.metadata.runnerTarget = RuntimeStore.fexTarget
+        try service.prefixes.save(opened)
+        let program = try draft().program(in: opened.metadata).get()
+
+        var changed = opened
+        changed.metadata.settings.metalHUD.toggle()
+        changed.metadata.tagIDs = [UUID()]
+        try service.prefixes.save(changed)
+        XCTAssertThrowsError(try service.addProgram(program, to: opened))
+        XCTAssertEqual(service.prefixes.load(directory: opened.directory)?.metadata, changed.metadata)
+        let saved = try service.addProgram(program, to: changed)
+        XCTAssertEqual(saved.metadata.programs, [program])
+        XCTAssertEqual(saved.metadata.settings, changed.metadata.settings)
+
+        let file = opened.directory.appendingPathComponent(PrefixStore.metadataName)
+        try FileManager.default.removeItem(at: file)
+        XCTAssertThrowsError(try service.addProgram(program, to: saved))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
     func testSaveReloadAndLaunchByPathThroughExistingRunner() throws {
         let sandbox = Sandbox()
         let fake = FakeRunner(in: sandbox, hello: #"{"protocol":1,"runner":"fex-darwin-x64","features":["fex.darwin.v1"]}"#)

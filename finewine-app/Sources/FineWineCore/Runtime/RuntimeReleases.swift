@@ -75,7 +75,10 @@ public enum RuntimeCatalog {
     @discardableResult
     public static func install(archive: URL, id: String, expectedSHA256: String?, into store: RuntimeStore,
                                log: (String) -> Void = { _ in }) throws -> WineRuntime {
-        guard RuntimeStore.isSafeIdentifier(id) else { throw FineWineError(tr("runtime_dl.err_bad_archive", archive.lastPathComponent)) }
+        // This download feed only distributes Wine, never a managed FEX companion.
+        guard RuntimeStore.isSafeIdentifier(id), id.caseInsensitiveCompare(RuntimeStore.fexRunnerID) != .orderedSame else {
+            throw FineWineError(tr("runtime_dl.err_bad_archive", archive.lastPathComponent))
+        }
         try UpdateInstaller.verify(zip: archive, expectedSHA256: expectedSHA256, log: log)
         let fm = FileManager.default
         try store.paths.ensureDirectories()

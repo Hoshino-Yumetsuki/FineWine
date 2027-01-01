@@ -69,9 +69,9 @@ public struct DarwinFEXProgramIcon {
             if let data = try? metadata.directory(Self.pictures).read(name, limit: Self.imageLimit),
                Self.digest(data) + ".png" == name, let image = try? Self.thumbnail(data) { return image }
         }
-        guard let state = try? Directory(root).directory(prefix.id.uuidString.lowercased()),
-              let owner = try? state.read("runner.owner", limit: 4096),
-              let expected = try? Directory.path(prefix.directory), owner == Data(expected.utf8),
+        guard let placement = try? DarwinFEXPlacement.resolve(id: prefix.id, entry: prefix.directory, root: root),
+              let state = try? Directory(placement.url),
+              let owner = try? state.read("runner.owner", limit: 4096), owner == placement.owner,
               let drive = try? state.directory("home").directory("prefix").directory("drive_c") else { return nil }
         if let path = program.iconPath, let image = try? Self.guestPicture(path, drive: drive) { return image }
         guard program.windowsPath.lowercased().hasSuffix(".exe") else { return nil }

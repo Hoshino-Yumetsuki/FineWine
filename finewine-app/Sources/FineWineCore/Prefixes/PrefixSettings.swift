@@ -615,9 +615,25 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
         didSet { foldersKeptInPrefix = Self.alwaysKeepingDocuments(foldersKeptInPrefix) }
     }
 
-    /// FEX has never exposed Downloads. An ARM profile or an older prefix must
-    /// not implicitly opt in to sharing a folder on the host.
+    /// Older FEX prefixes did not expose Downloads. Absence of the common Wine
+    /// preference must never by itself opt in to a host mount.
     public var keepFEXDownloadsInPrefix: Bool = true
+
+    /// Both preferences can keep Downloads private. Only an explicit selection
+    /// can remove that restriction; the per-Mac grant is checked separately.
+    public var keepsFEXDownloadsPrivate: Bool {
+        get { keepFEXDownloadsInPrefix || foldersKeptInPrefix.contains(.downloads) }
+        set {
+            keepFEXDownloadsInPrefix = newValue
+            if !newValue { foldersKeptInPrefix.removeAll { $0 == .downloads } }
+        }
+    }
+
+    /// Applying a profile or restoring a snapshot must not replace local folder choices.
+    public mutating func preserveFEXFolders(from local: PrefixSettings) {
+        foldersKeptInPrefix = local.foldersKeptInPrefix
+        keepFEXDownloadsInPrefix = local.keepFEXDownloadsInPrefix
+    }
 
     static func alwaysKeepingDocuments(_ folders: [ProtectedMacFolder]) -> [ProtectedMacFolder] {
         folders.contains(.documents) ? folders : [.documents] + folders
@@ -696,6 +712,8 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
     public var streamlineLog: Bool = false
     /// The log's file name, at the top of the prefix's C: drive.
     public static let streamlineLogName = "streamline.log"
+    static let streamlineLogVariables = [("SL_LOG_LEVEL", "2"), ("SL_LOG_PATH", "C:\\"),
+                                         ("SL_LOG_NAME", streamlineLogName)]
     /// Turns on the logging needed to find out why a game fails, in every layer, written per
     /// launch beside the launch log. Off by default; off changes nothing.
     public var debugLogging: Bool = false
@@ -1096,11 +1114,7 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
         if has(.restoreGamma), !restoreGamma { out.append(("FINEWINE_RESTORE_GAMMA", "0")) }
         if has(.nativeDisplayMode), nativeDisplayMode { out.append(("FINEWINE_NATIVE_DISPLAY_MODE", "1")) }
         if has(.dualSense) { out += dualSenseVariables() }
-        if streamlineLog {
-            out.append(("SL_LOG_LEVEL", "2"))       // 2: verbose
-            out.append(("SL_LOG_PATH", "C:\\"))
-            out.append(("SL_LOG_NAME", Self.streamlineLogName))
-        }
+        if streamlineLog { out += Self.streamlineLogVariables }
         if debugLogging {
             // What the layers that only write to stderr (into the launch log) say. The files
             // of the layers that write their own (DXMT, DXVK, vkd3d-proton, KosmicKrisp) are

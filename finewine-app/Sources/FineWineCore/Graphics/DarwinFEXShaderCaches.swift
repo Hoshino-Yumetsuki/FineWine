@@ -72,7 +72,9 @@ public struct DarwinFEXShaderCaches: Sendable {
         let base = root.path.lowercased() + "/", folder = path.lowercased() + "/"
         guard !base.hasPrefix(folder), !folder.hasPrefix(base) else { throw Failure.unsafeState }
         let uuid = id.uuidString.lowercased()
-        let parent = open(root.path, Self.directoryFlags)
+        let placement = try DarwinFEXPlacement.resolve(id: id, entry: directory, root: root)
+        let url = placement.url
+        let parent = open(url.deletingLastPathComponent().path, Self.directoryFlags)
         if parent < 0 && errno == ENOENT { return nil }
         guard parent >= 0 else { throw Failure.unsafeState }
         defer { close(parent) }
@@ -94,15 +96,20 @@ public struct DarwinFEXShaderCaches: Sendable {
         if !(recoveringRestore && exclusive), try Self.lookup(DarwinFEXRestoreTransaction.marker, at: state) != nil {
             throw FineWineError(tr("snapshot.fex_interrupted"))
         }
-        let data = try Self.verifyOwner(state: state, path: path, uuid: uuid)
-        let url = root.appendingPathComponent(uuid, isDirectory: true)
+        if placement.embedded {
+            guard try DarwinFEXPlacement.resolve(id: id, entry: directory, root: root).owner == placement.owner else {
+                throw Failure.unsafeState
+            }
+        }
+        let data = try Self.verifyOwner(state: state, path: path, uuid: uuid, expected: placement.owner)
         return try body(state, url, data) {
             let check = open(url.path, Self.directoryFlags)
             guard check >= 0 else { throw Failure.unsafeState }
             defer { close(check) }
             let current = try Self.privateDirectory(check)
             guard current.st_ino == info.st_ino, current.st_dev == info.st_dev,
-                  try Self.verifyOwner(state: state, path: path, uuid: uuid) == data else { throw Failure.unsafeState }
+                  try DarwinFEXPlacement.resolve(id: id, entry: directory, root: root).owner == placement.owner,
+                  try Self.verifyOwner(state: state, path: path, uuid: uuid, expected: placement.owner) == data else { throw Failure.unsafeState }
         }
     }
 
@@ -136,7 +143,7 @@ public struct DarwinFEXShaderCaches: Sendable {
 
     private struct Identity: Decodable { let id, runtimeID, runnerTarget: String }
 
-    private static func verifyOwner(state: Int32, path: String, uuid: String) throws -> Data {
+    private static func verifyOwner(state: Int32, path: String, uuid: String, expected: Data) throws -> Data {
         let prefix = open(path, directoryFlags)
         guard prefix >= 0 else { throw Failure.unsafeState }
         defer { close(prefix) }
@@ -144,7 +151,6 @@ public struct DarwinFEXShaderCaches: Sendable {
         guard fstat(prefix, &directory) == 0, directory.st_uid == getuid(), directory.st_mode & 0o022 == 0 else {
             throw Failure.unsafeState
         }
-        let expected = Data(path.utf8)
         guard try record("runner.owner", at: state, limit: expected.count, privateFile: true) == expected else {
             throw Failure.unsafeState
         }

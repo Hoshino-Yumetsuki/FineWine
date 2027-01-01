@@ -20,7 +20,7 @@ extension PrefixService {
               let features = runtime.runnerHello?.fexSettingsFeatures, let client = runtime.runnerClient else { return [] }
         let kinds = Set(DarwinFEXLaunchPolicy.gameFixKinds(for: features))
         guard !kinds.isEmpty, let targets = try? client.decodeQuery(Targets.self, ["targets"], timeout: 1).targets,
-              targets.count == 1, targets[0].id == RuntimeStore.fexTarget, targets[0].isAvailable else { return [] }
+              targets.hasSingleFEXTarget else { return [] }
         return (try? states.withState(id: prefix.id, directory: prefix.directory, exclusive: true) { fd, _, data, verify in
             let fixes = try DarwinFEXUnreal.knownFixes(stateFD: fd, metadata: data, kinds: kinds)
             try verify()

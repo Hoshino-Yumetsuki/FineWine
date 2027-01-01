@@ -107,9 +107,9 @@ public struct PrefixService {
         guard problems.isEmpty else {
             throw FineWineError(tr("error.runtime_cant_use", runtime.name, problems.joined(separator: " ")))
         }
-        if runtime.kind == .bundled, runtime.id == RuntimeStore.fexRunnerID {
+        if runtime.id == RuntimeStore.fexRunnerID {
             let targets = try runnerTargets(for: runtime)
-            guard targets.count == 1, targets[0].id == RuntimeStore.fexTarget, targets[0].isAvailable else {
+            guard targets.hasSingleFEXTarget else {
                 throw FineWineError(tr("runner.fex.targets_err") + ": " + RuntimeStore.fexTarget)
             }
         }
@@ -458,7 +458,7 @@ public struct PrefixService {
         } else {
             updated.metadata.programs.append(program)
         }
-        try prefixes.save(updated)
+        try prefixes.save(updated, replacingFEX: prefix.metadata)
         return updated
     }
 
@@ -820,10 +820,20 @@ public struct PrefixService {
     /// stay `LaunchPlanner.warmSeconds` after the last program, and Wine's own background
     /// processes. Only when the prefix allows it, nothing runs in it yet, and its files are not
     /// being copied, moved or deleted (`WineAheadGate`). Returns once Wine is up, and whether it
-    /// was started.
+    /// was started. A Darwin FEX runner prepares the guest and exits instead of
+    /// retaining a Wine server across unrelated process families.
     @discardableResult
     public func startWineAhead(in prefix: Prefix) -> Bool {
         wineAheadGate.whileNotHeld(prefix.id) {
+            if prefix.isFEXMetadataPrefix {
+                guard let runtime = runnerRuntime(for: prefix),
+                      LaunchPlanner.startsWineAhead(in: prefix, runtime: runtime),
+                      RunnerProcesses.shared.pids(prefix: prefix.directory).isEmpty,
+                      let setup = try? runnerSetup(for: prefix),
+                      prefixes.load(directory: prefix.directory)?.metadata == prefix.metadata,
+                      !wineAheadGate.isHeld(prefix.id) else { return false }
+                return (try? setup.client.prepareWine(prefix: prefix.directory, target: setup.target)) == true
+            }
             guard let planner = try? planner(for: prefix), planner.startsWineAhead,
                   FileManager.default.fileExists(atPath: prefix.directory.path),
                   findProcesses(prefix.directory).isEmpty,
@@ -870,6 +880,7 @@ public struct PrefixService {
     /// Returns whether it was ended (or nothing was running).
     @discardableResult
     public func endWineStartedAhead(in prefix: Prefix) -> Bool {
+        if prefix.isFEXMetadataPrefix { return RunnerProcesses.shared.pids(prefix: prefix.directory).isEmpty }
         guard !findProcesses(prefix.directory).isEmpty else { return true }
         guard runningProgramNames(in: prefix).isEmpty else { return false }
         if let plan = try? planner(for: prefix).killPlan() { _ = try? runner.run(plan) }

@@ -188,7 +188,10 @@ public struct DarwinFEXLaunchPolicy: Encodable {
                                            fixes: GameFixes, arguments: [String]) throws -> Projection {
         // Last explicit value wins, program over prefix over changed game defaults. Keep
         // locale and WINEDEBUG on DarwinFEXPlan's validated channels, never in guestEnvironment.
-        let (overrides, windows) = try explicitValues(settings.environment, adding: environment,
+        // Use the same per-program budget and the same fixed destination as Wine.
+        // Count the final winning names once, including any case-insensitive overrides.
+        let logging = settings.streamlineLog ? PrefixSettings.streamlineLogVariables.map { Variable(name: $0.0, value: $0.1) } : []
+        let (overrides, windows) = try explicitValues(settings.environment, adding: environment + logging,
                                                       compatibilityOptions: true, chromiumDefaults: true, fileMemoryOptions: true)
         // The address-space policy is prefix-only. A program cannot opt into or out of it.
         let native = settings.environment.last { $0.name == "WINE_HACK_NATIVE_SYSCALLS" }
@@ -258,9 +261,13 @@ public struct DarwinFEXLaunchPolicy: Encodable {
 
     public static func supportsEnvironmentVariable(_ name: String, compatibilityOptions: Bool,
                                                    chromiumDefaults: Bool = false, fileMemoryOptions: Bool = false) -> Bool {
-        guard name.utf8.count <= 64, EnvironmentVariable.isValidName(name) else { return false }
+        guard validName(name) else { return false }
         return !reserved(name) || allowedNames(compatibilityOptions: compatibilityOptions,
                                                chromiumDefaults: chromiumDefaults, fileMemoryOptions: fileMemoryOptions).contains(name)
+    }
+
+    private static func validName(_ name: String) -> Bool {
+        name.utf8.count <= 64 && EnvironmentVariable.isValidName(name)
     }
 
     private static func reserved(_ name: String) -> Bool {
@@ -275,7 +282,7 @@ public struct DarwinFEXLaunchPolicy: Encodable {
                                  fileMemoryOptions: fileMemoryOptions)
         var controls = [String: String](), custom = [String: Variable]()
         for entry in environment.map({ Variable(name: $0.name, value: $0.value) }) + extra {
-            guard entry.name.utf8.count <= 64, EnvironmentVariable.isValidName(entry.name) else {
+            guard validName(entry.name) else {
                 throw FineWineError("invalid Windows variable name")
             }
             if names.contains(entry.name) {
@@ -391,9 +398,17 @@ extension DarwinFEXLaunchPolicy {
 extension DarwinFEXLaunchPolicy {
     /// Check editable rows against the same projection as the helper, without
     /// launching a runner, opening an audio device or consulting archive limits.
-    public static func validateProgramEnvironment(_ environment: [EnvironmentVariable], hello: RunnerHello) throws {
-        guard !environment.isEmpty else { return }
-        guard let features = hello.fexSettingsFeatures, features.contains(.launchPolicy) else {
+    public static func validateProgramEnvironment(_ environment: [EnvironmentVariable], hello: RunnerHello,
+                                                  prefix: PrefixSettings = PrefixSettings()) throws {
+        try validatePrefixEnvironment(prefix, features: hello.fexSettingsFeatures ?? [], adding: environment)
+    }
+
+    /// Validate one merged Windows environment. Even a program without its own
+    /// rows inherits the prefix budget and any negotiated logging variables.
+    public static func validatePrefixEnvironment(_ prefix: PrefixSettings, features: Set<RunnerHello.FEXSettingsFeature>,
+                                                 adding environment: [EnvironmentVariable] = []) throws {
+        guard features.contains(.launchPolicy) else {
+            if environment.isEmpty { return }
             throw FineWineError(tr("error.destination_unavailable"))
         }
         for entry in environment where !supportsEnvironmentVariable(entry.name,
@@ -402,10 +417,15 @@ extension DarwinFEXLaunchPolicy {
             throw FineWineError(tr("validation.env_invalid", entry.name))
         }
         var check = PrefixSettings()
+        // Hidden Wine rows and controls with dedicated validators do not use
+        // space in windows.env. Program overrides are validated above.
+        check.environment = prefix.environment.filter { validName($0.name) && !reserved($0.name) }
+        check.streamlineLog = features.contains(.streamlineLog) && prefix.streamlineLog
         check.matchAudioDevicePeriod = false
         check.metalPipelineArchive = false
         let rows = environment.map { Variable(name: $0.name, value: $0.value) }
         _ = try projectEnvironment(rows, settings: &check, fixes: GameFixes(), arguments: [])
+        guard !environment.isEmpty else { return }
         if let problem = DarwinFEXPlan.debugChannelsProblem(for: check) { throw FineWineError(problem) }
         _ = try DarwinFEXPlan(settings: check, displayScale: 1)
     }

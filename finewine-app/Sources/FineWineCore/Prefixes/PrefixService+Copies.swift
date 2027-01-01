@@ -35,7 +35,7 @@ extension PrefixService {
     public func movePrefix(_ prefix: Prefix, to place: PrefixPlace, progress: CopyProgress = CopyProgress()) throws -> Prefix {
         wineAheadGate.hold(prefix.id)
         defer { wineAheadGate.release(prefix.id) }
-        try prepareForCopy(prefix)
+        if !prefix.isFEXMetadataPrefix { try prepareForCopy(prefix) }
         return try prefixes.move(prefix, to: place, progress: progress)
     }
 

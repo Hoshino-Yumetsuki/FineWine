@@ -61,21 +61,24 @@ final class DarwinFEXLocalDirectory {
         return false
     }
 
-    func removeTree(_ name: String, matching folder: DarwinFEXLocalDirectory) throws {
+    func removeTree(_ name: String, matching folder: DarwinFEXLocalDirectory, embeddedGuest: Bool = false) throws {
         try check(name)
         guard Self.isTrusted(folder.fd) else { throw Failure.unsafe }
         try withExtendedLifetime((self, folder)) {
-            try Self.removeTree(parentFD: fd, name: name, matchingFD: folder.fd)
+            try Self.removeTree(parentFD: fd, name: name, matchingFD: folder.fd, embeddedGuest: embeddedGuest)
         }
     }
 
     /// Borrow both descriptors, including any lock on matchingFD. Ordinary Wine snapshots
     /// can be group-writable, so only the FEX wrapper enforces owner and mode.
-    static func removeTree(parentFD: Int32, name: String, matchingFD: Int32) throws {
+    static func removeTree(parentFD: Int32, name: String, matchingFD: Int32, embeddedGuest: Bool = false) throws {
         var parent = stat(), root = stat()
         guard fstat(parentFD, &parent) == 0, fstat(matchingFD, &root) == 0,
               root.st_mode & S_IFMT == S_IFDIR, root.st_dev == parent.st_dev else { throw Failure.unsafe }
         let device = root.st_dev
+        // DarwinFEXTreeCopy accepts 128 components below FEX/ in snapshots,
+        // or below <statePath>/<uuid>/ in a moved listing. Keep the ordinary limit unchanged.
+        let wrapperDepth = embeddedGuest ? DarwinFEXShaderCaches.statePath.split(separator: "/").count + 1 : 1
 
         func remove(_ name: String, at parent: Int32, inode: ino_t, depth: Int) throws {
             var info = stat()
@@ -86,8 +89,7 @@ final class DarwinFEXLocalDirectory {
                 return
             }
 
-            // A snapshot may wrap the 128 components accepted by DarwinFEXTreeCopy in FEX/.
-            guard depth <= 1 + 128 else { throw Failure.unsafe }
+            guard depth <= wrapperDepth + 128 else { throw Failure.unsafe }
             let fd = openat(parent, name, directoryFlags)
             guard fd >= 0 else { throw Failure.unsafe }
             guard fstat(fd, &info) == 0, info.st_dev == device, info.st_ino == inode,

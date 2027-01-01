@@ -23,12 +23,18 @@ struct FakeRunner {
     static let relativePath = "Contents/Helpers/fake-runner"
 
     init(in sandbox: Sandbox, hello: String = #"{"protocol":1,"runner":"seemless","version":"0.1.0","features":["channel.v1","play.v1"]}"#,
-         helloStatus: Int = 0) {
+         helloStatus: Int = 0, targets: [RunnerTarget]? = nil) {
         root = sandbox.root.appendingPathComponent("Fake Seemless-\(UUID().uuidString.prefix(6)).app", isDirectory: true)
         executable = root.appendingPathComponent(Self.relativePath)
         sandbox.write(Self.script, to: executable)
         try! FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
         sandbox.write(hello, to: root.appendingPathComponent("hello.json"))
+        let identity = try? JSONDecoder().decode(RunnerHello.self, from: Data(hello.utf8))
+        let fixedTarget = [RunnerTarget(id: RuntimeStore.fexTarget, name: RuntimeStore.fexTarget)]
+        if let list = targets ?? (identity?.runner == RuntimeStore.fexRunnerID ? fixedTarget : nil) {
+            let data = try! JSONEncoder().encode(["targets": list])
+            sandbox.write(data, to: root.appendingPathComponent("targets.json"))
+        }
         sandbox.write(String(helloStatus), to: root.appendingPathComponent("hello-status"))
         // A 1×1 PNG for `programs --icons`.
         sandbox.write(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")!,
@@ -110,6 +116,7 @@ struct FakeRunner {
       hello)
         cat "$DIR/hello.json"; echo; exit "$(cat "$DIR/hello-status")";;
       targets)
+        if [ -f "$DIR/targets.json" ]; then cat "$DIR/targets.json"; echo; exit 0; fi
         echo '{"targets":[{"id":"Windows 11","name":"Windows 11","state":"running","note":null},{"id":"Old Mac VM","name":"Old Mac VM","state":"unavailable","note":"a WacOS VM"}]}'; exit 0;;
       check)
         if [ "$target" = "Windows 11" ]; then echo '{"ok":true}'; exit 0; fi

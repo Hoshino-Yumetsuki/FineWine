@@ -147,7 +147,8 @@ public struct Prefix: Equatable, Identifiable, Sendable {
     public var name: String { metadata.name }
     public var driveC: URL { directory.appendingPathComponent("drive_c", isDirectory: true) }
 
-    /// FEX keeps Windows files separately by UUID and binds runner.owner to this folder's path.
+    /// FEX keeps Windows files in a private UUID tree. The original local owner
+    /// is path-bound; a moved tree is bound by volume and directory identities.
     /// A missing runner or target does not turn the folder into a portable Wine prefix.
     public var isFEXMetadataPrefix: Bool { metadata.runtimeID == RuntimeStore.fexRunnerID }
 
@@ -324,6 +325,12 @@ public struct PrefixStore {
     }
 
     public func save(_ prefix: Prefix) throws {
+        try save(prefix, replacingFEX: nil)
+    }
+
+    /// A program picker can outlive changes to the listing. Compare the source
+    /// metadata under the same lock as the write, never before acquiring it.
+    func save(_ prefix: Prefix, replacingFEX expected: PrefixMetadata?) throws {
         let data = try Self.encoder.encode(prefix.metadata)
         let url = prefix.directory.appendingPathComponent(Self.metadataName)
         guard prefix.isFEXMetadataPrefix || hasFEXMetadata(at: prefix.directory) else {
@@ -338,8 +345,9 @@ public struct PrefixStore {
             defer { _ = flock(entry.fd, LOCK_UN) }
             let states = try fexSnapshotStates ?? DarwinFEXShaderCaches()
             let disk = load(directory: prefix.directory)
+            if let expected, disk?.metadata != expected { throw FineWineError(tr("error.destination_unavailable")) }
             let id = disk.flatMap { $0.isFEXMetadataPrefix ? $0.id : nil } ?? prefix.id
-            let stateURL = states.root.appendingPathComponent(id.uuidString.lowercased(), isDirectory: true)
+            let stateURL = try DarwinFEXPlacement.resolve(id: id, entry: prefix.directory, root: states.root).url
             let fd = open(stateURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
             if fd >= 0 {
                 defer { close(fd) }

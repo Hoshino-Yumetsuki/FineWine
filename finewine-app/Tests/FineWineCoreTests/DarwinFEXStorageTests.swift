@@ -204,6 +204,11 @@ final class DarwinFEXStorageTests: XCTestCase {
             XCTAssertNil(storage.finderURL(for: prefix, relativePath: path))
             expect(.unavailable, try storage.report(for: prefix, relativePath: path))
         }
+        prefix.metadata.settings.foldersKeptInPrefix.append(.downloads)
+        try write(metadata, JSONEncoder().encode(prefix.metadata))
+        XCTAssertEqual(try storage.report(for: prefix).files, 1)
+        XCTAssertEqual(try storage.report(for: prefix, relativePath: download).files, 1)
+        XCTAssertNotNil(storage.finderURL(for: prefix, relativePath: download))
     }
 
     func testBusyIsDistinctFromMissingAndLockIsReleased() throws {

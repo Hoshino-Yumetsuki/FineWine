@@ -38,7 +38,6 @@ public struct DarwinFEXStorage: Sendable {
     private typealias Directory = DarwinFEXLocalDirectory
     private let drive: DarwinFEXDrive
     private let caches: DarwinFEXShaderCaches?
-    private let stateRoot: URL?
     private let limits: Limits
 
     // The launch lock is nonblocking for both parties. Bound elapsed time as well as
@@ -55,7 +54,6 @@ public struct DarwinFEXStorage: Sendable {
          isolated: Bool = FineWinePaths.isIsolatedDevelopment, limits: Limits = Limits()) {
         drive = DarwinFEXDrive(environment: environment, home: home, isolated: isolated)
         caches = try? DarwinFEXShaderCaches(environment: environment, home: home, isolated: isolated)
-        stateRoot = try? DarwinFEXShaderCaches.stateRoot(environment: environment, home: home, isolated: isolated).url
         self.limits = limits
     }
 
@@ -93,17 +91,15 @@ public struct DarwinFEXStorage: Sendable {
 
     private func validate(_ parts: [String], in prefix: Prefix) throws {
         guard FEXProgramDraft.supports(prefix.metadata), parts.count <= limits.depth,
-              parts.allSatisfy(Self.validName), !Self.excluded(parts, privateDownloads: prefix.metadata.settings.keepFEXDownloadsInPrefix)
+              parts.allSatisfy(Self.validName), !Self.excluded(parts, privateDownloads: prefix.metadata.settings.keepsFEXDownloadsPrivate)
         else { throw Failure.unavailable }
     }
 
     /// Pin the display path to the same runner root as the locked drive. Preflight
     /// each component before opening it, including paths supplied by breadcrumbs.
-    private func directory(_ parts: [String], in locked: DarwinFEXDrive.LockedDrive, id: UUID) throws -> (Directory, URL) {
-        guard let stateRoot else { throw Failure.unavailable }
+    private func directory(_ parts: [String], in locked: DarwinFEXDrive.LockedDrive) throws -> (Directory, URL) {
         var folder = try locked.directory([])
-        var url = stateRoot.appendingPathComponent(id.uuidString.lowercased(), isDirectory: true)
-            .appendingPathComponent("home/prefix/drive_c", isDirectory: true)
+        var url = locked.url
         try Self.verify(folder, at: url)
         for name in parts {
             guard let info = try Self.item(name, in: folder, device: locked.device) else { throw Failure.unavailable }
@@ -150,7 +146,7 @@ public struct DarwinFEXStorage: Sendable {
     func finderURL(for prefix: Prefix, relativePath parts: [String]) -> URL? {
         guard (try? validate(parts, in: prefix)) != nil else { return nil }
         return drive.withDrive(for: prefix) { locked in
-            let (parent, folder) = try directory(Array(parts.dropLast()), in: locked, id: prefix.id)
+            let (parent, folder) = try directory(Array(parts.dropLast()), in: locked)
             guard let leaf = parts.last else { return folder }
             guard let info = try Self.item(leaf, in: parent, device: locked.device),
                   info.st_mode & 0o022 == 0, info.st_mode & 0o400 != 0 else { throw Failure.unavailable }
@@ -165,10 +161,10 @@ public struct DarwinFEXStorage: Sendable {
         try validate(parts, in: prefix)
         let result = drive.withDrive(for: prefix) { locked -> Result<StorageReport, Failure> in
             do {
-                var scan = Scan(device: locked.device, privateDownloads: prefix.metadata.settings.keepFEXDownloadsInPrefix,
+                var scan = Scan(device: locked.device, privateDownloads: prefix.metadata.settings.keepsFEXDownloadsPrivate,
                                 remaining: limits.entries, depth: limits.depth, rows: limits.rows,
                                 deadline: ContinuousClock.now.advanced(by: .seconds(limits.seconds)))
-                let (folder, url) = try directory(parts, in: locked, id: prefix.id)
+                let (folder, url) = try directory(parts, in: locked)
                 _ = try scan.visit(folder, url: url, parts: parts, top: true, isCancelled: isCancelled)
                 try Self.verify(folder, at: url)
                 try scan.check(isCancelled)

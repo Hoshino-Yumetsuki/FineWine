@@ -34,6 +34,16 @@ extension RunnerHello {
         case compatibilityOptions = "fex.compatibility-options.v1"
         case chromiumDefaults = "fex.chromium-defaults.v1"
         case fileMemoryOptions = "fex.file-memory-options.v1"
+        case wineAhead = "fex.wine-ahead.v1"
+        case zeroPages = "fex.zero-pages.v1"
+        case streamlineLog = "fex.streamline-log.v1"
+        case nativeDisplayMode = "fex.native-display-mode.v1"
+        case restoreGamma = "fex.restore-gamma.v1"
+        case nativeShell = "fex.native-shell.v1"
+        case liveControls = "fex.live-controls.v1"
+        case winetricksSettings = "fex.winetricks-settings.v1"
+        case dualSense = "fex.dualsense.v1"
+        case mesaGraphics = "fex.mesa-graphics.v1"
         case folders = "fex.folders.v1"
         case input = "fex.input.v1"
         case audioPeriod = "fex.audio-period.v1"
@@ -77,6 +87,14 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
     public let wineRegistry: DarwinFEXRegistry
     public let input: DarwinFEXInput
     public let dxmt: DarwinFEXGraphics
+    public let startWineAhead: Bool
+    public let zeroPages: Bool
+    public let streamlineLog: Bool
+    public let nativeDisplayMode: Bool
+    public let restoreGamma: Bool
+    public let macDockAndNotifications: Bool
+    public let liveMacControls: Bool
+    public let dualSense: [String: String]
     public let keepDownloads: Bool
     public let ntSync: Bool
     public let gameMode: Bool
@@ -117,7 +135,16 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
                                              appearance: initialAppearance, existingPrefix: existingPrefix)
         input = DarwinFEXInput(settings: settings)
         dxmt = try DarwinFEXGraphics(settings: settings)
-        keepDownloads = settings.keepFEXDownloadsInPrefix
+        startWineAhead = settings.startWineAhead
+        zeroPages = settings.zeroPages
+        streamlineLog = settings.streamlineLog
+        nativeDisplayMode = settings.nativeDisplayMode && !settings.retinaMode
+        restoreGamma = settings.restoreGamma
+        macDockAndNotifications = settings.macDockAndNotifications
+        liveMacControls = settings.macAppearance && settings.liveMacControls
+        dualSense = Dictionary(uniqueKeysWithValues: settings.dualSenseVariables())
+        // The common list may veto sharing; it can never authorize a host mount.
+        keepDownloads = settings.keepsFEXDownloadsPrivate
         // Preserve the existing fast/standard preference. LKD implements the
         // NTSync device, not the Mach MSync used by the native Wine runtime.
         ntSync = settings.syncMode != .standard

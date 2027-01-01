@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// A CrossOver bottle (or any other Wine prefix) on disk, as something a FineWine prefix can
@@ -16,19 +17,31 @@ public struct CrossOverBottle: Identifiable, Equatable, Sendable {
     /// The registry files a prefix keeps at its top.
     public static let registryFiles = ["system.reg", "user.reg", "userdef.reg"]
 
+    /// A bottle can be an untrusted directory. Inspect only a regular, local registry
+    /// header; do not follow redirects or block the importer opening a named pipe.
+    static func registryHeader(in root: DarwinFEXLocalDirectory) throws -> String {
+        let device = try root.device()
+        let fd = openat(root.fd, "system.reg", O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw DarwinFEXLocalDirectory.Failure.unsafe }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_dev == device,
+              info.st_uid == getuid(), info.st_nlink == 1, info.st_mode & 0o022 == 0,
+              let head = try FileHandle(fileDescriptor: fd).read(upToCount: 1024) else {
+            throw DarwinFEXLocalDirectory.Failure.unsafe
+        }
+        return String(decoding: head, as: UTF8.self)
+    }
+
     /// The bottle in a folder, or nil when the folder is not a Wine prefix.
     public static func read(_ directory: URL) -> CrossOverBottle? {
-        let fm = FileManager.default
-        var isDir: ObjCBool = false
         let directory = directory.standardizedFileURL
-        guard fm.fileExists(atPath: directory.appendingPathComponent("drive_c").path, isDirectory: &isDir), isDir.boolValue,
-              let handle = try? FileHandle(forReadingFrom: directory.appendingPathComponent("system.reg")) else { return nil }
-        defer { try? handle.close() }
-        // "#arch=win32" or "#arch=win64" is in the first lines of system.reg.
-        let head = String(decoding: (try? handle.read(upToCount: 1024)) ?? Data(), as: UTF8.self)
+        guard let root = try? DarwinFEXLocalDirectory(directory),
+              (try? root.directory("drive_c")) != nil,
+              let head = try? registryHeader(in: root) else { return nil }
         return CrossOverBottle(directory: directory, name: directory.lastPathComponent,
                                is64Bit: !head.contains("#arch=win32"),
-                               isCrossOver: fm.fileExists(atPath: directory.appendingPathComponent("cxbottle.conf").path))
+                               isCrossOver: (try? root.exists("cxbottle.conf")) == true)
     }
 
     /// Where CrossOver keeps bottles: its usual folder, and the one set in its preferences.
@@ -82,6 +95,11 @@ extension PrefixService {
                              userName: String = NSUserName(), progress: CopyProgress = CopyProgress(),
                              stage: (@Sendable (String) -> Void)? = nil) throws -> Prefix {
         let fm = FileManager.default
+        // Never copy donor Wine files into a runner's metadata directory. The FEX
+        // path requires an explicit, checked portable program selection instead.
+        guard !runtime.isRunner, runtime.id != RuntimeStore.fexRunnerID else {
+            throw FineWineError(tr("runner.err_wine_only", name, runtime.name))
+        }
         let problems = runtime.problems()
         guard problems.isEmpty else {
             throw FineWineError(tr("error.runtime_cant_use", runtime.name, problems.joined(separator: " ")))

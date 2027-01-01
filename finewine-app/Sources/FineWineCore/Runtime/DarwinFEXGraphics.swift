@@ -1,13 +1,26 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 import Foundation
 
-/// Settings for the native DXMT renderer, not Wine's guest environment. Neptune
-/// loads a fixed backend; a prefix's other Wine graphics choices cannot change it.
+/// The native DXMT renderer and optional guest WineD3D/Mesa renderer have
+/// separate caches. A budget is never a path or an arbitrary environment value.
 public struct DarwinFEXGraphics: Encodable, Equatable, Sendable {
+    /// A profile can carry a selection from another Wine build. Keep that value
+    /// in storage, but use Neptune unless the optional Mesa renderer can serve it.
+    public static let supportedBackends: [GraphicsBackend] = [.dxmt, .wined3d]
+
+    public static func effectiveBackend(for selection: GraphicsBackend, mesaAvailable: Bool) -> GraphicsBackend {
+        mesaAvailable && supportedBackends.contains(selection) ? selection : .dxmt
+    }
+
     /// Omitted disables the Metal pipeline archive. Zero means unlimited, never
     /// disabled. Neither the switch nor this budget applies to DXMT's shader DB.
     public let pipelineArchiveMiB: Int?
     public let logArchive: Bool
+
+    /// Absent on the default Neptune path. A runner must verify both the
+    /// guest Wine implementation and Mesa libraries before activating these.
+    public let wineD3D: Bool?
+    public let mesaShaderMiB: Int?
 
     /// A binary capture is local to the renderer. Never inherit a host-specified directory.
     static let prepareVariable = "FINEWINE_FEX_PREPARE_SHADERS"
@@ -15,30 +28,37 @@ public struct DarwinFEXGraphics: Encodable, Equatable, Sendable {
     /// The app and FineWineRunnerPlan have separate UserDefaults domains. Only
     /// pass the selected global size through the runner, never its cache path.
     public static let globalArchiveVariable = "FINEWINE_FEX_DXMT_ARCHIVE_GIB"
-    public static var globalArchiveGiB: String {
-        let limit = ShaderPreparation.cacheLimits.archive
-        return limit.unlimited ? "0" : limit.input
+    public static var globalArchiveGiB: String { globalValue(ShaderPreparation.cacheLimits.archive) }
+    public static let globalMesaVariable = "FINEWINE_FEX_MESA_GIB"
+    public static var globalMesaGiB: String { globalValue(ShaderPreparation.cacheLimits.mesa) }
+
+    private static func globalValue(_ limit: ShaderCacheLimit) -> String {
+        limit.unlimited ? "0" : limit.input
+    }
+
+    private static func budget(_ limit: ShaderCacheLimit, inherited: String?) throws -> Int {
+        var limit = limit
+        if let inherited {
+            limit.unlimited = inherited == "0"
+            if !limit.unlimited { limit.input = inherited }
+        }
+        // Validate even the stored finite fallback behind Unlimited.
+        guard let gib = limit.gib else {
+            throw FineWineError(tr("validation.shader_cache_limit", String(ShaderCacheLimit.maximumGiB)))
+        }
+        return limit.unlimited ? 0 : gib * 1024
     }
 
     public init(settings: PrefixSettings,
-                globalArchiveGiB: String? = ProcessInfo.processInfo.environment[Self.globalArchiveVariable]) throws {
-        logArchive = settings.metalPipelineArchive && settings.debugLogging
-        guard settings.metalPipelineArchive else {
-            pipelineArchiveMiB = nil
-            return
-        }
-
-        var limit = settings.pipelineArchiveLimit
-        if settings.useGlobalPipelineArchiveLimit {
-            limit = ShaderPreparation.cacheLimits.archive
-            if let globalArchiveGiB {
-                limit.unlimited = globalArchiveGiB == "0"
-                if !limit.unlimited { limit.input = globalArchiveGiB }
-            }
-        }
-        // ShaderCacheLimit bounds GiB by Int.max >> 30, including the saved
-        // finite value behind Unlimited. Invalid input must not turn into zero.
-        guard let gib = limit.gib else { throw FineWineError("invalid DXMT pipeline archive limit") }
-        pipelineArchiveMiB = limit.unlimited ? 0 : gib * 1024
+                globalArchiveGiB: String? = ProcessInfo.processInfo.environment[Self.globalArchiveVariable],
+                globalMesaGiB: String? = ProcessInfo.processInfo.environment[Self.globalMesaVariable]) throws {
+        // The runner verifies the matching guest before using this software request.
+        let software = Self.effectiveBackend(for: settings.graphicsBackend, mesaAvailable: true) == .wined3d
+        let limits = settings.shaderCacheLimits(defaults: ShaderPreparation.cacheLimits)
+        wineD3D = software ? true : nil
+        mesaShaderMiB = software ? try Self.budget(limits.mesa, inherited: settings.useGlobalMesaShaderLimit ? globalMesaGiB : nil) : nil
+        let archive = !software && settings.metalPipelineArchive
+        logArchive = archive && settings.debugLogging
+        pipelineArchiveMiB = archive ? try Self.budget(limits.archive, inherited: settings.useGlobalPipelineArchiveLimit ? globalArchiveGiB : nil) : nil
     }
 }

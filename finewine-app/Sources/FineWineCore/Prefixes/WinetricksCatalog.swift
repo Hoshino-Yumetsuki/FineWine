@@ -1,6 +1,7 @@
 import Foundation
 
-/// Reads the same Winetricks release that will run, without starting Wine to browse it.
+/// The Wine script catalog or a reviewed set of offline FEX settings.
+/// Browsing either catalog must not start Wine.
 public struct WinetricksCatalog: Sendable {
     public enum Category: String, Sendable { case dlls, fonts, settings }
     public enum Sort: Sendable { case name, publisher, year }
@@ -38,6 +39,19 @@ public struct WinetricksCatalog: Sendable {
     public private(set) var installed: Set<String> = []
     private var history: Set<String> = []
     private let win64: Bool
+    public private(set) var offlineSettings = false
+
+    static var fexSettings: Self { Self(offline: DarwinFEXWinetricks.allCases) }
+
+    private init(offline: [DarwinFEXWinetricks]) {
+        win64 = true
+        offlineSettings = true
+        verbs = offline.map { item in
+            var verb = Verb(id: item.rawValue, category: .settings, fields: ["title": item.title])
+            verb.setting = verb.family
+            return verb
+        }
+    }
 
     init(script: String, prefix: Prefix) {
         win64 = CrossOverBottle.read(prefix.directory)?.is64Bit ?? true
@@ -150,6 +164,8 @@ public struct WinetricksCatalog: Sendable {
     }
 
     private mutating func readHistory(in prefix: Prefix) {
+        // FEX has no host-side winetricks.log or drive_c in its metadata folder.
+        guard !offlineSettings, !prefix.metadata.looksLikeRunnerPrefix else { return }
         let log = prefix.directory.appendingPathComponent("winetricks.log")
         let text = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
         history = Set(text.split(whereSeparator: \.isWhitespace).map(String.init))

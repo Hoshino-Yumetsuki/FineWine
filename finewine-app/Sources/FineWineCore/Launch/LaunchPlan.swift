@@ -756,10 +756,15 @@ public struct LaunchPlanner {
     /// The same rule for a prefix and the runtime it uses, for where no planner is at hand.
     public static func startsWineAhead(in prefix: Prefix, runtime: WineRuntime) -> Bool {
         let settings = prefix.metadata.settings
+        // A background boot would start the service manager without the requested trace.
         guard settings.startWineAhead, (prefix.metadata.steamAppID ?? "").isEmpty,
-              runtime.wineserverBinary != nil else { return false }
-        // A background cmd would start the service manager with its stderr discarded.
-        return !requestsDriverTrace(in: prefix)
+              !requestsDriverTrace(in: prefix) else { return false }
+        if prefix.isFEXMetadataPrefix || runtime.isRunner {
+            // A selection is only a candidate. PrefixService checks the current runner
+            // receipt off the main thread before requesting one-shot guest initialization.
+            return FEXProgramDraft.supports(prefix.metadata) && PrefixRuntimePolicy(prefix.metadata).includes(runtime)
+        }
+        return runtime.wineserverBinary != nil
     }
 
     /// Whether a standalone launch opts into named driver tracing, for callers that must

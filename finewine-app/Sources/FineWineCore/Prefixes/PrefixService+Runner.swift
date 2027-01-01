@@ -209,12 +209,7 @@ extension PrefixService {
                 added += 1
             }
         }
-        if prefix.isFEXMetadataPrefix {
-            guard let stored = prefixes.load(directory: prefix.directory), stored.metadata == prefix.metadata else {
-                throw FineWineError(tr("error.destination_unavailable"))
-            }
-        }
-        try prefixes.save(updated)
+        try prefixes.save(updated, replacingFEX: prefix.metadata)
         return (updated, added)
     }
 
@@ -226,6 +221,10 @@ extension PrefixService {
                        launchPolicy: DarwinFEXLaunchPolicy.Invocation? = nil, commandOutput: URL? = nil,
                        events: (@Sendable (RunnerEvent) -> Void)?,
                        onExit: @escaping @Sendable (Int32) -> Void) throws -> Int32 {
+        // Close the gap between dispatch and RunnerProcesses registration. Never
+        // synchronously wait for a guest boot from the caller's main actor.
+        if prefix.isFEXMetadataPrefix { wineAheadGate.reserve(prefix.id) }
+        defer { if prefix.isFEXMetadataPrefix { wineAheadGate.release(prefix.id) } }
         let client = setup.client
         let runtimeName = setup.runtime.name
         let target = setup.target

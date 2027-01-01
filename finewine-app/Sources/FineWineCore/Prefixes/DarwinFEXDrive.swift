@@ -71,7 +71,7 @@ public struct DarwinFEXDrive: Sendable {
             let base = try Directory.path(drive.url) + "/"
             guard path.hasPrefix(base) else { throw Directory.Failure.unsafe }
             let parts = String(path.dropFirst(base.count)).components(separatedBy: "/")
-            guard !DarwinFEXStorage.excluded(parts, privateDownloads: prefix.metadata.settings.keepFEXDownloadsInPrefix)
+            guard !DarwinFEXStorage.excluded(parts, privateDownloads: prefix.metadata.settings.keepsFEXDownloadsPrivate)
             else { throw Directory.Failure.unsafe }
             return try drive.executable(parts)
         }
@@ -82,7 +82,7 @@ public struct DarwinFEXDrive: Sendable {
         guard !program.isCommand, program.runnerKey == nil, path.utf8.count <= 4096,
               path.hasPrefix(#"C:\"#) || path.hasPrefix(#"c:\"#) else { return nil }
         let parts = String(path.dropFirst(3)).components(separatedBy: "\\")
-        guard !DarwinFEXStorage.excluded(parts, privateDownloads: prefix.metadata.settings.keepFEXDownloadsInPrefix)
+        guard !DarwinFEXStorage.excluded(parts, privateDownloads: prefix.metadata.settings.keepsFEXDownloadsPrivate)
         else { return nil }
         return withDrive(for: prefix) { drive in
             try drive.checkedExecutable(parts).url
@@ -92,7 +92,7 @@ public struct DarwinFEXDrive: Sendable {
     /// Shared by Finder and shortcut discovery. All lookups start at the
     /// verified C: descriptor and complete under the same runner lock.
     struct LockedDrive {
-        fileprivate let url: URL
+        let url: URL
         fileprivate let root: Directory
         let device: dev_t
 

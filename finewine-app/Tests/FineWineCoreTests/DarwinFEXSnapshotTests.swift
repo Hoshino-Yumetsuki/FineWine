@@ -231,6 +231,28 @@ final class DarwinFEXSnapshotTests: XCTestCase {
         XCTAssertEqual(try files.restore(backup, replacing: opened, in: restored).data, initial)
     }
 
+    func testRestorePreservesBothLocalFolderFieldsRatherThanSnapshotSharingState() throws {
+        // Even with a still-valid grant for this path, the common folder list can veto sharing.
+        let (shared, _) = try shareDownloads()
+        let sharedSnapshot = try store.takeSnapshot(of: shared)
+        var privatePrefix = shared
+        privatePrefix.metadata.settings.foldersKeptInPrefix = [.documents, .downloads]
+        privatePrefix.metadata.appliedSettings = privatePrefix.metadata.settings
+        try store.save(privatePrefix)
+        let privateSnapshot = try store.takeSnapshot(of: privatePrefix)
+        let restored = try store.restore(sharedSnapshot, over: shared)
+        XCTAssertFalse(restored.metadata.settings.keepFEXDownloadsInPrefix)
+        XCTAssertTrue(restored.metadata.settings.keepsFEXDownloadsPrivate)
+        XCTAssertEqual(restored.metadata.appliedSettings?.foldersKeptInPrefix, [.documents, .downloads])
+        XCTAssertFalse(DarwinFEXDownloads.isShared(in: restored))
+
+        try store.save(shared)
+        let stillShared = try store.restore(privateSnapshot, over: restored)
+        XCTAssertFalse(stillShared.metadata.settings.keepsFEXDownloadsPrivate)
+        XCTAssertEqual(stillShared.metadata.appliedSettings?.keepsFEXDownloadsPrivate, false)
+        XCTAssertTrue(DarwinFEXDownloads.isShared(in: stillShared))
+    }
+
     func testSnapshotCannotReinstateRevokedDownloadsSharing() throws {
         let (shared, choices) = try shareDownloads()
         let snapshot = try store.takeSnapshot(of: shared)

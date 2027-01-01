@@ -16,7 +16,7 @@ public struct FEXProfileApplication {
         var reviewed = profile
         // Never transfer a grant, including from an old local copy of an imported profile.
         // A pending edit is not consent. Only the prefix's own settings can enable sharing.
-        if shared || prefix.settings.keepFEXDownloadsInPrefix { reviewed.settings.keepFEXDownloadsInPrefix = true }
+        if shared || prefix.settings.keepsFEXDownloadsPrivate { reviewed.settings.keepFEXDownloadsInPrefix = true }
         self.profile = reviewed
 
         let partition = Partition(display: display, features: features)
@@ -29,6 +29,7 @@ public struct FEXProfileApplication {
             _ = try DarwinFEXLaunchPolicy.compatibilityOptions(from: after.used.environment)
             _ = try DarwinFEXLaunchPolicy.disableChromiumDefaults(from: after.used.environment)
             _ = try DarwinFEXLaunchPolicy.fileMemoryOptions(from: after.used.environment)
+            try DarwinFEXLaunchPolicy.validatePrefixEnvironment(after.used, features: features)
             problem = DarwinFEXPlan.debugChannelsProblem(for: after.used) ?? after.used.validationProblems().first
         } catch {
             problem = error.localizedDescription
@@ -74,6 +75,34 @@ public struct FEXProfileApplication {
             if features.contains(.syncMode) { take(\.syncMode) }
             if features.contains(.appearance) { take(\.macAppearance) }
             if features.contains(.gameMode) { take(\.gameMode) }
+            if features.contains(.wineAhead) { take(\.startWineAhead) }
+            if features.contains(.zeroPages) { take(\.zeroPages) }
+            if features.contains(.streamlineLog) { take(\.streamlineLog) }
+            if features.contains(.nativeDisplayMode) { take(\.nativeDisplayMode) }
+            if features.contains(.restoreGamma) { take(\.restoreGamma) }
+            if features.contains(.nativeShell) { take(\.macDockAndNotifications) }
+            if features.contains(.liveControls) { take(\.liveMacControls) }
+            if features.contains(.dualSense) {
+                take(\.dualSenseAsDualShock4)
+                take(\.dualSenseBluetoothAsWired)
+                take(\.dualSenseEdgeAsDualSense)
+                take(\.dualSenseImprovedRumble)
+                take(\.dualSenseTriggerL2)
+                take(\.dualSenseTriggerL2Strength)
+                take(\.dualSenseTriggerR2)
+                take(\.dualSenseTriggerR2Strength)
+                take(\.dualSenseTriggerReplace)
+                take(\.dualSenseXInput)
+            }
+            let mesa = features.contains(.mesaGraphics)
+            let backend = DarwinFEXGraphics.effectiveBackend(for: source.graphicsBackend, mesaAvailable: mesa)
+            if mesa && backend == source.graphicsBackend { take(\.graphicsBackend) }
+            if backend == .wined3d {
+                used.mesaShaderLimit = source.mesaShaderLimit
+                used.useGlobalMesaShaderLimit = source.useGlobalMesaShaderLimit
+                other.mesaShaderLimit = PrefixSettings().mesaShaderLimit
+                other.useGlobalMesaShaderLimit = true
+            }
             if features.contains(.unrealSettings) { take(\.skipUnrealShaderSetup) }
             if features.contains(.unrealVideos) { take(\.unrealEngineVideos) }
             if features.contains(.input) {
@@ -84,8 +113,8 @@ public struct FEXProfileApplication {
             if features.contains(.audioPeriod) { take(\.matchAudioDevicePeriod) }
             // Even with the folders feature, AppModel.apply keeps the local consent instead
             // of applying the profile's Downloads preference. Leave it in the second group.
-            if features.contains(.pipelineArchive) {
-                take(\.metalPipelineArchive)
+            if features.contains(.pipelineArchive) && backend == .dxmt { take(\.metalPipelineArchive) }
+            if features.contains(.pipelineArchive) && backend == .dxmt && source.metalPipelineArchive {
                 // The manual limit's didSet clears inheritance, even when assigned through a key path.
                 used.pipelineArchiveLimit = source.pipelineArchiveLimit
                 used.useGlobalPipelineArchiveLimit = source.useGlobalPipelineArchiveLimit

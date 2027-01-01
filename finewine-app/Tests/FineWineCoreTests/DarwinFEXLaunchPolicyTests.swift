@@ -18,6 +18,49 @@ final class DarwinFEXLaunchPolicyTests: XCTestCase {
         return try wire(["settings": saved, "launch": launch])
     }
 
+    func testStreamlineUsesTheSameWindowsEnvironmentBudgetAndOutputAsWine() throws {
+        var settings = PrefixSettings()
+        let regular = (0..<64).map { ("Custom\($0)", "a") }
+        let early = [("sl_log_level", "wrong"), ("SL_LOG_NAME", "wrong"), ("sl_log_path", "wrong")]
+        XCTAssertEqual((try launch(settings, variables: regular)["windowsEnvironment"] as? [String: String])?.count, 64)
+        settings.streamlineLog = true
+        let env = try XCTUnwrap(try launch(settings, variables: Array(regular.prefix(61)) + early)["windowsEnvironment"] as? [String: String])
+        XCTAssertEqual(env.count, 64)
+        let wine = Dictionary(uniqueKeysWithValues: settings.environmentVariables().map { ($0.name, $0.value) })
+        for key in ["SL_LOG_PATH", "SL_LOG_NAME", "SL_LOG_LEVEL"] { XCTAssertEqual(env[key], wine[key]) }
+        XCTAssertThrowsError(try launch(settings, variables: Array(regular.prefix(62))))
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                features: ["fex.darwin.v1", "fex.launch-policy.v1", "fex.streamline-log.v1"])
+        let rows = regular.map { EnvironmentVariable(name: $0.0, value: $0.1) }
+        settings.environment = Array(rows.prefix(60))
+        XCTAssertNoThrow(try DarwinFEXLaunchPolicy.validateProgramEnvironment([rows[60]], hello: hello, prefix: settings))
+        XCTAssertThrowsError(try DarwinFEXLaunchPolicy.validateProgramEnvironment([rows[60], rows[61]], hello: hello, prefix: settings))
+        settings.environment = Array(rows.prefix(61)) + early.map { EnvironmentVariable(name: $0.0, value: $0.1) }
+        XCTAssertNoThrow(try DarwinFEXLaunchPolicy.validateProgramEnvironment([], hello: hello, prefix: settings))
+        settings.environment.append(rows[61])
+        XCTAssertThrowsError(try DarwinFEXLaunchPolicy.validateProgramEnvironment([], hello: hello, prefix: settings))
+        XCTAssertThrowsError(try launch(settings))
+    }
+
+    func testProgramValidationUsesTheFinalUTF8BudgetEvenWithoutOverrides() throws {
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                features: ["fex.darwin.v1", "fex.launch-policy.v1", "fex.streamline-log.v1"])
+        var settings = PrefixSettings()
+        settings.streamlineLog = true
+        let fixed = PrefixSettings.streamlineLogVariables.reduce(0) { $0 + $1.0.utf8.count + $1.1.utf8.count + 2 }
+        let full = String(repeating: "🙂", count: 1024)
+        settings.environment = (0..<7).map { EnvironmentVariable(name: "K\($0)", value: full) }
+        let tail = String(repeating: "a", count: 32766 - fixed - 7 * 4100 - 4)
+        settings.environment.append(.init(name: "K7", value: tail))
+        XCTAssertNoThrow(try launch(settings))
+        XCTAssertNoThrow(try DarwinFEXLaunchPolicy.validateProgramEnvironment([], hello: hello, prefix: settings))
+        settings.environment[7].value.append("x")
+        XCTAssertThrowsError(try launch(settings))
+        XCTAssertThrowsError(try DarwinFEXLaunchPolicy.validateProgramEnvironment([], hello: hello, prefix: settings))
+        let override = EnvironmentVariable(name: "k7", value: tail)
+        XCTAssertNoThrow(try DarwinFEXLaunchPolicy.validateProgramEnvironment([override], hello: hello, prefix: settings))
+    }
+
     func testLegacySettingsAndOptionalEnvelopeKeepRegistryOwnershipIndependent() throws {
         let bare = try wire(["dpi": 144, "unknownOldOption": true, "launch": "ignored"])
         let wrapped = try wire(["settings": ["dpi": 144], "launch": NSNull(), "previousRegistry": NSNull()])

@@ -39,11 +39,14 @@ struct DarwinFEXHealth {
         let metadata = try verifiedMetadata(prefix)
         let uuid = prefix.id.uuidString.lowercased()
         let home = try Directory(root.home)
-        let device = try localInfo(home).st_dev
+        let homeDevice = try localInfo(home).st_dev
+        let placement = try DarwinFEXPlacement.resolve(id: prefix.id, entry: prefix.directory, root: root.url)
         let components = DarwinFEXShaderCaches.statePath.components(separatedBy: "/")
-        guard let parent = try child(components, in: home, device: device) else { return [notInitialized] }
+        guard let parent = try child(components, in: home, device: homeDevice) else { return [notInitialized] }
         guard try localInfo(parent).st_mode & 0o077 == 0 else { throw Failure.unsafe }
-        guard let state = try child([uuid], in: parent, device: device) else { return [notInitialized] }
+        guard let anchor = try child([uuid], in: parent, device: homeDevice) else { return [notInitialized] }
+        let state = try placement.embedded ? Directory(placement.url) : anchor
+        let device = try state.device()
         let locked = try localInfo(state)
         guard locked.st_mode & 0o077 == 0 else { throw Failure.unsafe }
         guard flock(state.fd, LOCK_SH | LOCK_NB) == 0 else {
@@ -53,14 +56,16 @@ struct DarwinFEXHealth {
         if try state.exists(DarwinFEXRestoreTransaction.marker) {
             return [.init(kind: .fexUntrusted, severity: .problem, detail: tr("snapshot.fex_interrupted"))]
         }
-        let stateURL = root.url.appendingPathComponent(uuid, isDirectory: true)
+        let stateURL = placement.url
         func verify() throws {
             let current = try localInfo(Directory(stateURL))
             guard current.st_dev == device, current.st_ino == locked.st_ino, current.st_mode & 0o077 == 0,
                   try verifiedMetadata(prefix) == metadata,
                   let owner = try regular("runner.owner", in: state, device: device), owner.st_mode & 0o077 == 0
             else { throw Failure.unsafe }
-            guard try state.read("runner.owner", limit: 4096) == Data(path.utf8) else { throw Failure.conflict }
+            guard try state.read("runner.owner", limit: 4096) == placement.owner,
+                  try DarwinFEXPlacement.resolve(id: prefix.id, entry: prefix.directory, root: root.url).owner == placement.owner
+            else { throw Failure.conflict }
         }
         try verify()
         var findings = [try bootstrap(in: state, device: device)]

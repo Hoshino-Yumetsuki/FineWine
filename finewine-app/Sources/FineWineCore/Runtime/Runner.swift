@@ -33,7 +33,7 @@ public struct RunnerHello: Codable, Equatable, Sendable {
     public func has(_ feature: String) -> Bool { features.contains(feature) }
 }
 
-/// One entry of `runner targets`: a VM a prefix can run its programs in.
+/// One entry of `runner targets`: an execution environment for a prefix.
 public struct RunnerTarget: Codable, Equatable, Identifiable, Sendable {
     public var id: String
     public var name: String
@@ -57,6 +57,13 @@ public struct RunnerTarget: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var isAvailable: Bool { state != "unavailable" }
+}
+
+extension Array where Element == RunnerTarget {
+    /// Only this exact contract allows a caller to skip the target picker.
+    var hasSingleFEXTarget: Bool {
+        count == 1 && self[0].id == RuntimeStore.fexTarget && self[0].isAvailable
+    }
 }
 
 /// One entry of `runner programs`: a program installed in the target.
@@ -349,6 +356,9 @@ public struct RunnerClient: Sendable {
         if hello.fexSettingsFeatures?.contains(.pipelineArchive) == true {
             env[DarwinFEXGraphics.globalArchiveVariable] = DarwinFEXGraphics.globalArchiveGiB
         }
+        if hello.fexSettingsFeatures?.contains(.mesaGraphics) == true {
+            env[DarwinFEXGraphics.globalMesaVariable] = DarwinFEXGraphics.globalMesaGiB
+        }
         // Only local background preparation opts a DXMT renderer in. Unlike KK,
         // sharing shader lists alone must never collect binary libraries.
         if ShaderPreparation.prepares, DarwinFEXShaderPreparation.supports(hello) {
@@ -509,6 +519,17 @@ public struct RunnerClient: Sendable {
         let answer = try decodeQuery(Answer.self, ["check", "--prefix", prefix.path, "--target", target],
                                      in: prefix, timeout: Self.queryTimeout, acceptedStatuses: [0, 1])
         return (answer.ok, answer.reason)
+    }
+
+    /// One FEX setup pass. This is not a launch: no program, folder grant,
+    /// command-line arguments or live renderer options may accompany the request.
+    func prepareWine(prefix: URL, target: String) throws -> Bool {
+        guard runtimeID == RuntimeStore.fexRunnerID, target == RuntimeStore.fexTarget,
+              case .success(let hello)? = RunnerHelloCache.shared.hello(self),
+              hello.fexSettingsFeatures?.contains(.wineAhead) == true else { return false }
+        struct Answer: Decodable { var prepared: Bool }
+        return try decodeQuery(Answer.self, ["prepare", "--prefix", prefix.path, "--target", target],
+                               in: prefix, timeout: 120).prepared
     }
 
     /// The programs installed in the target; their icons are written into `icons`. May start

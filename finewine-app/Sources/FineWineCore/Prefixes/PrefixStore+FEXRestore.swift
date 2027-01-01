@@ -93,9 +93,8 @@ extension PrefixStore {
                 restored.metadata.name = current.name
                 restored.metadata.tagIDs = current.metadata.tagIDs
                 restored.metadata.steamAppID = current.metadata.steamAppID
-                let localDownloads = current.metadata.settings.keepFEXDownloadsInPrefix
-                restored.metadata.settings.keepFEXDownloadsInPrefix = localDownloads
-                restored.metadata.appliedSettings?.keepFEXDownloadsInPrefix = localDownloads
+                restored.metadata.settings.preserveFEXFolders(from: current.metadata.settings)
+                restored.metadata.appliedSettings?.preserveFEXFolders(from: current.metadata.settings)
                 for index in restored.metadata.programs.indices {
                     let id = restored.metadata.programs[index].id
                     if let shortcut { restored.metadata.programs[index].shortcutPath = shortcut(id) }
@@ -145,7 +144,8 @@ extension PrefixStore {
                     guard try DarwinFEXDuplicate.same(live.guest, Archive.Directory(url)),
                           try DarwinFEXDuplicate.same(live.entry, Archive.Directory(current.directory)),
                           try live.entry.read(Self.metadataName, limit: 16 << 20) == settings,
-                          try live.guest.read("runner.owner", limit: 4096) == Data(Archive.Directory.path(current.directory).utf8)
+                          try live.guest.read("runner.owner", limit: 4096) == DarwinFEXPlacement.resolve(
+                            id: current.id, entry: current.directory, root: (fexSnapshotStates ?? DarwinFEXShaderCaches()).root).owner
                     else { throw Archive.unsafe }
                 })
                 return (restored, kept)

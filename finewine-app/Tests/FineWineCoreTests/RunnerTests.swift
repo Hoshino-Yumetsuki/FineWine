@@ -9,6 +9,16 @@ final class RunnerTests: XCTestCase {
         RunnerHelloCache.shared.forget()
     }
 
+    func testOnlyOneAvailableX64TargetCanSkipThePicker() {
+        let x64 = RunnerTarget(id: RuntimeStore.fexTarget, name: "x64")
+        let other = RunnerTarget(id: "other", name: "x64")
+        let offline = RunnerTarget(id: x64.id, name: x64.name, state: "unavailable")
+        XCTAssertTrue([x64].hasSingleFEXTarget)
+        for wrong in [[], [other], [offline], [x64, other], [x64, offline], [x64, x64]] {
+            XCTAssertFalse(wrong.hasSingleFEXTarget)
+        }
+    }
+
     private func store(_ sandbox: Sandbox) -> RuntimeStore { RuntimeStore(paths: sandbox.paths, bundledRoot: nil) }
 
     private func runnerRuntime(_ sandbox: Sandbox, _ fake: FakeRunner, json: String? = nil) -> WineRuntime {
