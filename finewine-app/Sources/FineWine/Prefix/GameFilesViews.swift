@@ -2,6 +2,89 @@ import AppKit
 import SwiftUI
 import FineWineCore
 
+/// A prefix ID alone survives moves and runtime switches. Never let the old
+/// selection (or an outstanding Finder request) follow it to another target.
+struct GameFilesTarget: Hashable {
+    private let id: UUID
+    private let directory: URL
+    private let runtime, target: String?
+
+    init(_ prefix: Prefix) {
+        id = prefix.id
+        directory = prefix.directory
+        runtime = prefix.metadata.runtimeID
+        target = prefix.metadata.runnerTarget
+    }
+
+    func checkedFEX(_ current: Prefix?, busy: Bool) throws -> Prefix {
+        guard let current, self == GameFilesTarget(current), FEXProgramDraft.supports(current.metadata) else {
+            throw DarwinFEXGameFiles.Failure.unavailable
+        }
+        guard !busy else { throw DarwinFEXGameFiles.Failure.busy }
+        return current
+    }
+
+    @MainActor func current(in model: AppModel) throws -> Prefix {
+        let current = model.prefix(model.selection)
+        return try checkedFEX(current, busy: current.map { !model.canOpenFile(in: $0) } ?? false)
+    }
+}
+
+/// All FEX filesystem calls, including editor operations, run off MainActor in
+/// the same queue. Core reacquires the owner lock for each operation.
+actor FEXGameFileIO {
+    static let shared = FEXGameFileIO()
+    typealias Failure = DarwinFEXGameFiles.Failure
+
+    func scan(_ root: GameFileRoot, in prefix: Prefix) throws -> [GameFileGroup] {
+        try Task.checkCancellation()
+        return try DarwinFEXGameFiles.scan(root, in: prefix, isCancelled: { Task.isCancelled })
+    }
+
+    enum Selection: Sendable {
+        case root(GameFileRoot), items([URL])
+
+        func resolve(roots: (GameFileRoot) -> [URL], verify: (URL) -> URL?) throws -> [URL] {
+            let urls: [URL]
+            switch self {
+            case .root(let root): urls = roots(root)
+            case .items(let items): urls = items
+            }
+            guard !urls.isEmpty else { throw Failure.unavailable }
+            return try urls.map { item in
+                try Task.checkCancellation()
+                guard let checked = verify(item) else { throw Failure.unavailable }
+                return checked
+            }
+        }
+    }
+
+    private func destinations(_ selection: Selection, in prefix: Prefix) throws -> [URL] {
+        try Task.checkCancellation()
+        return try selection.resolve(roots: { DarwinFEXGameFiles.roots(for: $0, in: prefix) },
+                                     verify: { DarwinFEXGameFiles.finderURL(for: $0, in: prefix) })
+    }
+
+    @MainActor static func reveal(_ selection: Selection, for prefix: Prefix, in model: AppModel) async throws {
+        let target = GameFilesTarget(prefix)
+        let current = try target.current(in: model)
+        let urls = try await shared.destinations(selection, in: current)
+        try Task.checkCancellation()
+        guard try target.current(in: model) == current else { throw Failure.unavailable }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+    }
+
+    static func message(_ error: Error, name: String) -> String {
+        switch error as? Failure {
+        case .busy: return tr("runner.fex.busy")
+        case .budgetExceeded: return tr("runner.fex.storage_limit")
+        case .changed: return tr("editor.changed_title")
+        case .tooLarge: return tr("error.path_unreadable", name)
+        default: return tr("error.destination_unavailable")
+        }
+    }
+}
+
 /// A row of the Game Files list: a folder of files (one game's, usually) or a file in it.
 struct GameFileNode: Identifiable, Hashable {
     let id: String
@@ -29,6 +112,21 @@ struct GameFilesTab: View {
     @State private var linked = false
     @State private var selection: Set<String> = []
     @State private var editing: GameFile?
+    @State private var revision = 0
+    @State private var failure: DarwinFEXGameFiles.Failure?
+    @State private var finder: Task<Void, Never>?
+
+    private struct Request: Equatable {
+        let prefix: Prefix
+        let root: GameFileRoot
+        let revision: Int
+        let unavailable: Bool
+    }
+
+    private var request: Request {
+        Request(prefix: prefix, root: root, revision: revision,
+                unavailable: prefix.isFEXMetadataPrefix && (model.selection != prefix.id || !model.canOpenFile(in: prefix)))
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -49,10 +147,14 @@ struct GameFilesTab: View {
                 content
             }
         }
-        .task(id: "\(root.rawValue)|\(prefix.metadata.appliedSettings?.foldersKeptInPrefix.map(\.rawValue) ?? [])") { await reload() }
-        .onChange(of: root) { selection = [] }
+        .task(id: request) { await reload() }
+        .onChange(of: root) {
+            selection = []
+            if prefix.isFEXMetadataPrefix { groups = []; finder?.cancel() }
+        }
+        .onDisappear { finder?.cancel() }
         .sheet(item: $editing) { file in
-            ConfigEditorSheet(prefix: prefix, file: file) { Task { await reload() } }
+            ConfigEditorSheet(prefix: prefix, root: root, file: file) { revision += 1 }
                 .environmentObject(model)
         }
     }
@@ -106,20 +208,26 @@ struct GameFilesTab: View {
             }
             Spacer()
             if loading { ProgressView().controlSize(.small) }
-            Button { Task { await reload() } } label: { Image(systemName: "arrow.clockwise") }
+            Button { revision += 1 } label: { Image(systemName: "arrow.clockwise") }
                 .fwButton()
+                .disabled(loading)
                 .help(l10n.tr("gamefiles.refresh"))
                 .accessibilityLabel(l10n.tr("gamefiles.refresh"))
             Button(l10n.tr("app.show_in_finder")) { reveal(root) }
                 .fwButton()
-                .disabled(root == .documents && linked)
+                .disabled((root == .documents && linked) || loading || failure != nil)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
     }
 
     @ViewBuilder private var content: some View {
-        if root == .documents && linked {
+        if let failure {
+            Label(FEXGameFileIO.message(failure, name: root.displayName), systemImage: "info.circle")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .padding(20)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        } else if root == .documents && linked {
             Text(l10n.tr("gamefiles.linked_not_listed"))
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 .padding(20)
@@ -164,19 +272,22 @@ struct GameFilesTab: View {
                         Button(file.isSettingsFile ? l10n.tr("app.edit") : l10n.tr("gamefiles.open_as_text")) { editing = file }
                     }
                     Button(l10n.tr("app.show_in_finder")) {
-                        NSWorkspace.shared.activateFileViewerSelecting(ids.compactMap { self.node($0)?.url })
+                        let urls = nodes.flatMap { [$0] + ($0.children ?? []) }.filter { ids.contains($0.id) }.map(\.url)
+                        guard urls.count == ids.count else { return }
+                        revealItems(urls)
                     }
                 }
             } primaryAction: { ids in
                 // A double-click edits a settings file, and shows anything else in the Finder.
                 guard let id = ids.first, let node = node(id) else { return }
                 if let file = node.file, file.isSettingsFile { editing = file }
-                else { NSWorkspace.shared.activateFileViewerSelecting([node.url]) }
+                else { revealItems([node.url]) }
             }
         }
     }
 
     private func reveal(_ root: GameFileRoot) {
+        if prefix.isFEXMetadataPrefix { revealFEX(.root(root)); return }
         if root == .gameFolder {
             let folders = GameFiles.installFolders(for: prefix)
             if !folders.isEmpty { NSWorkspace.shared.activateFileViewerSelecting(folders) }
@@ -187,16 +298,52 @@ struct GameFilesTab: View {
         NSWorkspace.shared.activateFileViewerSelecting([folder])
     }
 
+    private func revealItems(_ urls: [URL]) {
+        if prefix.isFEXMetadataPrefix { revealFEX(.items(urls)); return }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
+    }
+
+    private func revealFEX(_ selection: FEXGameFileIO.Selection) {
+        finder?.cancel()
+        finder = Task {
+            do { try await FEXGameFileIO.reveal(selection, for: prefix, in: model) }
+            catch {
+                guard !Task.isCancelled else { return }
+                model.show(FineWineError(FEXGameFileIO.message(error, name: root.displayName)),
+                           title: l10n.tr("app.show_in_finder"))
+            }
+        }
+    }
+
     private func reload() async {
         let directory = prefix.directory, root = root, prefix = prefix
         loading = true
-        defer { loading = false }
+        failure = nil
+        defer { if !Task.isCancelled { loading = false } }
+        if prefix.isFEXMetadataPrefix {
+            linked = false
+            groups = []
+            selection = []
+            let target = GameFilesTarget(prefix)
+            do {
+                let current = try target.current(in: model)
+                let found = try await FEXGameFileIO.shared.scan(root, in: current)
+                try Task.checkCancellation()
+                _ = try target.current(in: model)
+                groups = found
+            } catch {
+                guard !Task.isCancelled else { return }
+                failure = error as? DarwinFEXGameFiles.Failure ?? .unavailable
+            }
+            return
+        }
         let (isLinked, found) = await Task.detached(priority: .userInitiated) { () -> (Bool, [GameFileGroup]) in
             let isLinked = GameFiles.documentsLinkedToMac(in: directory)
             if root == .documents && isLinked { return (true, []) }
             if root == .gameFolder { return (isLinked, GameFiles.scanInstallFolders(for: prefix)) }
             return (isLinked, GameFiles.scan(root, in: directory))
         }.value
+        guard !Task.isCancelled else { return }
         linked = isLinked
         groups = found
     }

@@ -23,6 +23,8 @@ struct PrefixDetailView: View {
                     ConfigurationTab(prefix: prefix, search: search)
                 case .files:
                     GameFilesTab(prefix: prefix, search: search)
+                        // Drop file selection, snapshots and the presented editor on a target change.
+                        .id(GameFilesTarget(prefix))
                 case .programs:
                     ScrollView {
                         ProgramsTab(prefix: prefix, search: search)

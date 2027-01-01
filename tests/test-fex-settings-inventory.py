@@ -494,6 +494,19 @@ class Inventory(unittest.TestCase):
             'msi.py': ["[MSIEXEC, '/i', PACKAGE]", "('/qn', '/quiet')", 'check_tables(storage)'],
         })
 
+    def test_guest_game_files_are_not_metadata_or_whole_prefix_snapshots(self):
+        if not self.integrated:
+            return
+        self.assertEqual(self.inventory['action']['gameFiles'][0], 'supported')
+        self.assertEqual(self.inventory['action']['snapshots'][0], 'missing')
+        self.witnesses({
+            'GameFilesViews': ['DarwinFEXGameFiles.scan', 'DarwinFEXGameFiles.finderURL', 'target.current(in: model)'],
+            'ConfigEditorSheet': ['DarwinFEXGameFiles.open', 'DarwinFEXGameFiles.save', 'DarwinFEXGameFiles.restore'],
+            'DarwinFEXGameFiles': ['exclusive: true', 'DarwinFEXDrive.openLocked', 'RENAME_SWAP', 'reservingSlot: true'],
+            'Prefix': ['volume.freeBytes(metadataFolder: destination)'],
+            'DarwinFEXCreationVolume': ['DarwinFEXShaderCaches.stateRoot', 'fstatfs(fd, &volume)'],
+        })
+
     def test_static_appearance_is_not_live_control_parity(self):
         if not self.integrated:
             self.assertIn('initialColors', fields(self.code['DarwinFEXPlan'], 'DarwinFEXPlan'))

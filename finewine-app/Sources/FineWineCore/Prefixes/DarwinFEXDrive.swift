@@ -112,21 +112,28 @@ public struct DarwinFEXDrive: Sendable {
         return folder
     }
 
+    /// Resolve C: relative to the very same directory that owns the runner lock.
+    /// Callers must hold an exclusive withState claim for the entire operation.
+    static func openLocked(stateFD fd: Int32, url: URL) throws -> (state: Directory, drive: LockedDrive) {
+        var locked = stat(), opened = stat(), volume = statfs()
+        let state = try Directory(url)
+        var folder = state
+        guard fstat(fd, &locked) == 0, fstat(folder.fd, &opened) == 0,
+              locked.st_dev == opened.st_dev, locked.st_ino == opened.st_ino,
+              fstatfs(fd, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0 else { throw Directory.Failure.unsafe }
+        let drive = url.appendingPathComponent("home/prefix/drive_c", isDirectory: true)
+        for name in ["home", "prefix", "drive_c"] {
+            folder = try Self.child(name, in: folder, device: locked.st_dev)
+        }
+        return (state, LockedDrive(url: drive, root: folder, device: locked.st_dev))
+    }
+
     /// Borrow the launch lock only for the lookup. Recheck the state and metadata
     /// before returning; no lookup may initialize a drive or claim an orphan.
     func withDrive<T>(for prefix: Prefix, _ body: (LockedDrive) throws -> T) -> T? {
         guard FEXProgramDraft.supports(prefix.metadata), let caches else { return nil }
         return try? caches.withState(id: prefix.id, directory: prefix.directory, exclusive: true) { fd, url, _, verify in
-            var locked = stat(), opened = stat(), volume = statfs()
-            var folder = try Directory(url)
-            guard fstat(fd, &locked) == 0, fstat(folder.fd, &opened) == 0,
-                  locked.st_dev == opened.st_dev, locked.st_ino == opened.st_ino,
-                  fstatfs(fd, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0 else { throw Directory.Failure.unsafe }
-            let drive = url.appendingPathComponent("home/prefix/drive_c", isDirectory: true)
-            for name in ["home", "prefix", "drive_c"] {
-                folder = try Self.child(name, in: folder, device: locked.st_dev)
-            }
-            let result = try body(LockedDrive(url: drive, root: folder, device: locked.st_dev))
+            let result = try body(Self.openLocked(stateFD: fd, url: url).drive)
             try verify()
             return result
         }

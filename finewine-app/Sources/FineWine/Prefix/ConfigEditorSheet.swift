@@ -2,24 +2,61 @@ import AppKit
 import SwiftUI
 import FineWineCore
 
+extension FEXGameFileIO {
+    enum Edit: Sendable {
+        case open(GameFile)
+        case reload(GameFileRoot, URL)
+        case save(TextFileContents, DarwinFEXGameFiles.Snapshot)
+        case restore(GameFileBackups.Backup, DarwinFEXGameFiles.Snapshot)
+    }
+
+    // Core pins the scanned identity. An explicit reload must acquire a fresh
+    // row in the same place, not reuse the old row or guess by basename.
+    static func refreshedFile(for url: URL, in groups: [GameFileGroup]) throws -> GameFile {
+        guard let file = groups.lazy.flatMap(\.files).first(where: { $0.url == url }) else {
+            throw Failure.unavailable
+        }
+        return file
+    }
+
+    func edit(_ operation: Edit, in prefix: Prefix) throws -> DarwinFEXGameFiles.Snapshot {
+        try Task.checkCancellation()
+        switch operation {
+        case .open(let file):
+            return try DarwinFEXGameFiles.open(file, in: prefix)
+        case .reload(let root, let url):
+            let current = try Self.refreshedFile(for: url, in: scan(root, in: prefix))
+            try Task.checkCancellation()
+            return try DarwinFEXGameFiles.open(current, in: prefix)
+        case .save(let contents, let snapshot):
+            return try DarwinFEXGameFiles.save(contents.encoded(), replacing: snapshot, in: prefix)
+        case .restore(let backup, let snapshot):
+            return try DarwinFEXGameFiles.restore(backup, replacing: snapshot, in: prefix)
+        }
+    }
+}
+
 /// Edits a game's settings file: as a native settings screen where its format is known (INI,
 /// CFG, JSON, XML, Lua tables, name=value; `ConfigForm`), or raw, as the file's text. Values are changed in place, so the rest of the file
 /// stays as the game wrote it. The file is backed up before every write
-/// (`GameFileBackups`), and writing while the prefix runs needs a confirmation: a game that is
-/// running usually writes its settings again when it quits.
+/// (`GameFileBackups`). Local Wine can confirm a running or changed file;
+/// FEX requires a stopped prefix and a matching, verified snapshot instead.
 struct ConfigEditorSheet: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var l10n = LanguageManager.shared
     @Environment(\.dismiss) private var dismiss
     let prefix: Prefix
+    let root: GameFileRoot
     let file: GameFile
-    var saved: () -> Void
+    var refresh: () -> Void
 
     enum Mode: Hashable { case values, text }
 
     @State private var contents: TextFileContents?
     @State private var notText = false
     @State private var loadedDate: Date?
+    @State private var snapshot: DarwinFEXGameFiles.Snapshot?
+    @State private var operation: Task<Void, Never>?
     @State private var text = ""
     @State private var format: ConfigFormat = .text
     @State private var document: ConfigDocument?
@@ -39,15 +76,24 @@ struct ConfigEditorSheet: View {
         return !changes.isEmpty || text != contents.text
     }
 
+    private var needsReload: Bool { prefix.isFEXMetadataPrefix && snapshot == nil && contents != nil }
+
+    private var cannotWrite: Bool {
+        prefix.isFEXMetadataPrefix && (snapshot == nil || !model.canShowDriveC(prefix))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
             if notText {
                 EmptyState(symbol: "doc.questionmark", title: l10n.tr("editor.not_text_title"),
                            message: l10n.tr("editor.not_text_msg")) {
-                    Button(l10n.tr("app.show_in_finder")) { NSWorkspace.shared.activateFileViewerSelecting([file.url]) }.fwButton()
+                    Button(l10n.tr("app.show_in_finder")) { reveal() }.fwButton()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if contents == nil, problem != nil {
+                Button(l10n.tr("editor.reload")) { reload() }.fwButton()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if contents == nil {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -68,6 +114,9 @@ struct ConfigEditorSheet: View {
             if let problem {
                 Label(problem, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            } else if needsReload {
+                Label(l10n.tr("editor.changed_title"), systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
             } else if let notice {
                 Label(notice, systemImage: "checkmark.circle").foregroundStyle(.secondary)
             }
@@ -76,17 +125,25 @@ struct ConfigEditorSheet: View {
         .padding(20)
         .frame(minWidth: 760, idealWidth: 860, minHeight: 540, idealHeight: 680)
         .background { Backdrop() }
+        .disabled(operation != nil)
+        .interactiveDismissDisabled(prefix.isFEXMetadataPrefix && (isDirty || operation != nil))
         .onAppear(perform: load)
+        .onDisappear { operation?.cancel() }
         .confirmationDialog(l10n.tr("editor.running_title", prefix.name), isPresented: $confirmingRunning) {
-            Button(l10n.tr("editor.save_anyway"), role: .destructive) { save(skipRunningCheck: true) }
+            if !prefix.isFEXMetadataPrefix {
+                Button(l10n.tr("editor.save_anyway"), role: .destructive) { save(skipRunningCheck: true) }
+            }
         } message: {
             Text(l10n.tr("editor.running_msg"))
         }
-        .confirmationDialog(l10n.tr("editor.changed_title"), isPresented: $confirmingChanged) {
-            Button(l10n.tr("editor.overwrite"), role: .destructive) { save(skipRunningCheck: true, skipChangedCheck: true) }
-            Button(l10n.tr("editor.reload")) { load() }
+        .confirmationDialog(l10n.tr("editor.changed_title"), isPresented: $confirmingChanged,
+                            titleVisibility: prefix.isFEXMetadataPrefix ? .visible : .automatic) {
+            if !prefix.isFEXMetadataPrefix {
+                Button(l10n.tr("editor.overwrite"), role: .destructive) { save(skipRunningCheck: true, skipChangedCheck: true) }
+            }
+            Button(l10n.tr("editor.reload")) { reload() }
         } message: {
-            Text(l10n.tr("editor.changed_msg"))
+            if !prefix.isFEXMetadataPrefix { Text(l10n.tr("editor.changed_msg")) }
         }
         .confirmationDialog(l10n.tr("editor.discard_title"), isPresented: $confirmingClose) {
             Button(l10n.tr("editor.discard"), role: .destructive) { dismiss() }
@@ -97,14 +154,14 @@ struct ConfigEditorSheet: View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(file.url.lastPathComponent).font(.title2.weight(.semibold)).lineLimit(1).truncationMode(.middle)
-                Text(LanguageManager.bidiIsolated(file.url.path))
+                Text(LanguageManager.bidiIsolated(prefix.isFEXMetadataPrefix ? "\(root.displayName) / \(file.name)" : file.url.path))
                     .font(.footnote.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.head)
                     .textSelection(.enabled)
             }
             Spacer()
             if model.isRunning(prefix) {
                 Pill(text: l10n.tr("app.running"), symbol: "play.fill", tint: .orange)
-                    .help(l10n.tr("editor.running_help"))
+                    .help(l10n.tr(prefix.isFEXMetadataPrefix ? "runner.fex.busy" : "editor.running_help"))
             }
         }
     }
@@ -144,9 +201,11 @@ struct ConfigEditorSheet: View {
                             Button(backup.date.formatted(date: .abbreviated, time: .standard)) { restore(backup) }
                         }
                     }
-                    Divider()
-                    Button(l10n.tr("editor.show_backups")) {
-                        if let first = backups.first { NSWorkspace.shared.activateFileViewerSelecting([first.url]) }
+                    if !prefix.isFEXMetadataPrefix {
+                        Divider()
+                        Button(l10n.tr("editor.show_backups")) {
+                            if let first = backups.first { NSWorkspace.shared.activateFileViewerSelecting([first.url]) }
+                        }
                     }
                 }
             } label: {
@@ -154,12 +213,12 @@ struct ConfigEditorSheet: View {
             }
             .fwButton()
             .fixedSize()
-            .disabled(notText)
-            Button(l10n.tr("app.show_in_finder")) { NSWorkspace.shared.activateFileViewerSelecting([file.url]) }
-                .fwButton()
+            .disabled(notText || cannotWrite)
+            Button(l10n.tr("app.show_in_finder")) { reveal() }.fwButton()
             Spacer()
-            if isDirty {
-                Button(l10n.tr("app.revert")) { load() }.fwButton()
+            if operation != nil { ProgressView().controlSize(.small) }
+            if isDirty || needsReload {
+                Button(l10n.tr(needsReload ? "editor.reload" : "app.revert")) { reload() }.fwButton()
             }
             Button(l10n.tr("app.close")) {
                 if isDirty { confirmingClose = true } else { dismiss() }
@@ -169,7 +228,7 @@ struct ConfigEditorSheet: View {
             Button(l10n.tr("app.save")) { save() }
                 .fwProminentButton()
                 .keyboardShortcut("s", modifiers: .command)
-                .disabled(!isDirty)
+                .disabled(!isDirty || cannotWrite)
         }
     }
 
@@ -371,13 +430,68 @@ struct ConfigEditorSheet: View {
 
     // MARK: Loading and saving
 
-    private func load() {
+    private func reveal() {
+        guard prefix.isFEXMetadataPrefix else {
+            NSWorkspace.shared.activateFileViewerSelecting([file.url])
+            return
+        }
+        guard operation == nil else { return }
+        operation = Task {
+            defer { operation = nil }
+            do { try await FEXGameFileIO.reveal(.items([file.url]), for: prefix, in: model) }
+            catch { if !Task.isCancelled { problem = FEXGameFileIO.message(error, name: file.name) } }
+        }
+    }
+
+    private func perform(_ edit: FEXGameFileIO.Edit, success: String? = nil) {
+        guard operation == nil else { return }
         problem = nil
         notice = nil
-        changes = [:]
+        operation = Task {
+            defer { operation = nil }
+            do {
+                let target = GameFilesTarget(prefix)
+                let current = try target.current(in: model)
+                let next = try await FEXGameFileIO.shared.edit(edit, in: current)
+                try Task.checkCancellation()
+                _ = try target.current(in: model)
+                snapshot = next
+                backups = next.backups
+                display(next.data)
+                notice = success
+                if case .open = edit { return }
+                refresh()
+            } catch {
+                guard !Task.isCancelled else { return }
+                if error as? DarwinFEXGameFiles.Failure == .changed {
+                    // Keep the draft available for copying but revoke both write actions.
+                    snapshot = nil
+                    backups = []
+                    confirmingChanged = true
+                }
+                problem = FEXGameFileIO.message(error, name: file.name)
+            }
+        }
+    }
+
+    private func reload() {
+        if prefix.isFEXMetadataPrefix { perform(.reload(root, file.url)) }
+        else { load() }
+    }
+
+    private func load() {
+        if prefix.isFEXMetadataPrefix { perform(.open(file)); return }
+        problem = nil
+        notice = nil
         backups = GameFileBackups.backups(of: file.url, prefix: prefix.directory)
         loadedDate = (try? file.url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-        guard let data = try? Data(contentsOf: file.url), let decoded = TextFileContents.decode(data) else {
+        display(try? Data(contentsOf: file.url))
+    }
+
+    private func display(_ data: Data?) {
+        changes = [:]
+        guard let data, let decoded = TextFileContents.decode(data) else {
+            contents = nil
             notText = true
             return
         }
@@ -393,6 +507,12 @@ struct ConfigEditorSheet: View {
         problem = nil
         guard var contents else { return }
         if mode == .values { guard commitValues() else { return } }
+        if prefix.isFEXMetadataPrefix {
+            guard let snapshot else { return }
+            contents.text = text
+            perform(.save(contents, snapshot), success: l10n.tr("editor.saved"))
+            return
+        }
         if !skipRunningCheck, model.isRunning(prefix) {
             confirmingRunning = true
             return
@@ -407,18 +527,24 @@ struct ConfigEditorSheet: View {
             try GameFileBackups.write(contents.encoded(), to: file.url, prefix: prefix.directory)
             load()
             notice = l10n.tr("editor.saved")
-            saved()
+            refresh()
         } catch {
             problem = l10n.tr("editor.err_save", error.localizedDescription)
         }
     }
 
     private func restore(_ backup: GameFileBackups.Backup) {
+        if prefix.isFEXMetadataPrefix {
+            guard let snapshot else { return }
+            perform(.restore(backup, snapshot),
+                    success: l10n.tr("editor.restored", backup.date.formatted(date: .abbreviated, time: .standard)))
+            return
+        }
         do {
             try GameFileBackups.restore(backup, to: file.url, prefix: prefix.directory)
             load()
             notice = l10n.tr("editor.restored", backup.date.formatted(date: .abbreviated, time: .standard))
-            saved()
+            refresh()
         } catch {
             problem = l10n.tr("editor.err_save", error.localizedDescription)
         }
@@ -429,10 +555,12 @@ struct ConfigEditorSheet: View {
 /// corrections, which would change what the game reads.
 struct PlainTextEditor: NSViewRepresentable {
     @Binding var text: String
+    @Environment(\.isEnabled) private var isEnabled
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSTextView.scrollableTextView()
         guard let view = scroll.documentView as? NSTextView else { return scroll }
+        view.isEditable = isEnabled
         view.isRichText = false
         view.allowsUndo = true
         view.isAutomaticQuoteSubstitutionEnabled = false
@@ -451,8 +579,9 @@ struct PlainTextEditor: NSViewRepresentable {
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let view = scroll.documentView as? NSTextView, view.string != text else { return }
-        view.string = text
+        guard let view = scroll.documentView as? NSTextView else { return }
+        view.isEditable = isEnabled
+        if view.string != text { view.string = text }
     }
 
     func makeCoordinator() -> Coordinator { Coordinator(text: $text) }

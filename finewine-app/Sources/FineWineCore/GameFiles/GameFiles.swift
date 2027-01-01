@@ -43,6 +43,8 @@ public struct GameFile: Identifiable, Hashable, Sendable {
     public let name: String
     public let size: Int64
     public let modified: Date?
+    // An FEX row describes a particular guest inode, not authority to read its URL.
+    var fexIdentity: DarwinFEXGameFiles.Identity? = nil
 
     /// Whether it is most likely a settings file that can be read as text.
     public var isSettingsFile: Bool { GameFiles.settingsExtensions.contains(url.pathExtension.lowercased()) }
@@ -127,6 +129,7 @@ public enum GameFiles {
     /// (`steamapps/common/<Game>`), else the program's folder, out of `bin`-like folders. Not
     /// a drive's top, the prefix itself, Windows' folders or a whole Steam library.
     public static func installFolders(for prefix: Prefix) -> [URL] {
+        if prefix.isFEXMetadataPrefix { return DarwinFEXGameFiles.roots(for: .gameFolder, in: prefix) }
         var found: [URL] = []
         let prefixPath = prefix.directory.resolvingSymlinksInPath().standardizedFileURL.path
         for program in prefix.metadata.programs {
@@ -156,6 +159,9 @@ public enum GameFiles {
     /// The settings files in the prefix's game folders, grouped by game and folder
     /// ("Portal 2/portal2/cfg"). Stops after `limit` files or a long walk.
     public static func scanInstallFolders(for prefix: Prefix, limit: Int = 400) -> [GameFileGroup] {
+        if prefix.isFEXMetadataPrefix {
+            return (try? DarwinFEXGameFiles().scan(.gameFolder, in: prefix, limit: limit)) ?? []
+        }
         var groups: [String: GameFileGroup] = [:]
         var count = 0
         for root in installFolders(for: prefix) {
@@ -207,6 +213,7 @@ public enum GameFiles {
     /// Whether the Game Files tab has anything to show for the prefix: a settings file a game
     /// wrote in its user folders, or one in a game's own folder.
     public static func hasSettingsFiles(for prefix: Prefix) -> Bool {
+        if prefix.isFEXMetadataPrefix { return DarwinFEXGameFiles().hasSettingsFiles(for: prefix) }
         if hasSettingsFiles(in: prefix.directory) { return true }
         var any = false
         for root in installFolders(for: prefix) where !any {
