@@ -99,8 +99,7 @@ struct DarwinFEXDuplicate {
         }
 
         static func discard(_ name: String, in parent: Directory, matching folder: Directory) {
-            guard let current = try? parent.directory(name), (try? same(folder, current)) == true else { return }
-            removefileat(parent.fd, name, nil, removefile_flags_t(REMOVEFILE_RECURSIVE))
+            try? parent.removeTree(name, matching: folder)
         }
     }
 }

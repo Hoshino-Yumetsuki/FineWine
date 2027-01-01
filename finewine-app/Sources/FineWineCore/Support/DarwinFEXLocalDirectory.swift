@@ -6,6 +6,7 @@ import Foundation
 /// are relative to that descriptor. No caller can supply an alternate absolute leaf.
 final class DarwinFEXLocalDirectory {
     enum Failure: Error { case unsafe, invalidData }
+    private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC
     let fd: Int32
 
     static func path(_ url: URL) throws -> String {
@@ -21,11 +22,15 @@ final class DarwinFEXLocalDirectory {
         try self.init(parent: AT_FDCWD, name: Self.path(url))
     }
 
-    private init(parent: Int32, name: String) throws {
-        let handle = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
-        guard handle >= 0 else { throw Failure.unsafe }
+    private static func isTrusted(_ handle: Int32) -> Bool {
         var info = stat()
-        guard fstat(handle, &info) == 0, info.st_uid == getuid(), info.st_mode & 0o022 == 0 else {
+        return fstat(handle, &info) == 0 && info.st_uid == getuid() && info.st_mode & 0o022 == 0
+    }
+
+    private init(parent: Int32, name: String) throws {
+        let handle = openat(parent, name, Self.directoryFlags)
+        guard handle >= 0 else { throw Failure.unsafe }
+        guard Self.isTrusted(handle) else {
             close(handle)
             throw Failure.unsafe
         }
@@ -34,9 +39,12 @@ final class DarwinFEXLocalDirectory {
 
     deinit { close(fd) }
 
+    private static func isLeaf(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".." && !name.utf8.contains(0x2F) && !name.utf8.contains(0)
+    }
+
     private func check(_ name: String) throws {
-        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.utf8.contains(0),
-              name.utf8.count <= 255 else { throw Failure.unsafe }
+        guard Self.isLeaf(name), name.utf8.count <= 255 else { throw Failure.unsafe }
     }
 
     func directory(_ name: String, create: Bool = false) throws -> DarwinFEXLocalDirectory {
@@ -51,6 +59,61 @@ final class DarwinFEXLocalDirectory {
         if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 { return true }
         guard errno == ENOENT else { throw Failure.unsafe }
         return false
+    }
+
+    func removeTree(_ name: String, matching folder: DarwinFEXLocalDirectory) throws {
+        try check(name)
+        guard Self.isTrusted(folder.fd) else { throw Failure.unsafe }
+        try withExtendedLifetime((self, folder)) {
+            try Self.removeTree(parentFD: fd, name: name, matchingFD: folder.fd)
+        }
+    }
+
+    /// Borrow both descriptors, including any lock on matchingFD. Ordinary Wine snapshots
+    /// can be group-writable, so only the FEX wrapper enforces owner and mode.
+    static func removeTree(parentFD: Int32, name: String, matchingFD: Int32) throws {
+        var parent = stat(), root = stat()
+        guard fstat(parentFD, &parent) == 0, fstat(matchingFD, &root) == 0,
+              root.st_mode & S_IFMT == S_IFDIR, root.st_dev == parent.st_dev else { throw Failure.unsafe }
+        let device = root.st_dev
+
+        func remove(_ name: String, at parent: Int32, inode: ino_t, depth: Int) throws {
+            var info = stat()
+            guard isLeaf(name), fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                  info.st_dev == device, info.st_ino == inode else { throw Failure.unsafe }
+            if info.st_mode & S_IFMT != S_IFDIR {
+                guard depth > 0, unlinkat(parent, name, 0) == 0 else { throw Failure.unsafe }
+                return
+            }
+
+            // A snapshot may wrap the 128 components accepted by DarwinFEXTreeCopy in FEX/.
+            guard depth <= 1 + 128 else { throw Failure.unsafe }
+            let fd = openat(parent, name, directoryFlags)
+            guard fd >= 0 else { throw Failure.unsafe }
+            guard fstat(fd, &info) == 0, info.st_dev == device, info.st_ino == inode,
+                  let stream = fdopendir(fd) else { close(fd); throw Failure.unsafe }
+            defer { closedir(stream) }
+            while true {
+                errno = 0
+                guard let entry = readdir(stream) else {
+                    guard errno == 0 else { throw Failure.unsafe }
+                    break
+                }
+                let count = Int(entry.pointee.d_namlen)
+                let child = withUnsafeBytes(of: &entry.pointee.d_name) { String(bytes: $0.prefix(count), encoding: .utf8) }
+                guard let child else { throw Failure.unsafe }
+                if child == "." || child == ".." { continue }
+                try remove(child, at: fd, inode: entry.pointee.d_ino, depth: depth + 1)
+            }
+
+            // A writer may have renamed the open directory during enumeration.
+            guard fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFDIR,
+                  info.st_dev == device, info.st_ino == inode, unlinkat(parent, name, AT_REMOVEDIR) == 0 else {
+                throw Failure.unsafe
+            }
+        }
+
+        try remove(name, at: parentFD, inode: root.st_ino, depth: 0)
     }
 
     func read(_ name: String, limit: Int) throws -> Data {
