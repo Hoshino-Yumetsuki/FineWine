@@ -344,8 +344,10 @@ stale metadata hides the control; the digest does not select the mode.
 
 ### Wine menus, progress and dialog style
 
-The FEX display host uses AppKit, not an extra Wine menu window. Check the
-**Appearance** troubleshooting group of the selected prefix. The runner
+The FEX display host uses AppKit, not an extra Wine menu window. Native
+menus, progress panels and system fonts are built into this runtime. They
+are not FEX preferences. A shared profile can keep its standard Wine
+troubleshooting choices without disabling these FEX features. The runner
 advertises `fex.native-menus.v1`, `fex.native-progress.v1` and
 `fex.native-font.v1` independently and only with the matching display, plan
 and guest images. Rebuild both sides, not just the Swift app or `wsd`.
@@ -359,11 +361,11 @@ and guest images. Rebuild both sides, not just the Swift app or `wsd`.
 - Wineboot uses FineWine's icon and the localized text of its own wait
   dialog in a native progress panel. Shell `IProgressDialog` updates and
   cancellation use the same panel. The classic dialog is the fallback if
-  native progress is disabled or the host cannot confirm presentation.
+  the display host cannot confirm presentation.
   A missing capability, timeout or disconnect must not count as success.
   A normal graphical launch does **not** turn off wineboot's wait window.
 - The first Wine initialization of a new FEX prefix seeds FineWine's Mac
-  colors when enabled. Later font/DPI repairs never overwrite that palette.
+  colors. Later font/DPI repairs never overwrite that palette.
   The 0137 projection selects the system font for Wine's own templates and
   builtins, not the game's private dialogs. `SFNS.ttf` is optional, read
   from the system binding, and never distributed in the bundle.
@@ -554,7 +556,7 @@ and region China, the corresponding automatic result is `0804 0804 0804 0804 936
 
 ```sh
 python3 -IB tests/runtime/fex-x64-smoke.py "$RT"
-# Two new graphical prefixes with native progress enabled and disabled.
+# Two new graphical prefixes, including one with obsolete opt-outs.
 python3 -IB tests/runtime/fex-x64-native-ui.py "$RT" --fonts
 # Optional: exercise a real wine.inf upgrade on the same temporary UUID.
 # OLD_RT must be a trusted FEX build from before native progress support.

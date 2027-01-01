@@ -25,6 +25,15 @@ baseline; later fixes need their own acceptance evidence.
 | Audio and controllers | Partial | The Obelisk audio driver feeds WSD CoreAudio rings, not `winecoreaudio.drv`. Endpoint and playback probes do not verify device switching, matching device periods or DualSense-specific audio and trigger effects. |
 | Synchronization and compiler | Different implementation | Shared PE synchronization portions of 0161/0174, timer and heap patches, Darwin FEX cache/decoder changes. ARM-only Mach MSync, 32-bit and mixed-page optimizations are not settings to forward blindly. |
 
+## Built-in FEX interface
+
+Native menus, menu-bar integration, configuration progress and built-in Wine
+fonts are part of the FEX runtime, not user-selectable settings. The `hello`
+features describe installed components, not toggles. The same profile may keep
+its normal Wine troubleshooting preferences for use on the ARM runtime. The
+classic window remains a technical fallback when presentation fails. The
+older A/B tests below predate this change.
+
 ## Native UI checkpoint after fork integration through #33
 
 The table above is historical. The updated AMD64 export selects 148 shared

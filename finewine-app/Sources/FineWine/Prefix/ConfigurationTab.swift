@@ -97,16 +97,7 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
             guard runner.usesFEX else { return nil }
             return keys.filter { $0.hasPrefix("config.health_") } + ["config.debug_card", "config.debug_footnote", "config.debug_logging_title"]
         case .appearance:
-            var visible: [String] = []
-            if runner.showsMacIcons { visible += ["config.mac_icons_title", "runner.fex.mac_icons_desc"] }
-            if runner.showsNativeTroubleshooting { visible.append("config.native_troubleshooting_title") }
-            if runner.showsMacSystemFont { visible += ["config.mac_font_title", "config.mac_font_desc"] }
-            if runner.showsMacProgress { visible += ["config.mac_progress_title", "runner.fex.mac_progress_desc"] }
-            if runner.showsMacMenus {
-                visible += ["config.mac_menus_title", "config.mac_menus_desc",
-                            "config.mac_menu_bar_title", "config.mac_menu_bar_desc"]
-            }
-            return visible.isEmpty ? nil : visible
+            return runner.showsMacIcons ? ["config.mac_icons_title", "runner.fex.mac_icons_desc"] : nil
         case .folders, .input: return nil
         }
     }
@@ -719,7 +710,7 @@ struct ConfigurationTab: View {
     private var macProgressToggle: some View {
         Toggle(isOn: $draft.macProgressPanels) {
             Text(l10n.tr("config.mac_progress_title"))
-            Text(l10n.tr(fex ? "runner.fex.mac_progress_desc" : "config.mac_progress_desc"))
+            Text(l10n.tr("config.mac_progress_desc"))
         }
     }
 
@@ -801,20 +792,9 @@ struct ConfigurationTab: View {
             }
             }
 
-            if category == .appearance && fex && (runner.showsMacIcons || runner.showsNativeTroubleshooting) {
+            if category == .appearance && fex && runner.showsMacIcons {
                 Card(title: l10n.tr("config.appearance_card"), symbol: "paintbrush") {
-                    if runner.showsMacIcons { macIconStyleToggle }
-                    if runner.showsNativeTroubleshooting {
-                        if runner.showsMacIcons { Divider() }
-                        DisclosureGroup(l10n.tr("config.native_troubleshooting_title")) {
-                            VStack(alignment: .leading, spacing: 10) {
-                                if runner.showsMacSystemFont { macSystemFontToggle }
-                                if runner.showsMacProgress { macProgressToggle }
-                                if runner.showsMacMenus { macMenuToggles }
-                            }
-                            .padding(.top, 6)
-                        }
-                    }
+                    macIconStyleToggle
                 }
             }
 

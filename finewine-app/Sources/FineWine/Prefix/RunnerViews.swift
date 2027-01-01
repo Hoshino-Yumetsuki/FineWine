@@ -24,10 +24,6 @@ enum RunnerSettings: Equatable, Sendable {
     /// Either presentation feature in runner.py verifies the WSD and plan that carry icon style.
     /// The older display and fullscreen contracts alone do not verify that plan.
     var showsMacIcons: Bool { showsMetalFX || showsShaderOverlay }
-    var showsMacMenus: Bool { showsWineSettings || displayFeatures?.contains(.nativeMenus) == true }
-    var showsMacProgress: Bool { showsWineSettings || displayFeatures?.contains(.nativeProgress) == true }
-    var showsMacSystemFont: Bool { showsWineSettings || displayFeatures?.contains(.nativeFont) == true }
-    var showsNativeTroubleshooting: Bool { showsMacMenus || showsMacProgress || showsMacSystemFont }
 
     /// The FEX payload supplies DXMT, not a choice of Wine's vkd3d backends.
     var fexD3D12StatusKey: String? {

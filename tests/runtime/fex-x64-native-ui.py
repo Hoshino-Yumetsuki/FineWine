@@ -67,7 +67,7 @@ def require_sfns():
 
 def check_fonts(smoke, exe):
     results = {}
-    for key, suffix in [('A', ''), ('B', '-off')]:
+    for key, suffix in [('A', ''), ('B', '-legacy')]:
         for mode in ('ownfont', 'winefont'):
             tag = mode + suffix
             smoke.start(tag, 'run-file', key, '--file', exe, args=(mode,))
@@ -78,13 +78,13 @@ def check_fonts(smoke, exe):
     own = results['ownfont']
     smoke.require('ownfont', re.fullmatch(rb'face MS Shell Dlg height -?[1-9]\d* selected MS Shell Dlg '
                                           rb'units [1-9]\d*x[1-9]\d*', own), f'invalid ownfont: {own!r}')
-    smoke.require('ownfont-off', results['ownfont-off'] == own,
-                  f'own dialog changed: {own!r} vs {results["ownfont-off"]!r}')
+    smoke.require('ownfont-legacy', results['ownfont-legacy'] == own,
+                  f'own dialog changed: {own!r} vs {results["ownfont-legacy"]!r}')
     smoke.require('winefont', results['winefont'] == b'face System Font',
                   f'cannot verify SFNS.ttf substitution: {results["winefont"]!r}')
-    smoke.require('winefont-off', results['winefont-off'] == b'face MS Shell Dlg',
-                  f'expected original Wine dialog face with macSystemFont=false: {results["winefont-off"]!r}')
-    print(f'[fonts] unchanged: {own.decode()}; Wine dialog: System Font -> MS Shell Dlg', flush=True)
+    smoke.require('winefont-legacy', results['winefont-legacy'] == results['winefont'],
+                  f'legacy opt-out changed a built-in Wine dialog: {results["winefont-legacy"]!r}')
+    print(f'[fonts] unchanged: {own.decode()}; Wine dialog: System Font on both prefixes', flush=True)
 
 
 def initialize_legacy(smoke, home, previous):
@@ -109,13 +109,15 @@ def run(smoke, home, *, fonts=False, previous=None):
         subprocess.run([cc, '-O1', '-municode', '-o', home / (name + '.exe'), HERE / (name + '.c'),
                         *libs, '-luser32'], check=True, env=smoke.env, cwd=home)
 
-    for key, tag, expected in [('A', 'progress', b'panel'), ('B', 'progress-off', b'dialog')]:
+    for key, tag in [('A', 'progress'), ('B', 'progress-legacy')]:
         config = smoke.prefixes[key] / 'finewine.json'
         meta = json.loads(config.read_bytes())
         if key == 'B':
-            meta['settings'] = {'nativeMacUIVersion': 1, 'macProgressPanels': False}
-            if fonts:
-                meta['settings']['macSystemFont'] = False
+            # Existing profiles may still carry Wine-only troubleshooting settings.
+            # Their values must not turn off the FEX host's native UI.
+            meta['settings'] = dict(nativeMacUIVersion=1, macProgressPanels=False, macSystemFont=False,
+                                    macMenus=False, macMenuBar=False, environment=[
+                                        {'name': 'FINEWINE_MAC_DROPDOWNS', 'value': '0'}])
             config.write_text(json.dumps(meta), encoding='utf-8')
         prefix = home / 'Library/Application Support/FineWine-FEX-Darwin' / meta['id'] / 'home/prefix'
         if prefix.exists():
@@ -128,15 +130,15 @@ def run(smoke, home, *, fonts=False, previous=None):
         log = smoke.log(tag, 'stderr').read_bytes()
         smoke.require(tag, (prefix / '.finewine-ready').is_file() and b'wsd: listening on ' in log,
                       'missing first graphical bootstrap')
-        smoke.require(tag, output == [expected], f'expected {expected!r}, got {output!r}')
-        check_progress(log, key == 'A')
+        smoke.require(tag, output == [b'panel'], f'expected a native panel, got {output!r}')
+        check_progress(log, True)
         classic = re.findall(rb'wsd: window [0-9]+ shown by macOS', log)
-        smoke.require(tag, not classic if key == 'A' else len(classic) >= 2,
+        smoke.require(tag, not classic,
                       f'unexpected number of classic windows: {len(classic)}')
         phase = 'upgraded' if upgrading else 'fresh'
-        print(f'[{tag}] {phase} graphical prefix {key}: {expected.decode()}, progress events verified', flush=True)
+        print(f'[{tag}] {phase} graphical prefix {key}: panel and progress events verified', flush=True)
 
-    smoke.start('menubar', 'run-file', 'A', '--file', home / 'native-menus.exe', args=('menubar',))
+    smoke.start('menubar', 'run-file', 'B', '--file', home / 'native-menus.exe', args=('menubar',))
     output = smoke.finish('menubar').splitlines()
     smoke.require('menubar', output == [b'native-menus menubar: ok'], f'unexpected stdout: {output!r}')
     log = smoke.log('menubar', 'stderr').read_bytes()
@@ -152,7 +154,7 @@ def main():
     parser.add_argument('runtime_root', type=Path)
     parser.add_argument('--upgrade-from', type=Path, help='trusted older FEX runner with classic Wine progress')
     parser.add_argument('--fonts', action='store_true',
-                        help='also verify 0137 dialog font isolation and opt-out; requires SFNS.ttf')
+                        help='also verify 0137 font isolation with legacy options; requires SFNS.ttf')
     parser.add_argument('--work', type=Path, help='new directory for logs and JSON results')
     args = parser.parse_args()
     root = args.runtime_root.resolve(strict=True)
@@ -161,7 +163,8 @@ def main():
     previous = args.upgrade_from.resolve(strict=True) if args.upgrade_from else None
     if previous:
         inf = Path('opt/wine-devel/share/wine/wine.inf')
-        if not (previous / 'runner.py').is_file() or int((previous / inf).stat().st_mtime) == int((root / inf).stat().st_mtime):
+        if (not (previous / 'runner.py').is_file() or not (previous / inf).is_file() or
+                int((previous / inf).stat().st_mtime) == int((root / inf).stat().st_mtime)):
             parser.error('--upgrade-from requires a runner with a different wine.inf timestamp')
     if args.fonts:
         require_sfns()

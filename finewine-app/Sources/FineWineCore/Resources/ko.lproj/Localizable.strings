@@ -1547,7 +1547,6 @@
 "runner.fex.tune_compile_desc" = "이 Mac에서 DXMT가 Metal 셰이더를 병렬로 컴파일하도록 허용합니다.";
 "runner.fex.shader_overlay_desc" = "DXMT가 보고하는 셰이더 컴파일 활동을 FEX 창에 표시합니다. 변경 사항은 즉시 적용됩니다.";
 "runner.fex.mac_icons_desc" = "프로그램이 아이콘을 제공하면 Dock에서 모서리가 둥근 사각형 위에 표시합니다.";
-"runner.fex.mac_progress_desc" = "Wine이 설정을 업데이트하거나 파일 작업을 수행할 때 Mac 패널에 진행 상황을 표시합니다.";
 "runner.pill" = "러너";
 "runner.programs_add" = "추가";
 "runner.programs_button" = "가상 머신에서 프로그램 추가…";

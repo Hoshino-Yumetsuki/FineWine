@@ -350,19 +350,6 @@ def session(state, request, scratch, lock):
                  'WINEDLLOVERRIDES': 'winemenubuilder.exe=d;winedbg.exe=d'}
     variables.update(prepare_locale(options.get('locale'), bindings))
     variables.update(prepare_timezone(bindings))
-    # These are Wine guest opt-outs, not WSD settings. Missing fields (older
-    # plans) leave the driver's defaults and Windows fallback untouched.
-    if options.get('macSystemFont') is False:
-        variables['FINEWINE_MAC_FONT'] = '0'
-    if options.get('macProgressPanels') is False:
-        variables['FINEWINE_NATIVE_PROGRESS'] = '0'
-    if options.get('macMenus') is False:
-        variables['FINEWINE_MAC_MENUS'] = '0'
-    else:
-        if options.get('macMenuBar') is False:
-            variables['FINEWINE_MAC_MENU_BAR'] = '0'
-        if options.get('macDropdowns') is False:
-            variables['FINEWINE_MAC_DROPDOWNS'] = '0'
     with ExitStack() as stack:
         helpers = []
         if options['graphics']:

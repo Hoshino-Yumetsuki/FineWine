@@ -191,61 +191,33 @@ final class RunnerPresentationTests: XCTestCase {
         XCTAssertTrue(RunnerSettings.standard.showsMacIcons)
     }
 
-    func testFEXMenuAndProgressTroubleshootingHaveIndependentDisplayContracts() throws {
+    func testFEXNativeFeaturesRequireExactRunnerMetadata() throws {
         let base = ["fex.darwin.v1", "fex.display.v1"]
-        let menus = "fex.native-menus.v1", progress = "fex.native-progress.v1", icons = "fex.metalfx.v1"
-        let appearance = ConfigCategory.appearance
-        for extra in [[], [menus], [progress], [menus, progress], [icons], [icons, menus, progress],
-                      [menus + "0", progress + "0"]] {
-            let mode = try runtime(features: extra + base).runnerSettings
-            let hasMenus = extra.contains(menus), hasProgress = extra.contains(progress)
-            XCTAssertEqual(mode.showsMacMenus, hasMenus)
-            XCTAssertEqual(mode.showsMacProgress, hasProgress)
-            XCTAssertEqual(appearance.matches("", runner: mode), hasMenus || hasProgress || extra.contains(icons))
-            XCTAssertEqual(appearance.matches(tr("config.mac_icons_title"), runner: mode), extra.contains(icons))
-            XCTAssertEqual(appearance.matches(tr("config.native_troubleshooting_title"), runner: mode), hasMenus || hasProgress)
-            for key in ["config.mac_menus_title", "config.mac_menus_desc", "config.mac_menu_bar_title", "config.mac_menu_bar_desc"] {
-                XCTAssertEqual(appearance.matches(tr(key), runner: mode), hasMenus, key)
-            }
-            for key in ["config.mac_progress_title", "runner.fex.mac_progress_desc"] {
-                XCTAssertEqual(appearance.matches(tr(key), runner: mode), hasProgress, key)
-            }
-            XCTAssertFalse(appearance.matches(tr("config.mac_progress_desc"), runner: mode))
-            XCTAssertFalse(appearance.matches(tr("config.mac_file_dialogs_title"), runner: mode))
-        }
-        for missingBase in [[base[0], menus, progress], [base[1], menus, progress]] {
-            let mode = try runtime(features: missingBase).runnerSettings
-            XCTAssertFalse(mode.showsNativeTroubleshooting)
-            XCTAssertFalse(appearance.matches("", runner: mode))
-        }
-        XCTAssertTrue(RunnerSettings.standard.showsMacMenus)
-        XCTAssertTrue(RunnerSettings.standard.showsMacProgress)
-        XCTAssertTrue(appearance.matches(tr("config.mac_progress_desc"), runner: .standard))
-        XCTAssertFalse(appearance.matches(tr("runner.fex.mac_progress_desc"), runner: .standard))
+        let native = ["fex.native-menus.v1", "fex.native-progress.v1", "fex.native-font.v1"]
+        XCTAssertEqual(try runtime(features: base + [native[0]]).runnerSettings, .fexDisplay([.nativeMenus]))
+        XCTAssertEqual(try runtime(features: base + [native[1]]).runnerSettings, .fexDisplay([.nativeProgress]))
+        XCTAssertEqual(try runtime(features: base + [native[2]]).runnerSettings, .fexDisplay([.nativeFont]))
+        XCTAssertEqual(try runtime(features: base + native.map { $0 + "0" }).runnerSettings, .fexDisplay([]))
+        XCTAssertEqual(try runtime(features: base + ["fex.metalfx.v1"]).runnerSettings, .fexDisplay([.metalFX]))
+        XCTAssertEqual(try runtime(features: [base[0]] + native).runnerSettings, .fex)
+        XCTAssertEqual(try runtime(features: [base[1]] + native).runnerSettings, .unconfirmedFEX)
     }
 
-    func testFEXSystemFontRequiresItsOwnDisplayFeature() throws {
-        let base = ["fex.darwin.v1", "fex.display.v1"], font = "fex.native-font.v1"
-        let others = ["fex.native-menus.v1", "fex.native-progress.v1", "fex.metalfx.v1"]
+    func testFEXNativeFeaturesNeverExposeWineTroubleshootingOrSearchResults() throws {
+        let features = ["fex.darwin.v1", "fex.display.v1", "fex.native-menus.v1", "fex.native-progress.v1", "fex.native-font.v1"]
+        let native = try runtime(features: features).runnerSettings
+        XCTAssertEqual(native, .fexDisplay([.nativeMenus, .nativeProgress, .nativeFont]))
         let appearance = ConfigCategory.appearance
-        for features in [base + [font], base + others + [font]] {
-            let mode = try runtime(features: features).runnerSettings
-            XCTAssertTrue(mode.showsMacSystemFont)
-            XCTAssertTrue(mode.showsNativeTroubleshooting)
-            XCTAssertTrue(appearance.matches("", runner: mode))
-            XCTAssertTrue(appearance.matches(tr("config.native_troubleshooting_title"), runner: mode))
-            XCTAssertEqual(mode.showsMacMenus, features.contains("fex.native-menus.v1"))
-            XCTAssertEqual(mode.showsMacProgress, features.contains("fex.native-progress.v1"))
-            for key in ["config.mac_font_title", "config.mac_font_desc"] {
-                XCTAssertTrue(appearance.matches(tr(key), runner: mode), key)
+        XCTAssertFalse(appearance.matches("", runner: native))
+
+        let withIcons = try runtime(features: features + ["fex.shader-overlay.v1"]).runnerSettings
+        XCTAssertTrue(appearance.matches(tr("config.mac_icons_title"), runner: withIcons))
+        XCTAssertTrue(appearance.matches(tr("runner.fex.mac_icons_desc"), runner: withIcons))
+        for setting in ["native_troubleshooting", "mac_appearance", "mac_menus", "mac_menu_bar", "mac_progress", "mac_font"] {
+            for suffix in ["title", "desc"] {
+                let key = "config.\(setting)_\(suffix)"
+                XCTAssertFalse(appearance.matches(tr(key), runner: withIcons), key)
                 XCTAssertTrue(appearance.matches(tr(key), runner: .standard), key)
-            }
-        }
-        for features in [base, base + others, base + [font + "0"], [base[0], font], [base[1], font]] {
-            let mode = try runtime(features: features).runnerSettings
-            XCTAssertFalse(mode.showsMacSystemFont)
-            for key in ["config.mac_font_title", "config.mac_font_desc"] {
-                XCTAssertFalse(appearance.matches(tr(key), runner: mode), key)
             }
         }
     }
@@ -311,9 +283,6 @@ final class RunnerPresentationTests: XCTestCase {
             let status = LanguageManager.shared.tr(available, language: code)
             let fallback = LanguageManager.shared.tr(unreported, language: code)
             let hud = LanguageManager.shared.tr("runner.fex.metal_hud_desc", language: code)
-            let progress = LanguageManager.shared.tr("runner.fex.mac_progress_desc", language: code)
-            XCTAssertNotEqual(progress, "runner.fex.mac_progress_desc", code)
-            XCTAssertFalse(progress.contains("Mono") || progress.contains("Gecko"), code)
             XCTAssertTrue(status.contains("DXMT"), code)
             XCTAssertFalse(status.localizedCaseInsensitiveContains("vkd3d"), code)
             XCTAssertNotEqual(fallback, unreported, code)
