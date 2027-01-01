@@ -6,6 +6,7 @@ import FineWineCore
 /// Details → Storage: where a prefix's space goes, largest first, as a ring with its parts
 /// listed beside it. A folder opens to its own parts; the path at the top goes back.
 struct PrefixStorageView: View {
+    @EnvironmentObject private var model: AppModel
     @ObservedObject private var l10n = LanguageManager.shared
     let prefix: Prefix
     /// The folders opened, from the prefix down; empty for the prefix as a whole.
@@ -13,6 +14,9 @@ struct PrefixStorageView: View {
     /// Reports measured so far, by folder, so going back is instant.
     @State private var reports: [String: StorageReport] = [:]
     @State private var loading = false
+    @State private var failure: DarwinFEXStorage.Failure?
+    @State private var revision = 0
+    @State private var scanID = UUID()
     @State private var angle: Double?
     @State private var hovered: String?
     @State private var freeBytes: Int64?
@@ -65,17 +69,24 @@ struct PrefixStorageView: View {
 
     private func percent(_ bytes: Int64, of total: Int64) -> String {
         guard total > 0 else { return "0%" }
-        return (Double(bytes) / Double(total)).formatted(.percent.precision(.fractionLength(bytes * 1000 < total ? 1 : 0)))
+        return (Double(bytes) / Double(total)).formatted(.percent.precision(.fractionLength(Double(bytes) * 1000 < Double(total) ? 1 : 0)))
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             breadcrumb
+            if prefix.isFEXMetadataPrefix {
+                Text(l10n.tr("runner.fex.storage_scope")).font(.callout).foregroundStyle(.secondary)
+            }
             if let report {
                 ringCard(report)
                 metrics(report)
                 contentsCard(report)
                 if !report.largestFiles.isEmpty { largestCard(report) }
+            } else if let failure {
+                Label(l10n.tr(failure == .busy ? "runner.fex.busy" :
+                              failure == .budgetExceeded ? "runner.fex.storage_limit" : "error.destination_unavailable"),
+                      systemImage: "info.circle").foregroundStyle(.secondary)
             } else {
                 HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
@@ -85,18 +96,15 @@ struct PrefixStorageView: View {
                 .glassCard()
             }
         }
-        .task(id: key) { await load() }
-        .onAppear {
-            freeBytes = (try? prefix.directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-                .volumeAvailableCapacityForImportantUsage
-        }
+        .task(id: Request(folder: key, revision: revision)) { await load() }
     }
 
     // MARK: Parts
 
     private var breadcrumb: some View {
         HStack(spacing: 4) {
-            crumb(prefix.name, symbol: "shippingbox", current: path.isEmpty) { path = [] }
+            crumb(prefix.isFEXMetadataPrefix ? l10n.tr("tools.c_drive_label") : prefix.name,
+                  symbol: prefix.isFEXMetadataPrefix ? "internaldrive" : "shippingbox", current: path.isEmpty) { path = [] }
             ForEach(Array(path.enumerated()), id: \.element.id) { index, entry in
                 Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(.tertiary)
                 crumb(name(entry), symbol: "folder", current: index == path.count - 1) { path = Array(path.prefix(index + 1)) }
@@ -104,8 +112,8 @@ struct PrefixStorageView: View {
             Spacer()
             if loading, report != nil { ProgressView().controlSize(.small) }
             Button {
-                reports[key] = nil
-                Task { await load() }
+                reports.removeAll()
+                revision += 1
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
@@ -267,7 +275,7 @@ struct PrefixStorageView: View {
                     if entry.kind != .file {
                         Button(l10n.tr("storage.open_folder")) { open(entry) }
                     }
-                    Button(l10n.tr("app.show_in_finder")) { NSWorkspace.shared.activateFileViewerSelecting([entry.url]) }
+                    Button(l10n.tr("app.show_in_finder")) { reveal(entry, in: report) }
                 }
                 if entry.id != report.entries.last?.id { Divider() }
             }
@@ -287,7 +295,7 @@ struct PrefixStorageView: View {
                     Spacer(minLength: 8)
                     Text(Self.size(file.bytes)).monospacedDigit().foregroundStyle(.secondary)
                     Button {
-                        NSWorkspace.shared.activateFileViewerSelecting([file.url])
+                        reveal(file, in: report)
                     } label: {
                         Image(systemName: "magnifyingglass")
                     }
@@ -301,9 +309,16 @@ struct PrefixStorageView: View {
     }
 
     private func relativePath(_ url: URL) -> String {
-        let root = prefix.directory.standardizedFileURL.path
         let full = url.standardizedFileURL.path
-        return full.hasPrefix(root) ? String(full.dropFirst(root.count + 1)) : full
+        if prefix.isFEXMetadataPrefix {
+            guard let report else { return "" }
+            let root = report.folder.standardizedFileURL.path
+            guard full == root || full.hasPrefix(root + "/") else { return "" }
+            let relative = (path.map(\.name) + full.dropFirst(root.count).split(separator: "/").map(String.init))
+            return "C:\\" + relative.joined(separator: "\\")
+        }
+        let root = prefix.directory.standardizedFileURL.path
+        return full.hasPrefix(root + "/") ? String(full.dropFirst(root.count + 1)) : full
     }
 
     // MARK: Measuring
@@ -318,22 +333,63 @@ struct PrefixStorageView: View {
         path.append(entry)
     }
 
+    private func reveal(_ entry: StorageEntry, in report: StorageReport) {
+        guard prefix.isFEXMetadataPrefix else {
+            NSWorkspace.shared.activateFileViewerSelecting([entry.url])
+            return
+        }
+        guard let tail = DarwinFEXStorage.relativePath(for: entry, in: report) else { return }
+        let parts = path.map(\.name) + tail
+        Task {
+            let url = await Task.detached(priority: .userInitiated) {
+                DarwinFEXStorage.finderURL(for: prefix, relativePath: parts)
+            }.value
+            guard let current = model.prefix(prefix.id), OpenedFilePresenter.sameTarget(prefix, current),
+                  model.canShowDriveC(current), let url else {
+                model.show(FineWineError(tr("error.destination_unavailable")), title: tr("app.show_in_finder"))
+                return
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
+    }
+
+    private struct Request: Equatable {
+        let folder: String
+        let revision: Int
+    }
+
     private func load() async {
-        let key = key
-        guard reports[key] == nil else { return }
-        let folder = path.last?.url, prefixURL = prefix.directory
-        let flag = CancelFlag()
-        loading = true
-        defer { loading = false }
-        let result = await withTaskCancellationHandler {
-            await Task.detached(priority: .utility) { () -> StorageReport in
-                if let folder { return PrefixStorage.breakdown(of: folder, isCancelled: { flag.isSet }) }
-                return PrefixStorage.overview(of: prefixURL, isCancelled: { flag.isSet })
+        let key = key, id = UUID()
+        scanID = id
+        failure = nil
+        loading = reports[key] == nil
+        guard loading else { return }
+        defer { if scanID == id { loading = false } }
+        let folder = path.last?.url, parts = path.map(\.name), flag = CancelFlag()
+        let outcome = await withTaskCancellationHandler {
+            await Task.detached(priority: .utility) { () -> Result<(StorageReport, Int64?), DarwinFEXStorage.Failure> in
+                if prefix.isFEXMetadataPrefix {
+                    do {
+                        let data = try DarwinFEXStorage.report(for: prefix, relativePath: parts, isCancelled: { flag.isSet })
+                        return .success((data, DarwinFEXStorage.freeBytes(for: prefix)))
+                    } catch let error as DarwinFEXStorage.Failure { return .failure(error) }
+                    catch { return .failure(.unavailable) }
+                }
+                let data = folder.map { PrefixStorage.breakdown(of: $0, isCancelled: { flag.isSet }) }
+                    ?? PrefixStorage.overview(of: prefix.directory, isCancelled: { flag.isSet })
+                return .success((data, PrefixHealth.volumeFreeBytes(prefix.directory)))
             }.value
         } onCancel: {
             flag.set()
         }
-        if !Task.isCancelled { reports[key] = result }
+        guard !Task.isCancelled, scanID == id, self.key == key else { return }
+        switch outcome {
+        case .success(let (result, free)):
+            reports[key] = result
+            freeBytes = free
+        case .failure(let reason):
+            failure = reason
+        }
     }
 }
 
