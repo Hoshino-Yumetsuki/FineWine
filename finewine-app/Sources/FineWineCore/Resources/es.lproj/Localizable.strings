@@ -713,6 +713,7 @@
 "snapshot.card" = "Instantáneas";
 "snapshot.card_footnote" = "Una instantánea es una copia del prefijo entero, incluidos los programas instalados y las partidas guardadas que contiene. Restaurarla deja el prefijo como estaba. Guarda una en otro disco para tener una copia de seguridad si este disco falla.";
 "snapshot.fex_detail" = "La instantánea incluye el disco C:, el registro, los ajustes y las copias de seguridad guardadas antes de editar. No se copian las carpetas compartidas del Mac ni la caché de gráficos.";
+"snapshot.fex_downloads_conflict" = "La carpeta Descargas de Windows de esta instantánea contiene archivos. Deja de compartir la carpeta Descargas del Mac antes de restaurar la instantánea o restáurala como prefijo nuevo.";
 "snapshot.fex_incomplete" = "No se puede restaurar esta instantánea porque es demasiado antigua o está incompleta. Crea una nueva.";
 "snapshot.fex_interrupted" = "Se interrumpió la restauración. Vuelve a conectar el dispositivo original y abre FineWine de nuevo. No inicies este prefijo hasta que termine la restauración.";
 "snapshot.fex_restore_new" = "El nuevo prefijo tiene su propio disco C: y no hereda el permiso para compartir la carpeta Descargas del Mac.";

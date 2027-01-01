@@ -619,6 +619,7 @@
 "snapshot.card" = "快照";
 "snapshot.card_footnote" = "快照是整个前缀的副本，包括其中安装的程序和保存的游戏。恢复会让前缀回到当时的状态。在另一个驱动器上保留一份，即可在此驱动器损坏时作为备份。";
 "snapshot.fex_detail" = "快照包含 C: 盘、注册表、设置和编辑前的备份，不复制 Mac 共享文件夹或图形缓存。";
+"snapshot.fex_downloads_conflict" = "快照中的 Windows“下载”文件夹里有文件。请先关闭 Mac 上“下载”文件夹的共享再恢复，或恢复为新容器。";
 "snapshot.fex_incomplete" = "此快照过旧或不完整，无法恢复。请重新创建快照。";
 "snapshot.fex_interrupted" = "恢复已中断。请重新连接原设备并重新打开 FineWine。恢复完成前，请勿启动此容器。";
 "snapshot.fex_restore_new" = "新容器使用独立的 C: 盘，不会继承 Mac 上“下载”文件夹的共享授权。";

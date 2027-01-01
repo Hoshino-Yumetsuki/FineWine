@@ -619,6 +619,7 @@
 "snapshot.card" = "快照";
 "snapshot.card_footnote" = "快照是整個前綴的副本，包括其中安裝的程式和儲存的遊戲。回復會讓前綴回到當時的狀態。在另一個磁碟上保留一份，即可在此磁碟損壞時作為備份。";
 "snapshot.fex_detail" = "快照包含 C: 磁碟機、登錄檔、設定和編輯前的備份，不會複製 Mac 共享資料夾或圖形快取。";
+"snapshot.fex_downloads_conflict" = "快照中的 Windows「下載」資料夾內有檔案。請先關閉 Mac 上「下載」資料夾的共享再回復，或回復為新容器。";
 "snapshot.fex_incomplete" = "此快照過舊或不完整，無法回復。請重新建立快照。";
 "snapshot.fex_interrupted" = "回復已中斷。請重新連接原本的裝置並重新開啟 FineWine。回復完成前，請勿啟動此容器。";
 "snapshot.fex_restore_new" = "新容器使用獨立的 C: 磁碟機，不會沿用 Mac 上「下載」資料夾的共享權限。";
