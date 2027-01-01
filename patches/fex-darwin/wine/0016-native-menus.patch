@@ -155,12 +155,13 @@ diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
      TRACE( "wsd pid %u display %ux%u @%u Hz scale %u/1000\n", hello.server_pid, hello.display_width_px,
             hello.display_height_px, hello.max_refresh_hz, hello.backing_scale_x1000 );
      __wine_set_user_driver( &obeliskdrv_funcs, WINE_GDI_DRIVER_VERSION );
-@@ -1935,5 +1960,8 @@
+@@ -1935,6 +1960,9 @@
      }
 
      while (wsd_read( &hdr, payload )) handle_event( &hdr, payload );
 +    pthread_mutex_lock( &win_lock );
 +    if (active_popup) active_popup->status = NATIVE_MENU_CANCELLED;
 +    pthread_mutex_unlock( &win_lock );
+     RtlSecureZeroMemory( payload, sizeof(payload) ); /* connection lost mid-record */
      return STATUS_UNSUCCESSFUL;
  }

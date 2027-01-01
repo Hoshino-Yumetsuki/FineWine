@@ -17,7 +17,8 @@
 #define FW_WSD_ALPHA_SHIFT   16
 #define FW_WSD_ALPHA_MASK    (0xffu << FW_WSD_ALPHA_SHIFT)
 
-enum { FW_WSD_EXPORT = 0x46570001, FW_WSD_CHILD, FW_WSD_OWNER };
+/* PASTE_IMPORTED echoes only the successfully imported key's uint64_t time_ns. */
+enum { FW_WSD_EXPORT = 0x46570001, FW_WSD_CHILD, FW_WSD_OWNER, FW_WSD_PASTE_IMPORTED };
 enum { FW_CHILD_PRESENT = 1, FW_CHILD_LAYOUT, FW_CHILD_DETACH };
 
 struct fw_surface {

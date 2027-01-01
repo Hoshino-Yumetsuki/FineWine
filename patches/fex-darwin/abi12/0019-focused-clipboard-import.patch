@@ -1,0 +1,224 @@
+win32u, server: commit a focused text import without emptying on refusal
+
+The previous owner can run application code during WM_DESTROYCLIPBOARD.
+Keep the regular Win32 clipboard calls unchanged. The display driver's
+text-only operation needs a fresh open, the same foreground HWND and an
+unchanged clipboard at commit time. Allocate before dropping old formats.
+The request has no text in its generated trace.
+
+Generated-by: LLM
+
+diff --git a/tools/make_requests b/tools/make_requests
+--- a/tools/make_requests
++++ b/tools/make_requests
+@@ -328,7 +328,7 @@
+     }
+     close SERVER_PROT;
+     # File completion hints require protocol 1012.
+-    return $protocol < 1011 ? 1011 : $protocol;
++    return $protocol < 1012 ? 1012 : $protocol;
+ }
+
+ ### Retrieve the list of status and errors used in the server
+diff --git a/server/protocol.def b/server/protocol.def
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -3421,6 +3421,7 @@
+ /* Open the clipboard */
+ @REQ(open_clipboard)
+     user_handle_t  window;         /* clipboard window */
++    int            exclusive;      /* display import: no same-window reopen */
+ @REPLY
+     user_handle_t  owner;          /* current clipboard owner */
+ @END
+@@ -4494,3 +4495,10 @@
+ @REPLY
+     unsigned int epoch;          /* exclude queued events from prior registrations */
+ @END
++
++/* Commit a display-driver paste. The variable data is private UTF-16 text;
++ * do not generate a byte dump for this request. */
++@REQ(import_clipboard_text)
++    user_handle_t window;         /* must still be active and hold the clipboard */
++    unsigned int  lcid;
++@END
+diff --git a/server/user.h b/server/user.h
+--- a/server/user.h
++++ b/server/user.h
+@@ -124,6 +124,7 @@
+ extern void set_clip_rectangle( struct desktop *desktop, const struct rectangle *rect,
+                                 unsigned int flags, int reset );
+ extern void update_cursor_pos( struct desktop *desktop );
++extern int is_foreground_window( user_handle_t window );
+ extern void post_message( user_handle_t win, unsigned int message,
+                           lparam_t wparam, lparam_t lparam );
+ extern void send_notify_message( user_handle_t win, unsigned int message,
+diff --git a/server/queue.c b/server/queue.c
+--- a/server/queue.c
++++ b/server/queue.c
+@@ -3711,6 +3711,20 @@
+ }
+
+
++/* Same active HWND as NtUserGetForegroundWindow, checked within a server request. */
++int is_foreground_window( user_handle_t window )
++{
++    struct desktop *desktop = get_thread_desktop( current, 0 );
++    struct thread_input *input;
++    int matches;
++
++    if (!desktop) return 0;
++    input = desktop->foreground_input;
++    matches = window && input && input->shared && input->shared->active == window;
++    release_object( desktop );
++    return matches;
++}
++
+ /* get the thread input of the given thread */
+ DECL_HANDLER(get_thread_input)
+ {
+diff --git a/server/clipboard.c b/server/clipboard.c
+--- a/server/clipboard.c
++++ b/server/clipboard.c
+@@ -348,7 +348,7 @@
+     if (!clipboard) return;
+     if (req->window && !(win = get_valid_window_handle( req->window ))) return;
+
+-    if (clipboard->open_thread && clipboard->open_win != win)
++    if (clipboard->open_thread && (req->exclusive || clipboard->open_win != win))
+     {
+         set_error( STATUS_INVALID_LOCK_SEQUENCE );
+         return;
+@@ -521,6 +521,46 @@
+ }
+
+
++/* Validate and allocate first. No fallible operations between releasing the
++ * previous formats and publishing the new text. Close handles notification. */
++DECL_HANDLER(import_clipboard_text)
++{
++    struct clipboard *clipboard = get_process_clipboard();
++    data_size_t size = get_req_data_size();
++    const WCHAR *text = get_req_data();
++    struct clip_format *format;
++
++    if (!clipboard) return;
++    if (clipboard->open_thread != current || clipboard->open_win != req->window ||
++        clipboard->seqno != clipboard->open_seqno || clipboard->rendering || !is_foreground_window( req->window ))
++    {
++        set_error( STATUS_INVALID_LOCK_SEQUENCE );
++        return;
++    }
++    if (size < 2 * sizeof(WCHAR) || size > 4096 || size % sizeof(WCHAR) || text[size / sizeof(WCHAR) - 1])
++    {
++        set_error( STATUS_INVALID_PARAMETER );
++        return;
++    }
++    if (!(format = mem_alloc( sizeof(*format) ))) return;
++    if (!(format->data = memdup( text, size )))
++    {
++        free( format );
++        return;
++    }
++    format->id = CF_UNICODETEXT;
++    format->from = 0;
++    format->size = size;
++    free_clipboard_formats( clipboard );
++    clipboard->owner = clipboard->open_win;
++    format->seqno = ++clipboard->seqno;
++    list_add_tail( &clipboard->formats, &format->entry );
++    clipboard->format_count = 1;
++    clipboard->format_map = 1u << CF_UNICODETEXT;
++    clipboard->lcid = req->lcid;
++    clipboard->seqno++;
++}
++
+ /* empty the clipboard and grab ownership */
+ DECL_HANDLER(empty_clipboard)
+ {
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -524,6 +524,7 @@
+ };
+
+ W32KAPI void __wine_set_user_driver( const struct user_driver_funcs *funcs, UINT version );
++W32KAPI BOOL __wine_import_clipboard_text( HWND hwnd, const WCHAR *text, UINT size );
+
+ /* FineWine: for drivers that show a window's menu bar themselves (NATIVE_MENU_BAR_*) */
+ W32KAPI struct native_menu *__wine_native_menu_bar( HWND hwnd );
+diff --git a/dlls/win32u/clipboard.c b/dlls/win32u/clipboard.c
+--- a/dlls/win32u/clipboard.c
++++ b/dlls/win32u/clipboard.c
+@@ -171,7 +171,7 @@
+ /**************************************************************************
+  *           NtUserOpenClipboard    (win32u.@)
+  */
+-BOOL WINAPI NtUserOpenClipboard( HWND hwnd, ULONG unk )
++static BOOL open_clipboard( HWND hwnd, BOOL exclusive )
+ {
+     struct list free_list = LIST_INIT( free_list );
+     BOOL ret;
+@@ -186,6 +186,7 @@
+     SERVER_START_REQ( open_clipboard )
+     {
+         req->window = wine_server_user_handle( hwnd );
++        req->exclusive = exclusive;
+         ret = !wine_server_call_err( req );
+         owner = wine_server_ptr_handle( reply->owner );
+     }
+@@ -198,6 +199,11 @@
+     return ret;
+ }
+
++BOOL WINAPI NtUserOpenClipboard( HWND hwnd, ULONG unk )
++{
++    return open_clipboard( hwnd, FALSE );
++}
++
+ /**************************************************************************
+  *           NtUserCloseClipboard    (win32u.@)
+  */
+@@ -221,6 +227,42 @@
+     if (viewer) NtUserMessageCall( viewer, WM_DRAWCLIPBOARD, (WPARAM)owner, 0,
+                                    0, NtUserSendNotifyMessage, FALSE );
+     return ret;
++}
++
++/* Driver-only import. The old owner may change foreground during the message.
++ * Do not hold the client mutex across that callback or expose an empty interval. */
++BOOL __wine_import_clipboard_text( HWND hwnd, const WCHAR *text, UINT size )
++{
++    struct list free_list = LIST_INIT( free_list );
++    BOOL ret = FALSE;
++    HWND owner;
++    LCID lcid;
++
++    if (!text || size < 2 * sizeof(WCHAR) || size > 4096 || size % sizeof(WCHAR) || text[size / sizeof(WCHAR) - 1] ||
++        !hwnd || hwnd != NtUserGetForegroundWindow() || !is_current_process_window( hwnd ) ||
++        NtQueryDefaultLocale( TRUE, &lcid ) || !open_clipboard( hwnd, TRUE )) return FALSE;
++    if ((owner = NtUserGetClipboardOwner()))
++        send_message_timeout( owner, WM_DESTROYCLIPBOARD, 0, 0, SMTO_ABORTIFHUNG, 5000, FALSE );
++    if (hwnd == NtUserGetForegroundWindow())
++    {
++        pthread_mutex_lock( &clipboard_mutex );
++        SERVER_START_REQ( import_clipboard_text )
++        {
++            req->window = wine_server_user_handle( hwnd );
++            req->lcid = lcid;
++            wine_server_add_data( req, text, size );
++            ret = !wine_server_call_err( req );
++        }
++        SERVER_END_REQ;
++        if (ret)
++        {
++            list_move_tail( &free_list, &formats_to_free );
++            list_move_tail( &free_list, &cached_formats );
++        }
++        pthread_mutex_unlock( &clipboard_mutex );
++        free_cached_formats( &free_list );
++    }
++    return NtUserCloseClipboard() && ret;
+ }
+
+ /**************************************************************************
