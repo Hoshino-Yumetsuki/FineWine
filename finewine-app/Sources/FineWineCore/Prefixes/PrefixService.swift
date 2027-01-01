@@ -212,13 +212,46 @@ public struct PrefixService {
         return (profile, updated)
     }
 
+    /// Check the saved identity, not just the caller's (possibly stale or already edited)
+    /// copy. The target is saved independently; an Apply must never set it back.
+    private func storedSettingsPolicy(for prefix: Prefix) throws -> PrefixRuntimePolicy {
+        guard let stored = prefixes.load(directory: prefix.directory), stored.id == prefix.id else {
+            throw FineWineError(tr("error.destination_unavailable"))
+        }
+        let policy = PrefixRuntimePolicy(stored.metadata)
+        guard policy == PrefixRuntimePolicy(prefix.metadata) else { throw PrefixRuntimePolicy.incompatible }
+        return policy
+    }
+
+    public func validateSettingsSelection(_ runtimeID: String?, for prefix: Prefix, in available: [WineRuntime]) throws {
+        let policy = try storedSettingsPolicy(for: prefix)
+        guard policy.allows(runtimeID, in: available) else { throw PrefixRuntimePolicy.incompatible }
+    }
+
+    /// A managed runner can have the reserved ID without speaking the Darwin FEX contract.
+    /// Resolve it again off the main thread, then re-read the prefix after the hello.
+    private func validateSettingsRuntime(_ prefix: Prefix) throws {
+        let policy = try storedSettingsPolicy(for: prefix)
+        guard policy.isFEX else { return }
+        let runtime = try runtime(for: prefix)
+        guard runtime.runnerHello?.isDarwinFEX == true else { throw PrefixRuntimePolicy.incompatible }
+        try validateSettingsSelection(runtime.id, for: prefix, in: [runtime])
+    }
+
+    /// Both the draft and the final applied-settings receipt go through this check.
+    public func saveSettings(_ prefix: Prefix) throws {
+        try validateSettingsRuntime(prefix)
+        try prefixes.save(prefix)
+    }
+
     /// Writes the prefix's settings into its registry and records them as applied.
     /// `appearance` is the Mac's current look, used when the prefix has macOS styling on.
     @discardableResult
     public func applySettings(to prefix: Prefix, appearance: MacAppearance? = nil) throws -> Prefix {
-        // A runner prefix has no registry: its settings are only stored (and Wine's are kept as
-        // they were last applied, for when it goes back to Wine).
-        if isOnRunner(prefix) { return prefix }
+        try validateSettingsRuntime(prefix)
+        // Never write a local Wine registry for a runner. FEX applies its checked
+        // settings to the separately owned guest tree at launch.
+        if prefix.metadata.runtimeID == RuntimeStore.fexRunnerID || isOnRunner(prefix) { return prefix }
         let problems = prefix.metadata.settings.validationProblems()
         guard problems.isEmpty else { throw FineWineError(problems.joined(separator: "\n")) }
 
@@ -268,7 +301,7 @@ public struct PrefixService {
         updated.metadata.appliedSettings = prefix.metadata.settings
         // Recorded whenever it was used: for the styling, or for the automatic DPI.
         if let appearance { updated.metadata.appliedAppearance = appearance }
-        try prefixes.save(updated)
+        try saveSettings(updated)
         return updated
     }
 

@@ -194,7 +194,8 @@ struct ConfigurationTab: View {
         self.prefix = prefix
         self.search = search
         _draft = State(initialValue: prefix.metadata.settings)
-        _runtimeID = State(initialValue: RunnerPresentation.configurationRuntimeID(prefix.metadata.runtimeID, in: AppModel.shared.runtimes))
+        let choices = AppModel.shared.runtimes.filter(PrefixRuntimePolicy(prefix.metadata).includes)
+        _runtimeID = State(initialValue: RunnerPresentation.configurationRuntimeID(prefix.metadata.runtimeID, in: choices))
         _profileID = State(initialValue: prefix.metadata.profileID)
         _desktopEnabled = State(initialValue: prefix.metadata.settings.virtualDesktop != nil)
         _desktopWidth = State(initialValue: prefix.metadata.settings.virtualDesktop?.width ?? 1920)
@@ -212,13 +213,15 @@ struct ConfigurationTab: View {
     private var hasChanges: Bool {
         edited != prefix.metadata.settings || runtimeID != startingRuntimeID
             || profileID != prefix.metadata.profileID
-            || prefix.metadata.hasUnappliedWineSettings(onRunner: model.isOnRunner(prefix))
+            || prefix.metadata.hasUnappliedWineSettings(onRunner: runtimePolicy.isFEX || model.isOnRunner(prefix))
     }
 
-    private var selectedRuntime: WineRuntime? { model.runtimes.first { $0.id == runtimeID } }
+    private var runtimePolicy: PrefixRuntimePolicy { PrefixRuntimePolicy(prefix.metadata) }
+    private var runtimeChoices: [WineRuntime] { model.runtimes.filter(runtimePolicy.includes) }
+    private var selectedRuntime: WineRuntime? { model.runtimes.first { $0.id == runtimeID && runtimePolicy.includes($0) } }
 
     private var startingRuntimeID: String? {
-        RunnerPresentation.configurationRuntimeID(prefix.metadata.runtimeID, in: model.runtimes)
+        RunnerPresentation.configurationRuntimeID(prefix.metadata.runtimeID, in: runtimeChoices)
     }
 
     /// Whether the chosen runtime is without a FineWine feature: its settings are greyed out,
@@ -232,7 +235,24 @@ struct ConfigurationTab: View {
         return l10n.tr("config.runtime_limited", runtime.name)
     }
 
-    private var runner: RunnerSettings { presentation.settings(for: selectedRuntime, selectedID: runtimeID) }
+    private var runner: RunnerSettings {
+        guard runtimePolicy.allows(runtimeID, in: model.runtimes) else { return .unconfirmedFEX }
+        return presentation.settings(for: selectedRuntime, selectedID: runtimeID)
+    }
+    private var canApplyRuntime: Bool {
+        runner != .unconfirmedFEX
+    }
+
+    private func targetBinding(for runtime: WineRuntime) -> Binding<String?> {
+        // Only creation may choose the FEX target. Opening settings must not repair a missing
+        // target, or let a completed query for a previous runner write into this prefix.
+        if runtimePolicy.isFEX { return .constant(prefix.metadata.runnerTarget) }
+        return Binding(get: { (model.prefix(prefix.id) ?? prefix).metadata.runnerTarget }, set: { target in
+            guard let current = model.prefix(prefix.id), current.metadata.runtimeID == runtime.id else { return }
+            model.setRunnerTarget(target, for: current)
+        })
+    }
+
     private var fex: Bool { runner.usesFEX }
     private var categories: [ConfigCategory] {
         let mode = runner
@@ -271,6 +291,9 @@ struct ConfigurationTab: View {
             }
         }
         .task(id: runtimeID) { await presentation.observe(runtimeID, in: model) }
+        .onChange(of: prefix.metadata.runtimeID) { old, new in
+            if old == RuntimeStore.fexRunnerID || new == RuntimeStore.fexRunnerID { runtimeID = startingRuntimeID }
+        }
         // A new hello can change which settings match an existing search.
         .onChange(of: categories, initial: true) {
             if !categories.contains(category), let first = categories.first { category = first }
@@ -323,7 +346,7 @@ struct ConfigurationTab: View {
                     }
                     .fwProminentButton()
                     .keyboardShortcut("s", modifiers: .command)
-                    .disabled(!problems.isEmpty)
+                    .disabled(!canApplyRuntime || !problems.isEmpty)
                     .help(problems.first ?? l10n.tr("config.changes_pending"))
                 }
                 .controlSize(.large)
@@ -445,18 +468,23 @@ struct ConfigurationTab: View {
                 Divider()
             }
             Row(label: l10n.tr("config.runtime_label")) {
-                Picker(l10n.tr("config.runtime_label"), selection: $runtimeID) {
-                    if selectedRuntime == nil { Text(runtimeID ?? l10n.tr("app.none")).tag(runtimeID) }
-                    ForEach(model.runtimes) { Text($0.name).tag(Optional($0.id)) }
+                if runtimePolicy.isFEX {
+                    if let runtime = selectedRuntime, fex { Text(runtime.name) }
+                    else { Text(prefix.metadata.runtimeID ?? l10n.tr("detail.no_runtime")).foregroundStyle(.secondary) }
+                } else {
+                    Picker(l10n.tr("config.runtime_label"), selection: $runtimeID) {
+                        if selectedRuntime == nil, runtimeID != RuntimeStore.fexRunnerID {
+                            Text(runtimeID ?? l10n.tr("app.none")).tag(runtimeID)
+                        }
+                        ForEach(runtimeChoices) { Text($0.name).tag(Optional($0.id)) }
+                    }
+                    .labelsHidden().fixedSize()
                 }
-                .labelsHidden().fixedSize()
             }
             // The runner target is stored immediately, independently of the draft.
-            if let runtime = selectedRuntime, runtime.isRunner, runtimeID == startingRuntimeID {
+            if let runtime = selectedRuntime, runtime.isRunner, runtimeID == startingRuntimeID, canApplyRuntime {
                 Divider()
-                RunnerTargetPicker(runtime: runtime, fex: fex, selection: Binding(
-                    get: { (model.prefix(prefix.id) ?? prefix).metadata.runnerTarget },
-                    set: { model.setRunnerTarget($0, for: model.prefix(prefix.id) ?? prefix) }))
+                RunnerTargetPicker(runtime: runtime, fex: fex, selection: targetBinding(for: runtime))
                 Divider()
                 let addPrograms = fex ? l10n.tr("runner.fex.programs_button") : l10n.tr("runner.programs_button")
                 Row(label: addPrograms) {
@@ -1266,7 +1294,7 @@ struct ConfigurationTab: View {
                 }
             }
             .fwProminentButton()
-            .disabled(!hasChanges || !problems.isEmpty)
+            .disabled(!hasChanges || !canApplyRuntime || !problems.isEmpty)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .glassCard(padding: 14, tint: problems.isEmpty && hasChanges ? Look.wine : nil)

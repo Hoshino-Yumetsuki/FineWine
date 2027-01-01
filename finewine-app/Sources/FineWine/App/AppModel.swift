@@ -562,6 +562,10 @@ final class AppModel: ObservableObject {
     /// `profileID` is the profile the prefix uses after this (`PrefixMetadata.profileID`).
     func apply(_ settings: PrefixSettings, runtimeID: String?, profileID: String?, to prefix: Prefix,
                explicitFEXFolders: Bool = false) async {
+        // Reject incompatible drafts (including profile/upgrade callers) before stopping Wine.
+        do { try service.validateSettingsSelection(runtimeID, for: prefix, in: runtimes) }
+        catch { return show(error, title: tr("dialog.err_settings_save")) }
+
         // Wine started ahead of time has the old settings, and maybe the old runtime: it is
         // ended first (with the runtime it runs on), and started again with the new ones.
         // After FineWine was opened again it no longer knows which prefixes it warmed, so a
@@ -581,12 +585,22 @@ final class AppModel: ObservableObject {
             // Applying a profile must not opt into sharing a Mac folder.
             updated.metadata.settings.keepFEXDownloadsInPrefix = !DarwinFEXDownloads.isShared(in: prefix)
         }
-        do { try service.prefixes.save(updated) } catch { return show(error, title: tr("dialog.err_settings_save")) }
-        if explicitFEXFolders && settings.keepFEXDownloadsInPrefix != prefix.metadata.settings.keepFEXDownloadsInPrefix {
-            DarwinFEXDownloads.recordChoice(in: updated)
-        }
-        replace(updated)
         let toApply = updated
+        if runtimeID == RuntimeStore.fexRunnerID {
+            // A cold hello may block. Keep the prefix busy until the checked save completes;
+            // FEX has no local Wine registry to write afterwards.
+            guard let saved = await work(on: prefix.id, tr("splash.applying_settings"), failure: tr("dialog.err_settings_save"), splash: true, {
+                try $0.saveSettings(toApply)
+                return toApply
+            }) else { return }
+            if explicitFEXFolders && settings.keepFEXDownloadsInPrefix != prefix.metadata.settings.keepFEXDownloadsInPrefix {
+                DarwinFEXDownloads.recordChoice(in: saved)
+            }
+            replace(saved)
+            return
+        }
+        do { try service.saveSettings(toApply) } catch { return show(error, title: tr("dialog.err_settings_save")) }
+        replace(updated)
         let appearance = currentAppearance
         if let applied = await work(on: prefix.id, tr("splash.applying_settings"), failure: tr("dialog.err_settings_apply"), splash: true, {
             try $0.applySettings(to: toApply, appearance: appearance)
