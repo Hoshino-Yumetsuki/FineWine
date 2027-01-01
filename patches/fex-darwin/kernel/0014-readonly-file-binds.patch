@@ -1,0 +1,763 @@
+vfs: expose read-only host files as opt-in guest leaves
+
+Keep directory binds directory-only. Give a guest a regular file at a
+selected path without copying it into a persistent tree. Enumerate each
+leaf once, including when it hides a backing entry of the same name.
+
+Test: lkd/tests/test_fs_vfs.c
+
+Generated-by: LLM
+
+diff --git a/fexdarwin/src/LkdShim.c b/fexdarwin/src/LkdShim.c
+--- a/fexdarwin/src/LkdShim.c
++++ b/fexdarwin/src/LkdShim.c
+@@ -87,12 +87,15 @@
+   lkd_proc_set_layout(t, &l);
+ }
+
+-// vfs (src/lkd/src/include/vfs.h) and fs: composition of the guest file system from host directories.
++// vfs (src/lkd/src/include/vfs.h) and fs: composition of the guest file system from host directories and files.
+ #include "vfs.h"
+ void lkd_fs_set_root_ro(int ro);
+ int fexdarwin_lkd_bind(const char* guest_path, const char* host_dir, int ro) {
+   return lkd_vfs_mount_bind(guest_path, host_dir, ro);
+ }
++int fexdarwin_lkd_bind_file(const char* guest_path, const char* host_file) {
++  return lkd_vfs_mount_file(guest_path, host_file);
++}
+ void fexdarwin_lkd_root_ro(int ro) {
+   lkd_fs_set_root_ro(ro);
+ }
+
+diff --git a/fexdarwin/src/main.cpp b/fexdarwin/src/main.cpp
+--- a/fexdarwin/src/main.cpp
++++ b/fexdarwin/src/main.cpp
+@@ -201,6 +201,7 @@
+ // LKD mode. FEXDARWIN_ROOT is the host directory used as the guest root file system; the ELF path is a guest path.
+ extern "C" int fexdarwin_lkd_install_stdio(lkd_task* t);
+ extern "C" int fexdarwin_lkd_bind(const char* guest_path, const char* host_dir, int ro);
++extern "C" int fexdarwin_lkd_bind_file(const char* guest_path, const char* host_file);
+ extern "C" void fexdarwin_lkd_root_ro(int ro);
+ extern "C" void fexdarwin_lkd_register_cpuid(void);
+
+@@ -248,9 +249,12 @@
+   if (int E = lkd_init_config(&Cfg); E != 0) { fprintf(stderr, "[fexdarwin] lkd_init_config failed %d\n", E); return 70; }
+   if (int E = LkdSetup(); E != 0) { fprintf(stderr, "[fexdarwin] lkd_init failed %d\n", E); return 70; }
+   // FEXDARWIN_ROOT_RO=1 keeps the guest root read-only (a shared reference tree); FEXDARWIN_BIND adds host directories
+-  // at guest paths: "guest=host[:ro]" entries separated by ';'.
++  // at guest paths: "guest=host[:ro]" entries separated by ';'. FEXDARWIN_FILE_BIND mounts read-only files
++  // afterwards, with the entire host path after '=' taken literally.
+   if (const char* RO = getenv("FEXDARWIN_ROOT_RO"); RO && *RO == '1') fexdarwin_lkd_root_ro(1);
+-  if (const char* B = getenv("FEXDARWIN_BIND"); B && *B) {
++  for (bool File : {false, true}) {
++    const char* B = getenv(File ? "FEXDARWIN_FILE_BIND" : "FEXDARWIN_BIND");
++    if (!B) continue;
+     std::string All = B;
+     size_t Pos = 0;
+     while (Pos <= All.size()) {
+@@ -258,8 +262,20 @@
+       if (End == std::string::npos) End = All.size();
+       std::string Item = All.substr(Pos, End - Pos);
+       Pos = End + 1;
+-      if (Item.empty()) continue;
++      if (!File && Item.empty()) continue;
+       const size_t Eq = Item.find('=');
++      if (File) {
++        if (Eq == std::string::npos || Eq == 0 || Eq + 1 == Item.size()) {
++          fprintf(stderr, "[fexdarwin] bad FEXDARWIN_FILE_BIND entry\n");
++          return 2;
++        }
++        Item[Eq] = '\0';
++        if (int E = fexdarwin_lkd_bind_file(Item.c_str(), Item.c_str() + Eq + 1); E != 0) {
++          fprintf(stderr, "[fexdarwin] FEXDARWIN_FILE_BIND failed %d\n", E);
++          return 2;
++        }
++        continue;
++      }
+       if (Eq == std::string::npos) { fprintf(stderr, "[fexdarwin] bad FEXDARWIN_BIND entry %s\n", Item.c_str()); return 2; }
+       std::string Guest = Item.substr(0, Eq), Hostp = Item.substr(Eq + 1);
+       int Ro = 0;
+
+diff --git a/lkd/src/include/vfs.h b/lkd/src/include/vfs.h
+--- a/lkd/src/include/vfs.h
++++ b/lkd/src/include/vfs.h
+@@ -2,7 +2,7 @@
+  * Core provides weak placeholders (src/core/stubs_fs.c) returning -ENOSYS.
+  *
+  * The guest sees a root file system that is a host directory (the guest root, lkd_config.guest_root)
+- * with extra host directories bound at guest paths, and virtual mounts (/proc, /dev, /sys) served by
++ * with host directory binds, read-only file binds, and virtual mounts (/proc, /dev, /sys) served by
+  * other modules through struct lkd_vmount_ops. Resolution is done by LKD itself (component by
+  * component, so ".." after a symlink, ELOOP at 40 links and chroot escape rules follow Linux), never by
+  * handing a guest path to the host.
+@@ -14,8 +14,8 @@
+  * followed is opened by open(rel); stat that follows one does open(rel, O_PATH) then fstat. An inner magic
+  * link is followed only when its text is an absolute path, else -ENOTDIR. open is called for non-directory
+  * nodes and final magic links; a virtual directory is opened by the vfs itself (LKD_FD_DIR without host fd,
+- * getdents through readdir). Mounts are never removed; a host mount at the same point replaces the old
+- * one, a second virtual mount at the same point is -EBUSY.
++ * getdents through readdir). Mounts are never removed. Host mounts replace mounts of the same shape
++ * at the same point. A second virtual mount at the same point is -EBUSY.
+  */
+ #ifndef LKD_VFS_H
+ #define LKD_VFS_H
+@@ -50,6 +50,8 @@
+ int lkd_vfs_set_root(const char *host_dir);
+ /* Bind a host directory at a guest path ("/tmp" -> host tmp, "/dev/shm"). ro != 0 for read-only. */
+ int lkd_vfs_mount_bind(const char *guest_path, const char *host_dir, int ro);
++/* Bind a regular host file (not a symlink) read-only at a non-root leaf. No mounts below it. */
++int lkd_vfs_mount_file(const char *guest_path, const char *host_file);
+
+ /* Attributes of a node of a virtual mount. */
+ struct lkd_vattr {
+
+diff --git a/lkd/src/core/stubs_fs.c b/lkd/src/core/stubs_fs.c
+--- a/lkd/src/core/stubs_fs.c
++++ b/lkd/src/core/stubs_fs.c
+@@ -225,6 +225,7 @@
+ { (void)t; (void)dirfd; (void)p; (void)fl; (void)out; (void)cap; return -LX_ENOSYS; }
+ LKD_WEAK int lkd_vfs_set_root(const char *host_dir) { (void)host_dir; return -LX_ENOSYS; }
+ LKD_WEAK int lkd_vfs_mount_bind(const char *g, const char *h, int ro) { (void)g; (void)h; (void)ro; return -LX_ENOSYS; }
++LKD_WEAK int lkd_vfs_mount_file(const char *g, const char *h) { (void)g; (void)h; return -LX_ENOSYS; }
+ LKD_WEAK int lkd_vfs_mount_virtual(const char *g, const lkd_vmount_ops *ops, void *priv)
+ { (void)g; (void)ops; (void)priv; return -LX_ENOSYS; }
+ LKD_WEAK char *lkd_vfs_render_mounts(lkd_task *t, int mountinfo, size_t *len_out)
+
+diff --git a/lkd/src/fs/fs_priv.h b/lkd/src/fs/fs_priv.h
+--- a/lkd/src/fs/fs_priv.h
++++ b/lkd/src/fs/fs_priv.h
+@@ -27,8 +27,11 @@
+     char *gpath;                 /* canonical guest mount point, "/" for the root */
+     size_t glen;
+     int kind;
+-    char *host;                  /* FS_MNT_HOST: canonical host directory (realpath) */
++    char *host;                  /* FS_MNT_HOST: canonical host path (realpath) */
+     int ro;
++    int file;                    /* read-only regular-file leaf, not a directory tree */
++    ino_t file_ino;
++    struct timespec file_ctime;
+     const lkd_vmount_ops *ops;   /* FS_MNT_VIRT */
+     void *priv;
+     int id;                      /* mount id for mountinfo and statx */
+@@ -40,6 +43,8 @@
+ int fs_mount_count(void);
+ const struct fs_mount *fs_mount_at(int i);
+ const struct fs_mount *fs_mount_find(const char *gpath);       /* longest prefix, NULL if none */
++int fs_mount_matches(const struct fs_mount *m, const char *gpath, size_t len); /* first len bytes */
++int fs_mount_check_file(const struct fs_mount *m, const struct stat *st); /* -ESTALE if the bound file changed */
+ int fs_is_mount_point(const char *gpath);                        /* exact mount point */
+ int fs_is_mount_ancestor(const char *gpath);                     /* a mount lies strictly below */
+
+
+diff --git a/lkd/src/fs/vfs.c b/lkd/src/fs/vfs.c
+--- a/lkd/src/fs/vfs.c
++++ b/lkd/src/fs/vfs.c
+@@ -14,6 +14,7 @@
+  */
+ #include <fcntl.h>
+ #include <limits.h>
++#include <strings.h>
+ #include <sys/mount.h>
+ #include <sys/param.h>
+ #include <unistd.h>
+@@ -31,9 +32,10 @@
+
+ /* Canonical form of an absolute guest path given by the runtime: one '/' between components, no
+  * trailing '/'. "." and ".." are refused (mount points are given canonically). */
+-static int canon_mountpoint(const char *in, char *out, size_t cap)
++static int canon_mountpoint(const char *in, char *out, size_t cap, int file)
+ {
+     if (!in || in[0] != '/') return -LX_EINVAL;
++    if (file && in[strlen(in) - 1] == '/') return -LX_EINVAL; /* includes "/" */
+     size_t n = 0;
+     out[n++] = '/';
+     const char *p = in;
+@@ -43,6 +45,7 @@
+         const char *s = p;
+         while (*p && *p != '/') p++;
+         size_t l = (size_t)(p - s);
++        if (file && l > LX_NAME_MAX) return -LX_ENAMETOOLONG;
+         if ((l == 1 && s[0] == '.') || (l == 2 && s[0] == '.' && s[1] == '.')) return -LX_EINVAL;
+         if (n > 1) out[n++] = '/';
+         if (n + l + 1 > cap) return -LX_ENAMETOOLONG;
+@@ -59,6 +62,47 @@
+     return strncmp(path, mp, len) == 0 && (path[len] == 0 || path[len] == '/');
+ }
+
++static void host_of(const struct fs_mount *m, const char *gpath, char *out, size_t cap)
++{
++    const char *suffix = m->glen == 1 ? gpath : gpath + m->glen; /* "" or "/..." */
++    if (m->host[0] == '/' && m->host[1] == 0) snprintf(out, cap, "%s", suffix[0] ? suffix : "/");
++    else snprintf(out, cap, "%s%s", m->host, suffix);
++}
++
++static void parent_of(char *p)
++{
++    char *s = strrchr(p, '/');
++    if (!s || s == p) { p[0] = '/'; p[1] = 0; }
++    else *s = 0;
++}
++
++/* Keep directory mount points byte-exact. For a differently cased file lookup, consult the
++ * directory which would contain the covered name, not the volume of the source file. No extra
++ * host calls for ordinary lookups. Synthetic directories have no host casefold semantics. */
++int fs_mount_matches(const struct fs_mount *m, const char *gpath, size_t len)
++{
++    if (strncmp(m->gpath, gpath, len) == 0) return 1;
++    if (!m->file || strncasecmp(m->gpath, gpath, len) != 0) return 0;
++    const struct fs_mount *base = NULL;
++    int n = fs_mount_count();
++    for (int i = 0; i < n; i++) {
++        const struct fs_mount *p = &g_mounts[i];
++        if (p->file || p->glen >= m->glen || (base && p->glen <= base->glen)) continue;
++        if (prefix_match(m->gpath, p->gpath, p->glen) || prefix_match(gpath, p->gpath, p->glen)) base = p;
++    }
++    if (!base || base->kind != FS_MNT_HOST || len <= base->glen ||
++        !prefix_match(m->gpath, base->gpath, base->glen) || !prefix_match(gpath, base->gpath, base->glen)) return 0;
++    char host[LX_PATH_MAX];
++    host_of(base, m->gpath, host, sizeof host);
++    parent_of(host);
++    return pathconf(host, _PC_CASE_SENSITIVE) == 0;
++}
++
++static int file_covers(const struct fs_mount *m, const char *path)
++{
++    return m->file && fs_mount_matches(m, path, m->glen) && (path[m->glen] == 0 || path[m->glen] == '/');
++}
++
+ const struct fs_mount *fs_mount_find(const char *gpath)
+ {
+     const struct fs_mount *best = NULL;
+@@ -66,17 +110,16 @@
+     for (int i = 0; i < n; i++) {
+         const struct fs_mount *m = &g_mounts[i];
+         if (!m->gpath) continue;
+-        if (prefix_match(gpath, m->gpath, m->glen) && (!best || m->glen > best->glen)) best = m;
++        if (best && m->glen <= best->glen) continue;
++        if (m->file ? file_covers(m, gpath) : prefix_match(gpath, m->gpath, m->glen)) best = m;
+     }
+     return best;
+ }
+
+ int fs_is_mount_point(const char *gpath)
+ {
+-    int n = fs_mount_count();
+-    for (int i = 0; i < n; i++)
+-        if (g_mounts[i].gpath && strcmp(g_mounts[i].gpath, gpath) == 0) return 1;
+-    return 0;
++    const struct fs_mount *m = fs_mount_find(gpath);
++    return m && !gpath[m->glen];
+ }
+
+ int fs_is_mount_ancestor(const char *gpath)
+@@ -84,9 +127,8 @@
+     size_t len = strlen(gpath);
+     int n = fs_mount_count();
+     for (int i = 0; i < n; i++) {
+-        const char *mp = g_mounts[i].gpath;
+-        if (!mp || strcmp(mp, gpath) == 0) continue;
+-        if (len == 1 ? mp[0] == '/' && mp[1] : (strncmp(mp, gpath, len) == 0 && mp[len] == '/')) return 1;
++        const struct fs_mount *m = &g_mounts[i];
++        if (m->glen > len && (len == 1 || m->gpath[len] == '/') && fs_mount_matches(m, gpath, len)) return 1;
+     }
+     return 0;
+ }
+@@ -96,41 +138,67 @@
+     return (minor & 0xffu) | ((uint64_t)(major & 0xfffu) << 8) | ((uint64_t)(minor & ~0xffu) << 12);
+ }
+
++int fs_mount_check_file(const struct fs_mount *m, const struct stat *st)
++{
++    if (!S_ISREG(st->st_mode) || st->st_ino != m->file_ino || lkd_dev_to_linux(st->st_dev) != m->lx_dev ||
++        st->st_ctimespec.tv_sec != m->file_ctime.tv_sec || st->st_ctimespec.tv_nsec != m->file_ctime.tv_nsec)
++        return -LX_ESTALE;
++    return 0;
++}
++
+ /* Add or replace (same mount point: the newest mount hides the old one, like Linux stacking). */
+-static int mount_add(const char *guest_path, int kind, const char *host_dir, int ro,
++static int mount_add(const char *guest_path, const char *host_path, int ro, int file,
+                      const lkd_vmount_ops *ops, void *priv)
+ {
+     char gp[LX_PATH_MAX];
+-    int rc = canon_mountpoint(guest_path, gp, sizeof gp);
++    int rc = canon_mountpoint(guest_path, gp, sizeof gp, file);
+     if (rc < 0) return rc;
++    int kind = ops ? FS_MNT_VIRT : FS_MNT_HOST;
++    struct fs_mount nm = { .gpath = gp, .glen = strlen(gp), .kind = kind, .ro = ro, .file = file };
+     char real[PATH_MAX];
+     struct stat st;
+     struct statfs sfs;
+     if (kind == FS_MNT_HOST) {
+-        if (!realpath(host_dir, real)) return LKD_HOST_ERR();
+-        if (stat(real, &st) < 0) return LKD_HOST_ERR();
+-        if (!S_ISDIR(st.st_mode)) return -LX_ENOTDIR;
++        if (file) {
++            if (lstat(host_path, &st) < 0) return LKD_HOST_ERR();
++            if (S_ISLNK(st.st_mode)) return -LX_ELOOP;
++            if (!S_ISREG(st.st_mode)) return -LX_EINVAL;
++            nm.file_ino = st.st_ino;
++            nm.file_ctime = st.st_ctimespec;
++            nm.lx_dev = lkd_dev_to_linux(st.st_dev);
++        }
++        if (!realpath(host_path, real)) return LKD_HOST_ERR();
++        if (file) {
++            if (lstat(real, &st) < 0) return LKD_HOST_ERR();
++            rc = fs_mount_check_file(&nm, &st);
++            if (rc < 0) return rc;
++        } else {
++            if (stat(real, &st) < 0) return LKD_HOST_ERR();
++            if (!S_ISDIR(st.st_mode)) return -LX_ENOTDIR;
++            nm.lx_dev = lkd_dev_to_linux(st.st_dev);
++        }
+         if (statfs(real, &sfs) < 0) return LKD_HOST_ERR();
+     }
+     pthread_mutex_lock(&g_mount_add_lock);
+     int n = atomic_load(&g_nmounts), idx = -1;
+-    for (int i = 0; i < n; i++)
+-        if (strcmp(g_mounts[i].gpath, gp) == 0) { idx = i; break; }
+-    if (idx >= 0 && kind == FS_MNT_VIRT && g_mounts[idx].kind == FS_MNT_VIRT) {
+-        pthread_mutex_unlock(&g_mount_add_lock);
+-        return -LX_EBUSY;
++    for (int i = 0; i < n; i++) {
++        const struct fs_mount *old = &g_mounts[i];
++        if (strcmp(old->gpath, gp) == 0) {
++            if (file != old->file || (kind == FS_MNT_VIRT && old->kind == FS_MNT_VIRT)) rc = -LX_EBUSY;
++            idx = i;
++        } else if (file_covers(old, gp) || file_covers(&nm, old->gpath)) {
++            rc = old->glen == nm.glen ? -LX_EBUSY : -LX_ENOTDIR;
++        }
++        if (rc < 0) { pthread_mutex_unlock(&g_mount_add_lock); return rc; }
+     }
+     if (idx < 0 && n >= FS_MAX_MOUNTS) { pthread_mutex_unlock(&g_mount_add_lock); return -LX_ENOMEM; }
+     struct fs_mount *m = idx >= 0 ? &g_mounts[idx] : &g_mounts[n];
+-    struct fs_mount nm = { 0 };
+     nm.gpath = strdup(gp);
+-    nm.glen = strlen(gp);
+-    nm.kind = kind;
+-    nm.ro = ro;
++    if (!nm.gpath) { pthread_mutex_unlock(&g_mount_add_lock); return -LX_ENOMEM; }
+     nm.id = idx >= 0 ? m->id : 21 + n;
+     if (kind == FS_MNT_HOST) {
+         nm.host = strdup(real);
+-        nm.lx_dev = lkd_dev_to_linux(st.st_dev);
++        if (!nm.host) { free(nm.gpath); pthread_mutex_unlock(&g_mount_add_lock); return -LX_ENOMEM; }
+         snprintf(nm.fstype, sizeof nm.fstype, "%s", sfs.f_fstypename);
+     } else {
+         nm.ops = ops;
+@@ -145,7 +213,7 @@
+     return 0;
+ }
+
+-int lkd_vfs_set_root(const char *host_dir) { return mount_add("/", FS_MNT_HOST, host_dir ? host_dir : "/", 0, NULL, NULL); }
++int lkd_vfs_set_root(const char *host_dir) { return mount_add("/", host_dir ? host_dir : "/", 0, 0, NULL, NULL); }
+
+ void lkd_fs_set_root_ro(int ro)
+ {
+@@ -157,13 +225,19 @@
+ int lkd_vfs_mount_bind(const char *guest_path, const char *host_dir, int ro)
+ {
+     if (!host_dir) return -LX_EINVAL;
+-    return mount_add(guest_path, FS_MNT_HOST, host_dir, ro, NULL, NULL);
++    return mount_add(guest_path, host_dir, ro, 0, NULL, NULL);
+ }
+
++int lkd_vfs_mount_file(const char *guest_path, const char *host_file)
++{
++    if (!host_file) return -LX_EINVAL;
++    return mount_add(guest_path, host_file, 1, 1, NULL, NULL);
++}
++
+ int lkd_vfs_mount_virtual(const char *guest_path, const lkd_vmount_ops *ops, void *priv)
+ {
+     if (!ops || !ops->getattr) return -LX_EINVAL;
+-    return mount_add(guest_path, FS_MNT_VIRT, NULL, 0, ops, priv);
++    return mount_add(guest_path, NULL, 0, 0, ops, priv);
+ }
+
+ int lkd_fs_host_to_guest(const char *host_path, char *out, size_t cap)
+@@ -175,8 +249,7 @@
+         const struct fs_mount *m = &g_mounts[i];
+         if (m->kind != FS_MNT_HOST) continue;
+         size_t hl = strlen(m->host);
+-        int match = (hl == 1) ? host_path[0] == '/'
+-                              : (strncmp(host_path, m->host, hl) == 0 && (host_path[hl] == 0 || host_path[hl] == '/'));
++        int match = m->file ? strcmp(host_path, m->host) == 0 : prefix_match(host_path, m->host, hl);
+         if (match && (!best || hl > blen)) { best = m; blen = hl; }
+     }
+     if (!best) return -LX_ENOENT;
+@@ -317,13 +390,6 @@
+ }
+
+ /* ---- Lookup of one canonical guest path -------------------------------------------------------- */
+-
+-static void host_of(const struct fs_mount *m, const char *gpath, char *out, size_t cap)
+-{
+-    const char *suffix = m->glen == 1 ? gpath : gpath + m->glen; /* "" or "/..." */
+-    if (m->host[0] == '/' && m->host[1] == 0) snprintf(out, cap, "%s", suffix[0] ? suffix : "/");
+-    else snprintf(out, cap, "%s%s", m->host, suffix);
+-}
+
+ static const char *rel_of(const struct fs_mount *m, const char *gpath)
+ {
+@@ -350,9 +416,14 @@
+         return 0;
+     }
+     if (m->kind == FS_MNT_HOST) {
++        if (m->file && gl != m->glen) return -LX_ENOTDIR;
+         host_of(m, gpath, r->host, sizeof r->host);
+         if (strlen(r->host) >= PATH_MAX) return -LX_ENAMETOOLONG; /* host PATH_MAX is 1024 */
+-        if (lstat(r->host, &r->st) == 0) { r->exists = 1; return 0; }
++        if (lstat(r->host, &r->st) == 0) {
++            r->exists = 1;
++            return m->file ? fs_mount_check_file(m, &r->st) : 0;
++        }
++        if (m->file) return LKD_HOST_ERR();
+         int e = errno;
+         if (e == ENOENT && fs_is_mount_ancestor(gpath)) { r->exists = 1; r->synthetic = 1; return 0; }
+         if (e == ENOENT) return 0;
+@@ -410,13 +481,6 @@
+ }
+
+ /* ---- Resolution -------------------------------------------------------------------------------- */
+-
+-static void parent_of(char *p)
+-{
+-    char *s = strrchr(p, '/');
+-    if (!s || s == p) { p[0] = '/'; p[1] = 0; }
+-    else *s = 0;
+-}
+
+ static int join(char *dst, size_t cap, const char *a, const char *b)
+ {
+
+diff --git a/lkd/src/fs/dir.c b/lkd/src/fs/dir.c
+--- a/lkd/src/fs/dir.c
++++ b/lkd/src/fs/dir.c
+@@ -2,24 +2,36 @@
+  *
+  * The first getdents after open (or after lseek to 0) takes a snapshot of the directory: host entries
+  * (readdir on a dup of the directory fd), or the virtual mount's readdir preceded by "." and "..", plus
+- * every mount point directly below this directory that the listing lacks. d_off of an entry is the
++ * mount points directly below this directory. File binds replace any covered entry. d_off is the
+  * index of the next one, so lseek(fd, d_off, SEEK_SET) resumes after it (fs/readdir.c, filldir64).
+  * Formats: linux_dirent64 {d_ino, d_off, d_reclen, d_type, d_name} aligned to 8; legacy linux_dirent
+  * {d_ino, d_off, d_reclen, d_name, NUL, ..., d_type in the last byte} aligned to 8 (fs/readdir.c).
+  */
+ #include <dirent.h>
+ #include <fcntl.h>
++#include <strings.h>
+ #include <unistd.h>
+
+ #include "fs_priv.h"
+
+-/* unique: the caller knows the name is not in the snapshot yet (a host readdir lists each name once). The check
+- * is linear, and a host directory can hold tens of thousands of names (Rocket League's CookedPCConsole: 20,746). */
+-static int snap_add(struct fs_file *f, size_t *cap, const char *name, uint64_t ino, uint8_t type, int unique)
++enum snap_mode { SNAP_UNIQUE, SNAP_MISSING, SNAP_MISSING_FOLDED, SNAP_FILE, SNAP_FILE_FOLDED };
++
++/* A host readdir lists each name once. Avoid a linear duplicate check for each host entry. */
++static int snap_add(struct fs_file *f, size_t *cap, const char *name, uint64_t ino, uint8_t type, enum snap_mode mode)
+ {
+-    if (!unique)
+-        for (size_t i = 0; i < f->nents; i++)
+-            if (strcmp(f->ents[i].name, name) == 0) return 0;
++    if (mode != SNAP_UNIQUE) {
++        int folded = mode == SNAP_FILE_FOLDED || mode == SNAP_MISSING_FOLDED;
++        for (size_t i = 0; i < f->nents; i++) {
++            struct fs_dirent *e = &f->ents[i];
++            if (folded ? strcasecmp(e->name, name) : strcmp(e->name, name)) continue;
++            if (mode == SNAP_FILE || mode == SNAP_FILE_FOLDED) {
++                if (folded) memcpy(e->name, name, strlen(name)); /* matching names have equal byte lengths */
++                e->ino = ino;
++                e->type = type;
++            }
++            return 0;
++        }
++    }
+     if (f->nents == *cap) {
+         size_t nc = *cap ? *cap * 2 : 32;
+         struct fs_dirent *ne = realloc(f->ents, nc * sizeof *ne);
+@@ -58,13 +70,13 @@
+         struct dirent *de;
+         errno = 0;
+         while ((de = readdir(dir)) != NULL) {
+-            rc = snap_add(f, &cap, de->d_name, de->d_ino, lkd_dtype_from_host(de->d_type), 1);
++            rc = snap_add(f, &cap, de->d_name, de->d_ino, lkd_dtype_from_host(de->d_type), SNAP_UNIQUE);
+             if (rc < 0) break;
+         }
+         closedir(dir);
+     } else {
+-        rc = snap_add(f, &cap, ".", o->ino ? o->ino : name_hash(gp), LX_DT_DIR, 1);
+-        if (rc == 0) rc = snap_add(f, &cap, "..", name_hash(".."), LX_DT_DIR, 0);
++        rc = snap_add(f, &cap, ".", o->ino ? o->ino : name_hash(gp), LX_DT_DIR, SNAP_UNIQUE);
++        if (rc == 0) rc = snap_add(f, &cap, "..", name_hash(".."), LX_DT_DIR, SNAP_MISSING);
+         const struct fs_mount *m = fs_mount_find(gp);
+         if (rc == 0 && m && m->kind == FS_MNT_VIRT && m->ops->readdir) {
+             const char *rel = m->glen == 1 ? gp : gp + m->glen;
+@@ -79,19 +91,20 @@
+                 if (r == 0) break;
+                 name[255] = 0;
+                 if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+-                rc = snap_add(f, &cap, name, ino ? ino : name_hash(name), ty, 0);
++                rc = snap_add(f, &cap, name, ino ? ino : name_hash(name), ty, SNAP_MISSING);
+             }
+         }
+     }
+     /* Mount points directly below this directory. */
+     size_t gl = strlen(gp);
+     int n = fs_mount_count();
++    int folded = -1;
+     for (int i = 0; rc == 0 && i < n; i++) {
+         const struct fs_mount *m = fs_mount_at(i);
+         const char *mp = m->gpath;
+         const char *rest;
+         if (gl == 1) rest = mp + 1;
+-        else if (strncmp(mp, gp, gl) == 0 && mp[gl] == '/') rest = mp + gl + 1;
++        else if (m->glen > gl && mp[gl] == '/' && fs_mount_matches(m, gp, gl)) rest = mp + gl + 1;
+         else continue;
+         if (!*rest) continue;
+         char comp[256];
+@@ -100,7 +113,12 @@
+         if (cl == 0 || cl >= sizeof comp) continue;
+         memcpy(comp, rest, cl);
+         comp[cl] = 0;
+-        rc = snap_add(f, &cap, comp, name_hash(mp), LX_DT_DIR, 0);
++        if (m->file && folded < 0) folded = o->host_fd >= 0 && fpathconf(o->host_fd, _PC_CASE_SENSITIVE) == 0;
++        if (m->file && !sl) {
++            rc = snap_add(f, &cap, comp, m->file_ino, LX_DT_REG, folded ? SNAP_FILE_FOLDED : SNAP_FILE);
++        } else {
++            rc = snap_add(f, &cap, comp, name_hash(mp), LX_DT_DIR, m->file && folded ? SNAP_MISSING_FOLDED : SNAP_MISSING);
++        }
+     }
+     if (rc == 0) f->snap_valid = 1;
+     return rc;
+
+diff --git a/lkd/src/fs/file.c b/lkd/src/fs/file.c
+--- a/lkd/src/fs/file.c
++++ b/lkd/src/fs/file.c
+@@ -220,7 +220,11 @@
+ {
+     if (o->host_fd >= 0) return fstat(o->host_fd, st) < 0 ? LKD_HOST_ERR() : 0;
+     struct fs_file *f = (o->ops == &fs_path_ops || o->ops == &fs_dir_ops) ? o->priv : NULL;
+-    if (f && f->host_path) return lstat(f->host_path, st) < 0 ? LKD_HOST_ERR() : 0;
++    if (f && f->host_path) {
++        if (lstat(f->host_path, st) < 0) return LKD_HOST_ERR();
++        /* O_PATH has no host descriptor: validate the name on each metadata lookup. */
++        return f->mnt && f->mnt->file ? fs_mount_check_file(f->mnt, st) : 0;
++    }
+     return -LX_EBADF;
+ }
+
+@@ -693,6 +697,7 @@
+     int rc = lkd_open_flags_to_host(fl & ~(uint32_t)(LX_O_CREAT | LX_O_EXCL), &hflags, &untranslated);
+     if (rc < 0) return rc;
+     hflags |= O_NOFOLLOW | O_CLOEXEC;
++    if (r->mnt && r->mnt->file) hflags |= O_NONBLOCK; /* a FIFO substituted after lookup must not block open */
+     if (created) hflags &= ~O_TRUNC;
+     int is_dir = S_ISDIR(r->st.st_mode);
+     int is_fifo = S_ISFIFO(r->st.st_mode);
+@@ -729,6 +734,19 @@
+     if ((fl & LX_O_DIRECT) && !is_dir) fcntl(hfd, F_NOCACHE, 1);
+     struct stat st;
+     if (fstat(hfd, &st) < 0) { int e = (int)LKD_HOST_ERR(); close(hfd); return e; }
++    if (r->mnt && r->mnt->file) {
++        rc = fs_mount_check_file(r->mnt, &st);
++        if (rc < 0) { close(hfd); return rc; }
++        /* F_GETFL exposes the host status flags. Restore the requested blocking mode. */
++        if (!(fl & LX_O_NONBLOCK)) {
++            int flags = fcntl(hfd, F_GETFL);
++            if (flags < 0 || fcntl(hfd, F_SETFL, flags & ~O_NONBLOCK) < 0) {
++                rc = (int)LKD_HOST_ERR();
++                close(hfd);
++                return rc;
++            }
++        }
++    }
+     if (is_dir) {
+         struct fs_file *f = file_new(r->host, r->mnt);
+         if (!f) { close(hfd); return -LX_ENOMEM; }
+
+diff --git a/lkd/tests/test_fs_vfs.c b/lkd/tests/test_fs_vfs.c
+--- a/lkd/tests/test_fs_vfs.c
++++ b/lkd/tests/test_fs_vfs.c
+@@ -2,6 +2,8 @@
+  * Linux behaviors modeled: path_resolution(7), fs/namei.c (MAXSYMLINKS 40, ".." after a symlink is
+  * the parent of the link's target, absolute targets restart at the process root, trailing slash
+  * requires a directory), chroot(2), getcwd(2), openat2(2) RESOLVE_*. */
++#include <strings.h>
++
+ #include "test_fs_util.h"
+
+ static char ROOT[PATH_MAX], BIND[PATH_MAX];
+@@ -249,6 +251,159 @@
+     free(m);
+ }
+
++static void check_file_entry(const char *parent, const char *name, uint64_t source_ino, int folded)
++{
++    /* Drain the directory: the host entry and the mount must not both be returned. */
++    int64_t fd = gopen(parent, LX_O_RDONLY | LX_O_DIRECTORY);
++    LT_CHECK(fd >= 0);
++    char d[128];
++    int matches = 0;
++    int64_t n;
++    while ((n = SC(T, getdents64, fd, P(d), sizeof d)) > 0) {
++        for (int64_t p = 0; p < n;) {
++            uint16_t rl;
++            memcpy(&rl, d + p + 16, sizeof rl);
++            const char *entry = d + p + 19;
++            if ((folded ? strcasecmp(entry, name) : strcmp(entry, name)) == 0) {
++                uint64_t ino;
++                memcpy(&ino, d + p, sizeof ino);
++                LT_EQ(d[p + 18], LX_DT_REG);
++                LT_EQ(ino, source_ino);
++                matches++;
++            }
++            p += rl;
++        }
++    }
++    LT_EQ(n, 0);
++    LT_EQ(matches, 1);
++    SC(T, close, fd);
++}
++
++static void check_file_bind(const char *parent, const char *name, uint64_t source_ino)
++{
++    char path[PATH_MAX], child[PATH_MAX];
++    snprintf(path, sizeof path, "%s/%s", parent, name);
++    snprintf(child, sizeof child, "%s/x", path);
++    struct lx_stat st = { 0 };
++    LT_EQ(gstat(path, &st), 0);
++    LT_EQ(st.st_mode & LX_S_IFMT, LX_S_IFREG);
++    LT_EQ(st.st_size, 6);
++    LT_EQ(st.st_ino, source_ino);
++    int64_t fd = gopen(path, LX_O_RDONLY);
++    LT_CHECK(fd >= 0);
++    char buf[16] = { 0 };
++    LT_EQ(SC(T, read, fd, P(buf), sizeof buf), 6);
++    LT_MEMEQ(buf, "bound\n", 6);
++    SC(T, close, fd);
++    LT_ERRNO(gopen(path, LX_O_WRONLY), LX_EROFS);
++    LT_ERRNO(gopen(path, LX_O_RDWR | LX_O_TRUNC), LX_EROFS);
++    LT_ERRNO(gstat(child, &st), LX_ENOTDIR);
++    check_file_entry(parent, name, source_ino, 0);
++}
++
++LT_TEST(readonly_file_binds)
++{
++    char src[PATH_MAX];
++    snprintf(src, sizeof src, "%s/data.txt", BIND);
++    struct stat st = { 0 };
++    LT_EQ(stat(src, &st), 0);
++    put_file(ROOT, "home/u/shadow", "original\n");
++    LT_EQ(lkd_vfs_mount_file("/home/u/shadow", src), 0);
++    LT_EQ(lkd_vfs_mount_file("/home/u/added", src), 0);
++    LT_EQ(lkd_vfs_mount_file("/synthetic/sub/leaf", src), 0);
++    check_file_bind("/home/u", "shadow", st.st_ino);
++    check_file_bind("/home/u", "added", st.st_ino);
++    check_file_bind("/synthetic/sub", "leaf", st.st_ino);
++
++    int64_t fd = gopen("/home/u/shadow.new", LX_O_CREAT | LX_O_WRONLY);
++    LT_CHECK(fd >= 0);
++    LT_EQ(SC(T, write, fd, P("ok"), 2), 2);
++    SC(T, close, fd);
++}
++
++LT_TEST(invalid_file_binds)
++{
++    char src[PATH_MAX], fifo[PATH_MAX];
++    snprintf(src, sizeof src, "%s/data.txt", BIND);
++    snprintf(fifo, sizeof fifo, "%s/fifo", BIND);
++    LT_EQ(mkfifo(fifo, 0600), 0);
++    /* Directory binds never opt in to file mounts, even when read-only. */
++    LT_ERRNO(lkd_vfs_mount_bind("/rw", src, 0), LX_ENOTDIR);
++    LT_ERRNO(lkd_vfs_mount_bind("/readonly", src, 1), LX_ENOTDIR);
++    int rc = lkd_vfs_mount_file("/dir", BIND);
++    LT_CHECK(rc == -LX_EISDIR || rc == -LX_EINVAL || rc == -LX_ENOTDIR);
++    rc = lkd_vfs_mount_file("/fifo", fifo);
++    LT_CHECK(rc == -LX_EINVAL || rc == -LX_ENOTDIR);
++    rc = lkd_vfs_mount_file("/", src);
++    LT_CHECK(rc == -LX_EINVAL || rc == -LX_ENOTDIR || rc == -LX_EBUSY);
++
++    /* The mount tree cannot have children below a file, in either insertion order. */
++    LT_EQ(lkd_vfs_mount_file("/first", src), 0);
++    rc = lkd_vfs_mount_bind("/first/sub", BIND, 0);
++    LT_CHECK(rc == -LX_ENOTDIR || rc == -LX_EINVAL || rc == -LX_EBUSY);
++    LT_EQ(lkd_vfs_mount_bind("/last/sub", BIND, 0), 0);
++    rc = lkd_vfs_mount_file("/last", src);
++    LT_CHECK(rc == -LX_ENOTDIR || rc == -LX_EINVAL || rc == -LX_EBUSY);
++    struct lx_stat st;
++    LT_ERRNO(gstat("/first/sub", &st), LX_ENOTDIR);
++    LT_EQ(gstat("/last/sub/data.txt", &st), 0);
++}
++
++LT_TEST(file_bind_source_identity)
++{
++    char src[PATH_MAX], link[PATH_MAX], replacement[PATH_MAX];
++    put_file(BIND, "source", "bound\n");
++    put_file(BIND, "replacement", "other\n");
++    put_link(BIND, "source-link", "source");
++    snprintf(src, sizeof src, "%s/source", BIND);
++    snprintf(link, sizeof link, "%s/source-link", BIND);
++    snprintf(replacement, sizeof replacement, "%s/replacement", BIND);
++    LT_ERRNO(lkd_vfs_mount_file("/home/u/from-link", link), LX_ELOOP);
++    struct stat st = { 0 };
++    LT_EQ(stat(src, &st), 0);
++    LT_EQ(lkd_vfs_mount_file("/home/u/pinned", src), 0);
++    check_file_bind("/home/u", "pinned", st.st_ino);
++
++    /* Replace the source atomically with a different inode of the same size. */
++    LT_EQ(rename(replacement, src), 0);
++    struct lx_stat guest;
++    LT_ERRNO(gstat("/home/u/pinned", &guest), LX_ESTALE);
++    LT_ERRNO(gopen("/home/u/pinned", LX_O_RDONLY), LX_ESTALE);
++}
++
++LT_TEST(file_bind_case_coverage)
++{
++    char src[PATH_MAX];
++    put_dir(ROOT, "Mixed");
++    put_file(ROOT, "Mixed/Leaf", "local\n");
++    put_file(BIND, "case-source", "bound\n");
++    snprintf(src, sizeof src, "%s/case-source", BIND);
++    struct stat st = { 0 };
++    struct lx_stat local = { 0 }, guest = { 0 };
++    LT_EQ(stat(src, &st), 0);
++    LT_EQ(gstat("/Mixed/Leaf", &local), 0);
++    LT_EQ(lkd_vfs_mount_file("/Mixed/leaf", src), 0);
++    check_file_bind("/Mixed", "leaf", st.st_ino);
++
++    int folded = pathconf(ROOT, _PC_CASE_SENSITIVE) == 0;
++    LT_EQ(gstat("/Mixed/Leaf", &guest), 0);
++    LT_EQ(guest.st_ino, folded ? st.st_ino : local.st_ino);
++    if (folded) {
++        /* A different spelling of both components must still hide the backing file. */
++        check_file_entry("/MIXED", "leaf", st.st_ino, 1);
++        LT_ERRNO(gopen("/MIXED/Leaf", LX_O_WRONLY), LX_EROFS);
++    } else {
++        check_file_entry("/Mixed", "Leaf", local.st_ino, 0);
++        LT_ERRNO(gstat("/MIXED/leaf", &guest), LX_ENOENT);
++    }
++    int64_t fd = gopen(folded ? "/MIXED/Leaf" : "/Mixed/Leaf", LX_O_RDONLY);
++    LT_CHECK(fd >= 0);
++    char buf[6] = { 0 };
++    LT_EQ(SC(T, read, fd, P(buf), sizeof buf), 6);
++    LT_MEMEQ(buf, folded ? "bound\n" : "local\n", 6);
++    SC(T, close, fd);
++}
++
+ /* Virtual mount: getattr/readdir; an ordinary virtual link is followed textually; a magic link opens
+  * the object through the mount (an independent description: own offset, fs/proc/base.c). */
+ LT_TEST(virtual_mount_and_magic_links)
+@@ -464,6 +619,10 @@
+     LT_RUN(no_host_escape);
+     LT_RUN(open_symlink_rules);
+     LT_RUN(binds_and_synthetic);
++    LT_RUN(readonly_file_binds);
++    LT_RUN(invalid_file_binds);
++    LT_RUN(file_bind_case_coverage);
++    LT_RUN(file_bind_source_identity);
+     LT_RUN(virtual_mount_and_magic_links);
+     LT_RUN(cwd_and_dirfd);
+     LT_RUN(chroot_rules);
