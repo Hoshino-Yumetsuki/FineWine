@@ -1,0 +1,97 @@
+wsd: position fullscreen content inside the camera-safe screen
+
+On a camera display AppKit can place the bottom of a native Space
+window below the screen. Convert the visible screen frame into client
+coordinates so the Metal surface and pointer share the same origin.
+
+Test: tests/winemac/run-fex-camera.sh <prepared wsd>
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -1301,12 +1301,28 @@
+   layer.frame = frame;
+   [CATransaction commit];
+ }
++- (NSRect)clientViewFrame {
++  NSWindow *window = self.window;
++  NSView *content = window.contentView;
++  NSRect client = content.bounds;
++  if (!self.fullscreen) return client;
++  NSScreen *screen = window.screen ?: primary_screen();
++  NSRect display = display_frame(screen);
++  /* AppKit can align the top of a full-height Space window below the camera,
++   * leaving its bottom offscreen. Map the safe screen into the Metal view's
++   * parent rather than assuming the two bottom edges coincide. */
++  if (g_space_window == self && NSHeight(display) < NSHeight(screen.frame)) {
++    NSRect local = [content convertRect:[window convertRectFromScreen:display] fromView:nil];
++    if (NSContainsRect(client, local)) return local;
++  }
++  client.size = display.size;
++  return client;
++}
+ - (void)sendResize {
+   /* A late Space entry or show can arrive after the guest requested exit.
+    * The content view is not windowed geometry until the restore commits. */
+   if (self.restorePending && !self.fullscreen) return;
+-  NSRect client = self.window.contentView.bounds;
+-  if (self.fullscreen) client.size = display_frame(self.window.screen ?: primary_screen()).size;
++  NSRect client = [self clientViewFrame];
+   if (!NSEqualRects(self.view.frame, client)) self.view.frame = client;
+   self.layer.contentsScale = [self clientScale].x;
+   [self updateAppearance];
+@@ -1470,7 +1486,16 @@
+                                (uint32_t)lround(NSWidth(content) * s.x), (uint32_t)lround(NSHeight(content) * s.y)};
+   [self sendEvent:WSD_EV_FRAME payload:&f len:sizeof(f) extra:nil];
+ }
++/* A final origin change can arrive after entry without a resize. Moving the
++ * view alone does not change the guest size or its child plane rectangles. */
++- (void)alignSpaceView {
++  if (g_space_window != self || !self.fullscreen || self.spaceEntering || self.spaceExiting) return;
++  NSRect frame = self.view.frame, client = [self clientViewFrame];
++  if (!NSEqualSizes(frame.size, client.size)) [self sendResize];
++  else if (!NSEqualPoints(frame.origin, client.origin)) [self.view setFrameOrigin:client.origin];
++}
+ - (void)windowDidMove:(NSNotification *)n {
++  [self alignSpaceView];
+   sync_cursor();
+   [self sendFrame];
+ }
+@@ -2126,6 +2151,7 @@
+ - (void)windowDidFailToExitFullScreen:(NSWindow *)window {
+   self.spaceExiting = NO;
+   if (!(window.styleMask & NSWindowStyleMaskFullScreen)) [self finishSpace];
++  else [self alignSpaceView];
+ }
+ - (void)applyWindowMode {
+   NSWindow *window = self.window;
+@@ -2645,9 +2671,10 @@
+   WsdScale s = [w clientScale];
+   NSInteger wn = nw.windowNumber;
+   NSTimeInterval t = NSProcessInfo.processInfo.systemUptime;
+-  NSPoint p = NSMakePoint(10 / s.x, w.view.bounds.size.height - 20 / s.y); /* pixel (10,20) */
+   g_injecting = YES;
+   if (sc == 1) {
++    NSPoint p = NSMakePoint(10 / s.x, w.view.bounds.size.height - 20 / s.y); /* pixel (10,20) */
++    p = [w.view convertPoint:p toView:nil];
+     NSEvent *kd = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:t
+                                windowNumber:wn context:nil characters:@"a" charactersIgnoringModifiers:@"a"
+                                   isARepeat:NO keyCode:kVK_ANSI_A];
+@@ -2684,6 +2711,7 @@
+   } else if (sc == 3) {
+     /* Motion outside the clip rect: expect clamped coordinates (flag bit 0). */
+     NSPoint far = NSMakePoint(w.view.bounds.size.width - 1, 1);
++    far = [w.view convertPoint:far toView:nil];
+     NSEvent *mm = [NSEvent mouseEventWithType:NSEventTypeMouseMoved location:far modifierFlags:0 timestamp:t
+                                  windowNumber:wn context:nil eventNumber:6 clickCount:0 pressure:0];
+     [nw sendEvent:mm];
+@@ -2945,6 +2973,7 @@
+      * -pointerScale, as a real pointer's */
+     WsdScale sc = [best clientScale];
+     NSPoint p = NSMakePoint(m->a / sc.x, best.view.bounds.size.height - m->b / sc.y);
++    if (m->kind == 2 || m->kind == 5) p = [best.view convertPoint:p toView:nil];
+     if (m->kind == 1) {
+       NSEvent *e = [NSEvent keyEventWithType:m->b ? NSEventTypeKeyDown : NSEventTypeKeyUp location:NSZeroPoint
+                                modifierFlags:0 timestamp:t windowNumber:nw.windowNumber context:nil characters:@""

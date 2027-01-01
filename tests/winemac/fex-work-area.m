@@ -91,6 +91,7 @@ static void pump(NSTimeInterval seconds) __attribute__((unused));
 - (CGFloat)alphaValue { return 1; }
 - (NSRect)contentRectForFrameRect:(NSRect)frame { return frame; }
 - (NSRect)frameRectForContentRect:(NSRect)content { return content; }
+- (NSRect)convertRectFromScreen:(NSRect)rect { return NSOffsetRect(rect, -NSMinX(_frame), -NSMinY(_frame)); }
 - (NSArray *)childWindows { return @[]; }
 - (void)setFrame:(NSRect)frame display:(BOOL)display
 {
