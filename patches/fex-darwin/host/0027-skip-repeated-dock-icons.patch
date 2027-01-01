@@ -1,0 +1,28 @@
+wsd: skip repeated Dock updates for the same program image
+
+Changing key windows can reassign the same image to the Dock on every
+focus change. Remember the image last submitted across all clients. A
+new icon or a switch back from another client still updates the Dock.
+
+Test: tests/winemac/application-identity.m
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -2334,7 +2334,13 @@
+         self.programIcon = FWMacApplicationIcon(self.pendingIconImages);
+         self.pendingIconImages = nil;
+       }
+-      if (self.programIcon) NSApp.applicationIconImage = self.programIcon;
++      /* AppKit's getter need not return the same image object we gave it. */
++      static __weak NSImage *dockIcon;
++      NSImage *icon = self.programIcon;
++      if (icon && icon != dockIcon) {
++        NSApp.applicationIconImage = icon;
++        dockIcon = icon;
++      }
+       return;
+     }
+   }
