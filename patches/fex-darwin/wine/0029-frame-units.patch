@@ -1,0 +1,33 @@
+wineobelisk: apply native frame events in monitor pixels
+
+The posted driver message runs in the message pump's DPI context. Apply
+WSD's physical coordinates in a per-monitor context so that win32u can
+convert them once, including for an unaware window on a Retina display.
+Restore the previous thread context when application callbacks return.
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -807,6 +807,7 @@
+ {
+     UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+     struct obelisk_win *win;
++    UINT context;
+     RECT rect;
+ 
+     pthread_mutex_lock( &win_lock );
+@@ -832,7 +833,11 @@
+     pthread_mutex_unlock( &win_lock );
+ 
+     TRACE( "hwnd %p moved by the user to %s\n", hwnd, wine_dbgstr_rect( &rect ));
+-    NtUserSetWindowPos( hwnd, 0, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, flags );
++    /* Posted driver messages inherit the pump's DPI context. Keep the raw frame in
++     * monitor pixels until win32u maps it to the window DPI for WM_WINDOWPOSCHANGING. */
++    context = NtUserSetThreadDpiAwarenessContext( NTUSER_DPI_PER_MONITOR_AWARE_V2 );
++    NtUserSetRawWindowPos( hwnd, rect, flags, FALSE );
++    NtUserSetThreadDpiAwarenessContext( context );
+ }
+ 
+ static LRESULT OBELISK_WindowMessage( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
