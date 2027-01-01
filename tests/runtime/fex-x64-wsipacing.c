@@ -587,6 +587,35 @@ static void stop_reuse(uint64_t old)
     destroy(h);
 }
 
+/* STOP cancels display pacing, not a pending renderer fence. Exercise both
+ * orderings against a real pipe whose writer stays open without data. */
+static void stop_fence(bool stop_first)
+{
+    uint64_t h = create(1);
+    unsigned sent = count(&sends);
+    int fds[2];
+    CHECK(!pipe(fds));
+    struct npt_unix_wsi_present_params p = { .wsi = h, .image_index = 1, .sync_interval = 1,
+                                             .wait_fence_fd = fds[0], .result = -1 };
+    if (stop_first) CHECK(!request_stop(h));
+    pthread_t t = start(submit, &p, &polls);
+    if (!stop_first) CHECK(!request_stop(h));
+
+    /* No credit, send or close while the fence is still pending. */
+    struct pollfd probe = { .fd = fds[0], .events = POLLIN };
+    CHECK(!poll(&probe, 1, 25) && fcntl(fds[0], F_GETFD) >= 0);
+    drain(h, 0, 0);
+    CHECK(count(&sends) == sent && write(fds[1], "!", 1) == 1);
+    CHECK(!pthread_join(t, NULL) && !p.result && p.wait_fence_consumed);
+    CHECK(fcntl(fds[0], F_GETFD) == -1 && errno == EBADF);
+    CHECK(!close(fds[1]));
+    struct wsi_state s = snapshot(h);
+    CHECK(!s.total_fence_timeouts && !s.count && !s.in_flight && count(&sends) == sent);
+    drain(h, 0, 1);
+    drain(h, 0, 0);
+    destroy(h);
+}
+
 static void stop_pacing(const char *mode)
 {
     bool before = mode && !strcmp(mode, "before");
@@ -633,7 +662,11 @@ static void stop_pacing(const char *mode)
     CHECK(!snapshot(h).count && !count(&detaches) && !count(&clears) && !timeouts);
     destroy(h);
     destroy(sibling);
-    if (!mode) stop_reuse(h);
+    if (!mode) {
+        stop_reuse(h);
+        stop_fence(true);
+        stop_fence(false);
+    }
 }
 
 static void pacing(const char *mode)
