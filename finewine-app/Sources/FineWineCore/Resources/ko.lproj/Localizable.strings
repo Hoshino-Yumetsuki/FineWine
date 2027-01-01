@@ -653,6 +653,7 @@
 "snapshot.settings_footnote" = "스냅샷은 이 Mac 또는 드라이브 최상위의 FineWine/Snapshots에 프리픽스별 폴더로 저장됩니다. 프리픽스를 삭제해도 남으므로 삭제한 프리픽스를 되살릴 수 있습니다.";
 "snapshot.on_this_mac" = "스냅샷";
 "snapshot.count" = "이 Mac과 연결된 드라이브에 %lld개";
+"snapshot.offline_title" = "연결이 끊긴 드라이브에 있는 프리픽스의 스냅샷";
 "snapshot.orphans_title" = "삭제한 프리픽스의 스냅샷";
 "snapshot.delete_confirm_title" = "%@ 스냅샷을 삭제할까요?";
 "snapshot.delete_confirm_msg" = "스냅샷이 영구적으로 삭제됩니다. 프리픽스 자체는 바뀌지 않습니다.";

@@ -647,6 +647,7 @@
 "snapshot.settings_footnote" = "تُحفظ اللقطات في مسار FineWine/Snapshots بمجلد لكل حاوية على هذا الـ Mac أو في جذر قرص خارجي. وتبقى بعد حذف الحاوية بحيث يمكن استعادتها.";
 "snapshot.on_this_mac" = "اللقطات";
 "snapshot.count" = "%lld على هذا الـ Mac والأقراص المتصلة";
+"snapshot.offline_title" = "لقطات حاويات على أقراص غير متصلة";
 "snapshot.orphans_title" = "لقطات حاويات محذوفة";
 "snapshot.delete_confirm_title" = "حذف اللقطة المنشأة في %@؟";
 "snapshot.delete_confirm_msg" = "تُحذف اللقطة نهائياً. الحاوية نفسها لا تتغير.";

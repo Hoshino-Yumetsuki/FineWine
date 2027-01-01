@@ -76,7 +76,7 @@ struct SnapshotsCard: View {
                 Divider()
                 Text(l10n.tr("snapshot.none")).foregroundStyle(.secondary).font(.callout)
             }
-            ForEach(snapshots) { snapshot in
+            ForEach(snapshots, id: \.copyKey) { snapshot in
                 Divider()
                 SnapshotRow(snapshot: snapshot, prefix: prefix)
             }
@@ -90,12 +90,14 @@ struct SnapshotRow: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var l10n = LanguageManager.shared
     let snapshot: PrefixSnapshot
-    /// The prefix it would be restored over; nil for a snapshot whose prefix is gone.
+    /// Only a live prefix can be restored in place.
     let prefix: Prefix?
+    var offlineDriveName: String? = nil
 
     private var detail: String {
         var parts: [String] = []
         if prefix == nil { parts.append(snapshot.prefixName) }
+        if let offlineDriveName { parts.append(l10n.tr("drive.name_not_connected", offlineDriveName)) }
         if !snapshot.note.isEmpty { parts.append(snapshot.note) }
         parts.append(l10n.tr("drive.stored_on", model.placeName(snapshot.place)))
         parts.append(ByteCountFormatter.string(fromByteCount: snapshot.bytes, countStyle: .file))
@@ -104,22 +106,28 @@ struct SnapshotRow: View {
 
     var body: some View {
         let date = snapshot.createdAt.formatted(date: .abbreviated, time: .shortened)
+        let key = snapshot.copyKey
         if snapshot.isFEXMetadataOnly {
             // Old or damaged copies can also outlive the prefix. Don't offer any actions.
             Label(date, systemImage: "exclamationmark.triangle")
             Text(detail + "\n" + l10n.tr("snapshot.fex_incomplete"))
                 .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        } else if let copy = model.copies[snapshot.id] {
-            Row(label: date, detail: model.busy[snapshot.id]) {
+        } else if let copy = model.copies[key] {
+            Row(label: date, detail: model.busy[key]) {
                 HStack {
                     ProgressView().controlSize(.small)
-                    Button(l10n.tr("app.cancel")) { model.cancelCopy(snapshot.id) }
+                    Button(l10n.tr("app.cancel")) { model.cancelCopy(key) }
                         .fwButton().disabled(copy.isCancelled)
                 }
             }
         } else {
             Row(label: date, detail: detail) { actions }
         }
+    }
+
+    private func reveal() {
+        guard model.snapshots.contains(snapshot) else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([snapshot.directory])
     }
 
     private var actions: some View {
@@ -136,22 +144,27 @@ struct SnapshotRow: View {
                     .fwButton().disabled(!available)
                     .help(l10n.tr(snapshot.isFEXSnapshot ? "snapshot.fex_restore_new" : "snapshot.restore_new"))
             }
-            Menu {
-                if prefix != nil {
-                    Button(l10n.tr("snapshot.restore_new")) { Task { await model.restoreAsNew(snapshot) } }
+            if offlineDriveName != nil {
+                Button(action: reveal) { Label(l10n.tr("app.show_in_finder"), systemImage: "folder") }
+                    .labelStyle(.iconOnly).fwButton().help(l10n.tr("app.show_in_finder"))
+            } else {
+                Menu {
+                    if prefix != nil {
+                        Button(l10n.tr("snapshot.restore_new")) { Task { await model.restoreAsNew(snapshot) } }
+                            .disabled(!available)
+                    }
+                    Button(l10n.tr("app.show_in_finder"), action: reveal)
+                    Divider()
+                    Button(l10n.tr("app.delete"), role: .destructive) { model.deleteSnapshot(snapshot) }
                         .disabled(!available)
+                } label: {
+                    Image(systemName: "ellipsis")
                 }
-                Button(l10n.tr("app.show_in_finder")) { NSWorkspace.shared.activateFileViewerSelecting([snapshot.directory]) }
-                Divider()
-                Button(l10n.tr("app.delete"), role: .destructive) { model.deleteSnapshot(snapshot) }
-                    .disabled(!available)
-            } label: {
-                Image(systemName: "ellipsis")
+                .menuStyle(.button)
+                .menuIndicator(.hidden)
+                .fwButton()
+                .fixedSize()
             }
-            .menuStyle(.button)
-            .menuIndicator(.hidden)
-            .fwButton()
-            .fixedSize()
         }
     }
 }
@@ -219,7 +232,7 @@ struct TakeSnapshotSheet: View {
     }
 }
 
-/// Settings: where snapshots are kept, and the snapshots of prefixes that were deleted.
+/// Settings: snapshot storage and recovery when the original prefix is unavailable.
 struct SnapshotsSettingsCard: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var l10n = LanguageManager.shared
@@ -238,11 +251,19 @@ struct SnapshotsSettingsCard: View {
                 }
                 .fwButton()
             }
-            let orphans = model.orphanedSnapshots
-            if !orphans.isEmpty {
+            let recovery = model.snapshotRecovery
+            if !recovery.offline.isEmpty {
+                Divider()
+                Text(l10n.tr("snapshot.offline_title")).font(.headline)
+                ForEach(recovery.offline, id: \.snapshot.copyKey) { item in
+                    Divider()
+                    SnapshotRow(snapshot: item.snapshot, prefix: nil, offlineDriveName: item.driveName)
+                }
+            }
+            if !recovery.orphaned.isEmpty {
                 Divider()
                 Text(l10n.tr("snapshot.orphans_title")).font(.headline)
-                ForEach(orphans) { snapshot in
+                ForEach(recovery.orphaned, id: \.copyKey) { snapshot in
                     Divider()
                     SnapshotRow(snapshot: snapshot, prefix: nil)
                 }

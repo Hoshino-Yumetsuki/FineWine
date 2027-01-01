@@ -653,6 +653,7 @@
 "snapshot.settings_footnote" = "スナップショットは、この Mac またはドライブの最上位にある FineWine/Snapshots に、プレフィックスごとのフォルダで保存されます。プレフィックスを削除しても残るので、削除したプレフィックスを元に戻せます。";
 "snapshot.on_this_mac" = "スナップショット";
 "snapshot.count" = "この Mac と接続中のドライブに %lld 件";
+"snapshot.offline_title" = "未接続のドライブにあるプレフィックスのスナップショット";
 "snapshot.orphans_title" = "削除したプレフィックスのスナップショット";
 "snapshot.delete_confirm_title" = "%@ のスナップショットを削除しますか?";
 "snapshot.delete_confirm_msg" = "スナップショットは完全に削除されます。プレフィックス自体は変わりません。";

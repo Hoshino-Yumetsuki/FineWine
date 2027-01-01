@@ -747,6 +747,7 @@
 "snapshot.settings_footnote" = "Las instantáneas se guardan en FineWine/Snapshots, una carpeta por prefijo, en esta Mac o en la raíz de un disco. Se conservan al eliminar su prefijo, así que un prefijo eliminado se puede recuperar.";
 "snapshot.on_this_mac" = "Instantáneas";
 "snapshot.count" = "%lld en esta Mac y los discos conectados";
+"snapshot.offline_title" = "Instantáneas de prefijos en unidades desconectadas";
 "snapshot.orphans_title" = "Instantáneas de prefijos eliminados";
 "snapshot.delete_confirm_title" = "¿Eliminar la instantánea del %@?";
 "snapshot.delete_confirm_msg" = "La instantánea se elimina para siempre. El prefijo en sí no cambia.";

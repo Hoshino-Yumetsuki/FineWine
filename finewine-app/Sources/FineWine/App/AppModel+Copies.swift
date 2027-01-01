@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Foundation
 import FineWineCore
 
@@ -32,7 +33,7 @@ enum SnapshotKind {
         else { self = snapshot.isFEXSnapshot ? .fex : .directory }
     }
 
-    /// A deleted prefix has no destination to match; its snapshot still has to be complete.
+    /// An offline or deleted prefix has no destination to match; its snapshot must still be complete.
     func matches(_ prefix: Prefix?) -> Bool {
         guard self != .incompleteFEX else { return false }
         guard let prefix else { return true }
@@ -42,6 +43,41 @@ enum SnapshotKind {
     /// A directory snapshot can still be restored as a separate prefix while Wine runs.
     func allowsActions(for source: Prefix?, busy: Bool, running: Bool) -> Bool {
         !busy && matches(source) && !(self == .fex && running)
+    }
+}
+
+extension PrefixSnapshot {
+    /// Finder copies keep snapshot.json's UUID. Rows and cancellable copies belong to
+    /// one particular folder, not to every copy of that snapshot on other volumes.
+    var copyKey: UUID {
+        // A replacement volume can also occupy the same mount path after a disconnect.
+        let volume = if case .drive(let uuid) = place { uuid } else { "" }
+        let digest = SHA256.hash(data: Data("\(id.uuidString)\0\(volume)\0\(directory.absoluteString)".utf8))
+        return UUID(uuid: digest.withUnsafeBytes { $0.loadUnaligned(as: uuid_t.self) })
+    }
+}
+
+/// Only the live listing represents an overwrite target. Remembered drive entries
+/// explain why the prefix is unavailable, but must not hide a reachable backup.
+struct SnapshotRecoverySections {
+    struct Offline {
+        let snapshot: PrefixSnapshot
+        let driveName: String
+    }
+
+    private(set) var offline: [Offline] = []
+    private(set) var orphaned: [PrefixSnapshot] = []
+
+    init(snapshots: [PrefixSnapshot], prefixes: [Prefix], disconnected: [(drive: PrefixDrive, prefix: KnownPrefix)]) {
+        let live = Set(prefixes.map(\.id))
+        let away = Dictionary(disconnected.map { ($0.prefix.id, $0.drive.name) }, uniquingKeysWith: { first, _ in first })
+        for snapshot in snapshots where !live.contains(snapshot.prefixID) {
+            if let drive = away[snapshot.prefixID] {
+                offline.append(Offline(snapshot: snapshot, driveName: drive))
+            } else {
+                orphaned.append(snapshot)
+            }
+        }
     }
 }
 
@@ -171,15 +207,14 @@ extension AppModel {
         snapshots.filter { $0.prefixID == prefix.id && ($0.isFEXMetadataOnly || SnapshotKind($0).matches(prefix)) }
     }
 
-    /// Snapshots whose prefix is gone (deleted, not just on a drive that is unplugged).
-    var orphanedSnapshots: [PrefixSnapshot] {
-        let known = Set(prefixes.map(\.id)).union(drives.flatMap(\.prefixes).map(\.id))
-        return snapshots.filter { !known.contains($0.prefixID) }
+    var snapshotRecovery: SnapshotRecoverySections {
+        SnapshotRecoverySections(snapshots: snapshots, prefixes: prefixes, disconnected: disconnectedPrefixes)
     }
 
     func canUseSnapshot(_ snapshot: PrefixSnapshot) -> Bool {
         let source = prefix(snapshot.prefixID)
-        let inUse = busy[snapshot.id] != nil || copies[snapshot.id] != nil || busy[snapshot.prefixID] != nil
+        let key = snapshot.copyKey
+        let inUse = busy[key] != nil || copies[key] != nil || busy[snapshot.prefixID] != nil
         return SnapshotKind(snapshot).allowsActions(for: source, busy: inUse, running: source.map(isRunning) ?? false)
     }
 
@@ -254,8 +289,8 @@ extension AppModel {
             name = entered
         }
         let chosen = name
-        // A live FEX prefix has a cancellable header. Orphans use their row in Settings.
-        let key = snapshot.isFEXSnapshot ? prefix(snapshot.prefixID)?.id ?? snapshot.id : snapshot.id
+        // A live FEX prefix has a cancellable header. Other copies use their own row.
+        let key = snapshot.isFEXSnapshot ? prefix(snapshot.prefixID)?.id ?? snapshot.copyKey : snapshot.copyKey
         let made = await copyWork(on: key, title: chosen, tr("snapshot.status_restoring_new"),
                                   failure: tr("snapshot.err_restore_title"), { service, progress, _ in
             try service.prefixes.restoreAsNew(snapshot, name: chosen, progress: progress)

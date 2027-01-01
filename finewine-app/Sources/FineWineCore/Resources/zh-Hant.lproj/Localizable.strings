@@ -653,6 +653,7 @@
 "snapshot.settings_footnote" = "快照儲存在這台 Mac 或磁碟頂層的 FineWine/Snapshots 中，每個前綴一個資料夾。刪除前綴後快照仍會保留，因此可以找回已刪除的前綴。";
 "snapshot.on_this_mac" = "快照";
 "snapshot.count" = "這台 Mac 和已連接的磁碟上共 %lld 個";
+"snapshot.offline_title" = "原容器所在磁碟未連接的快照";
 "snapshot.orphans_title" = "已刪除前綴的快照";
 "snapshot.delete_confirm_title" = "刪除 %@ 的快照？";
 "snapshot.delete_confirm_msg" = "快照將被永久刪除。前綴本身不會改變。";

@@ -747,6 +747,7 @@
 "snapshot.settings_footnote" = "Snapshots are kept in FineWine/Snapshots, one folder per prefix, on this Mac or at the top of a drive. They stay when their prefix is deleted, so a deleted prefix can be brought back.";
 "snapshot.on_this_mac" = "Snapshots";
 "snapshot.count" = "%lld on this Mac and the drives connected";
+"snapshot.offline_title" = "Snapshots of prefixes on disconnected drives";
 "snapshot.orphans_title" = "Snapshots of deleted prefixes";
 "snapshot.delete_confirm_title" = "Delete the snapshot from %@?";
 "snapshot.delete_confirm_msg" = "The snapshot is deleted for good. The prefix itself isn’t changed.";

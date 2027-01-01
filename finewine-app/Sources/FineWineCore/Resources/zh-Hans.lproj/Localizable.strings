@@ -653,6 +653,7 @@
 "snapshot.settings_footnote" = "快照保存在这台 Mac 或驱动器顶层的 FineWine/Snapshots 中，每个前缀一个文件夹。删除前缀后快照仍会保留，因此可以找回已删除的前缀。";
 "snapshot.on_this_mac" = "快照";
 "snapshot.count" = "这台 Mac 和已连接的驱动器上共 %lld 个";
+"snapshot.offline_title" = "原容器所在磁盘未连接的快照";
 "snapshot.orphans_title" = "已删除前缀的快照";
 "snapshot.delete_confirm_title" = "删除 %@ 的快照？";
 "snapshot.delete_confirm_msg" = "快照将被永久删除。前缀本身不会改变。";
