@@ -222,14 +222,26 @@ def guest_path(path):
     return 'C:\\' + tail
 
 
+def installer(command, args):
+    return command == 'run-file' and args.file.suffix.lower() == '.msi'
+
+
 def program(command, args):
     if command == 'tool':
         if args.tool not in TOOLS:
             raise Failure('refused', f'tool {args.tool} is unavailable: no interactive console or unknown tool')
         return args.tool, [TOOLS[args.tool]], ''
     if command == 'run-file':
-        if not args.file.is_absolute() or args.file.suffix.lower() != '.exe':
-            raise Failure('refused', 'run-file requires an absolute path to a local .exe file')
+        if not args.file.is_absolute() or args.file.suffix.lower() not in ('.exe', '.msi'):
+            raise Failure('refused', 'run-file requires an absolute path to a local .exe or .msi file')
+        if installer(command, args):
+            if not (ROOT / 'msi.py').is_file() or args.launch_policy is not None:
+                raise Failure('refused', 'installer does not accept a program policy')
+            try:
+                command_line = runpy.run_path(str(ROOT / 'msi.py'))['msi_arguments'](args.arg)
+            except ValueError as exc:
+                raise Failure('refused', 'unsupported Windows Installer options') from exc
+            return args.file.name, command_line, ''
         return args.file.name, [r'C:\FineWineInput\input.exe', *args.arg], ''
     if args.path is not None:
         path = guest_path(args.path)
@@ -353,7 +365,7 @@ def receive(listener, launch, waiters):
     return None
 
 
-def supervise(listener, state, request, lock, name, waiters, exe):
+def supervise(listener, state, request, lock, name, waiters, exe, *, msi=False):
     launch = {'launch': str(uuid.uuid4()), 'name': name, 'pid': None}
     requested = sent = None
     deadline = None
@@ -370,7 +382,10 @@ def supervise(listener, state, request, lock, name, waiters, exe):
     # backend for an input whose preparation was cancelled.
     listener.setblocking(False)
     if exe is not None:
-        with (request / 'input.exe').open('xb') as dest:
+        parser = runpy.run_path(str(ROOT / 'msi.py')) if msi else None
+        if msi and os.fstat(exe.fileno()).st_size > parser['MAX_MSI_BYTES']:
+            raise Failure('refused', 'Windows Installer package is too large')
+        with (request / ('input.msi' if msi else 'input.exe')).open('x+b') as dest:
             while not requested:
                 if op := receive(listener, launch, waiters):
                     requested = op
@@ -378,7 +393,16 @@ def supervise(listener, state, request, lock, name, waiters, exe):
                 chunk = exe.read(1024 * 1024)
                 if not chunk:
                     break
+                if msi and dest.tell() + len(chunk) > parser['MAX_MSI_BYTES']:
+                    raise Failure('refused', 'Windows Installer package is too large')
                 dest.write(chunk)
+            if msi and not requested:
+                # Validate exactly the private bytes Wine will read, never a path
+                # reopened outside of the request or a writable copy on C:.
+                try:
+                    parser['verify_msi'](dest)
+                except ValueError as exc:
+                    raise Failure('refused', 'invalid or unsupported Windows Installer package') from exc
     if requested:
         return 'terminated', 137 if requested == signal.SIGKILL else 143
 
@@ -451,7 +475,7 @@ def previous_registry(state):
 
 
 def launch_context(command, args, metadata):
-    if command == 'tool':
+    if command == 'tool' or installer(command, args):
         return None
     policy = args.launch_policy
     if command == 'launch' and args.app_key is not None:
@@ -535,6 +559,8 @@ def run(command, args, prefix, state, metadata):
     try:
         context = launch_context(command, args, metadata)
         previous = previous_registry(state) if check_owner(state, prefix) else None
+        if installer(command, args) and 'fex.msi.v1' not in display_features():
+            raise Failure('refused', 'missing Windows Installer support')
         config = options(command, args, metadata.get('settings', {}), context=context, previous=previous)
         # No path is accepted. Require BOTH the new private-by-default prefix
         # preference and a grant from this invocation (not a profile).
@@ -628,7 +654,7 @@ def launch(command, args, prefix, state, waiters, config, previous, context):
     try:
         source = regular_file(plain_path(args.file)) if command == 'run-file' else nullcontext()
     except OSError as e:
-        raise Failure('refused', f'cannot open local .exe: {e}')
+        raise Failure('refused', 'cannot open the selected local file') from e
     with source as exe, claim(prefix, state) as lock, shader_session(state, config):
         # Validation precedes the first claim. Recheck the version we planned
         # against under the UUID lock so an intervening run cannot lose removals.
@@ -657,7 +683,7 @@ def launch(command, args, prefix, state, waiters, config, previous, context):
                 bound = os.lstat(CONTROL)
                 listener.listen()
                 try:
-                    return supervise(listener, state, request, lock, name, waiters, exe)
+                    return supervise(listener, state, request, lock, name, waiters, exe, msi=installer(command, args))
                 finally:
                     if os.path.lexists(CONTROL) and os.path.samestat(bound, os.lstat(CONTROL)):
                         os.unlink(CONTROL)
@@ -698,11 +724,17 @@ SETTINGS_CONSUMERS = {
 }
 
 
+INSTALLER_CONSUMERS = ('msi.py', WINE_LIB + 'x86_64-windows/msiexec.exe', WINE_LIB + 'x86_64-windows/msi.dll')
+
+
 def settings_features(receipt):
     if not isinstance(receipt, dict) or not all(component_matches(p, receipt.get(p)) for p in SETTINGS_COMMON):
         return []
-    return [name for name, consumers in SETTINGS_CONSUMERS.items()
-            if all(component_matches(p, receipt.get(p), executable=False) for p in consumers)]
+    features = [name for name, consumers in SETTINGS_CONSUMERS.items()
+                if all(component_matches(p, receipt.get(p), executable=False) for p in consumers)]
+    if all(component_matches(p, receipt.get(p), executable=False) for p in INSTALLER_CONSUMERS):
+        features.append('fex.msi.v1')
+    return features
 
 
 def component_matches(name, expected, *, executable=True):

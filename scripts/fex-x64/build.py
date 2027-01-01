@@ -71,7 +71,7 @@ def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=Fal
                 path: hashlib.sha256((wine / path).read_bytes()).hexdigest() for path in images
             }
         if settings:
-            paths = set(runner['SETTINGS_COMMON'])
+            paths = set(runner['SETTINGS_COMMON']).union(runner['INSTALLER_CONSUMERS'])
             for feature, consumers in runner['SETTINGS_CONSUMERS'].items():
                 if feature != 'fex.pipeline-archive.v1' or shader_activity:
                     paths.update(consumers)
@@ -94,7 +94,7 @@ def finish(output, target, d3d12, wine_source, *, shader_activity=False, wow64=F
     run(sys.executable, '-IB', HERE / 'verify-images.py', '--graphics', output)
     for name in ('fex-x64-echo.exe', 'fex-x64-cjk.exe'):
         (output / 'probes' / name).rename(output / name)
-    for name in ('runner.py', 'run-fex', 'verify-images.py', 'display-identity.py', 'graphics.py', 'packages.lock.json'):
+    for name in ('runner.py', 'run-fex', 'verify-images.py', 'display-identity.py', 'graphics.py', 'msi.py', 'packages.lock.json'):
         shutil.copy(HERE / name, output)
     shutil.copy(HERE / 'wine-session.sh', output / 'probes')
     # Sealed template. Its internal path stays compatible with older verifiers;

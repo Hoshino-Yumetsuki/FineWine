@@ -392,6 +392,18 @@ def session(state, request, scratch, lock):
     if (ROOT / 'bin/fexdarwin.env').exists():
         fail('unexpected FEX development overrides')
     input_file = os.path.lexists(request / 'input.exe')
+    if os.path.lexists(request / 'input.msi'):
+        if input_file or any(os.path.lexists(request / leaf) for leaf in ('driver', 'architecture', 'windows.env')):
+            fail('conflicting installer payloads')
+        installer = runpy.run_path(str(ROOT / 'msi.py'))
+        with regular_file(request / 'input.msi') as package:
+            if os.fstat(package.fileno()).st_nlink != 1:
+                fail('unsafe installer input')
+            installer['verify_msi'](package)
+        with regular_file(request / 'argv') as stream:
+            argv = stream.read(1025)
+        if not any(argv == ('\0'.join(installer['msi_arguments'](flags)) + '\0').encode() for flags in ([], ['/qn'])):
+            fail('unexpected installer invocation')
     if input_file:
         with regular_file(request / 'input.exe') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as image:
             verify['pe'](image)

@@ -265,8 +265,14 @@ extension PrefixService {
         guard ext == "exe" || ext == "msi" else { throw FineWineError(tr("runner.err_file_kind", executable.lastPathComponent)) }
         let log = logFile(for: prefix, name: executable.lastPathComponent)
         let result = runnerResultFile(forLog: log)
-        let policy = try DarwinFEXLaunchPolicy.Invocation(runtime: setup.runtime, isCommand: isCommand,
-                                                          arguments: arguments, environment: environment)
+        if ext == "msi", setup.runtime.id == RuntimeStore.fexRunnerID {
+            guard setup.runtime.runnerHello?.has("fex.msi.v1") == true, environment.isEmpty,
+                  arguments.isEmpty || (arguments.count == 1 && ["/qn", "/quiet"].contains(arguments[0].lowercased())) else {
+                throw FineWineError(tr("runner.err_file_kind", executable.lastPathComponent))
+            }
+        }
+        let policy = ext == "msi" ? nil : try DarwinFEXLaunchPolicy.Invocation(runtime: setup.runtime, isCommand: isCommand,
+                                                                               arguments: arguments, environment: environment)
         let command = RunnerClient.runFileArguments(prefix: prefix.directory, target: setup.target, file: executable,
                                                     arguments: policy == nil ? arguments : [], result: result)
         return try startOnRunner(command, name: executable.lastPathComponent, setup: setup, in: prefix, log: log, result: result,

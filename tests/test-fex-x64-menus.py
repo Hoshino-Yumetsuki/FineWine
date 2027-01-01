@@ -148,6 +148,10 @@ class MenuResources(unittest.TestCase):
                 path = output / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(relative.encode())
+        for relative in runner['INSTALLER_CONSUMERS']:
+            path = output / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(relative.encode())
         for paths in runner['NATIVE_UI'].values():
             for relative in paths:
                 path = output / runner['WINE_LIB'] / relative
