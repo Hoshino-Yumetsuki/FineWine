@@ -233,8 +233,24 @@ def prepare_timezone(bindings):
     return {'TZ': name, 'TZDIR': guest}
 
 
+stop_requested = False
+
+
+def request_stop(signum, frame):
+    # TERM can arrive before Popen returns, before ExitStack registers
+    # __exit__, or again inside wait(). Never unwind or reenter cleanup here.
+    global stop_requested
+    stop_requested = True
+
+
+def check_stop():
+    if stop_requested:
+        raise KeyboardInterrupt
+
+
 @contextmanager
 def process(args, env, cwd, stdout, stderr=None, *, stop_signal=signal.SIGTERM):
+    check_stop()
     # Keep every helper in the private process group created by runner.py.
     child = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
     try:
@@ -339,6 +355,7 @@ def spawn_graphics(stack, env, scratch, cache, options, *, input_file=None, down
                                            graphics_env, scratch, sys.stderr))
     deadline = time.monotonic() + 10
     while not all((scratch / name).is_socket() for name in ('wsd.sock', 'tmp/.virgl_test')):
+        check_stop()
         if display.poll() is not None or renderer.poll() is not None or time.monotonic() >= deadline:
             fail('Cocoa or DXMT failed to start')
         time.sleep(0.05)
@@ -458,6 +475,7 @@ def session(state, request, scratch, lock):
         engine = stack.enter_context(process(fex, env, scratch, None))
         deadline = time.monotonic() + (180 if options['probe'] else 24 * 3600)
         while engine.poll() is None:
+            check_stop()
             if os.getppid() != PARENT or any(p.poll() is not None for p in helpers):
                 fail('lost launch supervisor or graphics helper')
             if time.monotonic() > deadline:
@@ -465,6 +483,7 @@ def session(state, request, scratch, lock):
             time.sleep(0.1)
         if engine.returncode:
             fail(f'FEX or the Wine launcher failed ({engine.returncode})')
+    check_stop()  # A stop during helper shutdown also invalidates the guest result.
     publish_exit(result / 'exit-code', lock)
 
 
@@ -498,10 +517,10 @@ def main():
 
 if __name__ == '__main__':
     os.umask(0o077)
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, request_stop)
     try:
         main()
     except KeyboardInterrupt:
         sys.exit(143)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
-        sys.exit(f'fex-darwin-x64: {exc}')
+        sys.exit(143 if stop_requested else f'fex-darwin-x64: {exc}')

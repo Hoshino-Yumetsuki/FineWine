@@ -836,17 +836,11 @@ result = Path('state/request-test/result/exit-code')
 parent = os.getsid(0)
 assert parent > 1 and parent == os.getppid()
 
-def stop(sig, frame):
-    if role == 'wsd' and sig == signal.SIGTERM:
-        os.kill(parent, signal.SIGTERM)
-    with open('events', 'a') as events:
-        print(role, signal.Signals(sig).name, file=events)
-        if Path('state/exit-code').exists():
-            print('published before cleanup', file=events)
-    sys.exit(0)
-
-signal.signal(signal.SIGTERM, stop)
-signal.signal(signal.SIGALRM, stop)
+# Accept a stop even if it arrives before sigwait. Do not log or exit from
+# a reentrant Python handler, or let the supervisor mask signals across exec.
+stops = {signal.SIGTERM, signal.SIGALRM}
+inherited = signal.pthread_sigmask(signal.SIG_BLOCK, stops)
+assert not inherited.intersection(stops)
 if role == 'fexdarwin-run':
     result.write_bytes(b'3221225477\r\n')
     if mode == 'interrupt':
@@ -861,10 +855,78 @@ else:
         while not result.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         sys.exit(24)
-time.sleep(10)
+signal.alarm(10)  # Bound orphan lifetime; a watchdog expiry is not a supervisor stop.
+sig = signal.sigwait(stops)
+if not signal.alarm(0):
+    sys.exit('timed out waiting for supervisor')
+if role == 'wsd' and sig == signal.SIGTERM:
+    os.kill(parent, signal.SIGTERM)
+if role == 'virgl_test_server' and mode == 'cleanup-interrupt':
+    os.kill(parent, signal.SIGTERM)
+with open('events', 'a') as events:
+    print(role, signal.Signals(sig).name, file=events)
+    if Path('state/exit-code').exists():
+        print('published before cleanup', file=events)
 '''
 
-    def launch(self, mode, expected, events=('virgl_test_server SIGTERM', 'wsd SIGALRM')):
+    # Hold the supervisor at a real acquisition boundary until the engine's
+    # TERM arrives. A wakeup fd also catches delivery just before select().
+    BARRIER = r'''
+import contextlib, os, runpy, select, signal, subprocess, sys
+from pathlib import Path
+
+phase = sys.argv[1]
+sys.argv = sys.argv[2:]
+reader, writer = os.pipe()
+os.set_blocking(writer, False)
+signal.set_wakeup_fd(writer)
+engine = None
+
+def await_term():
+    assert select.select([reader], [], [], 3)[0], 'no TERM from engine'
+    assert os.read(reader, 1) == bytes([signal.SIGTERM])
+    print('barrier:', phase, file=sys.stderr)
+
+class Child(subprocess.Popen):
+    def __init__(self, args, **kwargs):
+        global engine
+        super().__init__(args, **kwargs)
+        if Path(args[0]).name == 'fexdarwin-run':
+            engine = self
+            if phase == 'spawn':
+                await_term()
+
+    def wait(self, timeout=None):
+        if self is engine and phase == 'drain' and timeout is not None:
+            signal.raise_signal(signal.SIGTERM)  # A second TERM must not abort reaping.
+            print('barrier:', phase, file=sys.stderr)
+        return super().wait(timeout)
+
+class Stack(contextlib.ExitStack):
+    def enter_context(self, cm):
+        class Gate:
+            def __enter__(self):
+                value = cm.__enter__()
+                if engine is not None and value is engine and phase == 'register':
+                    await_term()
+                return value
+
+            def __exit__(self, *exc):
+                return cm.__exit__(*exc)
+        return super().enter_context(Gate())
+
+subprocess.Popen = Child
+contextlib.ExitStack = Stack
+try:
+    runpy.run_path(sys.argv[0], run_name='__main__')
+finally:
+    if engine is not None and engine.returncode is None:
+        engine.kill()
+        engine.wait()
+        raise AssertionError('supervisor left the engine unreaped')
+'''
+
+    def launch(self, mode, expected, events=('virgl_test_server SIGTERM', 'wsd SIGALRM'), *, barrier=None):
         tmp = tempfile.TemporaryDirectory(dir='/private/tmp', prefix='fwfx-')
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -891,7 +953,8 @@ time.sleep(10)
             path.chmod(0o700)
         lock = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, lock)
-        p = subprocess.run([sys.executable, '-IB', root / 'run-fex', state, request], cwd=root,
+        entry = ['-c', self.BARRIER, barrier] if barrier else []
+        p = subprocess.run([sys.executable, '-IB', *entry, root / 'run-fex', state, request], cwd=root,
                            env=dict(TMPDIR=str(root), FINEWINE_FEX_LOCK_FD=str(lock)), pass_fds=(lock,),
                            start_new_session=True, capture_output=True, timeout=8)
         self.assertEqual(p.returncode, expected, p.stderr)
@@ -915,6 +978,16 @@ time.sleep(10)
 
     def test_external_term_still_interrupts_and_drains_engine_first(self):
         self.launch('interrupt', 143, ('fexdarwin-run SIGTERM', 'virgl_test_server SIGTERM', 'wsd SIGALRM'))
+
+    def test_term_during_helper_cleanup_prevents_publication(self):
+        self.launch('cleanup-interrupt', 143)
+
+    def test_term_during_engine_spawn_registration_and_drain(self):
+        for phase in ('spawn', 'register', 'drain'):
+            with self.subTest(phase=phase):
+                p = self.launch('interrupt', 143, ('fexdarwin-run SIGTERM', 'virgl_test_server SIGTERM', 'wsd SIGALRM'),
+                                barrier=phase)
+                self.assertIn(b'barrier: ' + phase.encode(), p.stderr)
 
 
 class BackendTests(unittest.TestCase):
