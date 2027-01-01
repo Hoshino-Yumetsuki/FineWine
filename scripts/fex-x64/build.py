@@ -54,7 +54,7 @@ def probes(out, d3d12=False):
         check_pe((out / dest).read_bytes())
 
 
-def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=False, wow64=False):
+def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=False, wow64=False, settings=False):
     config = dict(graphics=True, engine='fex-darwin')
     if wow64:
         config['wow64'] = True
@@ -69,6 +69,14 @@ def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=Fal
             images = sorted({path for group in runner['NATIVE_UI'].values() for path in group})
             config['presentation']['nativeUI'] = {
                 path: hashlib.sha256((wine / path).read_bytes()).hexdigest() for path in images
+            }
+        if settings:
+            paths = set(runner['SETTINGS_COMMON'])
+            for feature, consumers in runner['SETTINGS_CONSUMERS'].items():
+                if feature != 'fex.pipeline-archive.v1' or shader_activity:
+                    paths.update(consumers)
+            config['presentation']['settings'] = {
+                path: hashlib.sha256((output / path).read_bytes()).hexdigest() for path in sorted(paths)
             }
         if shader_activity:
             dxmt = output / 'graphics/dxmt-native.framework/Versions/A/dxmt-native'
@@ -86,7 +94,7 @@ def finish(output, target, d3d12, wine_source, *, shader_activity=False, wow64=F
     run(sys.executable, '-IB', HERE / 'verify-images.py', '--graphics', output)
     for name in ('fex-x64-echo.exe', 'fex-x64-cjk.exe'):
         (output / 'probes' / name).rename(output / name)
-    for name in ('runner.py', 'run-fex', 'verify-images.py', 'display-identity.py', 'packages.lock.json'):
+    for name in ('runner.py', 'run-fex', 'verify-images.py', 'display-identity.py', 'graphics.py', 'packages.lock.json'):
         shutil.copy(HERE / name, output)
     shutil.copy(HERE / 'wine-session.sh', output / 'probes')
     # Sealed template. Its internal path stays compatible with older verifiers;
@@ -108,7 +116,7 @@ def finish(output, target, d3d12, wine_source, *, shader_activity=False, wow64=F
     # Use a single verified binary for both paths, including after signing.
     (output / 'bin/wsd').unlink()
     os.link(path, output / 'bin/wsd')
-    graphics_manifest(output, d3d12, signed_display=path, shader_activity=shader_activity, wow64=wow64)
+    graphics_manifest(output, d3d12, signed_display=path, shader_activity=shader_activity, wow64=wow64, settings=True)
     manifest = dict(formatVersion=3, kind='runner', id='fex-darwin-x64', version='0.2.0',
                     name='FineWine FEX x64 · Darwin', root=str(target.resolve()), runner='runner.py', runnerProtocol=1)
     (output / 'runtime.json').write_text(json.dumps(manifest, indent=2) + '\n')
@@ -212,6 +220,7 @@ def package(args):
                 dxmt = runpy.run_path(str(HERE / 'build-dxmt-native.py'))
                 sha256 = dxmt['PREP']['sha256']
                 source = dict(commit=dxmt['DXMT'][0], headers=dxmt['DIRECTX'][0], shaderIPC=sha256(dxmt['SHADER_IPC']),
+                              archiveAdapter=sha256(dxmt['ARCHIVE_ADAPTER']),
                               patches=[dict(name=p.name, sha256=sha256(p)) for p in dxmt['patches'](args.d3d12)])
                 if args.d3d12:
                     source.update(d3d12Header=dxmt['D3D12_SHA'], headerAdapter=sha256(dxmt['D3D12'] / 'd3d12.h'))

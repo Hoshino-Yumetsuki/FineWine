@@ -77,6 +77,12 @@ if [ -f /request/fonts.list ]; then
     done </request/fonts.list
     wine regedit.exe /S 'Z:\request\fonts.reg' >&2
     wineserver -w
+    if [ -f /request/registry-owner ]; then
+        # Publish the managed names only AFTER the guest accepted the edits.
+        # The stamp comes last; an interrupted import must be retried.
+        cp --remove-destination /request/registry-owner ../.finewine-registry.tmp
+        mv -fT ../.finewine-registry.tmp ../.finewine-registry
+    fi
     cp --remove-destination /request/font-id ../.finewine-fonts
 fi
 # All writes go through the userspace filesystem, never through host-side
@@ -127,7 +133,9 @@ find_image() {
 }
 
 wineserver -p0
-wine 'C:\windows\system32\fex-x64-launch.exe' 'Z:\request\argv' 'Z:\request\cwd' 'Z:\result\exit-code' &
+set -- 'Z:\request\argv' 'Z:\request\cwd' 'Z:\result\exit-code'
+if [ -f /request/windows.env ]; then set -- "$@" 'Z:\request\windows.env'; fi
+wine 'C:\windows\system32\fex-x64-launch.exe' "$@" &
 app=$!
 if [ -f /request/architecture ]; then
     for name in wineserver services.exe winedevice.exe; do

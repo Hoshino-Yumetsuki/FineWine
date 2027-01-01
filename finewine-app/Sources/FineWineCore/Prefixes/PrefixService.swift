@@ -117,6 +117,7 @@ public struct PrefixService {
         // A prefix on a runner is only FineWine's folder: its programs run in the target, which
         // is chosen afterwards (runner contract §2A.2). Wine never sets it up.
         if runtime.isRunner {
+            if runtime.id == RuntimeStore.fexRunnerID { prefix.metadata.settings.keepFEXDownloadsInPrefix = true }
             if let runnerTarget, !runnerTarget.isEmpty {
                 prefix.metadata.runnerTarget = runnerTarget
                 try prefixes.save(prefix)

@@ -184,6 +184,7 @@ extension PrefixService {
     /// Starts a run command for a prefix and keeps its pid while it runs.
     func startOnRunner(_ arguments: [String], name: String, setup: (runtime: WineRuntime, client: RunnerClient, target: String),
                        in prefix: Prefix, log: URL, result: URL, notes extraNotes: [String] = [],
+                       launchPolicy: DarwinFEXLaunchPolicy.Invocation? = nil,
                        events: (@Sendable (RunnerEvent) -> Void)?,
                        onExit: @escaping @Sendable (Int32) -> Void) throws -> Int32 {
         let client = setup.client
@@ -192,13 +193,24 @@ extension PrefixService {
         let directory = prefix.directory
         let pidBox = LockedBox<Int32>(0)
         let notes = extraNotes + ["FineWine: runner \(setup.runtime.id) (\(runtimeName)), target \(target)"]
-        let pid = try client.start(arguments, in: directory, log: log, notes: notes, result: result,
+        // RunnerClient logs argv. Never put program variables or the private argument list there.
+        let request = try launchPolicy?.write()
+        var command = arguments + (request.map { ["--launch-policy", $0.path] } ?? [])
+        if DarwinFEXDownloads.isShared(in: prefix), setup.runtime.id == RuntimeStore.fexRunnerID,
+           setup.runtime.runnerHello?.fexSettingsFeatures?.contains(.folders) == true {
+            command.append("--share-downloads")
+        }
+        var started = false
+        defer { if !started, let request { unlink(request.path) } }
+        let pid = try client.start(command, in: directory, log: log, notes: notes, result: result,
                                    onLine: { line in events?(.progress(client.progress(of: line))) },
                                    onExit: { outcome in
+            if let request { unlink(request.path) }
             RunnerProcesses.shared.remove(pidBox.get(), prefix: directory)
             events?(.ended(outcome, message: outcome.message(runtimeName: runtimeName, target: target)))
             onExit(outcome.status)
         })
+        started = true
         pidBox.set(pid)
         RunnerProcesses.shared.add(pid, name: name, prefix: directory)
         return pid
@@ -210,6 +222,7 @@ extension PrefixService {
                         onExit: @escaping @Sendable (Int32) -> Void) throws -> Int32 {
         if program.isCommand, program.windowsPath.hasPrefix("/") {
             return try launchOnRunner(executable: URL(fileURLWithPath: program.windowsPath), arguments: program.arguments,
+                                      isCommand: true, environment: program.environment,
                                       in: prefix, setup: setup, events: events, onExit: onExit)
         }
         let item: RunnerClient.LaunchItem
@@ -218,11 +231,18 @@ extension PrefixService {
         else { throw FineWineError(tr("error.program_missing", program.windowsPath, prefix.name)) }
         let log = logFile(for: prefix, name: program.name)
         let result = runnerResultFile(forLog: log)
+        let policy: DarwinFEXLaunchPolicy.Invocation?
+        if case .path = item {
+            policy = try .init(runtime: setup.runtime, isCommand: program.isCommand, arguments: program.arguments,
+                               environment: program.environment)
+        } else {
+            policy = nil // FEX app keys are probes, not installed games.
+        }
         let arguments = RunnerClient.launchArguments(prefix: prefix.directory, target: setup.target, program: item,
                                                      workingDirectory: program.workingDirectory,
-                                                     arguments: program.arguments, result: result)
+                                                     arguments: policy == nil ? program.arguments : [], result: result)
         return try startOnRunner(arguments, name: program.name, setup: setup, in: prefix, log: log, result: result,
-                                 events: events, onExit: onExit)
+                                 launchPolicy: policy, events: events, onExit: onExit)
     }
 
     func launchOnRunner(tool: WineTool, in prefix: Prefix,
@@ -236,7 +256,8 @@ extension PrefixService {
                                  events: events, onExit: onExit)
     }
 
-    func launchOnRunner(executable: URL, arguments: [String] = [], in prefix: Prefix,
+    func launchOnRunner(executable: URL, arguments: [String] = [], isCommand: Bool = false,
+                        environment: [EnvironmentVariable] = [], in prefix: Prefix,
                         setup: (runtime: WineRuntime, client: RunnerClient, target: String),
                         events: (@Sendable (RunnerEvent) -> Void)?,
                         onExit: @escaping @Sendable (Int32) -> Void) throws -> Int32 {
@@ -244,10 +265,12 @@ extension PrefixService {
         guard ext == "exe" || ext == "msi" else { throw FineWineError(tr("runner.err_file_kind", executable.lastPathComponent)) }
         let log = logFile(for: prefix, name: executable.lastPathComponent)
         let result = runnerResultFile(forLog: log)
+        let policy = try DarwinFEXLaunchPolicy.Invocation(runtime: setup.runtime, isCommand: isCommand,
+                                                          arguments: arguments, environment: environment)
         let command = RunnerClient.runFileArguments(prefix: prefix.directory, target: setup.target, file: executable,
-                                                    arguments: arguments, result: result)
+                                                    arguments: policy == nil ? arguments : [], result: result)
         return try startOnRunner(command, name: executable.lastPathComponent, setup: setup, in: prefix, log: log, result: result,
-                                 events: events, onExit: onExit)
+                                 launchPolicy: policy, events: events, onExit: onExit)
     }
 
     // MARK: Stopping

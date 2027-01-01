@@ -123,6 +123,7 @@ public struct ProfileStore {
             throw FineWineError(tr("profile.err_import_fixes", url.lastPathComponent))
         }
         var profile = file.profile
+        profile.settings.keepFEXDownloadsInPrefix = true // Sharing a profile never transfers a folder grant.
         if profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             profile.name = url.deletingPathExtension().lastPathComponent
         }

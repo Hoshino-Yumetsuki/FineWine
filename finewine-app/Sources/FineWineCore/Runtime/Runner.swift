@@ -335,10 +335,14 @@ public struct RunnerClient: Sendable {
                           isolated: Bool = FineWinePaths.isIsolatedDevelopment) -> [String: String] {
         var env = processEnvironment(from: source, isolated: isolated)
         guard runtimeID == RuntimeStore.fexRunnerID, let command, ["launch", "run-file", "tool"].contains(command),
-              case .success(let hello)? = RunnerHelloCache.shared.hello(self),
-              hello.fexDisplayFeatures?.contains(.shaderOverlay) == true else { return env }
-        env[ShaderOverlay.environmentVariable] = ShaderOverlay.detail.rawValue
-        env["FINEWINE_SHADER_NOTIFY"] = ShaderOverlay.notificationName(isolated: isolated)
+              case .success(let hello)? = RunnerHelloCache.shared.hello(self) else { return env }
+        if hello.fexDisplayFeatures?.contains(.shaderOverlay) == true {
+            env[ShaderOverlay.environmentVariable] = ShaderOverlay.detail.rawValue
+            env["FINEWINE_SHADER_NOTIFY"] = ShaderOverlay.notificationName(isolated: isolated)
+        }
+        if hello.fexSettingsFeatures?.contains(.pipelineArchive) == true {
+            env[DarwinFEXGraphics.globalArchiveVariable] = DarwinFEXGraphics.globalArchiveGiB
+        }
         return env
     }
 

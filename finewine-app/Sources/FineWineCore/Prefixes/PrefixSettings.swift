@@ -615,6 +615,10 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
         didSet { foldersKeptInPrefix = Self.alwaysKeepingDocuments(foldersKeptInPrefix) }
     }
 
+    /// FEX has never exposed Downloads. An ARM profile or an older prefix must
+    /// not implicitly opt in to sharing a folder on the host.
+    public var keepFEXDownloadsInPrefix: Bool = true
+
     static func alwaysKeepingDocuments(_ folders: [ProtectedMacFolder]) -> [ProtectedMacFolder] {
         folders.contains(.documents) ? folders : [.documents] + folders
     }
@@ -804,6 +808,7 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
         startWineAhead = try c.decodeIfPresent(Bool.self, forKey: .startWineAhead) ?? d.startWineAhead
         // A folder this FineWine does not know (from a newer one) is dropped.
         // Settings stored before Documents was always kept get it too.
+        keepFEXDownloadsInPrefix = try c.decodeIfPresent(Bool.self, forKey: .keepFEXDownloadsInPrefix) ?? true
         foldersKeptInPrefix = Self.alwaysKeepingDocuments(((try? c.decodeIfPresent([String].self, forKey: .foldersKeptInPrefix)) ?? nil)
             .map { $0.compactMap(ProtectedMacFolder.init(rawValue:)) } ?? d.foldersKeptInPrefix)
         hideWineExports = try c.decodeIfPresent(Bool.self, forKey: .hideWineExports) ?? d.hideWineExports
@@ -959,25 +964,21 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
         windowsBuild.isEmpty ? windowsVersion.defaultBuild : windowsBuild
     }
 
-    /// `appearance` is the Mac's current look; with it and `macAppearance` on, the edits also
-    /// style Windows controls to match. `displayScale` is the main display's backing scale
-    /// factor (2 on a Retina display), used for automatic DPI.
-    public func registryEdits(replacing previous: PrefixSettings? = nil,
-                              appearance: MacAppearance? = nil,
-                              displayScale: Double = 1) -> [RegistryEdit] {
+    /// Shared by both Wine backends. The previous names are already registry value names;
+    /// normalizing them again could strip a second `.dll` and delete a different override.
+    func windowsRegistryEdits(replacingBuild: Bool, previousOverrides: [String]) -> [RegistryEdit] {
         var edits: [RegistryEdit] = [.string(Self.wineKey, "Version", windowsVersion.rawValue)]
 
         // The build the prefix reports. With none of its own and no default for the version,
         // Wine's own is written back if an earlier one was written, so that switching from
         // Windows 11 (or clearing a typed build) does not leave the old number behind.
-        if let build = effectiveWindowsBuild ?? (previous?.effectiveWindowsBuild != nil ? windowsVersion.wineBuild : nil) {
+        if let build = effectiveWindowsBuild ?? (replacingBuild ? windowsVersion.wineBuild : nil) {
             edits.append(.string(Self.currentVersionKey, "CurrentBuild", build))
             edits.append(.string(Self.currentVersionKey, "CurrentBuildNumber", build))
         }
 
         let current = Set(dllOverrides.map { DLLOverride.normalizedName($0.name) })
-        for old in previous?.dllOverrides ?? [] {
-            let name = DLLOverride.normalizedName(old.name)
+        for name in previousOverrides {
             if !name.isEmpty, !current.contains(name) { edits.append(.delete(Self.overridesKey, name)) }
         }
         for override in dllOverrides {
@@ -985,18 +986,32 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
             guard !name.isEmpty else { continue }
             edits.append(.string(Self.overridesKey, name, override.order.rawValue))
         }
+        return edits
+    }
 
+    func virtualDesktopEdits(removeIfDisabled: Bool) -> [RegistryEdit] {
+        guard let desktop = virtualDesktop else {
+            // Like winecfg, disable the desktop without erasing its remembered size.
+            return removeIfDisabled ? [.delete(Self.explorerKey, "Desktop")] : []
+        }
+        return [.string(Self.explorerKey, "Desktop", "Default"),
+                .string(Self.desktopsKey, "Default", "\(desktop.width)x\(desktop.height)")]
+    }
+
+    /// `appearance` is the Mac's current look; with it and `macAppearance` on, the edits also
+    /// style Windows controls to match. `displayScale` is the main display's backing scale
+    /// factor (2 on a Retina display), used for automatic DPI.
+    public func registryEdits(replacing previous: PrefixSettings? = nil,
+                              appearance: MacAppearance? = nil,
+                              displayScale: Double = 1) -> [RegistryEdit] {
+        let names = previous?.dllOverrides.map { DLLOverride.normalizedName($0.name) } ?? []
+        var edits = windowsRegistryEdits(replacingBuild: previous?.effectiveWindowsBuild != nil, previousOverrides: names)
         edits.append(.string(Self.macDriverKey, "RetinaMode", retinaMode ? "y" : "n"))
         edits.append(.string(Self.macDriverKey, "LeftOptionIsAlt", leftOptionIsAlt ? "y" : "n"))
         edits.append(.string(Self.macDriverKey, "RightOptionIsAlt", rightOptionIsAlt ? "y" : "n"))
         edits.append(dpiEdit(displayScale: displayScale))
 
-        if let desktop = virtualDesktop {
-            edits.append(.string(Self.explorerKey, "Desktop", "Default"))
-            edits.append(.string(Self.desktopsKey, "Default", "\(desktop.width)x\(desktop.height)"))
-        } else {
-            edits.append(.delete(Self.explorerKey, "Desktop"))
-        }
+        edits += virtualDesktopEdits(removeIfDisabled: true)
 
         // The localized names of Windows' Chinese, Japanese and Korean fonts (宋体, ＭＳ ゴシック,
         // 맑은 고딕, ...); the runtime's wine.inf maps the English ones. See CJKFonts.

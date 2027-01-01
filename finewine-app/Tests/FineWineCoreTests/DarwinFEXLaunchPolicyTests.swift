@@ -1,0 +1,293 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+import XCTest
+@testable import FineWineCore
+
+final class DarwinFEXLaunchPolicyTests: XCTestCase {
+    private func wire(_ input: [String: Any]) throws -> [String: Any] {
+        let data = try JSONSerialization.data(withJSONObject: input)
+        let plan = try DarwinFEXLaunchPolicy(input: data, displayScale: 1)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(plan)) as? [String: Any])
+    }
+
+    private func launch(_ settings: PrefixSettings = PrefixSettings(), exe: String = "game.exe", id: String? = nil,
+                        command: Bool = false, variables: [(String, String)] = []) throws -> [String: Any] {
+        var launch: [String: Any] = ["executable": exe, "isCommand": command,
+                                     "environment": variables.map { ["name": $0.0, "value": $0.1] }]
+        launch["steamAppID"] = id
+        let saved = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings))
+        return try wire(["settings": saved, "launch": launch])
+    }
+
+    func testLegacySettingsAndOptionalEnvelopeKeepRegistryOwnershipIndependent() throws {
+        let bare = try wire(["dpi": 144, "unknownOldOption": true, "launch": "ignored"])
+        let wrapped = try wire(["settings": ["dpi": 144], "launch": NSNull(), "previousRegistry": NSNull()])
+        XCTAssertEqual(bare as NSDictionary, wrapped as NSDictionary)
+        XCTAssertEqual(bare["dpi"] as? Int, 144)
+        for key in ["prependArguments", "guestEnvironment", "windowsEnvironment", "dllOverrides"] { XCTAssertNil(bare[key]) }
+        let previous: [String: Any] = ["version": 1, "managedBuild": false, "overrides": ["old"], "managedDesktop": false]
+        var request: [String: Any] = ["settings": [:], "previousRegistry": previous]
+        let registry = try XCTUnwrap(try wire(request)["wineRegistry"] as? [String: Any])
+        let script = try XCTUnwrap(Data(base64Encoded: try XCTUnwrap(registry["data"] as? String)))
+        XCTAssertTrue(try XCTUnwrap(String(data: script, encoding: .utf16)).contains("\"old\"=-"))
+        request["launch"] = ["executable": "Endfield.exe", "isCommand": false] as [String: Any]
+        let withLaunch = try wire(request)
+        XCTAssertEqual(withLaunch["wineRegistry"] as? NSDictionary, registry as NSDictionary)
+        XCTAssertEqual(withLaunch["prependArguments"] as? [String], ["-force-d3d11"])
+        request["previousRegistry"] = ["version": 999]
+        XCTAssertThrowsError(try wire(request))
+        XCTAssertThrowsError(try wire(["settings": [:], "launch": ["executable": "game.exe"]]))
+    }
+
+    func testExecutableFixesUseOriginalBasenameNotTheCommandOrStagingPath() throws {
+        var settings = PrefixSettings()
+        for exe in [#"C:\Games\EndField.EXE"#, "/tmp/game/ENDFIELD.exe", "endfield.exe"] {
+            let actual = try launch(settings, exe: exe, id: "1361210")
+            XCTAssertEqual(actual["prependArguments"] as? [String], ["-force-d3d11"])
+            XCTAssertEqual(actual["guestEnvironment"] as? [String: String], ["WINE_IGNORE_STARTUP_SHOW_WINDOW": "1"])
+            XCTAssertNil(actual["executable"])
+            XCTAssertNil(actual["steamAppID"])
+        }
+        for other in ["NotEndfield.exe", #"C:\Endfield.exe\launcher.exe"#, "input.exe"] {
+            XCTAssertEqual(try launch(exe: other)["prependArguments"] as? [String], [])
+        }
+        settings.gameFixChanges = GameFixChanges(off: [.launchArguments, .ignoreStartupShowWindow], added: [.noSHAInOpenSSL])
+        let changed = try launch(settings, exe: "Endfield.exe", id: "1361210")
+        XCTAssertEqual(changed["prependArguments"] as? [String], [])
+        XCTAssertEqual(changed["guestEnvironment"] as? [String: String], ["OPENSSL_ia32cap": "~0x20000000"])
+        settings.gameFixChanges.off = []
+        for command in [true, false] {
+            settings.gameFixes = command
+            let plan = try launch(settings, exe: "Endfield.exe", id: "500810", command: command, variables: [("MyFlag", "yes")])
+            XCTAssertEqual(plan["prependArguments"] as? [String], [])
+            XCTAssertEqual(plan["guestEnvironment"] as? [String: String], [:])
+            XCTAssertEqual(plan["dllOverrides"] as? [String: String], [:])
+            XCTAssertEqual(plan["windowsEnvironment"] as? [String: String], ["MyFlag": "yes"])
+        }
+    }
+
+    func testOnlySupportedSwitchesAndLastExplicitValuesWin() throws {
+        var settings = PrefixSettings()
+        settings.gameFixChanges = GameFixChanges(added: [.kosmicKrispFakeDepthBounds])
+        let key = "WINE_IGNORE_STARTUP_SHOW_WINDOW"
+        settings.environment = [EnvironmentVariable(name: key, value: "0"), EnvironmentVariable(name: "WINEDEBUG", value: "+pid"),
+                                EnvironmentVariable(name: "LC_CTYPE", value: "de_DE")]
+        let prefix = try launch(settings, id: "1361210")
+        XCTAssertEqual(prefix["guestEnvironment"] as? [String: String], [key: "0"])
+        XCTAssertEqual(prefix["debugChannels"] as? String, "+pid")
+        settings.debugLogging = true
+        settings.metalPipelineArchive = true
+        let plan = try launch(settings, id: "1361210", variables: [(key, "0"), (key, "1"), ("LC_CTYPE", "ja_JP"),
+                                                                  ("WINEDEBUG", "-all"), ("LANG", "fr_CA")])
+        XCTAssertEqual(plan["guestEnvironment"] as? [String: String], [key: "1"])
+        XCTAssertEqual(plan["debugChannels"] as? String, "-all")
+        XCTAssertEqual((plan["dxmt"] as? [String: Any])?["logArchive"] as? Bool, true)
+        XCTAssertEqual((plan["locale"] as? [String: String])?["LC_CTYPE"], "ja_JP.UTF-8")
+        XCTAssertEqual((plan["locale"] as? [String: String])?["LANG"], "fr_CA.UTF-8")
+        XCTAssertEqual(plan["windowsEnvironment"] as? [String: String], [:])
+        for pair in [(key, "secret"), ("OPENSSL_ia32cap", "secret"), ("WINEDEBUG", "secret;"), ("LANG", "secret;")] {
+            XCTAssertThrowsError(try launch(variables: [pair])) { XCTAssertFalse($0.localizedDescription.contains("secret")) }
+        }
+    }
+
+    func testPortableHeapSwitchesHonorKnownOffAddedAndExplicitProgramValues() throws {
+        for (id, kind, name) in [("1183470", GameFixKind.heapDelayFree, "WINE_HEAP_DELAY_FREE"),
+                                 ("553850", .heapZeroMemory, "WINE_HEAP_ZERO_MEMORY"),
+                                 ("71230", .heapTopDown, "WINE_HEAP_TOP_DOWN")] {
+            var settings = PrefixSettings()
+            XCTAssertEqual(try launch(id: id)["guestEnvironment"] as? [String: String], [name: "1"])
+            settings.gameFixChanges.off = [kind]
+            XCTAssertEqual(try launch(settings, id: id)["guestEnvironment"] as? [String: String], [:])
+            settings.gameFixChanges.added = [kind]
+            XCTAssertEqual(try launch(settings)["guestEnvironment"] as? [String: String], [name: "1"])
+            settings.environment = [EnvironmentVariable(name: name, value: "0")]
+            XCTAssertEqual(try launch(settings, id: id)["guestEnvironment"] as? [String: String], [name: "0"])
+            let explicit = try launch(settings, id: id, variables: [(name, "1")])
+            XCTAssertEqual(explicit["guestEnvironment"] as? [String: String], [name: "1"])
+            XCTAssertEqual(explicit["windowsEnvironment"] as? [String: String], [:])
+            XCTAssertThrowsError(try launch(variables: [(name, "2")]))
+        }
+    }
+
+    func testCPUCountAllowsOnlyCanonicalDecimalAndNeverAnAffinityList() throws {
+        let name = "WINE_CPU_TOPOLOGY"
+        var settings = PrefixSettings()
+        XCTAssertEqual(try launch(id: "607890")["guestEnvironment"] as? [String: String], [name: "16"])
+        settings.gameFixChanges.off = [.processorLimit]
+        XCTAssertEqual(try launch(settings, id: "607890")["guestEnvironment"] as? [String: String], [:])
+        settings.gameFixChanges.processorLimit = 8
+        XCTAssertEqual(try launch(settings, id: "607890")["guestEnvironment"] as? [String: String], [name: "8"])
+        XCTAssertEqual(try launch(settings, id: "607890", command: true)["guestEnvironment"] as? [String: String], [:])
+        settings.environment = [EnvironmentVariable(name: name, value: "4")]
+        XCTAssertEqual(try launch(settings)["guestEnvironment"] as? [String: String], [name: "4"])
+        for limit in GameFixKind.processorLimits {
+            let plan = try launch(settings, variables: [(name, String(limit))])
+            XCTAssertEqual(plan["guestEnvironment"] as? [String: String], [name: String(limit)])
+            XCTAssertEqual(plan["windowsEnvironment"] as? [String: String], [:])
+        }
+        for invalid in ["", "0", "65", "-1", "01", "+1", " 3", "3\n", "３", "1.0", "0x10", "8:0,1", "2;private=1"] {
+            XCTAssertThrowsError(try launch(settings, variables: [(name, invalid)])) {
+                XCTAssertFalse($0.localizedDescription.contains("private"))
+            }
+        }
+    }
+
+    func testDLLDefaultsYieldToRegistryThenExplicitOrdersWithoutReplacingRunnerDLLs() throws {
+        var settings = PrefixSettings()
+        let key = "WINEDLLOVERRIDES"
+        XCTAssertEqual(try launch(id: "500810")["dllOverrides"] as? [String: String], ["ddraw": "n,b"])
+        settings.gameFixChanges.off = [.dllOverrides]
+        XCTAssertEqual(try launch(settings, id: "500810")["dllOverrides"] as? [String: String], [:])
+        settings.gameFixChanges.off = []
+        settings.dllOverrides = [DLLOverride(name: "DDraw.dll", order: .builtin)]
+        XCTAssertEqual(try launch(settings, id: "500810")["dllOverrides"] as? [String: String], [:])
+        settings.environment = [EnvironmentVariable(name: key, value: "dinput=n;ddraw=b,n")]
+        XCTAssertEqual(try launch(settings, id: "500810")["dllOverrides"] as? [String: String], ["dinput": "n", "ddraw": "b,n"])
+        let value = "winedbg.exe=n;winemenubuilder.exe=n;d3d11,dxgi,d3d12=n;DDRAW.dll,winmm=b;gameinput=;secret=n"
+        let plan = try launch(settings, id: "500810", variables: [(key, value)])
+        XCTAssertEqual(plan["dllOverrides"] as? [String: String], ["ddraw": "b", "winmm": "b", "gameinput": "d"])
+        XCTAssertEqual(plan["windowsEnvironment"] as? [String: String], [:])
+        XCTAssertThrowsError(try launch(variables: [(key, "ddraw=b=secret")]))
+    }
+
+    func testWindowsValuesStaySeparateAndCannotControlTheRuntime() throws {
+        let reserved = ["Path", "DYLD_INSERT_LIBRARIES", "Ld_Preload", "WINEARCH", "wineprefix", "wine_cpu_topology",
+                        "wine_heap_delay_free", "Wine_Heap_Top_Down", "wine_heap_zero_memory", "wineDllOverrides", "FexDarwin_BIND",
+                        "FEX_MULTIBLOCK", "FINEWINE_STARRAIL_WORKAROUNDS", "FINEWINE_HIDE_WINE_EXPORTS", "FINEWINE_MAC_FONT",
+                        "WINEDLLPATH", "WINELOADER", "COMSPEC", "__COMPAT_LAYER", "SystemRoot", "PROCESSOR_ARCHITECTURE",
+                        "PROCESSOR_ARCHITEW6432", "NUMBER_OF_PROCESSORS", "SteamAppId", "SSL_CERT_FILE", "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
+                        "NODE_OPTIONS", "DOTNET_STARTUP_HOOKS", "DXMT_CONFIG", "kk_fake_depth_bounds", "NPT_DEBUG", "VTEST_SOCKET_NAME"]
+        for key in reserved + ["", "1NAME", "A=B", "非ASCII", "foo\0bar", "winedebug", "lang", "openssl_ia32cap"] {
+            XCTAssertFalse(DarwinFEXLaunchPolicy.supportsEnvironmentVariable(key), key)
+        }
+        for key in DarwinFEXLaunchPolicy.allowedNames.union(["Foo", "_Base", "Game_Language3"]) {
+            XCTAssertTrue(DarwinFEXLaunchPolicy.supportsEnvironmentVariable(key), key)
+        }
+        XCTAssertFalse(DarwinFEXLaunchPolicy.allowedNames.contains("Foo"))
+        XCTAssertEqual(Set(DarwinFEXLaunchPolicy.switches), [.heapDelayFree, .heapZeroMemory, .heapTopDown,
+                                                             .processorLimit, .ignoreStartupShowWindow, .noSHAInOpenSSL])
+        var settings = PrefixSettings()
+        settings.starRailWorkarounds = false
+        settings.hideWineExports = true
+        settings.environment = reserved.map { EnvironmentVariable(name: $0, value: "private-blocked") }
+        settings.environment += [EnvironmentVariable(name: "Foo", value: "prefix"), EnvironmentVariable(name: "_Base", value: "")]
+        let app = reserved.map { ($0, "private-blocked") } + [("FOO", "first"), ("fOo", "末尾 = private-game-value")]
+        var plan = try launch(settings, exe: "StarRail.exe", variables: app)
+        let windows = plan.removeValue(forKey: "windowsEnvironment") as? [String: String]
+        XCTAssertEqual(windows, ["fOo": "末尾 = private-game-value", "_Base": ""])
+        XCTAssertEqual(plan["guestEnvironment"] as? [String: String], [:])
+        let text = String(decoding: try JSONSerialization.data(withJSONObject: plan), as: UTF8.self)
+        XCTAssertFalse(text.contains("private-"))
+        XCTAssertFalse(text.contains("StarRail"))
+    }
+
+    func testWindowsLimitsAreUTF8AndIncludeRecordDelimiters() throws {
+        let maxName = String(repeating: "X", count: 64)
+        let full = String(repeating: "🙂", count: 1024)
+        let entries = (0..<64).map { ("K\($0)", "v") }
+        let almostFull = (0..<7).map { ("K\($0)", full) }
+        let tail = String(repeating: "a", count: 32766 - 7 * 4100 - 4)
+        for good in [[(maxName, full)], entries, almostFull + [("K7", tail)]] {
+            XCTAssertEqual(try (launch(variables: good)["windowsEnvironment"] as? [String: String])?.count, good.count)
+        }
+        for bad in [[("1bad", "x")], [("bad=name", "x")], [(maxName + "A", "x")], [("K", full + "x")],
+                    [("K", "private\0value")], [("K", "private\nvalue")], [("K", "private\u{85}")],
+                    entries + [("one_more", "x")], almostFull + [("K7", tail + "a")]] {
+            XCTAssertThrowsError(try launch(variables: bad)) { XCTAssertFalse($0.localizedDescription.contains("private")) }
+        }
+    }
+}
+
+extension DarwinFEXLaunchPolicyTests {
+    private func runtime(_ fake: FakeRunner, id: String = RuntimeStore.fexRunnerID) throws -> WineRuntime {
+        let manifest = try JSONDecoder().decode(RuntimeManifest.self, from: Data(fake.manifestJSON(id: id).utf8))
+        return WineRuntime(manifest: manifest, root: fake.root, kind: .external)
+    }
+
+    func testOnlyNegotiatedFEXReceivesPrivateProgramAndRunFileRequests() throws {
+        let sandbox = Sandbox()
+        let hello = #"{"protocol":1,"runner":"fex-darwin-x64","features":["fex.darwin.v1","fex.launch-policy.v1"]}"#
+        let fake = FakeRunner(in: sandbox, hello: hello)
+        let capture = #"--launch-policy) /bin/cp -p "$2" "$DIR/request.json" || exit 126; shift 2;;"#
+        sandbox.write(FakeRunner.script.replacingOccurrences(of: "--prefix)", with: capture + "\n--prefix)"), to: fake.executable)
+        let backend = try runtime(fake)
+        let setup = (runtime: backend, client: try XCTUnwrap(backend.runnerClient), target: "x64")
+        let prefix = Prefix(metadata: PrefixMetadata(name: "FEX", runtimeID: backend.id), directory: sandbox.root)
+        let service = PrefixService(paths: sandbox.paths, runner: RecordingRunner())
+        let host = sandbox.root.appendingPathComponent("Endfield.exe")
+        sandbox.write("MZ", to: host)
+        let guest = #"C:\Games\Endfield.exe"#
+        let args = ["--private-argument", "two words", "-force-d3d11", "", "--result"]
+        for (path, command, verb) in [(guest, false, "launch"), (guest, true, "launch"), (host.path, true, "run-file")] {
+            var program = Program(name: "Game", windowsPath: path, arguments: args,
+                                  workingDirectory: command ? "" : #"C:\Games"#, environment: [
+                                    EnvironmentVariable(name: "Game_Flag", value: "private-variable"),
+                                    EnvironmentVariable(name: "DYLD_INSERT_LIBRARIES", value: "blocked"),
+                                    EnvironmentVariable(name: "WINEDLLOVERRIDES", value: "winedbg.exe=n;ddraw=b")])
+            program.isCommand = command
+            let status = LockedBox<Int32?>(nil)
+            _ = try service.launchOnRunner(program, in: prefix, setup: setup, events: nil, onExit: { status.set($0) })
+            XCTAssertTrue(waitUntil { status.get() != nil })
+            XCTAssertEqual(status.get(), 0)
+            let call = try XCTUnwrap(fake.calls(verb).last)
+            XCTAssertTrue(call.contains(path))
+            if !command { XCTAssertTrue(call.contains(#"C:\Games"#)) }
+            XCTAssertFalse(call.contains("--arg"))
+            XCTAssertFalse(call.joined().contains("private-"))
+            XCTAssertNil(fake.environment(of: verb)["Game_Flag"])
+            let index = try XCTUnwrap(call.firstIndex(of: "--launch-policy"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: call[index + 1]))
+            let copy = fake.root.appendingPathComponent("request.json")
+            let attributes = try FileManager.default.attributesOfItem(atPath: copy.path)
+            XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: copy)) as? [String: Any])
+            XCTAssertEqual(Set(request.keys), ["isCommand", "arguments", "environment"])
+            XCTAssertEqual(request["isCommand"] as? Bool, command)
+            XCTAssertEqual(request["arguments"] as? [String], args)
+            XCTAssertEqual(request["environment"] as? [[String: String]], [["name": "Game_Flag", "value": "private-variable"],
+                                                                          ["name": "WINEDLLOVERRIDES", "value": "ddraw=b"]])
+            let log = try XCTUnwrap(call.firstIndex(of: "--result"))
+            let url = URL(fileURLWithPath: call[log + 1]).deletingPathExtension().deletingPathExtension().appendingPathExtension("log")
+            XCTAssertFalse(try String(contentsOf: url, encoding: .utf8).contains("private-"))
+        }
+        let status = LockedBox<Int32?>(nil)
+        _ = try service.launchOnRunner(executable: host, in: prefix, setup: setup, events: nil, onExit: { status.set($0) })
+        XCTAssertTrue(waitUntil { status.get() != nil })
+        let data = try Data(contentsOf: fake.root.appendingPathComponent("request.json"))
+        let fileRequest = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(fileRequest["isCommand"] as? Bool, false)
+        XCTAssertEqual(fileRequest["arguments"] as? [String], [])
+        XCTAssertEqual(fileRequest["environment"] as? [[String: String]], [])
+        let probe = Program(name: "Probe", windowsPath: guest, runnerKey: "architecture")
+        status.set(nil)
+        _ = try service.launchOnRunner(probe, in: prefix, setup: setup, events: nil, onExit: { status.set($0) })
+        XCTAssertTrue(waitUntil { status.get() != nil })
+        XCTAssertFalse(try XCTUnwrap(fake.calls("launch").last).contains("--launch-policy"))
+        for arg in ["secret\0", "secret\n", String(repeating: "x", count: 32767)] {
+            XCTAssertThrowsError(try DarwinFEXLaunchPolicy.Invocation(runtime: backend, isCommand: false,
+                                                                      arguments: [arg], environment: []))
+        }
+    }
+
+    func testOldAndUnrelatedRunnersKeepArgvAndNeverReceiveProgramVariables() throws {
+        let sandbox = Sandbox()
+        for (id, features) in [(RuntimeStore.fexRunnerID, ["fex.darwin.v1"]), (RuntimeStore.fexRunnerID, ["fex.launch-policy.v1"]),
+                               ("other", ["fex.darwin.v1", "fex.launch-policy.v1"])] {
+            let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: features)
+            let fake = FakeRunner(in: sandbox, hello: String(decoding: try JSONEncoder().encode(hello), as: UTF8.self))
+            let backend = try runtime(fake, id: id)
+            let setup = (runtime: backend, client: try XCTUnwrap(backend.runnerClient), target: "x64")
+            let prefix = Prefix(metadata: PrefixMetadata(name: "Old", runtimeID: id), directory: sandbox.root)
+            let program = Program(name: "Old", windowsPath: #"C:\Game.exe"#, arguments: ["normal"],
+                                  environment: [EnvironmentVariable(name: "MyValue", value: "private-variable")])
+            let service = PrefixService(paths: sandbox.paths, runner: RecordingRunner())
+            let status = LockedBox<Int32?>(nil)
+            _ = try service.launchOnRunner(program, in: prefix, setup: setup, events: nil, onExit: { status.set($0) })
+            XCTAssertTrue(waitUntil { status.get() != nil })
+            let call = try XCTUnwrap(fake.calls("launch").first)
+            XCTAssertEqual(call[try XCTUnwrap(call.firstIndex(of: "--arg")) + 1], "normal")
+            XCTAssertFalse(call.contains("--launch-policy"))
+            XCTAssertFalse(call.joined().contains("private-variable"))
+            XCTAssertNil(fake.environment(of: "launch")["MyValue"])
+        }
+    }
+}

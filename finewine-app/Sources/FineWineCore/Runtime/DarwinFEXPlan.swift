@@ -17,6 +17,22 @@ extension RunnerHello {
         case nativeFont = "fex.native-font.v1"
     }
 
+    /// Per-prefix controls require a matching settings adapter and its backend.
+    /// Do not infer them from the display contract or the Wine version.
+    public enum FEXSettingsFeature: String, CaseIterable, Sendable {
+        case registry = "fex.registry.v1"
+        case launchPolicy = "fex.launch-policy.v1"
+        case folders = "fex.folders.v1"
+        case input = "fex.input.v1"
+        case audioPeriod = "fex.audio-period.v1"
+        case pipelineArchive = "fex.pipeline-archive.v1"
+    }
+
+    public var fexSettingsFeatures: Set<FEXSettingsFeature>? {
+        guard isDarwinFEX else { return nil }
+        return Set(FEXSettingsFeature.allCases.filter { has($0.rawValue) })
+    }
+
     public var isDarwinFEX: Bool {
         self.protocol == RuntimeManifest.runnerProtocolVersion && runner == RuntimeStore.fexRunnerID && has("fex.darwin.v1")
     }
@@ -28,7 +44,7 @@ extension RunnerHello {
 }
 
 /// A narrow projection of the app's launch policy for the process runner.
-/// The helper never forwards arbitrary environment, Wine version or architecture
+/// The helper never forwards arbitrary host environment or architecture
 /// controls to the native launcher. The same decoder handles old prefix metadata.
 public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
     public let retinaMode: Bool
@@ -41,13 +57,18 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
     public let renderPercent: Int
     public let dpi: Int
     public let registry: Data
+    public let wineRegistry: DarwinFEXRegistry
+    public let input: DarwinFEXInput
+    public let dxmt: DarwinFEXGraphics
+    public let keepDownloads: Bool
     public let initialColors: Data?
     public let debugChannels: String
     public let fex: [String]
     public let locale: [String: String]
 
     /// Only the runner knows whether the prefix is new. Keep the seed separate from recurring DPI edits.
-    public init(settings: PrefixSettings, displayScale: Double, initialAppearance: MacAppearance? = nil) throws {
+    public init(settings: PrefixSettings, displayScale: Double, initialAppearance: MacAppearance? = nil,
+                previousRegistry: DarwinFEXRegistry.State? = nil) throws {
         guard displayScale.isFinite, displayScale > 0,
               settings.automaticDPI || PrefixSettings.dpiRange.contains(settings.dpi) else {
             throw FineWineError("invalid display scale or manual DPI")
@@ -62,7 +83,13 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
         // WSD scales the D3D picture at presentation, independently of the guest desktop size.
         renderPercent = settings.renderScaleForBackend(automaticUpscaling: false) ?? 100
         dpi = settings.effectiveDPI(displayScale: displayScale)
+        // Leave the DPI-only field readable by legacy launchers. The versioned
+        // settings adapter imports the combined script, not both copies.
         registry = RegistryFile.data([settings.dpiEdit(displayScale: displayScale)])
+        wineRegistry = try DarwinFEXRegistry(settings: settings, displayScale: displayScale, replacing: previousRegistry)
+        input = DarwinFEXInput(settings: settings)
+        dxmt = try DarwinFEXGraphics(settings: settings)
+        keepDownloads = settings.keepFEXDownloadsInPrefix
         if let initialAppearance {
             initialColors = RegistryFile.data(MacStyle.colorEdits(for: initialAppearance) +
                                                [MacStyle.themeEdit(for: initialAppearance)])

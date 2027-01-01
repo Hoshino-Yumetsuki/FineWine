@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
+"""Verify settings in AMD64 Windows processes. Only uses a disposable HOME and prefix.
+
+python3 -IB tests/runtime/fex-x64-settings.py PACKAGED_RUNNER --work NEW_DIRECTORY
+"""
+import argparse
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import uuid
+
+HERE = Path(__file__).resolve().parent
+SMOKE = runpy.run_path(str(HERE / 'fex-x64-smoke.py'))
+
+
+def exercise(smoke, home):
+    features = set(smoke.query('hello')['features'])
+    expected = {'fex.registry.v1', 'fex.launch-policy.v1', 'fex.folders.v1', 'fex.input.v1', 'fex.audio-period.v1'}
+    if expected - features:
+        raise ValueError('missing settings contracts: ' + str(sorted(expected - features)))
+    smoke.env['FW_PARENT_ONLY'] = 'must not reach the guest'
+    downloads = home / 'Downloads'
+    downloads.mkdir(mode=0o700)
+    marker = downloads / 'FineWineTest.txt'
+    marker.write_bytes(b'marker')
+    exe = home / 'settings.exe'
+    subprocess.run(['x86_64-w64-mingw32-gcc', '-O2', '-Wall', '-Wextra', '-Werror', '-municode', '-s',
+                    HERE / 'fex-x64-settings.c', '-o', exe, '-ladvapi32', '-lntdll'], env=smoke.env, check=True)
+    meta = smoke.prefixes['A'] / 'finewine.json'
+    data = json.loads(meta.read_bytes())
+    state = home / 'Library/Application Support/FineWine-FEX-Darwin' / data['id']
+    guest = state / 'home/prefix'
+    overrides = [dict(id=str(uuid.uuid4()), name='FineWineFixture.DLL', order='builtin,native')]
+    env = [dict(id=str(uuid.uuid4()), name=name, value=value) for name, value in
+           [('DEMO_OVERRIDE', 'prefix'), ('DEMO_PREFIX', 'prefix'), ('WINEPREFIX', 'invalid')]]
+    settings = dict(windowsVersion='win11', windowsBuild='22451', automaticDPI=False, dpi=132, dllOverrides=overrides,
+                    environment=env, gameFixChanges=dict(processorLimit=2), keepFEXDownloadsInPrefix=False)
+    data['settings'] = settings
+    meta.write_text(json.dumps(data))
+    policy = home / 'tmp' / f'finewine-fex-launch-{uuid.uuid4()}.json'
+    for tag, custom, shared in [('private', True, False), ('shared', True, True), ('rollback', False, False),
+                                ('repeat', False, False)]:
+        if not custom:
+            data['settings'] = dict(windowsVersion='win10', automaticDPI=False, dpi=96)
+            meta.write_text(json.dumps(data))
+        record = dict(arguments=['custom' if custom else 'reset', 'shared' if shared else 'private'], isCommand=False,
+                      environment=[dict(name='Demo_Override', value='program=OK $HOME')] if custom else [])
+        policy.write_text(json.dumps(record))
+        policy.chmod(0o600)
+        args = ['--file', exe, '--launch-policy', policy]
+        if shared:
+            args.append('--share-downloads')
+        smoke.start(tag, 'run-file', 'A', *args)
+        out = smoke.finish(tag)
+        smoke.require(tag, b'settings: PASS' in out and b'program=OK' not in smoke.log(tag, 'stderr').read_bytes(),
+                      'missing settings result or leaked environment')
+        print(out.decode('ascii').strip(), flush=True)
+        stamp = (guest / '.finewine-fonts').stat().st_mtime_ns
+        if tag in ('shared', 'repeat'):
+            smoke.require(tag, stamp == previous, 'unchanged settings triggered a registry import')
+        previous = stamp
+        smoke.require(tag, marker.read_bytes() == (b'marker' if tag == 'private' else b'marker!'),
+                      'incorrect scoped Downloads binding')
+        smoke.require(tag, not (guest / 'drive_c/users/user/Downloads').is_symlink(), 'persistent Downloads link')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('root', type=Path)
+    parser.add_argument('--work', type=Path, required=True)
+    args = parser.parse_args()
+    root, work = args.root.resolve(strict=True), args.work.resolve()
+    if work.is_relative_to(root):
+        parser.error('choose a new directory outside the runner')
+    work.mkdir(mode=0o700, exist_ok=False)
+    with tempfile.TemporaryDirectory(dir=work) as tmp:
+        home = Path(tmp)
+        smoke = SMOKE['Smoke'](root, work, home)
+        del smoke.prefixes['B']
+        try:
+            exercise(smoke, home)
+        finally:
+            if not smoke.cleanup():
+                raise RuntimeError('test prefix did not stop')
+    print('fex-x64-settings: PASS')
+
+
+if __name__ == '__main__':
+    main()

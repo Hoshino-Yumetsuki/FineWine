@@ -6,12 +6,11 @@ import FineWineCore
 // bar. NSScreen.main would follow the focus to unrelated windows and monitors.
 do {
     let input = FileHandle.standardInput.readDataToEndOfFile()
-    let settings = try JSONDecoder().decode(PrefixSettings.self, from: input)
     let scale = NSScreen.screens.first?.backingScaleFactor ?? 1
     let appearance = MainActor.assumeIsolated {
         MacAppearance.resolve(NSAppearance.currentDrawing(), displayScale: scale)
     }
-    let plan = try DarwinFEXPlan(settings: settings, displayScale: scale, initialAppearance: appearance)
+    let plan = try DarwinFEXLaunchPolicy(input: input, displayScale: scale, initialAppearance: appearance)
     FileHandle.standardOutput.write(try JSONEncoder().encode(plan))
 } catch {
     // Don't include untrusted settings values in the runner's diagnostic stream.

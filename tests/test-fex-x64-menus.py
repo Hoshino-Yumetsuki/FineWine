@@ -126,6 +126,21 @@ class MenuResources(unittest.TestCase):
         (output / 'bin').mkdir()
         (output / 'bin/wsd').touch()
         (output / 'bin/FineWineRunnerPlan').write_bytes(b'plan')
+        # A production finish seals every settings consumer. Keep this fixture
+        # independent of the installed Wine, input driver and launch stub.
+        runner = runpy.run_path(str(SCRIPTS / 'runner.py'))
+        for feature, consumers in runner['SETTINGS_CONSUMERS'].items():
+            if feature == 'fex.pipeline-archive.v1':
+                continue
+            for relative in consumers:
+                path = output / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(relative.encode())
+        for paths in runner['NATIVE_UI'].values():
+            for relative in paths:
+                path = output / runner['WINE_LIB'] / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(relative.encode())
         finish = runpy.run_path(str(SCRIPTS / 'build.py'))['finish']
         signed = []
 

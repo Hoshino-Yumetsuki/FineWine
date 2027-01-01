@@ -2,6 +2,7 @@
  * Guest-side launcher for self-built AMD64 tests. The argv file contains
  * UTF-8 records separated by NUL. One final NUL terminates the last record;
  * use two final NULs for a trailing empty argument. Empty cwd means inherit.
+ * An optional last file contains NUL-terminated UTF-8 NAME=VALUE records.
  * Launcher success means the unsigned child exit code was published.
  */
 #define WIN32_LEAN_AND_MEAN
@@ -23,20 +24,25 @@ static BOOL error(const char *step, DWORD code)
     return FALSE;
 }
 
-static BOOL read_utf8(const WCHAR *path, WCHAR *text, int *length)
+static BOOL read_input(const WCHAR *path, char *bytes, DWORD capacity, DWORD *count)
 {
-    static char bytes[3 * LIMIT + 3];
     LARGE_INTEGER size;
-    DWORD count = 0, offset = 0, err = 0;
+    DWORD err = 0;
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (file == INVALID_HANDLE_VALUE) return error("open input", GetLastError());
     if (!GetFileSizeEx(file, &size)) err = GetLastError();
-    else if ((ULONGLONG)size.QuadPart > sizeof(bytes)) err = ERROR_FILE_TOO_LARGE;
-    else if (!ReadFile(file, bytes, (DWORD)size.QuadPart, &count, NULL)) err = GetLastError();
-    else if (count != size.QuadPart) err = ERROR_HANDLE_EOF;
+    else if ((ULONGLONG)size.QuadPart > capacity) err = ERROR_FILE_TOO_LARGE;
+    else if (!ReadFile(file, bytes, (DWORD)size.QuadPart, count, NULL)) err = GetLastError();
+    else if (*count != size.QuadPart) err = ERROR_HANDLE_EOF;
     if (!CloseHandle(file) && !err) err = GetLastError();
-    if (err) return error("read input", err);
+    return !err || error("read input", err);
+}
 
+static BOOL read_utf8(const WCHAR *path, WCHAR *text, int *length)
+{
+    static char bytes[3 * LIMIT + 3];
+    DWORD count, offset = 0;
+    if (!read_input(path, bytes, sizeof(bytes), &count)) return FALSE;
     if (count >= 3 && !memcmp(bytes, "\xef\xbb\xbf", 3)) offset = 3;
     *length = 0;
     if (count != offset)
@@ -47,6 +53,80 @@ static BOOL read_utf8(const WCHAR *path, WCHAR *text, int *length)
     }
     text[*length] = 0;
     return TRUE;
+}
+
+/* Mirror DarwinFEXLaunchPolicy's child-only namespace. Use ASCII folding rather
+ * than a locale-dependent comparison; the Windows environment ignores case. */
+static BOOL environment_key(const char *name, size_t length, char *key)
+{
+    static const char *const reserved[] = {
+        "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "OS", "NUMBER_OF_PROCESSORS",
+        "ARCH", "ARCHITECTURE", "PROCESSOR", "COMPUTERNAME", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMW6432",
+        "COMMONPROGRAMFILES", "COMMONPROGRAMW6432", "ALLUSERSPROFILE", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+        "PUBLIC", "HOME", "HOMEDRIVE", "HOMEPATH", "USER", "USERNAME", "USERDOMAIN", "LOGNAME", "LOGONSERVER",
+        "TEMP", "TMP", "TMPDIR", "SHELL", "PWD", "OLDPWD", "ENV", "IFS", "CDPATH", "SHELLOPTS", "PSMODULEPATH",
+        "LANG", "LANGUAGE", "LOCPATH", "TZ", "TZDIR", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "LIBPATH",
+        "SHLIB_PATH", "LIBRARY_PATH", "CLASSPATH", "SSLKEYLOGFILE", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+        "ALL_PROXY", "STEAMAPPID", "STEAMGAMEID", "STEAMOVERLAYGAMEID", "COMPAT_LAYER"
+    };
+    static const char *const prefixes[] = {
+        "__", "WINE", "FINEWINE", "FEX", "LKD_", "PROTON", "STEAM_", "PROCESSOR_", "LC_", "XDG_", "LD_", "DYLD_",
+        "NPT_", "VTEST_", "VIRGL_", "RENDER_SERVER_", "NEPTUNE_", "OBELISK_", "DXMT", "FW_DXMT", "DXGI_", "DXVK",
+        "D3D", "VK_", "VKD3D", "VULKAN_", "MVK_", "MTL_", "METAL_", "MESA_", "KK_", "GLIBC_", "GCONV_", "MALLOC_",
+        "BASH_", "PYTHON", "PERL", "RUBY", "JAVA_", "_JAVA_", "JDK_", "NODE_", "DOTNET_", "COMPLUS_", "CORECLR_",
+        "COR_", "QT_", "WEBVIEW2_", "CHROMIUM_", "CHROME_", "ELECTRON_", "OPENSSL", "SSL_", "CURL_", "GNUTLS_",
+        "SSH_", "GIT_", "SUDO_", "SECURITY_", "ACE_", "EAC_", "EASYANTICHEAT", "BATTLEYE"
+    };
+    size_t i;
+    if (!length || length > 64) return FALSE;
+    for (i = 0; i < length; ++i)
+    {
+        char ch = name[i];
+        if (ch >= 'a' && ch <= 'z') ch -= 'a' - 'A';
+        if (ch != '_' && !(ch >= 'A' && ch <= 'Z') && !(i && ch >= '0' && ch <= '9')) return FALSE;
+        key[i] = ch;
+    }
+    key[length] = 0;
+    for (i = 0; i < ARRAYSIZE(reserved); ++i) if (!strcmp(key, reserved[i])) return FALSE;
+    for (i = 0; i < ARRAYSIZE(prefixes); ++i) if (!strncmp(key, prefixes[i], strlen(prefixes[i]))) return FALSE;
+    return TRUE;
+}
+
+/* Validate the entire file before changing the launcher. No shell, Wine bootstrap,
+ * service or native helper receives these values. Never log names or contents. */
+static BOOL apply_environment(const char *bytes, size_t length)
+{
+    static WCHAR text[LIMIT];
+    char keys[64][65];
+    WCHAR *names[64], *values[64], *out = text;
+    const char *p = bytes;
+    size_t count = 0, i;
+
+    if (!length || length >= LIMIT || bytes[length - 1]) goto invalid;
+    while (p < bytes + length)
+    {
+        const char *eq = strchr(p, '=');
+        size_t size = strlen(p) + 1;
+        int n;
+        if (!eq || count == ARRAYSIZE(keys) || !environment_key(p, eq - p, keys[count])) goto invalid;
+        for (i = 0; i < count; ++i) if (!strcmp(keys[i], keys[count])) goto invalid;
+        if (strlen(eq + 1) > 4096) goto invalid;
+        n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, (int)size, out, (int)(text + LIMIT - out));
+        if (!n) goto invalid;
+        names[count] = out;
+        out[eq - p] = 0; /* ASCII name: byte offset equals UTF-16 offset. */
+        values[count] = out + (eq - p) + 1;
+        for (const WCHAR *v = values[count]; *v; ++v)
+            if (*v < 0x20 || (*v >= 0x7f && *v <= 0x9f) || *v == 0x2028 || *v == 0x2029) goto invalid;
+        out += n;
+        p += size;
+        ++count;
+    }
+    for (i = 0; i < count; ++i)
+        if (!SetEnvironmentVariableW(names[i], values[i])) return error("set child environment", GetLastError());
+    return TRUE;
+invalid:
+    return error("invalid child environment", ERROR_INVALID_DATA);
 }
 
 static BOOL command_line(const WCHAR *args, int length, WCHAR *line)
@@ -183,9 +263,9 @@ int wmain(int argc, WCHAR **argv)
     static WCHAR args[LIMIT], cwd[LIMIT], line[LIMIT];
     int length, cwd_length;
     DWORD code, type;
-    if (argc != 4 || !*argv[3])
+    if ((argc != 4 && argc != 5) || !*argv[3] || (argc == 5 && !*argv[4]))
     {
-        fputs("usage: fex-x64-launch.exe ARGV_FILE CWD_FILE RESULT_FILE\n", stderr);
+        fputs("usage: fex-x64-launch.exe ARGV_FILE CWD_FILE RESULT_FILE [ENV_FILE]\n", stderr);
         return 2;
     }
     if (!read_utf8(argv[1], args, &length) || !read_utf8(argv[2], cwd, &cwd_length)) return 1;
@@ -211,6 +291,12 @@ int wmain(int argc, WCHAR **argv)
     {
         fputs("fex-x64-launch: expected a 64-bit Windows executable\n", stderr);
         return 2;
+    }
+    if (argc == 5)
+    {
+        static char bytes[LIMIT - 1];
+        DWORD count;
+        if (!read_input(argv[4], bytes, sizeof(bytes), &count) || !apply_environment(bytes, count)) return 1;
     }
     return run(args, line, cwd, &code) && publish(argv[3], code) ? 0 : 1;
 }

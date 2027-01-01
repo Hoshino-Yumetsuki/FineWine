@@ -70,9 +70,12 @@ def parse(command, words, args):
         parser.add_argument('--icons')
     if command == 'stop':
         parser.add_argument('--force', action='store_true')
+    if command in RUN_COMMANDS:
+        parser.add_argument('--share-downloads', action='store_true')
     if command in ('launch', 'run-file'):
         parser.add_argument('--wait', choices=['tree'])
         parser.add_argument('--arg', action='append', default=[])
+        parser.add_argument('--launch-policy', type=Path)
     if command == 'launch':
         item = parser.add_mutually_exclusive_group(required=True)
         item.add_argument('--path')
@@ -422,13 +425,79 @@ def claim(prefix, state):
         yield lock
 
 
-def options(command, args, settings):
+def read_record(stream, limit):
+    info = os.fstat(stream.fileno())
+    if info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+        raise ValueError('unsafe settings record')
+    data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError('oversized settings record')
+    record = json.loads(data)
+    if not isinstance(record, dict):
+        raise ValueError('invalid settings record')
+    return record
+
+
+def previous_registry(state):
+    # Written only after regedit succeeds. Do not trust metadata from a
+    # different backend or scan the guest registry for keys to delete.
+    try:
+        with directory(state / 'home/prefix') as folder, regular_file('.finewine-registry', dir_fd=folder) as stream:
+            return read_record(stream, 256 * 1024)
+    except FileNotFoundError:
+        return None
+    except (ValueError, OSError, RecursionError) as exc:
+        raise Failure('refused', 'invalid registry ownership record') from exc
+
+
+def launch_context(command, args, metadata):
+    if command == 'tool':
+        return None
+    policy = args.launch_policy
+    if command == 'launch' and args.app_key is not None:
+        if policy is not None:
+            raise Failure('refused', 'probes do not accept a program policy')
+        return None
+    # Use the original basename before run-file stages the payload as input.exe.
+    context = dict(executable=program(command, args)[0], isCommand=False)
+    app_id = metadata.get('steamAppID')
+    if isinstance(app_id, str) and re.fullmatch('[0-9]{1,12}', app_id):
+        context['steamAppID'] = app_id
+    if policy is None:
+        return context
+    try:
+        if (args.arg or not policy.is_absolute() or not re.fullmatch(r'finewine-fex-launch-[0-9a-fA-F-]{36}\.json', policy.name)
+                or plain_path(policy).parent != Path(tempfile.gettempdir()).resolve()):
+            raise ValueError('expected a private program request')
+        with regular_file(plain_path(policy)) as stream:
+            record = read_record(stream, 256 * 1024)
+        argv = record['arguments']
+        if (record.keys() != {'isCommand', 'arguments', 'environment'} or not isinstance(record['isCommand'], bool)
+                or not isinstance(record['environment'], list) or not isinstance(argv, list)
+                or any(not isinstance(v, str) or re.search(r'[\x00-\x1f\x7f-\x9f]', v) for v in argv)
+                or sum(len(v.encode('utf-16le')) // 2 + 1 for v in argv) > 32767):
+            raise ValueError('invalid launch arguments')
+        args.arg = argv
+        context.update(isCommand=record['isCommand'], environment=record['environment'])
+    except (KeyError, OSError, ValueError, RecursionError) as exc:
+        raise Failure('refused', 'invalid private program request') from exc
+    return context
+
+
+def options(command, args, settings, *, context=None, previous=None):
     # The app and CLI must use one decoder and one settings policy. Only the
     # explicit projection made by FineWineCore crosses the FEX host boundary.
     if not isinstance(settings, dict):
         raise Failure('refused', 'invalid prefix settings')
     # FineWineCore merges the same two inherited locale variables as LaunchPlanner.
-    env = {k: os.environ[k] for k in ('HOME', 'TMPDIR', 'LANG', 'LC_ALL') if k in os.environ}
+    # Never decode a prefix-supplied nested 'launch' or 'previousRegistry' as
+    # runner authority. Both are separate from the user's settings document.
+    if {'settings', 'launch', 'previousRegistry'} & settings.keys():
+        raise Failure('refused', 'unexpected settings envelope')
+    if context is not None or previous is not None:
+        settings = dict(settings=settings, launch=context, previousRegistry=previous)
+    env = {k: os.environ[k] for k in ('HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'FINEWINE_FEX_DXMT_ARCHIVE_GIB')
+           if k in os.environ}
     try:
         plan = subprocess.run([ROOT / 'bin/FineWineRunnerPlan'], env=env, cwd=ROOT, timeout=10,
                               input=json.dumps(settings, allow_nan=False).encode(), capture_output=True)
@@ -464,12 +533,20 @@ def saved_display_name(metadata, path):
 def run(command, args, prefix, state, metadata):
     waiters = []
     try:
-        config = options(command, args, metadata.get('settings', {}))
+        context = launch_context(command, args, metadata)
+        previous = previous_registry(state) if check_owner(state, prefix) else None
+        config = options(command, args, metadata.get('settings', {}), context=context, previous=previous)
+        # No path is accepted. Require BOTH the new private-by-default prefix
+        # preference and a grant from this invocation (not a profile).
+        if args.share_downloads:
+            if config.get('keepDownloads') is not False:
+                raise Failure('refused', 'Downloads is private in this prefix')
+            config['shareDownloads'] = True
         if config['graphics'] and command == 'launch' and args.path:
             label = saved_display_name(metadata, args.path)
             if label:
                 config['programName'] = label
-        return launch(command, args, prefix, state, waiters, config)
+        return launch(command, args, prefix, state, waiters, config, previous)
     finally:
         # Do not acknowledge a stop until the state lock is released.
         for conn in waiters:
@@ -499,8 +576,30 @@ def shader_session(state, config):
         yield
 
 
-def launch(command, args, prefix, state, waiters, config):
+def stage_windows_environment(request, variables):
+    # Never put arbitrary prefix variables on a Unix command line. Only the
+    # Win32 launch stub consumes this private, read-only record.
+    if not isinstance(variables, dict) or len(variables) > 64:
+        raise Failure('refused', 'invalid Windows variables')
+    if not variables:
+        return
+    records = bytearray()
+    for key, value in variables.items():
+        if (not re.fullmatch('[a-zA-Z_][a-zA-Z0-9_]{0,63}', key) or not isinstance(value, str)
+                or re.search(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]', value) or len(value.encode()) > 4096):
+            raise Failure('refused', 'invalid Windows variable')
+        records.extend(f'{key}={value}\0'.encode())
+    if len(records) > 32766:
+        raise Failure('refused', 'oversized Windows environment')
+    (request / 'windows.env').write_bytes(records)
+
+
+def launch(command, args, prefix, state, waiters, config, previous):
     name, argv, cwd = program(command, args)
+    defaults = config.pop('prependArguments', [])
+    if not isinstance(defaults, list) or any(not isinstance(a, str) or '\0' in a for a in defaults):
+        raise Failure('runner', 'invalid launch defaults')
+    argv[1:1] = [a for a in defaults if a not in argv[1:]]
     # Give Cocoa a display name, not the executable path, command line or
     # the text of a document window. Do not rename the signed app bundle.
     if config['graphics'] and not config['probe'] and command != 'run-file':
@@ -515,8 +614,13 @@ def launch(command, args, prefix, state, waiters, config):
     except OSError as e:
         raise Failure('refused', f'cannot open local .exe: {e}')
     with source as exe, claim(prefix, state) as lock, shader_session(state, config):
+        # Validation precedes the first claim. Recheck the version we planned
+        # against under the UUID lock so an intervening run cannot lose removals.
+        if previous_registry(state) != previous:
+            raise Failure('refused', 'registry settings changed during launch; retry')
         with tempfile.TemporaryDirectory(dir=state, prefix='request-') as directory:
             request = Path(directory)
+            stage_windows_environment(request, config.pop('windowsEnvironment', {}))
             (request / 'argv').write_bytes(b''.join(arg.encode('utf-8') + b'\0' for arg in argv))
             (request / 'cwd').write_bytes(cwd.encode('utf-8'))
             (request / 'options').write_text(json.dumps(config))
@@ -551,6 +655,27 @@ NATIVE_UI = {
     'fex.native-progress.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv',
                                'x86_64-windows/wineboot.exe', 'x86_64-windows/browseui.dll'),
 }
+
+
+# Only the paths here may be read as settings consumers. The signed WSD
+# and plan are checked separately by verified_display/presentation_features.
+RENDERER = 'graphics/dxmt-native.framework/Versions/A/dxmt-native'
+SETTINGS_COMMON = ('runner.py', 'run-fex', 'probes/wine-session.sh')
+SETTINGS_CONSUMERS = {
+    'fex.registry.v1': (WINE_LIB + 'x86_64-windows/regedit.exe', WINE_LIB + 'x86_64-windows/explorer.exe'),
+    'fex.launch-policy.v1': ('probes/fex-x64-launch.exe',),
+    'fex.folders.v1': ('bin/fexdarwin-run',),
+    'fex.input.v1': (),  # The WSD and plan already identify this contract.
+    'fex.audio-period.v1': (WINE_LIB + 'x86_64-unix/wineobeliskaudio.so',),
+    'fex.pipeline-archive.v1': ('graphics.py', RENDERER),
+}
+
+
+def settings_features(receipt):
+    if not isinstance(receipt, dict) or not all(component_matches(p, receipt.get(p)) for p in SETTINGS_COMMON):
+        return []
+    return [name for name, consumers in SETTINGS_CONSUMERS.items()
+            if all(component_matches(p, receipt.get(p), executable=False) for p in consumers)]
 
 
 def component_matches(name, expected, *, executable=True):
@@ -593,7 +718,7 @@ def presentation_features(record):
     # renderer. A stock DXMT framework has the exact same on-disk name.
     if not isinstance(record, dict) or not component_matches('bin/FineWineRunnerPlan', record.get('plan')):
         return []
-    features = []
+    features = settings_features(record.get('settings'))
     if record.get('metalFX') is True:
         features.append('fex.metalfx.v1')
     if component_matches('graphics/dxmt-native.framework/Versions/A/dxmt-native', record.get('shaderIPC')):
