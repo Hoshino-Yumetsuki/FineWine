@@ -398,6 +398,7 @@ class LayoutTests(unittest.TestCase):
 
     def test_optional_d3d12_requires_a_matched_native_host_and_client(self):
         self.graphics()
+        vtest = self.root / 'graphics/bin/virgl_test_server'
         worker = self.root / 'graphics/libexec/virgl_render_server'
         client = self.root / 'windows/d3d12.dll'
         host = self.root / 'graphics/dxmt-native.framework/Versions/A/dxmt-native'
@@ -417,7 +418,8 @@ class LayoutTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'invalid D3D12 build'):
             images.verify(self.root, graphics=True)
         manifest(self.root, True)
-        for path, replacement, error in ((worker, macho() + b'older worker', 'D3D12 build'),
+        for path, replacement, error in ((vtest, macho() + b'older vtest', 'D3D12 build'),
+                                          (worker, macho() + b'older worker', 'D3D12 build'),
                                           (host, macho(kind=6) + b'mismatch', 'D3D12 build'),
                                           (client, pe() + b'mismatch', 'D3D12 build'),
                                           (client, relocated(1, 6), 'ARM64X'), (probe, relocated(1, 6), 'ARM64X')):

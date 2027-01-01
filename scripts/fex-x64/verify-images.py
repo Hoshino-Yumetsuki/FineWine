@@ -331,7 +331,7 @@ def backend_config(base):
 
 def check_graphics(base, config=None):
     pair = (backend_config(base) if config is None else config).get('d3d12', {})
-    required = {'dxmt-native', 'd3d12.dll', 'virgl_render_server'}
+    required = {'dxmt-native', 'd3d12.dll', 'virgl_render_server', 'virgl_test_server'}
     if not isinstance(pair, dict) or (pair and (set(pair) != required or
                                                not all(isinstance(v, str) for v in pair.values()))):
         raise ValueError('invalid D3D12 build record')
@@ -339,7 +339,7 @@ def check_graphics(base, config=None):
         if any(name.lower() == 'x86_64' for name in os.listdir(graphics)):
             raise ValueError('unexpected graphics/x86_64')
         with directory(graphics, 'bin') as tools:
-            check_file(tools, 'virgl_test_server', 'fex')
+            check_file(tools, 'virgl_test_server', 'fex', pair.get('virgl_test_server'))
         with directory(graphics, 'libexec') as tools:
             check_file(tools, 'virgl_render_server', 'fex', pair.get('virgl_render_server'))
         with directory(graphics, 'lib') as libs:

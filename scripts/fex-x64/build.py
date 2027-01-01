@@ -113,7 +113,7 @@ def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=Fal
         # A stock worker has the same CPU architecture and path but different
         # D3D12 support-query semantics. Bind the final, signed image too.
         files = ['graphics/dxmt-native.framework/Versions/A/dxmt-native', 'windows/d3d12.dll',
-                 'graphics/libexec/virgl_render_server']
+                 'graphics/libexec/virgl_render_server', 'graphics/bin/virgl_test_server']
         config['d3d12'] = {Path(f).name: hashlib.sha256((output / f).read_bytes()).hexdigest() for f in files}
     manifest = json.dumps(config, separators=(',', ':')) + '\n'
     if len(manifest.encode()) > 4096:
@@ -214,8 +214,8 @@ def stage_kmdf(output, provider, digest):
 
 def build_render_server(work, cache, output):
     script = HERE / 'build-render-server.py'
-    renderer = runpy.run_path(str(script))
-    pin = renderer['EPOXY']
+    builder = runpy.run_path(str(script))
+    pin = builder['EPOXY']
     name = pin['url'].rsplit('/', 1)[1]
     epoxy = cache / name
     if not os.path.lexists(epoxy):
@@ -238,15 +238,16 @@ def build_render_server(work, cache, output):
         inputs.append(dict(name=patch.name, sha256=hashlib.sha256(data).hexdigest()))
     run(sys.executable, '-IB', script, '--epoxy', epoxy, '--patch-dir', patch_dir,
         '--output', dest)
-    server = dest / 'virgl_render_server'
-    run('/usr/bin/codesign', '-s', '-', '-f', server)
-    run('/usr/bin/codesign', '--verify', '--strict', server)
-    receipt = dict(commit=renderer['NEPTUNE'].commit, libepoxy=pin, patches=inputs,
-                   signedSHA256=hashlib.sha256(server.read_bytes()).hexdigest())
+    # The builder has signed and verified both endpoints. Record the exact
+    # bytes we install, rather than re-signing either side independently.
+    signed = {}
+    for server, directory in builder['SERVERS'].items():
+        signed[server] = hashlib.sha256((dest / server).read_bytes()).hexdigest()
+        (dest / server).replace(output / 'graphics' / directory / server)
+    receipt = dict(commit=builder['NEPTUNE'].commit, libepoxy=pin, patches=inputs, signedSHA256=signed)
     with (output / 'licenses/render-server-source.json').open('x') as stream:
         json.dump(receipt, stream, indent=2)
         stream.write('\n')
-    server.replace(output / 'graphics/libexec/virgl_render_server')
 
 
 def package(args):
@@ -276,7 +277,7 @@ def package(args):
                                   '--output', work / 'neptune')
             aliases = pool.submit(run, HERE / 'export-fonts.sh', work / 'font-aliases.reg')
             run(*deps, '--output', output)
-            # Only D3D12 requires a newer native dispatcher than the archive supplies.
+            # Keep the archive's server pair and build dependencies for D3D11-only runners.
             if args.d3d12:
                 renderer = pool.submit(build_render_server, work, args.cache, output)
             source.result()
