@@ -12,6 +12,7 @@
  *   --env HOME=/home/user --env USER=user --env PATH=/bin:/usr/bin \
  *   /home/user/epoll-delivery
  */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <err.h>
 #include <inttypes.h>
@@ -46,7 +47,7 @@ static void teardown(void)
     CALL(close, ep);
     for (int i = 0; i < npairs; i++) {
         CALL(close, pairs[i][0]);
-        CALL(close, pairs[i][1]);
+        if (pairs[i][1] >= 0) CALL(close, pairs[i][1]);
     }
 }
 
@@ -87,13 +88,13 @@ static void quiet(const char *phase)
         errx(1, "%s: unexpected data=%#" PRIx64 " events=%#x", phase, e.data.u64, e.events);
 }
 
-static void check_poll(const char *phase, int fd, bool ready)
+static void check_poll(const char *phase, int fd, short events, bool ready)
 {
-    struct pollfd p = { .fd = fd, .events = POLLIN };
+    struct pollfd p = { .fd = fd, .events = events };
     int n = CALL(poll, &p, 1, 0);
-    if (n != ready || p.revents != (ready ? POLLIN : 0))
-        errx(1, "%s: poll returned %d revents=%#x, expected readable=%d",
-             phase, n, p.revents, ready);
+    if (n != ready || p.revents != (ready ? events : 0))
+        errx(1, "%s: poll returned %d revents=%#x, expected %#x",
+             phase, n, p.revents, ready ? events : 0);
 }
 
 /* All writes completed before the first wait. Leave the sockets untouched
@@ -144,10 +145,10 @@ static void saved_drain(bool nested)
     watch(EPOLL_CTL_ADD, EPOLLIN | EPOLLOUT | EPOLLET);
     fill();
     take_one(phase, EPOLLIN);
-    check_poll(phase, observer, true);
+    check_poll(phase, observer, POLLIN, true);
     drain();
     /* Observe before an inner wait can discard the undelivered edge. */
-    check_poll(phase, observer, false);
+    check_poll(phase, observer, POLLIN, false);
     if (nested) {
         struct epoll_event e;
         if (CALL(epoll_wait, observer, &e, 1, 0))
@@ -158,6 +159,56 @@ static void saved_drain(bool nested)
     teardown();
 }
 
+static void sparse_delivery(void)
+{
+    /* Straddle two word boundaries and leave idle slots past the last
+     * ready watch, so a scan must wrap through a partial word. */
+    static const int slots[] = { 0, 63, 64, 127, 128, 131 };
+    enum { IDLE = 128 };
+    int idle[IDLE];
+    setup(sizeof(slots) / sizeof(slots[0]));
+    for (int i = 0; i < IDLE; i += 2)
+        CALL(socketpair, AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, &idle[i]);
+
+    base += UINT64_C(1) << 32;
+    for (int slot = 0, next = 0; slot < IDLE + npairs; slot++) {
+        struct epoll_event e = { .events = EPOLLIN, .data.u64 = UINT64_MAX };
+        int fd;
+        if (next < npairs && slot == slots[next]) {
+            e.data.u64 = base + next;
+            fd = pairs[next++][0];
+        } else {
+            fd = idle[slot - next];
+        }
+        CALL(epoll_ctl, ep, EPOLL_CTL_ADD, fd, &e);
+    }
+    quiet("sparse idle");
+    fill();
+    check_poll("sparse level", ep, POLLIN, true);
+    collect("sparse level", 1, EPOLLIN);
+    collect("sparse level wrap", 1, EPOLLIN);
+
+    /* Peek before taking a single edge so the remaining edges must
+     * survive in the ready set without another write. */
+    watch(EPOLL_CTL_MOD, EPOLLIN | EPOLLET | EPOLLONESHOT);
+    check_poll("sparse saved edges", ep, POLLIN, true);
+    collect("sparse saved edges", 1, EPOLLIN);
+    check_poll("sparse edges consumed", ep, POLLIN, false);
+    quiet("sparse disabled");
+    watch(EPOLL_CTL_MOD, EPOLLOUT | EPOLLONESHOT);
+    collect("sparse rearm", 1, EPOLLOUT);
+    quiet("sparse rearm delivered");
+
+    /* Leave the original byte unread when each peer shuts down its writer. */
+    for (int i = 0; i < npairs; i++) CALL(shutdown, pairs[i][1], SHUT_WR);
+    watch(EPOLL_CTL_MOD, EPOLLRDHUP | EPOLLONESHOT);
+    collect("sparse unread shutdown", 1, EPOLLRDHUP);
+    quiet("sparse shutdown delivered");
+
+    teardown();
+    for (int i = 0; i < IDLE; i++) CALL(close, idle[i]);
+}
+
 static void hangup_level(uint32_t interest)
 {
     const uint32_t expected = interest ? EPOLLRDHUP : EPOLLHUP;
@@ -166,15 +217,15 @@ static void hangup_level(uint32_t interest)
     watch(EPOLL_CTL_ADD, interest);
     fill();
     quiet("unrequested input");
-    check_poll("unrequested input", ep, false);
-    check_poll("nested unrequested input", outer, false);
+    check_poll("unrequested input", ep, POLLIN, false);
+    check_poll("nested unrequested input", outer, POLLIN, false);
     drain();
 
     if (interest) CALL(shutdown, pairs[0][1], SHUT_WR);
     else CALL(shutdown, pairs[0][0], SHUT_RDWR);
     take_one("first hangup", expected);
-    check_poll("nested level hangup", outer, true);
-    check_poll("level hangup", ep, true);
+    check_poll("nested level hangup", outer, POLLIN, true);
+    check_poll("level hangup", ep, POLLIN, true);
     take_one("repeated hangup", expected);
 
     watch(EPOLL_CTL_MOD, interest | EPOLLONESHOT);
@@ -186,9 +237,48 @@ static void hangup_level(uint32_t interest)
     watch(EPOLL_CTL_MOD, interest);
     take_one("level hangup after MOD", expected);
     watch(EPOLL_CTL_DEL, 0);
-    check_poll("nested hangup after DEL", outer, false);
+    check_poll("nested hangup after DEL", outer, POLLIN, false);
     quiet("hangup after DEL");
     CALL(close, outer);
+    teardown();
+}
+
+/* Observe shutdown before draining the byte, either by waiting on epoll
+ * or by polling it without consuming the event. */
+static void unread_hangup(uint32_t expected, bool peek)
+{
+    const uint32_t interest = expected & EPOLLRDHUP; /* HUP is implicit. */
+    setup(1);
+    watch(EPOLL_CTL_ADD, interest);
+    fill();
+    if (expected & EPOLLHUP) {
+        CALL(close, pairs[0][1]);
+        pairs[0][1] = -1;
+    } else {
+        CALL(shutdown, pairs[0][1], SHUT_WR);
+    }
+
+    if (peek) check_poll("hangup with unread byte", ep, POLLIN, true);
+    else take_one("hangup with unread byte", expected);
+    drain();
+    take_one(peek ? "hangup after poll and drain" : "hangup after wait and drain", expected);
+    take_one("repeated hangup after drain", expected);
+    watch(EPOLL_CTL_MOD, interest);
+    take_one("drained hangup after MOD", expected);
+    take_one("repeated drained hangup after MOD", expected);
+    teardown();
+}
+
+static void shutdown_direction(bool peer)
+{
+    setup(1);
+    if (!peer) watch(EPOLL_CTL_ADD, EPOLLRDHUP);
+    fill();
+    CALL(shutdown, pairs[0][peer], SHUT_WR);
+    check_poll(peer ? "peer SHUT_WR" : "local SHUT_WR", pairs[0][0], POLLRDHUP, peer);
+    if (!peer) quiet("local SHUT_WR with unread byte");
+    drain();
+    if (!peer) quiet("local SHUT_WR after drain");
     teardown();
 }
 
@@ -258,8 +348,16 @@ int main(void)
 
     hangup_level(0);
     hangup_level(EPOLLRDHUP);
+    for (int peek = 0; peek < 2; peek++) {
+        unread_hangup(EPOLLHUP | EPOLLRDHUP, peek);
+        unread_hangup(EPOLLHUP, peek);
+        unread_hangup(EPOLLRDHUP, peek);
+    }
+    shutdown_direction(true);
+    shutdown_direction(false);
     saved_drain(false);
     saved_drain(true);
+    sparse_delivery();
 
     /* Queue all 73 writable watches before any input. The two directions
      * can then fall in different 64-record host batches. */
@@ -268,11 +366,25 @@ int main(void)
     fill();
     collect("duplex window", 17, both);
     quiet("unread duplex window");
-    check_poll("unread duplex window", ep, false);
+    check_poll("unread duplex window", ep, POLLIN, false);
     fill();
     collect("fresh duplex window", 17, both);
     quiet("unread fresh duplex window");
-    check_poll("unread fresh duplex window", ep, false);
+    check_poll("unread fresh duplex window", ep, POLLIN, false);
+    teardown();
+
+    /* Queue all idle write events before input and shutdown. A full batch
+     * of write events must not disable one-shot watches before they report EOF. */
+    setup(WINDOW);
+    watch(EPOLL_CTL_ADD, both | EPOLLRDHUP | EPOLLONESHOT);
+    fill();
+    for (int i = 0; i < npairs; i++) CALL(shutdown, pairs[i][1], SHUT_WR);
+    collect("unread one-shot shutdown", 1, both | EPOLLRDHUP);
+    quiet("disabled one-shot shutdown");
+    watch(EPOLL_CTL_MOD, EPOLLRDHUP | EPOLLONESHOT);
+    collect("rearmed unread one-shot shutdown", 17, EPOLLRDHUP);
+    drain();
+    quiet("disabled one-shot shutdown after drain");
     teardown();
 
     puts("epoll-delivery: PASS");
