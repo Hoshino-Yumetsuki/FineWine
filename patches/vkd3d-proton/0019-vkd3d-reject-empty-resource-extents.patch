@@ -1,0 +1,122 @@
+vkd3d: reject empty resource extents before allocation
+
+Aligning a zero-width buffer for sparse binding must not turn it into
+a valid allocation. Reject empty dimensions in the shared descriptor
+validator before creation or footprint calculation, and return no object
+on failure.
+
+Test: tests/runtime/d3d12-resource-extents.c
+
+Generated-by: LLM
+
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -3219,6 +3219,12 @@
+     const struct vkd3d_format *format;
+     unsigned int i;
+     HRESULT hr;
++
++    if (!desc->Width || !desc->Height || !desc->DepthOrArraySize)
++    {
++        WARN("Invalid resource size %"PRIu64"x%ux%u.\n", desc->Width, desc->Height, desc->DepthOrArraySize);
++        return E_INVALIDARG;
++    }
+ 
+     if (desc->Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc->SampleDesc.Count > 1)
+     {
+diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
+--- a/libs/vkd3d/device.c
++++ b/libs/vkd3d/device.c
+@@ -7883,6 +7883,13 @@
+     return return_interface(&object->ID3D12Heap_iface, &IID_ID3D12Heap, iid, heap);
+ }
+ 
++static HRESULT d3d12_device_return_resource_error(void **resource, HRESULT hr)
++{
++    if (resource)
++        *resource = NULL;
++    return hr;
++}
++
+ static HRESULT STDMETHODCALLTYPE d3d12_device_CreateReservedResource1(d3d12_device_iface *iface,
+         const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES initial_state, const D3D12_CLEAR_VALUE *optimized_clear_value,
+         ID3D12ProtectedResourceSession *protected_session, REFIID iid, void **resource)
+@@ -7902,7 +7909,7 @@
+ 
+     if (FAILED(hr = d3d12_resource_create_reserved(device, &desc1,
+             initial_state, optimized_clear_value, 0, NULL, &object)))
+-        return hr;
++        return d3d12_device_return_resource_error(resource, hr);
+ 
+     return return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource);
+ }
+@@ -8394,11 +8401,7 @@
+ 
+     if (FAILED(hr = d3d12_resource_create_committed(device, desc, heap_properties,
+             heap_flags, initial_state, optimized_clear_value, 0, NULL, NULL, &object)))
+-    {
+-        if (resource)
+-            *resource = NULL;
+-        return hr;
+-    }
++        return d3d12_device_return_resource_error(resource, hr);
+ 
+     return return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource);
+ }
+@@ -8420,7 +8423,7 @@
+ 
+     if (FAILED(hr = d3d12_resource_create_placed(device, resource_desc, heap_object,
+             heap_offset, initial_state, optimized_clear_value, 0, NULL, &object)))
+-        return hr;
++        return d3d12_device_return_resource_error(resource, hr);
+ 
+     return return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource);
+ }
+@@ -8716,7 +8719,7 @@
+     if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && initial_layout != D3D12_BARRIER_LAYOUT_UNDEFINED)
+     {
+         WARN("Using non-undefined layout for buffer. This is not allowed.\n");
+-        return E_INVALIDARG;
++        return d3d12_device_return_resource_error(resource, E_INVALIDARG);
+     }
+ 
+     /* For initial resource state, we cannot make use of the enhanced barrier layouts in any meaningful way.
+@@ -8725,11 +8728,7 @@
+     if (FAILED(hr = d3d12_resource_create_committed(device, desc, heap_properties,
+             heap_flags, vkd3d_barrier_layout_to_resource_state(initial_layout, desc->Flags),
+             optimized_clear_value, num_castable_formats, castable_formats, NULL, &object)))
+-    {
+-        if (resource)
+-            *resource = NULL;
+-        return hr;
+-    }
++        return d3d12_device_return_resource_error(resource, hr);
+ 
+     return return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource);
+ }
+@@ -8752,13 +8751,13 @@
+     if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && initial_layout != D3D12_BARRIER_LAYOUT_UNDEFINED)
+     {
+         WARN("Using non-undefined layout for buffer. This is not allowed.\n");
+-        return E_INVALIDARG;
++        return d3d12_device_return_resource_error(resource, E_INVALIDARG);
+     }
+ 
+     if (FAILED(hr = d3d12_resource_create_placed(device, desc, heap_object,
+             heap_offset, vkd3d_barrier_layout_to_resource_state(initial_layout, desc->Flags),
+             optimized_clear_value, num_castable_formats, castable_formats, &object)))
+-        return hr;
++        return d3d12_device_return_resource_error(resource, hr);
+ 
+     return return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource);
+ }
+@@ -8786,7 +8785,7 @@
+     if (FAILED(hr = d3d12_resource_create_reserved(device, &desc1,
+             vkd3d_barrier_layout_to_resource_state(initial_layout, desc1.Flags), optimized_clear_value,
+             num_castable_formats, castable_formats, &object)))
+-        return hr;
++        return d3d12_device_return_resource_error(resource, hr);
+ 
+     return return_interface(&object->ID3D12Resource_iface, &IID_ID3D12Resource, iid, resource);
+ }
