@@ -166,6 +166,11 @@ class Probe:
         self.exits = set()
         self.gpu_pending = False
         self.gpu_recovered = 0
+        self.gpu_overlaps = 0
+        self.continuous_gpu = set()
+        self.soak_ms = self.elapsed_ms = self.first_ms = self.last_ms = None
+        self.frames = 0
+        self.wasm = False
         self.failures = set()
         self.missing = set()
 
@@ -188,11 +193,37 @@ class Probe:
             if kind == 0:
                 self.failures.add('early-browser-exit')
             elif kind == 4:
-                self.gpu_pending = True
+                # WebView can create an extra short-lived GPU process while
+                # the original worker keeps presenting. A zero exit from the
+                # extra process is not a restart. Never forgive a nonzero exit.
+                if (available and not code and (kind, pid) not in self.continuous_gpu
+                        and self.continuous_gpu.intersection(self.processes - self.exits)):
+                    self.gpu_overlaps += 1
+                else:
+                    self.gpu_pending = True
             # A renderer may exit normally on navigation.
 
-    def event(self, text):
+    def event(self, text, ms):
         self.observed = True
+        if text.startswith('begin mode=soak'):
+            m = re.fullmatch(r'begin mode=soak rounds=1 seconds=(\d{1,3}) host=\d+', text)
+            if not m or self.soak_ms is not None or self.beats or not (2 <= int(m[1]) <= 90 or 300 <= int(m[1]) <= 900):
+                self.missing.add('soak-start')
+            else:
+                self.soak_ms = int(m[1]) * 1000
+        elif text.startswith('soak '):
+            if self.soak_ms is None or self.page is not None:
+                self.missing.add('soak-order')
+            if text == 'soak wasm-validate=1':
+                if self.beats or self.wasm:
+                    self.missing.add('soak-order')
+                self.wasm = True
+            elif m := re.fullmatch(r'soak elapsed_ms=(\d+) frames=(\d+) renderers=1 wasm=1', text):
+                if self.elapsed_ms is not None or not self.frames or self.frames != int(m[2]):
+                    self.missing.add('soak-end')
+                self.elapsed_ms = int(m[1])
+            else:
+                self.failures.add('soak-page')
         if self.summary is not None:
             self.missing.add('events-after-summary')
         if text.startswith('ProcessFailed '):
@@ -221,14 +252,25 @@ class Probe:
             if self.page is None:
                 self.missing.add('close-order')
             self.browser = int(m[1])
-        elif m := re.match(r'heartbeat round=([1-9]\d*) seq=([1-9]\d*) frames=\d+\b', text):
-            beat = tuple(map(int, m.groups()))
+        elif m := re.match(r'heartbeat round=([1-9]\d*) seq=([1-9]\d*) frames=(\d+)\b', text):
+            beat = tuple(map(int, m.group(1, 2)))
+            if self.soak_ms is not None:
+                if (not self.wasm or self.elapsed_ms is not None or beat != (1, self.beats + 1)
+                        or int(m[3]) <= self.frames or (self.last_ms is not None and ms < self.last_ms)):
+                    self.missing.add('soak-progress')
+                if self.first_ms is None:
+                    self.first_ms = ms
+                self.frames, self.last_ms = int(m[3]), ms
             if self.page is not None or beat <= self.last_beat:
                 self.missing.add('heartbeat-order')
                 return
             self.last_beat = beat
             self.beats += 1
-            if self.gpu_pending and any(k == 4 for k, _ in self.processes - self.exits):
+            live = {key for key in self.processes - self.exits if key[0] == 4}
+            # Keep the observations spanning consecutive beats. A secondary
+            # helper may start and exit on either side of a heartbeat.
+            self.continuous_gpu = self.continuous_gpu.intersection(live) or live
+            if self.gpu_pending and live:
                 self.gpu_pending = False
                 self.gpu_recovered += 1
         elif text == 'Close hr=0x00000000':
@@ -282,12 +324,21 @@ class Probe:
             self.missing.add('process-coverage')
         if self.gpu_pending:
             self.failures.add('unrecovered-gpu-exit')
+        if self.soak_ms is not None:
+            # Host log stamps are taken separately from the message callback's
+            # elapsed counter. Validate the declared minimum, not exact equality.
+            if (not self.wasm or self.beats < 2 or self.elapsed_ms is None or self.elapsed_ms < self.soak_ms
+                    or self.first_ms is None or self.last_ms is None or self.last_ms < self.first_ms
+                    or renderers != 1):
+                self.missing.add('soak-evidence')
         failures.update(self.failures)
         missing.update(self.missing)
         return dict(status=verdict(self.failures, self.missing, self.gpu_recovered),
                     renderers=renderers, renderer_exits=sum(k == 1 for k, _ in self.exits),
                     gpu_workers=gpus, gpu_exits=sum(k == 4 for k, _ in self.exits),
-                    gpu_recovered=self.gpu_recovered, heartbeats=self.beats)
+                    gpu_recovered=self.gpu_recovered, gpu_overlaps=self.gpu_overlaps, heartbeats=self.beats,
+                    **(dict(soak_ms=self.elapsed_ms, js_frames=self.frames, wasm_validated=self.wasm)
+                       if self.soak_ms is not None else {}))
 
 
 def verdict(failures, missing, recovered):
@@ -322,8 +373,8 @@ def analyze(log, result):
         if isinstance(line, bytes):
             line = line.decode('ascii', 'replace')
         line = line.strip()
-        if m := re.match(r'wv \+\d+ms (.+)', line):
-            probe.event(m[1])
+        if m := re.match(r'wv \+(\d{1,15})ms (.+)', line):
+            probe.event(m[2], int(m[1]))
         elif re.match(r'\[\d+:\d+:[^\]]*:ERROR:gpu_process_host\.cc\(\d+\)\] GPU process exited unexpectedly', line):
             failures.add('chromium-gpu-exit')
         elif re.match(r'\[\d+:\d+:[^\]]*:FATAL:', line):

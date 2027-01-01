@@ -163,6 +163,22 @@ PROBE = wv(*BEGIN, BEAT, *CLOSE)
 
 
 class ProbeTests(unittest.TestCase):
+    def test_soak_requires_one_renderer_wasm_and_a_complete_advancing_document(self):
+        begin = 'begin mode=soak rounds=1 seconds=330 host=1'
+        end = 'soak elapsed_ms=330014 frames=4 renderers=1 wasm=1'
+        wasm = 'soak wasm-validate=1'
+        log = wv(begin, *BEGIN[:-1], wasm, BEGIN[-1], BEAT, end, *CLOSE)
+        report = analyze(log, CLEAN)
+        self.assertEqual(report['status'], 'PASS')
+        self.assertEqual(report['webview']['soak_ms'], 330014)
+        self.assertTrue(report['webview']['wasm_validated'])
+        for old, new in ((begin, ''), (wasm, ''), (wasm, 'soak wasm-validate=0'), (end, ''),
+                         (end, end.replace('330014', '100')), (end, end.replace('frames=4', 'frames=6')),
+                         (BEAT, BEAT.replace('frames=4', 'frames=3')), (BEAT, BEAT.replace('seq=2', 'seq=5')),
+                         (begin, begin.replace('seconds=330', 'seconds=99')), (end, 'soak script-error')):
+            with self.subTest(replacement=new):
+                self.assertNotEqual(analyze(log.replace(old, new), CLEAN)['status'], 'PASS')
+
     def test_normal_browser_handle_and_event_either_order(self):
         for log in (PROBE, wv(*BEGIN, BEAT, *CLOSE[:4], EVENT, BROWSER_EXIT, *CLOSE[6:]),
                     wv(*BEGIN, BEAT, PAGE, EVENT, *CLOSE[1:5], *CLOSE[6:])):
@@ -177,6 +193,25 @@ class ProbeTests(unittest.TestCase):
         report = analyze(log.replace(RENDERER_EXIT, RENDERER_EXIT.replace('pid=20', 'pid=21')), CLEAN)
         self.assertEqual(report['status'], 'PASS')
         self.assertEqual(report['webview']['renderers'], 2)
+
+    def test_short_lived_extra_gpu_is_not_a_recovery_or_a_free_pass(self):
+        second = GPU.replace('pid=30', 'pid=31')
+        exit_second = GPU_EXIT.replace('pid=30', 'pid=31').replace('closing=1', 'closing=0')
+        clean = wv(*BEGIN, second, exit_second, BEAT, *CLOSE)
+        report = analyze(clean, CLEAN)
+        self.assertEqual(report['status'], 'PASS')
+        self.assertEqual(report['webview']['gpu_overlaps'], 1)
+        across = wv(*BEGIN, second, BEAT, exit_second, *CLOSE)
+        self.assertEqual(analyze(across, CLEAN)['status'], 'PASS')
+        self.assertEqual(report['webview']['gpu_recovered'], 0)
+        self.assertEqual(analyze(clean.replace(exit_second, exit_second.replace('00000000', 'c0000005')), CLEAN)['status'],
+                         'FAIL')
+        self.assertEqual(analyze(clean.replace(exit_second, ''), CLEAN)['status'], 'INCOMPLETE')
+        # The prior worker exits with another one already present. Require a
+        # fresh heartbeat before treating this as a recovered handoff.
+        new_tail = [x.replace('pid=30', 'pid=31') for x in CLOSE]
+        report = analyze(wv(*BEGIN, second, GPU_EXIT.replace('closing=1', 'closing=0'), BEAT, *new_tail), CLEAN)
+        self.assertEqual(report['status'], 'RECOVERED')
 
     def test_gpu_replacement_needs_later_progress_and_cannot_hide_nonzero_exit(self):
         early = GPU_EXIT.replace('closing=1', 'closing=0')

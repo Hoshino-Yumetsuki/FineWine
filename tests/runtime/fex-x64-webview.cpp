@@ -3,6 +3,7 @@
  * containing this exe, Microsoft's x64 WebView2Loader.dll and Runtime\ (fixed version).
  * Build and run instructions: scripts/fex-x64/README.md (offline WebView2 probe).
  * Usage: fex-x64-webview.exe plain|canvas|chart|list rounds seconds-after-first-beat
+ *        fex-x64-webview.exe soak 1 seconds-after-first-beat (2-90 or 300-900)
  */
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -35,7 +36,7 @@ static constexpr wchar_t page[] = LR"HTML(<!doctype html><meta charset=utf-8>
 <div id=label>Local heartbeat</div><div id=rows></div><canvas width=400 height=120></canvas>
 <script>
 const round=%u, mode=%u, label=document.getElementById('label');
-const ctx=(mode===1||mode===2)?document.querySelector('canvas').getContext('2d'):null;
+const ctx=(mode===1||mode===2||mode===4)?document.querySelector('canvas').getContext('2d'):null;
 let n=0, frames=0;
 function chart(){
   ctx.fillStyle='#1b395c';ctx.fillRect(0,0,400,120);
@@ -68,9 +69,43 @@ if(mode===3){
   }
   refresh();setInterval(refresh,50);
 }
-beat(); setInterval(beat,250);
+if(mode===4){
+  // One document, no timers or reloads. A beat follows real animation work;
+  // the WSD log, not requestAnimationFrame, is evidence of presentation.
+  const send=message=>window.chrome.webview.postMessage(message);
+  window.addEventListener('error',()=>send('soak:script-error'));
+  window.addEventListener('unhandledrejection',()=>send('soak:script-error'));
+  const valid=typeof WebAssembly==='object' && typeof WebAssembly.validate==='function' &&
+      WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0]));
+  send(valid?'soak:wasm=1':'soak:wasm=0');
+  if(!ctx) send('soak:canvas-error');
+  if(valid && ctx){
+    ctx.canvas.addEventListener('contextlost',()=>send('soak:canvas-error'));
+    const rows=document.getElementById('rows');
+    let nextBeat=0;
+    function level(i,t){
+      return 60+32*Math.sin(i*0.2+t)+18*Math.cos(i*0.4-t*1.5);
+    }
+    function draw(now){
+      ctx.fillStyle='#1b395c';ctx.fillRect(0,0,400,120);
+      ctx.fillStyle='#5ad2ad';
+      let peak=0;
+      for(let i=0;i<50;i++){
+        const h=level(i,now/500);
+        ctx.fillRect(8*i,120-h,6,h);
+        peak=Math.max(peak,h);
+      }
+      rows.textContent='Frame '+(++frames)+' / peak '+peak.toFixed(2);
+      if(now>=nextBeat){beat();nextBeat=now+250;}
+      requestAnimationFrame(draw);
+    }
+    requestAnimationFrame(draw);
+  }
+}else{beat();setInterval(beat,250);}
 </script>)HTML";
 
+static constexpr unsigned soak_mode = 4;
+static bool soak_wasm;
 static HWND window;
 static ICoreWebView2Controller *controller;
 static ICoreWebView2 *view;
@@ -160,6 +195,11 @@ static HRESULT process_list(ICoreWebView2Environment *, IUnknown *)
         if (kind == COREWEBVIEW2_PROCESS_KIND_RENDERER)
         {
             ++renderers;
+            if (mode == soak_mode && (renderers != 1 || !h))
+            {
+                note("soak renderer-unverified count=%u watch=%d", renderers, !!h);
+                failed = true;
+            }
             if (!h)
             {
                 ++renderer_open_failed;
@@ -198,6 +238,8 @@ static unsigned exits()
             if (renderer) ++renderer_exits;
             if (renderer && code == EXCEPTION_ACCESS_VIOLATION) renderer_fault();
             if (code && (renderer || p.kind == COREWEBVIEW2_PROCESS_KIND_BROWSER)) failed = true;
+            // No navigation in soak: even a clean early renderer exit ends this run.
+            if (mode == soak_mode && renderer && !closing) failed = true;
         }
         CloseHandle(p.handle);
         p.handle = nullptr;
@@ -246,7 +288,21 @@ static HRESULT heartbeat(ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventAr
     LPWSTR message = nullptr;
     if (FAILED(args->TryGetWebMessageAsString(&message)) || !message) return S_OK;
     unsigned page_id, seq, count;
-    if (swscanf(message, L"%u:%u:%u", &page_id, &seq, &count) == 3 && page_id == round_id && seq > round_beats && !closing)
+    bool beat = swscanf(message, L"%u:%u:%u", &page_id, &seq, &count) == 3 && page_id == round_id && seq > round_beats;
+    if (mode == soak_mode && !wcscmp(message, L"soak:wasm=1") && !soak_wasm)
+    {
+        soak_wasm = true;
+        note("soak wasm-validate=1");
+    }
+    else if (mode == soak_mode && !closing && (!beat || !soak_wasm || seq != round_beats + 1 || count <= frames))
+    {
+        if (!wcscmp(message, L"soak:wasm=0")) note("soak wasm-validate=0");
+        else if (!wcscmp(message, L"soak:canvas-error")) note("soak canvas-error");
+        else if (!wcscmp(message, L"soak:script-error")) note("soak script-error");
+        else note("soak invalid-progress beats=%u frames=%u", round_beats, frames);
+        failed = true;
+    }
+    else if (beat && !closing)
     {
         last_beat = GetTickCount64();
         if (!round_beats) first_beat = last_beat;
@@ -266,6 +322,7 @@ static HRESULT navigated(ICoreWebView2 *, ICoreWebView2NavigationCompletedEventA
     args->get_IsSuccess(&success);
     args->get_WebErrorStatus(&error);
     note("NavigationCompleted round=%u success=%d status=%d", round_id, success, (int)error);
+    if (mode == soak_mode && loaded && !closing) { note("soak unexpected-navigation"); failed = true; }
     loaded = success;
     if (!success && !closing) failed = true;
     return S_OK;
@@ -353,14 +410,18 @@ static unsigned pump(DWORD wait_ms = 25)
 
 int wmain(int argc, wchar_t **argv)
 {
-    unsigned rounds = argc > 2 ? _wtoi(argv[2]) : 3, seconds = argc > 3 ? _wtoi(argv[3]) : 5;
     if (argc > 1 && !wcscmp(argv[1], L"canvas")) mode = 1;
     if (argc > 1 && !wcscmp(argv[1], L"chart")) mode = 2;
     if (argc > 1 && !wcscmp(argv[1], L"list")) mode = 3;
+    if (argc > 1 && !wcscmp(argv[1], L"soak")) mode = soak_mode;
+    if (mode == soak_mode && ((argc > 2 && wcscmp(argv[2], L"1")) ||
+        (argc > 3 && (wcslen(argv[3]) > 3 || argv[3][wcsspn(argv[3], L"0123456789")])))) return 2;
+    unsigned rounds = argc > 2 ? _wtoi(argv[2]) : (mode == soak_mode ? 1 : 3), seconds = argc > 3 ? _wtoi(argv[3]) : 5;
+    bool long_soak = mode == soak_mode && seconds >= 300 && seconds <= 900;
     if (argc > 4 || (argc > 1 && !mode && wcscmp(argv[1], L"plain")) || !rounds || rounds > 30 ||
-        seconds < 2 || seconds > 90) return 2;
+        seconds < 2 || (seconds > 90 && !long_soak)) return 2;
     started = GetTickCount64();
-    static const char *const modes[] = {"plain", "canvas", "chart", "list"};
+    static const char *const modes[] = {"plain", "canvas", "chart", "list", "soak"};
     note("begin mode=%s rounds=%u seconds=%u host=%lu", modes[mode], rounds, seconds, GetCurrentProcessId());
     if (!CreateDirectoryW(profile, nullptr)) { note("fresh profile required error=%lu", GetLastError()); return 2; }
     if (!SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
@@ -398,7 +459,8 @@ int wmain(int argc, wchar_t **argv)
         if (!round_id || failed) continue;
         if (now - round_start > 15000 && !round_beats) { note("no-heartbeat"); failed = true; }
         else if (round_beats && now - last_beat > 5000) { note("heartbeat-stalled"); failed = true; }
-        else if (round_beats >= 2 && loaded && now - first_beat >= seconds * 1000 && (mode < 2 || frames >= 2))
+        else if (round_beats >= 2 && loaded && (mode == soak_mode ? last_beat : now) - first_beat >= seconds * 1000 &&
+                 (mode < 2 || frames >= 2))
         {
             ++completed;
             if (completed < rounds) navigate();
@@ -409,6 +471,12 @@ int wmain(int argc, wchar_t **argv)
     // Sample the last page before Close can synchronously deliver failure events.
     if (controller) process_list(nullptr, nullptr);
     exits();
+    if (mode == soak_mode)
+    {
+        note("soak elapsed_ms=%llu frames=%u renderers=%u wasm=%d", round_beats ? last_beat - first_beat : 0,
+             frames, renderers, soak_wasm);
+        if (!soak_wasm || renderers != 1 || renderer_exits || renderer_read_failed) failed = true;
+    }
     bool live = completed == rounds && !failed;
     note("page-loop completed=%u/%u heartbeats=%u result=%s", completed, rounds, total_beats, live ? "PASS" : "FAIL");
     closing = true;

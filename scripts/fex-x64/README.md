@@ -568,13 +568,22 @@ and `P` naming that prefix's metadata directory:
     --path 'C:\OfflineWV\fex-x64-webview.exe' --arg chart --arg 2 --arg 5 --wait tree
 ```
 
-Modes are `plain`, `canvas`, `chart` and `list`; the numbers select rounds
+Modes are `plain`, `canvas`, `chart`, `list` and `soak`; the numbers select rounds
 and seconds after the first heartbeat. Pages use `NavigateToString` without
 external assets. A passing `page-loop` verifies navigation and JavaScript
 progress, not pixels. Check `ProcessFailed`, `renderer_AV`, renderer exits
 and `BrowserProcessExited` separately. A missing or abnormal browser exit
 fails the final summary even when all pages progressed normally. A browser
 `0x80000003` after `Close` is not a renderer `0xc0000005` during navigation.
+
+For a single-document test use `--arg soak --arg 1 --arg 330`. This mode
+accepts 2–90 seconds for a quick check or 300–900 for a longer run. Keep the
+page visible. It requires exactly one observable renderer, a successful empty
+WebAssembly-module validation and advancing animation frames. The host also
+checks the navigation, the process handles and the close event. JS frame
+counts are not proof of Metal presentation. Compare the WSD attach/detach
+records separately. A clean exit by an overlapping GPU helper with the prior
+worker still alive does not by itself prove a presenter restart.
 
 For an existing complete capture, run
 `python3 -IB tests/runtime/fex-x64-webview-lifecycle.py LOG --result RESULT.json`.
