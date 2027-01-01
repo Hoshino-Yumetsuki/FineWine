@@ -22,6 +22,10 @@ struct RunCommandSheet: View {
 
     private var prefix: Prefix? { model.prefix(prefixID) }
     private var onRunner: Bool { prefix.map(model.isOnRunner) ?? false }
+    private var presentation = RunnerPresentation()
+    private var runner: RunnerSettings {
+        presentation.settings(for: prefix.flatMap { model.runtime(for: $0) }, selectedID: prefix?.metadata.runtimeID)
+    }
 
     var body: some View {
         let empty = command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -44,7 +48,7 @@ struct RunCommandSheet: View {
                         .focused($commandFocused)
                     Button(l10n.tr("command.browse")) { browse() }.fwButton().fixedSize()
                 }
-                if !onRunner {
+                if !onRunner || (runner.usesFEX && runner.showsLaunchPolicy) {
                     Divider()
                     Text(l10n.tr("editor.environment_card")).font(.headline)
                     ViewThatFits(in: .vertical) {
@@ -72,13 +76,14 @@ struct RunCommandSheet: View {
         .padding(22)
         .frame(width: 590)
         .background { Backdrop() }
+        .task(id: prefix?.metadata.runtimeID) { await presentation.observe(prefix?.metadata.runtimeID, in: model) }
         .onAppear { commandFocused = true }
         .onChange(of: command) { error = nil }
         .onChange(of: prefixID) { logFile = nil; error = nil }
     }
 
     private var environmentEditor: some View {
-        EnvironmentEditor(variables: $variables, refusesPrefixOnly: true)
+        EnvironmentEditor(variables: $variables, refusesPrefixOnly: true, fex: runner.usesFEX)
     }
 
     private func browse() {
@@ -142,7 +147,7 @@ struct RunCommandSheet: View {
         guard let prefix, model.busy[prefix.id] == nil else { return }
         do {
             var program = try Program.command(command, in: prefix, onRunner: onRunner,
-                                              environment: onRunner ? [] : variables)
+                                              environment: runner.commandEnvironment(variables, onRunner: onRunner))
             if save {
                 guard let name = Panels.askForName(title: l10n.tr("command.save"), current: program.name,
                                                   action: l10n.tr("app.save"), allowUnchanged: true) else { return }

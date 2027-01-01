@@ -4,16 +4,46 @@ import SwiftUI
 /// Runner features describe the whole prefix, not capabilities of the ARM Wine driver.
 enum RunnerSettings: Equatable, Sendable {
     typealias DisplayFeature = RunnerHello.FEXDisplayFeature
+    typealias SettingsFeature = RunnerHello.FEXSettingsFeature
 
-    case standard, unconfirmedFEX, fex, fexDisplay(Set<DisplayFeature>)
+    case standard, unconfirmedFEX
+    case fexSettings(Set<SettingsFeature>)
+    case fexDisplay(Set<DisplayFeature>, settings: Set<SettingsFeature> = [])
+
+    static let fex = Self.fexSettings([])
+
+    init(fexHello hello: RunnerHello?) {
+        guard let hello, hello.isDarwinFEX else { self = .unconfirmedFEX; return }
+        // A registry-capable runner need not have a display, and vice versa.
+        let settings = hello.fexSettingsFeatures ?? []
+        if let display = hello.fexDisplayFeatures {
+            self = .fexDisplay(display, settings: settings)
+        } else {
+            self = .fexSettings(settings)
+        }
+    }
 
     var displayFeatures: Set<DisplayFeature>? {
-        guard case let .fexDisplay(features) = self else { return nil }
+        guard case let .fexDisplay(features, _) = self else { return nil }
         return features
     }
 
-    var usesFEX: Bool { self == .fex || displayFeatures != nil }
+    private var settingsFeatures: Set<SettingsFeature> {
+        switch self {
+        case .standard, .unconfirmedFEX: return []
+        case let .fexSettings(features), let .fexDisplay(_, features): return features
+        }
+    }
+
+    var usesFEX: Bool { self != .standard && self != .unconfirmedFEX }
     var showsWineSettings: Bool { self == .standard }
+    var showsRegistry: Bool { showsWineSettings || settingsFeatures.contains(.registry) }
+    var showsLaunchPolicy: Bool { showsWineSettings || settingsFeatures.contains(.launchPolicy) }
+    var showsFolders: Bool { showsWineSettings || settingsFeatures.contains(.folders) }
+    var showsInput: Bool { showsWineSettings || settingsFeatures.contains(.input) }
+    var showsAudioPeriod: Bool { showsWineSettings || settingsFeatures.contains(.audioPeriod) }
+    var showsPipelineArchive: Bool { showsWineSettings || settingsFeatures.contains(.pipelineArchive) }
+    var showsDisplay: Bool { showsWineSettings || displayFeatures != nil }
     var showsFullScreenModes: Bool { showsWineSettings || displayFeatures?.contains(.fullScreenModes) == true }
     var showsLanguage: Bool { showsWineSettings || displayFeatures?.contains(.locale) == true }
     var showsMetalHUD: Bool { showsWineSettings || displayFeatures?.contains(.metalHUD) == true }
@@ -24,6 +54,48 @@ enum RunnerSettings: Equatable, Sendable {
     /// Either presentation feature in runner.py verifies the WSD and plan that carry icon style.
     /// The older display and fullscreen contracts alone do not verify that plan.
     var showsMacIcons: Bool { showsMetalFX || showsShaderOverlay }
+
+    // App keys run the runner's probes. Only an EXE path or run-file receives a launch policy.
+    func showsProgramEnvironment(runnerKey: String?) -> Bool {
+        showsWineSettings || (showsLaunchPolicy && (runnerKey ?? "").isEmpty)
+    }
+
+    /// The command sheet can switch prefixes. Never carry a Wine-only variable over to FEX.
+    func commandEnvironment(_ variables: [EnvironmentVariable], onRunner: Bool) -> [EnvironmentVariable] {
+        guard onRunner else { return variables }
+        guard usesFEX && showsLaunchPolicy else { return [] }
+        return variables.filter { DarwinFEXLaunchPolicy.supportsEnvironmentVariable($0.name) }
+    }
+
+    /// Hidden settings are kept for a switch back to Wine, not validated as editable FEX controls.
+    func validationProblems(for settings: PrefixSettings) -> [String] {
+        guard usesFEX else { return settings.validationProblems() }
+        var visible = PrefixSettings()
+        if showsRegistry {
+            visible.windowsBuild = settings.windowsBuild
+            visible.virtualDesktop = settings.virtualDesktop
+            visible.dllOverrides = settings.dllOverrides
+        }
+        if showsDisplay {
+            visible.automaticDPI = settings.automaticDPI
+            visible.dpi = settings.dpi
+        }
+        if showsPipelineArchive && !settings.useGlobalPipelineArchiveLimit {
+            visible.pipelineArchiveLimit = settings.pipelineArchiveLimit
+        }
+        return visible.validationProblems()
+    }
+
+    /// FEX starts private. Never infer permission to share Downloads from the ARM folder list.
+    func downloadsBinding(_ settings: Binding<PrefixSettings>) -> Binding<Bool> {
+        if !showsWineSettings { return settings.keepFEXDownloadsInPrefix }
+        return Binding(
+            get: { settings.wrappedValue.foldersKeptInPrefix.contains(.downloads) },
+            set: { keep in
+                settings.wrappedValue.foldersKeptInPrefix.removeAll { $0 == .downloads }
+                if keep { settings.wrappedValue.foldersKeptInPrefix.append(.downloads) }
+            })
+    }
 
     /// The FEX payload supplies DXMT, not a choice of Wine's vkd3d backends.
     var fexD3D12StatusKey: String? {
@@ -39,8 +111,51 @@ enum RunnerSettings: Equatable, Sendable {
         switch self {
         case .standard: return settings.effectiveRenderScale
         case .fexDisplay: return settings.renderScaleForBackend(automaticUpscaling: false)
-        case .unconfirmedFEX, .fex: return nil
+        case .unconfirmedFEX, .fexSettings: return nil
         }
+    }
+}
+
+/// Only choices with a projection in DarwinFEXLaunchPolicy. A Wine profile can still
+/// carry other fixes and variables; editing a supported one must not discard those.
+enum FEXLaunchControls {
+    static let switches = DarwinFEXLaunchPolicy.switches.filter(GameFixKind.switches.contains)
+    static let knownOnly: [GameFixKind] = [.launchArguments, .dllOverrides]
+    static let fixes = knownOnly + DarwinFEXLaunchPolicy.switches
+
+    enum Choice: Hashable { case automatic, enabled, disabled, processors(Int) }
+
+    static func title(_ kind: GameFixKind) -> String {
+        switch kind {
+        case .launchArguments: return tr("gamefix.title_arguments")
+        case .dllOverrides: return tr("gamefix.title_dlls")
+        case .processorLimit: return tr("gamefix.title_processors")
+        default: return kind.summary("")
+        }
+    }
+
+    static func choice(_ kind: GameFixKind, in changes: Binding<GameFixChanges>) -> Binding<Choice> {
+        Binding(get: {
+            if kind == .processorLimit, let count = changes.wrappedValue.processorLimit { return .processors(count) }
+            if changes.wrappedValue.added.contains(kind) { return .enabled }
+            return changes.wrappedValue.off.contains(kind) ? .disabled : .automatic
+        }, set: { choice in
+            var value = changes.wrappedValue
+            value.off.remove(kind)
+            value.added.remove(kind)
+            if kind == .processorLimit { value.processorLimit = nil }
+            switch choice {
+            case .automatic: break
+            case .disabled: value.off.insert(kind)
+            case .enabled:
+                guard switches.contains(kind) else { return }
+                value.added.insert(kind)
+            case let .processors(count):
+                guard kind == .processorLimit, GameFixKind.processorLimits.contains(count) else { return }
+                value.processorLimit = count
+            }
+            changes.wrappedValue = value
+        })
     }
 }
 
@@ -49,10 +164,8 @@ extension WineRuntime {
 
     var runnerSettings: RunnerSettings {
         guard isFEXCandidate else { return .standard }
-        guard manifest.runnerProtocol == RuntimeManifest.runnerProtocolVersion,
-              let hello = runnerHello, hello.isDarwinFEX else { return .unconfirmedFEX }
-        guard let features = hello.fexDisplayFeatures else { return .fex }
-        return .fexDisplay(features)
+        guard manifest.runnerProtocol == RuntimeManifest.runnerProtocolVersion else { return .unconfirmedFEX }
+        return RunnerSettings(fexHello: runnerHello)
     }
 
     var isFEXDarwinRunner: Bool { runnerSettings.usesFEX }
@@ -76,6 +189,14 @@ struct RunnerPresentation: DynamicProperty {
     }
 
     func usesFEX(_ runtime: WineRuntime?) -> Bool { settings(for: runtime).usesFEX }
+
+    /// A refresh can replace the FEX receipt without changing the runtime manifest.
+    @MainActor func observe(_ id: String?, in model: AppModel) async {
+        guard id == RuntimeStore.fexRunnerID else { confirmed = nil; return }
+        for await runtimes in model.$runtimes.values {
+            await load(runtimes.first { $0.id == id && $0.isRunner })
+        }
+    }
 
     @MainActor func load(_ runtime: WineRuntime?) async {
         guard let runtime, runtime.isFEXCandidate else { confirmed = nil; return }

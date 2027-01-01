@@ -553,7 +553,8 @@ final class AppModel: ObservableObject {
 
     /// Stores new settings and writes them into the prefix's registry.
     /// `profileID` is the profile the prefix uses after this (`PrefixMetadata.profileID`).
-    func apply(_ settings: PrefixSettings, runtimeID: String?, profileID: String?, to prefix: Prefix) async {
+    func apply(_ settings: PrefixSettings, runtimeID: String?, profileID: String?, to prefix: Prefix,
+               explicitFEXFolders: Bool = false) async {
         // Wine started ahead of time has the old settings, and maybe the old runtime: it is
         // ended first (with the runtime it runs on), and started again with the new ones.
         // After FineWine was opened again it no longer knows which prefixes it warmed, so a
@@ -569,7 +570,14 @@ final class AppModel: ObservableObject {
         updated.metadata.settings = settings
         updated.metadata.runtimeID = runtimeID
         updated.metadata.profileID = profileID
+        if runtimeID == RuntimeStore.fexRunnerID && !explicitFEXFolders {
+            // Applying a profile must not opt into sharing a Mac folder.
+            updated.metadata.settings.keepFEXDownloadsInPrefix = !DarwinFEXDownloads.isShared(in: prefix)
+        }
         do { try service.prefixes.save(updated) } catch { return show(error, title: tr("dialog.err_settings_save")) }
+        if explicitFEXFolders && settings.keepFEXDownloadsInPrefix != prefix.metadata.settings.keepFEXDownloadsInPrefix {
+            DarwinFEXDownloads.recordChoice(in: updated)
+        }
         replace(updated)
         let toApply = updated
         let appearance = currentAppearance

@@ -348,6 +348,10 @@ private struct ProgramEditor: View {
     @State var program: Program
     @State private var arguments: String
     @State private var icon: NSImage?
+    private var presentation = RunnerPresentation()
+    private var runner: RunnerSettings {
+        presentation.settings(for: model.runtime(for: prefix), selectedID: prefix.metadata.runtimeID)
+    }
     /// Whether "OpenGL through Direct3D 9" is offered for the executable, worked out from it.
     @State private var glDirectOffer: GLDirect.Offer?
     private let original: Program
@@ -453,10 +457,12 @@ private struct ProgramEditor: View {
                 LabeledField(l10n.tr("editor.args_label"), text: $arguments, prompt: l10n.tr("editor.args_prompt"))
                 LabeledField(l10n.tr("editor.start_in_label"), text: $program.workingDirectory, prompt: l10n.tr("editor.start_in_prompt"))
             }
-            glDirectCard
-            Card(title: l10n.tr("editor.environment_card"), symbol: "terminal",
-                 footnote: l10n.tr("editor.environment_footnote")) {
-                EnvironmentEditor(variables: $program.environment, refusesPrefixOnly: true)
+            if runner.showsWineSettings { glDirectCard }
+            if runner.showsProgramEnvironment(runnerKey: program.runnerKey) {
+                Card(title: l10n.tr("editor.environment_card"), symbol: "terminal",
+                     footnote: l10n.tr("editor.environment_footnote")) {
+                    EnvironmentEditor(variables: $program.environment, refusesPrefixOnly: true, fex: runner.usesFEX)
+                }
             }
             HStack {
                 Spacer()
@@ -471,13 +477,15 @@ private struct ProgramEditor: View {
                 .fwProminentButton()
                 .keyboardShortcut(.defaultAction)
                 .disabled(program.name.trimmingCharacters(in: .whitespaces).isEmpty || program.windowsPath.isEmpty
-                          || !EnvironmentVariable.perProgramProblems(program.environment).isEmpty)
+                          || (runner.showsWineSettings && !EnvironmentVariable.perProgramProblems(program.environment).isEmpty))
             }
         }
         .padding(22)
         .frame(width: 540)
         .background { Backdrop() }
+        .task(id: prefix.metadata.runtimeID) { await presentation.observe(prefix.metadata.runtimeID, in: model) }
         .task(id: program.windowsPath) {
+            guard runner.showsWineSettings else { return }
             let windowsPath = program.windowsPath, prefix = prefix
             let runtime = try? model.service.runtime(for: prefix)
             glDirectOffer = await Task.detached(priority: .userInitiated) {
@@ -513,6 +521,8 @@ struct EnvironmentEditor: View {
     /// For one program's variables: names that are only set for the whole prefix
     /// (`EnvironmentVariable.isPrefixOnly`) are refused, with the reason under the list.
     var refusesPrefixOnly = false
+    var fex = false
+    @State private var newName = ""
 
     private func isRefused(_ name: String) -> Bool {
         !name.isEmpty && (!EnvironmentVariable.isValidName(name) || (refusesPrefixOnly && EnvironmentVariable.isPrefixOnly(name)))
@@ -549,51 +559,117 @@ struct EnvironmentEditor: View {
         .help(l10n.tr("editor.known_variables_help"))
     }
 
+    private func addFEXVariable(_ name: String) {
+        guard DarwinFEXLaunchPolicy.supportsEnvironmentVariable(name) else { return }
+        let value = switch name {
+        case "OPENSSL_ia32cap": "~0x20000000"
+        case "WINEDEBUG": "-all"
+        default: KnownVariable.named(name)?.value ?? ""
+        }
+        variables.append(EnvironmentVariable(name: name, value: value))
+    }
+
+    /// Known controls are suggestions. Ordinary Windows variables use the same name check as the runner.
+    private var fexVariableControls: some View {
+        let allowed = DarwinFEXLaunchPolicy.supportsEnvironmentVariable(newName)
+        let duplicate = variables.contains { $0.name.caseInsensitiveCompare(newName) == .orderedSame }
+        return HStack {
+            TextField(l10n.tr("config.env_name_placeholder"), text: $newName)
+                .textFieldStyle(.roundedBorder).font(.body.monospaced())
+                .foregroundStyle(!newName.isEmpty && (!allowed || duplicate) ? Color.red : Color.primary)
+            Button {
+                addFEXVariable(newName)
+                newName = ""
+            } label: {
+                Label(l10n.tr("editor.add_variable"), systemImage: "plus")
+            }
+            .fwButton().controlSize(.small).disabled(!allowed || duplicate)
+            fexVariablesMenu
+        }
+    }
+
+    private var fexVariablesMenu: some View {
+        let available = DarwinFEXLaunchPolicy.allowedNames.subtracting(variables.map(\.name)).sorted()
+        return Menu {
+            ForEach(available, id: \.self) { name in
+                Button(name) { addFEXVariable(name) }
+            }
+        } label: {
+            Label(l10n.tr("editor.known_variables"), systemImage: "list.bullet.rectangle")
+        }
+        .menuStyle(.button).buttonStyle(.glass).controlSize(.small)
+        .disabled(available.isEmpty)
+    }
+
+    @ViewBuilder private func row(_ binding: Binding<EnvironmentVariable>) -> some View {
+        let variable = binding.wrappedValue
+        HStack {
+            if fex {
+                Text(variable.name).font(.callout.monospaced()).textSelection(.enabled)
+            } else {
+                TextField(l10n.tr("config.env_name_placeholder"), text: binding.name)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.body.monospaced())
+                    .frame(width: 190)
+                    .foregroundStyle(isRefused(variable.name) ? Color.red : Color.primary)
+            }
+            Text("=").foregroundStyle(.secondary)
+            if fex && variable.name == "WINE_CPU_TOPOLOGY" {
+                Picker(l10n.tr("gamefix.title_processors"), selection: binding.value) {
+                    ForEach(GameFixKind.processorLimits, id: \.self) { count in
+                        Text("\(count)").tag(String(count))
+                    }
+                }
+                .labelsHidden()
+            } else {
+                TextField(l10n.tr("config.env_value_placeholder"), text: binding.value)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.body.monospaced())
+            }
+            Button {
+                variables.removeAll { $0.id == variable.id }
+            } label: {
+                Image(systemName: "minus.circle")
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help(l10n.tr("editor.remove_variable"))
+        }
+        if let known = KnownVariable.named(variable.name) {
+            Text(l10n.tr(known.descriptionKey))
+                .font(.footnote).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.leading, 4)
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach($variables) { $variable in
-                HStack {
-                    TextField(l10n.tr("config.env_name_placeholder"), text: $variable.name)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.body.monospaced())
-                        .frame(width: 190)
-                        .foregroundStyle(isRefused(variable.name) ? Color.red : Color.primary)
-                    Text("=").foregroundStyle(.secondary)
-                    TextField(l10n.tr("config.env_value_placeholder"), text: $variable.value)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.body.monospaced())
-                    Button {
-                        variables.removeAll { $0.id == variable.id }
-                    } label: {
-                        Image(systemName: "minus.circle")
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
-                    .help(l10n.tr("editor.remove_variable"))
-                }
-                if let known = KnownVariable.named(variable.name) {
-                    Text(l10n.tr(known.descriptionKey))
-                        .font(.footnote).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.leading, 4)
+                if !fex || DarwinFEXLaunchPolicy.supportsEnvironmentVariable(variable.name) {
+                    row($variable)
                 }
             }
-            if refusesPrefixOnly {
+            if refusesPrefixOnly && !fex {
                 ForEach(EnvironmentVariable.perProgramProblems(variables), id: \.self) { problem in
                     Label(problem, systemImage: "exclamationmark.triangle")
                         .font(.footnote).foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            HStack {
-                Button {
-                    variables.append(EnvironmentVariable(name: "", value: ""))
-                } label: {
-                    Label(l10n.tr("editor.add_variable"), systemImage: "plus")
+            if fex {
+                fexVariableControls
+            } else {
+                HStack {
+                    Button {
+                        variables.append(EnvironmentVariable(name: "", value: ""))
+                    } label: {
+                        Label(l10n.tr("editor.add_variable"), systemImage: "plus")
+                    }
+                    .fwButton()
+                    .controlSize(.small)
+                    knownVariablesMenu
                 }
-                .fwButton()
-                .controlSize(.small)
-                knownVariablesMenu
             }
         }
     }

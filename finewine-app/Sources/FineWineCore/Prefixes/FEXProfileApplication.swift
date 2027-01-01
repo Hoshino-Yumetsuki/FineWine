@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+import Foundation
+
+/// A profile is stored in full. Only the preview is split: unsupported preferences must
+/// stay visible to the user and survive a later export, not be fed to the runner as overrides.
+public struct FEXProfileApplication {
+    public let profile: SettingsProfile
+    public let changes: [String]
+    public let storedOnly: [String]
+    public let problem: String?
+
+    /// The caller supplies the capabilities of the confirmed runner for this prefix.
+    public init?(prefix: PrefixMetadata, edited: PrefixSettings?, profile: SettingsProfile, shared: Bool,
+                 display: Set<RunnerHello.FEXDisplayFeature>?, features: Set<RunnerHello.FEXSettingsFeature>) {
+        guard FEXProgramDraft.supports(prefix) else { return nil }
+        var reviewed = profile
+        // Never transfer a grant, including from an old local copy of an imported profile.
+        // A pending edit is not consent. Only the prefix's own settings can enable sharing.
+        if shared || prefix.settings.keepFEXDownloadsInPrefix { reviewed.settings.keepFEXDownloadsInPrefix = true }
+        self.profile = reviewed
+
+        let partition = Partition(display: display, features: features)
+        let before = partition.split(prefix.settings)
+        let draft = edited.map(partition.split)
+        let after = partition.split(reviewed.settings)
+        changes = SettingsChanges.summary(from: before.used, edited: draft?.used, to: after.used)
+        storedOnly = SettingsChanges.summary(from: before.other, edited: draft?.other, to: after.other)
+        problem = after.used.validationProblems().first
+    }
+
+    private struct Partition {
+        let display: Set<RunnerHello.FEXDisplayFeature>?
+        let features: Set<RunnerHello.FEXSettingsFeature>
+
+        /// Partition typed data, not localized summary strings. New fields default to stored-only.
+        func split(_ source: PrefixSettings) -> (used: PrefixSettings, other: PrefixSettings) {
+            var used = PrefixSettings(), other = source
+            func take<T>(_ key: WritableKeyPath<PrefixSettings, T>) {
+                swap(&used[keyPath: key], &other[keyPath: key])
+            }
+            take(\.compactBlockRecords)
+            take(\.checkRewrittenCode)
+            take(\.translateSingleBlocks)
+            take(\.fastX87)
+            take(\.debugChannels)
+            take(\.debugLogging)
+            if let display {
+                take(\.retinaMode)
+                take(\.automaticDPI)
+                take(\.dpi)
+                take(\.renderSizeEnabled)
+                take(\.renderScale)
+                if display.contains(.metalHUD) { take(\.metalHUD) }
+                if display.contains(.roundedWindows) { take(\.roundedWindows) }
+                if display.contains(.fullScreenModes) { take(\.fullScreenMode) }
+                if display.contains(.locale) { take(\.nonUnicodeLanguage) }
+                if display.contains(.metalFX) { take(\.metalFXUpscaling) }
+                if display.contains(.shaderOverlay) { take(\.tuneShaderCompilation) }
+                if display.contains(.metalFX) || display.contains(.shaderOverlay) { take(\.macStyleIcons) }
+            }
+            if features.contains(.registry) {
+                take(\.windowsVersion)
+                take(\.windowsBuild)
+                take(\.dllOverrides)
+                take(\.virtualDesktop)
+            }
+            if features.contains(.input) {
+                take(\.rawMouse)
+                take(\.leftOptionIsAlt)
+                take(\.rightOptionIsAlt)
+            }
+            if features.contains(.audioPeriod) { take(\.matchAudioDevicePeriod) }
+            // Even with the folders feature, AppModel.apply keeps the local consent instead
+            // of applying the profile's Downloads preference. Leave it in the second group.
+            if features.contains(.pipelineArchive) {
+                take(\.metalPipelineArchive)
+                // The manual limit's didSet clears inheritance, even when assigned through a key path.
+                used.pipelineArchiveLimit = source.pipelineArchiveLimit
+                used.useGlobalPipelineArchiveLimit = source.useGlobalPipelineArchiveLimit
+                other.pipelineArchiveLimit = PrefixSettings().pipelineArchiveLimit
+                other.useGlobalPipelineArchiveLimit = true
+            }
+            let launch = features.contains(.launchPolicy)
+            if launch {
+                take(\.gameFixes)
+                let switches = Set(DarwinFEXLaunchPolicy.switches)
+                if switches.contains(.processorLimit) { take(\.gameFixChanges.processorLimit) }
+                used.gameFixChanges.added = source.gameFixChanges.added.intersection(switches)
+                used.gameFixChanges.off = source.gameFixChanges.off.intersection(switches.union([.launchArguments, .dllOverrides]))
+                other.gameFixChanges.added.subtract(used.gameFixChanges.added)
+                other.gameFixChanges.off.subtract(used.gameFixChanges.off)
+            }
+            let locale = display?.contains(.locale) == true
+            other.environment = []
+            for variable in source.environment {
+                let supported = launch ? DarwinFEXLaunchPolicy.supportsEnvironmentVariable(variable.name)
+                    : locale && ["LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES"].contains(variable.name)
+                if supported { used.environment.append(variable) }
+                else { other.environment.append(variable) }
+            }
+            return (used, other)
+        }
+    }
+}

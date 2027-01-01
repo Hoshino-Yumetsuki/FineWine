@@ -67,16 +67,34 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
         if runner.showsWineSettings { return keys }
         switch self {
         case .general:
-            let common = keys.filter {
+            var visible = keys.filter {
                 $0.hasPrefix("profile.") || $0.hasPrefix("config.runtime_") ||
                     (runner.showsLanguage && $0.hasPrefix("config.nonunicode_"))
             }
-            return common + (runner.usesFEX ? ["runner.fex.target_label", "runner.fex.target_help", "runner.fex.programs_button"] : [])
+            if runner.showsRegistry {
+                visible += ["config.windows_card", "config.win_version_label", "config.build_number_label", "config.build_number_detail", "app.default"]
+            }
+            if runner.usesFEX { visible += ["runner.fex.target_label", "runner.fex.target_help", "runner.fex.programs_button"] }
+            return visible
         case .graphics:
-            guard let status = runner.fexD3D12StatusKey else { return nil }
-            var visible = ["config.d3d12_label", status, "config.retina_title", "config.retina_desc",
-                           "config.auto_dpi_title", "config.auto_dpi_desc_normal", "config.auto_dpi_desc_retina",
-                           "config.screen_dpi_label", "config.screen_dpi_detail", "config.render_size_title"]
+            var visible: [String] = []
+            if runner.showsRegistry {
+                visible += ["config.virtual_desktop_title", "config.virtual_desktop_desc", "config.width_label", "config.height_label"]
+            }
+            if runner.showsPipelineArchive {
+                visible += ["config.pipeline_archive_title", "shadercache.card", "shadercache.archive_limit", "app.default",
+                            "shadercache.inherit", "shadercache.limits", "shadercache.presets", "shadercache.unlimited",
+                            "shadercache.kind.dxmt", "shadercache.total", "shadercache.none", "shadercache.clear",
+                            "shadercache.running", "shadercache.footnote", "runtime_dl.refresh"]
+            }
+            if runner.showsLaunchPolicy {
+                visible += ["config.game_fixes_title", "gamefix.choose_label", "app.default", "profile.on", "profile.off"]
+            }
+            if let status = runner.fexD3D12StatusKey {
+                visible += ["config.d3d12_label", status, "config.retina_title", "config.retina_desc",
+                            "config.auto_dpi_title", "config.auto_dpi_desc_normal", "config.auto_dpi_desc_retina",
+                            "config.screen_dpi_label", "config.screen_dpi_detail", "config.render_size_title"]
+            }
             if runner.showsFullScreenModes { visible += ["config.fullscreen_label", "config.fullscreen_detail"] }
             if runner.showsRoundedWindows { visible += ["config.rounded_windows_title", "config.rounded_windows_desc"] }
             if runner.showsMetalHUD { visible += ["config.metal_hud_title", "runner.fex.metal_hud_desc"] }
@@ -86,19 +104,36 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
                             "runner.fex.shader_overlay_desc", "shaderoverlay.show",
                             "shaderoverlay.detail", "shaderoverlay.compact", "shaderoverlay.detailed"]
             }
-            return visible
+            return visible.isEmpty ? nil : visible
         case .performance:
             guard runner.usesFEX else { return nil }
-            return ["config.compact_records_title", "config.compact_records_desc", "config.fast_x87_title",
-                    "runner.fex.fast_x87_desc", "config.check_code_title", "config.check_code_desc",
-                    "config.single_blocks_title", "config.single_blocks_desc"]
-        case .advanced: return ["command.title", "command.detail"]
+            var visible = ["config.compact_records_title", "config.compact_records_desc", "config.fast_x87_title",
+                           "runner.fex.fast_x87_desc", "config.check_code_title", "config.check_code_desc",
+                           "config.single_blocks_title", "config.single_blocks_desc"]
+            if runner.showsAudioPeriod { visible.append("config.audio_period_title") }
+            return visible
+        case .advanced:
+            var visible = ["command.title", "command.detail"]
+            if runner.showsRegistry {
+                visible += ["config.dll_overrides_card", "config.dll_overrides_footnote", "config.add_override",
+                            "config.remove_override", "config.order_label"]
+            }
+            if runner.showsLaunchPolicy {
+                visible += ["config.env_card", "editor.add_variable", "editor.remove_variable", "editor.known_variables",
+                            "config.env_name_placeholder", "config.env_value_placeholder"]
+                visible += DarwinFEXLaunchPolicy.allowedNames.compactMap { KnownVariable.named($0)?.descriptionKey }
+            }
+            return visible
         case .diagnostics:
             guard runner.usesFEX else { return nil }
             return keys.filter { $0.hasPrefix("config.health_") } + ["config.debug_card", "config.debug_footnote", "config.debug_logging_title"]
         case .appearance:
             return runner.showsMacIcons ? ["config.mac_icons_title", "runner.fex.mac_icons_desc"] : nil
-        case .folders, .input: return nil
+        case .folders:
+            return runner.showsFolders ? ["config.folders_card", "config.folder_keep_title", "config.folder_keep_desc"] : nil
+        case .input:
+            guard runner.showsInput else { return nil }
+            return ["config.keyboard_card", "config.left_opt_alt", "config.right_opt_alt", "config.raw_mouse_title", "config.raw_mouse_desc"]
         }
     }
 
@@ -106,7 +141,19 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
         guard let visibleKeys = visibleKeys(for: runner) else { return false }
         let needle = search.trimmingCharacters(in: .whitespaces)
         if needle.isEmpty || title.localizedCaseInsensitiveContains(needle) { return true }
-        if self == .graphics {
+        if runner.usesFEX && runner.showsLaunchPolicy {
+            if self == .advanced && DarwinFEXLaunchPolicy.allowedNames.contains(where: { $0.localizedCaseInsensitiveContains(needle) }) { return true }
+            if self == .graphics && FEXLaunchControls.fixes.contains(where: {
+                FEXLaunchControls.title($0).localizedCaseInsensitiveContains(needle)
+            }) { return true }
+        }
+        if self == .folders && runner.usesFEX {
+            let downloads = ProtectedMacFolder.downloads.displayName
+            if ["config.folder_keep_title", "config.folder_keep_desc"].contains(where: {
+                tr($0, downloads).localizedCaseInsensitiveContains(needle)
+            }) { return true }
+        }
+        if self == .graphics && runner.showsDisplay {
             if ["DX12", "D3D12"].contains(where: { $0.localizedCaseInsensitiveContains(needle) }) { return true }
             if runner.showsMetalHUD && "Metal HUD".localizedCaseInsensitiveContains(needle) { return true }
         }
@@ -147,7 +194,7 @@ struct ConfigurationTab: View {
 
     /// The draft with the virtual desktop fields folded in.
     private var edited: PrefixSettings {
-        guard runner.showsWineSettings else { return draft }
+        guard runner.showsRegistry else { return draft }
         var settings = draft
         settings.virtualDesktop = desktopEnabled ? VirtualDesktop(width: desktopWidth, height: desktopHeight) : nil
         return settings
@@ -184,7 +231,7 @@ struct ConfigurationTab: View {
     }
 
     var body: some View {
-        let problems = edited.validationProblems()
+        let problems = runner.validationProblems(for: edited)
         let categories = categories
         HStack(spacing: 0) {
             List(selection: Binding(get: { category }, set: { if let chosen = $0 { category = chosen } })) {
@@ -214,12 +261,7 @@ struct ConfigurationTab: View {
                 }
             }
         }
-        .task(id: runtimeID) {
-            // A refresh can replace the FEX receipt without changing the runtime manifest.
-            for await runtimes in model.$runtimes.values {
-                await presentation.load(runtimes.first { $0.id == runtimeID })
-            }
-        }
+        .task(id: runtimeID) { await presentation.observe(runtimeID, in: model) }
         // A new hello can change which settings match an existing search.
         .onChange(of: categories, initial: true) {
             if !categories.contains(category), let first = categories.first { category = first }
@@ -242,7 +284,13 @@ struct ConfigurationTab: View {
         // Also when the profile has what is stored already: what was only edited here goes.
         .onChange(of: model.usedProfile) { _, used in
             guard let used, used.prefixID == prefix.id else { return }
-            load(used.profile.settings)
+            var settings = used.profile.settings
+            // A profile can equal the saved settings after AppModel preserves folder consent.
+            // In that case there will be no subsequent metadata change to correct the draft.
+            if runtimeID == RuntimeStore.fexRunnerID || prefix.metadata.runtimeID == RuntimeStore.fexRunnerID {
+                settings.keepFEXDownloadsInPrefix = prefix.metadata.settings.keepFEXDownloadsInPrefix
+            }
+            load(settings)
             profileID = used.profile.id
         }
         .onChange(of: edited, initial: true) { _, settings in model.drafts[prefix.id] = settings }
@@ -257,7 +305,10 @@ struct ConfigurationTab: View {
                         .fwButton()
                         .disabled(edited == prefix.metadata.settings && runtimeID == startingRuntimeID && profileID == prefix.metadata.profileID)
                     Button {
-                        Task { await model.apply(edited, runtimeID: runtimeID, profileID: profileID, to: prefix) }
+                        Task {
+                            await model.apply(edited, runtimeID: runtimeID, profileID: profileID, to: prefix,
+                                              explicitFEXFolders: runner.usesFEX && runner.showsFolders)
+                        }
                     } label: {
                         Label(l10n.tr("app.apply"), systemImage: "checkmark")
                     }
@@ -360,7 +411,7 @@ struct ConfigurationTab: View {
         }
 
         Card(title: l10n.tr("config.windows_card"), symbol: "macwindow") {
-            if runner.showsWineSettings {
+            if runner.showsRegistry {
                 Row(label: l10n.tr("config.win_version_label")) {
                     Picker(l10n.tr("config.win_version_label"), selection: $draft.windowsVersion) {
                         ForEach(WindowsVersion.allCases, id: \.self) { Text($0.displayName).tag($0) }
@@ -516,9 +567,9 @@ struct ConfigurationTab: View {
                 }
                 Divider()
             }
-            displayControls
-            if runner.showsWineSettings {
-                Divider()
+            if runner.showsDisplay { displayControls }
+            if runner.showsRegistry {
+                if runner.showsDisplay { Divider() }
                 Toggle(isOn: $desktopEnabled) {
                     Text(l10n.tr("config.virtual_desktop_title"))
                     Text(l10n.tr("config.virtual_desktop_desc"))
@@ -532,6 +583,8 @@ struct ConfigurationTab: View {
                             .textFieldStyle(.roundedBorder).frame(width: 80)
                     }
                 }
+            }
+            if runner.showsWineSettings {
                 Divider()
                 Toggle(isOn: $draft.dlssThroughMetalFX) {
                     Text(l10n.tr("config.dlss_metalfx_title"))
@@ -580,9 +633,12 @@ struct ConfigurationTab: View {
                     .labelsHidden().fixedSize()
                 }
                 if let problem = vkd3dProtonProblem { settingNote(problem) }
+            }
+            if runner.showsPipelineArchive {
+                if fex && (runner.showsDisplay || runner.showsRegistry) { Divider() }
                 Toggle(isOn: $draft.metalPipelineArchive) {
                     Text(l10n.tr("config.pipeline_archive_title"))
-                    Text(l10n.tr("config.pipeline_archive_desc"))
+                    if runner.showsWineSettings { Text(l10n.tr("config.pipeline_archive_desc")) }
                 }
             }
             if runner.showsShaderOverlay {
@@ -653,11 +709,19 @@ struct ConfigurationTab: View {
                     Text(l10n.tr("config.star_rail_desc"))
                 }
                 .disabled(lacks(.starRailWorkarounds))
+            }
+            if runner.showsLaunchPolicy {
+                if fex && (runner.showsDisplay || runner.showsRegistry || runner.showsPipelineArchive) { Divider() }
                 Toggle(isOn: $draft.gameFixes) {
                     Text(l10n.tr("config.game_fixes_title"))
-                    Text(l10n.tr("config.game_fixes_desc"))
+                    if runner.showsWineSettings { Text(l10n.tr("config.game_fixes_desc")) }
                 }
-                .disabled(lacks(.compatSwitches))
+                .disabled(runner.showsWineSettings && lacks(.compatSwitches))
+                if fex {
+                    fexGameFixControls.disabled(!draft.gameFixes)
+                }
+            }
+            if runner.showsWineSettings {
                 Row(label: l10n.tr("gamefix.choose_label"), detail: l10n.tr("gamefix.choose_detail")) {
                     GameFixesButton(prefix: prefix)
                 }
@@ -690,6 +754,34 @@ struct ConfigurationTab: View {
         if runner.showsWineSettings {
             ShaderCacheCard(prefix: prefix, settings: $draft, runtime: selectedRuntime)
                 .id(prefix.id)
+        } else if runner.showsPipelineArchive {
+            FEXArchiveCard(prefix: prefix, settings: $draft)
+                .id(prefix.id)
+        }
+    }
+
+    /// Unlike the local Wine panel, the runner's fixes are projected at launch, not
+    /// discovered by scanning a local game directory. Keep edits in the settings draft.
+    private var fexGameFixControls: some View {
+        DisclosureGroup(l10n.tr("gamefix.choose_label")) {
+            ForEach(FEXLaunchControls.fixes, id: \.self) { kind in
+                let label = FEXLaunchControls.title(kind)
+                Row(label: label) {
+                    Picker(label, selection: FEXLaunchControls.choice(kind, in: $draft.gameFixChanges)) {
+                        Text(l10n.tr("app.default")).tag(FEXLaunchControls.Choice.automatic)
+                        if FEXLaunchControls.switches.contains(kind) {
+                            Text(l10n.tr("profile.on")).tag(FEXLaunchControls.Choice.enabled)
+                        }
+                        Text(l10n.tr("profile.off")).tag(FEXLaunchControls.Choice.disabled)
+                        if kind == .processorLimit {
+                            ForEach(GameFixKind.processorLimits, id: \.self) { count in
+                                Text("\(count)").tag(FEXLaunchControls.Choice.processors(count))
+                            }
+                        }
+                    }
+                    .labelsHidden().fixedSize()
+                }
+            }
         }
     }
 
@@ -781,13 +873,13 @@ struct ConfigurationTab: View {
                     }
                 }
                 .disabled(!fex && lacks(.emulator))
-                if runner.showsWineSettings {
+                if runner.showsAudioPeriod {
                     Divider()
                     Toggle(isOn: $draft.matchAudioDevicePeriod) {
                         Text(l10n.tr("config.audio_period_title"))
-                        Text(l10n.tr("config.audio_period_desc"))
+                        if runner.showsWineSettings { Text(l10n.tr("config.audio_period_desc")) }
                     }
-                    .disabled(lacks(.audioDevicePeriod))
+                    .disabled(runner.showsWineSettings && lacks(.audioDevicePeriod))
                 }
             }
             }
@@ -848,54 +940,76 @@ struct ConfigurationTab: View {
             }
             }
 
-            if category == .folders {
-            Card(title: l10n.tr("config.folders_card"), symbol: "folder", footnote: l10n.tr("config.folders_footnote")) {
-                // Documents is always kept inside the prefix (PrefixSettings.foldersKeptInPrefix).
-                ForEach([ProtectedMacFolder.downloads]) { folder in
-                    Toggle(isOn: Binding(
-                        get: { draft.foldersKeptInPrefix.contains(folder) },
-                        set: { keep in
-                            draft.foldersKeptInPrefix.removeAll { $0 == folder }
-                            if keep { draft.foldersKeptInPrefix.append(folder) }
-                        })) {
-                        Text(l10n.tr("config.folder_keep_title", folder.displayName))
-                        Text(l10n.tr("config.folder_keep_desc", folder.displayName))
+            if category == .folders && runner.showsFolders {
+                Card(title: l10n.tr("config.folders_card"), symbol: "folder",
+                     footnote: runner.showsWineSettings ? l10n.tr("config.folders_footnote") : nil) {
+                    let downloads = ProtectedMacFolder.downloads.displayName
+                    Toggle(isOn: runner.downloadsBinding($draft)) {
+                        Text(l10n.tr("config.folder_keep_title", downloads))
+                        Text(l10n.tr("config.folder_keep_desc", downloads))
+                    }
+                }
+            }
+
+            if category == .input && runner.showsInput {
+                Card(title: l10n.tr("config.keyboard_card"), symbol: "keyboard") {
+                    Toggle(l10n.tr("config.left_opt_alt"), isOn: $draft.leftOptionIsAlt)
+                    Toggle(l10n.tr("config.right_opt_alt"), isOn: $draft.rightOptionIsAlt)
+                    Divider()
+                    Toggle(isOn: $draft.rawMouse) {
+                        Text(l10n.tr("config.raw_mouse_title"))
+                        Text(l10n.tr("config.raw_mouse_desc"))
+                    }
+                    .disabled(runner.showsWineSettings && lacks(.rawMouse))
+                }
+                if runner.showsWineSettings { dualSenseCard }
+            }
+
+            if category == .advanced { advancedCards }
+
+            if category == .diagnostics {
+            PrefixDiagnosticsCard(prefix: prefix)
+            if runner.showsWineSettings { HangSnapshotCard(prefix: prefix) }
+
+            Card(title: l10n.tr("config.debug_card"), symbol: "ladybug",
+                 footnote: l10n.tr("config.debug_footnote")) {
+                TextField("-all", text: $draft.debugChannels)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.body.monospaced())
+                Divider()
+                Toggle(isOn: $draft.debugLogging) {
+                    Text(l10n.tr("config.debug_logging_title"))
+                    if runner.showsWineSettings { Text(l10n.tr("config.debug_logging_desc")) }
+                }
+                if runner.showsWineSettings {
+                    Divider()
+                    Toggle(isOn: $draft.streamlineLog) {
+                        Text(l10n.tr("config.streamline_log_title"))
+                        Text(l10n.tr("config.streamline_log_desc", PrefixSettings.streamlineLogName))
                     }
                 }
             }
             }
+        }
+    }
 
-            if category == .input {
-            Card(title: l10n.tr("config.keyboard_card"), symbol: "keyboard") {
-                Toggle(l10n.tr("config.left_opt_alt"), isOn: $draft.leftOptionIsAlt)
-                Toggle(l10n.tr("config.right_opt_alt"), isOn: $draft.rightOptionIsAlt)
-                Divider()
-                Toggle(isOn: $draft.rawMouse) {
-                    Text(l10n.tr("config.raw_mouse_title"))
-                    Text(l10n.tr("config.raw_mouse_desc"))
-                }
-                .disabled(lacks(.rawMouse))
+    @ViewBuilder private var advancedCards: some View {
+        if runner.showsWineSettings && !model.isOnRunner(prefix) {
+            HStack(spacing: 12) {
+                Image(systemName: "shippingbox").foregroundStyle(Look.accent)
+                Text(l10n.tr("winetricks.detail"))
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button("Winetricks…") { showingWinetricks = true }.fwButton().fixedSize()
             }
-
-            dualSenseCard
+            .glassCard()
+            .sheet(isPresented: $showingWinetricks) {
+                WinetricksSheet(prefix: prefix)
             }
+        }
 
-            if category == .advanced && runner.showsWineSettings {
-            if !model.isOnRunner(prefix) {
-                HStack(spacing: 12) {
-                    Image(systemName: "shippingbox").foregroundStyle(Look.accent)
-                    Text(l10n.tr("winetricks.detail"))
-                        .font(.callout).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Button("Winetricks…") { showingWinetricks = true }.fwButton().fixedSize()
-                }
-                .glassCard()
-                .sheet(isPresented: $showingWinetricks) {
-                    WinetricksSheet(prefix: prefix)
-                }
-            }
-
+        if runner.showsRegistry {
             Card(title: l10n.tr("config.dll_overrides_card"), symbol: "puzzlepiece.extension",
                  footnote: l10n.tr("config.dll_overrides_footnote")) {
                 ForEach($draft.dllOverrides) { $override in
@@ -924,52 +1038,27 @@ struct ConfigurationTab: View {
                 }
                 .fwButton().controlSize(.small)
             }
+        }
 
+        if runner.showsLaunchPolicy {
             Card(title: l10n.tr("config.env_card"), symbol: "terminal",
-                 footnote: l10n.tr("config.env_footnote")) {
-                EnvironmentEditor(variables: $draft.environment)
+                 footnote: runner.showsWineSettings ? l10n.tr("config.env_footnote") : nil) {
+                EnvironmentEditor(variables: $draft.environment, fex: fex)
             }
-            }
+        }
 
-            if category == .advanced {
-            HStack(spacing: 12) {
-                Image(systemName: "play.rectangle").foregroundStyle(Look.accent)
-                Text(l10n.tr("command.detail"))
-                    .font(.callout).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer()
-                Button(l10n.tr("command.title") + "…") { showingRunCommand = true }
-                    .fwButton().fixedSize()
-            }
-            .glassCard()
-            .sheet(isPresented: $showingRunCommand) {
-                RunCommandSheet(prefixID: prefix.id)
-            }
-            }
-
-            if category == .diagnostics {
-            PrefixDiagnosticsCard(prefix: prefix)
-            if runner.showsWineSettings { HangSnapshotCard(prefix: prefix) }
-
-            Card(title: l10n.tr("config.debug_card"), symbol: "ladybug",
-                 footnote: l10n.tr("config.debug_footnote")) {
-                TextField("-all", text: $draft.debugChannels)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.body.monospaced())
-                Divider()
-                Toggle(isOn: $draft.debugLogging) {
-                    Text(l10n.tr("config.debug_logging_title"))
-                    if runner.showsWineSettings { Text(l10n.tr("config.debug_logging_desc")) }
-                }
-                if runner.showsWineSettings {
-                    Divider()
-                    Toggle(isOn: $draft.streamlineLog) {
-                        Text(l10n.tr("config.streamline_log_title"))
-                        Text(l10n.tr("config.streamline_log_desc", PrefixSettings.streamlineLogName))
-                    }
-                }
-            }
-            }
+        HStack(spacing: 12) {
+            Image(systemName: "play.rectangle").foregroundStyle(Look.accent)
+            Text(l10n.tr("command.detail"))
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            Button(l10n.tr("command.title") + "…") { showingRunCommand = true }
+                .fwButton().fixedSize()
+        }
+        .glassCard()
+        .sheet(isPresented: $showingRunCommand) {
+            RunCommandSheet(prefixID: prefix.id)
         }
     }
 
@@ -1148,7 +1237,10 @@ struct ConfigurationTab: View {
             .fwButton()
             .disabled(edited == prefix.metadata.settings && runtimeID == startingRuntimeID && profileID == prefix.metadata.profileID)
             Button(l10n.tr("app.apply")) {
-                Task { await model.apply(edited, runtimeID: runtimeID, profileID: profileID, to: prefix) }
+                Task {
+                    await model.apply(edited, runtimeID: runtimeID, profileID: profileID, to: prefix,
+                                      explicitFEXFolders: runner.usesFEX && runner.showsFolders)
+                }
             }
             .fwProminentButton()
             .disabled(!hasChanges || !problems.isEmpty)
@@ -1216,6 +1308,83 @@ private func renderSizeLabel(_ percent: Int, screen: NSScreen?, runner: RunnerSe
     return LanguageManager.shared.tr("config.render_size_value", percent, Int(size.width), Int(size.height))
 }
 
+
+/// A runner's private cache has a different owner and lock from local Wine caches.
+private struct FEXArchiveCard: View {
+    @EnvironmentObject private var model: AppModel
+    @ObservedObject private var l10n = LanguageManager.shared
+    @AppStorage(ShaderPreparation.cacheLimitsKey) private var storedLimits = Data()
+    let prefix: Prefix
+    @Binding var settings: PrefixSettings
+    @State private var entries: [ShaderCaches.Entry] = []
+    @State private var errorKey: String?
+    @State private var busy = false
+
+    private func size(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+
+    private func refresh(clearing: Bool = false) async {
+        guard !busy, FEXProgramDraft.supports(prefix.metadata), !clearing || !model.isRunning(prefix) else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            entries = try await Task.detached(priority: .utility) { [prefix] in
+                if clearing { _ = try DarwinFEXShaderCaches.clear(for: prefix) }
+                return try DarwinFEXShaderCaches.entries(for: prefix)
+            }.value
+            errorKey = nil
+        } catch DarwinFEXShaderCaches.Failure.busy {
+            errorKey = "shadercache.running"
+        } catch {
+            entries = []
+            errorKey = "error.destination_unavailable"
+        }
+    }
+
+    var body: some View {
+        let defaults = ShaderPreparation.cacheLimits(from: storedLimits)
+        Card(title: l10n.tr("shadercache.card"), symbol: "cpu", footnote: l10n.tr("shadercache.footnote")) {
+            ShaderCacheLimitRow(label: l10n.tr("shadercache.archive_limit"), limit: $settings.pipelineArchiveLimit,
+                                useDefault: $settings.useGlobalPipelineArchiveLimit, defaultLimit: defaults.archive)
+                .disabled(!settings.metalPipelineArchive && settings.shaderCacheLimits(defaults: defaults).archive.gib != nil)
+            Text(l10n.tr("shadercache.inherit"))
+                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(l10n.tr("shadercache.limits"))
+                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            // Merely picking FEX in a Wine draft must not expose any filesystem actions.
+            if FEXProgramDraft.supports(prefix.metadata) {
+                Divider()
+                ForEach(entries) { entry in
+                    HStack {
+                        Text(l10n.tr("shadercache.kind.dxmt"))
+                        Text(entry.url.lastPathComponent).font(.footnote).foregroundStyle(.secondary)
+                        Spacer()
+                        Text(size(entry.bytes)).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                }
+                if let message = errorKey ?? (model.isRunning(prefix) ? "shadercache.running" : nil) {
+                    Label(l10n.tr(message), systemImage: "info.circle").font(.footnote).foregroundStyle(.secondary)
+                } else if entries.isEmpty && !busy {
+                    Text(l10n.tr("shadercache.none")).foregroundStyle(.secondary)
+                }
+                HStack {
+                    if busy {
+                        ProgressView().controlSize(.small)
+                    } else if errorKey == nil {
+                        Text(l10n.tr("shadercache.total", size(entries.reduce(Int64(0)) { $0 + $1.bytes })))
+                            .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }
+                        .fwButton().disabled(busy).help(l10n.tr("runtime_dl.refresh"))
+                        .accessibilityLabel(l10n.tr("runtime_dl.refresh"))
+                    Button(l10n.tr("shadercache.clear")) { Task { await refresh(clearing: true) } }
+                        .fwButton().disabled(entries.isEmpty || busy || errorKey != nil || model.isRunning(prefix))
+                }
+                .task(id: model.isRunning(prefix)) { await refresh() }
+            }
+        }
+    }
+}
 
 /// The compiled shaders kept for a prefix, with their sizes, and a way to remove them.
 struct ShaderCacheCard: View {

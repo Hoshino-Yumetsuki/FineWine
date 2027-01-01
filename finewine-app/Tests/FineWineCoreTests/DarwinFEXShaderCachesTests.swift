@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+import Darwin
+import XCTest
+@testable import FineWineCore
+
+final class DarwinFEXShaderCachesTests: XCTestCase {
+    private let fm = FileManager.default
+    private var temp: URL!
+    private var prefix: Prefix!
+    private var caches: DarwinFEXShaderCaches!
+    private var root: URL { temp.appendingPathComponent("Library/Application Support/FineWine-FEX-Darwin") }
+    private var state: URL { root.appendingPathComponent(prefix.id.uuidString.lowercased()) }
+    private var owner: URL { state.appendingPathComponent("runner.owner") }
+    private var metadata: URL { prefix.directory.appendingPathComponent(PrefixStore.metadataName) }
+    private var database: URL { state.appendingPathComponent("dxmt-cache/shaders_310.db") }
+    private var archive: URL { state.appendingPathComponent("dxmt-pipelines/123-456-1.mtlarchive") }
+
+    override func setUpWithError() throws {
+        temp = fm.temporaryDirectory.appendingPathComponent("FEX Cache \(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: temp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        var info = PrefixMetadata(name: "Game", runtimeID: RuntimeStore.fexRunnerID)
+        info.runnerTarget = RuntimeStore.fexTarget
+        prefix = Prefix(metadata: info, directory: temp.appendingPathComponent("容器 Game", isDirectory: true))
+        caches = try DarwinFEXShaderCaches(environment: ["HOME": temp.path], home: temp, isolated: false)
+        try write(metadata, data: JSONEncoder().encode(info))
+    }
+
+    override func tearDownWithError() throws {
+        if let temp { try fm.removeItem(at: temp) }
+    }
+
+    private func write(_ url: URL, data: Data = Data(repeating: 7, count: 5011)) throws {
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700])
+        try data.write(to: url)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    private func seed() throws {
+        let path = prefix.directory.path
+        try write(owner, data: Data(((path.hasPrefix("/var/") || path.hasPrefix("/tmp/") ? "/private" : "") + path).utf8))
+        try write(database)
+        try write(archive)
+    }
+
+    private func refused(file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertThrowsError(try caches.entries(for: prefix), file: file, line: line)
+        XCTAssertThrowsError(try caches.clear(for: prefix), file: file, line: line)
+        XCTAssertTrue(fm.fileExists(atPath: database.path), file: file, line: line)
+    }
+
+    func testMissingStateIsNotClaimedOrCreated() throws {
+        XCTAssertTrue(try caches.entries(for: prefix).isEmpty)
+        XCTAssertTrue(try caches.clear(for: prefix).isEmpty)
+        XCTAssertFalse(fm.fileExists(atPath: root.path))
+        try write(database)
+        refused()
+        XCTAssertFalse(fm.fileExists(atPath: owner.path))
+    }
+
+    func testPrivateAllocatedBytesAndIdempotentClearLeaveEverythingElseAlone() throws {
+        try seed()
+        let nested = state.appendingPathComponent("dxmt-cache/com.apple.metal/1/functions.data")
+        try write(nested)
+        let kept = [state.appendingPathComponent("home/prefix/drive_c/game.exe"), state.appendingPathComponent("exit-code"),
+                    root.appendingPathComponent("\(UUID().uuidString.lowercased())/dxmt-cache/shaders_310.db"),
+                    ShaderCaches.dxmtArchiveDirectory(inPrefix: prefix.directory).appendingPathComponent("old.mtlarchive"),
+                    ShaderPreparation.recipesDirectory(inPrefix: prefix.directory).appendingPathComponent("records.jsonl"),
+                    temp.appendingPathComponent("Library/Caches/org.finewine.game/com.apple.metal/functions.data")]
+        for file in kept { try write(file) }
+        func allocated(_ url: URL) -> Int64 {
+            var info = stat()
+            XCTAssertEqual(lstat(url.path, &info), 0)
+            return Int64(DEV_BSIZE) * info.st_blocks
+        }
+        let entries = try caches.entries(for: prefix)
+        XCTAssertEqual(entries.map { $0.url.lastPathComponent }, ["dxmt-cache", "dxmt-pipelines"])
+        XCTAssertTrue(entries.allSatisfy { $0.kind == .dxmt && !$0.shared })
+        XCTAssertEqual(entries.map(\.bytes), [allocated(database) + allocated(nested), allocated(archive)])
+        XCTAssertEqual(try caches.clear(for: prefix), entries.map(\.url))
+        XCTAssertTrue(try caches.entries(for: prefix).isEmpty)
+        XCTAssertTrue(try caches.clear(for: prefix).isEmpty)
+        for url in kept + [metadata, owner] { XCTAssertTrue(fm.fileExists(atPath: url.path), url.path) }
+        for url in entries.map(\.url) { XCTAssertFalse(fm.fileExists(atPath: url.path)) }
+    }
+
+    func testOnlyTheClaimedPrefixAndCurrentDedicatedMetadataAreAccepted() throws {
+        try seed()
+        let claimed = try Data(contentsOf: owner)
+        for invalid in [Data(), claimed + Data([10]), Data(temp.path.utf8)] {
+            try write(owner, data: invalid)
+            refused()
+        }
+        try write(owner, data: claimed)
+        let saved = try Data(contentsOf: metadata)
+        var changed = prefix.metadata
+        changed.id = UUID()
+        try write(metadata, data: JSONEncoder().encode(changed))
+        refused()
+        changed = prefix.metadata
+        changed.runnerTarget = "other"
+        try write(metadata, data: JSONEncoder().encode(changed))
+        refused()
+        changed = prefix.metadata
+        changed.runtimeID = "wine"
+        try write(metadata, data: JSONEncoder().encode(changed))
+        refused()
+        try write(metadata, data: saved)
+        try write(prefix.directory.appendingPathComponent("system.reg"))
+        refused()
+    }
+
+    func testCopiedPrefixCannotUseAnotherOwnersUUIDOrBorrowTheWineTarget() throws {
+        try seed()
+        prefix.directory = temp.appendingPathComponent("copy", isDirectory: true)
+        try write(metadata, data: JSONEncoder().encode(prefix.metadata))
+        refused()
+        prefix.directory = temp.appendingPathComponent("容器 Game", isDirectory: true)
+        prefix.metadata.runnerTarget = nil
+        refused()
+        prefix.metadata.runnerTarget = RuntimeStore.fexTarget
+        prefix.metadata.runtimeID = "wine"
+        refused()
+    }
+
+    func testRunnerDirectoryLockForbidsClearButNotLiveSizes() throws {
+        try seed()
+        let fd = open(state.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+        XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
+        XCTAssertEqual(try caches.entries(for: prefix).count, 2)
+        XCTAssertThrowsError(try caches.clear(for: prefix)) {
+            XCTAssertEqual($0 as? DarwinFEXShaderCaches.Failure, .busy)
+        }
+        XCTAssertTrue(fm.fileExists(atPath: database.path))
+        XCTAssertTrue(fm.fileExists(atPath: archive.path))
+        XCTAssertEqual(flock(fd, LOCK_UN), 0)
+        XCTAssertEqual(try caches.clear(for: prefix).count, 2)
+    }
+
+    func testNeverFollowRedirectsInAncestorsRecordsOrEitherTree() throws {
+        try seed()
+        for url in [root.deletingLastPathComponent(), root, state, owner, prefix.directory, metadata,
+                    database.deletingLastPathComponent(), archive.deletingLastPathComponent(), archive] {
+            let original = temp.appendingPathComponent("original")
+            try fm.moveItem(at: url, to: original)
+            try fm.createSymbolicLink(at: url, withDestinationURL: original)
+            refused()
+            try fm.removeItem(at: url)
+            try fm.moveItem(at: original, to: url)
+        }
+        let link = state.appendingPathComponent("dxmt-pipelines/nested/link")
+        try fm.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: false)
+        try fm.createSymbolicLink(at: link, withDestinationURL: prefix.directory)
+        refused()
+        XCTAssertTrue(fm.fileExists(atPath: metadata.path))
+        XCTAssertTrue(fm.fileExists(atPath: archive.path))
+    }
+
+    func testUnsafePermissionsHardLinksAndFIFOsFailBeforeAnyRemoval() throws {
+        try seed()
+        for url in [root, state, owner, archive.deletingLastPathComponent()] {
+            let mode = try XCTUnwrap(fm.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            refused()
+            try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+        }
+        let outside = temp.appendingPathComponent("extra-link")
+        for url in [owner, metadata, archive] {
+            try fm.linkItem(at: url, to: outside)
+            refused()
+            try fm.removeItem(at: outside)
+        }
+        XCTAssertEqual(mkfifo(state.appendingPathComponent("dxmt-pipelines/not-a-cache").path, 0o600), 0)
+        refused()
+    }
+
+    func testHomeSelectionMatchesDevelopmentAndIsolatedLaunches() throws {
+        try seed()
+        let other = temp.appendingPathComponent("other")
+        let override = try DarwinFEXShaderCaches(environment: [FineWinePaths.homeOverrideVariable: temp.path, "HOME": other.path],
+                                                 home: other, isolated: true)
+        XCTAssertEqual(try override.entries(for: prefix).count, 2)
+        let isolated = try DarwinFEXShaderCaches(environment: ["HOME": temp.path], home: other, isolated: true)
+        XCTAssertTrue(try isolated.clear(for: prefix).isEmpty)
+        XCTAssertEqual(try caches.entries(for: prefix).count, 2)
+    }
+
+    func testGlobalApplyReachesTheNextPlanWithoutReplacingManualLimits() throws {
+        let domain = "FEXShaderCachesTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        let saved = ShaderPreparation.defaults
+        ShaderPreparation.defaults = defaults
+        defer { ShaderPreparation.defaults = saved; defaults.removePersistentDomain(forName: domain) }
+        let sandbox = Sandbox()
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                features: ["fex.darwin.v1", "fex.pipeline-archive.v1"])
+        let runner = FakeRunner(in: sandbox, hello: String(decoding: try JSONEncoder().encode(hello), as: UTF8.self))
+        let client = RunnerClient(executable: runner.executable, runtimeID: RuntimeStore.fexRunnerID)
+        let key = DarwinFEXGraphics.globalArchiveVariable
+        let source = [key: "999"]
+        XCTAssertNil(client.startEnvironment(for: "running", from: source, isolated: false)[key])
+        var settings = PrefixSettings()
+        func launch() throws -> Int? {
+            let env = client.startEnvironment(for: "launch", from: source, isolated: false)
+            let global = try XCTUnwrap(env[key])
+            return try DarwinFEXGraphics(settings: settings, globalArchiveGiB: global).pipelineArchiveMiB
+        }
+        var limits = ShaderCacheLimits()
+        limits.archive = ShaderCacheLimit(gib: 17)
+        ShaderPreparation.cacheLimits = limits
+        XCTAssertEqual(try launch(), 17408)
+        settings.pipelineArchiveLimit = ShaderCacheLimit(gib: 4)
+        limits.archive.unlimited = true
+        ShaderPreparation.cacheLimits = limits
+        XCTAssertEqual(try launch(), 4096)
+        settings.useGlobalPipelineArchiveLimit = true
+        XCTAssertEqual(try launch(), 0)
+        XCTAssertEqual(settings.pipelineArchiveLimit.gib, 4)
+        settings.metalPipelineArchive = false
+        XCTAssertNil(try launch())
+    }
+}

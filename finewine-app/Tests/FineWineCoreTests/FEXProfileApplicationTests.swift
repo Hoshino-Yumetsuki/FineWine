@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+import XCTest
+@testable import FineWineCore
+
+final class FEXProfileApplicationTests: XCTestCase {
+    private var target: PrefixMetadata {
+        var prefix = PrefixMetadata(name: "Guest", runtimeID: RuntimeStore.fexRunnerID)
+        prefix.runnerTarget = "x64"
+        return prefix
+    }
+
+    private func application(_ settings: PrefixSettings, prefix: PrefixMetadata? = nil, draft: PrefixSettings? = nil,
+                             shared: Bool = true, display: Set<RunnerHello.FEXDisplayFeature>? = nil,
+                             features: Set<RunnerHello.FEXSettingsFeature> = []) throws -> FEXProfileApplication {
+        try XCTUnwrap(FEXProfileApplication(prefix: prefix ?? target, edited: draft,
+                                            profile: SettingsProfile(id: "fixture", name: "Example", settings: settings),
+                                            shared: shared, display: display, features: features))
+    }
+
+    func testRejectsWineOtherRunnersAndWrongTarget() {
+        let profile = SettingsProfile(name: "Example", settings: PrefixSettings())
+        for (runtime, id) in [("wine", "x64"), ("vm", "x64"), (RuntimeStore.fexRunnerID, "other"),
+                              (RuntimeStore.fexRunnerID, nil)] as [(String, String?)] {
+            var prefix = target
+            prefix.runtimeID = runtime
+            prefix.runnerTarget = id
+            XCTAssertNil(FEXProfileApplication(prefix: prefix, edited: nil, profile: profile, shared: true,
+                                               display: [.metalFX], features: [.registry]))
+        }
+    }
+
+    func testImportAndLocalCopyCannotGrantHostAccess() throws {
+        var proposed = PrefixSettings()
+        proposed.keepFEXDownloadsInPrefix = false
+        proposed.foldersKeptInPrefix = [.documents]
+        proposed.fastX87 = true
+        for shared in [true, false] {
+            let review = try application(proposed, draft: proposed, shared: shared, features: [.folders])
+            XCTAssertTrue(review.profile.settings.keepFEXDownloadsInPrefix)
+            XCTAssertTrue(review.profile.settings.fastX87)
+            XCTAssertEqual(review.profile.id, "fixture")
+        }
+        var existing = target
+        existing.settings.keepFEXDownloadsInPrefix = false
+        let imported = try application(proposed, prefix: existing, features: [.folders])
+        XCTAssertTrue(imported.profile.settings.keepFEXDownloadsInPrefix)
+        XCTAssertFalse(try application(proposed, prefix: existing, shared: false).profile.settings.keepFEXDownloadsInPrefix)
+        XCTAssertFalse(proposed.keepFEXDownloadsInPrefix)
+    }
+
+    func testDisplayReceiptsDoNotTurnBundledFeaturesIntoSwitches() throws {
+        var supported = PrefixSettings()
+        supported.metalHUD = true
+        supported.automaticDPI = false
+        supported.dpi = 144
+        var profile = supported
+        profile.macMenus = false
+        profile.macSystemFont = false
+        profile.metalFXUpscaling = false
+        var unused = PrefixSettings()
+        unused.macMenus = false
+        unused.macSystemFont = false
+        unused.metalFXUpscaling = false
+        let result = try application(profile, display: [.metalHUD, .nativeMenus, .nativeFont])
+        XCTAssertEqual(result.changes, SettingsChanges.summary(from: PrefixSettings(), to: supported))
+        XCTAssertEqual(result.storedOnly, SettingsChanges.summary(from: PrefixSettings(), to: unused))
+        XCTAssertEqual(result.profile.settings, profile)
+        XCTAssertTrue(try application(profile).changes.isEmpty)
+    }
+
+    func testRegistryAndCompilerReachPlanWhileInactiveValuesSurvive() throws {
+        var settings = PrefixSettings()
+        settings.windowsVersion = .win10
+        settings.windowsBuild = "19045"
+        settings.checkRewrittenCode = true
+        settings.useGlobalMesaShaderLimit = false
+        settings.mesaShaderLimit.input = "invalid"
+        settings.metalPipelineArchive = false
+        settings.matchAudioDevicePeriod = false
+        let result = try application(settings, features: [.registry])
+        XCTAssertNil(result.problem)
+        XCTAssertEqual(result.profile.settings, settings)
+        let encoded = try JSONEncoder().encode(result.profile)
+        let decoded = try JSONDecoder().decode(SettingsProfile.self, from: encoded)
+        let plan = try DarwinFEXPlan(settings: decoded.settings, displayScale: 1)
+        XCTAssertTrue(plan.fex.contains("--smc=full"))
+        XCTAssertTrue(plan.wineRegistry.state.managedBuild)
+        XCTAssertTrue(try XCTUnwrap(String(data: plan.wineRegistry.data, encoding: .utf16LittleEndian)).contains("19045"))
+        settings.windowsBuild = "invalid"
+        XCTAssertNotNil(try application(settings, features: [.registry]).problem)
+        XCTAssertNil(try application(settings).problem)
+    }
+
+    func testLaunchVariablesAndGameFixesSplitBySupportedSubset() throws {
+        var settings = PrefixSettings()
+        settings.environment = [EnvironmentVariable(name: "LANG", value: "ja_JP.UTF-8"),
+                                EnvironmentVariable(name: "EXAMPLE_SETTING", value: "blue"),
+                                EnvironmentVariable(name: "FEX_MULTIBLOCK", value: "0")]
+        settings.gameFixChanges.added = [.kosmicKrispFakeDepthBounds, .ignoreStartupShowWindow]
+        settings.gameFixChanges.off = [.unrealEngine, .launchArguments]
+        settings.gameFixChanges.processorLimit = 4
+        var supported = PrefixSettings()
+        supported.environment = [settings.environment[0]]
+        let legacy = try application(settings, display: [.locale])
+        XCTAssertEqual(legacy.changes, SettingsChanges.summary(from: PrefixSettings(), to: supported))
+        supported.environment.append(settings.environment[1])
+        supported.gameFixChanges.added = [.ignoreStartupShowWindow]
+        supported.gameFixChanges.off = [.launchArguments]
+        var unused = PrefixSettings()
+        unused.environment = [settings.environment[2]]
+        unused.gameFixChanges = GameFixChanges(off: [.unrealEngine], added: [.kosmicKrispFakeDepthBounds])
+        if DarwinFEXLaunchPolicy.switches.contains(.processorLimit) { supported.gameFixChanges.processorLimit = 4 }
+        else { unused.gameFixChanges.processorLimit = 4 }
+        let result = try application(settings, display: [.locale], features: [.launchPolicy])
+        XCTAssertEqual(result.changes, SettingsChanges.summary(from: PrefixSettings(), to: supported))
+        XCTAssertEqual(result.storedOnly, SettingsChanges.summary(from: PrefixSettings(), to: unused))
+        XCTAssertEqual(result.profile.settings, settings)
+    }
+
+    func testReviewedSettingsReachTheLaunchPolicyWithoutForwardingHostKeys() throws {
+        var settings = PrefixSettings()
+        settings.environment = [EnvironmentVariable(name: "EXAMPLE_SETTING", value: "blue"),
+                                EnvironmentVariable(name: "DYLD_LIBRARY_PATH", value: "private-test-value")]
+        settings.gameFixChanges.added = [.ignoreStartupShowWindow]
+        settings.metalPipelineArchive = false
+        settings.matchAudioDevicePeriod = false
+        let review = try application(settings, features: [.launchPolicy])
+        let raw = try JSONSerialization.jsonObject(with: JSONEncoder().encode(review.profile.settings))
+        let data = try JSONSerialization.data(withJSONObject: ["settings": raw,
+            "launch": ["executable": "Example.exe", "isCommand": false] as [String: Any]])
+        let policy = try DarwinFEXLaunchPolicy(input: data, displayScale: 1)
+        let output = try JSONEncoder().encode(policy)
+        let values = try XCTUnwrap(JSONSerialization.jsonObject(with: output) as? [String: Any])
+        let windows = try XCTUnwrap(values["windowsEnvironment"] as? [String: String])
+        let guest = try XCTUnwrap(values["guestEnvironment"] as? [String: String])
+        XCTAssertEqual(windows, ["EXAMPLE_SETTING": "blue"])
+        XCTAssertEqual(guest["WINE_IGNORE_STARTUP_SHOW_WINDOW"], "1")
+        XCTAssertNil(guest["EXAMPLE_SETTING"])
+        XCTAssertFalse(String(decoding: output, as: UTF8.self).contains("private-test-value"))
+    }
+
+    func testInheritedArchiveBudgetDoesNotValidateTheDormantManualInput() throws {
+        var settings = PrefixSettings()
+        settings.pipelineArchiveLimit.input = "invalid"
+        settings.useGlobalPipelineArchiveLimit = true
+        let inherited = try application(settings, features: [.pipelineArchive])
+        XCTAssertNil(inherited.problem)
+        XCTAssertTrue(inherited.storedOnly.isEmpty)
+        XCTAssertTrue(inherited.profile.settings.useGlobalPipelineArchiveLimit)
+        settings.useGlobalPipelineArchiveLimit = false
+        let manual = try application(settings, features: [.pipelineArchive])
+        XCTAssertNotNil(manual.problem)
+        XCTAssertTrue(manual.storedOnly.isEmpty)
+        XCTAssertEqual(manual.changes, SettingsChanges.summary(from: target.settings, to: settings))
+        XCTAssertNil(try application(settings).problem)
+    }
+
+    func testDiscardedDraftIsShownInBothGroups() throws {
+        var draft = PrefixSettings()
+        draft.rawMouse = true
+        draft.macFileDialogs = false
+        let result = try application(PrefixSettings(), draft: draft, features: [.input])
+        XCTAssertEqual(result.changes.count, 1)
+        XCTAssertEqual(result.storedOnly.count, 1)
+        XCTAssertNotEqual(result.changes, result.storedOnly)
+        XCTAssertEqual(result.profile.settings, PrefixSettings())
+    }
+}
