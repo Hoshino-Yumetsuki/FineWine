@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Opt-in, headless Metal check of a locally built dxmt-native. No Wine, prefix or WSD.
 
-python3 -IB tests/dxmt/run-fex-shader-activity.py OUT/dxmt-native [--d3d12 [--benchmark-against PRE_0008_IMAGE]]
+python3 -IB tests/dxmt/run-fex-shader-activity.py OUT/dxmt-native [--archive] [--d3d12 [--benchmark-against PRE_0008_IMAGE]]
 """
 import argparse
 import os
@@ -138,6 +138,40 @@ def check12(work, image):
         db.close()
 
 
+def check_archive(work, image, mode):
+    # Use a fresh process and translation-cache directory for each pass. Only
+    # the archive survives. Neither the shader DB nor the D3D11 in-memory PSO
+    # counter can prove a hit on Metal's FailOnBinaryArchiveMiss lookup.
+    root = work / ('archive-' + mode)
+    root.mkdir()
+    chunks = root / 'pipelines'
+    previous = {}
+    for phase, mib in [('cold', 1024), ('warm', 0), ('off', None)]:
+        env = dict(HOME=str(root), TMPDIR=str(root), PATH='/usr/bin:/bin', DXMT_LOG_LEVEL='error',
+                   DXMT_SHADER_CACHE_PATH=str(root / phase), FW_DXMT_PIPELINE_ARCHIVE_LOG='1')
+        if mib is not None:
+            env.update(FW_DXMT_PIPELINE_ARCHIVE_DIR=str(chunks), FW_DXMT_PIPELINE_ARCHIVE_MAX_MB=str(mib))
+        result = subprocess.run([work / 'probe', image, mode], cwd=root, env=env, timeout=45,
+                                stderr=subprocess.PIPE, text=True)
+        if result.returncode:
+            raise RuntimeError(f'{mode} {phase} failed ({result.returncode}): {result.stderr}')
+        report = re.search(r'dxmt-archive: finished hits=(\d+) misses=(\d+)', result.stderr)
+        current = {p.name: p.stat().st_size for p in chunks.glob('*.mtlarchive')}
+        if mib is None:
+            if 'dxmt-archive:' in result.stderr or current != previous:
+                raise RuntimeError(f'{mode}: disabled archive was active')
+            continue
+        if not report or f'byte budget {mib << 20} (0 unlimited)' not in result.stderr:
+            raise RuntimeError(f'{mode} {phase}: missing archive diagnostics: {result.stderr}')
+        hits, misses = map(int, report.groups())
+        if not current or not all(current.values()) or list(chunks.glob('*.tmp')):
+            raise RuntimeError(f'{mode} {phase}: no complete archive: {result.stderr}')
+        if (phase == 'cold' and (hits or not misses)) or (phase == 'warm' and not hits):
+            raise RuntimeError(f'{mode} {phase}: unexpected archive counters: {result.stderr}')
+        previous = current
+        print(f'archive {mode} {phase}: hits={hits} misses={misses} chunks={len(current)}', flush=True)
+
+
 def benchmark(work, original, image):
     # Alternate ordering. Each pair starts with a new, private Metal + DXMT
     # cache directory, then reopens it from another process. No global purge.
@@ -173,6 +207,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path)
     parser.add_argument('--d3d12', action='store_true')
+    parser.add_argument('--archive', action='store_true', help='check cold write, cross-process Metal hit and opt-out')
     parser.add_argument('--benchmark-against', type=Path, help='compare to a local 0007 D3D12 image')
     args = parser.parse_args()
     if args.benchmark_against and not args.d3d12:
@@ -181,6 +216,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix='dxmt-shaders-') as tmp:
         work = Path(tmp).resolve()
         exports = compile_probe(work, image, args.d3d12)
+        if args.archive:
+            for mode in (('11', 'draw', '12') if args.d3d12 else ('11', 'draw')):
+                check_archive(work, image, mode)
         check(work, image, '11', 'cold', (1, 1, 2, 2, 1), '1')
         check(work, image, '11', 'warm', (0, 0, 2, 2, 1))
         check(work, image, '11', 'bypass', (1, 1, 2, 2, 1), '10', DXMT_SHADER_CACHE='0')

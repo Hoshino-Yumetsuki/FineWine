@@ -18,8 +18,11 @@ COPYING.LIB (LGPL-2.1+), corresponding sources and patches, LLVM/libunwind
 (Apache-2.0 with LLVM exceptions), zstd (BSD-3-Clause), DirectX header and
 DXVK notices when packaging.
 
+Both native builds adapt FineWine DXMT patch 0022 for per-prefix Metal
+pipeline archives. Check source staging and the archive budget without a GPU:
+  python3 -IB tests/test-fex-x64-dxmt.py NativeDXMT.test_native_archive
 Check native compilation, cache reuse and Metal tuning without Wine or a window:
-  python3 -IB tests/dxmt/run-fex-shader-activity.py OUT/dxmt-native [--d3d12]
+  python3 -IB tests/dxmt/run-fex-shader-activity.py OUT/dxmt-native --archive [--d3d12]
 
 In a separate new runtime stage use the file at
   graphics/dxmt-native.framework/Versions/A/dxmt-native
@@ -56,6 +59,8 @@ PATCHES = (
     '0010-airconv-tessellation-quad-workloads-fit-what-the-pipeline-declares.patch',
     '0011-d3d11-airconv-three-float-typed-buffer-views-read-three-floats.patch',
 )
+ARCHIVE_PATCH = HERE.parents[1] / 'patches/dxmt/0022-winemetal-per-prefix-mtl-binary-archive.patch'
+ARCHIVE_ADAPTER = HERE / 'graphics-archive.py'
 NATIVE_PATCHES = HERE.parents[1] / 'patches/fex-darwin/dxmt'
 D3D12 = NATIVE_PATCHES  # build.py also reads the D3D12 header adapter from this directory.
 SHADER_IPC = HERE.parents[1] / 'runtime-extras/mac-host/FineWineShaderIPC.h'
@@ -94,6 +99,7 @@ def patches(d3d12):
     yield NATIVE_PATCHES / '0007-shader-activity.patch'
     if d3d12:
         yield NATIVE_PATCHES / '0008-d3d12-shader-cache.patch'
+    yield ARCHIVE_PATCH
 
 
 def stage_d3d12(src, mingw):
@@ -125,7 +131,13 @@ def sources(src, repo, headers, mingw=None):
         if patch.is_symlink() or not patch.is_file():
             raise ValueError(f'expected regular patch: {patch}')
         print(f"{PREP['sha256'](patch)}  {patch.name}", flush=True)
-        git(src, 'apply', '--whitespace=error', patch)
+        if patch == ARCHIVE_PATCH:
+            if ARCHIVE_ADAPTER.is_symlink() or not ARCHIVE_ADAPTER.is_file():
+                raise ValueError(f'expected regular archive adapter: {ARCHIVE_ADAPTER}')
+            print(f"{PREP['sha256'](ARCHIVE_ADAPTER)}  {ARCHIVE_ADAPTER.name}", flush=True)
+            runpy.run_path(str(ARCHIVE_ADAPTER))['apply'](src, patch)
+        else:
+            git(src, 'apply', '--whitespace=error', patch)
     return re.findall(r'^_\w+', exports, re.M)
 
 

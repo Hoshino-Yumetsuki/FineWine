@@ -106,7 +106,8 @@ class NativeDXMT(unittest.TestCase):
             series = list(dxmt.patches(d3d12))
             expected = dxmt.PATCHES + (dxmt.D3D12_PATCHES if d3d12 else ())
             self.assertEqual([p.name for p in series[:len(expected)]], list(expected))
-            self.assertEqual(series[len(expected):], [activity, cache] if d3d12 else [activity])
+            self.assertEqual(series[len(expected):-1], [activity, cache] if d3d12 else [activity])
+            self.assertEqual(series[-1], REPO / 'patches/dxmt/0022-winemetal-per-prefix-mtl-binary-archive.patch')
 
     def stage(self, *, d3d12):
         local = dxmt.LOCAL
@@ -120,6 +121,28 @@ class NativeDXMT(unittest.TestCase):
         self.assertFalse(ipc.is_symlink())
         self.assertEqual(ipc.read_bytes(), (REPO / 'runtime-extras/mac-host/FineWineShaderIPC.h').read_bytes())
         return src, exports
+
+    def test_native_archive(self):
+        # Syntax-check the actual bridge, not a separate mock implementation.
+        # The budget harness runs only the Foundation reader and retention code.
+        for d3d12 in (False, True):
+            with self.subTest(d3d12=d3d12):
+                src, _ = self.stage(d3d12=d3d12)
+                adapter = runpy.run_path(str(dxmt.ARCHIVE_ADAPTER))
+                bridge = src / adapter['BRIDGE']
+                text = bridge.read_text()
+                self.assertEqual(text.count('fw_dxmt_archive_ensure_init(device);'), 3)
+                self.assertNotIn('FW_GAME_COMPILE', text)
+                self.assertNotIn('WMT_HOSTPTR', text)
+                subprocess.run(['/usr/bin/clang', '-fsyntax-only', '-ObjC', '-fblocks', '-DDXMT_NATIVE=1',
+                                '-mmacosx-version-min=26.0', '-Isrc/nativemetal', '-Isrc/airconv', '-Iinclude',
+                                bridge], cwd=src, check=True)
+                with self.assertRaises(ValueError):
+                    adapter['apply'](src, dxmt.ARCHIVE_PATCH)
+                self.assertEqual(bridge.read_text(), text)
+                if not d3d12:
+                    subprocess.run(['/bin/bash', REPO / 'tests/dxmt/run-archive-budget.sh', src], check=True)
+                shutil.rmtree(src)
 
     def test_shader_activity_shared_once_and_balanced_across_threads_and_processes(self):
         src, exports = self.stage(d3d12=False)
