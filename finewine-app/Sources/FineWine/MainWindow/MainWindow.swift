@@ -726,6 +726,9 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
     func matches(_ search: String) -> Bool {
         let needle = search.trimmingCharacters(in: .whitespaces)
         if needle.isEmpty || title.localizedCaseInsensitiveContains(needle) { return true }
+        if self == .general && OpenedFilePolicy.allCases.contains(where: {
+            $0.displayName.localizedCaseInsensitiveContains(needle)
+        }) { return true }
         return keys.contains { tr($0).localizedCaseInsensitiveContains(needle) }
     }
 }
@@ -1138,12 +1141,9 @@ struct PrefixContextMenu: View {
     var body: some View {
         let busy = model.busy[prefix.id] != nil
         Button(l10n.tr("context.run_installer")) {
-            if let url = Panels.chooseExecutable(message: l10n.tr("dialog.choose_executable", prefix.name)) {
-                model.selection = prefix.id
-                model.runInstaller(url, in: prefix)
-            }
+            OpenedFilePresenter.runFile(in: prefix, model: model, selectPrefix: true)
         }
-        .disabled(busy)
+        .disabled(!model.canOpenFile(in: prefix))
         Button(l10n.tr("context.find_programs")) {
             model.selection = prefix.id
             model.findInstalledPrograms(in: prefix)

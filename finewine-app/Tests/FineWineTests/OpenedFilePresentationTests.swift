@@ -1,0 +1,69 @@
+import FineWineCore
+import XCTest
+@testable import FineWine
+
+final class OpenedFilePresentationTests: XCTestCase {
+    func testGlobalSearchIncludesTheActualFinderPolicyChoices() {
+        for policy in OpenedFilePolicy.allCases {
+            XCTAssertTrue(SettingsCategory.general.matches(policy.displayName))
+        }
+    }
+
+    func testFinderRevalidatesTheActualPrefixNotItsDisplayName() {
+        var metadata = PrefixMetadata(name: "Game", runtimeID: RuntimeStore.fexRunnerID)
+        metadata.runnerTarget = "x64"
+        let original = Prefix(metadata: metadata, directory: URL(fileURLWithPath: "/example/original"))
+        var renamed = original
+        renamed.metadata.name = "Renamed"
+        XCTAssertTrue(OpenedFilePresenter.sameTarget(original, renamed))
+        var replaced = original
+        replaced.metadata.id = UUID()
+        XCTAssertFalse(OpenedFilePresenter.sameTarget(original, replaced))
+        var moved = original
+        moved.directory = URL(fileURLWithPath: "/example/moved")
+        XCTAssertFalse(OpenedFilePresenter.sameTarget(original, moved))
+        var switched = original
+        switched.metadata.runtimeID = "local-wine"
+        XCTAssertFalse(OpenedFilePresenter.sameTarget(original, switched))
+        switched = original
+        switched.metadata.runnerTarget = nil
+        XCTAssertFalse(OpenedFilePresenter.sameTarget(original, switched))
+    }
+
+    func testOnlyDedicatedFEXProgramsCanChooseHostArtwork() {
+        var prefix = PrefixMetadata(name: "Game", runtimeID: RuntimeStore.fexRunnerID)
+        prefix.runnerTarget = "x64"
+        var program = Program(name: "App", windowsPath: #"C:\Apps\Game.exe"#)
+        XCTAssertTrue(ProgramIconEditor.canImport(program, in: prefix, runner: .fex))
+        XCTAssertTrue(ProgramIconEditor.canImport(program, in: prefix, runner: .fexDisplay([])))
+        XCTAssertFalse(ProgramIconEditor.canImport(program, in: prefix, runner: .unconfirmedFEX))
+        XCTAssertFalse(ProgramIconEditor.canImport(program, in: prefix, runner: .standard))
+        program.runnerKey = "probe"
+        XCTAssertFalse(ProgramIconEditor.canImport(program, in: prefix, runner: .fex))
+        program.runnerKey = nil
+        program.isCommand = true
+        XCTAssertFalse(ProgramIconEditor.canImport(program, in: prefix, runner: .fex))
+        program.isCommand = false
+        prefix.runnerTarget = "other"
+        XCTAssertFalse(ProgramIconEditor.canImport(program, in: prefix, runner: .fex))
+        prefix.runnerTarget = "x64"
+        for path in ["/tmp/picture.exe", #"C:\..\Game.exe"#, #"Z:\User\Game.exe"#, #"C:\Game.msi"#] {
+            program.windowsPath = path
+            XCTAssertFalse(ProgramIconEditor.canImport(program, in: prefix, runner: .fex), path)
+        }
+    }
+
+    func testIconResetAndExecutableChangeForgetOnlyTheOriginalToken() {
+        let token = "fex-icon:" + String(repeating: "a", count: 64) + ".png"
+        let original = Program(name: "A", windowsPath: #"C:\Apps\A.exe"#, iconPath: token)
+        var draft = original
+        draft.name = "Renamed"
+        XCTAssertEqual(ProgramIconEditor.edited(draft, original: original).iconPath, token)
+        draft.windowsPath = #"C:\Apps\B.exe"#
+        XCTAssertNil(ProgramIconEditor.edited(draft, original: original).iconPath)
+        draft.iconPath = "fex-icon:" + String(repeating: "b", count: 64) + ".png"
+        XCTAssertEqual(ProgramIconEditor.edited(draft, original: original).iconPath, draft.iconPath)
+        draft.iconPath = nil
+        XCTAssertNil(ProgramIconEditor.edited(draft, original: original).iconPath)
+    }
+}

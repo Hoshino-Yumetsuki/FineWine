@@ -159,11 +159,10 @@ struct FineWineCommands: Commands {
                 .disabled(shell == nil)
             Divider()
             Button(l10n.tr("context.run_installer")) {
-                guard let prefix, let url = Panels.chooseExecutable(message: l10n.tr("dialog.choose_executable", prefix.name)) else { return }
-                model.runInstaller(url, in: prefix)
+                if let prefix { OpenedFilePresenter.runFile(in: prefix, model: model) }
             }
             .keyboardShortcut("o")
-            .disabled(!idle)
+            .disabled(prefix.map { !model.canOpenFile(in: $0) } ?? true)
             Button(l10n.tr("bottle.import_btn")) { shell?.importBottle() }
                 .disabled(shell == nil || model.usableRuntimes.isEmpty)
         }
@@ -199,7 +198,9 @@ struct FineWineCommands: Commands {
         // Prefix: what is done to the prefix shown, as its right-click menu offers it.
         CommandMenu(l10n.tr("menu_bar.prefix")) {
             Button(l10n.tr("detail.add_program")) {
-                guard let prefix, let url = Panels.chooseExecutable(in: prefix.driveC, message: l10n.tr("dialog.choose_program_in_prefix")) else { return }
+                guard let prefix else { return }
+                if model.isOnRunner(prefix) { model.findInstalledPrograms(in: prefix); return }
+                guard let url = Panels.chooseExecutable(in: prefix.driveC, message: l10n.tr("dialog.choose_program_in_prefix")) else { return }
                 model.addProgram(Program(name: url.deletingPathExtension().lastPathComponent,
                                          windowsPath: WindowsPath.windowsPath(for: url, inPrefix: prefix.directory)), to: prefix)
             }
@@ -403,7 +404,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // A .finewine file is a shared profile: it is added to the profiles.
                 if url.isFileURL, url.pathExtension.lowercased() == ProfileStore.fileExtension {
                     AppModel.shared.importProfile(from: url)
-                } else if url.isFileURL { AppModel.shared.open(executable: url) } else { AppModel.shared.handle(url) }
+                } else if url.isFileURL {
+                    await AppModel.shared.open(executable: url)
+                } else { AppModel.shared.handle(url) }
             }
         }
     }

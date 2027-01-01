@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import FineWineCore
+import UniformTypeIdentifiers
 
 /// One prefix: its name and tags (location, runtime, Steam, size, the user's tags) over the
 /// section chosen in the toolbar (Programs, Configuration, Game Files, Details).
@@ -158,13 +159,12 @@ private struct ProgramsTab: View {
             EmptyState(symbol: "macwindow.badge.plus", title: l10n.tr("detail.no_programs_title"),
                        message: l10n.tr("detail.no_programs_desc")) {
                 Button {
-                    if let url = Panels.chooseExecutable(message: l10n.tr("dialog.choose_executable", prefix.name)) {
-                        model.runInstaller(url, in: prefix)
-                    }
+                    OpenedFilePresenter.runFile(in: prefix, model: model)
                 } label: {
                     Label(l10n.tr("detail.run_installer"), systemImage: "arrow.down.circle")
                 }
                 .fwProminentButton()
+                .disabled(!model.canOpenFile(in: prefix))
                 .controlSize(.large)
                 Button {
                     model.findInstalledPrograms(in: prefix)
@@ -316,7 +316,9 @@ struct ProgramArtwork: View {
 
     @MainActor private static let cache = NSCache<NSString, NSImage>()
 
-    private var key: String { "\(prefix.id)|\(program.windowsPath)|\(program.iconPath ?? "")" }
+    private var key: String {
+        "\(prefix.id)|\(prefix.metadata.runtimeID ?? "")|\(prefix.metadata.settings.macStyleIcons)|\(program.windowsPath)|\(program.iconPath ?? "")"
+    }
 
     var body: some View {
         Group {
@@ -330,13 +332,32 @@ struct ProgramArtwork: View {
         }
         .task(id: key) {
             if let cached = Self.cache.object(forKey: key as NSString) { image = cached; return }
+            image = nil
             let program = program, prefix = prefix
             let data = await Task.detached(priority: .utility) { PrefixService.iconData(for: program, in: prefix) }.value
+            guard !Task.isCancelled else { return }
             if let data, let loaded = NSImage(data: data) {
                 Self.cache.setObject(loaded, forKey: key as NSString)
                 image = loaded
             }
         }
+    }
+}
+
+/// Guest programs have no local Wine drive. Only a confirmed, dedicated x64 prefix
+/// may store artwork imported by the user; probe icons and commands stay read-only.
+enum ProgramIconEditor {
+    static func canImport(_ program: Program, in prefix: PrefixMetadata, runner: RunnerSettings) -> Bool {
+        guard runner.usesFEX, FEXProgramDraft.supports(prefix), program.runnerKey == nil, !program.isCommand else { return false }
+        var draft = FEXProgramDraft()
+        draft.executable = program.windowsPath
+        return !draft.suggestedName.isEmpty
+    }
+
+    static func edited(_ program: Program, original: Program) -> Program {
+        var result = program
+        if result.windowsPath != original.windowsPath, result.iconPath == original.iconPath { result.iconPath = nil }
+        return result
     }
 }
 
@@ -348,6 +369,7 @@ private struct ProgramEditor: View {
     @State var program: Program
     @State private var arguments: String
     @State private var icon: NSImage?
+    @State private var importingIcon = false
     private var presentation = RunnerPresentation()
     private var runner: RunnerSettings {
         presentation.settings(for: model.runtime(for: prefix), selectedID: prefix.metadata.runtimeID)
@@ -366,24 +388,64 @@ private struct ProgramEditor: View {
     /// Finder's panel, opened where the executable is now. The field stays editable for a
     /// path that cannot be picked.
     private func chooseExecutable() {
+        if model.isOnRunner(prefix) {
+            guard program.isCommand else { return }
+            Task {
+                guard let url = await OpenedFilePresenter.browse(in: prefix, model: model) else { return }
+                program.windowsPath = url.path
+                if isFEXPackage { arguments = "" }
+            }
+            return
+        }
         let start = WindowsPath.folderToBrowse(from: program.windowsPath, inPrefix: prefix.directory)
-        let shellTarget = program.isCommand && !model.isOnRunner(prefix)
+        let shellTarget = program.isCommand
         let message = shellTarget ? l10n.tr("command.detail") : l10n.tr("dialog.choose_program_in_prefix")
         guard let url = Panels.chooseExecutable(in: start, message: message, shellTarget: shellTarget) else { return }
-        program.windowsPath = program.isCommand && model.isOnRunner(prefix)
-            ? url.path : WindowsPath.windowsPath(for: url, inPrefix: prefix.directory)
+        program.windowsPath = WindowsPath.windowsPath(for: url, inPrefix: prefix.directory)
     }
 
     /// The program as it will be saved. A new executable brings its own icon: the icon file
     /// the old one had is let go, unless another was chosen in this sheet.
     private var edited: Program {
-        var result = program
-        if result.windowsPath != original.windowsPath, result.iconPath == original.iconPath { result.iconPath = nil }
-        return result
+        ProgramIconEditor.edited(program, original: original)
     }
 
-    /// Finder's panel for an icon file, opened at the current icon file, else at the executable.
+    private var isFEXPrefix: Bool { prefix.metadata.runtimeID == RuntimeStore.fexRunnerID }
+    private var isFEXPackage: Bool {
+        isFEXPrefix && program.isCommand && program.windowsPath.hasPrefix("/") && program.windowsPath.lowercased().hasSuffix(".msi")
+    }
+
+    /// Do not derive a Mac directory from a guest path or an imported icon token.
+    private func chooseFEXIcon() {
+        guard !importingIcon, ProgramIconEditor.canImport(program, in: prefix.metadata, runner: runner) else { return }
+        let panel = NSOpenPanel()
+        panel.message = l10n.tr("editor.choose_icon_msg")
+        panel.allowedContentTypes = DarwinFEXProgramIcon.supportedExtensions.compactMap { UTType(filenameExtension: $0) }
+        panel.allowsOtherFileTypes = false
+        panel.canChooseDirectories = false
+        panel.resolvesAliases = false
+        guard panel.runModal() == .OK, let url = panel.url, DarwinFEXProgramIcon.canImport(url) else { return }
+        importingIcon = true
+        let executable = program.windowsPath
+        Task {
+            defer { importingIcon = false }
+            let token = await Task.detached(priority: .userInitiated) { [prefix] in
+                try? DarwinFEXProgramIcon.importIcon(from: url, in: prefix)
+            }.value
+            guard executable == program.windowsPath, let current = model.prefix(prefix.id),
+                  current.directory == prefix.directory,
+                  ProgramIconEditor.canImport(program, in: current.metadata, runner: runner) else { return }
+            guard let token, DarwinFEXProgramIcon.isToken(token) else {
+                model.alert = AppAlert(title: l10n.tr("editor.no_icon_title"),
+                                       message: l10n.tr("editor.no_icon_msg", url.lastPathComponent))
+                return
+            }
+            program.iconPath = token
+        }
+    }
+
     private func chooseIcon() {
+        if isFEXPrefix { chooseFEXIcon(); return }
         let start = WindowsPath.folderToBrowse(from: edited.iconPath ?? program.windowsPath, inPrefix: prefix.directory)
         guard let url = Panels.chooseIcon(in: start, message: l10n.tr("editor.choose_icon_msg")) else { return }
         guard ICNS.data(fromIconFile: url) != nil else {
@@ -404,17 +466,25 @@ private struct ProgramEditor: View {
                 }
             }
             .frame(width: 40, height: 40)
-            Text(edited.iconPath.map(WindowsPath.lastComponent) ?? l10n.tr("editor.icon_own"))
-                .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-            Spacer()
-            if edited.iconPath != nil {
-                Button(l10n.tr("editor.icon_reset")) { program.iconPath = nil }.fwButton()
+            if importingIcon {
+                ProgressView().controlSize(.small)
+            } else if !isFEXPrefix || edited.iconPath == nil {
+                Text(edited.iconPath.map(WindowsPath.lastComponent) ?? l10n.tr("editor.icon_own"))
+                    .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
-            Button(l10n.tr("editor.choose_executable")) { chooseIcon() }.fwButton()
+            Spacer()
+            if !isFEXPrefix || ProgramIconEditor.canImport(program, in: prefix.metadata, runner: runner) {
+                if edited.iconPath != nil {
+                    Button(l10n.tr("editor.icon_reset")) { program.iconPath = nil }.fwButton()
+                }
+                Button(l10n.tr("editor.choose_executable")) { chooseIcon() }.fwButton()
+            }
         }
+        .disabled(importingIcon)
         .task(id: [edited.iconPath ?? "", edited.windowsPath]) {
             let program = edited, prefix = prefix
             let data = await Task.detached(priority: .userInitiated) { PrefixService.iconData(for: program, in: prefix) }.value
+            guard !Task.isCancelled else { return }
             icon = data.flatMap(NSImage.init(data:))
         }
     }
@@ -451,14 +521,18 @@ private struct ProgramEditor: View {
                 LabeledField(l10n.tr("editor.name_label"), text: $program.name)
                 HStack {
                     LabeledField(program.isCommand ? l10n.tr("command.line") : l10n.tr("editor.executable_label"), text: $program.windowsPath)
-                    Button(l10n.tr("editor.choose_executable")) { chooseExecutable() }.fwButton()
+                    if program.isCommand || !model.isOnRunner(prefix) {
+                        Button(l10n.tr("editor.choose_executable")) { chooseExecutable() }.fwButton()
+                    }
                 }
                 iconRow
                 LabeledField(l10n.tr("editor.args_label"), text: $arguments, prompt: l10n.tr("editor.args_prompt"))
-                LabeledField(l10n.tr("editor.start_in_label"), text: $program.workingDirectory, prompt: l10n.tr("editor.start_in_prompt"))
+                if !isFEXPrefix || !program.isCommand || !program.windowsPath.hasPrefix("/") {
+                    LabeledField(l10n.tr("editor.start_in_label"), text: $program.workingDirectory, prompt: l10n.tr("editor.start_in_prompt"))
+                }
             }
             if runner.showsWineSettings { glDirectCard }
-            if runner.showsProgramEnvironment(runnerKey: program.runnerKey) {
+            if !isFEXPackage && runner.showsProgramEnvironment(runnerKey: program.runnerKey) {
                 Card(title: l10n.tr("editor.environment_card"), symbol: "terminal",
                      footnote: l10n.tr("editor.environment_footnote")) {
                     EnvironmentEditor(variables: $program.environment, refusesPrefixOnly: true, fex: runner.usesFEX)
@@ -469,6 +543,7 @@ private struct ProgramEditor: View {
                 Button(l10n.tr("app.cancel")) { dismiss() }.fwButton().keyboardShortcut(.cancelAction)
                 Button(l10n.tr("app.save")) {
                     var program = edited
+                    if isFEXPackage { program.environment = [] }
                     program.arguments = ProgramScanner.splitArguments(arguments)
                     program.name = program.name.trimmingCharacters(in: .whitespaces)
                     model.update(program, in: prefix)
@@ -476,7 +551,7 @@ private struct ProgramEditor: View {
                 }
                 .fwProminentButton()
                 .keyboardShortcut(.defaultAction)
-                .disabled(program.name.trimmingCharacters(in: .whitespaces).isEmpty || program.windowsPath.isEmpty
+                .disabled(importingIcon || program.name.trimmingCharacters(in: .whitespaces).isEmpty || program.windowsPath.isEmpty
                           || (runner.showsWineSettings && !EnvironmentVariable.perProgramProblems(program.environment).isEmpty))
             }
         }

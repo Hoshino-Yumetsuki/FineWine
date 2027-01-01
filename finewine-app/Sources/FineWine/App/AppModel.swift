@@ -534,6 +534,13 @@ final class AppModel: ObservableObject {
 
     func createPrefix(name: String, runtime: WineRuntime, profile: SettingsProfile? = nil, place: PrefixPlace? = nil,
                       runnerTarget: String? = nil) async -> Bool {
+        await makePrefix(name: name, runtime: runtime, profile: profile, place: place, runnerTarget: runnerTarget) != nil
+    }
+
+    /// Both the new-prefix sheet and Finder use the same creation, progress and reload path.
+    /// Finder must use the returned identity, not infer it from a display name or the selection.
+    private func makePrefix(name: String, runtime: WineRuntime, profile: SettingsProfile? = nil, place: PrefixPlace? = nil,
+                            runnerTarget: String?) async -> Prefix? {
         let place = place ?? service.prefixes.drives.defaultPlace
         isCreatingPrefix = true
         defer { isCreatingPrefix = false }
@@ -548,7 +555,7 @@ final class AppModel: ObservableObject {
         }
         reload()
         if let created { selection = created.id }
-        return created != nil
+        return created
     }
 
     /// Stores new settings and writes them into the prefix's registry.
@@ -1563,64 +1570,55 @@ final class AppModel: ObservableObject {
         replace(renamed)
     }
 
-    /// Runs a Windows executable or installer opened from Finder: straight away when it lives
-    /// in a prefix; otherwise in a new prefix named after it, or wherever the user says,
-    /// depending on `openedFilePolicy`.
-    func open(executable url: URL) {
+    /// Resolve the Finder policy exactly once. All prefixes participate in ownership,
+    /// but only listed, idle and compatible prefixes may be offered for an outside file.
+    func open(executable url: URL) async {
         reload()
-        switch WindowsExecutable.route(for: url, prefixes: prefixes) {
-        case .unsupported:
-            alert = AppAlert(title: tr("dialog.cant_open_title", url.lastPathComponent),
-                             message: tr("dialog.cant_open_msg"))
-            openMainWindow()
-        case .run(let prefix):
+        let policy = openedFilePolicy, all = prefixes, available = runtimes
+        let listed = Set(listedPrefixes.map(\.id))
+        let busyIDs = Set(all.filter { !canOpenFile(in: $0) }.map(\.id))
+        let (route, hint) = await Task.detached(priority: .userInitiated) { () -> (OpenedFileRoute, InstallName.Hint?) in
+            let route = policy.route(for: url, prefixes: all, runtimes: available, excluding: busyIDs, listed: listed)
+            guard route.offersCreation else { return (route, nil) }
+            return (route, InstallName.prefixHint(for: url, existing: []))
+        }.value
+        guard !Task.isCancelled else { return }
+        let name = hint.map { InstallName.unique($0.name, among: prefixes.map(\.name) + pendingPrefixNames) }
+        guard let destination = OpenedFilePresenter.choose(route, for: url, newPrefixName: name,
+                                                           runtimes: available, in: self) else { return }
+        switch destination {
+        case .existing(let prefix):
             runInstaller(url, in: prefix)
-            if alert != nil { openMainWindow() }
-        case .needsPrefix, .choose:
-            let hint = InstallName.prefixHint(for: url, existing: prefixes.map(\.name) + pendingPrefixNames)
-            let name = hint.name
-            if openedFilePolicy == .autoCreate {
-                run(url, inNewPrefixNamed: name, renameAfterInstall: !hint.isFromInstaller)
-            } else {
-                switch Panels.choosePrefix(for: url, newPrefixName: name, from: prefixes, preselected: selection) {
-                case .none: return
-                case .new: run(url, inNewPrefixNamed: name, renameAfterInstall: !hint.isFromInstaller)
-                case .existing(let prefix):
-                    runInstaller(url, in: prefix)
-                    if alert != nil { openMainWindow() }
-                }
-            }
-        }
-    }
-
-    /// Makes a prefix for an opened file, with the first usable runtime (the built-in one when
-    /// the app has it), and runs the file in it. No window is opened for this: the program's
-    /// own window is what the user is waiting for. The menu bar panel, and the manager window
-    /// if it happens to be open, say what is being set up; only a failure opens the manager.
-    private func run(_ url: URL, inNewPrefixNamed name: String, renameAfterInstall: Bool) {
-        guard let runtime = usableWineRuntimes.first else {
-            alert = AppAlert(title: tr("dialog.no_runtime_title"),
-                             message: tr("dialog.no_runtime_msg", url.lastPathComponent))
-            openMainWindow()
-            return
-        }
-        pendingPrefixNames.append(name)
-        Task { @MainActor in
+        case .new(let runtime, let target):
+            guard let hint else { return }
+            // Another Finder event may have reserved this name during the modal picker.
+            let name = InstallName.unique(hint.name, among: prefixes.map(\.name) + pendingPrefixNames)
+            pendingPrefixNames.append(name)
             settingUpPrefixName = name
-            // What a game needs is applied by itself (GameFixes), from the programs the
-            // installer leaves in the prefix: nothing depends on the installer's name.
-            let created = await createPrefix(name: name, runtime: runtime)
-            pendingPrefixNames.removeAll { $0 == name }
-            settingUpPrefixName = pendingPrefixNames.first
-            guard created, let prefix = prefixes.first(where: { $0.name == name }) else {
-                openMainWindow()      // the reason is in an alert, which the manager window shows
+            defer {
+                pendingPrefixNames.removeAll { $0 == name }
+                settingUpPrefixName = pendingPrefixNames.first
+            }
+            guard let created = await makePrefix(name: name, runtime: runtime, runnerTarget: target) else {
+                openMainWindow()
                 return
             }
-            selection = prefix.id
-            if renameAfterInstall { guessedPrefixNames[prefix.id] = name }
-            runInstaller(url, in: prefix)
-            if alert != nil { openMainWindow() }
+            guard let current = OpenedFilePresenter.currentPrefix(created, in: self),
+                  current.metadata.runtimeID == runtime.id, current.metadata.runnerTarget == target,
+                  self.runtime(for: current) == runtime else {
+                OpenedFilePresenter.report(url.lastPathComponent, in: self)
+                return
+            }
+            if !runtime.isRunner && !hint.isFromInstaller { guessedPrefixNames[current.id] = name }
+            runInstaller(url, in: current)
         }
+        if alert != nil { openMainWindow() }
+    }
+
+    /// The FEX runner holds an exclusive launch lock. A running Wine prefix, on the
+    /// other hand, can open a second program and must remain in the picker.
+    func canOpenFile(in prefix: Prefix) -> Bool {
+        busy[prefix.id] == nil && (prefix.metadata.runtimeID != RuntimeStore.fexRunnerID || !isRunning(prefix))
     }
 
     // MARK: File association
@@ -1873,38 +1871,6 @@ enum Panels {
         panel.canChooseDirectories = shellTarget
         panel.directoryURL = directory
         return panel.runModal() == .OK ? panel.url : nil
-    }
-
-    enum PrefixChoice {
-        case new
-        case existing(Prefix)
-    }
-
-    /// Asks where a file opened from Finder should run: in a new prefix with the given name
-    /// (the first choice, and the one selected), or in one that exists. Returns `nil` on Cancel.
-    @MainActor static func choosePrefix(for file: URL, newPrefixName: String, from prefixes: [Prefix],
-                                        preselected: UUID?) -> PrefixChoice? {
-        let alert = NSAlert()
-        alert.messageText = tr("dialog.run_with_finewine_title", file.lastPathComponent)
-        alert.informativeText = tr("dialog.run_with_finewine_msg")
-        alert.addButton(withTitle: tr("dialog.run_btn"))
-        alert.addButton(withTitle: tr("app.cancel"))
-        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 320, height: 26), pullsDown: false)
-        // Items are added one by one: addItems(withTitles:) drops titles that repeat.
-        popup.menu?.addItem(NSMenuItem(title: tr("dialog.new_prefix_popup", newPrefixName), action: nil, keyEquivalent: ""))
-        if !prefixes.isEmpty { popup.menu?.addItem(.separator()) }
-        for prefix in prefixes {
-            let item = NSMenuItem(title: prefix.name, action: nil, keyEquivalent: "")
-            item.representedObject = prefix.id
-            popup.menu?.addItem(item)
-        }
-        popup.selectItem(at: 0)
-        alert.accessoryView = popup
-        NSApp.activate()
-        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
-        guard let id = popup.selectedItem?.representedObject as? UUID,
-              let prefix = prefixes.first(where: { $0.id == id }) else { return .new }
-        return .existing(prefix)
     }
 
     /// Asks for a file to take a program's icon from: a picture, or a Windows program,

@@ -27,6 +27,12 @@ struct RunCommandSheet: View {
         presentation.settings(for: prefix.flatMap { model.runtime(for: $0) }, selectedID: prefix?.metadata.runtimeID)
     }
 
+    private var fexPackage: Bool {
+        guard prefix?.metadata.runtimeID == RuntimeStore.fexRunnerID,
+              let path = ProgramScanner.splitArguments(command).first else { return false }
+        return path.hasPrefix("/") && path.lowercased().hasSuffix(".msi")
+    }
+
     var body: some View {
         let empty = command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let disabled = empty || prefix == nil || model.busy[prefixID] != nil
@@ -46,9 +52,9 @@ struct RunCommandSheet: View {
                     TextField(l10n.tr("command.line"), text: $command, prompt: Text(#"notepad "C:\My Files\notes.txt""#))
                         .labelsHidden().textFieldStyle(.roundedBorder).font(.body.monospaced())
                         .focused($commandFocused)
-                    Button(l10n.tr("command.browse")) { browse() }.fwButton().fixedSize()
+                    Button(l10n.tr("command.browse")) { Task { await browse() } }.fwButton().fixedSize()
                 }
-                if !onRunner || (runner.usesFEX && runner.showsLaunchPolicy) {
+                if !onRunner || (runner.usesFEX && runner.showsLaunchPolicy && !fexPackage) {
                     Divider()
                     Text(l10n.tr("editor.environment_card")).font(.headline)
                     ViewThatFits(in: .vertical) {
@@ -86,14 +92,21 @@ struct RunCommandSheet: View {
         EnvironmentEditor(variables: $variables, refusesPrefixOnly: true, fex: runner.usesFEX)
     }
 
-    private func browse() {
+    private func browse() async {
         guard let prefix else { return }
         let current = try? Program.command(command, in: prefix, onRunner: onRunner)
-        let start = onRunner ? nil : WindowsPath.folderToBrowse(from: current?.windowsPath ?? "", inPrefix: prefix.directory)
-        let message = onRunner ? l10n.tr("dialog.choose_executable", prefix.name) : l10n.tr("command.detail")
-        guard let url = Panels.chooseExecutable(in: start, message: message, shellTarget: !onRunner) else { return }
-        let path = onRunner ? url.path : WindowsPath.windowsPath(for: url, inPrefix: prefix.directory)
-        command = ([path] + (current?.arguments ?? [])).map(ProgramScanner.quotedArgument).joined(separator: " ")
+        let path: String
+        if onRunner {
+            guard let url = await OpenedFilePresenter.browse(in: prefix, model: model), prefixID == prefix.id else { return }
+            path = url.path
+        } else {
+            let start = WindowsPath.folderToBrowse(from: current?.windowsPath ?? "", inPrefix: prefix.directory)
+            guard let url = Panels.chooseExecutable(in: start, message: l10n.tr("command.detail"), shellTarget: true) else { return }
+            path = WindowsPath.windowsPath(for: url, inPrefix: prefix.directory)
+        }
+        // Selecting an installer must not copy switches (including silent mode) from a prior command.
+        let installer = prefix.metadata.runtimeID == RuntimeStore.fexRunnerID && path.lowercased().hasSuffix(".msi")
+        command = ([path] + (installer ? [] : current?.arguments ?? [])).map(ProgramScanner.quotedArgument).joined(separator: " ")
         commandFocused = true
     }
 
@@ -147,7 +160,7 @@ struct RunCommandSheet: View {
         guard let prefix, model.busy[prefix.id] == nil else { return }
         do {
             var program = try Program.command(command, in: prefix, onRunner: onRunner,
-                                              environment: runner.commandEnvironment(variables, onRunner: onRunner))
+                                              environment: fexPackage ? [] : runner.commandEnvironment(variables, onRunner: onRunner))
             if save {
                 guard let name = Panels.askForName(title: l10n.tr("command.save"), current: program.name,
                                                   action: l10n.tr("app.save"), allowUnchanged: true) else { return }
