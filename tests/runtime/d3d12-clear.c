@@ -7,7 +7,7 @@
  * are in use (Wine's vkd3d, or vkd3d-proton behind Wine's DXGI, runtime patch 0096): three more
  * presents with the back buffer index going round, a clear and present of every back buffer,
  * ResizeBuffers (the index must restart at 0), and a second swap chain with a frame latency
- * waitable object whose handle must be signalled within a second for each of three frames.
+ * waitable object. The original handle must also signal after a rejected resize and another present.
  *
  * Arguments, for use by hand: "show" shows the two 256x256 windows without activating them
  * (the default leaves them hidden); "rate" also counts how many frames are presented in two
@@ -283,9 +283,20 @@ int main(int argc, char **argv)
     if (WaitForSingleObject(latency_handle, 1000) != WAIT_OBJECT_0)
     { printf("d3d12-clear: FAILED (the frame latency handle was not signalled after the third present)\n"); return 1; }
     printf("waitable swap chain: 3 frames, handle signalled within 1 s each (maximum frame latency %u)\n", latency);
-    /* the flag cannot be dropped by a resize */
-    hr = IDXGISwapChain3_ResizeBuffers(waitable, 0, 0, 0, DXGI_FORMAT_UNKNOWN, 0);
-    if (hr != E_INVALIDARG) { printf("d3d12-clear: FAILED (ResizeBuffers without the waitable flag returned 0x%08lx)\n", (unsigned long)hr); return 1; }
+    /* DXGI rejects dropping the waitable flag with either error. The failed resize must
+     * leave the back buffers and the original latency handle usable. */
+    hr = IDXGISwapChain3_ResizeBuffers(waitable, 0, 320, 200, DXGI_FORMAT_UNKNOWN, 0);
+    if (hr != E_INVALIDARG && hr != DXGI_ERROR_INVALID_CALL)
+    { printf("d3d12-clear: FAILED (ResizeBuffers without the waitable flag returned 0x%08lx)\n", (unsigned long)hr); return 1; }
+    hr = IDXGISwapChain3_GetDesc1(waitable, &got); CHECK(hr, "GetDesc1 (rejected resize)");
+    if (!(got.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+            || got.Width != sd.Width || got.Height != sd.Height || got.BufferCount != sd.BufferCount)
+    { printf("d3d12-clear: FAILED (swap chain changed after rejected resize)\n"); return 1; }
+    hr = clear_back_buffer(device, queue, alloc, list, rtv, waitable, colours[1]); CHECK(hr, "clear after rejected resize");
+    hr = IDXGISwapChain3_Present(waitable, 1, 0); CHECK(hr, "Present after rejected resize");
+    pump_messages();
+    if (WaitForSingleObject(latency_handle, 1000) != WAIT_OBJECT_0)
+    { printf("d3d12-clear: FAILED (original latency handle did not signal after rejected resize)\n"); return 1; }
 
     if (rate)
     {
