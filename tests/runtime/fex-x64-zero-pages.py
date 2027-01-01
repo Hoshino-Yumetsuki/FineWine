@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Evaluate 0036 over Darwin LKD, not a production switch or a Wine integration test.
+"""Measure anonymous guest mappings with and without Darwin LKD zero backing.
 
 python3 -IB tests/runtime/fex-x64-zero-pages.py RUNNER --case anon --work NEW_DIRECTORY
 
@@ -116,8 +116,11 @@ def run(work, tmp, root, kind, sample):
                FEXDARWIN_LKD='1', FEXDARWIN_ROOT=str(root / 'sysroot'), FEXDARWIN_ROOT_RO='1',
                FEXDARWIN_GUEST_BASE=hex(BASE), FEXDARWIN_BIND=f'/opt/probe={tmp / "bin"}:ro',
                LKD_HOST_TMP=str(home / 'tmp'), LKD_HOST_SHM=str(home / 'shm'), FEXDARWIN_SUPERVISOR_PID=str(os.getpid()))
+    if kind == 'host':
+        # Only LKD receives the host-side option and its private scratch root.
+        env.update(LKD_FINEWINE_ZERO_PAGES='1', LKD_FINEWINE_ZERO_DIR=str(home))
     args = [root / 'bin/fexdarwin-run', '--cwd', '/tmp', '--env', 'HOME=/tmp', '--env', 'LANG=C',
-            '--env', 'FINEWINE_ZERO_PAGES=' + ('1' if kind == 'file' else '0'), '/opt/probe/probe', kind]
+            '--env', 'FINEWINE_ZERO_PAGES=' + ('1' if kind == 'file' else '0'), '/opt/probe/probe', 'anon' if kind == 'host' else kind]
     records, events = {}, []
     log = work / f'{kind}.stderr'
     # Avoid Popen.__exit__'s unbounded wait after an expired deadline.
@@ -169,6 +172,9 @@ def run(work, tmp, root, kind, sample):
         limitations.append('misaligned reservation charged before access')
     print(f'{kind}: footprint delta KiB {deltas}', flush=True)
     print(f'{kind}: {limitations}', flush=True)
+    if kind == 'host' and (deltas['read'] > 1024 or deltas['write'] < 3072 or
+                           deltas['reset_read'] > 1024 or deltas['recommit_read'] > 1024):
+        raise ValueError('private-write or clean-read footprint did not match a shared zero backing')
     return dict(footprint_delta_KiB=deltas, limitations=limitations, events=events)
 
 
@@ -176,7 +182,7 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('root', type=Path)
-    parser.add_argument('--case', choices=('anon', 'file', 'sealed'), required=True)
+    parser.add_argument('--case', choices=('anon', 'file', 'sealed', 'host'), required=True)
     parser.add_argument('--work', type=Path, required=True)
     parser.add_argument('--zig', type=Path, default=LOCAL / 'tool/zig/zig')
     parser.add_argument('--ld', type=Path, default=LOCAL / 'pe-lab/llvm-mingw/bin/ld.lld')
@@ -190,7 +196,7 @@ def main():
     work.mkdir(mode=0o700, exist_ok=False)
     work = work.resolve()
     report = dict(engine=digest(root / 'bin/fexdarwin-run'), shared=digest(SHARED), source=digest(SOURCE),
-                  host_page=16384, guest_page=4096, sample_bytes=4 << 20, backing_bytes=1 << 20, cases={})
+                  host_page=16384, guest_page=4096, sample_bytes=4 << 20, backing_bytes=(32 if args.case == 'host' else 1) << 20, cases={})
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         sample = build(Path(tmp), root, args.zig.absolute(), args.ld.absolute())
         report['cases'][args.case] = run(work, Path(tmp), root, args.case, sample)

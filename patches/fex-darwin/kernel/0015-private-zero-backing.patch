@@ -1,0 +1,93 @@
+mm: optionally use private clean pages for freshly committed guest memory
+
+Keep the 0036 sharing strategy on the Darwin side, not in an emulated
+file VMA. The latter has to reload the file on discard. Only map pages
+that LKD would otherwise populate with fresh anonymous memory. Do not
+split empty reservations, alias live pages or expose a guest descriptor.
+
+Test: tests/runtime/fex-x64-zero-pages.py --case host
+
+Generated-by: LLM
+
+diff --git a/lkd/src/mm/window.c b/lkd/src/mm/window.c
+--- a/lkd/src/mm/window.c
++++ b/lkd/src/mm/window.c
+@@ -8,6 +8,11 @@
+  * existing mapping, then turned into a uniform mmap reservation.
+  */
+ #include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
+ #include <mach/mach.h>
+ #include <mach/mach_vm.h>
+ #include <sys/mman.h>
+@@ -44,6 +49,47 @@
+         return -1;
+     }
+     return 0;
++}
++
++/* Like FineWine runtime/0036, reuse clean host pages on read. The guest
++ * mapping remains anonymous, so DONTNEED, partial 4K pages, shared objects
++ * and file reads keep their ordinary LKD semantics. This file is never a
++ * guest fd or a guest mount. It is created once before the first thread. */
++static int zero_backing = -1;
++static const size_t zero_chunk = 32 * 1024 * 1024;
++
++static void prepare_zero_backing(void)
++{
++    const char *opt = getenv("LKD_FINEWINE_ZERO_PAGES"), *dir = getenv("LKD_FINEWINE_ZERO_DIR");
++    if (!opt || strcmp(opt, "1") || !dir || *dir != '/') return;
++    char name[PATH_MAX];
++    int n = snprintf(name, sizeof(name), "%s/fw-zero-XXXXXX", dir);
++    if (n < 0 || (size_t)n >= sizeof(name)) return;
++    int fd = mkstemp(name);
++    if (fd < 0) return;
++    if (unlink(name) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || ftruncate(fd, zero_chunk) < 0) {
++        close(fd);
++        return;
++    }
++    zero_backing = fd;
++}
++
++/* This range was just proven empty, never a range containing program data.
++ * Bound VM map entries for enormous reservations. If one COW remap fails,
++ * replace only the remaining range with the original anonymous mapping. */
++static int commit_empty(uint64_t a, uint64_t len, int prot)
++{
++    if (zero_backing >= 0 && prot != PROT_NONE && len >= 16 * mm_hps && len <= 256 * zero_chunk) {
++        while (len) {
++            size_t part = len < zero_chunk ? len : zero_chunk;
++            if (mmap((void *)(uintptr_t)a, part, prot, MAP_FIXED | MAP_PRIVATE, zero_backing, 0) == MAP_FAILED) break;
++            a += part;
++            len -= part;
++        }
++        if (!len) return 0;
++    }
++    void *p = mmap((void *)(uintptr_t)a, len, prot, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
++    return p == MAP_FAILED ? (int)LKD_HOST_ERR() : 0;
+ }
+
+ int mm_window_reserve(uint64_t want, uint64_t size, int identity)
+@@ -95,6 +141,7 @@
+     mm_win.g_hi = mm_win.g_lo + size;
+     mm_win.min_addr = mm_win.g_lo + 0x10000; /* vm.mmap_min_addr = 65536 (Debian default) */
+     mm_win.reserved = 1;
++    if (!identity) prepare_zero_backing();
+     return mm_watch_init();
+ }
+
+@@ -131,8 +178,8 @@
+         if (ra > a) return -LX_ENOMEM; /* a hole inside the window: never expected */
+         uint64_t re = ra + rs < end ? ra + rs : end;
+         if (info.max_protection == VM_PROT_NONE) {
+-            void *p = mmap((void *)(uintptr_t)a, re - a, hprot, MAP_FIXED | MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+-            if (p == MAP_FAILED) return (int)LKD_HOST_ERR();
++            int err = commit_empty(a, re - a, hprot);
++            if (err) return err;
+         } else if (mprotect((void *)(uintptr_t)a, re - a, hprot) < 0) {
+             return (int)LKD_HOST_ERR();
+         }
