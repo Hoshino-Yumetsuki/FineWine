@@ -1,0 +1,137 @@
+win32u: provide an explicit x64 WineD3D fallback using guest Mesa
+
+Reuse Wine 12's surfaceless EGL path and the guest's existing libEGL.so.1.
+By default, do not load EGL or change the Neptune/DXMT path. The generic
+surfaceless driver has no native swap target; flushing just its framebuffer
+succeeds without drawing the window. Present the front buffer to Wine's
+normal client DC, leaving the existing WSD compositor responsible for it.
+
+Test: tests/runtime/fex-x64-mesa.py (D3D9, D3D11, client pixels and cache)
+
+Generated-by: LLM
+
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -24,6 +24,7 @@
+ #include "config.h"
+
+ #include <assert.h>
++#include <stdlib.h>
+ #include <pthread.h>
+ #include <dlfcn.h>
+ #include <unistd.h>
+@@ -38,6 +39,12 @@
+ #include "dibdrv/dibdrv.h"
+
+ WINE_DEFAULT_DEBUG_CHANNEL(wgl);
++
++/* The x64 guest ships GLVND and Mesa at this ABI; no host GL linkage. */
++#ifndef SONAME_LIBEGL
++#define SONAME_LIBEGL "libEGL.so.1"
++#endif
++static BOOL software_gl;
+
+ struct opengl_thread_data
+ {
+@@ -671,6 +678,8 @@
+     struct opengl_drawable  base;
+     struct opengl_context  *root_context;
+     struct opengl_drawable *target;         /* driver drawable to present to */
++    void *dib_bits;                         /* reusable CPU copy for surfaceless EGL */
++    size_t dib_capacity;
+     LONG                    gamma_serial;   /* serial of the last gamma ramp update */
+     GLuint                  program;        /* shader program for gamma or multisampled blits */
+     D3DKMT_HANDLE           swapchain;      /* target swapchain for cross-process rendering */
+@@ -966,6 +975,7 @@
+     }
+     if (surface->swapchain) d3dkmt_swapchain_destroy_remote( surface->swapchain );
+     if (surface->target) opengl_drawable_release( surface->target );
++    free( surface->dib_bits );
+ }
+
+ static NTSTATUS framebuffer_swapchain_acquire_image( struct opengl_drawable *drawable, UINT *index )
+@@ -1112,6 +1122,51 @@
+     }
+ }
+
++/* Surfaceless EGL has no native swap target. Copy its front attachment
++ * into Wine's existing window DIB so the normal compositor handles DPI,
++ * opacity, window ownership and clipping. The GL rows are bottom-up. */
++static void present_software_framebuffer( struct opengl_drawable *drawable )
++{
++    struct framebuffer_surface *surface = framebuffer_from_opengl_drawable( drawable );
++    const struct opengl_funcs *funcs = &display_funcs;
++    SIZE size = drawable->virtual_size;
++    BITMAPINFO bmi = {0};
++    size_t bytes;
++    HDC dc;
++    HWND hwnd;
++
++    if (!software_gl || !drawable->client || !drawable->read_fbo || !surface->root_context ||
++        !(hwnd = get_client_surface_window( drawable->client )) ||
++        size.cx <= 0 || size.cy <= 0 || (UINT)size.cx > INT_MAX / 4 / size.cy) return;
++    bytes = (size_t)size.cx * size.cy * 4;
++    if (surface->dib_capacity < bytes)
++    {
++        void *bits = realloc( surface->dib_bits, bytes );
++        if (!bits) return;
++        surface->dib_bits = bits;
++        surface->dib_capacity = bytes;
++    }
++    if (!make_thread_context_current( surface->root_context, NULL )) return;
++    funcs->p_glBindFramebuffer( GL_READ_FRAMEBUFFER, drawable->read_fbo );
++    funcs->p_glReadBuffer( GL_COLOR_ATTACHMENT0 );
++    funcs->p_glReadPixels( 0, 0, size.cx, size.cy, GL_BGRA, GL_UNSIGNED_BYTE, surface->dib_bits );
++    if (funcs->p_glGetError() != GL_NO_ERROR) return;
++    make_client_context_current();
++
++    bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
++    bmi.bmiHeader.biWidth = size.cx;
++    bmi.bmiHeader.biHeight = size.cy;
++    bmi.bmiHeader.biPlanes = 1;
++    bmi.bmiHeader.biBitCount = 32;
++    if ((dc = NtUserGetDCEx( hwnd, 0, DCX_CACHE | DCX_USESTYLE )))
++    {
++        NtGdiSetDIBitsToDeviceInternal( dc, 0, 0, size.cx, size.cy, 0, 0, 0, size.cy,
++                                        surface->dib_bits, &bmi, DIB_RGB_COLORS, 0, 0, FALSE, NULL );
++        NtUserReleaseDC( hwnd, dc );
++        flush_window_surfaces( TRUE );
++    }
++}
++
+ static void framebuffer_surface_flush( struct opengl_drawable *drawable, UINT flags )
+ {
+     struct framebuffer_surface *surface = framebuffer_from_opengl_drawable( drawable );
+@@ -1180,7 +1235,7 @@
+             if (!surface->swapchain) opengl_drawable_swap( surface->target );
+         }
+     }
+-
++    else if (flags & GL_FLUSH_PRESENT) present_software_framebuffer( drawable );
+     make_client_context_current();
+ }
+
+@@ -1235,6 +1290,7 @@
+         blit_framebuffer_surface( drawable );
+         if (!surface->swapchain) opengl_drawable_swap( surface->target );
+     }
++    else present_software_framebuffer( drawable );
+
+     make_client_context_current();
+
+@@ -3697,11 +3753,13 @@
+ #undef USE_GL_FUNC
+     struct egl_platform *egl, *next;
+     struct opengl_context *root;
++    const char *software = getenv( "FINEWINE_FEX_SOFTWARE_GL" );
+     UINT status;
+
+     init_enabled_extensions();
+
+-    if (!use_egl) WARN( "EGL is disabled, skipping initialization\n" );
++    software_gl = software && !strcmp( software, "1" );
++    if (!software_gl || !use_egl) TRACE( "EGL is disabled, skipping initialization\n" );
+     else if (egl_init( &driver_funcs )) TRACE( "Initialized EGL library\n" );
+
+     if ((status = user_driver->pOpenGLInit( WINE_OPENGL_DRIVER_VERSION, &display_funcs, &driver_funcs )))

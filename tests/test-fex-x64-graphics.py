@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Exercise the native renderer's launch boundary without Wine, WSD or Metal."""
+"""Exercise guest and native graphics launch boundaries without Wine, WSD or Metal."""
 
+import json
 from pathlib import Path
 import runpy
 import tempfile
@@ -8,7 +9,9 @@ import unittest
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / 'scripts/fex-x64'
-renderer_environment = runpy.run_path(str(SCRIPTS / 'graphics.py'))['renderer_environment']
+graphics = runpy.run_path(str(SCRIPTS / 'graphics.py'))
+renderer_environment = graphics['renderer_environment']
+guest_graphics_environment = graphics['guest_graphics_environment']
 safe_directory = runpy.run_path(str(SCRIPTS / 'run-fex'))['safe_directory']
 
 
@@ -18,6 +21,35 @@ class GraphicsEnvironment(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.state = Path(temp.name).resolve()
         self.archive = self.state / 'dxmt-pipelines'
+
+    def test_mesa_is_opt_in_and_only_the_guest_receives_its_bundled_paths(self):
+        for plan in ({}, {'dxmt': {}}, {'dxmt': {'pipelineArchiveMiB': 4096}},
+                     {'wineD3D': True, 'MESA_SHADER_CACHE_DIR': '/outside'}):
+            self.assertEqual(guest_graphics_environment(plan), {})
+        for mib, expected in ((1024, '1G'), (16384, '16G'), (0, '8589934591G'),
+                              (8589934591 * 1024, '8589934591G')):
+            plan = dict(dxmt=dict(wineD3D=True, mesaShaderMiB=mib,
+                                  MESA_SHADER_CACHE_DIR='/outside', GALLIUM_DRIVER='other'))
+            env = guest_graphics_environment(plan)
+            self.assertEqual(env['MESA_SHADER_CACHE_MAX_SIZE'], expected)
+            self.assertEqual(env['MESA_SHADER_CACHE_DIR'], '/home/user/.cache/mesa')
+            self.assertEqual(env['GALLIUM_DRIVER'], 'llvmpipe')
+            self.assertEqual(env['FINEWINE_FEX_SOFTWARE_GL'], '1')
+            self.assertEqual(env['__EGL_VENDOR_LIBRARY_FILENAMES'], '/opt/finewine/50_mesa.json')
+            self.assertEqual(json.loads((SCRIPTS / '50_mesa.json').read_bytes())['ICD'],
+                             {'library_path': 'libEGL_mesa.so.0'})
+            self.assertEqual(renderer_environment(plan, self.state, safe_directory), {})
+            self.assertNotIn('NPT_BACKEND', env)
+        self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_incomplete_or_non_integer_mesa_controls_are_rejected(self):
+        invalid = [None, [], False, {'wineD3D': True}, {'mesaShaderMiB': 0},
+                   {'wineD3D': 1, 'mesaShaderMiB': 1024}, {'wineD3D': False, 'mesaShaderMiB': 0}]
+        invalid += [{'wineD3D': True, 'mesaShaderMiB': mib}
+                    for mib in (True, False, None, -1024, 1, 1024.0, '1024', 1 << 43)]
+        for plan in invalid:
+            with self.subTest(plan=plan), self.assertRaises(ValueError):
+                guest_graphics_environment({'dxmt': plan})
 
     def test_disabled_and_legacy_plans_do_not_touch_any_cache(self):
         for options in ({}, {'graphics': True}, {'dxmt': {}}, {'dxmt': {'logArchive': False}}):

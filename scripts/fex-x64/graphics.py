@@ -1,8 +1,30 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Map the typed FineWineCore plan to the native Neptune renderer only."""
+"""Separate native Neptune policy from guest-only WineD3D/Mesa controls."""
 
 import re
 import stat
+
+
+MAX_GIB = (1 << 33) - 1  # ShaderCacheLimit.maximumGiB on this 64-bit target.
+
+
+def guest_graphics_environment(options):
+    """Use only the bundled surfaceless EGL stack, never host GL or a caller-supplied path."""
+    dxmt = options.get('dxmt', {})
+    if not isinstance(dxmt, dict):
+        raise ValueError('invalid guest graphics plan')
+    if 'wineD3D' not in dxmt and 'mesaShaderMiB' not in dxmt:
+        return {}
+    mib = dxmt.get('mesaShaderMiB')
+    if (dxmt.get('wineD3D') is not True or type(mib) is not int
+            or not 0 <= mib <= MAX_GIB * 1024 or mib % 1024):
+        raise ValueError('invalid WineD3D/Mesa options')
+    # Debian Mesa interprets 0 and "unlimited" as the one-GiB default.
+    # Saturate unlimited at the largest addressable cache instead.
+    gib = mib // 1024 or MAX_GIB
+    return {'FINEWINE_FEX_SOFTWARE_GL': '1', '__EGL_VENDOR_LIBRARY_FILENAMES': '/opt/finewine/50_mesa.json',
+            'EGL_PLATFORM': 'surfaceless', 'LIBGL_ALWAYS_SOFTWARE': '1', 'GALLIUM_DRIVER': 'llvmpipe',
+            'MESA_SHADER_CACHE_DIR': '/home/user/.cache/mesa', 'MESA_SHADER_CACHE_MAX_SIZE': f'{gib}G'}
 
 
 def renderer_environment(options, state, safe_directory):
@@ -16,7 +38,7 @@ def renderer_environment(options, state, safe_directory):
     mib = dxmt['pipelineArchiveMiB']
     # Match ShaderCacheLimit.maximumGiB on the arm64 host. In particular, a
     # JSON false must never become zero (unlimited) at the process boundary.
-    if type(mib) is not int or not 0 <= mib <= ((1 << 33) - 1) * 1024 or mib % 1024:
+    if type(mib) is not int or not 0 <= mib <= MAX_GIB * 1024 or mib % 1024:
         raise ValueError('invalid DXMT pipeline archive limit')
     archive = safe_directory(state / 'dxmt-pipelines')
     # The runner owns the prefix lock here, before any renderer is started.

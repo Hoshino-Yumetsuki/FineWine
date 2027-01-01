@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LGPL-2.1-or-later
+"""Offline checks for the shared runner's new per-prefix options and maintenance lock."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+
+HERE = Path(__file__).resolve().parent
+SCRIPTS = HERE.parent / 'scripts/fex-x64'
+BACKEND = runpy.run_path(str(SCRIPTS / 'run-fex'))
+DS = 'FINEWINE_DS_'
+BRIDGE = 'FINEWINE_FEX_DUALSENSE'
+LIVE = 'FINEWINE_LIVE_CONTROLS'
+
+
+def fixture(test, name, suite):
+    # Use the existing dummy process and isolated HOME fixtures without rerunning
+    # all the imported tests or duplicating their launch/signal handling.
+    case = runpy.run_path(str(HERE / f'test-fex-x64-{name}.py'))[suite]()
+    test.addCleanup(case.doCleanups)
+    case.setUp()
+    return case
+
+
+class SessionPolicy(unittest.TestCase):
+    def test_only_explicit_nondefaults_change_the_display(self):
+        policy = BACKEND['display_policy']
+        self.assertEqual(policy({}), {})
+        self.assertEqual(policy(dict(nativeDisplayMode=False, restoreGamma=True, liveMacControls=False,
+                                     macDockAndNotifications=True, dualSense={})), {})
+        changes = dict(nativeDisplayMode=True, restoreGamma=False, liveMacControls=True, macDockAndNotifications=False)
+        expected = {'FINEWINE_RESTORE_GAMMA': '0', 'FINEWINE_MAC_SHELL': '0'}
+        self.assertEqual(policy(changes), expected)
+        self.assertEqual(policy(dict(changes, retinaMode=True, drawMacControls=False)), expected)
+        self.assertEqual(policy(dict(changes, retinaMode=False, drawMacControls=True)),
+                         dict(expected, FINEWINE_NATIVE_DISPLAY_MODE='1', FINEWINE_LIVE_CONTROLS='1'))
+        for key in changes:
+            for value in (None, 0, 1, '1', [], {}):
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    policy({key: value})
+
+    def test_controller_replacements_cannot_cross_sides_or_override_bridge(self):
+        left, right = DS + 'TRIGGER_L2', DS + 'TRIGGER_R2'
+        for request in ({right: 'slope', left + '_REPLACE': 'on'}, {left: 'weapon', left + '_REPLACE': '1'},
+                        {left.lower(): 'weapon'}, {right: 'rumble\n'}, {BRIDGE: '1'}):
+            with self.subTest(request=request), self.assertRaises(ValueError):
+                BACKEND['controller_options'](dict(dualSense=request))
+
+    def test_display_guest_and_controller_commands_stay_in_their_own_processes(self):
+        case = fixture(self, 'compatibility-options', 'CompatibilityOptions')
+        pad = {DS + 'XINPUT': 'rumble', DS + 'PAD_AS': 'dualshock4', DS + 'EDGE': 'dualsense',
+               DS + 'BLUETOOTH': 'wired', DS + 'RUMBLE_EMULATION': 'legacy', DS + 'TRIGGER_R2': 'slope@8'}
+        options = dict(dualSense=pad, liveMacControls=True, drawMacControls=True, restoreGamma=False,
+                       macDockAndNotifications=False)
+        keys = set(pad) | {BRIDGE, LIVE, 'FINEWINE_RESTORE_GAMMA', 'FINEWINE_MAC_SHELL'}
+        with patch.dict(os.environ, dict.fromkeys(keys, 'inherited')):
+            base = case.launch(True, drawMacControls=True)
+            self.assertEqual(case.launch(True, drawMacControls=True, dualSense={}), base)
+            self.assertEqual(case.launch(False, **options), case.launch(False, drawMacControls=True))
+            display, renderer, native, guest = case.launch(True, **options)
+            self.assertEqual(display, dict(base[0], **pad, FINEWINE_FEX_DUALSENSE='1', FINEWINE_LIVE_CONTROLS='1',
+                                           FINEWINE_RESTORE_GAMMA='0', FINEWINE_MAC_SHELL='0'))
+            self.assertEqual((renderer, native), base[1:3])
+            self.assertCountEqual(guest, base[3] + [BRIDGE + '=1', LIVE + '=1'])
+            self.assertEqual(case.launch(True, drawMacControls=True), base)
+            for env in base[:3]:
+                self.assertTrue(keys.isdisjoint(env))
+            self.assertTrue(keys.isdisjoint(row.partition('=')[0] for row in base[3]))
+
+    def test_zero_backing_is_unique_unmounted_and_cleaned_up(self):
+        case = fixture(self, 'compatibility-options', 'CompatibilityOptions')
+        # Like the supervisor, put the graphics scratch mount beside the private
+        # UUID state, rather than using the shared fixture's root for both.
+        case.root = case.root / 'scratch'
+        case.root.mkdir()
+        paths = set()
+        keys = {'LKD_FINEWINE_ZERO_PAGES', 'LKD_FINEWINE_ZERO_DIR'}
+        with patch.dict(os.environ, dict.fromkeys(keys, 'inherited')):
+            for graphics in (True, False):
+                baseline = case.launch(graphics)
+                self.assertEqual(case.launch(graphics, zeroPages=False), baseline)
+                self.assertTrue(keys.isdisjoint(baseline[2]))
+                display, renderer, native, guest = case.launch(graphics, zeroPages=True)
+                self.assertEqual((display, renderer, guest), (baseline[0], baseline[1], baseline[3]))
+                self.assertEqual(native.pop('LKD_FINEWINE_ZERO_PAGES'), '1')
+                directory = Path(native.pop('LKD_FINEWINE_ZERO_DIR'))
+                self.assertEqual(native, baseline[2])
+                self.assertEqual(directory.parent, case.state)
+                self.assertFalse(directory.exists())
+                self.assertNotIn(directory, paths)
+                paths.add(directory)
+                for mount in native['FEXDARWIN_BIND'].split(';'):
+                    host = Path(mount.split('=', 1)[1].removesuffix(':ro'))
+                    self.assertFalse(directory.is_relative_to(host), mount)
+            for value in (1, '1', None, []):
+                with self.subTest(value=value), self.assertRaises(ValueError):
+                    case.launch(False, zeroPages=value)
+                case.spawn.assert_not_called()
+
+
+class ManagedRuntime(unittest.TestCase):
+    def setUp(self):
+        self.case = fixture(self, 'runner', 'RunnerTests')
+        (self.case.root / '.finewine-fex-managed').touch()
+        self.fd = os.open(self.case.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, self.fd)
+
+    def test_maintenance_blocks_launch_tool_and_file_but_not_queries(self):
+        case = self.case
+        fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for args in [('launch', '--path', r'C:\app.exe'), ('tool', '--tool', 'notepad'),
+                     ('run-file', '--file', case.base / 'unused.exe')]:
+            with self.subTest(command=args[0]):
+                self.assertIn(b'maintenance', case.call(*args, status=126).stderr)
+        self.assertTrue(case.query('check')['ok'])
+        self.assertFalse(case.state.exists())
+        self.assertFalse((case.root / 'calls').exists())
+
+    def test_reader_covers_running_guest_and_releases_on_exit(self):
+        case = self.case
+        process = case.start(case.prefix, case.state, case.result)
+        # A running guest owns the UUID, not the listing. FineWine must still
+        # be able to change tags and settings after the startup handshake.
+        listing = os.open(case.prefix, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(listing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(listing)
+        fcntl.flock(self.fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        with self.assertRaises(BlockingIOError):
+            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual(case.query('stop'), {'stopped': 1})
+        case.assert_terminated(process, case.result, 143)
+        fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_changed_directory_during_lock_acquisition_is_refused(self):
+        case = self.case
+        runner = runpy.run_path(str(case.runner))
+        flock = fcntl.flock
+
+        def replace(fd, mode):
+            flock(fd, mode)
+            case.root.rename(case.base / 'previous')
+            case.root.mkdir()
+
+        with patch.object(fcntl, 'flock', replace), self.assertRaises(runner['Failure']):
+            with runner['managed_runtime_lock']():
+                self.fail('accepted a replacement directory')
+
+
+class NegotiatedOptions(unittest.TestCase):
+    def setUp(self):
+        self.case = fixture(self, 'runner', 'RunnerTests')
+        self.addCleanup(os.chdir, Path.cwd())  # runner.claim changes directory under the UUID lock.
+        runner, display, app = self.case.staged_settings()
+        self.run_program = runner['run']
+        self.features = runner['display_features']
+        self.display = display
+        root = self.case.root
+        display.write_bytes(b'FineWine.NativeDisplayMode.WSD.v1\0FineWine.RestoreGamma.WSD.v1\0FineWine.Shell.WSD.v1\0')
+        shutil.copy(display, app)
+        shutil.copy(SCRIPTS / 'run-fex', root / 'run-fex')
+        (root / 'bin/FineWineRunnerPlan').write_bytes(b'streamlineLog nativeDisplayMode restoreGamma macDockAndNotifications')
+        wine = root / runner['WINE_LIB']
+        self.display_driver = wine / 'x86_64-unix/wineobelisk.so'
+        self.display_driver.write_bytes(b'FineWine.RestoreGamma.Unix.v1\0FineWine.Shell.Unix.v1\0')
+        self.taskbar = wine / 'x86_64-windows/explorerframe.dll'
+        self.taskbar.write_bytes(b'FineWine.Shell.PE.v1\0')
+        manifest = runpy.run_path(str(SCRIPTS / 'build.py'))['graphics_manifest']
+        manifest(root, False, signed_display=display, settings=True)
+        self.assertIn('fex.streamline-log.v1', runner['display_features']())
+
+    def test_disabled_defaults_and_enabled_options_each_need_their_own_receipt(self):
+        # Both false values are explicit opt-outs. Do not confuse either one
+        # with an absent field, or use the display-only receipt for the others.
+        case = self.case
+        args = SimpleNamespace(path=r'C:\Program.exe', app_key=None, cwd='', launch_policy=None, arg=[], share_downloads=False)
+
+        def selected():
+            plan = dict(graphics=True, probe=False, restoreGamma=False, macDockAndNotifications=False,
+                        nativeDisplayMode=True, dualSense={DS + 'XINPUT': 'pad'})
+            with patch.dict(self.run_program.__globals__, options=Mock(return_value=plan), launch=lambda *args: args[5]):
+                active = self.run_program('launch', args, case.prefix, case.state, case.metadata)
+            return BACKEND['display_policy'](dict(active, retinaMode=False))
+
+        expected = {'FINEWINE_NATIVE_DISPLAY_MODE': '1', 'FINEWINE_RESTORE_GAMMA': '0', 'FINEWINE_MAC_SHELL': '0'}
+        self.assertEqual(selected(), expected)
+        self.taskbar.write_bytes(b'old')
+        del expected['FINEWINE_MAC_SHELL']
+        self.assertEqual(selected(), expected)
+        self.display_driver.write_bytes(b'old')
+        del expected['FINEWINE_RESTORE_GAMMA']
+        self.assertEqual(selected(), expected)
+        (case.root / 'bin/wsd').write_bytes(b'old')
+        self.assertEqual(selected(), {})
+        self.assertFalse(case.state.exists())
+
+    def capture(self, enabled, *, key=None, tool=None, env=None):
+        def inspect(listener, state, request, *args, **kwargs):
+            self.assertEqual(request.parent, self.case.state)
+            raw = request / 'windows.env'
+            self.assertNotIn(b'SL_LOG_', (request / 'argv').read_bytes())
+            options = json.loads((request / 'options').read_bytes())
+            self.assertNotIn('windowsEnvironment', options)
+            self.assertNotIn('streamlineLog', options)
+            records = raw.read_bytes() if raw.exists() else b''
+            return request, records.split(b'\0')
+
+        # Model the Swift result, not a second implementation of its merge policy.
+        def project(command, args, settings, **kwargs):
+            active = settings.get('streamlineLog') is True
+            windows = {'SL_LOG_PATH': 'C:\\', 'SL_LOG_LEVEL': '2', 'SL_LOG_NAME': 'streamline.log'} if active else {}
+            windows.update(env or {})
+            return dict(graphics=False, probe=key is not None, streamlineLog=active, windowsEnvironment=windows)
+        args = SimpleNamespace(path=None if key else r'C:\Program.exe', app_key=key, cwd='', tool=tool,
+                               launch_policy=None, arg=[], share_downloads=False)
+        case = self.case
+        metadata = dict(case.metadata, settings={'streamlineLog': enabled})
+        with patch.dict(self.run_program.__globals__, STATE_ROOT=case.state_root, options=project, supervise=inspect):
+            folder, records = self.run_program('tool' if tool else 'launch', args, case.prefix, case.state, metadata)
+        self.assertEqual(metadata['settings'], {'streamlineLog': enabled})
+        self.assertFalse(folder.exists())
+        return records
+
+    def test_swift_projection_is_private_to_the_requested_program(self):
+        environment = {'custom': 'a=b'}
+        self.assertCountEqual(self.capture(True, env=environment),
+                              [b'custom=a=b', b'SL_LOG_PATH=C:\\', b'SL_LOG_LEVEL=2', b'SL_LOG_NAME=streamline.log', b''])
+        self.assertEqual(self.capture(False), [b''])
+        self.assertEqual(self.capture(True, key='architecture'), [b''])
+        self.assertEqual(self.capture(True, tool='notepad'), [b''])
+        self.assertEqual(self.capture(False, env={'custom': 'a=b'}), [b'custom=a=b', b''])
+
+    def test_replaced_windows_consumer_drops_the_option_for_this_launch(self):
+        (self.case.root / 'probes/fex-x64-launch.exe').write_bytes(b'older')
+        self.assertEqual(self.capture(True), [b''])
+        self.assertCountEqual(self.capture(True, env={'sl_log_path': 'other', 'Custom': 'yes'}),
+                              [b'sl_log_path=other', b'Custom=yes', b''])
+
+    def test_preparation_requires_the_matching_bootstrap_not_only_wineboot(self):
+        root = self.case.root
+        feature = 'fex.wine-ahead.v1'
+        helper = root / 'bin/FineWineRunnerPlan'
+        helper.write_bytes(helper.read_bytes() + b' startWineAhead')
+        manifest = runpy.run_path(str(SCRIPTS / 'build.py'))['graphics_manifest']
+        session = root / 'probes/wine-session.sh'
+        manifest(root, False, signed_display=self.display, settings=True)
+        self.assertNotIn(feature, self.features())
+        shutil.copy(SCRIPTS / 'wine-session.sh', session)
+        manifest(root, False, signed_display=self.display, settings=True)
+        self.assertIn(feature, self.features())
+        session.write_bytes(b'old bootstrap')
+        self.assertNotIn(feature, self.features())
+        with patch.dict(self.run_program.__globals__, options=Mock(return_value={'startWineAhead': True})):
+            with self.assertRaisesRegex(self.run_program.__globals__['Failure'], 'preparation disabled'):
+                self.run_program('prepare', SimpleNamespace(), self.case.prefix, self.case.state, self.case.metadata)
+        self.assertFalse(self.case.state.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -126,6 +126,42 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
                     and all(all(k in data for k in (*controls, b'fileMemoryOptions')) for data in (plan, relay))):
                 config['presentation']['fileMemoryOptions'] = runner['settings_digest'](
                     config['presentation'], 'fex.file-memory-options.v1')
+            # Seal each option only if both the plan and the actual endpoints
+            # implement it. A newly signed old payload must not gain a setting.
+            if current_relay:
+                for feature, (field, marker) in runner['SEALED_SETTINGS'].items():
+                    if field.encode() not in plan:
+                        continue
+                    paths = runner['SETTINGS_CONSUMERS'][feature]
+                    if marker in ('nativeDisplayMode', 'restoreGamma', 'nativeShell', 'liveControls', 'dualSense'):
+                        name, kinds = {
+                            'nativeDisplayMode': ('NativeDisplayMode', ('WSD',)),
+                            'restoreGamma': ('RestoreGamma', ('WSD', 'Unix')),
+                            'nativeShell': ('Shell', ('WSD', 'Unix', 'PE')),
+                            'liveControls': ('LiveControls', ('WSD', 'Unix', 'PE', 'PE', 'PE')),
+                            'dualSense': ('DualSense', ('WSD', 'Unix', 'PE', 'HID', 'XInput')),
+                        }[marker]
+                        if (field.encode() not in relay or len(paths) != len(kinds)
+                                or not all(f'FineWine.{name}.{kind}.v1\0'.encode() in (output / path).read_bytes()
+                                           for path, kind in zip(paths, kinds))):
+                            continue
+                    elif field == 'startWineAhead':
+                        # Old sessions do not exit after setup: never advertise
+                        # prepare just because wineboot and wineserver exist.
+                        if (output / 'probes/wine-session.sh').read_bytes() != (HERE / 'wine-session.sh').read_bytes():
+                            continue
+                    elif field == 'zeroPages':
+                        if not all(b'LKD_FINEWINE_ZERO_PAGES' in part for part in (relay, (output / paths[0]).read_bytes())):
+                            continue
+                    elif field == 'wineD3D':
+                        if (b'FINEWINE_FEX_SOFTWARE_GL\0' not in (output / paths[2]).read_bytes()
+                                or b'guest_graphics_environment' not in relay or b'mesaShaderMiB' not in plan
+                                or b'FINEWINE_FEX_SOFTWARE_GL' not in (output / 'probes/wine-session.sh').read_bytes()
+                                or (output / paths[1]).read_bytes() != (HERE / '50_mesa.json').read_bytes()):
+                            continue
+                    elif field != 'streamlineLog':
+                        continue  # Chromium and file/memory options have their own compatibility probes above.
+                    config['presentation'][marker] = runner['settings_digest'](config['presentation'], feature)
             # Old builds already shipped the same filenames. Require the plan,
             # relay and both actual consumers, then seal their individual digests.
             display = (b'FINEWINE_COMMAND_SHORTCUTS', b'FINEWINE_KEEP_CAMERA_ROWS')
@@ -169,7 +205,8 @@ def finish(output, target, d3d12, wine_source, *, neptune, shader_activity=False
         (output / 'probes' / name).rename(output / name)
     for name in ('runner.py', 'run-fex', 'verify-images.py', 'display-identity.py', 'graphics.py', 'msi.py', 'packages.lock.json'):
         shutil.copy(HERE / name, output)
-    shutil.copy(HERE / 'wine-session.sh', output / 'probes')
+    for name in ('wine-session.sh', '50_mesa.json'):
+        shutil.copy(HERE / name, output / 'probes')
     # Sealed template. Its internal path stays compatible with older verifiers;
     # run-fex launches a separately named copy for each user program.
     app = output / 'FineWine FEX Display.app'
@@ -322,7 +359,8 @@ def package(args):
                                  '--source', args.wine_source, '--output', work / 'src')
             deps = [sys.executable, '-IB', HERE / 'packages.py', '--cache', args.cache]
             headers = pool.submit(run, *deps, '--headers', '--output', work / 'dev')
-            host = pool.submit(run, '/usr/bin/nice', '-n', '10', HERE / 'build-host.sh', work / 'host')
+            host = pool.submit(run, '/usr/bin/nice', '-n', '10', '/usr/bin/env', f'WINE_SRC_DIR={args.wine_source.resolve()}',
+                               HERE / 'build-host.sh', work / 'host')
             plan = pool.submit(build_plan, work / 'FineWineRunnerPlan')
             windows = pool.submit(probes, work / 'probes', args.d3d12)
             neptune = pool.submit(run, HERE / 'build-neptune.sh', '--receipt', '--patch-dir', PATCHES / 'neptune',

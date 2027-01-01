@@ -53,7 +53,7 @@ if [ ! -f "$ready" ] || needs_update; then
     # wineboot writes the timestamp *before* installing. Invalidate the old
     # marker first so a failed upgrade is retried even if the stamp advanced.
     rm -f "$ready"
-    if [ "$recorded" = "$inf_time" ]; then
+    if [ -f /request/prepare ] || [ "$recorded" = "$inf_time" ]; then
         # Interrupted bootstrap: --update forces the skipped INF pass, and
         # --restart avoids starting the user's startup programs under overrides.
         bootstrap wineboot.exe --update --restart
@@ -85,6 +85,12 @@ if [ -f /request/fonts.list ]; then
     fi
     cp --remove-destination /request/font-id ../.finewine-fonts
 fi
+# The same Wine setup and managed registry path serves advance preparation.
+# Never copy launch inputs, share host folders or run the program in this mode.
+if [ -f /request/prepare ]; then
+    printf '0\n' > /result/exit-code
+    exit 0
+fi
 # All writes go through the userspace filesystem, never through host-side
 # traversal of a DOS symbolic link. Only our own files are installed here.
 cp /opt/finewine/*.exe windows/system32/
@@ -97,7 +103,10 @@ if [ -f /request/input.exe ]; then
     cp /request/input.exe FineWineInput/input.exe
     trap 'rm -f FineWineInput/input.exe' EXIT
 fi
-if [ -n "${VTEST_SOCKET_NAME:-}" ]; then
+if [ "${FINEWINE_FEX_SOFTWARE_GL:-}" = 1 ]; then
+    # Builtins must also win after a previous Neptune session on the same drive.
+    export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;d3d9,d3d10,d3d10_1,d3d10core,d3d11,dxgi=b;d3d12,d3d12core=d"
+elif [ -n "${VTEST_SOCKET_NAME:-}" ]; then
     cp /opt/neptune/d3d11.dll /opt/neptune/dxgi.dll windows/system32/
     graphics=d3d11,dxgi
     if [ -f /opt/neptune/d3d12.dll ]; then

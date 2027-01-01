@@ -32,8 +32,12 @@ PANELS = runpy.run_path(str(HERE / 'native-file-series.py'))
 DOCK = runpy.run_path(str(HERE / 'native-dock-series.py'))
 PICKER = runpy.run_path(str(HERE / 'native-picker-series.py'))
 ALERT = runpy.run_path(str(HERE / 'native-alert-series.py'))
+LIVE = runpy.run_path(str(HERE / 'native-live-series.py'))
+CONTROLLERS = runpy.run_path(str(HERE / 'controller-series.py'))
+BUS_HEADERS = ('dualsense-guest.h', 'dualsense-wire.h')
 HEAP = runpy.run_path(str(HERE / 'heap-series.py'))
-ADAPTERS = {'driver-series.py': WDM, 'native-menu-series.py': MENU, 'native-progress-series.py': PROGRESS,
+ADAPTERS = {'native-live-series.py': LIVE, 'controller-series.py': CONTROLLERS,
+            'driver-series.py': WDM, 'native-menu-series.py': MENU, 'native-progress-series.py': PROGRESS,
             'native-font-series.py': FONT, 'heap-series.py': HEAP,
             'native-alert-series.py': ALERT, 'native-file-series.py': PANELS,
             'native-picker-series.py': PICKER, 'native-dock-series.py': DOCK}
@@ -50,6 +54,8 @@ PORTABLE = {
     'graphics, audio and media': '0067 0068 0073 0074 0078 0079 0082 0083 0090 0121 0124 0184 0192 0274 0286',
     'device and service interfaces': '0069 0241 0256',
     'diagnostics': '0093 0251 0275 0276',
+    'native live controls': ' '.join(LIVE['SERIES']),
+    'controller bridge': ' '.join(CONTROLLERS['SERIES']),
     'native files': ' '.join(PANELS['SERIES']),
     'native alerts and static controls': ' '.join(ALERT['SERIES']),
     'native dock': ' '.join(DOCK['SERIES']),
@@ -63,7 +69,7 @@ PORTABLE = {
 # count, RAM and short names. Omit the Mach-only Unix parts of 0161 and 0174.
 # Share 0192's validated source-alpha and position-only flags, not the
 # winemac Objective-C implementation. The FEX presenter consumes them in WSD.
-FILES = {**MENU['FILES'], **PROGRESS['FILES'], **FONT['FILES'], **PICKER['FILES'], **DOCK['FILES'],
+FILES = {**LIVE['FILES'], **CONTROLLERS['FILES'], **MENU['FILES'], **PROGRESS['FILES'], **FONT['FILES'], **PICKER['FILES'], **DOCK['FILES'],
          **PANELS['FILES'], **ALERT['FILES'], **HEAP['FILES'], '0161': 'dlls/ntdll/sync.c', '0174': 'dlls/ntdll/sync.c',
          '0184': 'dlls/win32u/window.c',
          '0192': ('dlls/win32u/window.c', 'include/wine/gdi_driver.h')}
@@ -176,7 +182,7 @@ def prepare(repo, dest):
             print(msg)
         provenance = dict(wine=commit, modules=BRIDGE['DRIVERS'], moduleSource=BRIDGE['VOILE'].commit,
                           inputs={name: PREP['sha256'](HERE / name)
-                                  for name in (*ADAPTERS, *BRIDGE['DRIVER_HEADERS'])},
+                                  for name in (*ADAPTERS, *BUS_HEADERS, *BRIDGE['DRIVER_HEADERS'])},
                           shared=[record(p) for p in patches],
                           platform=[record(p) for p in [*abi, *(DARWIN / n for n in BRIDGE['PATCHES'])]])
         (src / 'finewine-source.json').write_text(json.dumps(provenance, indent=2) + '\n')

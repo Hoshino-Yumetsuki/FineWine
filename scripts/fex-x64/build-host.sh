@@ -151,6 +151,8 @@ cp "$REPO/runtime-extras/mac-host/FineWineMenus.h" "$src/wsd/"
 /bin/bash "$here/stage-pickers.sh" "$src/wsd"
 /bin/bash "$here/stage-dock.sh" "$src/wsd"
 /bin/bash "$here/stage-tray.sh" "$src/wsd"
+/bin/bash "$here/stage-display-policy.sh" "$src/wsd"
+/bin/bash "$here/stage-native-shell.sh" "$src/wsd"
 # Extract only the shared header added to the standard Wine patch series.
 /usr/bin/git -C "$src" apply --include='dlls/winemac.drv/finewine_display.h' \
     "$here/../../patches/runtime/0282-winemac-share-screen-geometry.patch"
@@ -158,6 +160,10 @@ cp "$src/dlls/winemac.drv/finewine_display.h" "$src/wsd/"
 for patch in "$here"/../../patches/fex-darwin/host/*.patch; do
     /usr/bin/git -C "$src" apply -p1 "$patch"
 done
+
+if [[ -n ${WINE_SRC_DIR:-} ]]; then
+    /bin/bash "$here/stage-controllers.sh" "$src/wsd"
+fi
 
 # Upstream wsd/build.sh writes bin/wsd beside its sources. Run it only on the
 # private snapshot, with Apple's clang and codesign, not the caller's checkout.
@@ -200,5 +206,8 @@ mkdir "$licenses"
 mkdir "$out/lib"
 install -m 644 "$archive" "$out/lib/liblkd.a"
 mkdir "$out/bin"
+if [[ -n ${WINE_SRC_DIR:-} ]]; then
+    cp "$src/wsd/dualsense-notices.txt" "$licenses/"
+fi
 install -m 755 "$host/fexdarwin-run" "$src/wsd/bin/wsd" "$out/bin/"
 echo "Built $out/bin/fexdarwin-run, $out/bin/wsd and $out/lib/liblkd.a"

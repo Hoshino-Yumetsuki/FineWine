@@ -91,7 +91,7 @@ class WineSources(unittest.TestCase):
             commit, chosen = profile()
             self.assertEqual(commit, info['wine'])
             self.assertEqual(info['inputs'], {name: hashlib.sha256((MODULE['HERE'] / name).read_bytes()).hexdigest()
-                                               for name in (*MODULE['ADAPTERS'], *MODULE['BRIDGE']['DRIVER_HEADERS'])})
+                                               for name in (*MODULE['ADAPTERS'], *MODULE['BUS_HEADERS'], *MODULE['BRIDGE']['DRIVER_HEADERS'])})
             self.assertEqual(len(info['shared']), len(chosen))
             for rec, path in zip(info['shared'], chosen):
                 self.assertEqual(ROOT / 'patches' / rec['path'], path)

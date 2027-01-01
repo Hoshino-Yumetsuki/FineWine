@@ -63,7 +63,7 @@ class Parser(argparse.ArgumentParser):
 def parse(command, words, args):
     parser = Parser(add_help=False, allow_abbrev=False)
     if command not in ('hello', 'targets'):
-        if command not in ('check', 'programs', 'running', 'stop', *RUN_COMMANDS):
+        if command not in ('check', 'programs', 'running', 'stop', 'prepare', *RUN_COMMANDS):
             parser.error('unknown command: ' + command)
         parser.add_argument('--prefix', required=True, type=Path)
         parser.add_argument('--target', required=command != 'running', default=TARGET)
@@ -177,6 +177,61 @@ def has_marker(path):
     return True
 
 
+def moved_receipt(prefix, state):
+    # DarwinFEXPlacement.Identity: a mount name and st_dev can change on
+    # reconnection. Pin the filesystem UUID, listing and guest inodes.
+    import ctypes
+    attrs = struct.pack('=HHIIIII', 5, 0, 0, 0x80040000, 0, 0, 0)  # ATTR_VOL_INFO | ATTR_VOL_UUID
+    data = ctypes.create_string_buffer(20)
+    if sys.platform != 'darwin':
+        raise Failure('refused', 'unsupported moved guest volume')
+    read_volume = ctypes.CDLL(None).fgetattrlist
+    read_volume.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_ulong]
+    with directory(prefix) as entry, directory(state) as guest:
+        parent, child = os.fstat(entry), os.fstat(guest)
+        check_directory(parent)
+        check_directory(child)
+        if (parent.st_dev != child.st_dev or child.st_mode & 0o077 or
+                read_volume(guest, attrs, data, len(data), 0) != 0 or
+                struct.unpack_from('=I', data)[0] != 20):
+            raise Failure('refused', 'invalid moved guest volume')
+        volume = uuid.UUID(bytes=data.raw[4:])
+        if not volume.int:
+            raise Failure('refused', 'missing moved guest volume identity')
+        return f'FineWine.FEXPlacement.v1 {state.name} {volume} {parent.st_ino} {child.st_ino}'.encode('ascii')
+
+
+def placed_state(prefix, anchor):
+    # Only the fixed relative location is permitted. Never adopt an orphaned
+    # copy on a new volume or create a replacement guest if its disk is gone.
+    if has_marker(anchor / '.finewine-move'):
+        raise Failure('refused', 'prefix move is incomplete; return to FineWine to recover it')
+    marker = prefix / '.finewine-placement'
+    if not has_marker(marker):
+        if has_marker(prefix / 'Library'):
+            raise Failure('refused', 'moved guest placement marker missing')
+        return anchor, os.fsencode(prefix)
+    try:
+        state = plain_path(prefix / 'Library/Application Support/FineWine-FEX-Darwin' / anchor.name)
+        receipt = moved_receipt(prefix, state)
+        for path in (anchor.parent, anchor, state.parent.parent.parent, state.parent.parent, state.parent):
+            info = path.lstat()
+            check_directory(info)
+            if info.st_mode & 0o077:
+                raise Failure('refused', 'unsafe moved guest directory')
+        for path in (marker, anchor / 'runner.owner', state / 'runner.owner'):
+            with regular_file(path) as stream:
+                info = os.fstat(stream.fileno())
+                if (info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o077 or
+                        stream.read(len(receipt) + 1) != receipt):
+                    raise Failure('refused', 'moved guest ownership mismatch')
+        with directory(state / 'home/prefix/drive_c'):
+            pass
+        return state, receipt
+    except OSError as error:
+        raise Failure('refused', 'moved guest is missing or unavailable') from error
+
+
 def prefix_state(args):
     if args.target != TARGET:
         raise Failure('refused', 'only the x64 target is available')
@@ -203,6 +258,7 @@ def prefix_state(args):
     for path in (state.parent, state):
         if path.exists():
             check_directory(path.lstat())
+    state, _ = placed_state(prefix, state)
     check_no_pending_restore(state)
     return prefix, state, metadata
 
@@ -223,10 +279,14 @@ def check_owner(state, prefix):
             info = os.fstat(f.fileno())
             if info.st_nlink != 1 or info.st_uid != os.getuid() or info.st_mode & 0o022:
                 raise Failure('refused', 'unsafe state owner record')
-            expected = os.fsencode(prefix)
-            if f.read(len(expected) + 1) != expected:
+            here = state.absolute()
+            anchor = plain_path(STATE_ROOT / here.name)
+            selected, expected = placed_state(prefix, anchor)
+            if here != selected or f.read(len(expected) + 1) != expected:
                 raise Failure('refused', 'this UUID already belongs to another prefix')
     except FileNotFoundError:
+        if has_marker(prefix / '.finewine-placement'):
+            raise Failure('refused', 'moved guest owner record missing')
         if state.exists() and any(state.iterdir()):
             raise Failure('refused', 'nonempty state has no owner record')
         return False
@@ -248,6 +308,8 @@ def installer(command, args):
 
 
 def program(command, args):
+    if command == 'prepare':
+        return 'Wine', [], ''  # Bootstrap only. No path or argument can come from metadata.
     if command == 'tool':
         if args.tool not in TOOLS:
             raise Failure('refused', f'unknown tool: {args.tool}')
@@ -463,7 +525,8 @@ def supervise(listener, state, request, lock, name, waiters, exe, *, msi=False):
 
 @contextmanager
 def claim(prefix, state):
-    with directory(state, create=True) as lock:
+    moved = has_marker(prefix / '.finewine-placement')
+    with directory(state, create=not moved and state.parent == plain_path(STATE_ROOT)) as lock:
         check_directory(os.fstat(lock))
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -471,6 +534,10 @@ def claim(prefix, state):
             raise Failure('refused', 'a launch is already running for this UUID')
         os.fchdir(lock)
         check_no_pending_restore(Path('.'))
+        # Do not let a move between preflight and flock redirect this launch.
+        selected, _ = placed_state(prefix, plain_path(STATE_ROOT / state.name))
+        if selected != state or not os.path.samestat(os.fstat(lock), selected.lstat()):
+            raise Failure('refused', 'prefix placement changed during launch')
         # The association survives a reboot and is checked under the same UUID lock.
         if not check_owner(Path('.'), prefix):
             with open('runner.owner', 'xb') as f:
@@ -504,7 +571,7 @@ def previous_registry(state):
 
 
 def launch_context(command, args, metadata):
-    if command == 'tool' or installer(command, args):
+    if command in ('tool', 'prepare') or installer(command, args):
         return None
     policy = args.launch_policy
     if command == 'launch' and args.app_key is not None:
@@ -549,7 +616,7 @@ def options(command, args, settings, *, context=None, previous=None, existing=Fa
         raise Failure('refused', 'unexpected settings envelope')
     if context is not None or previous is not None or existing:
         settings = dict(settings=settings, launch=context, previousRegistry=previous, existingPrefix=existing)
-    env = {k: os.environ[k] for k in ('HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'FINEWINE_FEX_DXMT_ARCHIVE_GIB')
+    env = {k: os.environ[k] for k in ('HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'FINEWINE_FEX_DXMT_ARCHIVE_GIB', 'FINEWINE_FEX_MESA_GIB')
            if k in os.environ}
     try:
         plan = subprocess.run([ROOT / 'bin/FineWineRunnerPlan'], env=env, cwd=ROOT, timeout=10,
@@ -563,8 +630,8 @@ def options(command, args, settings, *, context=None, previous=None, existing=Fa
     result = json.loads(plan.stdout)
     key = args.app_key if command == 'launch' else None
     result['probe'] = key in PROGRAMS
-    result['graphics'] = key not in ('architecture', 'driver') and not (
-        command == 'launch' and args.path and args.path.casefold() == (SYSTEM + 'cmd.exe').casefold())
+    result['graphics'] = command != 'prepare' and key not in ('architecture', 'driver') and not (
+        command == 'launch' and args.path and args.path.casefold() in ((SYSTEM + 'cmd.exe').casefold(), (SYSTEM + 'reg.exe').casefold()))
     return result
 
 
@@ -581,6 +648,42 @@ def saved_display_name(metadata, path):
             and not any(c in name for c in ('/', '\\', ':'))):
         return name.strip()
     return None
+
+
+@contextmanager
+def preparation_gate(prefix, *, preparing):
+    # Serialize setup with the plan's first read, not just with execution. Two
+    # ordinary starts still contend on the existing nonblocking UUID lock.
+    with directory(plain_path(prefix)) as fd:
+        deadline = time.monotonic() + 110
+        while True:
+            try:
+                mode = fcntl.LOCK_EX if preparing else fcntl.LOCK_SH
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if preparing or time.monotonic() >= deadline:
+                    raise Failure('refused', 'prefix preparation or launch already in progress')
+                time.sleep(0.1)
+        if not os.path.samestat(os.fstat(fd), prefix.lstat()):
+            raise Failure('refused', 'prefix changed before launch')
+        yield fd
+
+
+@contextmanager
+def managed_runtime_lock():
+    # The same directory inode is locked exclusively before a managed replacement.
+    if not os.path.lexists(ROOT / '.finewine-fex-managed'):
+        yield
+        return
+    with directory(ROOT) as fd:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise Failure('refused', 'runtime maintenance in progress') from exc
+        if not os.path.samestat(os.fstat(fd), ROOT.lstat()):
+            raise Failure('refused', 'runtime changed during launch')
+        yield
 
 
 def run(command, args, prefix, state, metadata):
@@ -602,15 +705,39 @@ def run(command, args, prefix, state, metadata):
         config = options(command, args, settings, context=context, previous=previous, existing=existing)
         # Saved settings survive a runner change. Only send an opt-in to
         # a matching consumer; do not read presentation images for defaults.
-        requested = {feature: field for feature, (field, _) in SEALED_SETTINGS.items() if config.get(field)}
+        # Two controls are on by default. A false value is a request, not absence.
+        requested = {feature: field for feature, (field, _) in SEALED_SETTINGS.items()
+                     if (field != 'startWineAhead' or command == 'prepare')
+                     and (config.get(field) is False if field in ('macDockAndNotifications', 'restoreGamma')
+                         else config.get(field))}
+        dxmt = config.get('dxmt', {})
+        if 'wineD3D' in dxmt or 'mesaShaderMiB' in dxmt:
+            if config.get('probe') or not config['graphics']:
+                dxmt.pop('wineD3D', None)
+                dxmt.pop('mesaShaderMiB', None)
+            else:
+                requested['fex.mesa-graphics.v1'] = 'wineD3D'
         if requested:
             features = presentation_features(verified_display().get('presentation'), settings_only=requested)
             for feature, field in requested.items():
                 if feature not in features:
+                    if field == 'wineD3D':
+                        raise Failure('refused', 'the selected WineD3D backend is unavailable')
+                    if field == 'streamlineLog' and context is not None:
+                        # The three child variables are already in the shared Swift
+                        # projection. Re-plan only on a receipt mismatch, restoring
+                        # any user-supplied values rather than guessing their names.
+                        settings = dict(settings, streamlineLog=False)
+                        clean = options(command, args, settings, context=context, previous=previous, existing=existing)
+                        config['windowsEnvironment'] = clean['windowsEnvironment']
                     del config[field]
         # No path is accepted. Require BOTH the new private-by-default prefix
         # preference and a grant from this invocation (not a profile).
-        if args.share_downloads:
+        if command == 'prepare':
+            if metadata.get('steamAppID') or config.get('startWineAhead') is not True:
+                raise Failure('refused', 'preparation disabled or not supported')
+            config['probe'] = True  # Reuse the short, bounded diagnostic session deadline.
+        elif args.share_downloads:
             if config.get('keepDownloads') is not False:
                 raise Failure('refused', 'Downloads is private in this prefix')
             config['shareDownloads'] = True
@@ -716,6 +843,10 @@ def launch(command, args, prefix, state, waiters, config, previous, context, exi
     except OSError as e:
         raise Failure('refused', 'cannot open the selected local file') from e
     with source as exe, claim(prefix, state) as lock, shader_session(state, config):
+        # The guest UUID now excludes setup. Do not prevent metadata saves for
+        # the lifetime of a foreground program (PrefixStore.save needs LOCK_EX).
+        if command != 'prepare' and (gate := getattr(args, 'preparation_fd', None)) is not None:
+            fcntl.flock(gate, fcntl.LOCK_UN)
         # Validation precedes the first claim. Recheck the version we planned
         # against under the UUID lock so an intervening run cannot lose removals.
         if os.path.lexists(state / 'home/prefix') != existing or previous_registry(state) != previous:
@@ -733,7 +864,14 @@ def launch(command, args, prefix, state, waiters, config, previous, context, exi
                     config[key] = resolved[key]
         with tempfile.TemporaryDirectory(dir=state, prefix='request-') as directory:
             request = Path(directory)
-            stage_windows_environment(request, config.pop('windowsEnvironment', {}))
+            windows = config.pop('windowsEnvironment', {})
+            # The app and this runner use the same Swift environment policy.
+            # Bootstrap, probes and installers never get a Windows launch context.
+            config.pop('streamlineLog', None)
+            if context is not None:
+                stage_windows_environment(request, windows)
+            if command == 'prepare':
+                (request / 'prepare').touch(exist_ok=False)
             (request / 'argv').write_bytes(b''.join(arg.encode('utf-8') + b'\0' for arg in argv))
             (request / 'cwd').write_bytes(cwd.encode('utf-8'))
             (request / 'options').write_text(json.dumps(config))
@@ -800,10 +938,39 @@ LAUNCH_RELAY = ('runner.py', 'run-fex')
 SETTINGS_COMMON = (*LAUNCH_RELAY, 'probes/wine-session.sh')
 # Feature -> (typed launch field, component-set digest in the receipt).
 SEALED_SETTINGS = {
+    'fex.wine-ahead.v1': ('startWineAhead', 'wineAhead'),
+    'fex.zero-pages.v1': ('zeroPages', 'zeroPages'),
+    'fex.streamline-log.v1': ('streamlineLog', 'streamlineLog'),
+    'fex.native-display-mode.v1': ('nativeDisplayMode', 'nativeDisplayMode'),
+    'fex.restore-gamma.v1': ('restoreGamma', 'restoreGamma'),
+    'fex.native-shell.v1': ('macDockAndNotifications', 'nativeShell'),
+    'fex.live-controls.v1': ('liveMacControls', 'liveControls'),
+    'fex.dualsense.v1': ('dualSense', 'dualSense'),
+    'fex.mesa-graphics.v1': ('wineD3D', 'mesaGraphics'),
     'fex.chromium-defaults.v1': ('disableChromiumDefaults', 'chromiumDefaults'),
     'fex.file-memory-options.v1': ('fileMemoryOptions', 'fileMemoryOptions'),
 }
+# These use the same receipt format as the original launch policy. Screen and
+# controller options also require the host that actually consumes the request.
 SETTINGS_CONSUMERS = {
+    'fex.wine-ahead.v1': ('opt/wine-devel/bin/wineserver', WINE_LIB + 'x86_64-windows/wineboot.exe'),
+    'fex.zero-pages.v1': ('bin/fexdarwin-run',),
+    'fex.streamline-log.v1': ('probes/fex-x64-launch.exe',),
+    'fex.winetricks-settings.v1': (WINE_LIB + 'x86_64-windows/reg.exe', 'probes/fex-x64-launch.exe',
+                                   WINE_LIB + 'x86_64-windows/ntdll.dll', WINE_LIB + 'x86_64-unix/win32u.so'),
+    'fex.native-display-mode.v1': ('bin/wsd',),
+    'fex.restore-gamma.v1': ('bin/wsd', WINE_LIB + 'x86_64-unix/wineobelisk.so'),
+    'fex.native-shell.v1': ('bin/wsd', WINE_LIB + 'x86_64-unix/wineobelisk.so', WINE_LIB + 'x86_64-windows/explorerframe.dll'),
+    'fex.live-controls.v1': ('bin/wsd', WINE_LIB + 'x86_64-unix/wineobelisk.so', WINE_LIB + 'x86_64-windows/user32.dll',
+                              WINE_LIB + 'x86_64-windows/comctl32.dll', WINE_LIB + 'x86_64-windows/comctl32_v6.dll'),
+    'fex.dualsense.v1': ('bin/wsd', WINE_LIB + 'x86_64-unix/winebus.so', WINE_LIB + 'x86_64-windows/winebus.sys',
+                         WINE_LIB + 'x86_64-windows/hidclass.sys', WINE_LIB + 'x86_64-windows/xinput1_3.dll'),
+    'fex.mesa-graphics.v1': ('graphics.py', 'probes/50_mesa.json', WINE_LIB + 'x86_64-unix/win32u.so',
+                             WINE_LIB + 'x86_64-windows/d3d9.dll', WINE_LIB + 'x86_64-windows/d3d11.dll',
+                             WINE_LIB + 'x86_64-windows/dxgi.dll', WINE_LIB + 'x86_64-windows/wined3d.dll',
+                             'sysroot/usr/lib/x86_64-linux-gnu/libEGL.so.1.1.0',
+                             'sysroot/usr/lib/x86_64-linux-gnu/libEGL_mesa.so.0.0.0',
+                             'sysroot/usr/lib/x86_64-linux-gnu/libgallium-25.0.7-2+deb13u1.so'),
     'fex.compatibility-options.v1': (WINE_LIB + 'x86_64-unix/ntdll.so',),
     'fex.file-memory-options.v1': (WINE_LIB + 'x86_64-unix/ntdll.so', WINE_LIB + 'x86_64-windows/kernelbase.dll'),
     'fex.chromium-defaults.v1': (WINE_LIB + 'x86_64-windows/kernelbase.dll',),
@@ -837,7 +1004,7 @@ def live_metalfx_digest(config):
 def settings_digest(record, feature):
     # A newly sealed legacy consumer or relay cannot reuse a marker from a different set.
     paths = (*SETTINGS_COMMON, *SETTINGS_CONSUMERS[feature])
-    parts = [record['plan'], *(record['settings'][p] for p in paths)]
+    parts = [feature, record['plan'], *(record['settings'][p] for p in paths)]
     return hashlib.sha256(''.join(parts).encode('ascii')).hexdigest()
 
 
@@ -935,6 +1102,8 @@ def display_features():
         features.append('fex.fullscreen.v1')
         record = config.get('presentation')
         features.extend(presentation_features(record))
+        if 'fex.folders.v1' in features:
+            features.append('fex.move-prefix.v1')
         # Live control uses the signed display and the supervisor pair, not
         # the guest script, shader IPC or any Wine-side settings consumer.
         if 'fex.metalfx.v1' in features and 'liveMetalFX' in record:
@@ -981,6 +1150,7 @@ def prepare_result(stack, args):
     if getattr(args, 'prefix', None):
         protected.append(args.prefix.resolve())
     if (any(path.is_relative_to(p) for p in protected) or
+            '/library/application support/finewine-fex-darwin/' in str(path).casefold() or
             path.name.casefold() in ('finewine.json', 'runtime.json', CONTROL, 'runner.owner', 'exit-code') or
             (getattr(args, 'file', None) and path == args.file.resolve())):
         raise Failure('refused', 'unsafe result destination')
@@ -1042,10 +1212,15 @@ def dispatch(argv, stack):
             if args.result is not None:
                 destination = prepare_result(stack, args)
         installation()
-        if command not in RUN_COMMANDS:
+        if command not in RUN_COMMANDS and command != 'prepare':
             print(json.dumps(query(command, args)))
             return 0
-        status, code = run(command, args, *prefix_state(args))
+        with managed_runtime_lock(), preparation_gate(args.prefix, preparing=command == 'prepare') as gate:
+            args.preparation_fd = gate
+            status, code = run(command, args, *prefix_state(args))
+        if command == 'prepare':
+            print(json.dumps({'prepared': status == 'exited' and code == 0}))
+            return 0
         result['status'] = status
         line = status
         if status == 'exited':

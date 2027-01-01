@@ -284,6 +284,46 @@ def diagnostics():
             sys.stderr.buffer.flush()
 
 
+def controller_options(options):
+    # Validate only the fixed controls produced by PrefixSettings.dualSenseVariables().
+    values = options.get('dualSense', {})
+    if not isinstance(values, dict):
+        fail('invalid controller settings')
+    allowed = {'BLUETOOTH': 'wired', 'XINPUT': 'rumble|pad', 'EDGE': 'dualsense',
+               'PAD_AS': 'dualshock4', 'RUMBLE_EMULATION': 'legacy'}
+    for side in ('TRIGGER_L2', 'TRIGGER_R2'):
+        allowed[side] = '(?:resist|weapon|slope|vibrate|rumble|recoil)(?:@[1-8])?'
+        if 'FINEWINE_DS_' + side in values:
+            allowed[side + '_REPLACE'] = 'on'
+    expected = {'FINEWINE_DS_' + key: pattern for key, pattern in allowed.items()}
+    if (any(key not in expected or not isinstance(v, str) or not re.fullmatch(expected[key], v)
+            for key, v in values.items()) or
+            ('FINEWINE_DS_PAD_AS' in values and values.get('FINEWINE_DS_XINPUT') == 'pad')):
+        fail('invalid controller setting')
+    return values
+
+
+def display_policy(options):
+    env = {}
+    for key, variable, default in (('restoreGamma', 'FINEWINE_RESTORE_GAMMA', True),
+                                   ('nativeDisplayMode', 'FINEWINE_NATIVE_DISPLAY_MODE', False),
+                                   ('macDockAndNotifications', 'FINEWINE_MAC_SHELL', True),
+                                   ('liveMacControls', 'FINEWINE_LIVE_CONTROLS', False)):
+        value = options.get(key, default)
+        if type(value) is not bool:
+            fail('invalid display option')
+        if key == 'nativeDisplayMode' and options.get('retinaMode') is not False:
+            continue
+        if key == 'liveMacControls' and options.get('drawMacControls') is not True:
+            continue
+        if value != default:
+            env[variable] = '1' if value else '0'
+    if controllers := controller_options(options):
+        env['FINEWINE_FEX_DUALSENSE'] = '1'
+        env.update(controllers)
+    return env
+
+
 def spawn_graphics(stack, env, scratch, cache, options, *, launch_id, input_file=None, downloads=None):
     graphics = ROOT / 'graphics'
     wsd = display_executable(ROOT)
@@ -301,6 +341,7 @@ def spawn_graphics(stack, env, scratch, cache, options, *, launch_id, input_file
     display_env = dict(env, MTL_HUD_ENABLED='1',
                        FINEWINE_METAL_HUD='1' if options['metalHUD'] else '0',
                        FINEWINE_ROUNDED_WINDOWS='1' if options['roundedWindows'] else '0')
+    display_env.update(display_policy(options))
     if launch_id is not None:
         display_env['FINEWINE_FEX_LAUNCH_ID'] = launch_id
     compatibility = options.get('compatibilityOptions', {})
@@ -506,6 +547,13 @@ def session(state, request, scratch, lock):
         helpers = []
         downloads = shared_downloads(options, home)
         if options['graphics']:
+            graphics_plan = options.get('dxmt', {})
+            if 'wineD3D' in graphics_plan or 'mesaShaderMiB' in graphics_plan:
+                variables.update(runpy.run_path(str(ROOT / 'graphics.py'))['guest_graphics_environment'](options))
+            if controller_options(options):
+                variables['FINEWINE_FEX_DUALSENSE'] = '1'
+            if options.get('liveMacControls') is True and options.get('drawMacControls') is True:
+                variables['FINEWINE_LIVE_CONTROLS'] = '1'
             helpers = spawn_graphics(stack, env, scratch, safe_directory(state / 'dxmt-cache'), options, launch_id=launch_id,
                                      input_file=request / 'input.exe' if input_file else None, downloads=downloads)
             bindings['/run/obelisk'] = scratch
@@ -517,6 +565,13 @@ def session(state, request, scratch, lock):
         env = dict(env, FEXDARWIN_LKD='1', FEXDARWIN_ROOT=str(ROOT / 'sysroot'), FEXDARWIN_ROOT_RO='1',
                    FEXDARWIN_BIND=binds, LKD_HOST_TMP=str(tmp), LKD_HOST_SHM=str(shm),
                    FEXDARWIN_SUPERVISOR_PID=str(os.getpid()))
+        if type(options.get('zeroPages', False)) is not bool:
+            fail('invalid zero-pages setting')
+        if options.get('zeroPages') is True:
+            # Not in the /tmp or /run/obelisk guest mounts. LKD unlinks its
+            # private backing file immediately; no host paths reach Wine.
+            directory = stack.enter_context(tempfile.TemporaryDirectory(prefix='.zero-', dir=state))
+            env.update(LKD_FINEWINE_ZERO_PAGES='1', LKD_FINEWINE_ZERO_DIR=directory)
         if type(options.get('ntSync', True)) is not bool:
             fail('invalid synchronization mode')
         if options.get('ntSync') is False:
