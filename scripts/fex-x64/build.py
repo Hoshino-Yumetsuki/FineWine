@@ -60,7 +60,8 @@ def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=Fal
         config['wow64'] = True
     if signed_display is not None:
         # Advertise the presentation modes only for the WSD that we sealed.
-        config['fullscreen'] = hashlib.sha256(signed_display.read_bytes()).hexdigest()
+        host = signed_display.read_bytes()
+        config['fullscreen'] = hashlib.sha256(host).hexdigest()
         config['presentation'] = {'plan': hashlib.sha256((output / 'bin/FineWineRunnerPlan').read_bytes()).hexdigest(),
                                   'metalFX': True}
         runner = runpy.run_path(str(HERE / 'runner.py'))
@@ -74,7 +75,6 @@ def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=Fal
             # Require both transport endpoints and, for custom PE calls,
             # the matching caller. Standard driver callbacks need no PE shim.
             extensions = []
-            host = signed_display.read_bytes()
             for feature, (name, client) in runner['NATIVE_MARKERS'].items():
                 parts = [('WSD', host), ('Unix', modules['x86_64-unix/wineobelisk.so'])]
                 if client is not None:
@@ -91,6 +91,16 @@ def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=Fal
             config['presentation']['settings'] = {
                 path: hashlib.sha256((output / path).read_bytes()).hexdigest() for path in sorted(paths)
             }
+            # Old builds already shipped the same filenames. Require the plan,
+            # relay and both actual consumers, then seal their individual digests.
+            display = (b'FINEWINE_COMMAND_SHORTCUTS', b'FINEWINE_KEEP_CAMERA_ROWS')
+            socket_option = b'FINEWINE_DUALSTACK_IPV4_OPTIONS'
+            options = (*display, socket_option, b'compatibilityOptions')
+            if (all(k in host for k in display) and
+                    socket_option in (wine / 'x86_64-unix/ntdll.so').read_bytes() and
+                    all(all(k in data for k in options) for data in
+                        ((output / 'bin/FineWineRunnerPlan').read_bytes(), (output / 'run-fex').read_bytes()))):
+                config['presentation']['compatibilityOptions'] = True
         if shader_activity:
             dxmt = output / 'graphics/dxmt-native.framework/Versions/A/dxmt-native'
             image = dxmt.read_bytes()

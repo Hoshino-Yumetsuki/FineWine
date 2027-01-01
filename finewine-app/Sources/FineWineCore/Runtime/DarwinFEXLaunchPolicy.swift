@@ -80,7 +80,30 @@ public struct DarwinFEXLaunchPolicy: Encodable {
     /// Known controls for suggestions, not the list of ordinary Windows variable names.
     public static let allowedNames: Set<String> = locales.union(["WINEDEBUG", "WINEDLLOVERRIDES"])
         .union(switches.compactMap { $0.variable?.name })
+    public static let compatibilityOptionNames: Set<String> = [
+        "FINEWINE_COMMAND_SHORTCUTS", "FINEWINE_KEEP_CAMERA_ROWS", "FINEWINE_DUALSTACK_IPV4_OPTIONS"
+    ]
+    private static let extendedNames = allowedNames.union(compatibilityOptionNames)
     private static let libraries: Set<String> = ["ddraw", "dinput", "gameinput", "winmm"]
+
+    /// The original API remains the baseline for runners with only launch-policy.v1.
+    public static func allowedNames(compatibilityOptions: Bool) -> Set<String> {
+        compatibilityOptions ? extendedNames : allowedNames
+    }
+
+    /// Only explicit ASCII control names count. Validate the winning value, never a shadowed
+    /// prefix default. This also handles tools, which have no program launch envelope.
+    public static func compatibilityOptions(from environment: [EnvironmentVariable]) throws -> [String: Bool] {
+        var result = [String: Bool]()
+        for entry in environment.reversed() where compatibilityOptionNames.contains(entry.name) {
+            guard EnvironmentVariable.isValidName(entry.name), result[entry.name] == nil else { continue }
+            guard entry.value == "0" || entry.value == "1" else {
+                throw FineWineError(tr("gamefiles.err_value", entry.name, "0 / 1"))
+            }
+            result[entry.name] = entry.value == "1"
+        }
+        return result
+    }
 
     private static func project(_ launch: Launch, settings: inout PrefixSettings) throws -> Projection {
         let exe = WindowsPath.lastComponent(launch.executable)
@@ -97,9 +120,11 @@ public struct DarwinFEXLaunchPolicy: Encodable {
 
         // Last explicit value wins, program over prefix over changed game defaults. Keep
         // locale and WINEDEBUG on DarwinFEXPlan's validated channels, never in guestEnvironment.
-        let (overrides, windows) = try explicitValues(settings.environment, adding: launch.environment ?? [])
+        let (overrides, windows) = try explicitValues(settings.environment, adding: launch.environment ?? [],
+                                                      compatibilityOptions: true)
         settings.environment = overrides.compactMap { name, value in
-            locales.contains(name) ? EnvironmentVariable(name: name, value: value) : nil
+            guard locales.contains(name) || compatibilityOptionNames.contains(name) else { return nil }
+            return EnvironmentVariable(name: name, value: value)
         }
         let channels = overrides["WINEDEBUG"]
         if let channels { settings.debugChannels = channels }
@@ -156,8 +181,12 @@ public struct DarwinFEXLaunchPolicy: Encodable {
     /// The editor and both launch boundaries use the same name policy. Only exact spellings
     /// of known controls may opt into their separately validated transports.
     public static func supportsEnvironmentVariable(_ name: String) -> Bool {
+        supportsEnvironmentVariable(name, compatibilityOptions: false)
+    }
+
+    public static func supportsEnvironmentVariable(_ name: String, compatibilityOptions: Bool) -> Bool {
         guard name.utf8.count <= 64, EnvironmentVariable.isValidName(name) else { return false }
-        return allowedNames.contains(name) || !reserved(name)
+        return allowedNames(compatibilityOptions: compatibilityOptions).contains(name) || !reserved(name)
     }
 
     private static func reserved(_ name: String) -> Bool {
@@ -165,16 +194,18 @@ public struct DarwinFEXLaunchPolicy: Encodable {
         return reservedNames.contains(key) || reservedPrefixes.contains(where: key.hasPrefix)
     }
 
-    private static func explicitValues(_ environment: [EnvironmentVariable], adding extra: [Variable] = []) throws
+    private static func explicitValues(_ environment: [EnvironmentVariable], adding extra: [Variable] = [],
+                                       compatibilityOptions: Bool) throws
         -> (controls: [String: String], windows: [String: String]) {
+        let names = allowedNames(compatibilityOptions: compatibilityOptions)
         var controls = [String: String](), custom = [String: Variable]()
         for entry in environment.map({ Variable(name: $0.name, value: $0.value) }) + extra {
-            if allowedNames.contains(entry.name) {
-                controls[entry.name] = entry.value
-                continue
-            }
             guard entry.name.utf8.count <= 64, EnvironmentVariable.isValidName(entry.name) else {
                 throw FineWineError("invalid Windows variable name")
+            }
+            if names.contains(entry.name) {
+                controls[entry.name] = entry.value
+                continue
             }
             if reserved(entry.name) { continue }
             custom[entry.name.uppercased()] = entry
@@ -236,7 +267,9 @@ extension DarwinFEXLaunchPolicy {
                     throw FineWineError("invalid FEX program arguments")
                 }
             }
-            let (controls, windows) = try explicitValues(environment)
+            let compatibility = hello.fexSettingsFeatures?.contains(.compatibilityOptions) == true
+            if compatibility { _ = try DarwinFEXLaunchPolicy.compatibilityOptions(from: environment) }
+            let (controls, windows) = try explicitValues(environment, compatibilityOptions: compatibility)
             var values = controls
             if let raw = values["WINEDLLOVERRIDES"] {
                 values["WINEDLLOVERRIDES"] = try orders(raw).sorted { $0.key < $1.key }

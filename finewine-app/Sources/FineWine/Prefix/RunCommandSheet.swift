@@ -114,7 +114,7 @@ struct RunCommandSheet: View {
     }
 
     private var environmentEditor: some View {
-        EnvironmentEditor(variables: $variables, refusesPrefixOnly: true, fex: runner.usesFEX)
+        EnvironmentEditor(variables: $variables, refusesPrefixOnly: true, runner: runner)
     }
 
     private func browse() async {

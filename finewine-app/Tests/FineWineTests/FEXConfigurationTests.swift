@@ -307,6 +307,29 @@ final class FEXConfigurationTests: XCTestCase {
         XCTAssertFalse(ConfigCategory.advanced.matches("FINEWINE_MAC_DROPDOWNS", runner: policy))
     }
 
+    func testCompatibilityControlsNeedTheirOwnReceiptAndExactNames() {
+        let legacy = mode([darwin, display, "fex.launch-policy.v1", "fex.input.v1", "fex.compatibility-options.v10"])
+        let current = mode([darwin, display, "fex.launch-policy.v1", "fex.compatibility-options.v1"])
+        let prefixOnly = mode([darwin, "fex.compatibility-options.v1"])
+        for name in DarwinFEXLaunchPolicy.compatibilityOptionNames {
+            XCTAssertFalse(ConfigCategory.advanced.matches(name, runner: legacy))
+            XCTAssertTrue(ConfigCategory.advanced.matches(name, runner: current))
+            XCTAssertTrue(ConfigCategory.advanced.matches(name, runner: prefixOnly))
+            XCTAssertFalse(current.supportsFEXVariable(name.lowercased()))
+            XCTAssertFalse(current.supportsFEXVariable(name + "_PATH"))
+            let variables = [EnvironmentVariable(name: name, value: "0")]
+            XCTAssertEqual(current.commandEnvironment(variables, onRunner: true), variables)
+            XCTAssertTrue(legacy.commandEnvironment(variables, onRunner: true).isEmpty)
+            XCTAssertTrue(prefixOnly.commandEnvironment(variables, onRunner: true).isEmpty)
+            var settings = PrefixSettings()
+            settings.environment = [EnvironmentVariable(name: name, value: "false")]
+            XCTAssertFalse(current.validationProblems(for: settings).isEmpty)
+            XCTAssertTrue(legacy.validationProblems(for: settings).isEmpty)
+        }
+        XCTAssertFalse(prefixOnly.supportsFEXVariable("Arbitrary"))
+        XCTAssertFalse(current.supportsFEXVariable("FINEWINE_MAC_DROPDOWNS"))
+    }
+
     func testOrdinaryVariablesReachTheWindowsChildNotGuestControls() throws {
         let mode = mode([darwin, "fex.launch-policy.v1"])
         let variables = [EnvironmentVariable(name: "MyGameFlag", value: "自定义 = value"),

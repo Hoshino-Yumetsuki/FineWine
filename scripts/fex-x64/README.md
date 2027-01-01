@@ -183,9 +183,11 @@ for a prefix will provision the framework at its next Wine setup/update.
    `runtime.json` in a new `Runtimes/fex-darwin-x64` folder under the selected
    FineWine data root. The manifest's `root` must still point to the build.
 2. Create a new prefix using **FineWine FEX x64 · Darwin**, target **Darwin / FEX x64**.
-   In **Add FEX Programs… → Programs**, the runner offers architecture, driver,
-   Cocoa display and D3D11 probes, plus **Verify D3D12 on Metal** on a `--d3d12`
-   build. This is not a scan of installed software.
+   **Add FEX Programs… → Programs** looks for valid AMD64 shortcuts on the
+   guest desktop and in the Start Menu when the prefix is idle. Pick the
+   entries to save. Diagnostic probes are listed in a separate section.
+   Only the shortcut name and verified C: executable are used; add arguments
+   explicitly if needed.
 3. **Already installed in this prefix?** In the same picker choose
    **Executable (C:)** and type or paste an absolute Windows path such as
    `C:\Program Files\Example\Example.exe`, without arguments. **Name** defaults
@@ -198,7 +200,10 @@ for a prefix will provision the framework at its next Wine setup/update.
    commands or properties, only optional `/qn` or `/quiet`. No sibling files
    are staged. External CABs or an EXE that needs a directory of sidecars
    must not be assumed to work. Use the installed path in step 3 instead.
-5. Finder respects the open-file policy. An existing owner is never replaced
+5. **Show C:** opens the real drive of an idle FEX prefix. Finder and
+   **Run File** use an installed AMD64 program in place, preserving the
+   containing folder and sibling files rather than staging just the EXE.
+   Finder respects the open-file policy. An existing owner is never replaced
    by a new prefix if it is busy or unavailable. Automatic creation prefers
    a compatible Wine runtime; **Ask** can target a verified x64 prefix.
    Choosing an icon imports a private copy; it does not bind its folder.
@@ -422,6 +427,13 @@ The **Command Prompt** tool starts Wine's bundled x64 GUI console with
 normal WSD window. Direct `launch --path` calls to cmd.exe still use the
 redirected, non-graphical path. `run-file` is only for outside installers
 or programs; it refuses files in any runner's private state tree.
+
+`fex.compatibility-options.v1` exposes three existing settings in Advanced
+and the program environment picker. Only `0` and `1` are accepted. Command
+shortcut translation and retaining camera rows apply to WSD only; the
+camera override is effective only for Space mode. Dual-stack IPv4 socket
+handling applies to the guest Unix Wine layer. No generic `FINEWINE_*`
+forwarding is enabled. Program overrides win over the prefix.
 
 ### Renderer activity and performance
 

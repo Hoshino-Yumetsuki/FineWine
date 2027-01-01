@@ -25,7 +25,12 @@ public struct FEXProfileApplication {
         let after = partition.split(reviewed.settings)
         changes = SettingsChanges.summary(from: before.used, edited: draft?.used, to: after.used)
         storedOnly = SettingsChanges.summary(from: before.other, edited: draft?.other, to: after.other)
-        problem = after.used.validationProblems().first
+        do {
+            _ = try DarwinFEXLaunchPolicy.compatibilityOptions(from: after.used.environment)
+            problem = after.used.validationProblems().first
+        } catch {
+            problem = error.localizedDescription
+        }
     }
 
     private struct Partition {
@@ -97,10 +102,18 @@ public struct FEXProfileApplication {
                 other.gameFixChanges.off.subtract(used.gameFixChanges.off)
             }
             let locale = display?.contains(.locale) == true
+            let compatibility = features.contains(.compatibilityOptions)
             other.environment = []
             for variable in source.environment {
-                let supported = launch ? DarwinFEXLaunchPolicy.supportsEnvironmentVariable(variable.name)
-                    : locale && ["LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES"].contains(variable.name)
+                let supported: Bool
+                if launch {
+                    supported = DarwinFEXLaunchPolicy.supportsEnvironmentVariable(variable.name, compatibilityOptions: compatibility)
+                } else {
+                    // Tools use prefix options even without a per-program launch policy.
+                    supported = (compatibility && DarwinFEXLaunchPolicy.compatibilityOptionNames.contains(variable.name)
+                                 && EnvironmentVariable.isValidName(variable.name))
+                        || (locale && ["LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES"].contains(variable.name))
+                }
                 if supported { used.environment.append(variable) }
                 else { other.environment.append(variable) }
             }

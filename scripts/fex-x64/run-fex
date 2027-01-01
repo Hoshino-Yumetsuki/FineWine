@@ -21,6 +21,9 @@ import time
 
 ROOT = Path(__file__).resolve().parent
 PARENT = os.getppid()
+COMMAND_SHORTCUTS = 'FINEWINE_COMMAND_SHORTCUTS'
+KEEP_CAMERA_ROWS = 'FINEWINE_KEEP_CAMERA_ROWS'
+DUALSTACK_IPV4_OPTIONS = 'FINEWINE_DUALSTACK_IPV4_OPTIONS'
 
 
 def fail(reason):
@@ -297,6 +300,12 @@ def spawn_graphics(stack, env, scratch, cache, options, *, input_file=None, down
     display_env = dict(env, MTL_HUD_ENABLED='1',
                        FINEWINE_METAL_HUD='1' if options['metalHUD'] else '0',
                        FINEWINE_ROUNDED_WINDOWS='1' if options['roundedWindows'] else '0')
+    compatibility = options.get('compatibilityOptions', {})
+    if COMMAND_SHORTCUTS in compatibility:
+        display_env[COMMAND_SHORTCUTS] = '1' if compatibility[COMMAND_SHORTCUTS] else '0'
+    # The shared camera inset helper tests getenv() for presence, so even '0' would enable it.
+    if compatibility.get(KEEP_CAMERA_ROWS):
+        display_env[KEEP_CAMERA_ROWS] = '1'
     # These are host paths derived from the locked state, not from any guest
     # path, filename, environment override or a user-supplied mount list.
     display_env['FINEWINE_FEX_DRIVE_C'] = str(cache.parent / 'home/prefix/drive_c')
@@ -431,6 +440,12 @@ def session(state, request, scratch, lock):
     env = {'HOME': str(home), 'PATH': '/usr/bin:/bin', 'TMPDIR': str(tmp)}
     with regular_file(request / 'options') as f:
         options = json.load(f)
+    # Validate the entire plan field even for sessions that never start WSD.
+    compatibility = options.get('compatibilityOptions', {})
+    if (not isinstance(compatibility, dict)
+            or compatibility.keys() - {COMMAND_SHORTCUTS, KEEP_CAMERA_ROWS, DUALSTACK_IPV4_OPTIONS}
+            or any(type(value) is not bool for value in compatibility.values())):
+        fail('invalid FineWineCore compatibility options')
     check_wine_paths(home, ROOT / 'probes', graphics=options['graphics'],
                      driver=(request / 'driver').exists(), input_file=input_file)
     prepare_fonts(home, request, ROOT / 'probes/font-aliases.reg',
@@ -448,6 +463,8 @@ def session(state, request, scratch, lock):
                  'WINEDEBUG': options['debugChannels'],
                  'WINEDLLOVERRIDES': 'winemenubuilder.exe=d;winedbg.exe=d'}
     apply_guest_settings(options, variables)
+    if DUALSTACK_IPV4_OPTIONS in compatibility:
+        variables[DUALSTACK_IPV4_OPTIONS] = '1' if compatibility[DUALSTACK_IPV4_OPTIONS] else '0'
     variables.update(prepare_locale(options.get('locale'), bindings))
     variables.update(prepare_timezone(bindings))
     with ExitStack() as stack:

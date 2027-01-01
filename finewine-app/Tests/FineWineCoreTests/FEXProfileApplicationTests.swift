@@ -148,6 +148,46 @@ final class FEXProfileApplicationTests: XCTestCase {
         XCTAssertEqual(result.profile.settings, settings)
     }
 
+    func testCompatibilityOptionsArePreviewedOnlyWithTheirOwnReceipt() throws {
+        var options = PrefixSettings()
+        options.environment = [EnvironmentVariable(name: "FINEWINE_COMMAND_SHORTCUTS", value: "0"),
+                               EnvironmentVariable(name: "FINEWINE_KEEP_CAMERA_ROWS", value: "1"),
+                               EnvironmentVariable(name: "FINEWINE_DUALSTACK_IPV4_OPTIONS", value: "0")]
+        var ordinary = PrefixSettings()
+        ordinary.environment = [EnvironmentVariable(name: "GameSetting", value: "yes")]
+        var settings = options
+        settings.environment += ordinary.environment
+        let optionChanges = SettingsChanges.summary(from: PrefixSettings(), to: options)
+        let ordinaryChanges = SettingsChanges.summary(from: PrefixSettings(), to: ordinary)
+        let old = try application(settings, display: [.fullScreenModes], features: [.launchPolicy, .input])
+        XCTAssertEqual(old.changes, ordinaryChanges)
+        XCTAssertEqual(old.storedOnly, optionChanges)
+        XCTAssertEqual(old.profile.settings, settings)
+        let prefixOnly = try application(settings, features: [.compatibilityOptions])
+        XCTAssertEqual(prefixOnly.changes, optionChanges)
+        XCTAssertEqual(prefixOnly.storedOnly, ordinaryChanges)
+        let current = try application(settings, features: [.compatibilityOptions, .launchPolicy])
+        XCTAssertEqual(current.changes, SettingsChanges.summary(from: PrefixSettings(), to: settings))
+        XCTAssertTrue(current.storedOnly.isEmpty)
+        XCTAssertNil(current.problem)
+    }
+
+    func testCompatibilityPreviewValidatesOnlyTheEffectiveNegotiatedValue() throws {
+        let name = "FINEWINE_KEEP_CAMERA_ROWS"
+        var settings = PrefixSettings()
+        settings.environment = [EnvironmentVariable(name: name, value: "private-invalid")]
+        XCTAssertNil(try application(settings, features: [.launchPolicy]).problem)
+        let problem = try XCTUnwrap(application(settings, features: [.compatibilityOptions]).problem)
+        XCTAssertFalse(problem.contains("private-invalid"))
+        settings.environment.append(EnvironmentVariable(name: name, value: "0"))
+        settings.environment.append(EnvironmentVariable(name: name.lowercased(), value: "1"))
+        let review = try application(settings, features: [.compatibilityOptions, .launchPolicy])
+        XCTAssertNil(review.problem)
+        XCTAssertEqual(review.changes.count, 1)
+        XCTAssertEqual(review.storedOnly.count, 1)
+        XCTAssertEqual(review.profile.settings, settings)
+    }
+
     func testReviewedSettingsReachTheLaunchPolicyWithoutForwardingHostKeys() throws {
         var settings = PrefixSettings()
         settings.environment = [EnvironmentVariable(name: "EXAMPLE_SETTING", value: "blue"),

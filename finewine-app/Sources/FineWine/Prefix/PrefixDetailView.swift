@@ -539,7 +539,7 @@ private struct ProgramEditor: View {
             if !isFEXPackage && runner.showsProgramEnvironment(runnerKey: program.runnerKey) {
                 Card(title: l10n.tr("editor.environment_card"), symbol: "terminal",
                      footnote: l10n.tr("editor.environment_footnote")) {
-                    EnvironmentEditor(variables: $program.environment, refusesPrefixOnly: true, fex: runner.usesFEX)
+                    EnvironmentEditor(variables: $program.environment, refusesPrefixOnly: true, runner: runner)
                 }
             }
             HStack {
@@ -600,7 +600,8 @@ struct EnvironmentEditor: View {
     /// For one program's variables: names that are only set for the whole prefix
     /// (`EnvironmentVariable.isPrefixOnly`) are refused, with the reason under the list.
     var refusesPrefixOnly = false
-    var fex = false
+    var runner: RunnerSettings = .standard
+    private var fex: Bool { runner.usesFEX }
     @State private var newName = ""
 
     private func isRefused(_ name: String) -> Bool {
@@ -639,7 +640,7 @@ struct EnvironmentEditor: View {
     }
 
     private func addFEXVariable(_ name: String) {
-        guard DarwinFEXLaunchPolicy.supportsEnvironmentVariable(name) else { return }
+        guard runner.supportsFEXVariable(name) else { return }
         let value = switch name {
         case "OPENSSL_ia32cap": "~0x20000000"
         case "WINEDEBUG": "-all"
@@ -650,7 +651,7 @@ struct EnvironmentEditor: View {
 
     /// Known controls are suggestions. Ordinary Windows variables use the same name check as the runner.
     private var fexVariableControls: some View {
-        let allowed = DarwinFEXLaunchPolicy.supportsEnvironmentVariable(newName)
+        let allowed = runner.supportsFEXVariable(newName)
         let duplicate = variables.contains { $0.name.caseInsensitiveCompare(newName) == .orderedSame }
         return HStack {
             TextField(l10n.tr("config.env_name_placeholder"), text: $newName)
@@ -668,10 +669,15 @@ struct EnvironmentEditor: View {
     }
 
     private var fexVariablesMenu: some View {
-        let available = DarwinFEXLaunchPolicy.allowedNames.subtracting(variables.map(\.name)).sorted()
+        let available = runner.environmentSuggestions.filter { name in
+            !variables.contains { $0.name.caseInsensitiveCompare(name) == .orderedSame }
+        }.sorted()
         return Menu {
             ForEach(available, id: \.self) { name in
-                Button(name) { addFEXVariable(name) }
+                Button { addFEXVariable(name) } label: {
+                    Text(name)
+                    if let known = KnownVariable.named(name) { Text(l10n.tr(known.descriptionKey)) }
+                }
             }
         } label: {
             Label(l10n.tr("editor.known_variables"), systemImage: "list.bullet.rectangle")
@@ -693,7 +699,14 @@ struct EnvironmentEditor: View {
                     .foregroundStyle(isRefused(variable.name) ? Color.red : Color.primary)
             }
             Text("=").foregroundStyle(.secondary)
-            if fex && variable.name == "WINE_CPU_TOPOLOGY" {
+            if runner.showsCompatibilityOptions && DarwinFEXLaunchPolicy.compatibilityOptionNames.contains(variable.name) {
+                Picker(variable.name, selection: binding.value) {
+                    if !["0", "1"].contains(variable.value) { Text(variable.value).tag(variable.value) }
+                    Text("0").tag("0")
+                    Text("1").tag("1")
+                }
+                .labelsHidden().fixedSize()
+            } else if fex && variable.name == "WINE_CPU_TOPOLOGY" {
                 Picker(l10n.tr("gamefix.title_processors"), selection: binding.value) {
                     ForEach(GameFixKind.processorLimits, id: \.self) { count in
                         Text("\(count)").tag(String(count))
@@ -725,7 +738,7 @@ struct EnvironmentEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach($variables) { $variable in
-                if !fex || DarwinFEXLaunchPolicy.supportsEnvironmentVariable(variable.name) {
+                if !fex || runner.supportsFEXVariable(variable.name) {
                     row($variable)
                 }
             }

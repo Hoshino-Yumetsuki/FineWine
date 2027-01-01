@@ -39,6 +39,18 @@ enum RunnerSettings: Equatable, Sendable {
     var showsWineSettings: Bool { self == .standard }
     var showsRegistry: Bool { showsWineSettings || settingsFeatures.contains(.registry) }
     var showsLaunchPolicy: Bool { showsWineSettings || settingsFeatures.contains(.launchPolicy) }
+    var showsCompatibilityOptions: Bool { settingsFeatures.contains(.compatibilityOptions) }
+    var environmentSuggestions: Set<String> {
+        if showsLaunchPolicy { return DarwinFEXLaunchPolicy.allowedNames(compatibilityOptions: showsCompatibilityOptions) }
+        return showsCompatibilityOptions ? DarwinFEXLaunchPolicy.compatibilityOptionNames : []
+    }
+
+    func supportsFEXVariable(_ name: String) -> Bool {
+        guard usesFEX else { return false }
+        if !showsLaunchPolicy { return environmentSuggestions.contains(name) && EnvironmentVariable.isValidName(name) }
+        return DarwinFEXLaunchPolicy.supportsEnvironmentVariable(name, compatibilityOptions: showsCompatibilityOptions)
+    }
+
     var showsFolders: Bool { showsWineSettings || settingsFeatures.contains(.folders) }
     var showsInput: Bool { showsWineSettings || settingsFeatures.contains(.input) }
     var showsAudioPeriod: Bool { showsWineSettings || settingsFeatures.contains(.audioPeriod) }
@@ -75,7 +87,7 @@ enum RunnerSettings: Equatable, Sendable {
     func commandEnvironment(_ variables: [EnvironmentVariable], onRunner: Bool) -> [EnvironmentVariable] {
         guard onRunner else { return variables }
         guard usesFEX && showsLaunchPolicy else { return [] }
-        return variables.filter { DarwinFEXLaunchPolicy.supportsEnvironmentVariable($0.name) }
+        return variables.filter { supportsFEXVariable($0.name) }
     }
 
     /// Local Wine also logs shell targets. FEX only carries the invocation policy for
@@ -107,7 +119,12 @@ enum RunnerSettings: Equatable, Sendable {
         if showsPipelineArchive && !settings.useGlobalPipelineArchiveLimit {
             visible.pipelineArchiveLimit = settings.pipelineArchiveLimit
         }
-        return visible.validationProblems()
+        var problems = visible.validationProblems()
+        if showsCompatibilityOptions {
+            do { _ = try DarwinFEXLaunchPolicy.compatibilityOptions(from: settings.environment) }
+            catch { problems.append(error.localizedDescription) }
+        }
+        return problems
     }
 
     /// FEX starts private. Never infer permission to share Downloads from the ARM folder list.

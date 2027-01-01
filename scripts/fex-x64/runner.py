@@ -743,6 +743,7 @@ NATIVE_MARKERS = {
 RENDERER = 'graphics/dxmt-native.framework/Versions/A/dxmt-native'
 SETTINGS_COMMON = ('runner.py', 'run-fex', 'probes/wine-session.sh')
 SETTINGS_CONSUMERS = {
+    'fex.compatibility-options.v1': (WINE_LIB + 'x86_64-unix/ntdll.so',),
     'fex.registry.v1': (WINE_LIB + 'x86_64-windows/regedit.exe', WINE_LIB + 'x86_64-windows/explorer.exe',
                         WINE_LIB + 'x86_64-windows/ntdll.dll'),
     'fex.appearance.v1': (WINE_LIB + 'x86_64-windows/regedit.exe',),
@@ -813,6 +814,8 @@ def presentation_features(record):
     if not isinstance(record, dict) or not component_matches('bin/FineWineRunnerPlan', record.get('plan')):
         return []
     features = settings_features(record.get('settings'))
+    if record.get('compatibilityOptions') is not True and 'fex.compatibility-options.v1' in features:
+        features.remove('fex.compatibility-options.v1')
     if record.get('metalFX') is True:
         features.append('fex.metalfx.v1')
     if component_matches(RENDERER, record.get('shaderIPC')):

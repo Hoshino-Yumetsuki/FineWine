@@ -366,6 +366,38 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         modules[-1][0].write_bytes(b'changed')
         self.assertNotIn(feature, self.query('hello')['features'])
 
+    def test_compatibility_options_require_consumer_and_relay_markers(self):
+        runner = runpy.run_path(str(self.runner))
+        build = runpy.run_path(str(RUNNER.with_name('build.py')))
+        feature = 'fex.compatibility-options.v1'
+        host = self.root / 'bin/wsd'
+        app = self.root / 'FineWine FEX Display.app/Contents/MacOS/wsd'
+        app.parent.mkdir(parents=True)
+        for groups in (runner['NATIVE_UI'].values(), runner['SETTINGS_CONSUMERS'].values(),
+                       (runner['INSTALLER_CONSUMERS'], runner['SETTINGS_COMMON'])):
+            for group in groups:
+                for name in group:
+                    path = self.root / (runner['WINE_LIB'] if name.startswith('x86_64-') else '') / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if not path.exists() or not path.stat().st_size:
+                        path.write_bytes(name.encode())
+                        path.chmod(0o700)
+        display = b'FINEWINE_COMMAND_SHORTCUTS FINEWINE_KEEP_CAMERA_ROWS'
+        socket = b'FINEWINE_DUALSTACK_IPV4_OPTIONS'
+        plan = display + b' ' + socket + b' compatibilityOptions'
+        inputs = {host: display, self.root / 'bin/FineWineRunnerPlan': plan, self.root / 'run-fex': plan,
+                  self.root / runner['WINE_LIB'] / 'x86_64-unix/ntdll.so': socket}
+        for missing in (*inputs, None):
+            for path, markers in inputs.items():
+                path.write_bytes(b'old' if path == missing else markers)
+            shutil.copy(host, app)
+            build['graphics_manifest'](self.root, False, signed_display=host, settings=True)
+            self.assertEqual(feature in self.query('hello')['features'], missing is None)
+        for path, markers in inputs.items():
+            path.write_bytes(b'changed')
+            self.assertNotIn(feature, self.query('hello')['features'])
+            path.write_bytes(markers)
+
     def test_local_dxmt_recording_requires_opt_in_archive_and_verified_writer(self):
         runner = runpy.run_path(str(self.runner))
         manifest = runpy.run_path(str(RUNNER.with_name('build.py')))['graphics_manifest']

@@ -2,6 +2,39 @@ import XCTest
 @testable import FineWineCore
 
 final class DarwinFEXPlanTests: XCTestCase {
+    func testCompatibilityReceiptNeedsExactDarwinIdentityAndFeature() {
+        let feature = "fex.compatibility-options.v1"
+        var hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                features: ["fex.darwin.v1", "fex.launch-policy.v1", feature + "0"])
+        XCTAssertEqual(hello.fexSettingsFeatures, [.launchPolicy])
+        hello.features = ["fex.darwin.v1", feature]
+        XCTAssertEqual(hello.fexSettingsFeatures, [.compatibilityOptions])
+        hello.runner = "other"
+        XCTAssertNil(hello.fexSettingsFeatures)
+        hello.runner = RuntimeStore.fexRunnerID
+        hello.features = [feature]
+        XCTAssertNil(hello.fexSettingsFeatures)
+    }
+
+    func testCompatibilityOptionsAreAlwaysEncodedAndOnlyExplicitExactControlsCount() throws {
+        var settings = PrefixSettings()
+        let empty = try DarwinFEXPlan(settings: settings, displayScale: 1)
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(empty)) as? [String: Any])
+        XCTAssertEqual(wire["compatibilityOptions"] as? [String: Bool], [:])
+        let shortcuts = "FINEWINE_COMMAND_SHORTCUTS", camera = "FINEWINE_KEEP_CAMERA_ROWS"
+        settings.environment = [EnvironmentVariable(name: shortcuts, value: "1"),
+                                EnvironmentVariable(name: shortcuts, value: "0"),
+                                EnvironmentVariable(name: camera, value: "1"),
+                                EnvironmentVariable(name: camera.lowercased(), value: "0"),
+                                EnvironmentVariable(name: "FINEWINE_MAC_MENUS", value: "0"),
+                                EnvironmentVariable(name: "FINEWINE_DUALSTACK_IPV4_OPTIONS_EXTRA", value: "1")]
+        let plan = try DarwinFEXPlan(settings: settings, displayScale: 1)
+        XCTAssertEqual(plan.compatibilityOptions, [shortcuts: false, camera: true])
+        XCTAssertEqual(plan.locale, empty.locale)
+        XCTAssertEqual(plan.fex, empty.fex)
+        XCTAssertEqual(plan.wineRegistry, empty.wineRegistry)
+    }
+
     func testInitialPaletteSharesOnlyWineColorsAndThemeWithNativeWine() throws {
         let settings = PrefixSettings()
         let dpi = settings.dpiEdit(displayScale: 2)

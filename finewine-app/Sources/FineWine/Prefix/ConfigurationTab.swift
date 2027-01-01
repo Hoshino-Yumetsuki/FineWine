@@ -122,10 +122,10 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
                 visible += ["config.dll_overrides_card", "config.dll_overrides_footnote", "config.add_override",
                             "config.remove_override", "config.order_label"]
             }
-            if runner.showsLaunchPolicy {
+            if runner.showsLaunchPolicy || runner.showsCompatibilityOptions {
                 visible += ["config.env_card", "editor.add_variable", "editor.remove_variable", "editor.known_variables",
                             "config.env_name_placeholder", "config.env_value_placeholder"]
-                visible += DarwinFEXLaunchPolicy.allowedNames.compactMap { KnownVariable.named($0)?.descriptionKey }
+                visible += runner.environmentSuggestions.compactMap { KnownVariable.named($0)?.descriptionKey }
             }
             return visible
         case .diagnostics:
@@ -150,8 +150,9 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
         if needle.isEmpty || title.localizedCaseInsensitiveContains(needle) { return true }
         if self == .performance && runner.usesFEX && runner.showsSyncMode,
            SyncMode.allCases.contains(where: { runner.syncModeName($0).localizedCaseInsensitiveContains(needle) }) { return true }
+        if self == .advanced, runner.usesFEX,
+           runner.environmentSuggestions.contains(where: { $0.localizedCaseInsensitiveContains(needle) }) { return true }
         if runner.usesFEX && runner.showsLaunchPolicy {
-            if self == .advanced && DarwinFEXLaunchPolicy.allowedNames.contains(where: { $0.localizedCaseInsensitiveContains(needle) }) { return true }
             if self == .graphics && FEXLaunchControls.fixes.contains(where: {
                 FEXLaunchControls.title($0).localizedCaseInsensitiveContains(needle)
             }) { return true }
@@ -1091,10 +1092,10 @@ struct ConfigurationTab: View {
             }
         }
 
-        if runner.showsLaunchPolicy {
+        if runner.showsLaunchPolicy || runner.showsCompatibilityOptions {
             Card(title: l10n.tr("config.env_card"), symbol: "terminal",
                  footnote: runner.showsWineSettings ? l10n.tr("config.env_footnote") : nil) {
-                EnvironmentEditor(variables: $draft.environment, fex: fex)
+                EnvironmentEditor(variables: $draft.environment, runner: runner)
             }
         }
 

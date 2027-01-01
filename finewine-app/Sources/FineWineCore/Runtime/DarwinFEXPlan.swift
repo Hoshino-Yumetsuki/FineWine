@@ -28,6 +28,7 @@ extension RunnerHello {
         case registry = "fex.registry.v1"
         case appearance = "fex.appearance.v1"
         case launchPolicy = "fex.launch-policy.v1"
+        case compatibilityOptions = "fex.compatibility-options.v1"
         case folders = "fex.folders.v1"
         case input = "fex.input.v1"
         case audioPeriod = "fex.audio-period.v1"
@@ -75,6 +76,8 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
     public let gameMode: Bool
     public let unreal: DarwinFEXUnreal
     public let debugChannels: String
+    /// Absent keys keep the consumer's defaults. These are not Windows child variables.
+    public let compatibilityOptions: [String: Bool]
     public let fex: [String]
     public let locale: [String: String]
 
@@ -108,6 +111,7 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
         ntSync = settings.syncMode != .standard
         gameMode = settings.gameMode
         unreal = DarwinFEXUnreal(settings: settings)
+        compatibilityOptions = try DarwinFEXLaunchPolicy.compatibilityOptions(from: settings.environment)
         debugChannels = settings.defaultWineDebugChannels
         guard debugChannels.utf8.count <= 1024,
               debugChannels.range(of: #"\A(?:(?:trace|warn|err|fixme)?[+-][a-zA-Z0-9_]+)(?:,(?:trace|warn|err|fixme)?[+-][a-zA-Z0-9_]+)*\z"#,

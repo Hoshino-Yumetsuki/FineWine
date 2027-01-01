@@ -38,6 +38,74 @@ final class DarwinFEXLaunchPolicyTests: XCTestCase {
         XCTAssertThrowsError(try wire(["settings": [:], "launch": ["executable": "game.exe"]]))
     }
 
+    func testCompatibilityOptionsMergeForEXEsCommandsAndPrefixOnlyTools() throws {
+        let keys = "FINEWINE_COMMAND_SHORTCUTS", camera = "FINEWINE_KEEP_CAMERA_ROWS"
+        let dual = "FINEWINE_DUALSTACK_IPV4_OPTIONS"
+        var settings = PrefixSettings()
+        settings.environment = [EnvironmentVariable(name: keys, value: "0"),
+                                EnvironmentVariable(name: camera, value: "1"),
+                                EnvironmentVariable(name: dual, value: "0"),
+                                EnvironmentVariable(name: "WINE_HEAP_ZERO_MEMORY", value: "1"),
+                                EnvironmentVariable(name: "MySetting", value: "prefix")]
+        let saved = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any])
+        for tool in [try wire(saved), try wire(["settings": saved, "existingPrefix": true])] {
+            XCTAssertEqual(tool["compatibilityOptions"] as? [String: Bool], [keys: false, camera: true, dual: false])
+            XCTAssertNil(tool["guestEnvironment"])
+            XCTAssertNil(tool["windowsEnvironment"])
+        }
+        for command in [true, false] {
+            let plan = try launch(settings, command: command, variables: [
+                (keys, "0"), (keys, "1"), (camera, "0"), (dual.lowercased(), "1"), ("MySetting", "app"),
+                ("FINEWINE_MAC_MENUS", "0"), ("FINEWINE_KEEP_CAMERA_ROWS_EXTRA", "1")])
+            XCTAssertEqual(plan["compatibilityOptions"] as? [String: Bool], [keys: true, camera: false, dual: false])
+            XCTAssertEqual(plan["guestEnvironment"] as? [String: String], ["WINE_HEAP_ZERO_MEMORY": "1"])
+            XCTAssertEqual(plan["windowsEnvironment"] as? [String: String], ["MySetting": "app"])
+            XCTAssertEqual(plan["dllOverrides"] as? [String: String], [:])
+            XCTAssertNil(plan["environment"])
+        }
+        XCTAssertEqual(try launch(settings)["compatibilityOptions"] as? [String: Bool],
+                       [keys: false, camera: true, dual: false])
+    }
+
+    func testCompatibilityOptionsRequireCanonicalStringBitsAfterMerging() throws {
+        for name in DarwinFEXLaunchPolicy.compatibilityOptionNames {
+            var settings = PrefixSettings()
+            settings.environment = [EnvironmentVariable(name: name, value: "private-invalid")]
+            XCTAssertThrowsError(try DarwinFEXPlan(settings: settings, displayScale: 1))
+            let overridden = try launch(settings, variables: [(name, "1")])
+            XCTAssertEqual(overridden["compatibilityOptions"] as? [String: Bool], [name: true])
+            for bad in ["", "true", "false", "01", "-1", "2", " 1", "0\n", "１", "private-invalid"] {
+                XCTAssertThrowsError(try launch(variables: [(name, "1"), (name, bad)])) {
+                    XCTAssertFalse($0.localizedDescription.contains("private-invalid"))
+                }
+            }
+            for bad in [0, 1, true, false, NSNull()] as [Any] {
+                let row: [String: Any] = ["name": name, "value": bad]
+                let request: [String: Any] = ["executable": "app.exe", "isCommand": false, "environment": [row]]
+                XCTAssertThrowsError(try wire(["settings": [:], "launch": request]))
+            }
+        }
+    }
+
+    func testCompatibilitySuggestionsDoNotChangeTheLegacyAPIOrOrdinaryVariableRules() {
+        let expected: Set<String> = ["FINEWINE_COMMAND_SHORTCUTS", "FINEWINE_KEEP_CAMERA_ROWS", "FINEWINE_DUALSTACK_IPV4_OPTIONS"]
+        let base = DarwinFEXLaunchPolicy.allowedNames(compatibilityOptions: false)
+        XCTAssertEqual(base, DarwinFEXLaunchPolicy.allowedNames)
+        XCTAssertEqual(DarwinFEXLaunchPolicy.compatibilityOptionNames, expected)
+        XCTAssertTrue(base.isDisjoint(with: expected))
+        XCTAssertEqual(DarwinFEXLaunchPolicy.allowedNames(compatibilityOptions: true), base.union(expected))
+        for name in expected {
+            XCTAssertFalse(DarwinFEXLaunchPolicy.supportsEnvironmentVariable(name))
+            XCTAssertFalse(DarwinFEXLaunchPolicy.supportsEnvironmentVariable(name, compatibilityOptions: false))
+            XCTAssertTrue(DarwinFEXLaunchPolicy.supportsEnvironmentVariable(name, compatibilityOptions: true))
+            XCTAssertFalse(DarwinFEXLaunchPolicy.supportsEnvironmentVariable(name.lowercased(), compatibilityOptions: true))
+        }
+        for enabled in [false, true] {
+            XCTAssertTrue(DarwinFEXLaunchPolicy.supportsEnvironmentVariable("MySetting", compatibilityOptions: enabled))
+            XCTAssertFalse(DarwinFEXLaunchPolicy.supportsEnvironmentVariable("FINEWINE_MAC_MENUS", compatibilityOptions: enabled))
+        }
+    }
+
     func testExecutableFixesUseOriginalBasenameNotTheCommandOrStagingPath() throws {
         var settings = PrefixSettings()
         for exe in [#"C:\Games\EndField.EXE"#, "/tmp/game/ENDFIELD.exe", "endfield.exe"] {
@@ -201,6 +269,35 @@ extension DarwinFEXLaunchPolicyTests {
     private func runtime(_ fake: FakeRunner, id: String = RuntimeStore.fexRunnerID) throws -> WineRuntime {
         let manifest = try JSONDecoder().decode(RuntimeManifest.self, from: Data(fake.manifestJSON(id: id).utf8))
         return WineRuntime(manifest: manifest, root: fake.root, kind: .external)
+    }
+
+    func testPrivateInvocationOnlySendsNegotiatedCompatibilityOptions() throws {
+        let sandbox = Sandbox()
+        let name = "FINEWINE_COMMAND_SHORTCUTS"
+        let rows = [EnvironmentVariable(name: name, value: "0"), EnvironmentVariable(name: name, value: "1"),
+                    EnvironmentVariable(name: "Custom", value: "ok")]
+        for enabled in [false, true] {
+            var features = ["fex.darwin.v1", "fex.launch-policy.v1"]
+            if enabled { features.append("fex.compatibility-options.v1") }
+            let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: features)
+            let fake = FakeRunner(in: sandbox, hello: String(decoding: try JSONEncoder().encode(hello), as: UTF8.self))
+            let backend = try runtime(fake)
+            let invocation = try XCTUnwrap(DarwinFEXLaunchPolicy.Invocation(runtime: backend, isCommand: false,
+                                                                           arguments: [], environment: rows))
+            let data = try JSONEncoder().encode(invocation)
+            let request = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            var expected = [["name": "Custom", "value": "ok"]]
+            if enabled { expected.append(["name": name, "value": "1"]) }
+            XCTAssertEqual(request["environment"] as? [[String: String]], expected)
+            let invalid = rows + [EnvironmentVariable(name: name, value: "2")]
+            if enabled {
+                XCTAssertThrowsError(try DarwinFEXLaunchPolicy.Invocation(runtime: backend, isCommand: true,
+                                                                          arguments: [], environment: invalid))
+            } else {
+                XCTAssertNoThrow(try DarwinFEXLaunchPolicy.Invocation(runtime: backend, isCommand: true,
+                                                                      arguments: [], environment: invalid))
+            }
+        }
     }
 
     func testOnlyNegotiatedFEXReceivesPrivateProgramAndRunFileRequests() throws {

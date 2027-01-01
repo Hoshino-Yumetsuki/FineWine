@@ -23,6 +23,8 @@ def exercise(smoke, home):
     expected = {'fex.registry.v1', 'fex.launch-policy.v1', 'fex.folders.v1', 'fex.input.v1', 'fex.audio-period.v1'}
     if expected - features:
         raise ValueError('missing settings contracts: ' + str(sorted(expected - features)))
+    if 'fex.compatibility-options.v1' in features:
+        dualstack(smoke, home)
     smoke.env['FW_PARENT_ONLY'] = 'must not reach the guest'
     downloads = home / 'Downloads'
     downloads.mkdir(mode=0o700)
@@ -89,6 +91,33 @@ def exercise(smoke, home):
             if tag == 'palette-repeat':
                 smoke.require(tag, stamp == previous, 'palette removal repeated')
             previous = stamp
+
+
+def dualstack(smoke, home):
+    """No remote traffic. Ask the shared Wine socket implementation for TTL and multicast options."""
+    exe = home / 'dualstack.exe'
+    subprocess.run(['x86_64-w64-mingw32-gcc', '-O2', '-Wall', HERE / 'dualstack-sockopt.c', '-o', exe,
+                    '-lws2_32'], env=smoke.env, check=True)
+    meta = smoke.prefixes['A'] / 'finewine.json'
+    data = json.loads(meta.read_bytes())
+    name = 'FINEWINE_DUALSTACK_IPV4_OPTIONS'
+    for tag, prefix, program in [('socket-default', None, None), ('socket-disabled', False, None),
+                                 ('socket-program', False, True), ('socket-program-off', True, False),
+                                 ('socket-rollback', None, None)]:
+        rows = [] if prefix is None else [dict(id=str(uuid.uuid4()), name=name, value=str(int(prefix)))]
+        data['settings'] = dict(environment=rows)
+        meta.write_text(json.dumps(data))
+        disabled = (program if program is not None else prefix) is False
+        record = dict(isCommand=False, arguments=['off'] if disabled else [],
+                      environment=[] if program is None else [dict(name=name, value=str(int(program)))])
+        policy = home / 'tmp' / f'finewine-fex-launch-{uuid.uuid4()}.json'
+        policy.write_text(json.dumps(record))
+        policy.chmod(0o600)
+        smoke.start(tag, 'run-file', 'A', '--file', exe, '--launch-policy', policy)
+        out = smoke.finish(tag)
+        expected = b'dualstack-sockopt: ok (switched off)' if disabled else b'dualstack-sockopt: ok'
+        smoke.require(tag, expected in out.splitlines(), 'wrong dual-stack socket option handling')
+        print(expected.decode(), flush=True)
 
 
 def main():

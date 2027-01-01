@@ -112,16 +112,25 @@ static int check(TestClient *client, BOOL keyed)
     if (!keyed) {
         NSScreen *screen = w.window.screen;
         NSRect original = w.window.frame;
-        for (FWMacFullScreenMode mode = FWMacFullScreenExclusive; mode <= FWMacFullScreenSpace; ++mode) {
+        /* Verify both drawing policies and rollback in the same process. Only
+         * Space mode reserves the camera rows; exclusive always covers them. */
+        const FWMacFullScreenMode modes[] = {FWMacFullScreenExclusive, FWMacFullScreenBorderless,
+            FWMacFullScreenSpace, FWMacFullScreenExclusive, FWMacFullScreenBorderless,
+            FWMacFullScreenSpace, FWMacFullScreenSpace};
+        for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
+            FWMacFullScreenMode mode = modes[i];
+            BOOL keep = i >= 3 && i < 6;
+            if (keep) setenv("FINEWINE_KEEP_CAMERA_ROWS", "1", 1);
+            else unsetenv("FINEWINE_KEEP_CAMERA_ROWS");
             g_fullscreen_mode = mode;
             g_display = display_info();
             [w setFullscreenMode:YES];
             pump(0.1);
             NSSize want = screen.frame.size;
-            if (mode == FWMacFullScreenSpace && screen.safeAreaInsets.top > 0)
+            if (!keep && mode == FWMacFullScreenSpace && screen.safeAreaInsets.top > 0)
                 want.height -= ceil(screen.safeAreaInsets.top + 1);
             WsdScale scale = [w clientScale];
-            printf("fullscreen mode=%ld client=%.0fx%.0f display=%ux%u\n", (long)mode,
+            printf("fullscreen mode=%ld keep=%d client=%.0fx%.0f display=%ux%u\n", (long)mode, keep,
                    w.view.bounds.size.width, w.view.bounds.size.height,
                    g_display.display_width_px, g_display.display_height_px);
             if (!NSEqualRects(w.window.frame, screen.frame) || !NSEqualSizes(w.view.bounds.size, want) ||
