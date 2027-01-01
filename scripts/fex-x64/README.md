@@ -531,6 +531,33 @@ camera override is effective only for Space mode. Dual-stack IPv4 socket
 handling applies to the guest Unix Wine layer. No generic `FINEWINE_*`
 forwarding is enabled. Program overrides win over the prefix.
 
+`fex.file-memory-options.v1` adds two Wine settings to the existing
+Advanced, program and command editors. Both use the shared `0058` policy;
+the AMD64 Wine guest reads them in Unix ntdll, not the native display host.
+The runner verifies the plan, launch scripts, Unix ntdll and PE kernelbase
+before advertising this capability. An older runtime keeps saved settings
+without treating them as custom Windows environment variables.
+
+- `WINE_DISABLE_SFN=1` stops Wine from generating and resolving synthetic
+  8.3 aliases. Real 8.3 filenames and the original long names still work.
+- `WINE_RAM_REPORTING_BIAS` subtracts an integer number of MiB from the
+  reported physical memory. Valid values are `0`–`1048576` in decimal,
+  without padding or a sign. This does not allocate or limit RAM. Wine
+  reports at least one physical page; the load calculation uses page counts
+  before rounding the percentage.
+
+An explicit `0` or an empty value resets a prefix setting for one program.
+To test both settings with AMD64 parent and child processes in a disposable
+prefix, run `python3 -IB tests/runtime/fex-x64-file-memory.py ROOT --work NEW_DIRECTORY`.
+The test compares Win32 and NT results and reuses the same file across launches.
+
+For installed programs, **Browse** and **Show in Finder** use the verified
+C: of the stopped guest, not a `drive_c` beside its metadata. A command may
+also select a local EXE or supported MSI. Saving rechecks the original entry
+and destination; selecting a file does not grant access to its parent folder.
+An accessible complete snapshot of a prefix on a disconnected disk can be
+restored as a new prefix from Settings. It cannot overwrite the offline original.
+
 ### Renderer activity and performance
 
 `fex.shader-overlay.v1` requires matching WSD, launcher plan and instrumented

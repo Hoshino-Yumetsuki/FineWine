@@ -386,6 +386,38 @@ class Inventory(unittest.TestCase):
             self.assertTrue(re.search(rf"(?:options|config)(?:\[|\.(?:get|pop)\()'{field}'",
                                       self.code['runner.py'] + self.code['run-fex']), field)
 
+    def test_file_memory_options_have_both_guest_consumers(self):
+        if not self.integrated:
+            return
+        for name in ('WINE_DISABLE_SFN', 'WINE_RAM_REPORTING_BIAS'):
+            row = self.inventory['known'][name]
+            self.assertEqual(row[0], 'supported')
+            self.assertIn('plan.fileMemoryOptions', row[2])
+            self.assertIn('hello.fileMemoryOptions', row[2])
+        self.witnesses({
+            'RunnerViews': ['settingsFeatures.contains(.fileMemoryOptions)', 'fileMemoryProblem(in:'],
+            'FEXProfileApplication': ['features.contains(.fileMemoryOptions)', 'fileMemoryOptions(from:'],
+            'DarwinFEXPlan': ['fileMemoryOptions = try DarwinFEXLaunchPolicy.fileMemoryOptions('],
+            'runner.py': ["'fex.file-memory-options.v1': (WINE_LIB + 'x86_64-unix/ntdll.so', "
+                          "WINE_LIB + 'x86_64-windows/kernelbase.dll')", 'settings_digest(record, feature)'],
+            'build.py': ["['presentation']['fileMemoryOptions']", 'FineWine.MemoryLoad.Pages.v1'],
+            'run-fex': ["options.get('fileMemoryOptions'", 'FILE_MEMORY_LIMITS', 'variables[key] = str(value)'],
+            'heap-series.py': ['!disable_sfn && is_legal_8dot3_name', 'finewine_ram_bias(', 'ram_reporting_bias /'],
+        })
+
+    def test_edit_and_offline_recovery_recheck_the_current_destination(self):
+        if not self.integrated:
+            return
+        self.witnesses({
+            'AppModel': ['currentProgramTarget(', 'DarwinFEXDrive.executableURL(', 'try target.validated('],
+            'ProgramEditTarget': ['OpenedFilePresenter.sameTarget(', 'FEXCommandTarget.acceptsCommandLine(',
+                                  'DarwinFEXLaunchPolicy.validateProgramEnvironment('],
+            'PrefixDetailView': ['model.showExecutable(target)', 'OpenedFilePresenter.browseCommand('],
+            'RunCommandSheet': ['OpenedFilePresenter.browseCommand(', 'DarwinFEXLaunchPolicy.validateProgramEnvironment('],
+            'AppModel+Copies': ['SnapshotRecoverySections(', 'disconnected: disconnectedPrefixes', 'snapshot.copyKey'],
+            'SnapshotViews': ['model.snapshotRecovery', 'recovery.offline', 'offlineDriveName != nil'],
+        })
+
     def test_current_boundaries_not_runtime_outcomes(self):
         if not self.candidate:
             self.assertNotIn('FEXDiscordIdentity', self.code['AppModel'])
@@ -639,7 +671,7 @@ class Inventory(unittest.TestCase):
         self.witnesses({
             'PrefixDetailView': ['DarwinFEXProgramIcon.importIcon(', 'program.iconPath = token', 'program.iconPath = nil',
                                  'program.runnerKey == nil', '!program.isCommand', 'FEXProgramDraft.supports(',
-                                 'model.update(program, in: prefix)', 'PrefixService.iconData(for: program, in: prefix)'],
+                                 'model.update(program, arguments: arguments, target: target, hello: hello)', 'PrefixService.iconData(for: program, in: prefix)'],
             'AppModel': ['updated.metadata.programs[index] = program', 'try service.prefixes.save(updated)'],
             'PrefixService': ['Self.iconData(for: program, in: prefix)'],
             'DarwinFEXProgramIcon': ['return token + name', 'Self.isToken(path)', 'state.read("runner.owner"',
