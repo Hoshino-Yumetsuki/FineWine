@@ -1,0 +1,45 @@
+vtest: avoid SIGPIPE when a Darwin out-fence loses its reader
+
+A swapchain can close a fence before retirement. Keep that local to the
+retired submission instead of killing the server and unrelated clients.
+Arm only the writer, before publishing either endpoint. If setup fails,
+close both descriptors before returning the error for context teardown.
+
+Generated-by: LLM
+
+diff --git a/virglrenderer/vtest/vtest_renderer.c b/virglrenderer/vtest/vtest_renderer.c
+--- a/virglrenderer/vtest/vtest_renderer.c
++++ b/virglrenderer/vtest/vtest_renderer.c
+@@ -2421,14 +2421,25 @@
+             /* No eventfd/sync_file on Darwin: hand out a pipe read end that becomes
+              * readable when the context fence retires (vtest_signal_timeline). */
+             int pfd[2];
+-            if (!pipe(pfd)) {
+-               fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+-               fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+-               fence_fd = pfd[0];
+-               submit->out_fence_wr = pfd[1];
+-            } else {
+-               report_failed_call("pipe(out fence)", -errno);
++            /* The timeline already owns submit until retirement or context teardown.
++             * Publish the writer only after a dropped reader will give us EPIPE
++             * instead of SIGPIPE. */
++            if (pipe(pfd) < 0) {
++               ret = -errno;
++               report_failed_call("pipe(out fence)", ret);
++               goto out;
++            }
++            if (fcntl(pfd[0], F_SETFD, FD_CLOEXEC) < 0 ||
++                fcntl(pfd[1], F_SETFD, FD_CLOEXEC) < 0 ||
++                fcntl(pfd[1], F_SETNOSIGPIPE, 1) < 0) {
++               ret = -errno;
++               close(pfd[0]);
++               close(pfd[1]);
++               report_failed_call("fcntl(out fence)", ret);
++               goto out;
+             }
++            fence_fd = pfd[0];
++            submit->out_fence_wr = pfd[1];
+ #endif
+          }
+          if (batch->flags & VCMD_SUBMIT_CMD2_FLAG_OUT_FENCE_FD)

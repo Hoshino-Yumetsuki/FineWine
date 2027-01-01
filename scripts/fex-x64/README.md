@@ -71,8 +71,8 @@ For a native DXMT source build, add `--build-dxmt`. It uses the existing
 `licenses/dxmt-source.json`. See `build-dxmt-native.py --help` for the pinned
 local DXMT/DirectX checkouts, LLVM 15, zstd and Metal tools. Missing or
 changed inputs fail the build, never select another renderer. Without the
-flag only this native graphics component comes prebuilt alongside its
-support libraries. The Windows D3D11 and DXGI libraries are always compiled.
+flag or `--d3d12`, the runner uses the packaged DXMT framework. The Windows
+D3D11 and DXGI libraries are always compiled.
 
 ### Optional 32-bit Windows children
 
@@ -106,11 +106,18 @@ llvm-mingw toolchain. Neptune handles Win32 swap chains and latency events
 in the x64 process. The native framework stays on the macOS side of the bridge. No
 Vulkan driver, x86 macOS library or alternate Wine tree is involved.
 
-The D3D12 build also compiles Neptune’s native render server so a device
-support query can return `S_FALSE` without allocating a device. Install
-native `pkg-config` alongside Ninja. The build caches the SHA-256-pinned
-`libepoxy-1.5.10.tar.xz` in the same `--cache` directory as the other
-dependencies. D3D11-only builds still use the packaged server.
+With `--d3d12`, the build compiles both native arm64 servers from the same
+patched Neptune source. The render worker (`graphics/libexec/virgl_render_server`)
+can return `S_FALSE` for a device support query without allocating a device.
+The VTEST server (`graphics/bin/virgl_test_server`) survives a `SIGPIPE` when
+a client closes its fence pipe before the server signals it. This fix also
+applies to D3D11 programs running on this runner.
+
+Install native `pkg-config` alongside Ninja for `--d3d12`. The build caches
+the SHA-256-pinned `libepoxy-1.5.10.tar.xz` in `--cache` and links epoxy and
+virglrenderer statically. D3D11-only builds, including `--build-dxmt` alone,
+still use both packaged servers. They do not require this extra build step
+or include the VTEST fence fix.
 
 ```sh
 RT="$PWD/build/FineWine-FEX-x64-D3D12"
