@@ -98,6 +98,37 @@ final class DarwinFEXPlanTests: XCTestCase {
         }
     }
 
+    func testNativeSyscallsRequireExactLastPrefixOptIn() throws {
+        struct Options: Decodable {
+            let nativeSyscalls: Bool
+            let locale: [String: String]
+        }
+        let key = "WINE_HACK_NATIVE_SYSCALLS"
+        var settings = try JSONDecoder().decode(PrefixSettings.self, from: Data("{}".utf8))
+        func options() throws -> Options {
+            let plan = try DarwinFEXPlan(settings: settings, displayScale: 1)
+            let data = try JSONEncoder().encode(plan)
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains(key))
+            return try JSONDecoder().decode(Options.self, from: data)
+        }
+
+        XCTAssertFalse(try options().nativeSyscalls)
+        settings.environment = [EnvironmentVariable(name: key.lowercased(), value: "1")]
+        XCTAssertFalse(try options().nativeSyscalls)
+        settings.environment = [EnvironmentVariable(name: key, value: "0"),
+                                EnvironmentVariable(name: key, value: "1"),
+                                EnvironmentVariable(name: "LC_CTYPE", value: "ja-JP")]
+        let enabled = try options()
+        XCTAssertTrue(enabled.nativeSyscalls)
+        XCTAssertEqual(enabled.locale["LC_CTYPE"], "ja_JP.UTF-8")
+
+        for value in ["0", "", "true", "01", " 1", "1 ", "1\n"] {
+            settings.environment = [EnvironmentVariable(name: key, value: "1"),
+                                    EnvironmentVariable(name: key, value: value)]
+            XCTAssertFalse(try options().nativeSyscalls, value.debugDescription)
+        }
+    }
+
     func testMetalHUDAndRoundedWindowsRemainIndependentDisplayPreferences() throws {
         var settings = PrefixSettings()
         let defaults = try DarwinFEXPlan(settings: settings, displayScale: 2)

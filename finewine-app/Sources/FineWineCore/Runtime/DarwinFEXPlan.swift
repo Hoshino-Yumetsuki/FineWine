@@ -79,6 +79,7 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
     /// Absent keys keep the consumer's defaults. These are not Windows child variables.
     public let compatibilityOptions: [String: Bool]
     public let fex: [String]
+    public let nativeSyscalls: Bool
     public let locale: [String: String]
 
     /// Only the runner knows whether the prefix predates palette ownership.
@@ -122,18 +123,22 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
             if name == "FEX_SMCCHECKS" { return ["--smc=\(value)"] }
             return ["--fex-config", "\(name.dropFirst(4))=\(value)"]
         }
-        locale = try Self.wineLocale(settings)
+        let variables = settings.environmentVariables(supporting: [])
+        // Only the prefix can opt in. As in LaunchPlanner, the last assignment wins.
+        nativeSyscalls = variables.last { $0.name == "WINE_HACK_NATIVE_SYSCALLS" }?.value == "1"
+        locale = try Self.wineLocale(variables, manualCodePage: settings.nonUnicodeLanguage.unixLocale != nil)
     }
 
-    private static func wineLocale(_ settings: PrefixSettings) throws -> [String: String] {
+    private static func wineLocale(_ variables: [(name: String, value: String)],
+                                   manualCodePage: Bool) throws -> [String: String] {
         // Same precedence as LaunchPlanner: drop inherited LC_ALL for a manual
         // code page, then apply PrefixSettings (including explicit overrides last).
         let keys: Set<String> = ["LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES"]
         var env = ProcessInfo.processInfo.environment.filter {
             keys.contains($0.key) && LaunchPlanner.inheritedVariables.contains($0.key) && !$0.value.isEmpty
         }
-        if settings.nonUnicodeLanguage.unixLocale != nil { env.removeValue(forKey: "LC_ALL") }
-        for (key, value) in settings.environmentVariables(supporting: []) where keys.contains(key) {
+        if manualCodePage { env.removeValue(forKey: "LC_ALL") }
+        for (key, value) in variables where keys.contains(key) {
             env[key] = value.isEmpty ? nil : value
         }
 

@@ -38,6 +38,24 @@ final class DarwinFEXLaunchPolicyTests: XCTestCase {
         XCTAssertThrowsError(try wire(["settings": [:], "launch": ["executable": "game.exe"]]))
     }
 
+    func testGuestABIOptInSurvivesTheLaunchEnvelopeButCannotComeFromAProgram() throws {
+        let key = "WINE_HACK_NATIVE_SYSCALLS"
+        XCTAssertFalse(DarwinFEXLaunchPolicy.supportsEnvironmentVariable(key, compatibilityOptions: true))
+        for command in [false, true] {
+            for (values, expected) in [([], false), (["01"], false), (["1", "0"], false), (["0", "1"], true)] {
+                var settings = PrefixSettings()
+                settings.environment = values.map { EnvironmentVariable(name: key, value: $0) }
+                settings.environment.append(EnvironmentVariable(name: "FINEWINE_KEEP_CAMERA_ROWS", value: "1"))
+                let result = try launch(settings, command: command, variables: [(key, expected ? "0" : "1")])
+                XCTAssertEqual(result["nativeSyscalls"] as? Bool, expected)
+                XCTAssertEqual(result["compatibilityOptions"] as? [String: Bool], ["FINEWINE_KEEP_CAMERA_ROWS": true])
+                for field in ["windowsEnvironment", "guestEnvironment"] {
+                    XCTAssertNil((result[field] as? [String: String])?[key])
+                }
+            }
+        }
+    }
+
     func testCompatibilityOptionsMergeForEXEsCommandsAndPrefixOnlyTools() throws {
         let keys = "FINEWINE_COMMAND_SHORTCUTS", camera = "FINEWINE_KEEP_CAMERA_ROWS"
         let dual = "FINEWINE_DUALSTACK_IPV4_OPTIONS"

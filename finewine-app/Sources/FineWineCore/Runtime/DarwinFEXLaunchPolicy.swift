@@ -122,10 +122,13 @@ public struct DarwinFEXLaunchPolicy: Encodable {
         // locale and WINEDEBUG on DarwinFEXPlan's validated channels, never in guestEnvironment.
         let (overrides, windows) = try explicitValues(settings.environment, adding: launch.environment ?? [],
                                                       compatibilityOptions: true)
+        // The address-space policy is prefix-only. A program cannot opt into or out of it.
+        let native = settings.environment.last { $0.name == "WINE_HACK_NATIVE_SYSCALLS" }
         settings.environment = overrides.compactMap { name, value in
             guard locales.contains(name) || compatibilityOptionNames.contains(name) else { return nil }
             return EnvironmentVariable(name: name, value: value)
         }
+        if let native { settings.environment.append(native) }
         let channels = overrides["WINEDEBUG"]
         if let channels { settings.debugChannels = channels }
         var guest = [String: String]()
