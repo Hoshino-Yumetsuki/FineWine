@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Exercise native progress and menu bars on a packaged x64 FEX runtime.
+"""Exercise native progress, controls and menu bars on a packaged x64 FEX runtime.
 
-Usage: python3 -IB tests/runtime/fex-x64-native-ui.py ROOT [--fonts] [--upgrade-from OLD_ROOT] [--work NEW_DIR]
+Usage: python3 -IB tests/runtime/fex-x64-native-ui.py ROOT [--fonts] [--controls] [--upgrade-from OLD_ROOT] [--work NEW_DIR]
 Shows transient windows, without input automation. Only logs and JSON results
 survive with --work; the two first boots use Smoke's disposable HOME.
 """
@@ -88,6 +88,34 @@ def check_fonts(smoke, exe):
     print(f'[fonts] unchanged: {own.decode()}; Wine dialog: System Font on both prefixes', flush=True)
 
 
+def check_controls(smoke, home):
+    """Exercise the same Wine control probe for both backends, without assuming an accent color."""
+    features = set(smoke.query('hello')['features'])
+    if not {'fex.native-controls.v1', 'fex.appearance.v1'} <= features:
+        raise RuntimeError('expected control drawing and palette contracts')
+    exe = home / 'mac-look.exe'
+    subprocess.run([compiler(), '-O1', '-municode', '-o', exe, HERE / 'mac-look.c', '-lcomctl32', '-lgdi32', '-luser32'],
+                   check=True, env=smoke.env, cwd=home)
+    config = smoke.prefixes['A'] / 'finewine.json'
+    meta = json.loads(config.read_bytes())
+    drive = home / 'Library/Application Support/FineWine-FEX-Darwin' / meta['id'] / 'home/prefix/drive_c'
+    for tag, enabled, themed in [('classic', True, False), ('themed', True, True),
+                                 ('unstyled', False, True), ('restored', True, True)]:
+        meta['settings'] = dict(nativeMacUIVersion=1, macAppearance=enabled, automaticDPI=False, dpi=96)
+        config.write_text(json.dumps(meta), encoding='utf-8')
+        args = ['sample', f'C:\\{tag}.bmp'] + (['v6'] if themed else [])
+        smoke.start(tag, 'run-file', 'A', '--file', exe, args=args)
+        result = re.fullmatch(rb'mac-look sample: normal=([a-f0-9]{6}) default=([a-f0-9]{6})', smoke.finish(tag).strip())
+        smoke.require(tag, result and (result[1] != result[2]) == enabled, 'unexpected default button fill')
+        bitmap = (drive / (tag + '.bmp')).read_bytes()
+        smoke.require(tag, bitmap.startswith(b'BM') and len(bitmap) > 54 and
+                      len(bitmap) == int.from_bytes(bitmap[2:6], 'little'), 'missing control bitmap')
+        smoke.log(tag, 'bmp').write_bytes(bitmap)
+    smoke.require('restored', smoke.log('restored', 'bmp').read_bytes() == smoke.log('themed', 'bmp').read_bytes(),
+                  'restoring appearance did not restore the same control pixels')
+    print('[controls] classic and v6, unstyled fallback and exact v6 pixel restoration verified', flush=True)
+
+
 def initialize_legacy(smoke, home, previous):
     # A real upgrade, not a modified .update-timestamp: both packages use the
     # same disposable UUID and the previous version must show classic Wine.
@@ -154,6 +182,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('runtime_root', type=Path)
     parser.add_argument('--upgrade-from', type=Path, help='trusted older FEX runner with classic Wine progress')
+    parser.add_argument('--controls', action='store_true', help='exercise classic and v6 control styling on/off/on')
     parser.add_argument('--fonts', action='store_true',
                         help='also verify 0137 font isolation with legacy options; requires SFNS.ttf')
     parser.add_argument('--work', type=Path, help='new directory for logs and JSON results')
@@ -185,6 +214,8 @@ def main():
             signal.signal(sig, signal.default_int_handler)
         try:
             run(smoke, home, fonts=args.fonts, previous=previous)
+            if args.controls:
+                check_controls(smoke, home)
         finally:
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 signal.signal(sig, signal.SIG_IGN)

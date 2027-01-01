@@ -14,6 +14,7 @@
  * pixel in its middle), which only the Mac's drawing does.
  *
  *   mac-look.exe controls <out.bmp> [v6]
+ *   mac-look.exe sample <out.bmp> [v6]   compare ordinary/default fills without assuming a blue accent
  *
  * By hand (with FINEWINE_LIVE_CONTROLS=1, runtime patch 0110, the controls are live AppKit ones):
  *
@@ -106,18 +107,18 @@ static void pump( DWORD ms )
     }
 }
 
-static int controls( const WCHAR *out, BOOL v6 )
+static int controls( const WCHAR *out, BOOL v6, BOOL sample )
 {
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_PROGRESS_CLASS | ICC_BAR_CLASSES | ICC_UPDOWN_CLASS | ICC_STANDARD_CLASSES };
     HINSTANCE inst = GetModuleHandleW( NULL );
     NONCLIENTMETRICSW ncm = { sizeof(ncm) };
     ULONG_PTR cookie = 0;
-    HWND main, w, def;
+    HWND main, w, def, ordinary;
     HFONT font;
     HDC dc, mem;
     HBITMAP bitmap;
     RECT rc, defrc;
-    COLORREF mid;
+    COLORREF mid, normal;
     int width, height;
 
     if (v6 && activate_v6( &cookie ) == INVALID_HANDLE_VALUE)
@@ -135,7 +136,7 @@ static int controls( const WCHAR *out, BOOL v6 )
     (w = CreateWindowExW( 0, cls, text, WS_CHILD | WS_VISIBLE | (style), x, y, cx, cy, main, NULL, inst, NULL ), \
      SendMessageW( w, WM_SETFONT, (WPARAM)font, 0 ), w)
 
-    CHILD( L"BUTTON", L"Cancel", BS_PUSHBUTTON, 16, 16, 90, 26 );
+    ordinary = CHILD( L"BUTTON", L"Cancel", BS_PUSHBUTTON, 16, 16, 90, 26 );
     def = CHILD( L"BUTTON", L"Install", BS_DEFPUSHBUTTON, 116, 16, 90, 26 );
     CHILD( L"BUTTON", L"Disabled", BS_PUSHBUTTON | WS_DISABLED, 216, 16, 90, 26 );
     w = CHILD( L"BUTTON", L"Checked", BS_AUTOCHECKBOX, 16, 54, 110, 20 );
@@ -175,6 +176,9 @@ static int controls( const WCHAR *out, BOOL v6 )
     SelectObject( mem, bitmap );
     BitBlt( mem, 0, 0, width, height, dc, 0, 0, SRCCOPY );
 
+    GetWindowRect( ordinary, &defrc );
+    MapWindowPoints( NULL, main, (POINT *)&defrc, 2 );
+    normal = GetPixel( mem, defrc.left + 8, (defrc.top + defrc.bottom) / 2 );
     GetWindowRect( def, &defrc );
     MapWindowPoints( NULL, main, (POINT *)&defrc, 2 );
     mid = GetPixel( mem, defrc.left + 8, (defrc.top + defrc.bottom) / 2 );
@@ -184,6 +188,12 @@ static int controls( const WCHAR *out, BOOL v6 )
     DeleteDC( mem );
     DestroyWindow( main );
 
+    if (sample)
+    {
+        if (normal == CLR_INVALID || mid == CLR_INVALID) return 1;
+        printf( "mac-look sample: normal=%06lx default=%06lx\n", normal, mid );
+        return 0;
+    }
     if (!(GetBValue( mid ) > 160 && GetBValue( mid ) > GetRValue( mid ) + 60))
     {
         printf( "mac-look controls: the default button is not in the accent colour (%06lx)\n", mid );
@@ -338,7 +348,8 @@ int wmain( int argc, WCHAR **argv )
 {
     if (argc >= 2 && !wcscmp( argv[1], L"demo" )) return demo();
     if (argc >= 4 && !wcscmp( argv[1], L"msgbox" )) return msgbox( wcstoul( argv[2], NULL, 10 ), _wtoi( argv[3] ) );
-    if (argc >= 3 && !wcscmp( argv[1], L"controls" )) return controls( argv[2], argc >= 4 && !wcscmp( argv[3], L"v6" ) );
+    if (argc >= 3 && (!wcscmp( argv[1], L"controls" ) || !wcscmp( argv[1], L"sample" )))
+        return controls( argv[2], argc >= 4 && !wcscmp( argv[3], L"v6" ), !wcscmp( argv[1], L"sample" ) );
     printf( "usage: mac-look.exe msgbox <type> <id> | controls <out.bmp> [v6]\n" );
     return 2;
 }

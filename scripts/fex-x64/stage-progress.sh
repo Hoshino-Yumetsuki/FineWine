@@ -17,6 +17,9 @@ for number in 0103 0109 0111 0130; do
     patches=("$repo"/patches/runtime/"$number"-*.patch)
     [[ ${#patches[@]} == 1 && -f ${patches[0]} ]] || { echo "stage-progress: expected patch $number" >&2; exit 1; }
     /usr/bin/git -C "$work" apply --include="$source_file" "${patches[0]}"
+    if [[ $number == 0103 || $number == 0111 ]]; then
+        /usr/bin/git -C "$work" apply --include=dlls/winemac.drv/maclook.h "${patches[0]}"
+    fi
 done
 
 # The notification helper is not installed beside WSD. Use its actual icon
@@ -38,6 +41,18 @@ def section(start, end):
         sys.exit('stage-progress: missing or ambiguous WineProgress boundary: ' + start)
     return source[source.index(start):source.index(end)]
 
+
+# The same 0103 + 0111 source also provides offscreen controls. Keep the
+# Windows-only APIs, modal loops and test hooks out of the display process.
+controls = section('static NSColor* bezel_color(', '#ifdef MACLOOK_STANDALONE')
+header = (work / 'dlls/winemac.drv/maclook.h').read_text(encoding='utf-8')
+constants = header[header.index('#define MACDRV_CONTROL_PUSH_BUTTON'):header.index('struct macdrv_draw_control_params\n')]
+if (hashlib.sha256(controls.encode()).hexdigest() != '52286abc337c57b5543a3f31237f167108c656b5997e2bb9e425f5abc8b5d145' or
+        hashlib.sha256(constants.encode()).hexdigest() != 'a9abf69912a41eabe2b8db1793d1d5e75a697d97ca68461ee673d230f52db59d'):
+    sys.exit('stage-progress: review changed control renderer and ABI before staging')
+controls = controls.replace('[[[', '[[').replace('] autorelease]', ']')  # WSD uses ARC
+(work / 'FineWineControlDrawing.inc').write_text(
+    '// SPDX-License-Identifier: LGPL-2.1-or-later\n' + constants + controls, encoding='utf-8')
 
 body = (section('static NSString* mac_label(', 'static NSImage* image_from_bits(')
         + section('static NSTextField* progress_label(', '@implementation WineProgress')
@@ -64,6 +79,7 @@ png = icon[16:8 + int.from_bytes(icon[12:16], 'big')]
     + body, encoding='utf-8')
 PY
 cp "$repo/runtime-extras/mac-host/FineWineProgress.h" "$work/"
-for file in FineWineProgressPanel.inc FineWineProgress.h; do
+cp "$repo/runtime-extras/mac-host/FineWineControls.h" "$repo/scripts/fex-x64/finewine-control.h" "$work/"
+for file in FineWineProgressPanel.inc FineWineProgress.h FineWineControlDrawing.inc FineWineControls.h finewine-control.h; do
     mv -f "$work/$file" "$wsd/$file"
 done

@@ -19,8 +19,8 @@ SWIFT = 'finewine-app/Sources'
 RUNNER = 'scripts/fex-x64'
 SCRIPTS = ('runner.py', 'run-fex', 'wine-session.sh', 'shared-wine.py', 'graphics.py', 'heap-series.py',
            'display-identity.py', 'native-alert-series.py', 'native-file-series.py', 'msi.py', 'build-host.sh',
-           'build.py', 'stage-files.sh', 'wine12-display.py', 'obelisk-file.h', 'build-dxmt-native.py', 'shader-recipes.py')
-EXTRA_SOURCES = ('runtime-extras/mac-host/FineWineFiles.h', 'patches/fex-darwin/host/0026-native-files.patch',
+           'build.py', 'stage-files.sh', 'stage-progress.sh', 'obelisk-control.h', 'wine12-display.py', 'obelisk-file.h', 'build-dxmt-native.py', 'shader-recipes.py')
+EXTRA_SOURCES = ('runtime-extras/mac-host/FineWineControls.h', 'runtime-extras/mac-host/FineWineFiles.h', 'patches/fex-darwin/host/0026-native-files.patch',
                  'patches/dxmt/0022-winemetal-per-prefix-mtl-binary-archive.patch')
 HELPERS = {Path(path).name for path in (*SCRIPTS, *EXTRA_SOURCES)}
 STATES = {'supported', 'builtin', 'unrelated', 'missing'}
@@ -494,19 +494,24 @@ class Inventory(unittest.TestCase):
             'msi.py': ["[MSIEXEC, '/i', PACKAGE]", "('/qn', '/quiet')", 'check_tables(storage)'],
         })
 
-    def test_partial_palette_is_not_live_control_parity(self):
+    def test_static_appearance_is_not_live_control_parity(self):
         if not self.integrated:
             self.assertIn('initialColors', fields(self.code['DarwinFEXPlan'], 'DarwinFEXPlan'))
             return
-        self.assertEqual(self.inventory['prefix']['macAppearance'][0], 'missing')
+        self.assertEqual(self.inventory['prefix']['macAppearance'][0], 'supported')
         self.assertEqual(self.inventory['prefix']['liveMacControls'][0], 'missing')
         self.assertNotIn('initialColors', fields(self.code['DarwinFEXPlan'], 'DarwinFEXPlan'))
         self.witnesses({
-            'RunnerViews': ['settingsFeatures.contains(.appearance)'],
+            'RunnerViews': ['settingsFeatures.contains(.appearance)', 'displayFeatures?.contains(.nativeControls)'],
+            'DarwinFEXPlan': ['drawMacControls = settings.macAppearance'],
+            'native-alert-series.py': ['obeliskdrv_unix_func_control', 'dlls/uxtheme/macdraw.c'],
+            'stage-progress.sh': ['FineWineControlDrawing.inc', 'FineWineControls.h'],
+            'FineWineControls.h': ['draw_control_part(', 'FW_WSD_CONTROL_PIXELS', 'FINEWINE_MAC_CONTROLS'],
+            'obelisk-control.h': ['wsd_send( FW_WSD_DRAW_CONTROL', 'slot->received == bytes'],
             'FEXProfileApplication': [r'features.contains(.appearance) { take(\.macAppearance)'],
             'ConfigurationTab': ['runner.showsMacAppearance', '$draft.macAppearance'],
             'DarwinFEXRegistry': ['enabled: settings.macAppearance', 'return .preserved', 'MacStyle.removalEdits()'],
-            'run-fex': ["wine_registry['state']", "options.get('wineRegistry')"],
+            'run-fex': ["wine_registry['state']", "options.get('wineRegistry')", "options.get('drawMacControls')"],
             'wine-session.sh': ['wine regedit.exe /S', 'registry-owner'],
         })
 

@@ -17,6 +17,7 @@ extension RunnerHello {
         case nativeFont = "fex.native-font.v1"
         case nativeAlerts = "fex.native-alerts.v1"
         case nativeFiles = "fex.native-files.v1"
+        case nativeControls = "fex.native-controls.v1"
         case nativeColor = "fex.native-color.v1"
         case nativeTray = "fex.native-tray.v1"
         case nativeDockProgress = "fex.native-dock-progress.v1"
@@ -63,6 +64,7 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
     public let fullScreenMode: FullScreenMode
     public let roundedWindows: Bool
     public let macStyleIcons: Bool
+    public let drawMacControls: Bool
     public let metalFXUpscaling: Bool
     public let tuneShaderCompilation: Bool
     public let renderPercent: Int
@@ -94,6 +96,7 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
         fullScreenMode = settings.fullScreenMode
         roundedWindows = settings.roundedWindows
         macStyleIcons = settings.macStyleIcons
+        drawMacControls = settings.macAppearance
         metalFXUpscaling = settings.metalFXUpscaling
         tuneShaderCompilation = settings.tuneShaderCompilation
         // WSD scales the D3D picture at presentation, independently of the guest desktop size.

@@ -51,7 +51,7 @@ PORTABLE = {
     'device and service interfaces': '0069 0241 0256',
     'diagnostics': '0093 0251 0275 0276',
     'native files': ' '.join(PANELS['SERIES']),
-    'native alerts': ' '.join(ALERT['SERIES']),
+    'native alerts and static controls': ' '.join(ALERT['SERIES']),
     'native dock': ' '.join(DOCK['SERIES']),
     'native color': ' '.join(PICKER['SERIES']),
     'native menus': ' '.join(MENU['SERIES']),

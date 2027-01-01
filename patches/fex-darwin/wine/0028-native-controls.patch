@@ -1,0 +1,56 @@
+wineobelisk: return native control bitmaps to the Wine drawing cache
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/unixlib.h b/dlls/wineobelisk.drv/unixlib.h
+--- a/dlls/wineobelisk.drv/unixlib.h
++++ b/dlls/wineobelisk.drv/unixlib.h
+@@ -35,6 +35,7 @@
+     obeliskdrv_unix_func_file,
+     obeliskdrv_unix_func_color,
+     obeliskdrv_unix_func_dock,
++    obeliskdrv_unix_func_control,
+     obeliskdrv_unix_func_count,
+ };
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -214,6 +214,7 @@
+ #include "progress.h"
+ #include "obelisk-file.h"
+ #include "obelisk-picker.h"
++#include "obelisk-control.h"
+
+ static BOOL read_all( void *data, size_t size )
+ {
+@@ -2015,11 +2016,13 @@
+         if (hdr.type == FW_WSD_PROGRESS_EVENT || hdr.type == FW_WSD_ALERT_EVENT)
+             progress_event( hdr.type, payload, hdr.len );
+         else if (hdr.type == FW_WSD_FILE_EVENT) file_event( payload, hdr.len );
++        else if (hdr.type == FW_WSD_CONTROL_PIXELS) control_event( payload, hdr.len );
+         else if (hdr.type == FW_WSD_COLOR_EVENT) color_event( payload, hdr.len );
+         else if (hdr.type == FW_WSD_TRAY_RECEIPT || hdr.type == FW_WSD_TRAY_BUTTON)
+             tray_event( hdr.type, payload, hdr.len );
+         else handle_event( &hdr, payload );
+     }
++    control_disconnect();
+     tray_disconnect();
+     color_disconnect();
+     file_disconnect();
+@@ -2068,6 +2071,7 @@
+     obeliskdrv_file,
+     obeliskdrv_color,
+     obeliskdrv_dock,
++    obeliskdrv_control,
+ };
+
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == obeliskdrv_unix_func_count );
+@@ -2101,6 +2105,7 @@
+     obeliskdrv_file,
+     obeliskdrv_color,
+     obeliskdrv_dock,
++    obeliskdrv_control,
+ };
+
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == obeliskdrv_unix_func_count );

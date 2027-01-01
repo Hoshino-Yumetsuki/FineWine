@@ -326,6 +326,12 @@ def spawn_graphics(stack, env, scratch, cache, options, *, input_file=None, down
         display_env['FINEWINE_FULLSCREEN'] = mode
     if options.get('programName') or options.get('programIdentity'):
         display_env['FINEWINE_PROGRAM_NAME'] = wsd.parents[2].stem
+    # Only the signed host decides whether to offer offscreen AppKit parts.
+    # Never turn this appearance preference into a generic guest UI override.
+    if type(options.get('drawMacControls', True)) is not bool:
+        fail('invalid FineWineCore control appearance')
+    if options.get('drawMacControls') is False:
+        display_env['FINEWINE_MAC_CONTROLS'] = '0'
     if options.get('macStyleIcons') is False:
         display_env['FINEWINE_MAC_ICONS'] = '0'
     if 'metalFXUpscaling' in options:

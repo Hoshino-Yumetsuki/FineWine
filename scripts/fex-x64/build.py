@@ -75,10 +75,12 @@ def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=Fal
             # Require both transport endpoints and, for custom PE calls,
             # the matching caller. Standard driver callbacks need no PE shim.
             extensions = []
-            for feature, (name, client) in runner['NATIVE_MARKERS'].items():
+            for feature, (name, clients) in runner['NATIVE_MARKERS'].items():
                 parts = [('WSD', host), ('Unix', modules['x86_64-unix/wineobelisk.so'])]
-                if client is not None:
-                    parts.append(('PE', modules[client]))
+                parts.extend(('PE', modules[client]) for client in clients)
+                if feature == 'fex.native-controls.v1' and not all(
+                        b'drawMacControls' in (output / path).read_bytes() for path in ('bin/FineWineRunnerPlan', 'run-fex')):
+                    continue
                 if all(f'FineWine.{name}.{kind}.v1\0'.encode() in image for kind, image in parts):
                     extensions.append(feature)
             if extensions:

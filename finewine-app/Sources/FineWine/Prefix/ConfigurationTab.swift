@@ -134,6 +134,7 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
         case .appearance:
             var visible: [String] = []
             if runner.showsMacAppearance { visible.append("config.mac_appearance_title") }
+            if runner.drawsMacControls { visible.append("config.mac_appearance_desc") }
             if runner.showsMacIcons { visible += ["config.mac_icons_title", "runner.fex.mac_icons_desc"] }
             return visible.isEmpty ? nil : visible
         case .folders:
@@ -933,7 +934,10 @@ struct ConfigurationTab: View {
             if category == .appearance && fex && (runner.showsMacAppearance || runner.showsMacIcons) {
                 Card(title: l10n.tr("config.appearance_card"), symbol: "paintbrush") {
                     if runner.showsMacAppearance {
-                        Toggle(l10n.tr("config.mac_appearance_title"), isOn: $draft.macAppearance)
+                        Toggle(isOn: $draft.macAppearance) {
+                            Text(l10n.tr("config.mac_appearance_title"))
+                            if runner.drawsMacControls { Text(l10n.tr("config.mac_appearance_desc")) }
+                        }
                     }
                     if runner.showsMacIcons {
                         if runner.showsMacAppearance { Divider() }

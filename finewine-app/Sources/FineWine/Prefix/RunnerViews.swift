@@ -55,7 +55,9 @@ enum RunnerSettings: Equatable, Sendable {
     var showsInput: Bool { showsWineSettings || settingsFeatures.contains(.input) }
     var showsAudioPeriod: Bool { showsWineSettings || settingsFeatures.contains(.audioPeriod) }
     var showsPipelineArchive: Bool { showsWineSettings || settingsFeatures.contains(.pipelineArchive) }
-    /// Only the Windows system palette. Native windows and dialogs are not preferences.
+    /// Older runners only style the system palette. Never advertise AppKit drawing
+    /// based on palette support, or make native windows and dialogs optional.
+    var drawsMacControls: Bool { showsMacAppearance && displayFeatures?.contains(.nativeControls) == true }
     var showsMacAppearance: Bool { showsWineSettings || settingsFeatures.contains(.appearance) }
     var showsSyncMode: Bool { showsWineSettings || settingsFeatures.contains(.syncMode) }
     var showsGameMode: Bool { showsWineSettings || settingsFeatures.contains(.gameMode) }

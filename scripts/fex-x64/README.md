@@ -415,6 +415,15 @@ and guest images. Rebuild both sides, not just the Swift app or `wsd`.
   The 0137 projection selects the system font for Wine's own templates and
   builtins, not the game's private dialogs. `SFNS.ttf` is optional, read
   from the system binding, and never distributed in the bundle.
+- `fex.native-controls.v1` adds the shared 0103/0111 AppKit drawing path to
+  the same appearance preference. Classic and v6 Wine controls request only
+  the part, state, dimensions and DPI on a cache miss. WSD draws offscreen;
+  guest text, hit testing and focus stay in Wine. Oversize parts (>2 MiB),
+  a missing capability and incomplete replies fall back to Wine drawing.
+  This is independent of macOS window hosting and is not an interactive
+  AppKit overlay. Check the renderer and both ends of the pixel transport
+  with `tests/winemac/fex-controls.sh /prepared/wsd`, then exercise a real
+  guest with `tests/runtime/fex-x64-native-ui.py "$RT" --controls --fonts`.
 - Cursor hiding is client-local. A background window, title bar, covered
   view or inactive Space cannot own it. Relative capture additionally needs
   a real clip or fullscreen request; hiding alone is not confinement.

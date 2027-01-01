@@ -161,6 +161,8 @@ final class DarwinFEXPlanTests: XCTestCase {
         let plan = try DarwinFEXPlan(settings: saved, displayScale: 2, initialAppearance: .standard)
         XCTAssertEqual(plan, expected)
         XCTAssertEqual(plan.wineRegistry.state.palette, .disabled)
+        XCTAssertFalse(plan.drawMacControls)
+        XCTAssertTrue(try DarwinFEXPlan(settings: .init(), displayScale: 2).drawMacControls)
         XCTAssertFalse(try XCTUnwrap(String(data: plan.wineRegistry.data, encoding: .utf16)).contains("ButtonFace"))
         XCTAssertEqual(plan.registry, RegistryFile.data([saved.dpiEdit(displayScale: 2)]))
 

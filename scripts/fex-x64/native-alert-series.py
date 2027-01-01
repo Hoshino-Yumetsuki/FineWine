@@ -1,9 +1,25 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Use 0103's MessageBox model, resources and modal loop on the WSD transport."""
+"""Adapt 0103 alerts and static controls and 0111 tabs to the Obelisk PE interface."""
+from hashlib import sha256
 from pathlib import Path
 import re
 
-FILES = {'0103': ('dlls/user32/msgbox.c',)}
+# Keep the two original PE-only header paths. The driver export runs *after*
+# the shared series and requires that dlls/wineobelisk.drv not exist yet.
+LAYOUT = 'dlls/winemac.drv/maclook.h'
+CLIENT = 'dlls/winemac.drv/maclook_client.h'
+FILES = {
+    '0103': ('dlls/comctl32/progress.c', 'dlls/user32/button.c', 'dlls/user32/msgbox.c',
+             'dlls/uxtheme/Makefile.in', 'dlls/uxtheme/draw.c', 'dlls/uxtheme/macdraw.c',
+             'dlls/uxtheme/property.c', 'dlls/uxtheme/scrollbar.c', 'dlls/uxtheme/system.c',
+             'dlls/uxtheme/uxthemedll.h', LAYOUT, CLIENT),
+    '0111': ('dlls/comctl32/tab.c', 'dlls/uxtheme/macdraw.c', LAYOUT),
+}
+# The control IDs, pixel format and field offsets must match the host adapter.
+REVIEWED = {
+    '0103': '99da5ecb2a3d2ef4384a18e3250076bdb7104b3c2cc0d013ebc67bffffba7d25',
+    '0111': '6eec242697c1c5e631188ca174659306740f335cc91c219d36ceb7268bab2537',
+}
 SERIES = tuple(FILES)
 
 
@@ -11,16 +27,7 @@ def required(path):
     return path.parent.name == 'runtime' and path.name[:4] in FILES
 
 
-def adapt(path: Path):
-    if not required(path) or path.is_symlink() or not path.is_file():
-        raise ValueError('expected the shared message box patch')
-    file, = FILES[path.name[:4]]
-    parts = re.split(r'(?m)(?=^diff --git )', path.read_text())
-    matches = [part for part in parts if part.startswith(f'diff --git a/{file} b/{file}\n')]
-    if len(matches) != 1:
-        raise ValueError('missing or ambiguous user32 message box patch')
-    diff, = matches
-
+def _alert(diff):
     def replace(old, new):
         nonlocal diff
         if diff.count(old) != 1:
@@ -72,3 +79,107 @@ def adapt(path: Path):
 ''')
     section('+    if (poll.status == MACDRV_ALERT_ANSWERED', '+done:\n', '')
     return diff
+
+
+def _layout(diff):
+    # unixlib.h already includes finewine-alert.h. No second alert layout or
+    # fixed winemac Unix-call numbers. 0111 adds the three kinds and edge bits.
+    return (diff[:diff.index('+/*\n')] + '+/* SPDX-License-Identifier: LGPL-2.1-or-later */\n'
+            + diff[diff.index('+#ifndef __WINE_MACDRV_MACLOOK_H'):diff.index('+/* The numbers of the calls')]
+            + diff[diff.index('+#define MACDRV_CONTROL_PUSH_BUTTON'):])
+
+
+def _client(diff):
+    diff = diff.replace("finds winemac.drv's", "finds wineobelisk.drv's")
+    diff = diff.replace('+#include "wine/unixlib.h"\n+#include "maclook.h"', '''+#include "../wineobelisk.drv/unixlib.h"
++#include "maclook.h"
++
++C_ASSERT( sizeof(struct macdrv_draw_control_params) == 32 );
++static const char fw_controls_pe_marker[] __attribute__((used)) = "FineWine.Controls.PE.v1";''')
+    diff = diff[:diff.index('+static int maclook_state;')] + diff[diff.index('+/* Whether an environment variable'):]
+    diff = diff[:diff.index('+/* winemac.so')] + diff[diff.index('+/* Whether controls are drawn'):]
+    diff = diff.replace('+    return maclook_controls_wanted() && maclook_driver( FALSE );', '''+    HMODULE module;
++    unixlib_handle_t handle = 0;
++
++    /* The driver can arrive after uxtheme. Never load a second driver, and
++     * never cache a negative result from an early or unavailable display. */
++    if (!maclook_controls_wanted()) return FALSE;
++    if (maclook_handle) return TRUE;
++    if (!(module = GetModuleHandleW( L"wineobelisk.drv" )) ||
++        NtQueryVirtualMemory( GetCurrentProcess(), module, MemoryWineLoadUnixLib,
++                              &handle, sizeof(handle), NULL ) || !handle ||
++        __wine_unix_call( handle, obeliskdrv_unix_func_control, NULL )) return FALSE;
++    maclook_handle = handle;
++    return TRUE;''')
+    return diff.replace('MACDRV_UNIX_DRAW_CONTROL', 'obeliskdrv_unix_func_control')
+
+
+def _macdraw(diff):
+    diff = diff[:diff.index('+/* Whether the theme is on')] + diff[diff.index('+BOOL UXTHEME_MacThemeForced'):]
+    diff = diff.replace('+    return maclook_controls_wanted();', '+    return maclook_controls_enabled();')
+    return diff.replace('''+    if (!maclook_controls_wanted() || !maclook_is_dark()) return TRUE;
++    if (!maclook_driver( FALSE )) return TRUE;''',
+                        '+    if (!maclook_controls_enabled() || !maclook_is_dark()) return TRUE;')
+
+
+def _theme(diff):
+    # 0103 forces the theme during DllMain, when Obelisk may not be loaded.
+    # Delay until a real theme query, never load a driver, and use Wine's
+    # process-local metrics path, not UXTHEME_SetActiveTheme's registry writes.
+    return diff[:diff.index('@@ -167,')] + r'''@@ -536,6 +536,33 @@
++static void try_mac_theme(void)
++{
++    static const WCHAR aero[] = L"\\resources\\themes\\aero\\aero.msstyles";
++    static LONG attempted;
++    PTHEME_FILE pt;
++
++    if (bThemeActive || !UXTHEME_MacThemeForced() || InterlockedCompareExchange(&attempted, 1, 0)) return;
++    if (!szCurrentTheme[0])
++    {
++        UINT len = GetWindowsDirectoryW(szCurrentTheme, ARRAY_SIZE(szCurrentTheme));
++        if (!len || len > ARRAY_SIZE(szCurrentTheme) - ARRAY_SIZE(aero)) return;
++        lstrcatW(szCurrentTheme, aero);
++        szCurrentColor[0] = szCurrentSize[0] = 0;
++    }
++    if (FAILED(MSSTYLES_OpenThemeFile(szCurrentTheme, szCurrentColor[0] ? szCurrentColor : NULL,
++                                      szCurrentSize[0] ? szCurrentSize : NULL, &pt))) return;
++    lstrcpynW(szCurrentColor, pt->pszSelectedColor, ARRAY_SIZE(szCurrentColor));
++    lstrcpynW(szCurrentSize, pt->pszSelectedSize, ARRAY_SIZE(szCurrentSize));
++    bThemeActive = SUCCEEDED(MSSTYLES_SetActiveTheme(pt, FALSE));
++    MSSTYLES_CloseThemeFile(pt);
++}
++
+ /***********************************************************************
+  *      IsThemeActive                                       (UXTHEME.@)
+  */
+ BOOL WINAPI IsThemeActive(void)
+ {
++    try_mac_theme();
+     TRACE("\n");
+@@ -631,6 +658,7 @@ static HTHEME open_theme_data(HWND hwnd, LPCWSTR pszClassList, DWORD flags, UINT dpi)
+     if(flags)
+         FIXME("unhandled flags: %lx\n", flags);
+''' ' \n' r'''+    try_mac_theme();
+     if(bThemeActive)
+     {
+         pszAppName = UXTHEME_GetWindowProperty(hwnd, atSubAppName, szAppBuff, ARRAY_SIZE(szAppBuff));
+''' + diff[diff.index('@@ -639,'):]
+
+
+def adapt(path: Path):
+    if not required(path) or path.is_symlink() or not path.is_file():
+        raise ValueError('expected the shared alert/control patch')
+    number = path.name[:4]
+    source = path.read_bytes()
+    if sha256(source).hexdigest() != REVIEWED[number]:
+        raise ValueError(f'unreviewed alert/control patch: {path.name}')
+    parts = re.split(r'(?m)(?=^diff --git )', source.decode())
+    transforms = {'dlls/user32/msgbox.c': _alert, 'dlls/uxtheme/macdraw.c': _macdraw,
+                  'dlls/uxtheme/system.c': _theme, LAYOUT: _layout, CLIENT: _client}
+    selected = []
+    for file in FILES[number]:
+        block, = [part for part in parts if part.startswith(f'diff --git a/{file} b/{file}\n')]
+        if number == '0103' and file in transforms:
+            block = transforms[file](block)
+        selected.append(block)
+    return ''.join(selected)

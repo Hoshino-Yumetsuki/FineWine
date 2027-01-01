@@ -312,6 +312,33 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         self.assertEqual(active(), set())
         self.assertFalse(self.state_root.exists())
 
+    def test_native_controls_require_all_drawing_clients_and_the_policy(self):
+        build = runpy.run_path(str(RUNNER.with_name('build.py')))
+        runner = runpy.run_path(str(RUNNER))
+        wine = self.root / runner['WINE_LIB']
+        for paths in runner['NATIVE_UI'].values():
+            for name in paths:
+                file = wine / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b'old')
+        host = self.root / 'bin/wsd'
+        app = self.root / 'FineWine FEX Display.app/Contents/MacOS/wsd'
+        app.parent.mkdir(parents=True)
+        feature = 'fex.native-controls.v1'
+        modules = {host: b'FineWine.Controls.WSD.v1\0',
+                   wine / 'x86_64-unix/wineobelisk.so': b'FineWine.Controls.Unix.v1\0',
+                   self.root / 'run-fex': b'drawMacControls', self.root / 'bin/FineWineRunnerPlan': b'drawMacControls'}
+        for name in ('user32', 'comctl32', 'comctl32_v6', 'uxtheme'):
+            modules[wine / f'x86_64-windows/{name}.dll'] = b'FineWine.Controls.PE.v1\0'
+        for skip in (*modules, None):
+            for file, marker in modules.items():
+                file.write_bytes(b'old' if file == skip else marker)
+            shutil.copy(host, app)
+            build['graphics_manifest'](self.root, False, signed_display=host)
+            self.assertEqual(feature in self.query('hello')['features'], skip is None, str(skip))
+        (wine / 'x86_64-windows/comctl32.dll').write_bytes(b'other')
+        self.assertNotIn(feature, self.query('hello')['features'])
+
     def test_native_tray_requires_both_endpoints_and_the_actual_explorer(self):
         build = runpy.run_path(str(RUNNER.with_name('build.py')))
         runner = runpy.run_path(str(RUNNER))

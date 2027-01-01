@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Exercise the actual WSD transport after the progress and alert series, without AppKit."""
+import os
 import re
+import shutil
 import runpy
 import subprocess
 import tempfile
@@ -11,12 +13,100 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / 'scripts/fex-x64'
 ADAPTER = runpy.run_path(str(SCRIPTS / 'native-alert-series.py'))
 SHARED, = (ROOT / 'patches/runtime').glob('0103-*.patch')
+TABS, = (ROOT / 'patches/runtime').glob('0111-*.patch')
 BRIDGE = ROOT / 'patches/fex-darwin/wine'
+
+
+class StaticControlTests(unittest.TestCase):
+    def test_shared_selection_is_pe_only_and_ordered(self):
+        build = runpy.run_path(str(SCRIPTS / 'shared-wine.py'))
+        chosen = [p for p in build['profile']()[1] if build['adapter'](p) == 'native-alert-series.py']
+        self.assertEqual(chosen, [SHARED, TABS])
+        for patch in chosen:
+            diff = ADAPTER['adapt'](patch)
+            paths = re.findall(r'^\+\+\+ b/(.*)$', diff, re.M)
+            self.assertEqual(tuple(paths), build['record'](patch)['only'])
+            self.assertFalse(any(p.endswith('.m') or 'wineobelisk.drv/' in p for p in paths))
+            for unwanted in ('MACDRV_UNIX_', 'FINEWINE_LIVE_CONTROLS', 'L"winemac.drv"', 'LoadLibraryW('):
+                self.assertNotIn(unwanted, diff)
+        with tempfile.TemporaryDirectory() as tmp:
+            for patch in chosen:
+                other = Path(tmp) / 'runtime' / patch.name
+                other.parent.mkdir(exist_ok=True)
+                other.write_text(patch.read_text().replace('MACDRV_CONTROL_', 'CHANGED_'))
+                with self.assertRaises(ValueError):
+                    ADAPTER['adapt'](other)
+
+    def replay(self, root, paths):
+        subprocess.run(['git', 'init', '-q', '--template=', root], check=True)
+        for patch in (SHARED, TABS):
+            subprocess.run(['git', 'apply', '--recount', '--whitespace=error',
+                            *('--include=' + name for name in paths), '-'],
+                           cwd=root, input=ADAPTER['adapt'](patch), text=True, check=True)
+
+    def test_replay_shared_control_layout_cache_and_tab_states(self):
+        # These three files are created by 0103. Exercise real 0111 hunks even
+        # on machines without a Wine source export, compiler or window server.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = (ADAPTER['LAYOUT'], ADAPTER['CLIENT'], 'dlls/uxtheme/macdraw.c')
+            self.replay(root, paths)
+            layout, client, draw = [(root / p).read_text() for p in paths]
+        self.assertNotIn('macdrv_alert', layout)
+        self.assertEqual(layout.count('struct macdrv_draw_control_params'), 1)
+        self.assertIn('unsigned long long bits;', layout)
+        self.assertIn('sizeof(struct macdrv_draw_control_params) == 32', client)
+        self.assertIn('#include "../wineobelisk.drv/unixlib.h"', client)
+        self.assertIn('"FineWine.Controls.PE.v1"', client)
+        self.assertIn('maclook_env_off( L"FINEWINE_MAC_CONTROLS" )', client)
+        probe = client.index('__wine_unix_call( handle, obeliskdrv_unix_func_control, NULL )')
+        self.assertLess(client.index('if (!maclook_controls_wanted()) return FALSE;'), probe)
+        self.assertLess(probe, client.index('maclook_handle = handle;'))
+        self.assertIn('return maclook_controls_enabled();', draw)
+        self.assertNotIn('maclook_driver(', draw + client)
+        # The complete 0103 bitmap cache and alpha blending are unchanged except for the slot.
+        original = SHARED.read_text().split('+++ b/' + ADAPTER['CLIENT'] + '\n', 1)[1].split('diff --git ', 1)[0]
+        original = ''.join(line[1:] for line in original.splitlines(True) if line.startswith('+'))
+        cache = 'struct maclook_cached_part\n'
+        self.assertEqual(client[client.index(cache):], original[original.index(cache):].replace(
+            'MACDRV_UNIX_DRAW_CONTROL', 'obeliskdrv_unix_func_control'))
+        for name in ('TAB_ITEM', 'TAB_PANE', 'TAB_BODY', 'FIRST', 'LAST'):
+            self.assertIn('#define MACDRV_CONTROL_' + name + ' ', layout)
+            self.assertIn('MACDRV_CONTROL_' + name, draw)
+
+    @unittest.skipUnless(os.getenv('FEX_CONTROLS_WINE'), 'set FEX_CONTROLS_WINE to a pre-controls FEX Wine 12 export')
+    def test_replay_existing_wine_export(self):
+        base = Path(os.environ['FEX_CONTROLS_WINE']).resolve(strict=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # The old FEX export already has the 0103 message box adapter.
+            paths = set(ADAPTER['FILES']['0103'] + ADAPTER['FILES']['0111']) - {'dlls/user32/msgbox.c'}
+            for name in paths:
+                if (base / name).is_file():
+                    (root / name).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(base / name, root / name)
+            self.replay(root, sorted(paths))
+            self.assertFalse((root / 'dlls/wineobelisk.drv').exists())
+            for source in ('user32/button.c', 'comctl32/progress.c', 'uxtheme/macdraw.c'):
+                self.assertIn('../winemac.drv/maclook_client.h', (root / 'dlls' / source).read_text())
+            self.assertIn('macdraw.c', (root / 'dlls/uxtheme/Makefile.in').read_text())
+            self.assertIn('GetThemeColor(GetWindowTheme', (root / 'dlls/comctl32/tab.c').read_text())
+            v6 = (base / 'dlls/comctl32_v6/Makefile.in').read_text()
+            self.assertIn('PARENTSRC = ../comctl32', v6)
+            self.assertIn('progress.c', v6)
+            self.assertFalse((base / 'dlls/comctl32_v6/progress.c').exists())
+            system = (root / 'dlls/uxtheme/system.c').read_text()
+            forced = system.split('static void try_mac_theme(void)', 1)[1].split('BOOL WINAPI IsThemeActive', 1)[0]
+            self.assertIn('!UXTHEME_MacThemeForced()', forced)
+            self.assertIn('MSSTYLES_SetActiveTheme(pt, FALSE)', forced)
+            self.assertNotIn('UXTHEME_SetActiveTheme(', forced)
+            self.assertEqual(system.count('try_mac_theme();'), 2)
 
 
 class NativeAlertTests(unittest.TestCase):
     def test_reuse_message_resources_and_modal_loop(self):
-        result = ADAPTER['adapt'](SHARED)
+        result, = [part for part in ADAPTER['adapt'](SHARED).split('diff --git ')
+                   if part.startswith('a/dlls/user32/msgbox.c ')]
         self.assertEqual(re.findall(r'^\+\+\+ b/(.*)$', result, re.M), ['dlls/user32/msgbox.c'])
         for token in ['LoadStringW(', 'NtUserEnableWindow( owner, TRUE )', 'NtUserPostQuitMessage( quit_code )',
                       'MB_HELP | MB_USERICON', 'FW_WSD_ALERT_BEGIN', 'OBELISK_PROGRESS_POLL', 'FW_WSD_ALERT_END',

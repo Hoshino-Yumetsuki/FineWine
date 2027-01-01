@@ -1,0 +1,33 @@
+wsd: render Wine control parts using the shared AppKit renderer
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -2157,6 +2157,7 @@
+ #import "FineWinePickers.h"
+ #import "FineWineDock.h"
+ #import "FineWineTray.h"
++#import "FineWineControls.h"
+
+ @implementation WsdClient
+ - (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
+@@ -2566,6 +2567,7 @@
+     if (fw_color_labels()) caps |= FW_WSD_CAP_COLOR;
+     caps |= FW_WSD_CAP_DOCK;
+     caps |= FW_WSD_CAP_TRAY;
++    if (fw_controls_enabled()) caps |= FW_WSD_CAP_CONTROL;
+     if (n == sizeof(*m) + sizeof(query)) memcpy(&query, d + sizeof(*m), sizeof(query));
+     NSData *extra = query == FW_WSD_CAP_QUERY ? [NSData dataWithBytes:&caps length:sizeof(caps)] : nil;
+     [self send:WSD_EV_HELLO payload:&r len:sizeof(r) extra:extra];
+@@ -2841,6 +2843,9 @@
+     }
+     break;
+   }
++  case FW_WSD_DRAW_CONTROL:
++    fw_control_draw(self, d, n);
++    break;
+   case FW_WSD_TRAY_UPDATE:
+   case FW_WSD_TRAY_IMAGE:
+   case FW_WSD_TRAY_REMOVE:

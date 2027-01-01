@@ -100,6 +100,17 @@ final class FEXConfigurationTests: XCTestCase {
         XCTAssertTrue(RunnerSettings.standard.showsMacAppearance)
     }
 
+    func testControlDrawingDescriptionNeedsBothContracts() {
+        let palette = "fex.appearance.v1", drawing = "fex.native-controls.v1"
+        for extra in [[], [palette], [drawing], [palette, drawing], [palette, drawing + "0"]] {
+            let runner = mode([darwin, display] + extra)
+            let enabled = extra.contains(palette) && extra.contains(drawing)
+            XCTAssertEqual(runner.drawsMacControls, enabled)
+            XCTAssertEqual(ConfigCategory.appearance.matches(tr("config.mac_appearance_desc"), runner: runner), enabled)
+            XCTAssertFalse(ConfigCategory.appearance.matches(tr("config.live_controls_title"), runner: runner))
+        }
+    }
+
     func testPaletteTitleUsesTheShippedLocalizationInEveryLanguage() {
         let key = "config.mac_appearance_title"
         for language in AppLanguage.allCases where language != .system {
