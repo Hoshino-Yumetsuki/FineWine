@@ -50,6 +50,9 @@ struct DarwinFEXHealth {
             throw errno == EWOULDBLOCK ? Failure.busy : Failure.unsafe
         }
         defer { _ = flock(state.fd, LOCK_UN) }
+        if try state.exists(DarwinFEXRestoreTransaction.marker) {
+            return [.init(kind: .fexUntrusted, severity: .problem, detail: tr("snapshot.fex_interrupted"))]
+        }
         let stateURL = root.url.appendingPathComponent(uuid, isDirectory: true)
         func verify() throws {
             let current = try localInfo(Directory(stateURL))

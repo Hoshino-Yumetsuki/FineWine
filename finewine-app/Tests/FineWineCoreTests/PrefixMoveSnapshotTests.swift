@@ -263,6 +263,148 @@ final class PrefixMoveSnapshotTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: first.directory.deletingLastPathComponent().path), "the empty group goes too")
     }
 
+    func testSharedWineSnapshotCanBeListedRestoredAndDeleted() throws {
+        try plug("Shared", uuid: "S")
+        let prefix = try makePrefix("Game")
+        let snapshot = try store.takeSnapshot(of: prefix, on: .drive("S"))
+        let group = snapshot.directory.deletingLastPathComponent()
+        let header = snapshot.directory.appendingPathComponent(PrefixStore.snapshotInfoName)
+        let metadata = snapshot.contents.appendingPathComponent(PrefixStore.metadataName)
+        try fm.setAttributes([.posixPermissions: 0o664], ofItemAtPath: header.path)
+        XCTAssertEqual(store.snapshots().map(\.id), [snapshot.id], "the header alone can be group-writable")
+        for directory in [group.deletingLastPathComponent(), group, snapshot.directory, snapshot.contents] {
+            try fm.setAttributes([.posixPermissions: 0o775], ofItemAtPath: directory.path)
+        }
+        try fm.setAttributes([.posixPermissions: 0o664], ofItemAtPath: metadata.path)
+        let listed = try XCTUnwrap(store.snapshots(of: prefix.id).first)
+        XCTAssertEqual(listed.id, snapshot.id)
+        XCTAssertFalse(listed.isFEXSnapshot || listed.isFEXMetadataOnly)
+        XCTAssertEqual(try store.restorablePrefix(in: listed).metadata, prefix.metadata)
+
+        let patch = prefix.driveC.appendingPathComponent("patch.dll")
+        try Data("later".utf8).write(to: patch)
+        let restored = try store.restore(listed, over: prefix)
+        XCTAssertFalse(fm.fileExists(atPath: patch.path))
+        let copy = try store.restoreAsNew(listed, name: "Copy")
+        XCTAssertEqual(copy.place, .drive("S"))
+        XCTAssertEqual(try fm.attributesOfItem(atPath: header.path)[.posixPermissions] as? Int, 0o664)
+        XCTAssertEqual(try fm.attributesOfItem(atPath: snapshot.directory.path)[.posixPermissions] as? Int, 0o775)
+        try store.deleteSnapshot(listed)
+        XCTAssertFalse(fm.fileExists(atPath: group.path))
+        try assertLooksLikeTheGame(restored.directory)
+        try assertLooksLikeTheGame(copy.directory)
+    }
+
+    func testSharedWineSnapshotRejectsLinkedDirectoriesAndControlFiles() throws {
+        let prefix = try store.create(name: "Wine", runtimeID: "wine")
+        let snapshot = try store.takeSnapshot(of: prefix)
+        let group = snapshot.directory.deletingLastPathComponent()
+        let header = snapshot.directory.appendingPathComponent(PrefixStore.snapshotInfoName)
+        let metadata = snapshot.contents.appendingPathComponent(PrefixStore.metadataName)
+        try fm.setAttributes([.posixPermissions: 0o775], ofItemAtPath: snapshot.directory.path)
+
+        func assertRejected(_ item: URL) {
+            XCTAssertTrue(store.snapshots().isEmpty, item.path)
+            XCTAssertThrowsError(try store.restorablePrefix(in: snapshot), item.path)
+            XCTAssertThrowsError(try store.deleteSnapshot(snapshot), item.path)
+            XCTAssertTrue(fm.fileExists(atPath: item.path))
+        }
+        let outside = base.appendingPathComponent("outside")
+        for item in [group.deletingLastPathComponent(), group, snapshot.directory, snapshot.contents, header, metadata] {
+            try fm.moveItem(at: item, to: outside)
+            try fm.createSymbolicLink(at: item, withDestinationURL: outside)
+            assertRejected(item)
+            try fm.removeItem(at: item)
+            try fm.moveItem(at: outside, to: item)
+        }
+        for item in [header, metadata] {
+            try fm.linkItem(at: item, to: outside)
+            assertRejected(item)
+            try fm.removeItem(at: outside)
+        }
+        XCTAssertEqual(store.snapshots().map(\.id), [snapshot.id])
+    }
+
+    func testWineDeleteRequiresTheListedHeaderAndExactlyTwoVisibleComponents() throws {
+        let prefix = try store.create(name: "Wine", runtimeID: "wine")
+        let snapshot = try store.takeSnapshot(of: prefix)
+        let sibling = try store.takeSnapshot(of: prefix)
+        let group = snapshot.directory.deletingLastPathComponent()
+        try fm.setAttributes([.posixPermissions: 0o775], ofItemAtPath: group.path)
+        var stale = snapshot
+        stale.directory = sibling.directory
+        XCTAssertThrowsError(try store.deleteSnapshot(stale))
+        var wrongSize = snapshot
+        wrongSize.bytes += 1
+        XCTAssertThrowsError(try store.deleteSnapshot(wrongSize))
+
+        // A real, matching header is not authority to delete a different kind of folder.
+        let root = group.deletingLastPathComponent()
+        for path in ["top", ".hidden/item", "group/.staging", "group/nested/item"] {
+            var other = snapshot
+            other.directory = root.appendingPathComponent(path, isDirectory: true)
+            try fm.createDirectory(at: other.directory.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: snapshot.directory, to: other.directory)
+            XCTAssertThrowsError(try store.deleteSnapshot(other), path)
+            XCTAssertTrue(fm.fileExists(atPath: other.contents.path))
+        }
+        let external = base.appendingPathComponent("Important")
+        try fm.createDirectory(at: external, withIntermediateDirectories: false)
+        try fm.createSymbolicLink(at: snapshot.contents.appendingPathComponent("external"), withDestinationURL: external)
+        try store.deleteSnapshot(snapshot)
+        XCTAssertFalse(fm.fileExists(atPath: snapshot.directory.path))
+        XCTAssertTrue(fm.fileExists(atPath: external.path))
+        XCTAssertTrue(fm.fileExists(atPath: sibling.contents.path))
+    }
+
+    func testFEXEvidenceNeverFallsBackToSharedWineEvenWithAStaleWineHandle() throws {
+        let wine = try store.create(name: "Wine", runtimeID: "wine")
+        let snapshot = try store.takeSnapshot(of: wine)
+        let payload = snapshot.directory.appendingPathComponent("FEX", isDirectory: true)
+        let sentinel = snapshot.contents.appendingPathComponent(".finewine-snapshot")
+        let header = snapshot.directory.appendingPathComponent(PrefixStore.snapshotInfoName)
+        let metadata = snapshot.contents.appendingPathComponent(PrefixStore.metadataName)
+        let marker = wine.directory.appendingPathComponent("current")
+        try Data("keep".utf8).write(to: marker)
+        try fm.setAttributes([.posixPermissions: 0o664], ofItemAtPath: header.path)
+
+        func assertIncomplete(file: StaticString = #filePath, line: UInt = #line) throws {
+            let listed = try XCTUnwrap(store.snapshots().first, file: file, line: line)
+            XCTAssertTrue(listed.isFEXMetadataOnly, file: file, line: line)
+            XCTAssertFalse(listed.isFEXSnapshot, file: file, line: line)
+            for handle in [snapshot, listed] {
+                XCTAssertThrowsError(try store.restorablePrefix(in: handle), file: file, line: line)
+                XCTAssertThrowsError(try store.restore(handle, over: wine), file: file, line: line)
+                XCTAssertThrowsError(try store.restoreAsNew(handle, name: "Recovered"), file: file, line: line)
+                XCTAssertThrowsError(try store.deleteSnapshot(handle), "FEX still requires a trusted header", file: file, line: line)
+            }
+            XCTAssertEqual(try Data(contentsOf: marker), Data("keep".utf8), file: file, line: line)
+            XCTAssertEqual(store.list().map(\.id), [wine.id], file: file, line: line)
+        }
+
+        try fm.createDirectory(at: payload, withIntermediateDirectories: false)
+        try assertIncomplete()
+        // A removed guest and Wine-looking settings must not turn the remaining entry into Wine.
+        try Data(snapshot.id.uuidString.utf8).write(to: sentinel)
+        try fm.removeItem(at: payload)
+        try assertIncomplete()
+        try fm.removeItem(at: sentinel)
+        for item in [sentinel, payload] {
+            try fm.createSymbolicLink(atPath: item.path, withDestinationPath: "missing")
+            try assertIncomplete()
+            try fm.removeItem(at: item)
+        }
+
+        // An old backup has neither marker, and its other settings may no longer decode.
+        var legacy = wine
+        legacy.directory = snapshot.contents
+        legacy.metadata.runtimeID = RuntimeStore.fexRunnerID
+        try store.save(legacy)
+        try assertIncomplete()
+        try JSONEncoder().encode(["runtimeID": RuntimeStore.fexRunnerID]).write(to: metadata)
+        try assertIncomplete()
+    }
+
     func testSnapshotIsRefusedWhenTheDriveIsTooFull() throws {
         try plug("Small", uuid: "S", free: 10_000_000)
         let prefix = try makePrefix("Game")

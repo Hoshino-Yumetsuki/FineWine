@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// A Windows program installed in a prefix that FineWine can launch.
@@ -179,6 +180,7 @@ public struct PrefixStore {
     private let fm = FileManager.default
     // Test seam for an isolated runner HOME and a simulated capacity, never a prefix setting.
     var fexCreationVolume: DarwinFEXCreationVolume?
+    var fexSnapshotStates: DarwinFEXShaderCaches?
 
     public init(paths: FineWinePaths, volumes: VolumeProviding = SystemVolumes()) {
         self.paths = paths
@@ -200,14 +202,14 @@ public struct PrefixStore {
         return out
     }
 
-    private static var encoder: JSONEncoder {
+    static var encoder: JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         return encoder
     }
 
-    private static var decoder: JSONDecoder {
+    static var decoder: JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         return decoder
@@ -323,7 +325,31 @@ public struct PrefixStore {
 
     public func save(_ prefix: Prefix) throws {
         let data = try Self.encoder.encode(prefix.metadata)
-        try data.write(to: prefix.directory.appendingPathComponent(Self.metadataName), options: .atomic)
+        let url = prefix.directory.appendingPathComponent(Self.metadataName)
+        guard prefix.isFEXMetadataPrefix || hasFEXMetadata(at: prefix.directory) else {
+            return try data.write(to: url, options: .atomic)
+        }
+        // The launch claim is not a metadata lock: a program can be running
+        // when a tag changes. A restore, in contrast, must preserve the exact
+        // metadata inode for rollback, including while a drive is disconnected.
+        try fexSnapshotOperation {
+            let entry = try DarwinFEXLocalDirectory(prefix.directory)
+            guard flock(entry.fd, LOCK_EX | LOCK_NB) == 0 else { throw DarwinFEXShaderCaches.Failure.busy }
+            defer { _ = flock(entry.fd, LOCK_UN) }
+            let states = try fexSnapshotStates ?? DarwinFEXShaderCaches()
+            let disk = load(directory: prefix.directory)
+            let id = disk.flatMap { $0.isFEXMetadataPrefix ? $0.id : nil } ?? prefix.id
+            let stateURL = states.root.appendingPathComponent(id.uuidString.lowercased(), isDirectory: true)
+            let fd = open(stateURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            if fd >= 0 {
+                defer { close(fd) }
+                var info = stat()
+                guard fstatat(fd, DarwinFEXRestoreTransaction.marker, &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else {
+                    throw FineWineError(tr("snapshot.fex_interrupted"))
+                }
+            } else if errno != ENOENT { throw DarwinFEXSnapshot.unsafe }
+            try data.write(to: url, options: .atomic)
+        }
     }
 
     /// Renames the prefix. The folder keeps its name, so paths baked into shortcuts stay valid.
@@ -394,7 +420,7 @@ public struct PrefixStore {
         }
     }
 
-    private static func copyIdentity(of prefix: Prefix, as name: String) -> Prefix {
+    static func copyIdentity(of prefix: Prefix, as name: String) -> Prefix {
         var metadata = prefix.metadata
         metadata.id = UUID()
         metadata.name = name

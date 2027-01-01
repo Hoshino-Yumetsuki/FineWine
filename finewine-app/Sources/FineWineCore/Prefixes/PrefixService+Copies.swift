@@ -43,7 +43,7 @@ extension PrefixService {
                              progress: CopyProgress = CopyProgress()) throws -> PrefixSnapshot {
         wineAheadGate.hold(prefix.id)
         defer { wineAheadGate.release(prefix.id) }
-        try prepareForCopy(prefix)
+        if !prefix.isFEXMetadataPrefix { try prepareForCopy(prefix) }
         return try prefixes.takeSnapshot(of: prefix, note: note, on: place, progress: progress)
     }
 
@@ -57,7 +57,25 @@ extension PrefixService {
         wineAheadGate.hold(prefix.id)
         defer { wineAheadGate.release(prefix.id) }
         // Validate the actual backup, not just its listing, before stopping Wine or saving a rollback copy.
-        guard snapshot.prefixID == prefix.id, try prefixes.restorablePrefix(in: snapshot).id == prefix.id else {
+        guard snapshot.prefixID == prefix.id else { throw FineWineError(tr("snapshot.err_other_prefix")) }
+        if prefix.isFEXMetadataPrefix {
+            // Keep both the undo copy and replacement under one nonblocking runner lock.
+            // Resolve shortcut paths locally, never from a portable backup.
+            let existing = shortcuts.list().filter { $0.prefixID == prefix.id }
+            let result = try prefixes.longOperation {
+                try prefixes.restoreFEXSnapshot(snapshot, over: prefix, keepingCurrent: keepingCurrent,
+                                                 progress: progress, stage: stage) { programID in
+                    existing.first { $0.programID == programID }?.url.path
+                }
+            }
+            let live = Set(result.prefix.metadata.programs.map(\.id))
+            for shortcut in existing where !live.contains(shortcut.programID) {
+                try? shortcuts.remove(programID: shortcut.programID)
+            }
+            return result
+        }
+        let saved = try prefixes.restorablePrefix(in: snapshot)
+        guard saved.id == prefix.id, !saved.isFEXMetadataPrefix else {
             throw FineWineError(tr("snapshot.err_other_prefix"))
         }
         try prepareForCopy(prefix)

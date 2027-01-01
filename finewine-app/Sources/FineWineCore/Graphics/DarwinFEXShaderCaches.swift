@@ -16,7 +16,7 @@ public struct DarwinFEXShaderCaches: Sendable {
         try Self().clear(for: prefix)
     }
 
-    private let root: URL
+    let root: URL
     private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC
 
     // Match RunnerClient.processEnvironment. A test can supply an isolated home,
@@ -63,7 +63,7 @@ public struct DarwinFEXShaderCaches: Sendable {
 
     /// The scheduler and manual clear share the exact same trust boundary. No
     /// directory is created, and no missing owner record is ever adopted.
-    func withState<T>(id: UUID, directory: URL, exclusive: Bool,
+    func withState<T>(id: UUID, directory: URL, exclusive: Bool, recoveringRestore: Bool = false,
                       _ body: (Int32, URL, Data, () throws -> Void) throws -> T) throws -> T? {
         guard ShaderPreparation.isLocalShaderPath(directory), ShaderPreparation.isLocalShaderPath(root) else {
             throw Failure.unsafeState
@@ -88,6 +88,11 @@ public struct DarwinFEXShaderCaches: Sendable {
         // group, including shutdown. A stale socket is not a substitute for it.
         if exclusive && flock(state, LOCK_EX | LOCK_NB) != 0 {
             throw errno == EWOULDBLOCK ? Failure.busy : Failure.unsafeState
+        }
+        // Only startup rollback can use a partially restored tree. This is also checked
+        // in runner.py after taking the same lock, before it consumes any guest files.
+        if !(recoveringRestore && exclusive), try Self.lookup(DarwinFEXRestoreTransaction.marker, at: state) != nil {
+            throw FineWineError(tr("snapshot.fex_interrupted"))
         }
         let data = try Self.verifyOwner(state: state, path: path, uuid: uuid)
         let url = root.appendingPathComponent(uuid, isDirectory: true)
@@ -143,7 +148,7 @@ public struct DarwinFEXShaderCaches: Sendable {
         guard try record("runner.owner", at: state, limit: expected.count, privateFile: true) == expected else {
             throw Failure.unsafeState
         }
-        for marker in ["drive_c", "dosdevices", "system.reg"] {
+        for marker in ["drive_c", "dosdevices", "system.reg", DarwinFEXSnapshot.sentinel] {
             guard try lookup(marker, at: prefix) == nil else { throw Failure.unsafeState }
         }
         // Bound parsing independently of the number of programs in the prefix.
