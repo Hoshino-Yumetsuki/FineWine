@@ -104,6 +104,15 @@ public struct DarwinFEXLaunchPolicy: Encodable {
         return !guestNames.isDisjoint(with: fixes.environment.keys) || !libraries.isDisjoint(with: fixes.dllOverrides.keys)
     }
 
+    /// List known defaults even when disabled, but never advertise a DLL the guest won't load.
+    static func knownFixes(executable: String, steamAppID: String?, kinds: Set<GameFixKind>) -> [KnownGameFix] {
+        let arguments = kinds.contains(.launchArguments) ? GameFixes.knownArguments(forWindowsPath: executable) : []
+        guard let id = steamAppID else { return arguments }
+        var fixes = GameFixes.fixes(forSteamAppID: id)
+        fixes.dllOverrides = fixes.dllOverrides.filter { libraries.contains($0.key) }
+        return arguments + fixes.list(source: GameFixTable.bundled.sources[id] ?? "").filter { kinds.contains($0.kind) }
+    }
+
     /// The original API remains the baseline for runners with only launch-policy.v1.
     public static func allowedNames(compatibilityOptions: Bool, chromiumDefaults: Bool = false) -> Set<String> {
         let names = compatibilityOptions ? extendedNames : allowedNames

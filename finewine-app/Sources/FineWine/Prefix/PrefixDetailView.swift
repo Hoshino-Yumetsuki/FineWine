@@ -93,11 +93,42 @@ struct PrefixTagLine: View {
     let prefix: Prefix
     @Binding var section: PrefixSection
     @State private var knownFixes: [KnownGameFix] = []
+    @State private var fexResult: (request: FEXGameFixRequest, list: FEXGameFixList)?
+    @State private var runtimeRevision = 0
 
     var body: some View {
+        if prefix.isFEXMetadataPrefix {
+            let request = FEXGameFixRequest(prefix: prefix, runtime: model.runtime(for: prefix),
+                                            busy: model.busy[prefix.id] != nil, running: model.isRunning(prefix),
+                                            launches: model.running[prefix.id] ?? [], runtimeRevision: runtimeRevision)
+            tags(fexFixes: fexResult?.request == request ? fexResult?.list : nil)
+                .onReceive(model.$runtimes.dropFirst()) { _ in runtimeRevision += 1 }
+                .task(id: request) {
+                    guard !Task.isCancelled else { return }
+                    fexResult = nil
+                    guard request.canLoad, let runtime = request.runtime else { return }
+                    let service = UncheckedBox(model.service)
+                    let list = await Task.detached(priority: .utility) { [prefix] () -> FEXGameFixList? in
+                        let runner = runtime.runnerSettings
+                        guard !runner.fexGameFixKinds.isEmpty else { return nil }
+                        // Do not contend for a launch lock while starting or running a game.
+                        // Saved changes still have a useful read-only summary in that case.
+                        let known = request.running || !request.launches.isEmpty ? [] : service.value.knownGameFixes(prefix)
+                        return FEXGameFixList(known: known, changes: prefix.metadata.settings.gameFixChanges, runner: runner)
+                    }.value
+                    guard !Task.isCancelled, let list else { return }
+                    fexResult = (request, list)
+                }
+        } else {
+            tags(fexFixes: nil)
+                .findsKnownGameFixes(of: prefix, runtimeID: model.runtime(for: prefix)?.id, found: $knownFixes)
+        }
+    }
+
+    private func tags(fexFixes: FEXGameFixList?) -> some View {
         let busy = model.busy[prefix.id] != nil
         let fex = prefix.isFEXMetadataPrefix
-        FlowLayout(spacing: 6) {
+        return FlowLayout(spacing: 6) {
             // The metadata folder is neither the location nor the size of FEX's C: drive.
             if !fex {
                 PillMenu(text: model.placeName(prefix.place), symbol: model.placeSymbol(prefix.place)) {
@@ -123,8 +154,12 @@ struct PrefixTagLine: View {
                 Pill(text: l10n.tr("steam.prefix_pill"), symbol: "gamecontroller.fill", tint: Look.accent)
                     .help(l10n.tr("steam.prefix_pill_help", appID))
             }
-            if !model.isOnRunner(prefix), !knownFixes.isEmpty || !prefix.metadata.settings.gameFixChanges.isEmpty {
-                GameFixesTag(prefix: prefix, known: knownFixes)
+            if fex {
+                if let fexFixes {
+                    GameFixesTag(prefix: prefix, content: .fex(fexFixes) { section = .configuration })
+                }
+            } else if !model.isOnRunner(prefix), !knownFixes.isEmpty || !prefix.metadata.settings.gameFixChanges.isEmpty {
+                GameFixesTag(prefix: prefix, content: .wine(knownFixes))
             }
             if let profile = model.profile(for: prefix) {
                 Pill(text: profile.settings == prefix.metadata.settings
@@ -141,7 +176,6 @@ struct PrefixTagLine: View {
             }
             ForEach(model.tags(for: prefix)) { TagPill(tag: $0) }
         }
-        .findsKnownGameFixes(of: prefix, runtimeID: model.runtime(for: prefix)?.id, found: $knownFixes)
     }
 }
 

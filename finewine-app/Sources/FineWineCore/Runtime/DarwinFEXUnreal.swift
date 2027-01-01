@@ -29,11 +29,7 @@ public struct DarwinFEXUnreal: Codable, Equatable, Sendable {
         guard stateFD >= 3, input.count <= 32 * 1024,
               let request = try? JSONDecoder().decode(Request.self, from: input) else { throw invalid }
         if request.isCommand == true { return 0 }
-        let path = request.windowsPath
-        guard path.hasPrefix(#"C:\"#) || path.hasPrefix(#"c:\"#), path.utf8.count <= 4096 else { throw invalid }
-        var parts = String(path.dropFirst(3)).components(separatedBy: "\\")
-        guard parts.count <= 64, parts.allSatisfy(validName), let exe = parts.popLast(),
-              exe.lowercased().hasSuffix(".exe"), exe.count > 4 else { throw invalid }
+        let (parts, exe) = try executable(request.windowsPath)
         // A dup shares the runner's flock. A distinct open of an active state cannot
         // acquire it. Do not explicitly unlock it: the runner owns the claim until exit.
         let state = try Directory(taking: dup(stateFD))
@@ -42,7 +38,8 @@ public struct DarwinFEXUnreal: Codable, Equatable, Sendable {
         guard let drive = try state.directory(["home", "prefix", "drive_c"]),
               let folder = try drive.directory(parts), try folder.regular(exe) != nil else { return 0 }
 
-        let id = try request.steamAppID ?? steamID(in: parts, drive: drive)
+        var lookup = SteamLookup()
+        let id = try request.steamAppID ?? lookup.steamID(in: parts, drive: drive)
         // Reuse this locked lookup even for non-Unreal games. The ini opt-out
         // is independent of ordinary guest fixes; the prefix ID always wins.
         if request.steamAppID == nil, let id, DarwinFEXLaunchPolicy.hasGuestFixes(id) { detectedGame(id) }
@@ -50,6 +47,44 @@ public struct DarwinFEXUnreal: Codable, Equatable, Sendable {
             try project(for: String(exe.dropLast(4)), in: folder, path: parts)
         }) else { return 0 }
         return try edit(edits, drive: drive)
+    }
+
+    private static func executable(_ path: String) throws -> ([String], String) {
+        guard path.hasPrefix(#"C:\"#) || path.hasPrefix(#"c:\"#), path.utf8.count <= 4096 else { throw invalid }
+        var parts = String(path.dropFirst(3)).components(separatedBy: "\\")
+        guard parts.count <= 64, parts.allSatisfy(validName), let exe = parts.popLast(),
+              exe.lowercased().hasSuffix(".exe"), exe.count > 4 else { throw invalid }
+        return (parts, exe)
+    }
+
+    /// Read only the snapshot supplied by withState. No project detection, INI edits or library walk.
+    static func knownFixes(stateFD: Int32, metadata: Data, kinds: Set<GameFixKind>) throws -> [KnownGameFix] {
+        struct Saved: Decodable { let programs: [Program]; let steamAppID: String? }
+        guard metadata.count <= 2 << 20 else { return [] }
+        let saved = try JSONDecoder().decode(Saved.self, from: metadata)
+        guard saved.programs.count <= 256,
+              let drive = try Directory(taking: dup(stateFD)).directory(["home", "prefix", "drive_c"]) else { return [] }
+        // Match runner.py's launch context: only a complete ASCII decimal ID overrides local detection.
+        let explicit = saved.steamAppID.flatMap { id in
+            (1...12).contains(id.utf8.count) && id.utf8.allSatisfy { (48...57).contains($0) } ? id : nil
+        }
+        var lookup = SteamLookup(remainingProbes: 512, remainingBytes: 8 << 20)
+        // Each path can be walked again for the three markers and the library root.
+        var remainingComponents = 1024
+        var paths = Set<String>(), seen = Set<KnownGameFix>(), result = [KnownGameFix]()
+        for program in saved.programs where !program.isCommand && program.runnerKey == nil {
+            guard let (parts, exe) = try? executable(program.windowsPath),
+                  parts.first?.lowercased() != "windows", paths.insert(program.windowsPath).inserted else { continue }
+            remainingComponents -= parts.count + 1
+            guard remainingComponents >= 0 else { return [] }
+            guard let folder = try? drive.directory(parts), (try? folder.regular(exe)) != nil else { continue }
+            do {
+                let id = try explicit ?? lookup.steamID(in: parts, drive: drive)
+                let fixes = DarwinFEXLaunchPolicy.knownFixes(executable: exe, steamAppID: id, kinds: kinds)
+                result += fixes.filter { seen.insert($0).inserted }
+            } catch { continue } // An unsafe marker is not permission to try another folder.
+        }
+        return result
     }
 
     private static let invalid = FineWineError("invalid FEX Unreal Engine request")
@@ -79,29 +114,40 @@ public struct DarwinFEXUnreal: Codable, Equatable, Sendable {
         return nil
     }
 
-    /// Like SteamAppIDFinder, but never walk above drive_c. Only probe manifests
-    /// of games with an actual guest or INI fix, never enumerate a Steam library.
-    private static func steamID(in parts: [String], drive: Directory) throws -> String? {
-        for depth in 0...min(2, parts.count) {
-            if let parent = try drive.directory(Array(parts.dropLast(depth))),
-               let marker = try parent.read("steam_appid.txt", limit: 256),
-               let text = String(data: marker.data, encoding: .utf8), let id = SteamAppIDFinder.digits(text) { return id }
-        }
-        guard let common = parts.lastIndex(where: { $0.lowercased() == "common" }), common > 0,
-              parts[common - 1].lowercased() == "steamapps", common + 1 < parts.count,
-              let steam = try drive.directory(Array(parts.prefix(common))) else { return nil }
-        var matched: String?
-        for (id, fixes) in GameFixTable.bundled.games where fixes.unrealEngine != nil || DarwinFEXLaunchPolicy.hasGuestFixes(id) {
-            if let manifest = try steam.read("appmanifest_\(id).acf", limit: 1 << 20),
-               let text = String(data: manifest.data, encoding: .utf8),
-               SteamAppIDFinder.installDir(inManifest: text)?.caseInsensitiveCompare(parts[common + 1]) == .orderedSame {
-                // Two manifests claiming one directory are ambiguous. Never choose
-                // an override according to dictionary enumeration order.
-                guard matched == nil else { return nil }
-                matched = id
+    /// Probe only bundled IDs with guest consumers. Cache one complete set per steamapps
+    /// directory during a preview; a partial scan cannot establish an unambiguous match.
+    private struct SteamLookup {
+        var remainingProbes = Int.max
+        var remainingBytes = Int.max
+        var libraries = [[String]: [(id: String, folder: String)]]()
+
+        mutating func steamID(in parts: [String], drive: Directory) throws -> String? {
+            for depth in 0...min(2, parts.count) {
+                if let parent = try drive.directory(Array(parts.dropLast(depth))),
+                   let marker = try parent.read("steam_appid.txt", limit: 256),
+                   let text = String(data: marker.data, encoding: .utf8), let id = SteamAppIDFinder.digits(text) { return id }
             }
+            guard let common = parts.lastIndex(where: { $0.lowercased() == "common" }), common > 0,
+                  parts[common - 1].lowercased() == "steamapps", common + 1 < parts.count else { return nil }
+            let library = Array(parts.prefix(common))
+            if libraries[library] == nil {
+                guard let steam = try drive.directory(library) else { return nil }
+                var entries = [(id: String, folder: String)]()
+                for (id, fixes) in GameFixTable.bundled.games {
+                    guard fixes.unrealEngine != nil || DarwinFEXLaunchPolicy.hasGuestFixes(id) else { continue }
+                    guard remainingProbes > 0 else { throw unsafe }
+                    remainingProbes -= 1
+                    let limit = min(remainingBytes, 1 << 20)
+                    guard let manifest = try steam.read("appmanifest_\(id).acf", limit: limit) else { continue }
+                    remainingBytes -= manifest.data.count
+                    if let text = String(data: manifest.data, encoding: .utf8),
+                       let folder = SteamAppIDFinder.installDir(inManifest: text) { entries.append((id, folder)) }
+                }
+                libraries[library] = entries
+            }
+            let matches = libraries[library]?.filter { $0.folder.caseInsensitiveCompare(parts[common + 1]) == .orderedSame }
+            return matches?.count == 1 ? matches?.first?.id : nil
         }
-        return matched
     }
 
     private static func edit(_ edits: LaunchPlanner.UnrealPolicy.Edits, drive: Directory) throws -> Int {

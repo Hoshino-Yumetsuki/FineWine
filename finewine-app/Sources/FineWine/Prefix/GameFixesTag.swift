@@ -1,13 +1,16 @@
 import SwiftUI
 import FineWineCore
 
-/// The "Game fixes" tag of a prefix whose games have known fixes, or fixes the user added.
-/// FineWine applies them by itself; a click opens a panel that says so, with one switch to turn
-/// them off and, under Advanced, each fix.
+/// The same pill opens Wine's editor or a read-only view of FEX's saved settings.
 struct GameFixesTag: View {
+    enum Content {
+        case wine([KnownGameFix])
+        case fex(FEXGameFixList, configure: () -> Void)
+    }
+
     @ObservedObject private var l10n = LanguageManager.shared
     let prefix: Prefix
-    let known: [KnownGameFix]
+    let content: Content
     @State private var showingPanel = false
 
     var body: some View {
@@ -17,10 +20,96 @@ struct GameFixesTag: View {
                  symbol: on ? "checkmark" : "wrench.and.screwdriver")
         }
         .buttonStyle(PillButtonStyle())
-        .help(l10n.tr("gamefix.tag_help"))
+        .help(l10n.tr(prefix.isFEXMetadataPrefix ? "gamefix.choose_label" : "gamefix.tag_help"))
         .popover(isPresented: $showingPanel, arrowEdge: .bottom) {
-            GameFixesPanel(prefix: prefix, known: known) { showingPanel = false }
+            switch content {
+            case .wine(let known):
+                GameFixesPanel(prefix: prefix, known: known) { showingPanel = false }
+            case .fex(let list, let configure):
+                FEXGameFixesPanel(list: list, on: on) {
+                    showingPanel = false
+                    configure()
+                }
+            }
         }
+    }
+}
+
+/// A stopped runner may release its drive without changing any program paths. A
+/// reinstall can also replace its receipt while keeping the same runtime ID.
+struct FEXGameFixRequest: Equatable {
+    let prefix: Prefix
+    let runtime: WineRuntime?
+    let busy: Bool
+    let running: Bool
+    // A quick restart can change the launchers without an observable stopped state.
+    let launches: Set<Int32>
+    let runtimeRevision: Int
+
+    var canLoad: Bool {
+        !busy && FEXProgramDraft.supports(prefix.metadata) && runtime?.id == RuntimeStore.fexRunnerID && runtime?.isRunner == true
+    }
+}
+
+/// Core owns game identification and sources. Only the choices exposed by the
+/// negotiated FEX settings picker count as changes, even for imported profiles.
+struct FEXGameFixList {
+    let known: [KnownGameFix]
+    let changed: [GameFixKind]
+    private let changes: GameFixChanges
+
+    init?(known: [KnownGameFix], changes: GameFixChanges, runner: RunnerSettings) {
+        let kinds = runner.fexGameFixKinds
+        self.known = known.filter { kinds.contains($0.kind) }
+        self.changes = changes
+        changed = kinds.filter { changes.replaces($0) || changes.off.contains($0) }
+        if self.known.isEmpty && changed.isEmpty { return nil }
+    }
+
+    func usesKnown(_ fix: KnownGameFix, enabled: Bool) -> Bool {
+        enabled && !changed.contains(fix.kind)
+    }
+
+    func changeSummary(_ kind: GameFixKind) -> String {
+        if kind == .processorLimit, let limit = changes.processorLimit {
+            return tr("profile.change_other_value", kind.summary(String(limit)))
+        }
+        return changes.added.contains(kind) ? tr("profile.change_on", FEXLaunchControls.title(kind)) : kind.offSummary
+    }
+}
+
+private struct FEXGameFixesPanel: View {
+    @ObservedObject private var l10n = LanguageManager.shared
+    let list: FEXGameFixList
+    let on: Bool
+    let configure: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(l10n.tr(list.known.isEmpty ? "gamefix.choose_label" : "gamefix.panel_title")).font(.headline)
+            if !on { Text(l10n.tr("gamefix.panel_off")).foregroundStyle(.secondary) }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(list.known) { fix in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(fix.summary).strikethrough(!list.usesKnown(fix, enabled: on))
+                            Text(l10n.tr("gamefix.source", fix.source)).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    if !list.known.isEmpty && !list.changed.isEmpty { Divider() }
+                    ForEach(list.changed, id: \.self) { kind in
+                        Text(list.changeSummary(kind)).strikethrough(!on)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 320)
+            .fixedSize(horizontal: false, vertical: true)
+            Button(l10n.tr("detail.tab_config"), action: configure).fwButton()
+        }
+        .padding(16)
+        .frame(width: 400, alignment: .leading)
+        .environment(\.layoutDirection, l10n.layoutDirection)
     }
 }
 
