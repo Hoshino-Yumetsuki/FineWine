@@ -79,17 +79,94 @@ final class RunCommandLogTests: XCTestCase {
         }
     }
 
+    func testParsedTargetControlsEnvironmentAndLoggingTogether() throws {
+        let x64 = prefix()
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                features: ["fex.darwin.v1", "fex.launch-policy.v1", "fex.msi.v1"])
+        let runner = RunnerSettings(fexHello: hello)
+        var target = RunCommandTarget(prefixID: x64.id)
+        target.variables = [.init(name: "AppFlag", value: "two words")]
+        target.logging = true
+        target.logFile = chosen
+        let installer = #""/example/Setup File.MSI" /QUIET"#
+        let msi = try XCTUnwrap(target.fexCommand(installer, in: x64, hello: hello))
+        XCTAssertFalse(msi.allowsOptions)
+        XCTAssertTrue(msi.program.environment.isEmpty)
+        XCTAssertEqual(msi.program.arguments, ["/QUIET"])
+        XCTAssertNil(target.commandLog(for: msi.program, in: x64, runner: runner, onRunner: true, defaultFile: fallback))
+        for line in [#""C:\Program Files\Tool.exe" "read me.msi""#, #""/example/Mac Tool.EXE" "read me.msi""#] {
+            let exe = try XCTUnwrap(target.fexCommand(line, in: x64, hello: hello))
+            XCTAssertTrue(exe.allowsOptions)
+            XCTAssertTrue(exe.program.isCommand)
+            XCTAssertEqual(exe.program.arguments, ["read me.msi"])
+            XCTAssertEqual(exe.program.environment, target.variables)
+            XCTAssertEqual(target.commandLog(for: exe.program, in: x64, runner: runner, onRunner: true, defaultFile: fallback)?.file, chosen)
+        }
+        for line in ["", "notepad", #"C:\a.txt"#, #"C:\Setup.msi"#, #""C:\broken.exe"#, installer + " /qn",
+                     "https://example.invalid/a.exe", "relative.exe", "/example/setup.msi /bad"] {
+            XCTAssertNil(target.fexCommand(line, in: x64, hello: hello), line)
+        }
+    }
+
+    func testPastedExistingMSIWithSpacesUsesTheParsedPathNotTheFirstWord() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()) Setup.msi")
+        try Data().write(to: file, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let x64 = prefix()
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                features: ["fex.darwin.v1", "fex.launch-policy.v1", "fex.msi.v1"])
+        var target = RunCommandTarget(prefixID: x64.id)
+        target.variables = [.init(name: "AppFlag", value: "private")]
+        let candidate = try XCTUnwrap(target.fexCommand(file.path, in: x64, hello: hello))
+        XCTAssertEqual(candidate.program.windowsPath, file.path)
+        XCTAssertTrue(candidate.program.arguments.isEmpty)
+        XCTAssertTrue(candidate.program.environment.isEmpty)
+        XCTAssertFalse(candidate.allowsOptions)
+    }
+
+    func testCommandNeedsCurrentFEXTargetAndIndependentReceipts() throws {
+        let x64 = prefix()
+        let exe = #"C:\windows\system32\notepad.exe"#
+        let msi = "/example/setup.msi"
+        var target = RunCommandTarget(prefixID: x64.id)
+        target.variables = [.init(name: "AppFlag", value: "private")]
+        var hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: ["fex.darwin.v1", "fex.msi.v1"])
+        XCTAssertNil(target.fexCommand(exe, in: x64, hello: nil))
+        XCTAssertNotNil(target.fexCommand(msi, in: x64, hello: hello))
+        let legacy = try XCTUnwrap(target.fexCommand(exe, in: x64, hello: hello))
+        XCTAssertFalse(legacy.allowsOptions)
+        XCTAssertTrue(legacy.program.environment.isEmpty)
+        hello.features = ["fex.darwin.v1", "fex.launch-policy.v1"]
+        XCTAssertNil(target.fexCommand(msi, in: x64, hello: hello))
+        XCTAssertEqual(target.fexCommand(exe, in: x64, hello: hello)?.program.environment, target.variables)
+        for other in [prefix(target: nil), prefix(target: "wrong"), prefix(runtime: "vm"), prefix(runtime: "wine", target: nil)] {
+            let selected = RunCommandTarget(prefixID: other.id)
+            XCTAssertNil(selected.fexCommand(exe, in: other, hello: hello))
+        }
+    }
+
     func testSwitchingPrefixDiscardsOptInFileAndChannelsEvenWhenSwitchingBack() throws {
         let a = prefix(), b = prefix(), wine = prefix(runtime: "wine", target: nil)
-        let runner = mode(["fex.darwin.v1", "fex.launch-policy.v1"])
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: ["fex.darwin.v1", "fex.launch-policy.v1"])
+        let runner = RunnerSettings(fexHello: hello)
         let exe = try Program.command(#"C:\Game.exe"#, in: a, onRunner: true)
         var target = RunCommandTarget(prefixID: a.id)
         for next in [b, wine, a] {
+            let variable = EnvironmentVariable(name: "AppFlag", value: "private")
+            target.variables = [variable]
             target.logging = true
             target.logFile = chosen
             target.channels = "+loaddll"
+            target.select(target.prefixID)
+            XCTAssertEqual(target.variables, [variable])
+            XCTAssertEqual(target.logFile, chosen)
+            XCTAssertNil(target.fexCommand(exe.windowsPath, in: next, hello: hello))
             XCTAssertNil(target.commandLog(for: exe, in: next, runner: runner, onRunner: true, defaultFile: fallback))
             target.select(next.id)
+            XCTAssertTrue(target.variables.isEmpty)
+            if next.isFEXMetadataPrefix {
+                XCTAssertEqual(target.fexCommand(exe.windowsPath, in: next, hello: hello)?.program.environment, [])
+            }
             XCTAssertFalse(target.logging)
             XCTAssertNil(target.logFile)
             XCTAssertEqual(target.channels, "")

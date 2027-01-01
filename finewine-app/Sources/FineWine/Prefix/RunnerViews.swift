@@ -126,6 +126,7 @@ enum RunnerSettings: Equatable, Sendable {
             visible.pipelineArchiveLimit = settings.pipelineArchiveLimit
         }
         var problems = visible.validationProblems()
+        if let problem = DarwinFEXPlan.debugChannelsProblem(for: settings) { problems.append(problem) }
         if showsCompatibilityOptions {
             do { _ = try DarwinFEXLaunchPolicy.compatibilityOptions(from: settings.environment) }
             catch { problems.append(error.localizedDescription) }

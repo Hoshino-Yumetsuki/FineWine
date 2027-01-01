@@ -28,7 +28,7 @@ public struct FEXProfileApplication {
         do {
             _ = try DarwinFEXLaunchPolicy.compatibilityOptions(from: after.used.environment)
             _ = try DarwinFEXLaunchPolicy.disableChromiumDefaults(from: after.used.environment)
-            problem = after.used.validationProblems().first
+            problem = DarwinFEXPlan.debugChannelsProblem(for: after.used) ?? after.used.validationProblems().first
         } catch {
             problem = error.localizedDescription
         }

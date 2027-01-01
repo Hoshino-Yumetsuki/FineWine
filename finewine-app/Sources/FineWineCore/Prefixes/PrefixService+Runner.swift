@@ -266,14 +266,20 @@ extension PrefixService {
                         onExit: @escaping @Sendable (Int32) -> Void) throws -> Int32 {
         var environment = program.environment
         var output: URL?
-        if let commandLog, program.isCommand, setup.runtime.id == RuntimeStore.fexRunnerID {
-            guard FEXProgramDraft.supports(prefix.metadata), setup.target == RuntimeStore.fexTarget,
-                  setup.runtime.runnerHello?.fexSettingsFeatures?.contains(.launchPolicy) == true,
-                  program.runnerKey == nil, program.windowsPath.lowercased().hasSuffix(".exe") else {
-                throw FineWineError(tr("command.invalid"))
+        if program.isCommand, setup.runtime.id == RuntimeStore.fexRunnerID {
+            // Saved commands can predate the sheet's checks or a change of runner.
+            let hello = setup.runtime.runnerHello
+            guard setup.target == RuntimeStore.fexTarget, let target = FEXCommandTarget(program, hello: hello) else {
+                throw FineWineError(tr("command.fex_invalid"))
             }
-            environment = try DarwinFEXCommand.environment(for: program, settings: prefix.metadata.settings, log: commandLog)
-            output = commandLog.file
+            if let commandLog {
+                guard FEXProgramDraft.supports(prefix.metadata), target != .localMSI,
+                      hello?.fexSettingsFeatures?.contains(.launchPolicy) == true else {
+                    throw FineWineError(tr("command.invalid"))
+                }
+                environment = try DarwinFEXCommand.environment(for: program, settings: prefix.metadata.settings, log: commandLog)
+                output = commandLog.file
+            }
         }
         if program.isCommand, program.windowsPath.hasPrefix("/") {
             return try launchOnRunner(executable: URL(fileURLWithPath: program.windowsPath), arguments: program.arguments,
@@ -325,7 +331,7 @@ extension PrefixService {
         let result = runnerResultFile(forLog: log)
         if ext == "msi", setup.runtime.id == RuntimeStore.fexRunnerID {
             guard setup.runtime.runnerHello?.has("fex.msi.v1") == true, environment.isEmpty,
-                  arguments.isEmpty || (arguments.count == 1 && ["/qn", "/quiet"].contains(arguments[0].lowercased())) else {
+                  FEXCommandTarget.acceptsMSIArguments(arguments) else {
                 throw FineWineError(tr("runner.err_file_kind", executable.lastPathComponent))
             }
         }

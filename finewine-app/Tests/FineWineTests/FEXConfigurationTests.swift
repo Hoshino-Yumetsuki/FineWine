@@ -250,6 +250,47 @@ final class FEXConfigurationTests: XCTestCase {
         XCTAssertEqual(RunnerSettings.standard.validationProblems(for: settings), settings.validationProblems())
     }
 
+    func testDebugChannelsMatchThePlanBeforeApplyAndProfileUse() throws {
+        var prefix = PrefixMetadata(name: "Guest", runtimeID: RuntimeStore.fexRunnerID)
+        prefix.runnerTarget = "x64"
+        let limit = "+" + String(repeating: "a", count: 1023)
+        let cases: [(field: String, effective: String?)] = [
+            ("", "-all"), ("-all", "-all"), ("err+all", "err+all"), ("+seh,+tid", "+seh,+tid"), (limit, limit),
+            ("abc", nil), ("+seh,", nil), ("+seh\n", nil), (limit + "a", nil)
+        ]
+        for logging in [false, true] {
+            for (field, effective) in cases {
+                var settings = PrefixSettings()
+                settings.debugChannels = field
+                settings.debugLogging = logging
+                let problem = effective == nil ? tr("config.fex_debug_invalid") : nil
+                for runner in [RunnerSettings.fex, .fexDisplay([])] {
+                    XCTAssertEqual(runner.validationProblems(for: settings), [problem].compactMap { $0 }, field.debugDescription)
+                }
+                XCTAssertTrue(RunnerSettings.standard.validationProblems(for: settings).isEmpty)
+                let profile = SettingsProfile(name: "Example", settings: settings)
+                for shared in [false, true] {
+                    let review = try XCTUnwrap(FEXProfileApplication(prefix: prefix, edited: nil, profile: profile,
+                                                                     shared: shared, display: nil, features: []))
+                    XCTAssertEqual(review.problem, problem, field.debugDescription)
+                }
+                if let effective {
+                    let expected = logging && effective == "-all" ? PrefixSettings.debugLoggingWineChannels : effective
+                    XCTAssertEqual(try DarwinFEXPlan(settings: settings, displayScale: 1).debugChannels, expected)
+                } else {
+                    XCTAssertThrowsError(try DarwinFEXPlan(settings: settings, displayScale: 1))
+                }
+            }
+        }
+    }
+
+    func testDebugHelpMatchesTheRunner() {
+        XCTAssertTrue(ConfigCategory.diagnostics.matches(tr("config.fex_debug_detail"), runner: .fex))
+        XCTAssertFalse(ConfigCategory.diagnostics.matches(tr("config.fex_debug_detail"), runner: .standard))
+        XCTAssertTrue(ConfigCategory.diagnostics.matches(tr("config.debug_footnote"), runner: .standard))
+        XCTAssertFalse(ConfigCategory.diagnostics.matches(tr("config.debug_footnote"), runner: .fex))
+    }
+
     func testArchiveManagementDoesNotRequireMetalFXOrEnableSharedCacheActions() {
         let archive = mode([darwin, "fex.pipeline-archive.v1"])
         XCTAssertFalse(archive.showsDisplay || archive.showsMetalFX || archive.showsShaderOverlay)

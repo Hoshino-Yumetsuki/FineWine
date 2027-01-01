@@ -122,12 +122,10 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
         unreal = DarwinFEXUnreal(settings: settings)
         compatibilityOptions = try DarwinFEXLaunchPolicy.compatibilityOptions(from: settings.environment)
         disableChromiumDefaults = try DarwinFEXLaunchPolicy.disableChromiumDefaults(from: settings.environment)
-        debugChannels = settings.defaultWineDebugChannels
-        guard debugChannels.utf8.count <= 1024,
-              debugChannels.range(of: #"\A(?:(?:trace|warn|err|fixme)?[+-][a-zA-Z0-9_]+)(?:,(?:trace|warn|err|fixme)?[+-][a-zA-Z0-9_]+)*\z"#,
-                                  options: .regularExpression) != nil else {
+        guard let channels = Self.validatedDebugChannels(for: settings) else {
             throw FineWineError("invalid Wine debug channel list")
         }
+        debugChannels = channels
         fex = settings.fexCompilerOptions.flatMap { name, value in
             if name == "FEX_SMCCHECKS" { return ["--smc=\(value)"] }
             return ["--fex-config", "\(name.dropFirst(4))=\(value)"]
@@ -136,6 +134,18 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
         // Only the prefix can opt in. As in LaunchPlanner, the last assignment wins.
         nativeSyscalls = variables.last { $0.name == "WINE_HACK_NATIVE_SYSCALLS" }?.value == "1"
         locale = try Self.wineLocale(variables, manualCodePage: settings.nonUnicodeLanguage.unixLocale != nil)
+    }
+
+    public static func debugChannelsProblem(for settings: PrefixSettings) -> String? {
+        validatedDebugChannels(for: settings) == nil ? tr("config.fex_debug_invalid") : nil
+    }
+
+    private static func validatedDebugChannels(for settings: PrefixSettings) -> String? {
+        let channels = settings.defaultWineDebugChannels
+        guard channels.utf8.count <= 1024,
+              channels.range(of: #"\A(?:(?:trace|warn|err|fixme)?[+-][a-zA-Z0-9_]+)(?:,(?:trace|warn|err|fixme)?[+-][a-zA-Z0-9_]+)*\z"#,
+                             options: .regularExpression) != nil else { return nil }
+        return channels
     }
 
     private static func wineLocale(_ variables: [(name: String, value: String)],

@@ -119,7 +119,7 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
             if runner.showsSyncMode { visible += ["config.sync_label", "config.sync_detail"] }
             return visible
         case .advanced:
-            var visible = ["command.title", "command.detail"]
+            var visible = ["command.title", "command.fex_detail"]
             if runner.showsRegistry {
                 visible += ["config.dll_overrides_card", "config.dll_overrides_footnote", "config.add_override",
                             "config.remove_override", "config.order_label"]
@@ -132,7 +132,7 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
             return visible
         case .diagnostics:
             guard runner.usesFEX else { return nil }
-            return keys.filter { $0.hasPrefix("config.health_") } + ["config.debug_card", "config.debug_footnote", "config.debug_logging_title"]
+            return keys.filter { $0.hasPrefix("config.health_") } + ["config.debug_card", "config.fex_debug_detail", "config.debug_logging_title"]
         case .appearance:
             var visible: [String] = []
             if runner.showsMacAppearance { visible.append("config.mac_appearance_title") }
@@ -1029,7 +1029,7 @@ struct ConfigurationTab: View {
             if runner.showsWineSettings { HangSnapshotCard(prefix: prefix) }
 
             Card(title: l10n.tr("config.debug_card"), symbol: "ladybug",
-                 footnote: l10n.tr("config.debug_footnote")) {
+                 footnote: l10n.tr(fex ? "config.fex_debug_detail" : "config.debug_footnote")) {
                 TextField("-all", text: $draft.debugChannels)
                     .textFieldStyle(.roundedBorder)
                     .font(.body.monospaced())
@@ -1106,7 +1106,7 @@ struct ConfigurationTab: View {
 
         HStack(spacing: 12) {
             Image(systemName: "play.rectangle").foregroundStyle(Look.accent)
-            Text(l10n.tr("command.detail"))
+            Text(l10n.tr(prefix.isFEXMetadataPrefix ? "command.fex_detail" : "command.detail"))
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Spacer()
