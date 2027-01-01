@@ -73,23 +73,40 @@ static HANDLE activate_v6( ULONG_PTR *cookie )
     return act;
 }
 
-static void save_bmp( const WCHAR *name, HDC dc, HBITMAP bitmap, int width, int height )
+static BOOL save_bmp( const WCHAR *name, HDC dc, HBITMAP bitmap, int width, int height )
 {
     BITMAPINFO info = { { sizeof(info.bmiHeader), width, height, 1, 32, BI_RGB } };
     BITMAPFILEHEADER header = { 0x4d42 };
-    DWORD size = width * height * 4, written;
-    void *bits = malloc( size );
+    DWORD size = width * height * sizeof(RGBQUAD), written;
+    RGBQUAD *bits = malloc( size );
+    BOOL ok = FALSE;
     HANDLE file;
+    int lines, i;
 
-    GetDIBits( dc, bitmap, 0, height, bits, &info, DIB_RGB_COLORS );
+    if (!bits) return FALSE;
+    lines = GetDIBits( dc, bitmap, 0, height, bits, &info, DIB_RGB_COLORS );
+    if (lines != height)
+    {
+        printf( "mac-look: GetDIBits returned %d of %d rows\n", lines, height );
+        goto done;
+    }
+
+    /* This is a flattened screenshot. Some readers treat BI_RGB's reserved
+     * byte as alpha. Make only the exported copy opaque, preserving BGR. */
+    for (i = 0; i < width * height; ++i) bits[i].rgbReserved = 0xff;
+
     header.bfOffBits = sizeof(header) + sizeof(info.bmiHeader);
     header.bfSize = header.bfOffBits + size;
     file = CreateFileW( name, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL );
-    WriteFile( file, &header, sizeof(header), &written, NULL );
-    WriteFile( file, &info.bmiHeader, sizeof(info.bmiHeader), &written, NULL );
-    WriteFile( file, bits, size, &written, NULL );
-    CloseHandle( file );
+    if (file == INVALID_HANDLE_VALUE) goto done;
+    ok = WriteFile( file, &header, sizeof(header), &written, NULL ) && written == sizeof(header) &&
+         WriteFile( file, &info.bmiHeader, sizeof(info.bmiHeader), &written, NULL ) && written == sizeof(info.bmiHeader) &&
+         WriteFile( file, bits, size, &written, NULL ) && written == size;
+    if (!CloseHandle( file )) ok = FALSE;
+    if (!ok) DeleteFileW( name );
+done:
     free( bits );
+    return ok;
 }
 
 static void pump( DWORD ms )
@@ -117,6 +134,8 @@ static int controls( const WCHAR *out, BOOL v6, BOOL sample )
     HFONT font;
     HDC dc, mem;
     HBITMAP bitmap;
+    HGDIOBJ previous;
+    BOOL saved = FALSE;
     RECT rc, defrc;
     COLORREF mid, normal;
     int width, height;
@@ -167,27 +186,40 @@ static int controls( const WCHAR *out, BOOL v6, BOOL sample )
     UpdateWindow( main );
     pump( 1500 );
 
-    GetClientRect( main, &rc );
+    if (!GetClientRect( main, &rc ) || rc.right <= 0 || rc.bottom <= 0)
+    {
+        DestroyWindow( main );
+        return 1;
+    }
     width = rc.right;
     height = rc.bottom;
     dc = GetDC( main );
     mem = CreateCompatibleDC( dc );
     bitmap = CreateCompatibleBitmap( dc, width, height );
-    SelectObject( mem, bitmap );
-    BitBlt( mem, 0, 0, width, height, dc, 0, 0, SRCCOPY );
+    if (!dc || !mem || !bitmap) goto done;
+    previous = SelectObject( mem, bitmap );
+    if (!previous || !BitBlt( mem, 0, 0, width, height, dc, 0, 0, SRCCOPY )) goto done;
 
-    GetWindowRect( ordinary, &defrc );
+    if (!GetWindowRect( ordinary, &defrc )) goto done;
     MapWindowPoints( NULL, main, (POINT *)&defrc, 2 );
     normal = GetPixel( mem, defrc.left + 8, (defrc.top + defrc.bottom) / 2 );
-    GetWindowRect( def, &defrc );
+    if (!GetWindowRect( def, &defrc )) goto done;
     MapWindowPoints( NULL, main, (POINT *)&defrc, 2 );
     mid = GetPixel( mem, defrc.left + 8, (defrc.top + defrc.bottom) / 2 );
 
-    save_bmp( out, mem, bitmap, width, height );
-    ReleaseDC( main, dc );
-    DeleteDC( mem );
+    /* Deselect the bitmap before calling GetDIBits. */
+    if (SelectObject( mem, previous )) saved = save_bmp( out, dc, bitmap, width, height );
+done:
+    if (mem) DeleteDC( mem );
+    if (bitmap) DeleteObject( bitmap );
+    if (dc) ReleaseDC( main, dc );
     DestroyWindow( main );
 
+    if (!saved)
+    {
+        printf( "mac-look: failed to capture or write the control bitmap\n" );
+        return 1;
+    }
     if (sample)
     {
         if (normal == CLR_INVALID || mid == CLR_INVALID) return 1;

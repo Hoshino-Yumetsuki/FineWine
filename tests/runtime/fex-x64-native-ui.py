@@ -3,8 +3,8 @@
 """Exercise native progress, controls and menu bars on a packaged x64 FEX runtime.
 
 Usage: python3 -IB tests/runtime/fex-x64-native-ui.py ROOT [--fonts] [--controls] [--upgrade-from OLD_ROOT] [--work NEW_DIR]
-Shows transient windows, without input automation. Only logs and JSON results
-survive with --work; the two first boots use Smoke's disposable HOME.
+Shows transient windows, without input automation. --work keeps logs, JSON results
+and control bitmaps; the two first boots use Smoke's disposable HOME.
 """
 
 import argparse
@@ -16,6 +16,7 @@ import re
 import runpy
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -88,6 +89,52 @@ def check_fonts(smoke, exe):
     print(f'[fonts] unchanged: {own.decode()}; Wine dialog: System Font on both prefixes', flush=True)
 
 
+# Text interiors in mac-look.c's 96 DPI client coordinates. Exclude borders,
+# check/radio marks, the combo arrow and the deliberately dim disabled button.
+CONTROL_LABELS = {
+    'Cancel': (30, 21, 92, 37), 'Install': (130, 21, 192, 37),
+    'Checked': (36, 55, 122, 73), 'Unchecked': (150, 55, 236, 73), 'Mixed': (270, 55, 346, 73),
+    'Radio on': (36, 81, 122, 99), 'Radio off': (150, 81, 236, 99),
+    'Group': (24, 107, 76, 122),
+    'Some text': (21, 224, 140, 239), 'First choice': (195, 224, 300, 239),
+}
+
+
+def check_control_bitmap(bitmap):
+    """Check the exported pixels independently of GetPixel and return the two button fills."""
+    if len(bitmap) < 54:
+        raise ValueError('truncated control bitmap header')
+    magic, size, offset, dib, width, height, planes, depth, compression, image_size = struct.unpack_from(
+        '<2sI4xIIiiHHII', bitmap)
+    if (magic != b'BM' or size != len(bitmap) or offset != 54 or dib != 40 or width <= 0 or height <= 0 or
+            (planes, depth, compression) != (1, 32, 0) or size != offset + width * height * 4 or
+            image_size not in (0, size - offset)):
+        raise ValueError('expected a complete bottom-up 32-bit BI_RGB control bitmap')
+    if bitmap[offset + 3::4].count(255) != width * height:
+        raise ValueError('control bitmap is not fully opaque')
+
+    def pixel(x, y):
+        return offset + 4 * ((height - 1 - y) * width + x)
+
+    for label, (left, top, right, bottom) in CONTROL_LABELS.items():
+        if right > width or bottom > height:
+            raise ValueError(f'control bitmap does not contain {label!r}')
+        # Three strokes (six edges) on four scanlines exclude borders and
+        # solid fills. Use the strongest channel for light/dark and colored fills.
+        rows = 0
+        for y in range(top, bottom):
+            row = list(struct.iter_unpack('BBBx', bitmap[pixel(left, y):pixel(right, y)]))
+            edges = sum(max(abs(b - b0), abs(g - g0), abs(r - r0)) >= 96
+                        for (b, g, r), (b0, g0, r0) in zip(row, row[1:]))
+            if edges >= 6:
+                rows += 1
+        if rows < 4:
+            raise ValueError(f'{label!r}: only {rows} rows with high-contrast text strokes')
+
+    # COLORREF printed as hex is BBGGRR, the same order as the DIB bytes.
+    return tuple(bitmap[p:p + 3].hex().encode() for p in (pixel(24, 29), pixel(124, 29)))
+
+
 def check_controls(smoke, home):
     """Exercise the same Wine control probe for both backends, without assuming an accent color."""
     features = set(smoke.query('hello')['features'])
@@ -108,12 +155,16 @@ def check_controls(smoke, home):
         result = re.fullmatch(rb'mac-look sample: normal=([a-f0-9]{6}) default=([a-f0-9]{6})', smoke.finish(tag).strip())
         smoke.require(tag, result and (result[1] != result[2]) == enabled, 'unexpected default button fill')
         bitmap = (drive / (tag + '.bmp')).read_bytes()
-        smoke.require(tag, bitmap.startswith(b'BM') and len(bitmap) > 54 and
-                      len(bitmap) == int.from_bytes(bitmap[2:6], 'little'), 'missing control bitmap')
         smoke.log(tag, 'bmp').write_bytes(bitmap)
+        try:
+            fills = check_control_bitmap(bitmap)
+        except ValueError as exc:
+            raise smoke.failure(tag, str(exc)) from exc
+        smoke.require(tag, fills == result.groups(), 'control bitmap does not match sampled button fills')
     smoke.require('restored', smoke.log('restored', 'bmp').read_bytes() == smoke.log('themed', 'bmp').read_bytes(),
                   'restoring appearance did not restore the same control pixels')
-    print('[controls] classic and v6, unstyled fallback and exact v6 pixel restoration verified', flush=True)
+    print('[controls] opaque bitmaps and label contrast verified for classic, v6, unstyled fallback '
+          'and exact v6 restoration', flush=True)
 
 
 def initialize_legacy(smoke, home, previous):
