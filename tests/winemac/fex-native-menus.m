@@ -4,6 +4,7 @@
 #define main wsd_entry_point
 #import "wsd.m"
 #undef main
+#import <Carbon/Carbon.h>
 #include <assert.h>
 
 /* Stop at the socket boundary. WsdClient still frames the actual events. */
@@ -11,6 +12,7 @@
 @end
 @implementation MenuClient
 - (void)flush {}
+- (void)recordKey:(NSMenuItem *)item { item.state = NSControlStateValueOn; }
 - (void)expect:(uint32_t)op window:(struct fw_surface)window serial:(uint32_t)serial index:(uint32_t)index
 {
     struct { struct wsd_hdr h; struct fw_menu_action a; } reply;
@@ -96,6 +98,32 @@ static void choose(NSMenuItem *item)
     assert([NSApp sendAction:item.action to:item.target from:item]);
 }
 
+/* Only NSMenu sees these events. Prove that a plain menu dispatches each
+ * shortcut to its target before checking that the guest menu leaves it alone. */
+static NSEvent *menuControlKeyEvent(MenuClient *c, NSString *characters, NSString *letter, unsigned short code)
+{
+    NSEvent *event = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                 modifierFlags:NSEventModifierFlagControl timestamp:1 windowNumber:0 context:nil
+                                    characters:characters charactersIgnoringModifiers:letter isARepeat:NO keyCode:code];
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    menu.autoenablesItems = NO;
+    NSMenuItem *item = [menu addItemWithTitle:@"Record" action:@selector(recordKey:) keyEquivalent:letter];
+    item.target = c;
+    item.keyEquivalentModifierMask = NSEventModifierFlagControl;
+    assert([menu performKeyEquivalent:event] && item.state == NSControlStateValueOn);
+    return event;
+}
+
+static void checkGuestKey(MenuClient *c, NSMenu *menu, NSMenuItem *item, NSEvent *event)
+{
+    assert(item.enabled && [item.keyEquivalent isEqualToString:event.charactersIgnoringModifiers]);
+    assert(item.keyEquivalentModifierMask == NSEventModifierFlagControl);
+    assert(![menu performKeyEquivalent:event] && !c.outbuf.length);
+    item.enabled = NO;
+    assert(![menu performKeyEquivalent:event] && !c.outbuf.length);
+    item.enabled = YES;
+}
+
 /* Allow the queued -track:header: to run only with a hidden root. No nested
  * event loop or physical menu tracking is needed to exercise dismissal. */
 static void drain(void)
@@ -137,9 +165,9 @@ static void checkBar(MenuClient *c, WsdWindow *w)
     data = [NSMutableData data];
     appendItem(data, MACDRV_MENU_HAS_POPUP, 3, @"&α", @"", 0);
     appendItem(data, MACDRV_MENU_SEPARATOR, 0, @"", @"", 0);
-    appendItem(data, MACDRV_MENU_DISABLED, 0, @"β", @"", 0);
-    appendItem(data, MACDRV_MENU_CHECKED, 0, @"&γ&&δ", @"Ctrl+Shift+S", 32);
-    appendItem(data, 0, 0, @"ε", @"", 0);
+    appendItem(data, MACDRV_MENU_DISABLED, 0, @"β", @"Ctrl+Shift+S", 0);
+    appendItem(data, MACDRV_MENU_CHECKED, 0, @"&γ&&δ", @"Ctrl+C", 32);
+    appendItem(data, 0, 0, @"ε", @"Ctrl+X", 0);
     struct fw_menu_part h = {.window = w.surface, .serial = 73, .count = 2, .bytes = (uint32_t)data.length,
                              .flags = bar.serial, .x = (int32_t)ticket, .dpi = 192};
     assert(h.bytes > WSD_MAX_PAYLOAD);
@@ -170,9 +198,14 @@ static void checkBar(MenuClient *c, WsdWindow *w)
     assert(nested.numberOfItems == 3 && [nested itemAtIndex:0].separatorItem);
     NSMenuItem *disabled = [nested itemAtIndex:1], *leaf = [nested itemAtIndex:2];
     assert(!disabled.enabled && [leaf.title isEqualToString:@"γ&δ"]);
-    assert(leaf.state == NSControlStateValueOn && [leaf.keyEquivalent isEqualToString:@"s"]);
-    assert(leaf.keyEquivalentModifierMask == (NSEventModifierFlagControl | NSEventModifierFlagShift));
+    assert([disabled.keyEquivalent isEqualToString:@"s"]);
+    assert(disabled.keyEquivalentModifierMask == (NSEventModifierFlagControl | NSEventModifierFlagShift));
+    assert(leaf.state == NSControlStateValueOn);
     assert(NSEqualSizes(leaf.image.size, NSMakeSize(16, 16)));
+    NSEvent *copyKey = menuControlKeyEvent(c, @"\003", @"c", kVK_ANSI_C);
+    NSEvent *cutKey = menuControlKeyEvent(c, @"\030", @"x", kVK_ANSI_X);
+    checkGuestKey(c, sub, leaf, copyKey);
+    checkGuestKey(c, sub, [sub itemAtIndex:1], cutKey);
     choose(disabled);
     assert(!c.outbuf.length);
     choose(leaf);
@@ -181,6 +214,9 @@ static void checkBar(MenuClient *c, WsdWindow *w)
     [c expect:FW_MENU_COMMAND window:w.surface serial:h.serial index:5];
     [sub.delegate menuDidClose:sub];
     [c expect:FW_MENU_CLOSE window:w.surface serial:bar.serial index:ticket];
+    /* Matching a cached item must not reopen the menu or issue a command. */
+    assert(![sub performKeyEquivalent:copyKey] && !c.outbuf.length);
+    assert(![sub performKeyEquivalent:cutKey] && !c.outbuf.length);
     snapshot(c, FW_MENU_SUB, (struct fw_menu_part){.window=w.surface, .serial=74, .flags=bar.serial, .x=2}, nil);
     assert(!bridge.open && sub.numberOfItems == 2 && !c.outbuf.length);
     [sub.delegate menuNeedsUpdate:sub];
