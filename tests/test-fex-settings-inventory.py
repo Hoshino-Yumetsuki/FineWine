@@ -19,10 +19,15 @@ SWIFT = 'finewine-app/Sources'
 RUNNER = 'scripts/fex-x64'
 SCRIPTS = ('runner.py', 'run-fex', 'wine-session.sh', 'shared-wine.py', 'graphics.py', 'heap-series.py',
            'display-identity.py', 'native-alert-series.py', 'native-file-series.py', 'msi.py', 'build-host.sh',
+           'native-live-series.py', 'stage-display-policy.sh', 'stage-controllers.sh', 'controller-series.py',
+           'dualsense-guest.h', 'dualsense-host.c', 'obelisk-live.h',
            'build.py', 'stage-files.sh', 'stage-progress.sh', 'obelisk-control.h', 'wine12-display.py', 'obelisk-file.h', 'build-dxmt-native.py', 'shader-recipes.py')
 EXTRA_SOURCES = ('runtime-extras/mac-host/FineWineControls.h', 'runtime-extras/mac-host/FineWineFiles.h', 'patches/fex-darwin/host/0026-native-files.patch',
                  'patches/dxmt/0022-winemetal-per-prefix-mtl-binary-archive.patch',
-                 'patches/fex-darwin/host/0033-live-metalfx.patch')
+                 'patches/fex-darwin/host/0033-live-metalfx.patch',
+                 'runtime-extras/mac-host/FineWineDisplayPolicy.h', 'runtime-extras/mac-host/FineWineShell.h',
+                 'runtime-extras/mac-host/FineWineLiveControls.h', 'patches/fex-darwin/kernel/0015-private-zero-backing.patch',
+                 'patches/fex-darwin/abi12/0023-wined3d-mesa.patch', 'patches/fex-darwin/wine/0034-display-gamma.patch')
 HELPERS = {Path(path).name for path in (*SCRIPTS, *EXTRA_SOURCES)}
 STATES = {'supported', 'builtin', 'unrelated', 'missing'}
 # Scope -> (source, type). Include backing metadata and nested records, not only controls.
@@ -314,15 +319,31 @@ class Inventory(unittest.TestCase):
             features.update(cases(plan, 'FEXSettingsFeature'))
         self.assertEqual(set(re.findall(r'\bhello\.(\w+)', column)), features)
         consumers = '\n'.join(self.code.get(name, '') for name in ('run-fex', 'runner.py', 'graphics.py', 'display-identity.py'))
-        for key in projected:
-            self.assertTrue(re.search(rf"(?:options|config)(?:\[|\.get\()'{key}'", consumers),
+        indirect = set()
+        if self.integrated:
+            # These four booleans are consumed by one table-driven WSD policy.
+            script = self.code['run-fex']
+            policy = next(n for n in ast.parse(script).body if isinstance(n, ast.FunctionDef) and n.name == 'display_policy')
+            loop, = (n for n in policy.body if isinstance(n, ast.For) and isinstance(n.iter, ast.Tuple))
+            self.assertEqual([v.id for v in loop.target.elts], ['key', 'variable', 'default'])
+            self.assertIn('value = options.get(key, default)', ast.get_source_segment(script, loop))
+            self.assertIn('display_env.update(display_policy(options))', script)
+            mapping = {name: (env, default) for name, env, default in ast.literal_eval(loop.iter)}
+            self.assertEqual(mapping, {'restoreGamma': ('FINEWINE_RESTORE_GAMMA', True),
+                                       'nativeDisplayMode': ('FINEWINE_NATIVE_DISPLAY_MODE', False),
+                                       'macDockAndNotifications': ('FINEWINE_MAC_SHELL', True),
+                                       'liveMacControls': ('FINEWINE_LIVE_CONTROLS', False)})
+            indirect = set(mapping)
+            self.assertLessEqual(indirect, projected)
+        for key in projected - indirect:
+            method = 'pop' if self.integrated and key == 'streamlineLog' else 'get'
+            self.assertTrue(re.search(rf"(?:options|config)(?:\[|\.{method}\()'{key}'", consumers),
                             f'No runner reader for plan.{key}')
         for flag in re.findall(r'case \w+ = "(fex\.[^"]+)"', plan):
             self.assertTrue(flag in self.code['runner.py'], f'Missing runner feature: {flag}')
 
     def test_prefix_projection_is_not_inferred_from_storage(self):
-        # Read direct Swift inputs and explicitly follow the four derived groups. These are the
-        # only prefix fields the baseline launch helper projects. A new route needs a review.
+        # Follow only reviewed helper calls, not every field in a shared settings model.
         plan = self.code['DarwinFEXPlan']
         prefix = self.code['PrefixSettings']
         stored = set(self.inventory['prefix'])
@@ -333,8 +354,12 @@ class Inventory(unittest.TestCase):
             # Only the shared UE policy is used by both runners, not the entire ARM LaunchPlan.
             readers.append(self.code['LaunchPlan'].split('struct UnrealPolicy:', 1)[1].split('\n    }', 1)[0])
         inputs = set(re.findall(r'\bsettings\.(\w+)', '\n'.join(readers))) & stored
-        for helper in ('fexCompilerOptions', 'effectiveDPI', 'renderScaleForBackend', 'defaultWineDebugChannels'):
-            self.assertIn('settings.' + helper, plan)
+        helpers = dict.fromkeys(('fexCompilerOptions', 'effectiveDPI', 'renderScaleForBackend', 'defaultWineDebugChannels'), plan)
+        if self.integrated:
+            helpers.update(dualSenseVariables=plan, keepsFEXDownloadsPrivate=plan,
+                           shaderCacheLimits=self.code['DarwinFEXGraphics'])
+        for helper, consumer in helpers.items():
+            self.assertIn('settings.' + helper, consumer)
             body = re.search(rf'\b(?:func|var) {helper}\b.*?\n    }}', prefix, re.S)[0]
             inputs.update(set(re.findall(r'\b\w+\b', body)) & stored)
         # Only the locale subset of environmentVariables passes the runner's filter.
@@ -351,7 +376,10 @@ class Inventory(unittest.TestCase):
             partition = self.code['FEXProfileApplication']
             selected = set(re.findall(r'take\(\\\.(\w+)|used\.(\w+)', partition))
             selected = {a or b for a, b in selected} & stored
-            self.assertEqual(selected, inputs - {'keepFEXDownloadsInPrefix'})
+            local = {'keepFEXDownloadsInPrefix'}
+            if self.integrated:
+                local.add('foldersKeptInPrefix')
+            self.assertEqual(selected, inputs - local)
         service = self.code['PrefixService']
         if self.integrated:
             apply = service.split('func applySettings(to prefix:', 1)[1].split('\n    }', 1)[0]
@@ -373,7 +401,8 @@ class Inventory(unittest.TestCase):
                   and node.targets[0].id in ('SETTINGS_CONSUMERS', 'NATIVE_UI')}
         settings = cases(swift, 'FEXSettingsFeature')
         self.assertEqual(tables['SETTINGS_CONSUMERS'], {features[k] for k in settings})
-        self.assertEqual(tables['NATIVE_UI'], {v for k, v in features.items() if k.startswith('native')})
+        display = cases(swift, 'FEXDisplayFeature')
+        self.assertEqual(tables['NATIVE_UI'], {features[k] for k in display if k.startswith('native')})
         gates = set(re.findall(r'settingsFeatures\.contains\(\.(\w+)\)', self.code['RunnerViews']))
         self.assertEqual(gates, settings)
         self.assertEqual(self.inventory['prefix']['macMessageBoxes'][0], 'builtin')
@@ -385,6 +414,112 @@ class Inventory(unittest.TestCase):
         for field in policy:
             self.assertTrue(re.search(rf"(?:options|config)(?:\[|\.(?:get|pop)\()'{field}'",
                                       self.code['runner.py'] + self.code['run-fex']), field)
+
+    def test_shared_prefix_controls_and_guest_adapters(self):
+        if not self.integrated:
+            return
+        # The x64 path shares the normal cards. Only multi-target runners
+        # need an extra picker; adding a second settings flow is a regression.
+        for source in ('MainWindow', 'ImportBottleSheet', 'ConfigurationTab'):
+            self.assertEqual(self.code[source].count('RuntimePicker('), 1, source)
+        for source in ('PrefixService', 'OpenedFile', 'DarwinFEXBottleImport', 'FEXRuntimeMaintenance', 'PrefixService+GameFixes'):
+            self.assertIn('targets.hasSingleFEXTarget', self.code[source], source)
+        ui = self.code['ConfigurationTab']
+        for key in ('macAppearance', 'macDockAndNotifications', 'liveMacControls'):
+            self.assertEqual(ui.count('Toggle(isOn: $draft.' + key + ')'), 1, key)
+        self.assertNotIn('runner.fex.programs_button', ui)
+        self.assertNotIn('FEXCommandReceipt', self.code['RunCommandSheet'])
+        self.witnesses({
+            'MainWindow': ['RuntimePicker(', 'choices: model.usableRuntimes', 'runtime.creationTarget('],
+            'ConfigurationTab': ['RuntimePicker(', 'choices: runtimeChoices', 'runner.showsDualSense', 'dualSenseCard',
+                                 'runner.showsNativeDisplayMode', 'runner.showsRestoreGamma', 'runner.showsNativeShell',
+                                 'runner.showsLiveControls', 'settings.preserveFEXFolders(from: prefix.metadata.settings)'],
+            'RunnerViews': ['return settings.keepsFEXDownloadsPrivate'],
+            'PrefixSettings': ['keepFEXDownloadsInPrefix || foldersKeptInPrefix.contains(.downloads)'],
+            'DarwinFEXDownloads': ['!prefix.metadata.settings.keepsFEXDownloadsPrivate',
+                                   'defaults.string(forKey: key(prefix)) == prefix.directory.standardizedFileURL.path'],
+            'DarwinFEXPlan': ['settings.nativeDisplayMode && !settings.retinaMode', 'settings.dualSenseVariables()'],
+            'run-fex': ['controller_options(options)', 'env.update(controllers)', "values.get('FINEWINE_DS_XINPUT') == 'pad'",
+                        "options.get('retinaMode') is not False", "options.get('drawMacControls') is not True"],
+            'build-host.sh': ['stage-display-policy.sh', 'stage-controllers.sh'],
+            'stage-display-policy.sh': ['0077-*.patch'],
+            'FineWineDisplayPolicy.h': ['fw_display_active && !g_retina', '!w.fullscreen', 'finewine_release_native_mode(',
+                                        'finewine_hold_native_mode(', 'client.gammaTable = table', 'FINEWINE_RESTORE_GAMMA'],
+            'wine12-display.py': ['0034-display-gamma.patch', '0033-native-shell.patch'],
+            '0034-display-gamma.patch': ['FineWine.RestoreGamma.Unix.v1', 'gamma_table = ramp'],
+            'FineWineShell.h': ['FINEWINE_MAC_SHELL', 'fw_badge_handle(', 'fw_post_balloon('],
+            'shared-wine.py': ['controller-series.py'],
+            'stage-controllers.sh': ["'0084'", "'0085'", "'0087'", "'0088'"],
+            'controller-series.py': ['dualsense-guest.h', 'dlls/hidclass.sys/pnp.c', 'dlls/xinput1_3/main.c'],
+            'dualsense-host.c': ['FINEWINE_FEX_DUALSENSE', 'IOHIDManagerSetDeviceMatchingMultiple', 'fw_monitor()'],
+            'dualsense-guest.h': ['FINEWINE_FEX_DUALSENSE', 'bus_event_queue_input_report', 'FW_PAD_REMOVE'],
+        })
+
+    def test_preparation_memory_and_child_logging_use_distinct_consumers(self):
+        if not self.integrated:
+            return
+        self.assertEqual(self.inventory['prefix']['startWineAhead'][0], 'missing', 'one-shot preparation is not residency')
+        self.witnesses({
+            'ConfigurationTab': ['runner.showsWineAhead', 'runner.showsZeroPages', 'runner.showsStreamlineLog'],
+            'AppModel': ['selection == prefixID', 'service.value.startWineAhead(in: prefix)',
+                         'started && !prefix.isFEXMetadataPrefix'],
+            'PrefixService': ['wineAheadGate.whileNotHeld(', 'setup.client.prepareWine(prefix:'],
+            'Runner': ['contains(.wineAhead)', '["prepare", "--prefix", prefix.path'],
+            'runner.py': ["metadata.get('steamAppID') or config.get('startWineAhead') is not True", 'preparation_gate(args.prefix',
+                          "settings = dict(settings, streamlineLog=False)", "config.pop('streamlineLog', None)",
+                          'stage_windows_environment(request, windows)'],
+            'DarwinFEXLaunchPolicy': ['PrefixSettings.streamlineLogVariables', 'windowsEnvironment: windows'],
+            'wine-session.sh': ['bootstrap wineboot.exe --update --restart', 'if [ -f /request/prepare ]; then'],
+            'run-fex': ["options.get('zeroPages') is True", "LKD_FINEWINE_ZERO_PAGES='1'"],
+            '0015-private-zero-backing.patch': ['LKD_FINEWINE_ZERO_PAGES', 'len >= 16 * mm_hps',
+                                                'MAP_PRIVATE, zero_backing', 'MAP_PRIVATE | MAP_ANON'],
+        })
+        for key in ('SL_LOG_NAME', 'SL_LOG_PATH', 'SL_LOG_LEVEL'):
+            self.assertIn(key, self.code['PrefixSettings'])
+            self.assertNotIn(key, self.code['runner.py'], 'the shared Swift projection must own the fixed values')
+        session = self.code['wine-session.sh']
+        self.assertLess(session.index('if [ -f /request/prepare ]; then'), session.index('cp /opt/finewine/*.exe'))
+
+    def test_renderer_budgets_are_not_backend_parity(self):
+        if not self.integrated:
+            return
+        self.assertEqual(self.inventory['prefix']['graphicsBackend'][0], 'missing', 'DXVK is not covered by WineD3D')
+        for key in ('mesa', 'archive'):
+            self.assertEqual(self.inventory['limits'][key][0], 'supported')
+        self.witnesses({
+            'ConfigurationTab': ['DarwinFEXGraphics.supportedBackends : GraphicsBackend.allCases', 'runner.usesMesa(for: draft)'],
+            'Runner': ['env[DarwinFEXGraphics.globalArchiveVariable]', 'env[DarwinFEXGraphics.globalMesaVariable]'],
+            'DarwinFEXGraphics': ['[.dxmt, .wined3d]', 'settings.shaderCacheLimits(', 'software ? try Self.budget(limits.mesa',
+                                  '!software && settings.metalPipelineArchive', 'archive ? try Self.budget(limits.archive'],
+            'runner.py': ["dxmt.pop('mesaShaderMiB', None)", "requested['fex.mesa-graphics.v1']"],
+            'run-fex': ["['guest_graphics_environment'](options)"],
+            'graphics.py': ["'GALLIUM_DRIVER': 'llvmpipe'", 'mib // 1024 or MAX_GIB', 'MESA_SHADER_CACHE_MAX_SIZE'],
+            'wine-session.sh': ['FINEWINE_FEX_SOFTWARE_GL', 'dxgi=b;d3d12,d3d12core=d'],
+            '0023-wined3d-mesa.patch': ['FINEWINE_FEX_SOFTWARE_GL'],
+        })
+
+    def test_runtime_maintenance_and_partial_guest_operations(self):
+        if not self.integrated:
+            return
+        for key in ('runtimeInstall', 'runtimeRegenerate', 'runtimeRemove'):
+            self.assertEqual(self.inventory['action'][key][0], 'supported')
+        for key in ('runtimeMove', 'importBottle', 'winetricks'):
+            self.assertEqual(self.inventory['action'][key][0], 'missing')
+        self.witnesses({
+            'MainWindow': ['if !fex && runtime.kind != .bundled', 'model.requestFEXRuntimeMaintenance(for: runtime)'],
+            'RegenerateRuntimeSheet': ['RuntimeStore.isFEXPackage(folder)', 'store.installFEX(from: selection)', 'store.regenerateFEX()'],
+            'Runtime': ['FEXRuntimeMaintenance.removeManaged(from: self)'],
+            'FEXRuntimeMaintenance': ['store.bundledFEXRuntime', 'Self.compareTree(reference.folder, selected',
+                                      'try verifyStagedRuntime(', 'LOCK_EX | LOCK_NB', 'RENAME_EXCL : RENAME_SWAP'],
+            'runner.py': ['with managed_runtime_lock()', 'fcntl.LOCK_SH | fcntl.LOCK_NB'],
+            'ImportBottleSheet': ['RuntimePicker(', 'FEXBottleProgram(bottle: bottle, executable: file)'],
+            'DarwinFEXBottleImport': ['bottle.is64Bit', 'bottle.err_running', 'metadata.settings.windowsVersion = version',
+                                      'try tree.copyTree(leaf, from: source.parent', 'try drive.executable(program.parts)'],
+            'PrefixService+Winetricks': ['return .fexSettings', 'try await installFEXWinetricks('],
+            'DarwinFEXWinetricks': ['contains(.winetricksSettings)', 'verbs.count == 1', 'setting.commands.enumerated()',
+                                    'client.running(prefix: prefix.directory).isEmpty'],
+        })
+        self.assertEqual(cases(self.code['DarwinFEXWinetricks'], 'DarwinFEXWinetricks'), {'disabled', 'gray', 'rgb', 'bgr'})
 
     def test_file_memory_options_have_both_guest_consumers(self):
         if not self.integrated:
@@ -462,9 +597,10 @@ class Inventory(unittest.TestCase):
                          'current.metadata.runnerTarget == target', 'runInstaller(url, in: current)'],
             'OpenedFile': ['guard let destination = existing(owner) else { return .unavailable }',
                            'guard !excluded.contains(prefix.id)', 'listed?.contains(prefix.id)',
-                           'targets.count == 1', 'targets[0].isAvailable', 'client.check(prefix:',
+                           'targets.hasSingleFEXTarget', 'client.check(prefix:',
                            'guard self == .ask', 'if self == .autoCreate'],
         })
+        self.witnesses({'Runner': ['var hasSingleFEXTarget: Bool', 'count == 1 && self[0].id == RuntimeStore.fexTarget && self[0].isAvailable']})
         route = self.code['OpenedFile'].split('drive: DarwinFEXDrive) -> OpenedFileRoute {', 1)[1].split('\n    }', 1)[0]
         self.assertLess(route.index('DarwinFEXDrive.isInState(url)'), route.index('OpenedFileInput(url)'))
         self.assertLess(route.index('drive.owner(of: url'), route.index('WindowsExecutable.owningPrefix'))
@@ -496,7 +632,16 @@ class Inventory(unittest.TestCase):
             'FineWineApp': ['prefix.map(model.canDuplicate)'], 'ShellViews': ['p.map(model.canDuplicate)'],
             'MainWindow': ['!model.canDuplicate(prefix)'], 'PrefixDetailView': ['!model.canDuplicate(prefix)'],
         })
-        self.assertEqual(self.inventory['action']['movePrefix'][0], 'missing', 'a guard is not a full guest move')
+        self.assertEqual(self.inventory['action']['movePrefix'][0], 'supported')
+        self.witnesses({
+            'AppModel+Copies': ['hello.has("fex.move-prefix.v1")', 'DarwinFEXDownloads.recordChoice(in: privateCopy)'],
+            'runner.py': ["features.append('fex.move-prefix.v1')", "has_marker(anchor / '.finewine-move')"],
+            'PrefixSnapshots': ['try moveFEX(prefix, to: place', 'DarwinFEXMoveTransaction.recover('],
+            'PrefixStore+FEXMove': ['FEXProgramDraft.supports(prefix.metadata)', 'DarwinFEXMoveTransaction.begin(',
+                                    'try guest.create("runner.owner"', 'try tx.commit('],
+            'DarwinFEXMoveTransaction': ['RENAME_EXCL', 'RENAME_SWAP', 'Placement.journal', 'owner == record.previous',
+                                         'owner == record.next', 'static func recover('],
+        })
 
     def test_full_fex_snapshots_require_a_guest_and_recovery(self):
         if not self.integrated:
@@ -611,16 +756,20 @@ class Inventory(unittest.TestCase):
             'DarwinFEXCreationVolume': ['DarwinFEXShaderCaches.stateRoot', 'fstatfs(fd, &volume)'],
         })
 
-    def test_static_appearance_is_not_live_control_parity(self):
+    def test_static_appearance_and_live_controls_have_separate_readers(self):
         if not self.integrated:
             self.assertIn('initialColors', fields(self.code['DarwinFEXPlan'], 'DarwinFEXPlan'))
             return
         self.assertEqual(self.inventory['prefix']['macAppearance'][0], 'supported')
-        self.assertEqual(self.inventory['prefix']['liveMacControls'][0], 'missing')
+        self.assertEqual(self.inventory['prefix']['liveMacControls'][0], 'supported')
         self.assertNotIn('initialColors', fields(self.code['DarwinFEXPlan'], 'DarwinFEXPlan'))
         self.witnesses({
             'RunnerViews': ['settingsFeatures.contains(.appearance)', 'displayFeatures?.contains(.nativeControls)'],
-            'DarwinFEXPlan': ['drawMacControls = settings.macAppearance'],
+            'DarwinFEXPlan': ['drawMacControls = settings.macAppearance',
+                              'liveMacControls = settings.macAppearance && settings.liveMacControls'],
+            'obelisk-live.h': ['live_geometry(', 'wsd_send( FW_WSD_LIVE'],
+            'FineWineLiveControls.h': ['FINEWINE_LIVE_CONTROLS', 'fw_live_update(', 'fw_live_forget('],
+            'shared-wine.py': ['native-live-series.py'], 'native-live-series.py': ['0110'],
             'native-alert-series.py': ['obeliskdrv_unix_func_control', 'dlls/uxtheme/macdraw.c'],
             'stage-progress.sh': ['FineWineControlDrawing.inc', 'FineWineControls.h'],
             'FineWineControls.h': ['draw_control_part(', 'FW_WSD_CONTROL_PIXELS', 'FINEWINE_MAC_CONTROLS'],
@@ -637,20 +786,26 @@ class Inventory(unittest.TestCase):
             return
         self.assertEqual(self.inventory['prefix']['aceKernelCallbacks'][0], 'unrelated')
         self.assertNotIn('aceKernelCallbacks', self.code['DarwinFEXPlan'])
-        self.assertEqual(self.inventory['prefix']['debugLogging'][0], 'missing')
+        self.assertEqual(self.inventory['prefix']['debugLogging'][0], 'supported')
+        self.assertEqual(self.inventory['action']['hang'][0], 'supported')
         self.assertEqual(self.inventory['app']['LaunchLogLimitMiB'][0], 'supported')
         self.assertEqual(self.inventory['app']['LaunchLogsUnlimited'][0], 'supported')
         self.assertEqual(self.inventory['prefix']['debugChannels'][0], 'supported')
         self.witnesses({
-            'ConfigurationTab': ['$draft.debugChannels', '$draft.debugLogging', 'if runner.showsWineSettings { HangSnapshotCard'],
+            'ConfigurationTab': ['$draft.debugChannels', '$draft.debugLogging', 'HangSnapshotCard(prefix: prefix)',
+                                 'runner.usesFEX && FEXProgramDraft.supports(prefix.metadata)'],
             'LaunchLogLimit': ['LogCollector.isLaunchLogName', 'defaultMiB = 100'],
             'AppModel': ['limit.apply(to: logs)'],
-            'DarwinFEXGraphics': ['settings.metalPipelineArchive && settings.debugLogging'],
+            'DarwinFEXGraphics': ['archive && settings.debugLogging'],
+            'HangSnapshot': ['DarwinFEXHangSnapshot'],
+            'DarwinFEXHangSnapshot': ['tracked.count == 1', 'runner.parent == getpid()', 'leaders.count == 1',
+                                      'try verified(target)', 'try session() == active', 'Self.callGraph('],
             'Runner': ['O_APPEND', 'runtimeID == RuntimeStore.fexRunnerID ? DarwinFEXLaunchLog.header('],
             'run-fex': ["'WINEDEBUG': options['debugChannels']"],
             'PrefixService+Runner': ['DarwinFEXLaunchLog(prefix:', 'audit?.record(line)', 'audit?.finish(outcome)', 'DarwinFEXCommand.environment(for:', 'commandOutput: output'],
             'DarwinFEXLaunchLog': ['FEXProgramDraft.supports(', 'limit()?.bytes', 'outcome.result?.status == "exited"',
-                                   'outcome=unconfirmed', 'Self.shorten(', 'PrefixService.debugLogFoldersKept'],
+                                   'outcome=unconfirmed', 'Self.shorten(', 'PrefixService.debugLogFoldersKept',
+                                   'FEXLayerTimeline(parent:', 'events.truncated=1', 'min(limit ?? Self.maximum, Self.maximum)'],
             'RunCommandSheet': ['target.commandLog(for:', 'runner.allowsCommandLog(', 'CommandLog(file: logFile ?? defaultFile()'],
             'DarwinFEXCommand': ['log.wineDebugChannels(appendingTo: base)', 'DarwinFEXPlan(settings:', 'name: "WINEDEBUG"'],
         })
@@ -720,7 +875,8 @@ class Inventory(unittest.TestCase):
         })
 
     def test_local_shader_work_is_not_icloud_sharing_or_shared_cache_deletion(self):
-        for key in ('SyncShaderListsWithICloud', 'ShaderListOffersShown', 'ShaderCacheLimitsPerPrefix'):
+        self.assertEqual(self.inventory['app']['ShaderCacheLimitsPerPrefix'][0], 'supported' if self.integrated else 'missing')
+        for key in ('SyncShaderListsWithICloud', 'ShaderListOffersShown'):
             self.assertEqual(self.inventory['app'][key][0], 'missing')
         if not self.integrated:
             return
@@ -729,7 +885,9 @@ class Inventory(unittest.TestCase):
             'ShaderRecipePolicy': ['!runtime.isRunner', '!prefix.metadata.looksLikeRunnerPrefix'],
             'ShaderPreparationScheduler': ['ShaderPreparation.kosmicKrispRecipeDriver(', 'guard !eligible.isEmpty',
                                            'let driver = driverBuild(for: prefix)'],
-            'ConfigurationTab': ['DarwinFEXShaderCaches.clear(for: prefix)'],
+            'ConfigurationTab': ['ShaderCacheCard(prefix: prefix, settings: $draft', 'model.clearShaderCaches(for: prefix'],
+            'AppModel': ['DarwinFEXShaderCaches.entries(for: prefix)', 'guard !includingShared else',
+                         'DarwinFEXShaderCaches.clear(for: prefix)'],
             'DarwinFEXShaderCaches': ['"dxmt-cache", "dxmt-pipelines", "dxmt-recipes"', 'LOCK_EX', 'Self.verifyOwner('],
         })
         launch = self.code['Runner'].split('func startEnvironment(', 1)[1].split('\n    }', 1)[0]
@@ -745,7 +903,11 @@ class Inventory(unittest.TestCase):
             'RunnerViews': ['model.runnerProgramChoices(in: prefix)', 'selection: $selectedPaths',
                             'model.addRunnerPrograms(keys, installed: paths, to: prefix)'],
             'PrefixService+Runner': ['DarwinFEXPrograms.scan(in: prefix)', 'DarwinFEXPrograms.scan(in: prefix, drive: drive)',
-                                     'updated.metadata.programs.append(current)', 'stored.metadata == prefix.metadata'],
+                                     'updated.metadata.programs.append(current)', 'prefixes.save(updated, replacingFEX: prefix.metadata)'],
+            'PrefixService': ['prefixes.save(updated, replacingFEX: prefix.metadata)'],
+            'Prefix': ['if let expected, disk?.metadata != expected'],
+            'FineWineApp': ['model.chooseProgram(in: prefix)'], 'ShellViews': ['model.chooseProgram(in: p)'],
+            'AppModel+Runner': ['OpenedFilePresenter.browseCommand(', 'installedOnly: true', 'draft.program(in: current.metadata)'],
             'DarwinFEXPrograms': ['drive.withDrive(for: prefix)', 'ShellLink(data:', 'ProgramScanner.isProgram(',
                                   'drive.executable(parts)', 'draft.program(in: metadata)'],
         })

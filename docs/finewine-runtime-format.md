@@ -410,14 +410,15 @@ when its FineWine option is turned on. FineWine offers it only when:
 
 A prefix on a runner:
 
-- is only FineWine's folder (`finewine.json`, logs, program icons in `runner-icons/`); Wine
-  never sets it up, and nothing of Wine (registry settings, tools, Wine started ahead of time,
-  the x64 emulator) is done by the app for it. A runner can read supported settings itself.
+- has a FineWine listing (`finewine.json`, logs, icons) rather than a Wine prefix at
+  its root. The runner owns guest setup and any supported registry, tool or preparation
+  requests. A [moved FEX guest](../scripts/fex-x64/README.md#use-in-finewine) can live
+  below the listing while retaining a separate UUID anchor on this Mac.
 - stores its execution target as `runnerTarget` (from `runner targets`),
   chosen when it is made or in its settings. Several prefixes may use the same one.
 - can add entries from `runner programs`. Such a program keeps its `runnerKey` and
   starts with `--app-key`. On Darwin FEX this list contains probes, not a scan of the C: drive.
-  For software already installed in that prefix, **Add FEX Programs… → Executable (C:)**
+  **Add Program** browses the guest drive; **Find Installed → Executable (C:)**
   accepts a Windows path such as `C:\Program Files\Example\Example.exe`. It stores a
   program without a `runnerKey` and launches it with `--path` and `--cwd`. The optional
   name and working directory default to the file stem and containing folder. Enter
@@ -520,8 +521,9 @@ build path still exists. Moving the app does not require editing either manifest
 and external runners still need their own valid `root`.
 
 Listing the companion does not execute it. To be usable, its `hello` must report protocol 1,
-runner `fex-darwin-x64` and feature `fex.darwin.v1`. Create a **new** prefix and select
-`x64`: `runner.py targets` must return exactly one target, `x64`, and it must be available.
+runner `fex-darwin-x64` and feature `fex.darwin.v1`. Choose the runner when creating a **new**
+prefix. FineWine assigns `x64` automatically after confirming that `runner.py targets`
+returns exactly that one available target. No second picker is needed.
 If the runner is missing or `runnerTarget` is absent or not `x64`, FineWine reports an
 error instead of using Wine. Do not reuse a Wine prefix or copy its `drive_c` into a
 runner prefix.

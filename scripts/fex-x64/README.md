@@ -192,23 +192,22 @@ for a prefix will provision the framework at its next Wine setup/update.
 
 ## Use in FineWine
 
-1. If the FEX runner is not already listed, add the standalone runtime folder
-   with **Add Runtime**. Alternatively place just its
-   `runtime.json` in a new `Runtimes/fex-darwin-x64` folder under the selected
-   FineWine data root. The manifest's `root` must still point to the build.
-2. Create a new prefix using **FineWine FEX x64 · Darwin**, target **Darwin / FEX x64**.
-   **Add FEX Programs… → Programs** looks for valid AMD64 shortcuts on the
-   guest desktop and in the Start Menu when the prefix is idle. Pick the
-   entries to save. Diagnostic probes are listed in a separate section.
+1. In the normal **New Prefix** sheet, choose **FineWine FEX x64 · Darwin**
+   as the runtime. FineWine verifies and selects its only available target,
+   `x64`. There is no extra environment picker or FEX settings page. If this
+   runtime disappears, choose another explicitly. This does not convert an
+   existing ARM Wine prefix into an x64 prefix or vice versa.
+2. **Add Program** opens the existing file picker on this prefix's C: drive.
+   **Find Installed** scans for AMD64 shortcuts on the guest desktop
+   and in the Start Menu when the prefix is idle. Select the entries to save.
    Only the shortcut name and verified C: executable are used; add arguments
-   explicitly if needed.
-3. **Already installed in this prefix?** In the same picker choose
-   **Executable (C:)** and type or paste an absolute Windows path such as
-   `C:\Program Files\Example\Example.exe`, without arguments. **Name** defaults
-   to the executable stem and **Start in** to its containing folder. Choose
-   **Add**, then launch the saved entry. This records a guest path; it neither
-   copies the files nor checks that the executable exists. An existing entry
-   for the same path is not overwritten.
+   in the usual editor if needed. Diagnostic probes have their own section.
+3. To enter a path manually, use **Find Installed → Executable (C:)**.
+   Enter an absolute Windows path such as `C:\Program Files\Example\Example.exe`
+   without arguments. **Name** defaults to the executable stem and **Start in**
+   to its containing folder. This records a guest path; it neither copies the
+   files nor checks that the executable exists. An existing entry for the same
+   path is not overwritten.
 4. **Run File** stages one standalone AMD64 `.exe`, or a local `.msi` when
    the selected runner advertises `fex.msi.v1`. MSI accepts no additional
    commands or properties, only optional `/qn` or `/quiet`. No sibling files
@@ -221,6 +220,22 @@ for a prefix will provision the framework at its next Wine setup/update.
    by a new prefix if it is busy or unavailable. Automatic creation prefers
    a compatible Wine runtime; **Ask** can target a verified x64 prefix.
    Choosing an icon imports a private copy; it does not bind its folder.
+
+The shared settings cards show only controls supported by the selected runtime.
+DXMT is the default and the only D3D12 option. With `fex.mesa-graphics.v1`,
+WineD3D is a **software** fallback for D3D9/11 (Mesa llvmpipe), not a fast
+alternative or DXVK. Its cache uses the shared Mesa limit controls. **Start
+Wine ahead** prepares Wine and its registry on an idle, non-Steam prefix;
+it does not keep a second server resident. **Winetricks** offers only four
+offline font smoothing modes here. **Import CrossOver Bottle** can copy an
+explicitly selected portable AMD64 application directory into a new prefix,
+not the bottle's Windows installation, registry, services or Mac permissions.
+
+**Add Runtime** can install a managed local copy matching the running app's
+signed FEX payload. **Regenerate** restores that copy from the bundle, not
+from arbitrary downloads or a source build. An intact managed tree whose
+manifest alone was lost can be verified and repaired via **Add Runtime**.
+This does not replace an unrecognized directory or an external registration.
 
 **Run Command** can write an invocation-specific host log for an installed
 C: executable or one local AMD64 EXE on a runner with `fex.launch-policy.v1`.
@@ -236,9 +251,14 @@ set to a private absolute directory. The app stores metadata under
 Without an override, DualDev passes its isolated home; the normal app uses the
 account home. For CLI checks set `HOME` to the same effective home. The runner stores C: at
 `$HOME/Library/Application Support/FineWine-FEX-Darwin/<lowercase-prefix-uuid>/home/prefix/drive_c`.
-The UUID is bound to one metadata path. Moving, copying or deleting a metadata
-folder does not move, clone or erase Wine state.
-Stop the prefix before making a backup. Never reuse a UUID in another directory.
+This is the default location, not a path to construct after a move. Use
+**Show C:** to locate an installed program. **Move** transfers a stopped,
+initialized prefix's guest, registry, metadata, icons and history to the selected
+registered location. The local UUID anchor remains and identifies the new
+placement. Moving back uses the same command. Host Downloads sharing needs
+new permission. If interrupted, reconnect both volumes and reopen FineWine;
+do not delete the move journal or force a new owner. Moving only the listing
+in Finder is not a migration. Never reuse a UUID in another directory.
 
 **Snapshots** in the prefix details use the same UUID lock as launch. An archive
 contains `snapshot.json`, `Prefix/` (settings and icons, marked `.finewine-snapshot`)
