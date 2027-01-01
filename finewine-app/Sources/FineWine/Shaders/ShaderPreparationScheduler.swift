@@ -5,6 +5,35 @@ import Metal
 import UserNotifications
 import FineWineCore
 
+/// Decide from already-loaded metadata, before looking up a runtime or opening any recipe store.
+/// The isolated build must not discover Wine caches or consult the sharing preference, even
+/// when an old preference or an outstanding notification says otherwise.
+enum ShaderPreparationScope: Equatable, Sendable {
+    case standard, isolatedFEX
+
+    var allowsSharedLists: Bool { self == .standard }
+
+    func shouldSync(_ requested: @autoclosure () -> Bool) -> Bool {
+        allowsSharedLists && requested()
+    }
+
+    func candidates(in prefixes: [Prefix], localRoot: URL,
+                    runtimeFor: (Prefix) -> WineRuntime?) -> [(Prefix, WineRuntime?)] {
+        if self == .standard { return prefixes.map { ($0, runtimeFor($0)) } }
+        guard localRoot.isFileURL, (localRoot.host ?? "").isEmpty else { return [] }
+        return prefixes.compactMap { prefix in
+            guard FEXProgramDraft.supports(prefix.metadata), prefix.place == .thisMac,
+                  prefix.metadata.settings.metalPipelineArchive,
+                  prefix.directory.isFileURL, (prefix.directory.host ?? "").isEmpty,
+                  prefix.directory.deletingLastPathComponent().path == localRoot.path,
+                  !prefix.directory.lastPathComponent.isEmpty, !prefix.directory.lastPathComponent.hasPrefix("."),
+                  let runtime = runtimeFor(prefix), runtime.isRunner, runtime.id == RuntimeStore.fexRunnerID else { return nil }
+            // pending() checks local-only paths, the two receipts, driver, UUID and state owner.
+            return (prefix, runtime)
+        }
+    }
+}
+
 /// Runs shader preparation and the shared shader lists for the app (see `ShaderPreparation`).
 ///
 /// Preparing is careful with the Mac: it starts only when the Mac is on power, nobody has used
@@ -22,6 +51,7 @@ import FineWineCore
 @MainActor
 final class ShaderPreparationScheduler: NSObject, ObservableObject {
     static let shared = ShaderPreparationScheduler()
+    private let scope: ShaderPreparationScope = FineWinePaths.isIsolatedDevelopment ? .isolatedFEX : .standard
 
     /// What preparing is doing, for Settings.
     @Published private(set) var status = ""
@@ -40,12 +70,7 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
 
     func start() {
         guard timer == nil else { return }
-        let take = UNNotificationAction(identifier: Self.importAction, title: tr("shaderprep.notify_import"))
-        AppNotifications.shared.register(UNNotificationCategory(identifier: Self.category, actions: [take], intentIdentifiers: [])) { response in
-            guard let id = (response.notification.request.content.userInfo["prefix"] as? String).flatMap(UUID.init) else { return }
-            if response.actionIdentifier == Self.importAction { ShaderPreparationScheduler.shared.takeOffer(for: id) }
-            else { AppModel.shared.openMainWindow() }
-        }
+        if scope.allowsSharedLists { registerNotifications() }
         timer = Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { _ in
             Task { @MainActor in ShaderPreparationScheduler.shared.tick() }
         }
@@ -66,7 +91,9 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
 
     var anythingRuns: Bool {
         let model = AppModel.shared
-        return model.runningCount > 0 || !model.alive.isEmpty || model.prefixes.contains { model.isRunning($0) }
+        // These in-memory totals cover isRunning without probing or enumerating any prefix.
+        if model.runningCount > 0 || !model.alive.isEmpty { return true }
+        return scope == .isolatedFEX && (model.isCreatingPrefix || !model.busy.isEmpty || !model.copies.isEmpty)
     }
 
     var mayPrepare: Bool {
@@ -92,7 +119,8 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
     }
 
     func tick() {
-        if ShaderPreparation.syncs { syncLists() }
+        let scope = self.scope
+        if scope.shouldSync(ShaderPreparation.syncs) { syncLists() }
         else if !offers.isEmpty { offers = [:] }
         guard job == nil, scan == nil, mayPrepare else {
             if !ShaderPreparation.prepares { status = "" }
@@ -100,7 +128,9 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
         }
         // No filesystem walk, runner handshake or driver hashing on the UI thread.
         let model = AppModel.shared
-        let candidates = model.prefixes.map { ($0, model.runtime(for: $0)) }
+        let candidates = scope.candidates(in: model.prefixes, localRoot: model.service.paths.prefixes) {
+            model.runtime(for: $0)
+        }
         guard !candidates.isEmpty else { status = ""; return }
         scan = Task {
             defer { scan = nil }
@@ -112,7 +142,7 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
                 let index = (turn + i) % candidates.count
                 let (prefix, runtime) = candidates[index]
                 let work = await Task.detached(priority: .background) {
-                    Self.work(for: prefix, runtime: runtime, stamp: stamp, threads: threads)
+                    Self.work(for: prefix, runtime: runtime, stamp: stamp, threads: threads, scope: scope)
                 }.value
                 guard !Task.isCancelled, mayPrepare, job == nil else { return }
                 guard let work, model.prefix(prefix.id) == prefix, model.runtime(for: prefix) == runtime else { continue }
@@ -131,13 +161,15 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
         }
     }
 
-    nonisolated private static func work(for prefix: Prefix, runtime: WineRuntime?, stamp: String, threads: Int) -> Work? {
+    nonisolated private static func work(for prefix: Prefix, runtime: WineRuntime?, stamp: String, threads: Int,
+                                         scope: ShaderPreparationScope) -> Work? {
         if FEXProgramDraft.supports(prefix.metadata) {
             guard let job = try? DarwinFEXShaderPreparation.pending(for: prefix, runtime: runtime, stamp: stamp),
                   let input = try? JSONEncoder().encode(job), input.count <= 16384 else { return nil }
             return Work(arguments: ["--prepare-shaders", "--dxmt-local-v1"], count: job.count, input: input)
         }
-        guard ShaderPreparation.kosmicKrispRecipeDriver(for: prefix, runtime: runtime) != nil else { return nil }
+        guard scope == .standard,
+              ShaderPreparation.kosmicKrispRecipeDriver(for: prefix, runtime: runtime) != nil else { return nil }
         let store = ShaderRecipeStore(root: ShaderPreparation.recipesDirectory(inPrefix: prefix.directory))
         let cold = store.coldRecipes(stamp: stamp)
         guard let setting = cold.first?.setting else {
@@ -206,13 +238,23 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
 
     // MARK: Shared lists
 
+    private func registerNotifications() {
+        let take = UNNotificationAction(identifier: Self.importAction, title: tr("shaderprep.notify_import"))
+        AppNotifications.shared.register(UNNotificationCategory(identifier: Self.category, actions: [take], intentIdentifiers: [])) { response in
+            guard let id = (response.notification.request.content.userInfo["prefix"] as? String).flatMap(UUID.init) else { return }
+            if response.actionIdentifier == Self.importAction { ShaderPreparationScheduler.shared.takeOffer(for: id) }
+            else { AppModel.shared.openMainWindow() }
+        }
+    }
+
     private func driverBuild(for prefix: Prefix) -> String? {
-        guard !prefix.metadata.looksLikeRunnerPrefix,
+        guard scope.allowsSharedLists, !prefix.metadata.looksLikeRunnerPrefix,
               FileManager.default.fileExists(atPath: store(for: prefix).root.path) else { return nil }
         return ShaderPreparation.kosmicKrispRecipeDriver(for: prefix, runtime: AppModel.shared.runtime(for: prefix))
     }
 
     private func syncLists() {
+        guard scope.allowsSharedLists else { return }
         // Do not even resolve the cloud folder when all prefixes are local-only.
         let eligible = AppModel.shared.prefixes.compactMap { prefix in
             driverBuild(for: prefix).map { (prefix, $0) }
@@ -245,6 +287,7 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
     }
 
     private func notify(_ offer: ShaderListSync.Offer, prefix: Prefix) {
+        guard scope.allowsSharedLists else { return }
         let prefixName = prefix.metadata.name
         let prefixID = prefix.id.uuidString
         let category = Self.category
@@ -262,7 +305,7 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
 
     /// Takes another Mac's lists into a prefix; preparing then builds them when the Mac is idle.
     func takeOffer(for prefixID: UUID) {
-        guard ShaderPreparation.syncs, let prefix = AppModel.shared.prefix(prefixID),
+        guard scope.shouldSync(ShaderPreparation.syncs), let prefix = AppModel.shared.prefix(prefixID),
               !AppModel.shared.isRunning(prefix), let driver = driverBuild(for: prefix),
               let offer = offers[prefixID], let cloud = ShaderListSync.defaultCloudRoot() else { return }
         let sync = ShaderListSync(cloudRoot: cloud)
