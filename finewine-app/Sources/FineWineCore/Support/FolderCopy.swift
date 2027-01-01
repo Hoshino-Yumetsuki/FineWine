@@ -4,10 +4,23 @@ import Darwin
 /// How far a long copy has got, and a way to stop it. Shared between the copy (on a worker
 /// thread) and whoever shows it.
 public final class CopyProgress: @unchecked Sendable {
+    /// Read the phase and both counters together so a UI refresh can't mix two stages.
+    public struct Stage: Sendable {
+        public let isVerifying: Bool
+        public fileprivate(set) var completedBytes: Int64
+        public let totalBytes: Int64
+
+        public var fraction: Double? {
+            guard totalBytes > 0 else { return nil }
+            return min(1, Double(completedBytes) / Double(totalBytes))
+        }
+    }
+
     private let lock = NSLock()
     private var _total: Int64 = 0
     private var _done: Int64 = 0
     private var _current: Int64 = 0
+    private var verification: Stage?
     private var _cancelled = false
 
     public init() {}
@@ -16,14 +29,38 @@ public final class CopyProgress: @unchecked Sendable {
     public var totalBytes: Int64 { lock.withLock { _total } }
     /// Bytes copied so far.
     public var copiedBytes: Int64 { lock.withLock { _done + _current } }
-    public var fraction: Double {
-        lock.withLock { _total > 0 ? min(1, Double(_done + _current) / Double(_total)) : 0 }
+    public var stage: Stage {
+        lock.withLock {
+            verification ?? Stage(isVerifying: false, completedBytes: _done + _current, totalBytes: _total)
+        }
     }
+    public var fraction: Double { stage.fraction ?? 0 }
     public var isCancelled: Bool { lock.withLock { _cancelled } }
 
     /// Asks the copy to stop. What was copied is removed; the original is untouched.
     public func cancel() { lock.withLock { _cancelled = true } }
 
+    func checkFEXCancellation() throws {
+        if isCancelled { throw FineWineError(FolderCopy.cancelledMessage) }
+    }
+
+    /// Verification may precede a restore or follow a copy. Neither changes the copy's accounting.
+    func beginVerification(_ bytes: Int64) {
+        lock.withLock { verification = Stage(isVerifying: true, completedBytes: 0, totalBytes: max(0, bytes)) }
+    }
+
+    func recordVerifiedBytes(_ bytes: Int64) {
+        lock.withLock {
+            guard bytes > 0, let stage = verification else { return }
+            // Limit only the displayed count, never how much of the file is read.
+            verification?.completedBytes += min(bytes, stage.totalBytes - stage.completedBytes)
+        }
+    }
+
+    func endVerification() { lock.withLock { verification = nil } }
+
+    /// Reset the counters between the undo snapshot and the restore without losing cancellation.
+    func beginStage(_ bytes: Int64) { lock.withLock { _done = 0; _current = 0; _total = bytes } }
     func setTotal(_ bytes: Int64) { lock.withLock { _total = bytes } }
     func finishFile(_ bytes: Int64) { lock.withLock { _done += bytes; _current = 0 } }
     func setCurrent(_ bytes: Int64) { lock.withLock { _current = bytes } }

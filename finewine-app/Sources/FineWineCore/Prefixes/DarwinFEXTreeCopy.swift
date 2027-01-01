@@ -169,6 +169,7 @@ struct DarwinFEXTreeCopy {
                 if count < 0 && errno == EINTR { continue }
                 guard count > 0 else { throw Failure.unsafeState }
                 hash.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: count))
+                progress.recordVerifiedBytes(Int64(count))
                 remaining -= off_t(count)
             }
         }

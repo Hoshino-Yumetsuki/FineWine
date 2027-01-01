@@ -734,6 +734,7 @@
 "snapshot.stage_keeping" = "Saving the current state…";
 "snapshot.stage_restoring" = "Restoring…";
 "snapshot.status_taking" = "Taking a snapshot…";
+"snapshot.status_verifying" = "Verifying snapshot…";
 "snapshot.status_restoring_new" = "Making a prefix from the snapshot…";
 "snapshot.taken_title" = "Snapshot of “%@” saved";
 "snapshot.taken_msg" = "Stored on %@";

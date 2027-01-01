@@ -635,6 +635,7 @@
 "snapshot.stage_keeping" = "جارٍ حفظ الحالة الحالية…";
 "snapshot.stage_restoring" = "جارٍ الاستعادة…";
 "snapshot.status_taking" = "جارٍ إنشاء لقطة…";
+"snapshot.status_verifying" = "جارٍ التحقق من اللقطة…";
 "snapshot.status_restoring_new" = "جارٍ إنشاء حاوية من اللقطة…";
 "snapshot.taken_title" = "تم حفظ اللقطة “%@”";
 "snapshot.taken_msg" = "مخزنة على %@";

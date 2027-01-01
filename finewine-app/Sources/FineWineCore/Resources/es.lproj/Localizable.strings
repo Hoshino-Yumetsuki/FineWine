@@ -734,6 +734,7 @@
 "snapshot.stage_keeping" = "Guardando el estado actual…";
 "snapshot.stage_restoring" = "Restaurando…";
 "snapshot.status_taking" = "Haciendo una instantánea…";
+"snapshot.status_verifying" = "Verificando la instantánea…";
 "snapshot.status_restoring_new" = "Creando un prefijo a partir de la instantánea…";
 "snapshot.taken_title" = "Instantánea de “%@” guardada";
 "snapshot.taken_msg" = "Guardada en %@";

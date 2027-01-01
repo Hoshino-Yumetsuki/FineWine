@@ -640,6 +640,7 @@
 "snapshot.stage_keeping" = "現在の状態を保存中…";
 "snapshot.stage_restoring" = "復元中…";
 "snapshot.status_taking" = "スナップショットを作成中…";
+"snapshot.status_verifying" = "スナップショットを検証中…";
 "snapshot.status_restoring_new" = "スナップショットからプレフィックスを作成中…";
 "snapshot.taken_title" = "「%@」のスナップショットを保存しました";
 "snapshot.taken_msg" = "保存先: %@";

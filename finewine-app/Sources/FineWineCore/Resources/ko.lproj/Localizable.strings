@@ -640,6 +640,7 @@
 "snapshot.stage_keeping" = "현재 상태 저장 중…";
 "snapshot.stage_restoring" = "복원 중…";
 "snapshot.status_taking" = "스냅샷 만드는 중…";
+"snapshot.status_verifying" = "스냅샷 검증 중…";
 "snapshot.status_restoring_new" = "스냅샷에서 프리픽스 만드는 중…";
 "snapshot.taken_title" = "“%@”의 스냅샷을 저장했습니다";
 "snapshot.taken_msg" = "저장 위치: %@";

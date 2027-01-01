@@ -640,6 +640,7 @@
 "snapshot.stage_keeping" = "正在儲存目前狀態…";
 "snapshot.stage_restoring" = "正在回復…";
 "snapshot.status_taking" = "正在建立快照…";
+"snapshot.status_verifying" = "正在驗證快照…";
 "snapshot.status_restoring_new" = "正在從快照建立前綴…";
 "snapshot.taken_title" = "已儲存「%@」的快照";
 "snapshot.taken_msg" = "儲存在 %@";
