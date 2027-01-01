@@ -165,6 +165,17 @@ def regular_file(path, *, dir_fd=None):
     return os.fdopen(fd, 'rb')
 
 
+def has_marker(path):
+    # A dangling link counts. Only a missing entry is safe to ignore.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        raise Failure('refused', f'cannot check {path.name}') from e
+    return True
+
+
 def prefix_state(args):
     if args.target != TARGET:
         raise Failure('refused', 'only the x64 target is available')
@@ -179,21 +190,30 @@ def prefix_state(args):
         raise Failure('refused', f'invalid finewine.json or prefix UUID: {e}')
     if metadata.get('runtimeID') != RUNTIME or metadata.get('runnerTarget') != TARGET:
         raise Failure('refused', 'not a dedicated fex-darwin-x64/x64 prefix')
-    for marker in ('system.reg', 'drive_c', 'dosdevices'):
-        if os.path.lexists(prefix / marker):
-            raise Failure('refused', f'local Wine prefix contains {marker}')
+    for marker in ('system.reg', 'drive_c', 'dosdevices', '.finewine-snapshot'):
+        if not has_marker(prefix / marker):
+            continue
+        if marker == '.finewine-snapshot':
+            raise Failure('refused', 'this prefix is a snapshot; restore it in FineWine before use')
+        raise Failure('refused', f'local Wine prefix contains {marker}')
     state = plain_path(STATE_ROOT / value.lower())
     if any(prefix.is_relative_to(p) or p.is_relative_to(prefix) for p in (state.parent, ROOT)):
         raise Failure('refused', 'prefix overlaps runtime or FEX state')
     for path in (state.parent, state):
         if path.exists():
             check_directory(path.lstat())
+    check_no_pending_restore(state)
     return prefix, state, metadata
 
 
 def check_directory(info):
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
         raise Failure('refused', 'unsafe state directory ownership or permissions')
+
+
+def check_no_pending_restore(state):
+    if has_marker(state / '.finewine-restore'):
+        raise Failure('refused', 'snapshot restore is incomplete; return to FineWine to recover this prefix')
 
 
 def check_owner(state, prefix):
@@ -449,6 +469,7 @@ def claim(prefix, state):
         except BlockingIOError:
             raise Failure('refused', 'a launch is already running for this UUID')
         os.fchdir(lock)
+        check_no_pending_restore(Path('.'))
         # The association survives a reboot and is checked under the same UUID lock.
         if not check_owner(Path('.'), prefix):
             with open('runner.owner', 'xb') as f:

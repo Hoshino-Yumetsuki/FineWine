@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline runner tests. Use dummy process helpers, never FEX or Wine."""
 
+import fcntl
 import hashlib
 import io
 import json
@@ -679,6 +680,17 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         self.assertFalse(self.state_root.exists())
         self.assertFalse((self.root / 'calls').exists())
 
+    def test_snapshot_prefix_cannot_bootstrap_missing_uuid_state(self):
+        marker = self.prefix / '.finewine-snapshot'
+        marker.touch()
+        self.assert_invalid_prefix()
+        marker.unlink()
+        marker.symlink_to('missing')
+        self.assert_invalid_prefix()
+        self.assertTrue(marker.is_symlink())
+        self.assertFalse(self.state_root.exists())
+        self.assertFalse((self.root / 'calls').exists())
+
     def test_incomplete_installation(self):
         for name in (*self.assets, 'run-fex'):
             with self.subTest(name=name):
@@ -737,6 +749,54 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         self.write_prefix(self.prefix, id=str(uuid.uuid4()))
         self.assert_invalid_prefix()
         self.assertFalse((self.root / 'calls').exists())
+
+    def test_incomplete_restore_blocks_all_prefix_commands(self):
+        self.call('launch', '--app-key', 'driver')
+        marker = self.state / '.finewine-restore'
+        marker.mkdir()
+        journal = marker / 'journal'
+        journal.write_bytes(b'pending')
+        output = self.state / 'exit-code'
+        output.write_bytes(b'42\n')
+        exe = self.base / 'setup.exe'
+        exe.write_bytes(b'MZ')
+
+        check = self.query('check', status=1)
+        self.assertFalse(check['ok'])
+        self.assertIn('restore', check['reason'])
+        self.assertIn('FineWine', check['reason'])
+        for command in ('programs', 'running', 'stop'):
+            with self.subTest(command=command):
+                self.assertIn(check['reason'].encode(), self.call(command, status=126).stderr)
+        for args in (('launch', '--app-key', 'driver'), ('tool', '--tool', 'cmd'), ('run-file', '--file', exe)):
+            with self.subTest(command=args[0]):
+                self.call(*args, '--result', self.result, status=126)
+                result = json.loads(self.result.read_bytes())
+                self.assertEqual((result['failure'], result['reason']), ('refused', check['reason']))
+        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(journal.read_bytes(), b'pending')
+        self.assertEqual(output.read_bytes(), b'42\n')
+        self.assertEqual((self.state / 'runner.owner').read_bytes(), os.fsencode(self.prefix))
+        marker.rename(self.base / 'recovered')
+        self.assertTrue(self.query('check')['ok'])
+
+    def test_claim_rechecks_restore_after_taking_uuid_lock(self):
+        self.call('launch', '--app-key', 'driver')
+        runner = runpy.run_path(str(self.runner))
+        flock = fcntl.flock
+
+        def lock_and_mark(fd, operation):
+            flock(fd, operation)
+            os.symlink('missing', '.finewine-restore', dir_fd=fd)
+
+        self.addCleanup(os.chdir, Path.cwd())  # claim changes the working directory to the locked UUID.
+        with patch.object(fcntl, 'flock', lock_and_mark), self.assertRaises(runner['Failure']) as error:
+            with runner['claim'](self.prefix, self.state):
+                self.fail('claimed a state with a pending restore')
+        self.assertEqual(error.exception.kind, 'refused')
+        self.assertIn('FineWine', str(error.exception))
+        self.assert_invalid_prefix()  # Preflight must also notice the dangling link.
+        self.assertEqual(os.readlink(self.state / '.finewine-restore'), 'missing')
 
     def test_claim_does_not_unlink_unexpected_control_entries(self):
         self.call('launch', '--app-key', 'driver')
