@@ -101,8 +101,7 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
    self.spaceEntering = self.spaceExiting = NO;
    [self syncFamily];
    [self applyWindowMode];
-@@ -2645,8 +2696,8 @@
-   switch (type) {
+@@ -2646,7 +2697,7 @@
    case WSD_HELLO: {
      NEED(wsd_hello);
 -    struct wsd_hello_reply r = display_info();
