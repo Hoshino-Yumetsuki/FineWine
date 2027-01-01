@@ -16,12 +16,28 @@ public enum OpenedFilePolicy: String, CaseIterable, Sendable {
     }
 
     /// Check the actual input before reading version resources or probing a runner.
-    public static func acceptsFile(_ url: URL) -> Bool { OpenedFileInput(url) != nil }
+    public static func acceptsFile(_ url: URL) -> Bool {
+        !DarwinFEXDrive.isInState(url) && OpenedFileInput(url) != nil
+    }
 
     /// Runner queries can start a process; resolve the policy off the UI thread. A file inside
     /// a prefix belongs to that prefix even if it is busy or its runtime has gone away.
     public func route(for url: URL, prefixes: [Prefix], runtimes: [WineRuntime],
                       excluding excluded: Set<UUID> = [], listed: Set<UUID>? = nil) -> OpenedFileRoute {
+        route(for: url, prefixes: prefixes, runtimes: runtimes, excluding: excluded, listed: listed, drive: DarwinFEXDrive())
+    }
+
+    func route(for url: URL, prefixes: [Prefix], runtimes: [WineRuntime], excluding excluded: Set<UUID> = [],
+               listed: Set<UUID>? = nil, drive: DarwinFEXDrive) -> OpenedFileRoute {
+        // Check before opening through a host path, resolving a Wine owner, or
+        // offering creation. Neither policy may copy a runner's private files.
+        if DarwinFEXDrive.isInState(url) {
+            guard url.pathExtension.lowercased() == "exe" else { return .unsupported }
+            guard let owner = drive.owner(of: url, among: prefixes, excluding: excluded),
+                  let support = OpenedFileSupport.resolve(for: owner, runtimes: runtimes),
+                  case .fex = support else { return .unavailable }
+            return .run(.existing(owner))
+        }
         guard let input = OpenedFileInput(url) else { return .unsupported }
         let fex = runtimes.first { $0.id == RuntimeStore.fexRunnerID && $0.isRunner }
         // Query targets only if a compatible file needs FEX, once even for many prefixes.
@@ -132,7 +148,8 @@ public enum OpenedFileSupport: Equatable, Sendable {
     }
 
     public func accepts(_ url: URL) -> Bool {
-        guard let input = OpenedFileInput(url) else { return false }
+        // A standalone picker filter cannot attest to a particular state owner.
+        guard !DarwinFEXDrive.isInState(url), let input = OpenedFileInput(url) else { return false }
         return accepts(input)
     }
 
@@ -148,7 +165,7 @@ public enum OpenedFileSupport: Equatable, Sendable {
 
 /// A bounded header probe for Finder and NSOpenPanel. The runner still verifies the staged
 /// image before launch. Never load an installer into memory or block opening a named pipe.
-private struct OpenedFileInput {
+struct OpenedFileInput {
     enum Kind { case msi, i386, amd64, arm64 }
     let url: URL
     let kind: Kind
@@ -164,13 +181,18 @@ private struct OpenedFileInput {
         return String(cString: resolved) == absolute
     }
 
-    init?(_ url: URL) {
+    fileprivate init?(_ url: URL) {
         guard WindowsExecutable.isSupported(url), !url.hasDirectoryPath,
               url.host == nil || url.host == "" || url.host == "localhost",
               !url.path.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else { return nil }
         let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
+        self.init(url, descriptor: fd)
+    }
+
+    // Reuse the bounded PE probe on the exact descriptor validated below drive_c.
+    init?(_ url: URL, descriptor fd: Int32) {
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
         func read(_ offset: Int, _ length: Int) -> Data? {
