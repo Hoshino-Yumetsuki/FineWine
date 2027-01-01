@@ -13,13 +13,27 @@ private final class RunnerLaunchStatus: @unchecked Sendable {
     var token: UUID?
 }
 
+extension PrefixMetadata {
+    /// Check the named runtime, not a bundled Wine fallback for a missing runner.
+    func usesRunner(in runtimes: [WineRuntime]) -> Bool {
+        runtimes.first { $0.id == runtimeID }?.isRunner ?? looksLikeRunnerPrefix
+    }
+}
+
+extension Prefix {
+    /// Menu actions can run later, including after another prefix in a batch has restarted.
+    func winebootTarget(current: Prefix?, runtimes: [WineRuntime], busy: Bool) -> Prefix? {
+        guard !busy, let current, OpenedFilePresenter.sameTarget(self, current),
+              !current.isFEXMetadataPrefix, !current.metadata.usesRunner(in: runtimes) else { return nil }
+        return current
+    }
+}
+
 /// Prefixes on a runner runtime (runner contract §2A).
 extension AppModel {
     /// Whether the prefix runs its programs through a runner, from the runtimes already listed.
     func isOnRunner(_ prefix: Prefix) -> Bool {
-        guard let id = prefix.metadata.runtimeID else { return false }
-        if let runtime = runtimes.first(where: { $0.id == id }) { return runtime.isRunner }
-        return prefix.metadata.looksLikeRunnerPrefix
+        prefix.metadata.runtimeID != nil && prefix.metadata.usesRunner(in: runtimes)
     }
 
     /// Usable Wine runtimes only: for what needs Wine (a prefix made for an opened file, a bottle).

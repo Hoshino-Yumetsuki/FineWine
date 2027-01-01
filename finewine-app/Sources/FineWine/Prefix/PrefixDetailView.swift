@@ -21,10 +21,12 @@ struct PrefixDetailView: View {
                 case .configuration:
                     // scrolls by itself: its Apply button floats over the settings
                     ConfigurationTab(prefix: prefix, search: search)
+                        .id(model.restoreRevisions[prefix.id])
                 case .files:
                     GameFilesTab(prefix: prefix, search: search)
                         // Drop file selection, snapshots and the presented editor on a target change.
                         .id(GameFilesTarget(prefix))
+                        .id(model.restoreRevisions[prefix.id])
                 case .programs:
                     ScrollView {
                         ProgramsTab(prefix: prefix, search: search)
@@ -47,14 +49,15 @@ struct PrefixDetailView: View {
             }
             Spacer()
             if let status = model.busy[prefix.id] {
-                if let copy = model.copies[prefix.id] {
-                    ProgressView(value: copy.fraction).frame(width: 90)
+                if let fraction = model.copies[prefix.id]?.stage.fraction {
+                    ProgressView(value: fraction).frame(width: 90)
                 } else {
                     ProgressView().controlSize(.small)
                 }
                 Text(status).foregroundStyle(.secondary).monospacedDigit()
-                if model.copies[prefix.id] != nil {
+                if let copy = model.copies[prefix.id] {
                     Button(l10n.tr("app.cancel")) { model.cancelCopy(prefix.id) }.fwButton()
+                        .disabled(copy.isCancelled)
                 }
             } else if model.isRunning(prefix) {
                 Menu {
@@ -357,7 +360,7 @@ struct ProgramArtwork: View {
     @MainActor private static let cache = NSCache<NSString, NSImage>()
 
     private var key: String {
-        "\(prefix.id)|\(prefix.metadata.runtimeID ?? "")|\(prefix.metadata.settings.macStyleIcons)|\(program.windowsPath)|\(program.iconPath ?? "")"
+        "\(prefix.id)|\(model.restoreRevisions[prefix.id, default: 0])|\(prefix.metadata.runtimeID ?? "")|\(prefix.metadata.settings.macStyleIcons)|\(program.windowsPath)|\(program.iconPath ?? "")"
     }
 
     var body: some View {
@@ -883,12 +886,13 @@ private struct DetailsTab: View {
             return [l10n.tr("details.reports_card"), l10n.tr("details.win_version"), l10n.tr("details.build"), l10n.tr("details.dpi"),
                     l10n.tr("details.retina_mode"), l10n.tr("details.virtual_desktop"), l10n.tr("details.dll_overrides")]
         case .snapshots:
-            return [l10n.tr("snapshot.card"), l10n.tr("snapshot.take_now")]
+            return [l10n.tr("snapshot.card"), l10n.tr("snapshot.take_now"), l10n.tr("snapshot.restore"),
+                    l10n.tr("snapshot.restore_new"), l10n.tr("snapshot.keep_current")]
         }
     }
 
     private var categories: [DetailsCategory] {
-        let available: [DetailsCategory] = prefix.isFEXMetadataPrefix ? [.general, .storage, .windows] : DetailsCategory.allCases
+        let available = DetailsCategory.allCases.filter { $0 != .snapshots || prefix.supportsSnapshots }
         let needle = search.trimmingCharacters(in: .whitespaces)
         guard !needle.isEmpty else { return available }
         return available.filter { c in
@@ -978,6 +982,8 @@ private struct DetailsTab: View {
             case .snapshots: SnapshotsCard(prefix: prefix)
             }
         }
+        // Refresh open storage and registry views without losing the selected category.
+        .id(model.restoreRevisions[prefix.id])
     }
 
     private struct RegistryRequest: Equatable {

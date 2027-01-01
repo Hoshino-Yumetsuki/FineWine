@@ -1191,7 +1191,10 @@ struct PrefixContextMenu: View {
         Menu(l10n.tr("move.menu")) { MoveDestinations(prefix: prefix) }
             .disabled(busy || prefix.isFEXMetadataPrefix || model.isRunning(prefix))
         Button(l10n.tr("snapshot.take_now")) { Task { await model.takeSnapshot(of: prefix) } }
-            .disabled(busy || prefix.isFEXMetadataPrefix || model.isRunning(prefix))
+            .disabled(!model.canTakeSnapshot(prefix))
+        if let copy = model.copies[prefix.id] {
+            Button(l10n.tr("app.cancel")) { model.cancelCopy(prefix.id) }.disabled(copy.isCancelled)
+        }
         Button(l10n.tr("context.delete"), role: .destructive) {
             if Panels.confirm(title: l10n.tr("context.delete_confirm_title", prefix.name),
                               message: l10n.tr("context.delete_confirm_msg"),

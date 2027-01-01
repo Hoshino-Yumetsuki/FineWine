@@ -215,10 +215,13 @@ struct MenuBarView: View {
         model.prefixes.filter { model.isRunning($0) && model.busy[$0.id] == nil }
     }
 
-    /// Shut Down, Force Shut Down and Restart for every prefix that has something running:
-    /// the same actions each prefix's own menus have, applied to all of them at once.
+    /// Runners participate in both shutdown actions, but Restart uses Wine's wineboot.
     private var powerMenu: some View {
         let targets = poweredPrefixes
+        let restartTargets = targets.filter(model.canRunWineboot)
+        let mixed = !restartTargets.isEmpty && restartTargets.count != targets.count
+        let restart = l10n.tr("tools.restart_win_btn")
+        let names = restartTargets.map { LanguageManager.bidiIsolated($0.name) }.joined(separator: ", ")
         return Menu {
             Button(l10n.tr("menu.shut_down")) {
                 Task { for prefix in targets { await model.shutDown(prefix) } }
@@ -227,13 +230,14 @@ struct MenuBarView: View {
                 Self.confirmForceShutDown(targets, model: model)
             }
             Divider()
-            Button(l10n.tr("tools.restart_win_btn")) {
+            Button(mixed ? restart + " · Wine" : restart) {
                 Task {
-                    for prefix in targets {
+                    for prefix in restartTargets where model.isRunning(prefix) {
                         await model.wineboot(.restart, in: prefix, status: l10n.tr("splash.restarting_windows"))
                     }
                 }
             }
+            .disabled(restartTargets.isEmpty)
         } label: {
             HStack(spacing: 3) {
                 Image(systemName: "power")
@@ -245,8 +249,9 @@ struct MenuBarView: View {
         .fwButton()
         .fixedSize()
         .disabled(targets.isEmpty)
-        .help(l10n.tr("menu.power_help"))
-        .accessibilityLabel(l10n.tr("menu.power"))
+        .help(restartTargets.count == targets.count ? l10n.tr("menu.power_help") :
+              l10n.tr("menu.shut_down_help") + (mixed ? "\n\(restart) · \(names)" : ""))
+        .accessibilityLabel(l10n.tr(restartTargets.isEmpty ? "menu.shut_down" : "menu.power"))
     }
 
     /// Asks before ending everything in the given prefixes without asking their programs,

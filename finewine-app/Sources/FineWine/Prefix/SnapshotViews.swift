@@ -59,17 +59,18 @@ struct SnapshotsCard: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var l10n = LanguageManager.shared
     let prefix: Prefix
-    @State private var taking = false
+    @State private var taking: Prefix?
 
     var body: some View {
-        let snapshots = model.snapshots(of: prefix).filter { !$0.isFEXMetadataOnly }
+        let snapshots = model.snapshots(of: prefix)
+        let running = prefix.isFEXMetadataPrefix ? "runner.fex.busy" : "snapshot.take_running"
         Card(title: l10n.tr("snapshot.card"), symbol: "clock.arrow.trianglehead.counterclockwise.rotate.90",
-             footnote: l10n.tr("snapshot.card_footnote")) {
+             footnote: l10n.tr(prefix.isFEXMetadataPrefix ? "snapshot.fex_detail" : "snapshot.card_footnote")) {
             Row(label: l10n.tr("snapshot.take_label"),
-                detail: model.isRunning(prefix) ? l10n.tr("snapshot.take_running") : l10n.tr("snapshot.take_detail")) {
-                Button(l10n.tr("snapshot.take")) { taking = true }
+                detail: l10n.tr(model.isRunning(prefix) ? running : "snapshot.take_detail")) {
+                Button(l10n.tr("snapshot.take")) { taking = prefix }
                     .fwButton()
-                    .disabled(prefix.isFEXMetadataPrefix || model.isRunning(prefix))
+                    .disabled(!model.canTakeSnapshot(prefix))
             }
             if snapshots.isEmpty {
                 Divider()
@@ -80,9 +81,7 @@ struct SnapshotsCard: View {
                 SnapshotRow(snapshot: snapshot, prefix: prefix)
             }
         }
-        .sheet(isPresented: $taking) {
-            if !prefix.isFEXMetadataPrefix { TakeSnapshotSheet(prefix: prefix) }
-        }
+        .sheet(item: $taking) { TakeSnapshotSheet(prefix: $0) }
     }
 }
 
@@ -104,35 +103,56 @@ struct SnapshotRow: View {
     }
 
     var body: some View {
-        Row(label: snapshot.createdAt.formatted(date: .abbreviated, time: .shortened), detail: detail) {
-            HStack(spacing: 6) {
-                if let prefix {
-                    Button(l10n.tr("snapshot.restore")) { Task { await model.restore(snapshot, over: prefix) } }
-                        .fwButton()
-                        .disabled(model.isRunning(prefix))
-                        .help(model.isRunning(prefix) ? l10n.tr("snapshot.take_running") : l10n.tr("snapshot.restore_help"))
-                } else {
-                    Button(l10n.tr("snapshot.restore_new")) { Task { await model.restoreAsNew(snapshot) } }
-                        .fwButton()
+        let date = snapshot.createdAt.formatted(date: .abbreviated, time: .shortened)
+        if snapshot.isFEXMetadataOnly {
+            // Old or damaged copies can also outlive the prefix. Don't offer any actions.
+            Label(date, systemImage: "exclamationmark.triangle")
+            Text(detail + "\n" + l10n.tr("snapshot.fex_incomplete"))
+                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        } else if let copy = model.copies[snapshot.id] {
+            Row(label: date, detail: model.busy[snapshot.id]) {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Button(l10n.tr("app.cancel")) { model.cancelCopy(snapshot.id) }
+                        .fwButton().disabled(copy.isCancelled)
                 }
-                Menu {
-                    if prefix != nil {
-                        Button(l10n.tr("snapshot.restore_new")) { Task { await model.restoreAsNew(snapshot) } }
-                    }
-                    Button(l10n.tr("app.show_in_finder")) { NSWorkspace.shared.activateFileViewerSelecting([snapshot.directory]) }
-                    Divider()
-                    Button(l10n.tr("app.delete"), role: .destructive) { model.deleteSnapshot(snapshot) }
-                } label: {
-                    Image(systemName: "ellipsis")
-                }
-                .menuStyle(.button)
-                .menuIndicator(.hidden)
-                .fwButton()
-                .fixedSize()
             }
+        } else {
+            Row(label: date, detail: detail) { actions }
         }
-        // Check the source as well: a legacy metadata copy can outlive its prefix.
-        .disabled(snapshot.isFEXMetadataOnly || prefix?.isFEXMetadataPrefix == true || model.copies[snapshot.id] != nil)
+    }
+
+    private var actions: some View {
+        let available = model.canUseSnapshot(snapshot)
+        return HStack(spacing: 6) {
+            if let prefix {
+                let running = prefix.isFEXMetadataPrefix ? "runner.fex.busy" : "snapshot.take_running"
+                Button(l10n.tr("snapshot.restore")) { Task { await model.restore(snapshot, over: prefix) } }
+                    .fwButton()
+                    .disabled(!available || !model.canTakeSnapshot(prefix))
+                    .help(l10n.tr(model.isRunning(prefix) ? running : "snapshot.restore_help"))
+            } else {
+                Button(l10n.tr("snapshot.restore_new")) { Task { await model.restoreAsNew(snapshot) } }
+                    .fwButton().disabled(!available)
+                    .help(l10n.tr(snapshot.isFEXSnapshot ? "snapshot.fex_restore_new" : "snapshot.restore_new"))
+            }
+            Menu {
+                if prefix != nil {
+                    Button(l10n.tr("snapshot.restore_new")) { Task { await model.restoreAsNew(snapshot) } }
+                        .disabled(!available)
+                }
+                Button(l10n.tr("app.show_in_finder")) { NSWorkspace.shared.activateFileViewerSelecting([snapshot.directory]) }
+                Divider()
+                Button(l10n.tr("app.delete"), role: .destructive) { model.deleteSnapshot(snapshot) }
+                    .disabled(!available)
+            } label: {
+                Image(systemName: "ellipsis")
+            }
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+            .fwButton()
+            .fixedSize()
+        }
     }
 }
 
@@ -146,11 +166,9 @@ struct TakeSnapshotSheet: View {
     @State private var choice = ""
     @State private var choices: [PlaceChoice] = []
 
-    private var metadataOnly: Bool {
-        prefix.isFEXMetadataPrefix || model.prefix(prefix.id)?.isFEXMetadataPrefix == true
-    }
-
     private var detail: String {
+        // The guest C: and the metadata directory need not be on the same volume.
+        if prefix.isFEXMetadataPrefix { return l10n.tr("snapshot.fex_detail") }
         if choice == model.choiceID(prefix.place) { return l10n.tr("snapshot.same_drive_detail") }
         return l10n.tr("snapshot.other_drive_detail")
     }
@@ -179,23 +197,24 @@ struct TakeSnapshotSheet: View {
                     .fwButton()
                     .keyboardShortcut(.cancelAction)
                 Button(l10n.tr("snapshot.take")) {
-                    guard !metadataOnly else { return }
+                    guard model.canTakeSnapshot(prefix) else { return }
                     let note = note, choice = choice
                     dismiss()
                     Task { await model.takeSnapshot(of: prefix, note: note, onChoice: choice) }
                 }
                 .fwProminentButton()
                 .keyboardShortcut(.defaultAction)
-                .disabled(metadataOnly)
+                .disabled(!model.canTakeSnapshot(prefix) || !choices.contains { $0.id == choice })
             }
         }
         .padding(22)
         .frame(width: 460)
         .background { Backdrop() }
         .onAppear {
-            guard !metadataOnly else { dismiss(); return }
+            guard model.canTakeSnapshot(prefix) else { dismiss(); return }
             choices = model.placeChoices()
             choice = model.choiceID(prefix.place)
+            if !choices.contains(where: { $0.id == choice }) { choice = "" }
         }
     }
 }
@@ -219,7 +238,7 @@ struct SnapshotsSettingsCard: View {
                 }
                 .fwButton()
             }
-            let orphans = model.orphanedSnapshots.filter { !$0.isFEXMetadataOnly }
+            let orphans = model.orphanedSnapshots
             if !orphans.isEmpty {
                 Divider()
                 Text(l10n.tr("snapshot.orphans_title")).font(.headline)

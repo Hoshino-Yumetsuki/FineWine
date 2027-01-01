@@ -56,10 +56,12 @@ final class AppModel: ObservableObject {
     private var logLimitUnderWay = false
     /// What a prefix is busy with ("Setting up…"), shown in place of its controls.
     @Published var busy: [UUID: String] = [:]
-    /// Copies under way (a move, snapshot or restore), by prefix, so they can be cancelled.
+    /// Copies under way, keyed by prefix or by the snapshot/import when there's no live target.
     @Published var copies: [UUID: CopyProgress] = [:]
     /// Every snapshot on this Mac and on the drives plugged in, newest first.
     @Published var snapshots: [PrefixSnapshot] = []
+    /// An in-place restore can replace the guest files without changing the prefix metadata.
+    @Published var restoreRevisions: [UUID: Int] = [:]
     @Published var alert: AppAlert?
     @Published var isCreatingPrefix = false
     /// The prefix being made for a file opened from Finder, shown while it is set up.
@@ -1027,7 +1029,14 @@ final class AppModel: ObservableObject {
         return true
     }
 
+    private func winebootTarget(_ prefix: Prefix) -> Prefix? {
+        prefix.winebootTarget(current: self.prefix(prefix.id), runtimes: runtimes, busy: busy[prefix.id] != nil)
+    }
+
+    func canRunWineboot(_ prefix: Prefix) -> Bool { winebootTarget(prefix) != nil }
+
     func wineboot(_ action: WinebootAction, in prefix: Prefix, status: String) async {
+        guard let prefix = winebootTarget(prefix) else { return }
         _ = await work(on: prefix.id, status, failure: tr("dialog.wine_problem"), splash: true) {
             try $0.runWineboot(action, in: prefix)
         }
@@ -1906,9 +1915,10 @@ enum Panels {
     /// Asks for a name in a small dialog. Nil when cancelled or left empty.
     /// `allowUnchanged` accepts the suggested name as it is (for a new thing, not a rename).
     @MainActor static func askForName(title: String, current: String, action: String? = nil, placeholder: String? = nil,
-                                      allowUnchanged: Bool = false) -> String? {
+                                      allowUnchanged: Bool = false, message: String? = nil) -> String? {
         let alert = NSAlert()
         alert.messageText = title
+        if let message { alert.informativeText = message }
         let field = NSTextField(string: current)
         field.placeholderString = placeholder
         field.frame = NSRect(x: 0, y: 0, width: 260, height: 24)

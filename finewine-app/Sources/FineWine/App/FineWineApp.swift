@@ -222,11 +222,11 @@ struct FineWineCommands: Commands {
             Button(l10n.tr("tools.restart_win_btn")) {
                 if let prefix { Task { await model.wineboot(.restart, in: prefix, status: l10n.tr("splash.restarting_windows")) } }
             }
-            .disabled(!idle)
+            .disabled(prefix.map(model.canRunWineboot) != true)
             Button(l10n.tr("tools.update_prefix_btn")) {
                 if let prefix { Task { await model.wineboot(.update, in: prefix, status: l10n.tr("splash.updating")) } }
             }
-            .disabled(!idle)
+            .disabled(prefix.map(model.canRunWineboot) != true)
             Button(l10n.tr("context.shut_down")) { if let prefix { Task { await model.shutDown(prefix) } } }
                 .disabled(!idle || !(prefix.map(model.isRunning) ?? false))
             Button(l10n.tr("context.force_shut_down")) { if let prefix { Task { await model.forceShutDown(prefix) } } }
@@ -247,7 +247,7 @@ struct FineWineCommands: Commands {
             Menu(l10n.tr("move.menu")) { if let prefix { MoveDestinations(prefix: prefix).environmentObject(model) } }
                 .disabled(!directoryIdle || (prefix.map(model.isRunning) ?? true))
             Button(l10n.tr("snapshot.take_now")) { if let prefix { Task { await model.takeSnapshot(of: prefix) } } }
-                .disabled(!directoryIdle || (prefix.map(model.isRunning) ?? true))
+                .disabled(prefix.map(model.canTakeSnapshot) != true)
             Button(l10n.tr("profile.save_from_prefix")) {
                 if let prefix { model.saveProfile(prefix.metadata.settings, suggestedName: prefix.name, markingPrefix: prefix) }
             }

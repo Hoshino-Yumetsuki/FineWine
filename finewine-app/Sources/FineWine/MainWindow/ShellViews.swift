@@ -228,6 +228,7 @@ struct SpotlightPanel: View {
     private var toolGroups: [ItemGroup] {
         guard let p = target else { return [] }
         let idle = model.busy[p.id] == nil
+        let canRunWineboot = model.canRunWineboot(p)
         let logs = model.service.paths.logs.appendingPathComponent(p.directory.lastPathComponent)
         return [
             ItemGroup(id: "wine", title: l10n.tr("detail.tab_tools"), items: WineTool.allCases.map { tool in
@@ -237,11 +238,11 @@ struct SpotlightPanel: View {
             }),
             ItemGroup(id: "maintenance", title: l10n.tr("tools.maintenance_card"), items: [
                 Item(id: "restart", title: l10n.tr("tools.restart_win_btn"), symbol: "arrow.clockwise",
-                     detail: l10n.tr("tools.restart_win_detail"), enabled: idle) {
+                     detail: l10n.tr("tools.restart_win_detail"), enabled: canRunWineboot) {
                     Task { await model.wineboot(.restart, in: p, status: l10n.tr("splash.restarting_windows")) }
                 },
                 Item(id: "update", title: l10n.tr("tools.update_prefix_btn"), symbol: "arrow.triangle.2.circlepath",
-                     detail: l10n.tr("tools.update_prefix_detail"), enabled: idle) {
+                     detail: l10n.tr("tools.update_prefix_detail"), enabled: canRunWineboot) {
                     Task { await model.wineboot(.update, in: p, status: l10n.tr("splash.updating")) }
                 },
                 Item(id: "shutdown", title: l10n.tr("menu.shut_down"), symbol: "power",
@@ -275,7 +276,6 @@ struct SpotlightPanel: View {
     private var addGroups: [ItemGroup] {
         let p = target
         let idle = p.map { model.busy[$0.id] == nil } ?? false
-        let stopped = p.map { !model.isRunning($0) } ?? false
         return [
             ItemGroup(id: "prefixes", title: l10n.tr("shell.prefixes_section"), items: [
                 Item(id: "new-prefix", title: l10n.tr("shell.add_prefix"), symbol: "shippingbox",
@@ -287,7 +287,8 @@ struct SpotlightPanel: View {
                     if let p { Task { await model.duplicate(p) } }
                 },
                 Item(id: "snapshot", title: l10n.tr("snapshot.take_now"), symbol: "clock.arrow.trianglehead.counterclockwise.rotate.90",
-                     enabled: idle && stopped && p?.isFEXMetadataPrefix == false) {
+                     detail: p?.isFEXMetadataPrefix == true ? l10n.tr("snapshot.fex_detail") : nil,
+                     enabled: p.map(model.canTakeSnapshot) == true) {
                     if let p { Task { await model.takeSnapshot(of: p) } }
                 },
             ]),
