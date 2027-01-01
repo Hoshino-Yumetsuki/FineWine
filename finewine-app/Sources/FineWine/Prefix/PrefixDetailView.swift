@@ -94,21 +94,25 @@ struct PrefixTagLine: View {
 
     var body: some View {
         let busy = model.busy[prefix.id] != nil
+        let fex = prefix.isFEXMetadataPrefix
         FlowLayout(spacing: 6) {
-            PillMenu(text: model.placeName(prefix.place), symbol: model.placeSymbol(prefix.place)) {
-                Button(l10n.tr("app.show_in_finder")) { NSWorkspace.shared.activateFileViewerSelecting([prefix.directory]) }
-                Menu(l10n.tr("move.menu")) { MoveDestinations(prefix: prefix) }
-                    .disabled(busy || model.isRunning(prefix))
-                Button(l10n.tr("context.duplicate")) { Task { await model.duplicate(prefix) } }
-                    .disabled(busy)
+            // The metadata folder is neither the location nor the size of FEX's C: drive.
+            if !fex {
+                PillMenu(text: model.placeName(prefix.place), symbol: model.placeSymbol(prefix.place)) {
+                    Button(l10n.tr("app.show_in_finder")) { NSWorkspace.shared.activateFileViewerSelecting([prefix.directory]) }
+                    Menu(l10n.tr("move.menu")) { MoveDestinations(prefix: prefix) }
+                        .disabled(busy || model.isRunning(prefix))
+                    Button(l10n.tr("context.duplicate")) { Task { await model.duplicate(prefix) } }
+                        .disabled(busy)
+                }
+                .help(l10n.tr("shell.location_help", prefix.directory.path))
             }
-            .help(l10n.tr("shell.location_help", prefix.directory.path))
 
             let runtime = model.runtime(for: prefix)
             PillMenu(text: runtime?.name ?? l10n.tr("detail.no_runtime"),
                      symbol: runtime == nil ? "exclamationmark.triangle" : "cpu",
                      tint: runtime == nil ? .orange : .secondary) {
-                Button(l10n.tr("shell.change_runtime")) { section = .configuration }
+                Button(l10n.tr(fex ? "detail.tab_config" : "shell.change_runtime")) { section = .configuration }
                 Button(l10n.tr("shell.manage_runtimes")) { openSettings() }
             }
 
@@ -126,11 +130,11 @@ struct PrefixTagLine: View {
                      symbol: "square.stack.3d.up")
                     .help(l10n.tr("profile.pill_help"))
             }
-            if let size = model.sizeText(for: prefix) {
+            if !fex, let size = model.sizeText(for: prefix) {
                 Pill(text: size, symbol: "internaldrive").help(l10n.tr("prefix.size_help"))
             }
             if model.isRunning(prefix) { Pill(text: l10n.tr("app.running"), symbol: "play.fill", tint: .green) }
-            if prefix.metadata.hasUnappliedWineSettings(onRunner: model.isOnRunner(prefix)) {
+            if prefix.metadata.hasUnappliedWineSettings(onRunner: fex || model.isOnRunner(prefix)) {
                 Pill(text: l10n.tr("detail.settings_not_applied"), symbol: "clock.arrow.circlepath", tint: .orange)
             }
             ForEach(model.tags(for: prefix)) { TagPill(tag: $0) }
@@ -807,10 +811,11 @@ private struct DetailsTab: View {
     private func texts(_ category: DetailsCategory) -> [String] {
         switch category {
         case .general:
-            return [l10n.tr("details.name_card"), prefix.name, l10n.tr("details.about_card"), l10n.tr("details.created"),
-                    l10n.tr("drive.stored_on_label"), l10n.tr("details.location"), prefix.directory.path,
-                    model.placeName(prefix.place), l10n.tr("move.menu"), l10n.tr("details.duplicate_delete_card"),
-                    l10n.tr("details.duplicate_label"), l10n.tr("details.delete_label")]
+            let common = [l10n.tr("details.name_card"), prefix.name, l10n.tr("details.about_card"), l10n.tr("details.created")]
+            if prefix.isFEXMetadataPrefix { return common + [l10n.tr("app.rename")] }
+            return common + [l10n.tr("drive.stored_on_label"), l10n.tr("details.location"), prefix.directory.path,
+                             model.placeName(prefix.place), l10n.tr("move.menu"), l10n.tr("details.duplicate_delete_card"),
+                             l10n.tr("details.duplicate_label"), l10n.tr("details.delete_label")]
         case .storage:
             return [l10n.tr("storage.title"), l10n.tr("storage.total"), l10n.tr("storage.largest_files"),
                     l10n.tr("storage.free"), l10n.tr("storage.contents"), l10n.tr("shell.files_size")]
@@ -823,9 +828,10 @@ private struct DetailsTab: View {
     }
 
     private var categories: [DetailsCategory] {
+        let available: [DetailsCategory] = prefix.isFEXMetadataPrefix ? [.general] : DetailsCategory.allCases
         let needle = search.trimmingCharacters(in: .whitespaces)
-        guard !needle.isEmpty else { return DetailsCategory.allCases }
-        return DetailsCategory.allCases.filter { c in
+        guard !needle.isEmpty else { return available }
+        return available.filter { c in
             c.title.localizedCaseInsensitiveContains(needle) || texts(c).contains { $0.localizedCaseInsensitiveContains(needle) }
         }
     }
@@ -849,10 +855,10 @@ private struct DetailsTab: View {
             Divider()
             ScrollView {
                 Group {
-                    if categories.isEmpty {
-                        NoSearchResults(search: search)
+                    if let first = categories.first {
+                        content(categories.contains(category) ? category : first)
                     } else {
-                        content
+                        NoSearchResults(search: search)
                     }
                 }
                 .padding(20)
@@ -860,25 +866,30 @@ private struct DetailsTab: View {
                 .frame(maxWidth: .infinity)
             }
         }
-        .onChange(of: search) {
+        .onChange(of: categories, initial: true) {
             if !categories.contains(category), let first = categories.first { category = first }
         }
-        .onAppear { snapshot = PrefixRegistrySnapshot.read(prefix: prefix.directory) }
-        .onChange(of: prefix.metadata.appliedSettings) { snapshot = PrefixRegistrySnapshot.read(prefix: prefix.directory) }
         .confirmationDialog(l10n.tr("details.delete_confirm_title", prefix.name), isPresented: $confirmingDelete) {
-            Button(l10n.tr("context.delete_action"), role: .destructive) { Task { await model.delete(prefix) } }
+            if !prefix.isFEXMetadataPrefix {
+                Button(l10n.tr("context.delete_action"), role: .destructive) { Task { await model.delete(prefix) } }
+            }
         } message: {
             Text(l10n.tr("details.delete_confirm_msg"))
         }
     }
 
-    @ViewBuilder private var content: some View {
+    @ViewBuilder private func content(_ category: DetailsCategory) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(category.title).font(.title2.weight(.semibold))
             switch category {
             case .general: general
             case .storage: PrefixStorageView(prefix: prefix)
-            case .windows: reports
+            case .windows:
+                reports.task(id: prefix) {
+                    let directory = prefix.directory
+                    let result = await Task.detached(priority: .utility) { PrefixRegistrySnapshot.read(prefix: directory) }.value
+                    if !Task.isCancelled { snapshot = result }
+                }
             case .snapshots: SnapshotsCard(prefix: prefix)
             }
         }
@@ -895,21 +906,25 @@ private struct DetailsTab: View {
         }
         Card(title: l10n.tr("details.about_card"), symbol: "info.circle") {
             info(l10n.tr("details.created"), prefix.metadata.createdAt.formatted(date: .abbreviated, time: .shortened))
-            info(l10n.tr("drive.stored_on_label"), model.placeName(prefix.place))
-            info(l10n.tr("details.location"), prefix.directory.path)
-            HStack {
-                Button(l10n.tr("app.show_in_finder")) { NSWorkspace.shared.activateFileViewerSelecting([prefix.directory]) }
-                    .fwButton()
-                MoveMenu(prefix: prefix)
+            if !prefix.isFEXMetadataPrefix {
+                info(l10n.tr("drive.stored_on_label"), model.placeName(prefix.place))
+                info(l10n.tr("details.location"), prefix.directory.path)
+                HStack {
+                    Button(l10n.tr("app.show_in_finder")) { NSWorkspace.shared.activateFileViewerSelecting([prefix.directory]) }
+                        .fwButton()
+                    MoveMenu(prefix: prefix)
+                }
             }
         }
-        Card(title: l10n.tr("details.duplicate_delete_card"), symbol: "square.on.square") {
-            Row(label: l10n.tr("details.duplicate_label"), detail: l10n.tr("details.duplicate_detail")) {
-                Button(l10n.tr("app.duplicate")) { Task { await model.duplicate(prefix) } }.fwButton()
-            }
-            Divider()
-            Row(label: l10n.tr("details.delete_label"), detail: l10n.tr("details.delete_detail")) {
-                Button(l10n.tr("app.delete"), role: .destructive) { confirmingDelete = true }.fwButton()
+        if !prefix.isFEXMetadataPrefix {
+            Card(title: l10n.tr("details.duplicate_delete_card"), symbol: "square.on.square") {
+                Row(label: l10n.tr("details.duplicate_label"), detail: l10n.tr("details.duplicate_detail")) {
+                    Button(l10n.tr("app.duplicate")) { Task { await model.duplicate(prefix) } }.fwButton()
+                }
+                Divider()
+                Row(label: l10n.tr("details.delete_label"), detail: l10n.tr("details.delete_detail")) {
+                    Button(l10n.tr("app.delete"), role: .destructive) { confirmingDelete = true }.fwButton()
+                }
             }
         }
     }

@@ -112,6 +112,7 @@ extension AppModel {
 
     /// Moves a prefix to this Mac or a drive (see `PlaceChoice`).
     func move(_ prefix: Prefix, toChoice choiceID: String) async {
+        guard !prefix.isFEXMetadataPrefix else { return }
         guard let place = resolve(choiceID) else { return }
         let destination = placeName(place)
         guard await copyWork(on: prefix.id, title: prefix.name, tr("move.status", destination),
@@ -134,6 +135,7 @@ extension AppModel {
 
     @discardableResult
     func takeSnapshot(of prefix: Prefix, note: String = "", onChoice choiceID: String? = nil) async -> PrefixSnapshot? {
+        guard !prefix.isFEXMetadataPrefix else { return nil }
         var place: PrefixPlace?
         if let choiceID {
             guard let resolved = resolve(choiceID) else { return nil }
@@ -154,6 +156,7 @@ extension AppModel {
 
     /// Asks, then puts the prefix back the way the snapshot has it.
     func restore(_ snapshot: PrefixSnapshot, over prefix: Prefix) async {
+        guard !prefix.isFEXMetadataPrefix, !snapshot.isFEXMetadataOnly else { return }
         guard let keepCurrent = Panels.confirmRestore(prefix: prefix.name, snapshot: snapshot) else { return }
         let restored = await copyWork(on: prefix.id, title: prefix.name, tr("snapshot.stage_restoring"),
                                       failure: tr("snapshot.err_restore_title"), { service, progress, stage in
@@ -166,6 +169,7 @@ extension AppModel {
 
     /// Makes a new prefix from a snapshot, named after the snapshot's prefix.
     func restoreAsNew(_ snapshot: PrefixSnapshot) async {
+        guard !snapshot.isFEXMetadataOnly else { return }
         let taken = Set(prefixes.map { $0.name.lowercased() } + drives.flatMap(\.prefixes).map { $0.name.lowercased() })
         var name = tr("snapshot.restored_name", snapshot.prefixName)
         var counter = 2

@@ -325,6 +325,7 @@ public struct PrefixService {
     public func deletePrefix(_ prefix: Prefix) throws {
         wineAheadGate.hold(prefix.id)
         defer { wineAheadGate.release(prefix.id) }
+        try prepareForCopy(prefix, requireIdle: false)
         if let plan = try? planner(for: prefix).killPlan() { _ = try? runner.run(plan) }
         if isOnRunner(prefix) { _ = forceShutDownOnRunner(prefix) }
         try shortcuts.removeAll(prefixID: prefix.id)
@@ -855,6 +856,7 @@ public struct PrefixService {
     /// copy then has the registry as it is now. Programs that are open are left alone.
     public func duplicatePrefix(_ prefix: Prefix, as name: String) throws -> Prefix {
         try withWineHeld(prefix) {
+            try prepareForCopy(prefix, requireIdle: false)
             endWineStartedAhead(in: prefix)
             return try prefixes.duplicate(prefix, as: name)
         }

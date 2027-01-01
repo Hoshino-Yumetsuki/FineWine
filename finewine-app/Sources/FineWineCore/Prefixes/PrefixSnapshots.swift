@@ -1,7 +1,6 @@
 import Foundation
 
-/// A saved copy of a prefix as it was at one moment, Windows files and FineWine's settings for
-/// it included, which the prefix can be put back to.
+/// A saved copy of a prefix folder. Legacy FEX metadata copies are not restorable snapshots.
 ///
 /// A snapshot is an ordinary folder, so it can be found in Finder and copied anywhere:
 /// `<FineWine>/Snapshots/<prefix folder>/<date and time>/`, holding `snapshot.json` (this) and
@@ -21,6 +20,9 @@ public struct PrefixSnapshot: Codable, Equatable, Identifiable, Sendable {
     /// Where it is, filled in when it is read.
     public var directory = URL(fileURLWithPath: "/")
     public var place: PrefixPlace = .thisMac
+    /// Old FEX copies remain discoverable, but do not contain the runner's Windows state.
+    /// Derived when listing, never trusted instead of checking the contents at restore time.
+    public fileprivate(set) var isFEXMetadataOnly = false
 
     enum CodingKeys: String, CodingKey { case id, prefixID, prefixName, note, createdAt, bytes }
 
@@ -105,6 +107,12 @@ extension PrefixStore {
         throw FineWineError(tr("move.err_low_space", placeName(place), format(free), format(needed)))
     }
 
+    // An interrupted FEX move/restore can leave the only metadata for a UUID here. Do not
+    // discard or relocate it on startup, or reuse its path for another operation.
+    private func containsFEXWork(_ folder: URL) -> Bool {
+        hasFEXMetadata(at: folder) || hasFEXMetadata(at: folder.appendingPathComponent(Self.snapshotContentsName))
+    }
+
     /// Copies a folder next to where it has to end up, then swaps it in, so a failure or a
     /// cancel at any point leaves the original as it was. `replacing` is put aside while the
     /// swap is made and deleted afterwards.
@@ -117,6 +125,7 @@ extension PrefixStore {
         progress.setTotal(size.bytes)
         if !sameVolume(source, folder) { try checkSpace(for: size.allocated, in: folder, place: place) }
         let staging = folder.appendingPathComponent(".copying-" + final.lastPathComponent, isDirectory: true)
+        guard !containsFEXWork(staging) else { throw FineWineError(tr("error.path_exists", staging.path)) }
         try? fm.removeItem(at: staging)
         try FolderCopy.copy(source, to: staging, progress: progress)
         guard let prefix else {
@@ -126,8 +135,9 @@ extension PrefixStore {
         let old = prefix.directory
         let aside = old.deletingLastPathComponent().appendingPathComponent(".leaving-" + old.lastPathComponent,
                                                                             isDirectory: true)
-        try? fm.removeItem(at: aside)
         do {
+            guard !containsFEXWork(aside) else { throw FineWineError(tr("error.path_exists", aside.path)) }
+            try? fm.removeItem(at: aside)
             try SteamAutoCloud.prepareRestore(over: prefix, staging: staging)
             try fm.moveItem(at: old, to: aside)
         } catch { try? fm.removeItem(at: staging); throw error }
@@ -158,8 +168,10 @@ extension PrefixStore {
             for item in (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [] {
                 let name = item.lastPathComponent
                 if name.hasPrefix(".copying-") {
+                    if containsFEXWork(item) { continue }
                     try? fm.removeItem(at: item)
                 } else if name.hasPrefix(".leaving-") {
+                    if containsFEXWork(item) { continue }
                     let original = folder.appendingPathComponent(String(name.dropFirst(".leaving-".count)), isDirectory: true)
                     if let prefix = load(directory: item), !present.contains(prefix.id),
                        !fm.fileExists(atPath: original.path) {
@@ -179,6 +191,7 @@ extension PrefixStore {
     /// volumes the prefix is copied and the original deleted only once the copy is complete.
     public func move(_ prefix: Prefix, to place: PrefixPlace, progress: CopyProgress = CopyProgress()) throws -> Prefix {
         try longOperation {
+            try requireDirectoryOperation(prefix)
             guard place != prefix.place else { throw FineWineError(tr("move.err_already_there", prefix.name, placeName(place))) }
             guard let folder = drives.prefixesFolder(for: place) else {
                 throw FineWineError(tr("location.err_not_connected", placeName(place)))
@@ -247,6 +260,7 @@ extension PrefixStore {
                           var snapshot = try? Self.snapshotDecoder.decode(PrefixSnapshot.self, from: data) else { continue }
                     snapshot.directory = folder
                     snapshot.place = place
+                    snapshot.isFEXMetadataOnly = hasFEXMetadata(at: snapshot.contents)
                     out.append(snapshot)
                 }
             }
@@ -263,6 +277,7 @@ extension PrefixStore {
     public func takeSnapshot(of prefix: Prefix, note: String = "", on place: PrefixPlace? = nil,
                              progress: CopyProgress = CopyProgress()) throws -> PrefixSnapshot {
         try longOperation {
+            try requireDirectoryOperation(prefix)
             let place = place ?? prefix.place
             guard let root = snapshotsFolder(for: place) else {
                 throw FineWineError(tr("location.err_not_connected", placeName(place)))
@@ -282,6 +297,7 @@ extension PrefixStore {
             }
             let folder = group.appendingPathComponent(folderName, isDirectory: true)
             let staging = group.appendingPathComponent(".copying-" + folderName, isDirectory: true)
+            guard !containsFEXWork(staging) else { throw FineWineError(tr("error.path_exists", staging.path)) }
             try? fm.removeItem(at: staging)
             try fm.createDirectory(at: staging, withIntermediateDirectories: false)
             let size = FolderCopy.measure(prefix.directory)
@@ -306,6 +322,15 @@ extension PrefixStore {
         }
     }
 
+    /// A snapshot can outlive the original prefix or predate a runtime change. Check its own
+    /// finewine.json, not the name, the snapshot header or the currently selected runtime.
+    @discardableResult
+    public func restorablePrefix(in snapshot: PrefixSnapshot) throws -> Prefix {
+        guard let saved = load(directory: snapshot.contents) else { throw FineWineError(tr("snapshot.err_damaged")) }
+        try requireDirectoryOperation(saved)
+        return saved
+    }
+
     /// Puts a prefix back the way it was in a snapshot: its files, its settings and its
     /// programs. It keeps its current name, id and place. The prefix's current state is
     /// replaced; take a snapshot of it first to keep it.
@@ -313,7 +338,8 @@ extension PrefixStore {
                         progress: CopyProgress = CopyProgress()) throws -> Prefix {
         try longOperation {
             guard snapshot.prefixID == prefix.id else { throw FineWineError(tr("snapshot.err_other_prefix")) }
-            guard var restored = load(directory: snapshot.contents) else { throw FineWineError(tr("snapshot.err_damaged")) }
+            try requireDirectoryOperation(prefix)
+            var restored = try restorablePrefix(in: snapshot)
             // Tags organise prefixes; they are not part of what a snapshot puts back. Read
             // from the folder, as the `prefix` value may be older than a change of tags.
             let currentTags = load(directory: prefix.directory)?.metadata.tagIDs ?? prefix.metadata.tagIDs
@@ -337,7 +363,7 @@ extension PrefixStore {
             guard !takenNames().contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) else {
                 throw FineWineError(tr("error.prefix_exists", name))
             }
-            guard var made = load(directory: snapshot.contents) else { throw FineWineError(tr("snapshot.err_damaged")) }
+            var made = try restorablePrefix(in: snapshot)
             let place = drives.prefixesFolder(for: snapshot.place) == nil ? PrefixPlace.thisMac : snapshot.place
             guard let folder = drives.prefixesFolder(for: place) else {
                 throw FineWineError(tr("location.err_not_connected", placeName(place)))

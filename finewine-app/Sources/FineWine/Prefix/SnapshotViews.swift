@@ -8,21 +8,27 @@ struct MoveDestinations: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject private var l10n = LanguageManager.shared
     let prefix: Prefix
+    @State private var places: [PlaceChoice] = []
 
     var body: some View {
-        let here = model.choiceID(prefix.place)
-        let choices = model.placeChoices().filter { $0.id != here }
-        if choices.isEmpty {
-            Text(l10n.tr("move.no_drives"))
-        }
-        ForEach(choices) { choice in
-            Button {
-                Task { await model.move(prefix, toChoice: choice.id) }
-            } label: {
-                Label(choice.freeBytes.map {
-                    l10n.tr("move.destination", choice.name, ByteCountFormatter.string(fromByteCount: $0, countStyle: .file))
-                } ?? choice.name, systemImage: choice.symbol)
+        if !prefix.isFEXMetadataPrefix {
+            let here = model.choiceID(prefix.place)
+            let choices = places.filter { $0.id != here }
+            Group {
+                if choices.isEmpty {
+                    Text(l10n.tr("move.no_drives"))
+                }
+                ForEach(choices) { choice in
+                    Button {
+                        Task { await model.move(prefix, toChoice: choice.id) }
+                    } label: {
+                        Label(choice.freeBytes.map {
+                            l10n.tr("move.destination", choice.name, ByteCountFormatter.string(fromByteCount: $0, countStyle: .file))
+                        } ?? choice.name, systemImage: choice.symbol)
+                    }
+                }
             }
+            .onAppear { places = model.placeChoices() }
         }
     }
 }
@@ -42,7 +48,7 @@ struct MoveMenu: View {
         .menuStyle(.button)
         .fwButton()
         .fixedSize()
-        .disabled(model.isRunning(prefix))
+        .disabled(prefix.isFEXMetadataPrefix || model.isRunning(prefix))
         .help(model.isRunning(prefix) ? l10n.tr("move.help_running") : l10n.tr("move.help"))
     }
 }
@@ -56,14 +62,14 @@ struct SnapshotsCard: View {
     @State private var taking = false
 
     var body: some View {
-        let snapshots = model.snapshots(of: prefix)
+        let snapshots = model.snapshots(of: prefix).filter { !$0.isFEXMetadataOnly }
         Card(title: l10n.tr("snapshot.card"), symbol: "clock.arrow.trianglehead.counterclockwise.rotate.90",
              footnote: l10n.tr("snapshot.card_footnote")) {
             Row(label: l10n.tr("snapshot.take_label"),
                 detail: model.isRunning(prefix) ? l10n.tr("snapshot.take_running") : l10n.tr("snapshot.take_detail")) {
                 Button(l10n.tr("snapshot.take")) { taking = true }
                     .fwButton()
-                    .disabled(model.isRunning(prefix))
+                    .disabled(prefix.isFEXMetadataPrefix || model.isRunning(prefix))
             }
             if snapshots.isEmpty {
                 Divider()
@@ -74,7 +80,9 @@ struct SnapshotsCard: View {
                 SnapshotRow(snapshot: snapshot, prefix: prefix)
             }
         }
-        .sheet(isPresented: $taking) { TakeSnapshotSheet(prefix: prefix) }
+        .sheet(isPresented: $taking) {
+            if !prefix.isFEXMetadataPrefix { TakeSnapshotSheet(prefix: prefix) }
+        }
     }
 }
 
@@ -123,7 +131,8 @@ struct SnapshotRow: View {
                 .fixedSize()
             }
         }
-        .disabled(model.copies[snapshot.id] != nil)
+        // Check the source as well: a legacy metadata copy can outlive its prefix.
+        .disabled(snapshot.isFEXMetadataOnly || prefix?.isFEXMetadataPrefix == true || model.copies[snapshot.id] != nil)
     }
 }
 
@@ -136,6 +145,10 @@ struct TakeSnapshotSheet: View {
     @State private var note = ""
     @State private var choice = ""
     @State private var choices: [PlaceChoice] = []
+
+    private var metadataOnly: Bool {
+        prefix.isFEXMetadataPrefix || model.prefix(prefix.id)?.isFEXMetadataPrefix == true
+    }
 
     private var detail: String {
         if choice == model.choiceID(prefix.place) { return l10n.tr("snapshot.same_drive_detail") }
@@ -166,18 +179,21 @@ struct TakeSnapshotSheet: View {
                     .fwButton()
                     .keyboardShortcut(.cancelAction)
                 Button(l10n.tr("snapshot.take")) {
+                    guard !metadataOnly else { return }
                     let note = note, choice = choice
                     dismiss()
                     Task { await model.takeSnapshot(of: prefix, note: note, onChoice: choice) }
                 }
                 .fwProminentButton()
                 .keyboardShortcut(.defaultAction)
+                .disabled(metadataOnly)
             }
         }
         .padding(22)
         .frame(width: 460)
         .background { Backdrop() }
         .onAppear {
+            guard !metadataOnly else { dismiss(); return }
             choices = model.placeChoices()
             choice = model.choiceID(prefix.place)
         }
@@ -190,9 +206,11 @@ struct SnapshotsSettingsCard: View {
     @ObservedObject private var l10n = LanguageManager.shared
 
     var body: some View {
+        // These flags are populated when listing snapshots, never by reading their files here.
+        let count = model.snapshots.filter { !$0.isFEXMetadataOnly }.count
         Card(title: l10n.tr("snapshot.card"), symbol: "clock.arrow.trianglehead.counterclockwise.rotate.90",
              footnote: l10n.tr("snapshot.settings_footnote")) {
-            Row(label: l10n.tr("snapshot.on_this_mac"), detail: l10n.tr("snapshot.count", model.snapshots.count)) {
+            Row(label: l10n.tr("snapshot.on_this_mac"), detail: l10n.tr("snapshot.count", count)) {
                 Button(l10n.tr("app.show_in_finder")) {
                     if let folder = model.service.prefixes.snapshotsFolder(for: .thisMac) {
                         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -201,7 +219,7 @@ struct SnapshotsSettingsCard: View {
                 }
                 .fwButton()
             }
-            let orphans = model.orphanedSnapshots
+            let orphans = model.orphanedSnapshots.filter { !$0.isFEXMetadataOnly }
             if !orphans.isEmpty {
                 Divider()
                 Text(l10n.tr("snapshot.orphans_title")).font(.headline)

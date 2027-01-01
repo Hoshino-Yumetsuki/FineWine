@@ -135,7 +135,7 @@ public struct PrefixMetadata: Codable, Equatable, Sendable {
     }
 }
 
-/// A prefix on disk: its folder (which is the `WINEPREFIX`) and its metadata.
+/// A prefix on disk: its metadata and folder. Only local Wine uses the folder as `WINEPREFIX`.
 public struct Prefix: Equatable, Identifiable, Sendable {
     public var metadata: PrefixMetadata
     public var directory: URL
@@ -145,6 +145,10 @@ public struct Prefix: Equatable, Identifiable, Sendable {
     public var id: UUID { metadata.id }
     public var name: String { metadata.name }
     public var driveC: URL { directory.appendingPathComponent("drive_c", isDirectory: true) }
+
+    /// FEX keeps Windows files separately by UUID and binds runner.owner to this folder's path.
+    /// A missing runner or target does not turn the folder into a portable Wine prefix.
+    public var isFEXMetadataPrefix: Bool { metadata.runtimeID == RuntimeStore.fexRunnerID }
 
     /// True once Wine has set the prefix up (wineboot has run). Wine writes `.update-timestamp`
     /// straight away; the registry files only appear when its server exits, so either counts.
@@ -251,6 +255,22 @@ public struct PrefixStore {
         return Prefix(metadata: metadata, directory: directory)
     }
 
+    // Read just the discriminator, even when unrelated settings are too new or damaged.
+    func hasFEXMetadata(at directory: URL) -> Bool {
+        struct Identity: Decodable { let runtimeID: String? }
+        guard let data = try? Data(contentsOf: directory.appendingPathComponent(Self.metadataName)),
+              let identity = try? Self.decoder.decode(Identity.self, from: data) else { return false }
+        return identity.runtimeID == RuntimeStore.fexRunnerID
+    }
+
+    /// Check both the caller's value and the current folder before any copy, move, swap or deletion.
+    /// Services can also preflight this before stopping programs or removing shortcuts.
+    public func requireDirectoryOperation(_ prefix: Prefix) throws {
+        if prefix.isFEXMetadataPrefix || hasFEXMetadata(at: prefix.directory) {
+            throw FineWineError(tr("runner.err_wine_only", prefix.name, RuntimeStore.fexRunnerID))
+        }
+    }
+
     /// Creates the prefix folder and its metadata. Wine itself fills the folder in when
     /// `wineboot` first runs against it.
     /// `place` is this Mac or a drive FineWine knows (`PrefixDriveStore.use`); a drive must be
@@ -299,6 +319,13 @@ public struct PrefixStore {
             throw FineWineError(tr("error.prefix_exists", name))
         }
         var renamed = prefix
+        // A stale selection must not put an old UUID, runtime or target back during a name edit.
+        if prefix.isFEXMetadataPrefix || hasFEXMetadata(at: prefix.directory) {
+            guard let saved = load(directory: prefix.directory), saved.id == prefix.id, saved.isFEXMetadataPrefix else {
+                throw FineWineError(tr("error.destination_unavailable"))
+            }
+            renamed.metadata = saved.metadata
+        }
         renamed.metadata.name = name
         try save(renamed)
         return renamed
@@ -307,6 +334,7 @@ public struct PrefixStore {
     /// Copies a prefix, Windows files included, under a new name and id, on the same drive.
     /// Programs come along without their shortcuts, which still point at the original.
     public func duplicate(_ prefix: Prefix, as newName: String) throws -> Prefix {
+        try requireDirectoryOperation(prefix)
         let name = try Self.validatedName(newName)
         guard !takenNames().contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) else {
             throw FineWineError(tr("error.prefix_exists", name))
@@ -338,6 +366,7 @@ public struct PrefixStore {
         guard availableFolders().contains(where: { path.hasPrefix($0.folder.standardizedFileURL.path + "/") }) else {
             throw FineWineError(tr("error.prefix_outside", prefix.name))
         }
+        try requireDirectoryOperation(prefix)
         try SteamAutoCloud.withRelocatedLinks(of: prefix, to: nil) {
             try fm.removeItem(at: prefix.directory)
         }

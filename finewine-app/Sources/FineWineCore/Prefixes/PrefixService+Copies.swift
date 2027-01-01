@@ -7,7 +7,16 @@ extension PrefixService {
     /// registry in memory and writes it out when the prefix shuts down. Programs that are
     /// still open stop the work; Wine's own background processes, which linger a few seconds
     /// after the last program closes, are ended.
-    func prepareForCopy(_ prefix: Prefix) throws {
+    func prepareForCopy(_ prefix: Prefix, requireIdle: Bool = true) throws {
+        // Check after the warm-up gate has drained, before looking up or stopping any process.
+        // Deletion and duplication share the identity check but have their own shutdown policy.
+        try prefixes.requireDirectoryOperation(prefix)
+        guard let stored = prefixes.load(directory: prefix.directory), stored.id == prefix.id,
+              stored.metadata.runtimeID == prefix.metadata.runtimeID,
+              stored.metadata.runnerTarget == prefix.metadata.runnerTarget else {
+            throw FineWineError(tr("error.destination_unavailable"))
+        }
+        guard requireIdle else { return }
         let names = runningProgramNames(in: prefix)
         guard names.isEmpty else {
             throw FineWineError(tr("move.err_running", prefix.name, names.joined(separator: ", ")))
@@ -47,6 +56,10 @@ extension PrefixService {
                                 stage: (@Sendable (String) -> Void)? = nil) throws -> (prefix: Prefix, kept: PrefixSnapshot?) {
         wineAheadGate.hold(prefix.id)
         defer { wineAheadGate.release(prefix.id) }
+        // Validate the actual backup, not just its listing, before stopping Wine or saving a rollback copy.
+        guard snapshot.prefixID == prefix.id, try prefixes.restorablePrefix(in: snapshot).id == prefix.id else {
+            throw FineWineError(tr("snapshot.err_other_prefix"))
+        }
         try prepareForCopy(prefix)
         var kept: PrefixSnapshot?
         if keepingCurrent {

@@ -622,6 +622,7 @@ final class AppModel: ObservableObject {
     }
 
     func duplicate(_ prefix: Prefix) async {
+        guard !prefix.isFEXMetadataPrefix else { return }
         let name = prefix.name + " copy"
         if let copy = await work(on: prefix.id, tr("splash.duplicating"), failure: tr("dialog.err_prefix_duplicate"), splash: true, {
             try $0.duplicatePrefix(prefix, as: name)
@@ -633,6 +634,7 @@ final class AppModel: ObservableObject {
     }
 
     func delete(_ prefix: Prefix) async {
+        guard !prefix.isFEXMetadataPrefix else { return }
         warmPrefixes.remove(prefix.id)
         _ = await work(on: prefix.id, tr("splash.deleting"), failure: tr("dialog.err_prefix_delete")) {
             try $0.deletePrefix(prefix)
