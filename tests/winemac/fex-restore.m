@@ -376,6 +376,66 @@ static unsigned cycle(GeometryClient *client, GeometryClient *control, GuestMode
     return errors;
 }
 
+static void request_size(GeometryClient *client, GuestFrame size)
+{
+    client.resize = (struct wsd_ev_resize){0};
+    client.frame = (GuestFrame){0};
+    size.flags = sizeOnly;
+    [client.windows[@1] setFramePx:&size];
+}
+
+static unsigned size_requests(GeometryClient *client, GuestMode native)
+{
+    WsdWindow *w = client.windows[@1];
+    GuestFrame resized = {1, both, saved.x, saved.y, ordinary.width, ordinary.height};
+    [w setFramePx:&saved];
+    request_size(client, ordinary);
+    unsigned errors = check_geometry(client, native, resized, CheckRequest, 0, sizeOnly);
+    NSRect frame = w.window.frame;
+    NSSize view = w.view.bounds.size;
+    request_size(client, ordinary);
+    if (client.resize.window_id || client.frame.window_id || !NSEqualRects(frame, w.window.frame) ||
+        !NSEqualSizes(view, w.view.bounds.size)) {
+        fprintf(stderr, "restore repeated SIZE: resize=%u correction=%u frame=%s expected=%s\n",
+                client.resize.window_id, client.frame.window_id, NSStringFromRect(w.window.frame).UTF8String,
+                NSStringFromRect(frame).UTF8String);
+        ++errors;
+    }
+
+    /* Removing the title bar keeps the client size, but the first SIZE
+     * under the new style must publish the geometry again. */
+    [w setStyle:WSD_STYLE_BORDERLESS | WSD_STYLE_NOACTIVATE];
+    if ((w.window.styleMask & NSWindowStyleMaskTitled) ||
+        !NSEqualSizes(view, [w.window contentRectForFrameRect:w.window.frame].size)) {
+        fprintf(stderr, "restore restyle: expected borderless window with unchanged client size\n");
+        ++errors;
+    }
+    request_size(client, ordinary);
+    errors += check_geometry(client, native, resized, CheckRequest, sizeOnly, sizeOnly);
+    [w setFramePx:&ordinary]; /* Same size, different position. */
+    errors += check_geometry(client, native, ordinary, CheckRequest, sizeOnly, both);
+
+    if (test_backing_scale == 2) {
+        GuestFrame odd = saved;
+        ++odd.width;
+        for (unsigned i = 0; i < 2; ++i) {
+            request_size(client, odd);
+            NSSize actual = [w.view convertRectToBacking:w.view.bounds].size;
+            struct wsd_ev_resize r = client.resize;
+            GuestFrame f = client.frame;
+            if (fabs(actual.width - odd.width) != 1 || actual.height != odd.height ||
+                (!r.window_id && (!i || !f.window_id)) ||
+                (r.window_id && (r.width_px != actual.width || r.height_px != actual.height)) ||
+                (f.window_id && (!(f.flags & sizeOnly) || f.width != actual.width || f.height != actual.height))) {
+                fprintf(stderr, "restore odd SIZE #%u: backing=%.0fx%.0f resize=%ux%u correction=%ux%u\n",
+                        i + 1, actual.width, actual.height, r.width_px, r.height_px, f.width, f.height);
+                ++errors;
+            }
+        }
+    }
+    return errors;
+}
+
 static int geometry(void)
 {
     @autoreleasepool {
@@ -413,8 +473,7 @@ static int geometry(void)
             saved_errors += cycle(client, control, compact, native, fractional, 0, 0);
         }
 
-        [w setStyle:WSD_STYLE_BORDERLESS | WSD_STYLE_NOACTIVATE];
-        unsigned request_errors = 0;
+        unsigned request_errors = size_requests(client, native);
         const uint32_t requests[] = {0, moveOnly, sizeOnly, both};
         for (size_t i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i)
             for (size_t j = 0; j < sizeof(requests) / sizeof(requests[0]); ++j) {

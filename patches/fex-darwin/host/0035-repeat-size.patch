@@ -1,0 +1,72 @@
+wsd: skip an exact size already reported to the guest
+
+Requesting the current size can drive thousands of synchronous AppKit
+resizes and matching replies. Only skip a pure size request if the
+aligned content rectangle, view, layer and last published size agree.
+Keep real moves, scale changes and odd-pixel corrections observable.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -1170,7 +1170,10 @@
+ 
+ #import "FineWineMenus.h"
+ 
+-@implementation WsdWindow
++@implementation WsdWindow {
++  NSSize _reportedSize; /* view points at the last EV_RESIZE, not the requested pixels */
++  WsdScale _reportedScale;
++}
+ /* Keep the logical relation while hidden. Adding a Cocoa child can show it,
+  * so attach only when both ends have actually been ordered in. */
+ - (void)syncParent {
+@@ -1259,6 +1262,8 @@
+   WsdScale s = [self clientScale];
+   struct wsd_ev_resize r = {self.windowId, (uint32_t)lround(sz.width * s.x), (uint32_t)lround(sz.height * s.y),
+                             (uint32_t)lround(s.x * 1000)};
++  _reportedSize = sz;
++  _reportedScale = s;
+   [self sendEvent:WSD_EV_RESIZE payload:&r len:sizeof(r) extra:nil];
+ }
+ /* Client pixels per view point, per axis, for the pointer: the scale, unless the view shows a frame of another size.
+@@ -1494,6 +1499,7 @@
+   }
+   if (self.fullscreen || g_space_window == self) { self.savedStyle = mask; return; } /* applied when fullscreen ends */
+   if (w.styleMask == mask) return;
++  _reportedSize = NSZeroSize; /* restyling can reframe the content with resize notifications suppressed */
+   NSRect content = [w contentRectForFrameRect:w.frame];
+   self.transitioning = YES;
+   w.styleMask = mask;
+@@ -1865,16 +1871,27 @@
+   NSWindow *w = self.window;
+   WsdScale s = backing_scale_xy(w);
+   BOOL moved = (f->flags & WSD_FRAME_MOVE) != 0, resized = (f->flags & WSD_FRAME_SIZE) != 0;
+-  NSRect content = moved && resized ? NSZeroRect : [w contentRectForFrameRect:w.frame];
+-  double oldHeight = content.size.height;
++  NSRect live = moved && resized ? NSZeroRect : [w contentRectForFrameRect:w.frame];
++  NSRect content = live;
+   if (resized) content.size = NSMakeSize(f->width / s.x, f->height / s.y);
+   if (moved) {
+     double top = NSMaxY(display_frame(primary_screen()));
+     content.origin = NSMakePoint(f->x / s.x, top - f->y / s.y - content.size.height);
+   } else {
+-    content.origin.y += oldHeight - content.size.height; /* keep the top edge */
++    content.origin.y += live.size.height - content.size.height; /* keep the top edge */
+   }
+   content = aligned_window_content(content);
++  /* At reduced scales several point sizes can report the same pixels. At 2x an odd pixel
++   * request can round to the current points but still needs a correction. Check both ways. */
++  if (f->flags == WSD_FRAME_SIZE && NSEqualRects(content, live) && NSEqualSizes(live.size, _reportedSize) &&
++      s.x == _reportedScale.x && s.y == _reportedScale.y &&
++      lround(NSWidth(live) * s.x) == f->width && lround(NSHeight(live) * s.y) == f->height &&
++      !self.restorePending && !self.transitioning) {
++    NSRect client = w.contentView.bounds;
++    CGFloat layerScale = self.layer.contentsScale; /* Core Animation can store this as a float */
++    if (NSEqualSizes(client.size, live.size) && NSEqualRects(self.view.frame, client) &&
++        NSEqualSizes(self.view.bounds.size, live.size) && (layerScale == s.x || layerScale == (float)s.x)) return;
++  }
+   NSRect frame = [w frameRectForContentRect:content];
+   /* As in winemac's setFrameFromWine:, a Win32 owner move is not a
+    * request to move its popups. AppKit drags children on pure moves.
