@@ -474,6 +474,15 @@ and guest images. Rebuild both sides, not just the Swift app or `wsd`.
 - `fex.native-color.v1` covers ordinary RGB selection, not every Win32 flag.
   Hook/template requests and custom palettes stay with Wine. A displayed
   panel that closes or loses its owner is cancelled, never auto-confirmed.
+- `fex.native-font-picker.v1` is the ordinary `ChooseFontW`/`ChooseFontA`
+  screen-font subset of Wine 0109, not the `fex.native-font.v1` substitution.
+  The panel accepts an initial LOGFONT and point limits; unsupported effects,
+  hooks and templates stay in Wine. After the panel is shown a cancellation or
+  lost owner never reopens a second dialog. An invalid or lossy ANSI result is
+  not committed. Test both orderings with `tests/runtime/fex-x64-font-picker.c`
+  and `--ansi --change`. Confirm 12 pt in the first run and 18 pt in the second,
+  then cancel the owned panel each time. Require both WSD presentation records
+  (`owned=0`, `owned=1`) and the probe’s PASS, not just an exit status.
 - `fex.native-tray.v1` maps Explorer's standard `pNotifyIcon` and `pCleanupIcons`
   to macOS menu-bar status items. Reuses FineWine 0017's button and sizing;
   no matching by size, title or executable. Hidden items, separate owners,
@@ -483,7 +492,7 @@ and guest images. Rebuild both sides, not just the Swift app or `wsd`.
   It is not a claim of tray notifications or arbitrary icon overlays.
 
 These are independent, built-in bridges, not troubleshooting switches. They
-are not proof of native font pickers, Mono/Gecko prompts, arbitrary custom
+are not proof of native Mono/Gecko prompts, arbitrary custom
 controls or full IME support.
 
 The **Command Prompt** tool starts Wine's bundled x64 GUI console with

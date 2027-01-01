@@ -53,7 +53,7 @@ PORTABLE = {
     'native files': ' '.join(PANELS['SERIES']),
     'native alerts and static controls': ' '.join(ALERT['SERIES']),
     'native dock': ' '.join(DOCK['SERIES']),
-    'native color': ' '.join(PICKER['SERIES']),
+    'native color and font pickers': ' '.join(PICKER['SERIES']),
     'native menus': ' '.join(MENU['SERIES']),
     'native progress': ' '.join(PROGRESS['SERIES']),
     'native fonts': ' '.join(FONT['SERIES']),

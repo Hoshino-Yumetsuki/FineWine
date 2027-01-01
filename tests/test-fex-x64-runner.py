@@ -386,7 +386,7 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         (wine / 'x86_64-windows/explorer.exe').write_bytes(b'changed')
         self.assertNotIn(feature, self.query('hello')['features'])
 
-    def test_color_bridge_is_not_inferred_from_the_file_dialog_modules(self):
+    def test_pickers_are_independent_of_each_other_and_the_file_dialog_modules(self):
         build = runpy.run_path(str(RUNNER.with_name('build.py')))
         runner = runpy.run_path(str(RUNNER))
         wine = self.root / runner['WINE_LIB']
@@ -400,23 +400,32 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         app.parent.mkdir(parents=True)
         modules = [(host, 'WSD'), (wine / 'x86_64-unix/wineobelisk.so', 'Unix'),
                    (wine / 'x86_64-windows/comdlg32.dll', 'PE')]
-        feature = 'fex.native-color.v1'
-        for skip in ('WSD', 'Unix', 'PE', None):
-            for file, kind in modules:
-                file.write_bytes(b'old' if kind == skip else f'FineWine.Color.{kind}.v1\0'.encode())
-            shutil.copy(host, app)
-            build['graphics_manifest'](self.root, False, signed_display=host)
-            features = self.query('hello')['features']
-            self.assertIn('fex.native-files.v1', features)
-            self.assertEqual(feature in features, skip is None)
+        features = {'Color': 'fex.native-color.v1', 'Font': 'fex.native-font-picker.v1'}
+        for contract, feature in features.items():
+            other = next(key for key in features if key != contract)
+            for skip in ('WSD', 'Unix', 'PE', None):
+                for file, kind in modules:
+                    data = f'FineWine.{other}.{kind}.v1\0'.encode()
+                    if kind != skip:
+                        data += f'FineWine.{contract}.{kind}.v1\0'.encode()
+                    file.write_bytes(data)
+                shutil.copy(host, app)
+                build['graphics_manifest'](self.root, False, signed_display=host)
+                reported = self.query('hello')['features']
+                self.assertIn('fex.native-files.v1', reported)
+                self.assertIn(features[other], reported)
+                self.assertEqual(feature in reported, skip is None)
         record = self.root / 'backend.json'
         spec = json.loads(record.read_bytes())
         del spec['presentation']['nativeExtensions']
         record.write_text(json.dumps(spec))
-        self.assertNotIn(feature, self.query('hello')['features'])
-        build['graphics_manifest'](self.root, False, signed_display=host)
-        modules[-1][0].write_bytes(b'changed')
-        self.assertNotIn(feature, self.query('hello')['features'])
+        self.assertTrue(set(features.values()).isdisjoint(self.query('hello')['features']))
+        for module in [modules[-1][0], wine / 'x86_64-windows/wineobelisk.drv']:
+            original = module.read_bytes()
+            build['graphics_manifest'](self.root, False, signed_display=host)
+            module.write_bytes(b'changed')
+            self.assertTrue(set(features.values()).isdisjoint(self.query('hello')['features']))
+            module.write_bytes(original)
 
     def staged_settings(self):
         runner = runpy.run_path(str(self.runner))

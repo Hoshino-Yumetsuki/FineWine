@@ -465,6 +465,21 @@ class Inventory(unittest.TestCase):
         for key in ('movePrefix', 'snapshots'):
             self.assertEqual(self.inventory['action'][key][0], 'missing', 'a guard is not full guest backup')
 
+    def test_built_in_font_picker_is_not_0137_or_the_color_contract(self):
+        if not self.integrated:
+            return
+        panels = self.inventory['prefix']['macColorFontPanels']
+        self.assertEqual(panels[0], 'builtin')
+        self.assertNotIn('settings.macColorFontPanels', self.code['DarwinFEXPlan'])
+        for feature in ('fex.native-color.v1', 'fex.native-font-picker.v1'):
+            self.assertIn(feature, panels[2])
+            self.assertIn(feature, self.code['runner.py'])
+        self.witnesses({
+            'wine12-display.py': ['0030-native-font-picker.patch', 'obelisk-font-picker.h'],
+            'run-fex': ['FINEWINE_FEX_GRAY_TEXT'],
+            'build.py': ['FINEWINE_FEX_GRAY_TEXT', 'x86_64-unix/win32u.so'],
+        })
+
     def test_fex_report_observes_one_session_before_consent(self):
         if not self.integrated:
             return

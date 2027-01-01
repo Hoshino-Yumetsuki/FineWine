@@ -724,6 +724,7 @@ NATIVE_UI = {
     'fex.native-dock-progress.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv',
                                     'x86_64-windows/explorerframe.dll'),
     'fex.native-color.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv', 'x86_64-windows/comdlg32.dll'),
+    'fex.native-font-picker.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv', 'x86_64-windows/comdlg32.dll'),
     'fex.native-files.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv',
                             'x86_64-windows/comdlg32.dll', 'x86_64-windows/shell32.dll'),
     'fex.native-alerts.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv', 'x86_64-windows/user32.dll'),
@@ -743,6 +744,7 @@ NATIVE_MARKERS = {
     'fex.native-tray.v1': ('Tray', ()),  # standard pNotifyIcon ABI; no custom PE entry point
     'fex.native-dock-progress.v1': ('Dock', ('x86_64-windows/explorerframe.dll',)),
     'fex.native-color.v1': ('Color', ('x86_64-windows/comdlg32.dll',)),
+    'fex.native-font-picker.v1': ('Font', ('x86_64-windows/comdlg32.dll',)),
 }
 
 

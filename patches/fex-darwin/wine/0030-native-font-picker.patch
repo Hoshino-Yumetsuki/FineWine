@@ -1,0 +1,87 @@
+wineobelisk: route Wine 0109 font picks through the existing WSD reader
+
+Append a pointer-free call to both tables, keeping all existing indices.
+Validate the same bounded font representation on both sides of the call.
+Only a confirmed presentation replaces Wine's dialog.
+
+Test: tests/test-fex-x64-native-picker-series.py and tests/runtime/fex-x64-font-picker.c
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/unixlib.h b/dlls/wineobelisk.drv/unixlib.h
+--- a/dlls/wineobelisk.drv/unixlib.h
++++ b/dlls/wineobelisk.drv/unixlib.h
+@@ -39,4 +39,5 @@ enum obeliskdrv_unix_func
++    obeliskdrv_unix_func_font,
+     obeliskdrv_unix_func_count,
+ };
+
+ /* obeliskdrv_unix_func_set_app_icon */
+@@ -78,6 +79,35 @@
+ };
+ C_ASSERT( sizeof(struct obeliskdrv_color_call) == 24 );
+
++enum { OBELISK_FONT_POLL = 0 };
++struct obeliskdrv_font_call
++{
++    UINT64 token;
++    UINT op, status, owner, min_size, max_size;
++    struct fw_font_value font;
++};
++C_ASSERT( sizeof(struct obeliskdrv_font_call) == 104 );
++
++/* Limits are whole points, size is signed tenths in CHOOSEFONT. Only a
++ * request may ask the host for a default face. Never split a surrogate. */
++static inline BOOL obelisk_font_valid( const struct fw_font_value *font, UINT low, UINT high, BOOL chosen )
++{
++    UINT i, c;
++
++    if (!font->size || font->size > INT32_MAX || font->weight > 1000 || font->italic > 1) return FALSE;
++    if ((low || high) && (!low || low > high || high > INT32_MAX / 10 ||
++                          font->size < low * 10 || font->size > high * 10)) return FALSE;
++    for (i = 0; i < ARRAY_SIZE(font->face); ++i)
++    {
++        c = font->face[i];
++        if (!c) return i || !chosen;
++        if (c < 0xd800 || c > 0xdfff) continue;
++        if (c >= 0xdc00 || ++i == ARRAY_SIZE(font->face)) return FALSE;
++        if (font->face[i] < 0xdc00 || font->face[i] > 0xdfff) return FALSE;
++    }
++    return FALSE;
++}
++
+ /* PE sends one delta. The Unix side publishes a complete fw_dock_progress. */
+ enum { OBELISK_DOCK_STATE = 1, OBELISK_DOCK_VALUE };
+ struct obeliskdrv_dock_call
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -213,4 +213,5 @@
+
+ #include "progress.h"
+ #include "obelisk-file.h"
++#include "obelisk-font-picker.h"
+ #include "obelisk-picker.h"
+@@ -2025,4 +2026,5 @@ static NTSTATUS obeliskdrv_read_events( void *arg )
+         else if (hdr.type == FW_WSD_COLOR_EVENT) color_event( payload, hdr.len );
++        else if (hdr.type == FW_WSD_FONT_EVENT) font_event( payload, hdr.len );
+         else if (hdr.type == FW_WSD_TRAY_RECEIPT || hdr.type == FW_WSD_TRAY_BUTTON)
+             tray_event( hdr.type, payload, hdr.len );
+         else handle_event( &hdr, payload );
+@@ -2031,5 +2033,6 @@ static NTSTATUS obeliskdrv_read_events( void *arg )
+     tray_disconnect();
+     color_disconnect();
++    font_disconnect();
+     file_disconnect();
+     progress_disconnect();
+     pthread_mutex_lock( &win_lock );
+@@ -2080,3 +2083,4 @@ const unixlib_entry_t __wine_unix_call_funcs[] =
++    obeliskdrv_font,
+ };
+
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == obeliskdrv_unix_func_count );
+@@ -2114,3 +2118,4 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++    obeliskdrv_font,
+ };
+
+ C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == obeliskdrv_unix_func_count );
