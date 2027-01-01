@@ -366,6 +366,8 @@
 "winetricks.success" = "Winetricks 已完成安裝。";
 "command.title" = "執行";
 "command.detail" = "使用容器已套用的設定開啟程式、資料夾、文件或網址。";
+"command.fex_detail" = "請輸入以 C:\\ 開頭的 Windows .exe 絕對路徑，或 Mac 上的 .exe 檔案路徑。支援 MSI 的執行環境也可安裝本機 MSI 檔案。";
+"command.fex_placeholder" = "C:\\windows\\system32\\notepad.exe";
 "command.line" = "開啟";
 "command.browse" = "瀏覽…";
 "command.log" = "儲存這次執行的 Wine 記錄檔";
@@ -373,9 +375,12 @@
 "command.file" = "記錄檔";
 "command.save" = "儲存到程式面板…";
 "command.invalid" = "請輸入有效的 Windows 命令。路徑含空格時，請用成對的英文雙引號括起來。";
+"command.fex_invalid" = "目標或引數無效。安裝 MSI 時，請將引數留空或僅使用 /qn 或 /quiet。";
 "command.reserved" = "FineWine 會依所選容器設定 %@，無法為單一程式更改。";
 "config.debug_card" = "除錯輸出";
 "config.debug_footnote" = "Wine 除錯通道 (WINEDEBUG)。「-all」完全靜音且速度最快；「err+all」記錄錯誤資訊。";
+"config.fex_debug_detail" = "FEX：留白或輸入 -all 時會關閉除錯通道；若已啟用除錯記錄，則改用預設診斷通道。自訂通道優先。";
+"config.fex_debug_invalid" = "Wine 除錯通道無效。請用半形逗號分隔，例如 +seh,+tid，最多 1024 位元組。";
 "config.streamline_log_title" = "記錄 DLSS 層（NVIDIA Streamline）日誌";
 "config.streamline_log_desc" = "遊戲透過 NVIDIA 的 Streamline 使用 DLSS 和畫格生成。Streamline 可以記錄它所做的每一項檢查以及哪一項失敗。開啟後，使用它的遊戲會在此前置環境 C: 磁碟的根目錄寫入「%@」。用於查明遊戲為何不提供 DLSS；平時請保持關閉。";
 "config.debug_logging_title" = "除錯記錄";
@@ -613,6 +618,10 @@
 "move.err_running" = "「%@」中仍有程式開啟（%@）。請先關閉它們或關閉前綴；Wine 在關閉時才儲存前綴的設定。";
 "snapshot.card" = "快照";
 "snapshot.card_footnote" = "快照是整個前綴的副本，包括其中安裝的程式和儲存的遊戲。回復會讓前綴回到當時的狀態。在另一個磁碟上保留一份，即可在此磁碟損壞時作為備份。";
+"snapshot.fex_detail" = "快照包含 C: 磁碟機、登錄檔、設定和編輯前的備份，不會複製 Mac 共享資料夾或圖形快取。";
+"snapshot.fex_incomplete" = "此快照過舊或不完整，無法回復。請重新建立快照。";
+"snapshot.fex_interrupted" = "回復已中斷。請重新連接原本的裝置並重新開啟 FineWine。回復完成前，請勿啟動此容器。";
+"snapshot.fex_restore_new" = "新容器使用獨立的 C: 磁碟機，不會沿用 Mac 上「下載」資料夾的共享權限。";
 "snapshot.take_label" = "建立快照";
 "snapshot.take_detail" = "儲存前綴目前的狀態。";
 "snapshot.take_running" = "請先關閉前綴：Wine 在關閉時才儲存其設定。";

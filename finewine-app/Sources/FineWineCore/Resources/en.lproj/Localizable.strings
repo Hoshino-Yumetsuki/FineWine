@@ -382,6 +382,8 @@
 "winetricks.success" = "Winetricks finished successfully.";
 "command.title" = "Run";
 "command.detail" = "Open a program, folder, document or URL with the prefix’s applied settings.";
+"command.fex_detail" = "Enter an .exe path: an absolute Windows path starting with C:\\ or a path on your Mac. Supported runtimes can also install local MSI files.";
+"command.fex_placeholder" = "C:\\windows\\system32\\notepad.exe";
 "command.line" = "Open";
 "command.browse" = "Browse…";
 "command.log" = "Save a Wine log for this run";
@@ -389,9 +391,12 @@
 "command.file" = "Log file";
 "command.save" = "Save to Programs…";
 "command.invalid" = "Enter a valid Windows command. Enclose paths containing spaces in double quotes.";
+"command.fex_invalid" = "Invalid target or arguments. For MSI files, use no arguments, /qn or /quiet.";
 "command.reserved" = "FineWine sets %@ for the selected prefix. It can’t be changed for one program.";
 "config.debug_card" = "Debugging";
 "config.debug_footnote" = "Wine debug channels (WINEDEBUG). “-all” is silent and fastest; “err+all” logs errors. Output goes to the prefix's logs.";
+"config.fex_debug_detail" = "FEX: Leave this blank or enter -all to turn off channels. With debug logging on, FEX uses the default diagnostic channels instead. Custom channels take precedence.";
+"config.fex_debug_invalid" = "Invalid Wine debug channels. Separate channels with commas, as in +seh,+tid. Maximum: 1024 bytes.";
 "config.streamline_log_title" = "Log the DLSS layer (NVIDIA Streamline)";
 "config.streamline_log_desc" = "Games reach DLSS and frame generation through NVIDIA's Streamline, which can write down every check it makes and which one fails. With this on, a game that uses it writes “%@” at the top of this prefix's C: drive. For finding out why a game does not offer DLSS; leave off otherwise.";
 "config.debug_logging_title" = "Debug logging";
@@ -707,6 +712,10 @@
 "move.err_running" = "Programs are still open in “%@” (%@). Close them or shut the prefix down first; Wine saves a prefix’s settings when it shuts down.";
 "snapshot.card" = "Snapshots";
 "snapshot.card_footnote" = "A snapshot is a copy of the whole prefix, installed programs and saved games inside it included. Restoring puts the prefix back the way it was. Keep one on another drive to have a backup if this drive fails.";
+"snapshot.fex_detail" = "The snapshot includes the C: drive, registry, settings and backups made before edits. Shared Mac folders and graphics caches aren’t copied.";
+"snapshot.fex_incomplete" = "This snapshot is too old or incomplete and can’t be restored. Take a new snapshot.";
+"snapshot.fex_interrupted" = "The restore was interrupted. Reconnect the original device and reopen FineWine. Don’t start this prefix until the restore finishes.";
+"snapshot.fex_restore_new" = "The new prefix has its own C: drive and doesn’t inherit permission to share your Mac’s Downloads folder.";
 "snapshot.take_label" = "Take a snapshot";
 "snapshot.take_detail" = "Saves the prefix as it is now.";
 "snapshot.take_running" = "Shut the prefix down first: Wine saves its settings when it shuts down.";

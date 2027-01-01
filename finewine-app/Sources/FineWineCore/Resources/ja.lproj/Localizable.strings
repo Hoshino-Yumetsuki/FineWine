@@ -366,6 +366,8 @@
 "winetricks.success" = "Winetricks が正常に完了しました。";
 "command.title" = "ファイル名を指定して実行";
 "command.detail" = "プレフィックスに適用済みの設定でプログラム、フォルダ、文書、URL を開きます。";
+"command.fex_detail" = "Windows の .exe ファイルの絶対パス（C:\\ で始まるもの）または Mac 上の .exe ファイルのパスを入力してください。対応するランタイムでは、ローカルの MSI ファイルもインストールできます。";
+"command.fex_placeholder" = "C:\\windows\\system32\\notepad.exe";
 "command.line" = "名前";
 "command.browse" = "参照…";
 "command.log" = "今回の実行の Wine ログを保存";
@@ -373,9 +375,12 @@
 "command.file" = "ログファイル";
 "command.save" = "アプリ一覧に保存…";
 "command.invalid" = "有効な Windows コマンドを入力してください。空白を含むパスは半角の二重引用符で囲んでください。";
+"command.fex_invalid" = "実行対象または引数が無効です。MSI の引数は空欄にするか、/qn または /quiet のみを指定してください。";
 "command.reserved" = "FineWine は選択したプレフィックスに合わせて %@ を設定します。アプリごとには変更できません。";
 "config.debug_card" = "デバッグ";
 "config.debug_footnote" = "Wine デバッグチャンネル (WINEDEBUG)。「-all」は完全非表示で最速、「err+all」はエラーを記録します。";
+"config.fex_debug_detail" = "FEX：空欄または -all でチャンネルを無効にします。ただし、デバッグログが有効な場合は既定の診断チャンネルを使用します。自分で指定したチャンネルが優先されます。";
+"config.fex_debug_invalid" = "Wine のデバッグチャンネルが無効です。+seh,+tid のようにカンマで区切り、1024 バイト以内で入力してください。";
 "config.streamline_log_title" = "DLSS レイヤー（NVIDIA Streamline）のログを記録";
 "config.streamline_log_desc" = "ゲームは NVIDIA の Streamline を通じて DLSS とフレーム生成を利用します。Streamline は、行ったすべての確認と失敗した項目を記録できます。オンにすると、Streamline を使うゲームがこのプレフィックスの C: ドライブ直下に「%@」を書き出します。ゲームが DLSS を表示しない原因を調べるためのもので、通常はオフのままにしてください。";
 "config.debug_logging_title" = "デバッグログ";
@@ -613,6 +618,10 @@
 "move.err_running" = "「%@」でまだプログラムが開いています (%@)。先に閉じるか、プレフィックスを終了してください。Wine は終了時にプレフィックスの設定を保存します。";
 "snapshot.card" = "スナップショット";
 "snapshot.card_footnote" = "スナップショットは、インストールしたプログラムや中に保存されたゲームデータを含むプレフィックス全体のコピーです。復元するとプレフィックスがその時点の状態に戻ります。このドライブが故障したときに備えて、別のドライブにも保存しておくとバックアップになります。";
+"snapshot.fex_detail" = "スナップショットには C: ドライブ、レジストリ、設定、編集前のバックアップが含まれます。Mac の共有フォルダとグラフィックスキャッシュはコピーされません。";
+"snapshot.fex_incomplete" = "このスナップショットは古いか不完全なため、復元できません。新しいスナップショットを作成してください。";
+"snapshot.fex_interrupted" = "復元が中断されました。元のデバイスを再接続し、FineWine を開き直してください。復元が完了するまで、このプレフィックスを起動しないでください。";
+"snapshot.fex_restore_new" = "新しいプレフィックスには専用の C: ドライブがあり、Mac の「ダウンロード」フォルダの共有権限は引き継がれません。";
 "snapshot.take_label" = "スナップショットを作成";
 "snapshot.take_detail" = "現在の状態のプレフィックスを保存します。";
 "snapshot.take_running" = "先にプレフィックスを終了してください。Wine は終了時に設定を保存します。";
