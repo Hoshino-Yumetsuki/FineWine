@@ -1,0 +1,240 @@
+mm: check surviving host-page siblings before a fixed remap
+
+Check whether the destination can coexist with the mappings that remain
+after replacement and shrinking. Reject layouts that would overwrite a
+shared neighbour or lose the backing for an anonymous clone. Count the
+locked bytes released by a replacement before enforcing the growth limit.
+
+Test: tests/runtime/fixed-neighbours.c
+
+Generated-by: LLM
+
+diff --git a/lkd/src/mm/remap.c b/lkd/src/mm/remap.c
+--- a/lkd/src/mm/remap.c
++++ b/lkd/src/mm/remap.c
+@@ -17,6 +17,26 @@
+     return t && t->proc ? t->proc->rlimits[LX_RLIMIT_MEMLOCK].rlim_cur : LX_RLIM_INFINITY;
+ }
+ 
++/* A fixed move releases the locked parts of [lo, hi) before adding the
++ * growth. Only walk the destination if that credit can affect the result. */
++static int lock_growth_over(lkd_task *t, lkd_mm *mm, const mm_vma *v, uint64_t growth, uint64_t lo, uint64_t hi)
++{
++    if (!(v->vflags & VF_LOCKED) || mm_capable(t, LKD_CAP_IPC_LOCK)) return 0;
++    uint64_t lim = rlim_memlock(t);
++    if (lim == LX_RLIM_INFINITY) return 0;
++    if (growth > lim) return 1;
++    if (mm->locked_bytes <= lim - growth) return 0;
++    if (lo == hi) return 1;
++    uint64_t excess = mm->locked_bytes - (lim - growth);
++    for (mm_vma *n = vt_first_end_after(&mm->vt, lo); n && n->start < hi; n = vt_next(&mm->vt, n)) {
++        if (!(n->vflags & VF_LOCKED)) continue;
++        uint64_t s = n->start > lo ? n->start : lo, e = n->end < hi ? n->end : hi;
++        if (e - s >= excess) return 0;
++        excess -= e - s;
++    }
++    return 1;
++}
++
+ static mm_vma *to_resize(lkd_task *t, lkd_mm *mm, uint64_t addr, uint64_t old_len, uint64_t new_len,
+                          uint64_t flags, int *err)
+ {
+@@ -28,9 +48,9 @@
+     if (old_len > v->end - addr) { *err = -LX_EFAULT; return NULL; }
+     if (new_len == old_len) return v;
+     if (v->lkind == LBL_SPECIAL) { *err = -LX_EFAULT; return NULL; } /* VM_DONTEXPAND */
+-    if ((v->vflags & VF_LOCKED) && !mm_capable(t, LKD_CAP_IPC_LOCK)) {
+-        uint64_t lim = rlim_memlock(t);
+-        if (lim != LX_RLIM_INFINITY && mm->locked_bytes + (new_len - old_len) > lim) { *err = -LX_EAGAIN; return NULL; }
++    if (!(flags & LX_MREMAP_FIXED) && lock_growth_over(t, mm, v, new_len - old_len, 0, 0)) {
++        *err = -LX_EAGAIN;
++        return NULL;
+     }
+     return v;
+ }
+@@ -40,7 +60,7 @@
+ {
+     if (!(v->vflags & VF_HOSTSHARED) || v->bk->kind == MB_FILE) return 1;
+     uint64_t off = v->pgoff + (from - v->start);
+-    return off + len <= v->bk->obj_size;
++    return off <= v->bk->obj_size && len <= v->bk->obj_size - off;
+ }
+ 
+ static int expandable(lkd_mm *mm, const mm_vma *v, uint64_t delta)
+@@ -144,41 +164,111 @@
+     return kr == KERN_SUCCESS ? 0 : -LX_ENOMEM;
+ }
+ 
+-/* move_vma. [addr, addr+old_len) lies inside v; the destination range is free. */
++/* v intersects [lo, hi). Does any of that intersection survive removal
++ * of [cut, end)? A single VMA can span either or both boundaries. */
++static int survives(const mm_vma *v, uint64_t lo, uint64_t hi, uint64_t cut, uint64_t end)
++{
++    uint64_t s = v->start > lo ? v->start : lo, e = v->end < hi ? v->end : hi;
++    return s < cut || e > end;
++}
++
++/* A shared clone or growth without a file descriptor needs a live source
++ * for every host page it aliases. Beyond the pages covered by v, a split
++ * of the same view suffices, but not one the destination will replace. */
++static int shared_span(lkd_mm *mm, const mm_vma *v, uint64_t end, uint64_t nw, uint64_t ne)
++{
++    uint64_t p = HP_UP(v->end), base = vt_view_base(v);
++    while (p < end) {
++        uint64_t q = p + mm_hps;
++        mm_vma *n = vt_first_end_after(&mm->vt, p);
++        while (n && n->start < q && (!(n->vflags & VF_HOSTSHARED) || !survives(n, p, q, nw, ne)))
++            n = vt_next(&mm->vt, n);
++        if (!n || n->start >= q || !mm_same_object(n->bk, v->bk) || vt_view_base(n) != base) return 0;
++        p = HP_UP(n->end);
++    }
++    return 1;
++}
++
++/* I3 for the siblings on one side of a move. Unlike mmap, a private move
++ * writes even for PROT_NONE, and a shared move knows the exact placement
++ * of the object even for anonymous memory. Ignore only the shrink tail. */
++static int sibling_conflict(lkd_mm *mm, uint64_t lo, uint64_t hi, uint64_t trim, uint64_t old_end,
++                            const struct mm_backing *shared, uint64_t base)
++{
++    if (lo == hi) return 0;
++    for (mm_vma *v = vt_first_end_after(&mm->vt, lo); v && v->start < hi; v = vt_next(&mm->vt, v)) {
++        if (!survives(v, lo, hi, trim, old_end)) continue;
++        if (v->vflags & VF_HOSTSHARED) {
++            if (!mm_same_object(v->bk, shared) || vt_view_base(v) != base) return 1;
++        } else if (shared && v->prot) {
++            return 1;
++        }
++    }
++    return 0;
++}
++
++/* Validate the chosen destination before replacing it or trimming the source. */
+ static int64_t move_vma(lkd_task *t, lkd_mm *mm, mm_vma *v, uint64_t addr, uint64_t old_len, uint64_t new_len,
+                         uint64_t nw, uint64_t flags, struct mm_inval *iv)
+ {
+-    (void)t;
+-    /* map_count >= sysctl_max_map_count - 3: room for the new VMA and for the unmap of the old range, which may
+-     * split one VMA into three */
+-    if (mm_map_count_over(mm, 4)) return -LX_ENOMEM;
++    /* Four slots for the new VMA and source splits, plus up to two splits
++     * from replacing the destination and trimming a shrinking source. */
++    int fixed = (flags & LX_MREMAP_FIXED) != 0;
++    if (mm_map_count_over(mm, fixed ? 6 : 4)) return -LX_ENOMEM;
+     int hs = (v->vflags & VF_HOSTSHARED) != 0;
++    uint64_t pgoff = v->bk ? v->pgoff + (addr - v->start) : 0;
++    uint64_t kept = old_len < new_len ? old_len : new_len, ne = nw + new_len;
++    /* A clone needs at least the source page. File-backed views can
++     * map any additional host pages from the descriptor. */
++    uint64_t prefix = old_len ? kept : GP;
+     if (hs) {
+         if ((addr - nw) & (mm_hps - 1)) {
+             lkd_log_once("mm: mremap of a MAP_SHARED mapping to an address with another position in the 16 KiB host page: EINVAL (host page limit)");
+             return -LX_EINVAL;
+         }
+-        if (mm_host_conflict(mm, nw, nw + new_len, 1, v->prot, v->bk, v->bk->kind == MB_SHANON ? 0 : v->pgoff + (addr - v->start))) {
+-            lkd_log_once("mm: mremap destination shares a 16 KiB host page with an accessible mapping: EINVAL");
+-            return -LX_EINVAL;
++        if (new_len > old_len) {
++            if (!shared_fits(v, addr, new_len)) return -LX_ENOMEM;
++            if (v->bk->kind != MB_FILE) {
++                if (new_len > mm_win.g_hi - addr || !shared_span(mm, v, addr + new_len, nw, ne)) return -LX_ENOMEM;
++                prefix = new_len;
++            }
+         }
+-        if (new_len > old_len && !shared_fits(v, addr, new_len)) return -LX_ENOMEM;
+     }
++    if (fixed) {
++        /* A zero-length clone still needs its source during the remap. */
++        uint64_t need = old_len > prefix ? old_len : prefix;
++        if (need > mm_win.g_hi - addr || (addr + need > nw && ne > addr)) return -LX_EINVAL;
++        if (new_len > old_len && lock_growth_over(t, mm, v, new_len - old_len, nw, ne)) return -LX_EAGAIN;
++    }
++    const struct mm_backing *shared = hs ? v->bk : NULL;
++    uint64_t base = hs ? vt_view_base(v) + (nw - addr) : 0;
++    if (sibling_conflict(mm, HP_DOWN(nw), nw, addr + kept, addr + old_len, shared, base) ||
++        sibling_conflict(mm, ne, HP_UP(ne), addr + kept, addr + old_len, shared, base)) {
++        lkd_log_once("mm: mremap destination has incompatible host-page siblings: EINVAL");
++        return -LX_EINVAL;
++    }
++    /* Capture the source before even a disjoint unmap can split its VMA. */
+     mm_vma *nv = mm_vma_clone(v);
+     if (!nv) return -LX_ENOMEM;
+-    nv->start = nw;
+-    nv->end = nw + new_len;
+-    if (nv->bk) nv->pgoff = v->pgoff + (addr - v->start);
+     int r;
++    if (fixed) {
++        r = mm_unmap_locked(mm, nw, ne, iv);
++        if (!r && old_len > kept) r = mm_unmap_locked(mm, addr + kept, addr + old_len, iv);
++        if (r) { mm_vma_free(nv); return r; }
++        old_len = kept;
++    }
++    nv->start = nw;
++    nv->end = ne;
++    nv->pgoff = pgoff;
+     if (hs) {
+         /* The moved prefix inherits the source host permissions. Serialize
+          * that snapshot with watch changes until the new view is armed. */
+         mm_watch_lock();
+-        r = move_shared(addr, nw, old_len > new_len ? new_len : old_len);
+-        if (!r && v->bk->kind == MB_FILE && HP_UP(nw + new_len) > HP_UP(nw + old_len)) {
+-            uint64_t hsx = HP_UP(nw + old_len), off = nv->pgoff + v->bk->hbias + (hsx - nw);
+-            void *p = mmap(mm_h(hsx), HP_UP(nw + new_len) - hsx, mm_host_prot_of(v->prot) & ~PROT_WRITE,
+-                           MAP_SHARED | MAP_FIXED, v->bk->host_fd, (off_t)off);
++        r = move_shared(addr, nw, prefix);
++        if (!r && nv->bk->kind == MB_FILE && HP_UP(ne) > HP_UP(nw + prefix)) {
++            uint64_t hsx = HP_UP(nw + prefix), off = nv->pgoff + nv->bk->hbias + (hsx - nw);
++            void *p = mmap(mm_h(hsx), HP_UP(ne) - hsx, mm_host_prot_of(nv->prot) & ~PROT_WRITE,
++                           MAP_SHARED | MAP_FIXED, nv->bk->host_fd, (off_t)off);
+             if (p == MAP_FAILED) r = (int)LKD_HOST_ERR();
+         }
+     } else {
+@@ -206,8 +296,8 @@
+         if (!hs) mm_host_refresh(mm, nw, nw + new_len);
+         mlock(mm_h(HP_DOWN(nw)), HP_UP(nw + new_len) - HP_DOWN(nw));
+     }
+-    if (v->prot & LX_PROT_EXEC) {
+-        mm_inval_add(iv, addr, addr + old_len);
++    if (nv->prot & LX_PROT_EXEC) {
++        if (old_len) mm_inval_add(iv, addr, addr + old_len);
+         mm_inval_add(iv, nw, nw + new_len);
+     }
+     if (flags & LX_MREMAP_DONTUNMAP) {
+@@ -229,7 +319,7 @@
+         }
+         mm_merge_around(mm, addr, addr + old_len);
+         mm_host_refresh(mm, addr, addr + old_len);
+-    } else {
++    } else if (old_len) {
+         mm_unmap_locked(mm, addr, addr + old_len, iv);
+     }
+     mm_merge_around(mm, nw, nw + new_len);
+@@ -240,21 +330,14 @@
+ static int64_t remap_to(lkd_task *t, lkd_mm *mm, uint64_t addr, uint64_t old_len, uint64_t nw, uint64_t new_len,
+                         uint64_t flags, struct mm_inval *iv)
+ {
+-    if (nw & (GP - 1)) return -LX_EINVAL;
+-    if (new_len > mm_win.g_hi - mm_win.g_lo || nw < mm_win.g_lo || nw > mm_win.g_hi - new_len) return -LX_EINVAL;
+-    if (addr + old_len > nw && nw + new_len > addr) return -LX_EINVAL;
+-    /* (map_count + 2) >= sysctl_max_map_count - 3: the unmaps below may add one VMA each, then move_vma wants
+-     * four free slots */
+-    if (mm_map_count_over(mm, 6)) return -LX_ENOMEM;
+-    int r;
+     if (flags & LX_MREMAP_FIXED) {
+-        if ((r = mm_unmap_locked(mm, nw, nw + new_len, iv))) return r;
++        if (nw & (GP - 1)) return -LX_EINVAL;
++        if (new_len > mm_win.g_hi - mm_win.g_lo || nw < mm_win.g_lo || nw > mm_win.g_hi - new_len) return -LX_EINVAL;
+     }
+-    if (old_len > new_len) {
+-        if ((r = mm_unmap_locked(mm, addr + new_len, addr + old_len, iv))) return r;
+-        old_len = new_len;
+-    }
+-    mm_vma *v = to_resize(t, mm, addr, old_len, new_len, flags, &r);
++    /* As after a shrink, only the retained prefix must be in one VMA. */
++    int r;
++    uint64_t retained = old_len < new_len ? old_len : new_len;
++    mm_vma *v = to_resize(t, mm, addr, retained, new_len, flags, &r);
+     if (!v) return r;
+     int hs = (v->vflags & VF_HOSTSHARED) != 0;
+     if (!(flags & LX_MREMAP_FIXED)) {
