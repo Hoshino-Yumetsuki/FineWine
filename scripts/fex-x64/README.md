@@ -399,6 +399,11 @@ and guest images. Rebuild both sides, not just the Swift app or `wsd`.
 - `fex.native-color.v1` covers ordinary RGB selection, not every Win32 flag.
   Hook/template requests and custom palettes stay with Wine. A displayed
   panel that closes or loses its owner is cancelled, never auto-confirmed.
+- `fex.native-tray.v1` maps Explorer's standard `pNotifyIcon` and `pCleanupIcons`
+  to macOS menu-bar status items. Reuses FineWine 0017's button and sizing;
+  no matching by size, title or executable. Hidden items, separate owners,
+  deletion, disconnect and legacy/version-4 callbacks are connection-local.
+  The Win32 standalone tray is the fallback if initial presentation fails.
 - `fex.native-dock-progress.v1` carries per-window `ITaskbarList3` progress.
   It is not a claim of tray notifications or arbitrary icon overlays.
 
@@ -529,6 +534,7 @@ done
 python3 -IB tests/runtime/fex-x64-webview-flags.py "$RT" --work "$(mktemp -d)/flags"
 python3 -IB tests/runtime/fex-x64-settings.py "$RT" --work "$(mktemp -d)/settings"
 python3 -IB tests/runtime/fex-x64-msi.py "$RT" --work "$(mktemp -d)/msi"
+python3 -IB tests/runtime/fex-x64-tray.py "$RT" --work "$(mktemp -d)/tray"
 python3 -IB tests/runtime/fex-x64-dock.py "$RT" --work "$(mktemp -d)/dock"
 # Local Metal, after building the FineWineCore debug objects:
 python3 -IB tests/runtime/fex-x64-shader-prep.py "$RT" --work "$(mktemp -d)/prep"

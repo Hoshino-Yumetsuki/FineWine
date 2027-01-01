@@ -1,0 +1,64 @@
+wsd: host Explorer status icons on the system menu bar
+
+Reuse the FineWine 0017 status button. Keep items local to a client and
+remove them on disconnect independently of Dock and window lifetimes.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -609,7 +609,7 @@
+   dispatch_async(g_audio_clock_queue, ^{ audio_clock_follow(a, NO); });
+ }
+
+-@class WineProgress, FWNativeAlert, FWNativeFiles, FWNativeColor;
++@class WineProgress, FWNativeAlert, FWNativeFiles, FWNativeColor, FWTrayItem;
+ @interface WsdClient : NSObject
+ @property int fd;
+ @property pid_t pid;
+@@ -627,6 +627,7 @@
+ @property(strong) NSMutableDictionary<NSNumber *, FWNativeAlert *> *nativeAlerts;
+ @property(strong) NSMutableDictionary<NSNumber *, FWNativeFiles *> *nativeFiles;
+ @property(strong) NSMutableDictionary<NSNumber *, FWNativeColor *> *nativeColors;
++@property(strong) NSMutableDictionary<NSNumber *, FWTrayItem *> *trayItems;
+ @property(nonatomic) BOOL dockProgressLogged; /* once per connection, not per window or update */
+ @property(nonatomic) uint64_t progressBytesWritten; /* delivery boundary for queued progress events */
+ @property IOPMAssertionID displayAssertion; /* SCREEN_SAVER 0 holds the display on, kIOPMNullAssertionID otherwise */
+@@ -2155,6 +2156,7 @@
+ #import "FineWineFiles.h"
+ #import "FineWinePickers.h"
+ #import "FineWineDock.h"
++#import "FineWineTray.h"
+
+ @implementation WsdClient
+ - (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
+@@ -2205,6 +2207,8 @@
+ - (void)close {
+   if (self.dead) return;
+   self.dead = YES;
++  for (FWTrayItem *entry in self.trayItems.allValues) [entry remove];
++  [self.trayItems removeAllObjects];
+   fw_dock_forget(self, nil);
+   for (FWNativeColor *color in self.nativeColors.allValues) [color end];
+   for (FWNativeFiles *files in self.nativeFiles.allValues) [files end];
+@@ -2561,6 +2565,7 @@
+     if (getenv("FINEWINE_FEX_DRIVE_C")) caps |= FW_WSD_CAP_FILE;
+     if (fw_color_labels()) caps |= FW_WSD_CAP_COLOR;
+     caps |= FW_WSD_CAP_DOCK;
++    caps |= FW_WSD_CAP_TRAY;
+     if (n == sizeof(*m) + sizeof(query)) memcpy(&query, d + sizeof(*m), sizeof(query));
+     NSData *extra = query == FW_WSD_CAP_QUERY ? [NSData dataWithBytes:&caps length:sizeof(caps)] : nil;
+     [self send:WSD_EV_HELLO payload:&r len:sizeof(r) extra:extra];
+@@ -2836,6 +2841,11 @@
+     }
+     break;
+   }
++  case FW_WSD_TRAY_UPDATE:
++  case FW_WSD_TRAY_IMAGE:
++  case FW_WSD_TRAY_REMOVE:
++    fw_tray_handle(self, type, d, n);
++    break;
+   case FW_WSD_DOCK_PROGRESS:
+     fw_dock_progress(self, d, n);
+     break;

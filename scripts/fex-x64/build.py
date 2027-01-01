@@ -71,12 +71,14 @@ def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=Fal
             config['presentation']['nativeUI'] = {
                 path: hashlib.sha256(image).hexdigest() for path, image in modules.items()
             }
-            # Both sides of each extension and its actual PE caller must be
-            # present. Older releases already shipped comdlg32 / wineobelisk.
+            # Require both transport endpoints and, for custom PE calls,
+            # the matching caller. Standard driver callbacks need no PE shim.
             extensions = []
             host = signed_display.read_bytes()
             for feature, (name, client) in runner['NATIVE_MARKERS'].items():
-                parts = (('WSD', host), ('Unix', modules['x86_64-unix/wineobelisk.so']), ('PE', modules[client]))
+                parts = [('WSD', host), ('Unix', modules['x86_64-unix/wineobelisk.so'])]
+                if client is not None:
+                    parts.append(('PE', modules[client]))
                 if all(f'FineWine.{name}.{kind}.v1\0'.encode() in image for kind, image in parts):
                     extensions.append(feature)
             if extensions:

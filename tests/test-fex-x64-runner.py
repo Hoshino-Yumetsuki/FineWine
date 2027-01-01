@@ -312,6 +312,28 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         self.assertEqual(active(), set())
         self.assertFalse(self.state_root.exists())
 
+    def test_native_tray_requires_both_endpoints_and_the_actual_explorer(self):
+        build = runpy.run_path(str(RUNNER.with_name('build.py')))
+        runner = runpy.run_path(str(RUNNER))
+        wine = self.root / runner['WINE_LIB']
+        for paths in runner['NATIVE_UI'].values():
+            for name in paths:
+                file = wine / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b'old')
+        host = self.root / 'bin/wsd'
+        app = self.root / 'FineWine FEX Display.app/Contents/MacOS/wsd'
+        app.parent.mkdir(parents=True)
+        feature = 'fex.native-tray.v1'
+        for skip in ('WSD', 'Unix', None):
+            for file, kind in ((host, 'WSD'), (wine / 'x86_64-unix/wineobelisk.so', 'Unix')):
+                file.write_bytes(b'old' if kind == skip else f'FineWine.Tray.{kind}.v1\0'.encode())
+            shutil.copy(host, app)
+            build['graphics_manifest'](self.root, False, signed_display=host)
+            self.assertEqual(feature in self.query('hello')['features'], skip is None)
+        (wine / 'x86_64-windows/explorer.exe').write_bytes(b'changed')
+        self.assertNotIn(feature, self.query('hello')['features'])
+
     def test_color_bridge_is_not_inferred_from_the_file_dialog_modules(self):
         build = runpy.run_path(str(RUNNER.with_name('build.py')))
         runner = runpy.run_path(str(RUNNER))

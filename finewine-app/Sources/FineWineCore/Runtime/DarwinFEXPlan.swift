@@ -18,6 +18,7 @@ extension RunnerHello {
         case nativeAlerts = "fex.native-alerts.v1"
         case nativeFiles = "fex.native-files.v1"
         case nativeColor = "fex.native-color.v1"
+        case nativeTray = "fex.native-tray.v1"
         case nativeDockProgress = "fex.native-dock-progress.v1"
     }
 

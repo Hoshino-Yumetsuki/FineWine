@@ -704,6 +704,7 @@ def launch(command, args, prefix, state, waiters, config, previous, context, exi
 # fixed here, never read from a manifest supplied by a prefix or application.
 WINE_LIB = 'opt/wine-devel/lib/wine/'
 NATIVE_UI = {
+    'fex.native-tray.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-unix/win32u.so', 'x86_64-windows/explorer.exe'),
     'fex.native-dock-progress.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv',
                                     'x86_64-windows/explorerframe.dll'),
     'fex.native-color.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv', 'x86_64-windows/comdlg32.dll'),
@@ -721,6 +722,7 @@ NATIVE_UI = {
 # New extensions reuse existing UI modules. Do not infer their presence from
 # a verified file panel or another contract with the same set of filenames.
 NATIVE_MARKERS = {
+    'fex.native-tray.v1': ('Tray', None),  # standard pNotifyIcon ABI; no custom PE entry point
     'fex.native-dock-progress.v1': ('Dock', 'x86_64-windows/explorerframe.dll'),
     'fex.native-color.v1': ('Color', 'x86_64-windows/comdlg32.dll'),
 }

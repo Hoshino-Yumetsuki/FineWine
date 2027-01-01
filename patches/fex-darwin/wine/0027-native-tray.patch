@@ -1,0 +1,46 @@
+wineobelisk: use the display driver's system tray interface
+
+Give Explorer the same NotifyIcon/CleanupIcons boundary as winemac.
+No standalone Shell_TrayWnd if WSD has accepted the native status item;
+leave the normal Explorer fallback available on an old or refusing host.
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -1173,6 +1173,8 @@
+     }
+     return pixels;
+ }
++
++#include "obelisk-tray.h"
+
+ /* Gives wsd the cursor's image under the given id; FALSE when it cannot be shown (wsd shows the arrow). */
+ static BOOL define_cursor( HCURSOR cursor, UINT id )
+@@ -1935,11 +1937,13 @@
+ {
+     .pActivateWindow = OBELISK_ActivateWindow,
+     .pChangeDisplaySettings = OBELISK_ChangeDisplaySettings,
++    .pCleanupIcons = OBELISK_CleanupIcons,
+     .pClipCursor = OBELISK_ClipCursor,
+     .pCreateWindowSurface = OBELISK_CreateWindowSurface,
+     .pDestroyCursorIcon = OBELISK_DestroyCursorIcon,
+     .pDestroyWindow = OBELISK_DestroyWindow,
+     .pGetWindowStyleMasks = OBELISK_GetWindowStyleMasks,
++    .pNotifyIcon = OBELISK_NotifyIcon,
+     .pSetCursor = OBELISK_SetCursor,
+     .pSetCursorPos = OBELISK_SetCursorPos,
+     .pSetWindowText = OBELISK_SetWindowText,
+@@ -2012,8 +2016,11 @@
+             progress_event( hdr.type, payload, hdr.len );
+         else if (hdr.type == FW_WSD_FILE_EVENT) file_event( payload, hdr.len );
+         else if (hdr.type == FW_WSD_COLOR_EVENT) color_event( payload, hdr.len );
++        else if (hdr.type == FW_WSD_TRAY_RECEIPT || hdr.type == FW_WSD_TRAY_BUTTON)
++            tray_event( hdr.type, payload, hdr.len );
+         else handle_event( &hdr, payload );
+     }
++    tray_disconnect();
+     color_disconnect();
+     file_disconnect();
+     progress_disconnect();

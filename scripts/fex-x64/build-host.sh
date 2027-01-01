@@ -150,6 +150,7 @@ cp "$REPO/runtime-extras/mac-host/FineWineMenus.h" "$src/wsd/"
 /bin/bash "$here/stage-files.sh" "$src/wsd"
 /bin/bash "$here/stage-pickers.sh" "$src/wsd"
 /bin/bash "$here/stage-dock.sh" "$src/wsd"
+/bin/bash "$here/stage-tray.sh" "$src/wsd"
 # Extract only the shared header added to the standard Wine patch series.
 /usr/bin/git -C "$src" apply --include='dlls/winemac.drv/finewine_display.h' \
     "$here/../../patches/runtime/0282-winemac-share-screen-geometry.patch"
