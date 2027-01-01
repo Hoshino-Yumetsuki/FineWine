@@ -350,8 +350,14 @@ final class AppModel: ObservableObject {
         liveUpscaling[prefix.id] ?? prefix.metadata.settings.upscalesAtStart
     }
 
-    /// Switches MetalFX upscaling in everything the prefix is running, without restarting it.
+    func fexUpscalingTarget(_ prefix: Prefix) -> FEXUpscalingMenu.Target? {
+        guard prefix.isFEXMetadataPrefix, isRunning(prefix), busy[prefix.id] == nil else { return nil }
+        return FEXUpscalingMenu.Target(prefix, runtime: runtime(for: prefix), launches: running[prefix.id] ?? [])
+    }
+
+    /// The local Wine driver uses one notification per process. Runner IDs must never reach it.
     func toggleUpscaling(_ prefix: Prefix) {
+        guard !prefix.isFEXMetadataPrefix, !isOnRunner(prefix) else { return }
         let on = !isUpscalingOn(prefix)
         liveUpscaling[prefix.id] = on
         let service = UncheckedBox(service)
@@ -473,7 +479,7 @@ final class AppModel: ObservableObject {
                                              programs: prefix.metadata.programs).isEmpty { continue }
                     found.insert(prefix.id)
                     // programs started since the switch was thrown are told as well
-                    if let on = switched[prefix.id] { LiveUpscaling.set(on, processIDs: pids) }
+                    if !prefix.isFEXMetadataPrefix, let on = switched[prefix.id] { LiveUpscaling.set(on, processIDs: pids) }
                 }
                 return (found, idle)
             }.value

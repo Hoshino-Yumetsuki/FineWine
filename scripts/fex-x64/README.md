@@ -321,6 +321,20 @@ formats and scales fall back to the original presenter. Alpha surfaces,
 browser child planes, popups, GDI and native-sized content are not upscaled.
 It doesn't change pointer coordinates, add frame generation or emulate DLSS.
 
+With `fex.live-metalfx.v1`, the FineWine menu-bar list and the grid’s
+program context menu can change the running display’s MetalFX policy.
+The menu only shows a switch for an acknowledged launch. It reads the
+current value back from WSD, never from the preference or an inferred PID.
+Only WSD receives the runner-generated launch UUID. The Darwin notification
+names are `finewine.metalfx.fex.<launch>` and its `.applied` counterpart.
+A restart selects a fresh UUID and the saved startup preference. Changing
+the live policy affects eligible new frames, not a texture already in flight.
+
+To test, use `tests/runtime/fex-x64-live-metalfx.py "$RT"` after building
+FineWineCore in debug mode. Two disposable sessions exercise independent
+settings and a restart. `tests/winemac/run-fex-effects.sh /prepared/wsd`
+checks actual output and the HUD independently of the notification values.
+
 **Graphics → Full screen** uses the same `fullScreenMode` setting as native
 Wine. On the next graphical launch, `run-fex` passes `FINEWINE_FULLSCREEN`
 only to the Cocoa display server (WSD), not to the renderer or guest. An old

@@ -1,8 +1,31 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
- * Exercise actual WSD MetalFX output and HUD on/off/on transitions. Capture
+ * Exercise live WSD MetalFX output and HUD off/on/off transitions. Capture
  * only this process's nonactivating, input-transparent window. */
 #include "fex-test-window.h"
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"effects: line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+
+static uint64_t fx_state(int applied)
+{
+    uint64_t state;
+    return notify_get_state(applied, &state) == NOTIFY_STATUS_OK ? state : UINT64_MAX;
+}
+
+static BOOL post_fx(NSString *command, uint64_t state)
+{
+    int token;
+    if (notify_register_check(command.UTF8String, &token) != NOTIFY_STATUS_OK) return NO;
+    BOOL ok = notify_set_state(token, state) == NOTIFY_STATUS_OK && notify_post(command.UTF8String) == NOTIFY_STATUS_OK;
+    notify_cancel(token);
+    return ok;
+}
+
+static BOOL switch_fx(NSString *command, int applied, uint64_t state)
+{
+    if (!post_fx(command, state)) return NO;
+    uint64_t deadline = now_ns() + 2 * NSEC_PER_SEC;
+    while (fx_state(applied) != state && now_ns() < deadline) pump(.01);
+    return fx_state(applied) == state && g_metal_fx == (state == 1);
+}
 
 static int nonwhite(NSWindow *window)
 {
@@ -76,6 +99,31 @@ int main(void)
         CHECK([MTLFXSpatialScalerDescriptor supportsDevice:g_dev]);
         NSError *error = nil;
         CHECK(create_pipelines(&error));
+        NSString *old = NSUUID.UUID.UUIDString.lowercaseString, *launch = NSUUID.UUID.UUIDString.lowercaseString;
+        NSString *oldCommand = [@"finewine.metalfx.fex." stringByAppendingString:old];
+        NSString *command = [@"finewine.metalfx.fex." stringByAppendingString:launch];
+        int oldApplied, applied;
+        CHECK(!setenv("FINEWINE_METALFX_AUTO", "1", 1));
+        NSString *upper = [@"A" stringByAppendingString:[old substringFromIndex:1]];
+        for (NSString *invalid in @[upper, [old stringByAppendingString:@" "],
+                                    @"00000000-0000-0000-0000-000000000000", @"12345678-1234-4234-1234-123456789abc"]) {
+            CHECK(!setenv("FINEWINE_FEX_LAUNCH_ID", invalid.UTF8String, 1));
+            fw_start_live_metal_fx();
+            CHECK(g_metal_fx && g_fx_command == NOTIFY_TOKEN_INVALID && g_fx_applied == NOTIFY_TOKEN_INVALID);
+        }
+        CHECK(!setenv("FINEWINE_FEX_LAUNCH_ID", old.UTF8String, 1));
+        fw_start_live_metal_fx();
+        CHECK(notify_register_check([oldCommand stringByAppendingString:@".applied"].UTF8String, &oldApplied) == NOTIFY_STATUS_OK);
+        CHECK(fx_state(oldApplied) == 1 && switch_fx(oldCommand, oldApplied, 2));
+
+        /* Keep the old reader alive across a restart, with an old command in flight. */
+        CHECK(post_fx(oldCommand, 1));
+        CHECK(!setenv("FINEWINE_FEX_LAUNCH_ID", launch.UTF8String, 1));
+        CHECK(!setenv("FINEWINE_METALFX_AUTO", "0", 1));
+        fw_start_live_metal_fx();
+        CHECK(notify_register_check([command stringByAppendingString:@".applied"].UTF8String, &applied) == NOTIFY_STATUS_OK);
+        CHECK(fx_state(oldApplied) == 0 && fx_state(applied) == 2);
+        CHECK(post_fx(oldCommand, 1));
         g_display = display_info();
         TestClient *client = [TestClient new];
         client.windows = [NSMutableDictionary dictionary];
@@ -89,7 +137,8 @@ int main(void)
         [root sendResize];
         pump(.15);
         WsdWindow *plane = [root overlayAt:NSMakeRect(0, 0, width, height)];
-        g_metal_fx = YES;
+        CHECK(!g_metal_fx && fx_state(applied) == 2 && fx_state(oldApplied) == 0);
+        CHECK(switch_fx(command, applied, 1));
         WsdBuffer *native = white(width, height, MTLPixelFormatBGRA8Unorm);
         CHECK(native.texture && present(plane, native, .4) && !plane.spatial);
         WsdBuffer *small = nil;
@@ -103,10 +152,20 @@ int main(void)
             id previous = plane.spatial;
             CHECK(present(plane, small, .2) && previous == plane.spatial);
         }
+        CHECK(switch_fx(command, applied, 2));
+        CHECK(present(plane, small, .2) && !plane.spatial && !plane.scaled && plane.layer.drawableSize.width == small.width);
+        CHECK(switch_fx(command, applied, 1));
+        CHECK(present(plane, small, .2) && plane.spatial && plane.scaled.width == width);
+        CHECK(post_fx(command, 0) && post_fx(oldCommand, 2));
+        WsdWindow *child = [root newPlaneForChild:2 client:client];
+        [child placePlane:NSMakeRect(0, 0, width, height)];
+        CHECK([child drawableForSource:small.texture].width == small.width && !child.spatial && !child.scaled);
+        [root removePlane:child];
         plane.sourceAlpha = YES;
         CHECK(present(plane, small, .2) && !plane.spatial && !plane.scaled);
         plane.sourceAlpha = NO;
-        g_metal_fx = NO;
+        CHECK(g_metal_fx && fx_state(applied) == 1 && fx_state(oldApplied) == 0);
+        CHECK(switch_fx(command, applied, 2));
         CHECK(present(plane, small, .2) && !plane.spatial && plane.layer.drawableSize.width == small.width);
         CHECK(present(plane, native, .3));
         int before = nonwhite(root.window);
@@ -120,6 +179,10 @@ int main(void)
         int after = nonwhite(root.window);
         printf("Metal HUD off/on/off non-white pixels: %d/%d/%d\n", before,hud,after);
         [root destroy];
+        fw_stop_live_metal_fx();
+        CHECK(fx_state(applied) == 0 && fx_state(oldApplied) == 0);
+        notify_cancel(applied);
+        notify_cancel(oldApplied);
         CHECK(!before && !after && hud > 300);
         return 0;
     }

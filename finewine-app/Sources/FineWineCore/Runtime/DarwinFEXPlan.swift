@@ -11,6 +11,7 @@ extension RunnerHello {
         case fullScreenModes = "fex.fullscreen.v1"
         case shaderOverlay = "fex.shader-overlay.v1"
         case metalFX = "fex.metalfx.v1"
+        case liveMetalFX = "fex.live-metalfx.v1"
         // Built into supporting runners; these describe the payload for diagnostics, not settings.
         case nativeMenus = "fex.native-menus.v1"
         case nativeProgress = "fex.native-progress.v1"

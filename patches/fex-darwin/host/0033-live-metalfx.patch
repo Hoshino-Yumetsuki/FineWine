@@ -1,0 +1,93 @@
+wsd: control live MetalFX per FEX launch via Darwin notify
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -29,6 +29,7 @@
+ #include <sys/un.h>
+ #include <time.h>
+ #include <unistd.h>
++#include <uuid/uuid.h>
+
+ #include <AudioToolbox/AudioToolbox.h>
+ #include <IOKit/pwr_mgt/IOPMLib.h>
+@@ -3465,6 +3466,59 @@
+
+ #import "FineWineShaderOverlay.h"
+
++static const char fw_live_metal_fx[] __attribute__((used)) = "FineWine.LiveMetalFX.WSD.v1";
++static int g_fx_command = NOTIFY_TOKEN_INVALID, g_fx_applied = NOTIFY_TOKEN_INVALID;
++
++static void fw_stop_live_metal_fx(void) {
++  if (g_fx_command != NOTIFY_TOKEN_INVALID) {
++    notify_cancel(g_fx_command);
++    g_fx_command = NOTIFY_TOKEN_INVALID;
++  }
++  if (g_fx_applied != NOTIFY_TOKEN_INVALID) {
++    notify_set_state(g_fx_applied, 0); /* a reader may still hold the name */
++    notify_cancel(g_fx_applied);
++    g_fx_applied = NOTIFY_TOKEN_INVALID;
++  }
++}
++
++static void fw_report_metal_fx(void) {
++  if (notify_set_state(g_fx_applied, g_metal_fx ? 1 : 2) != NOTIFY_STATUS_OK)
++    fw_stop_live_metal_fx();
++}
++
++static void fw_start_live_metal_fx(void) {
++  fw_stop_live_metal_fx();
++  BOOL supported = g_dev && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev];
++  const char *fx = getenv("FINEWINE_METALFX_AUTO");
++  g_metal_fx = supported && fx && !strcmp(fx, "1");
++
++  const char *launch = getenv("FINEWINE_FEX_LAUNCH_ID");
++  uuid_t idBytes;
++  uuid_string_t canonical;
++  if (!supported || !launch || strlen(launch) != sizeof(canonical) - 1 || uuid_parse(launch, idBytes)) return;
++  uuid_unparse_lower(idBytes, canonical);
++  if (strcmp(launch, canonical) || idBytes[6] >> 4 != 4 || (idBytes[8] & 0xc0) != 0x80) return;
++
++  NSString *name = [NSString stringWithFormat:@"finewine.metalfx.fex.%s", canonical];
++  int command, applied;
++  if (notify_register_dispatch(name.UTF8String, &command, dispatch_get_main_queue(), ^(int token) {
++    uint64_t state;
++    if (token != g_fx_command || notify_get_state(token, &state) != NOTIFY_STATUS_OK ||
++        (state != 1 && state != 2)) return;
++    /* Only fresh frames choose a scaler. Leave retries and in-flight textures alone. */
++    g_metal_fx = state == 1;
++    fw_report_metal_fx();
++  }) != NOTIFY_STATUS_OK) return;
++  g_fx_command = command;
++  /* Nonzero .applied means the command listener is already live. */
++  if (notify_register_check([name stringByAppendingString:@".applied"].UTF8String, &applied) != NOTIFY_STATUS_OK) {
++    fw_stop_live_metal_fx();
++    return;
++  }
++  g_fx_applied = applied;
++  fw_report_metal_fx();
++}
++
+ int main(int argc, char **argv) {
+   @autoreleasepool {
+     const char *dir = NULL, *render_percent = NULL;
+@@ -3491,8 +3545,6 @@
+     g_fullscreen_mode = FWMacFullScreenModeForName(getenv("FINEWINE_FULLSCREEN"));
+     g_metal_hud = getenv("FINEWINE_METAL_HUD") && atoi(getenv("FINEWINE_METAL_HUD")) != 0;
+     g_dev = MTLCreateSystemDefaultDevice();
+-    const char *fx = getenv("FINEWINE_METALFX_AUTO");
+-    g_metal_fx = g_dev && fx && !strcmp(fx, "1") && [MTLFXSpatialScalerDescriptor supportsDevice:g_dev];
+     g_queue = [g_dev newCommandQueue];
+     g_audio_queue = dispatch_queue_create("wsd.audio", DISPATCH_QUEUE_SERIAL);
+     /* as urgent as the game's own sound: its turns are a few loads and stores */
+@@ -3534,6 +3586,8 @@
+       dispatch_resume(sigsrc[i]);
+     }
+     atexit(restore_input_state);
++    atexit(fw_stop_live_metal_fx);
++    fw_start_live_metal_fx();
+     /* a Quit from the Dock or the app menu ends the process through -terminate: say so in the log */
+     [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationWillTerminateNotification object:nil
+                                                        queue:nil usingBlock:^(NSNotification *note) {

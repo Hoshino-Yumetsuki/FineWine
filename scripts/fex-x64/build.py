@@ -63,8 +63,8 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
         # Advertise the presentation modes only for the WSD that we sealed.
         host = signed_display.read_bytes()
         config['fullscreen'] = hashlib.sha256(host).hexdigest()
-        config['presentation'] = {'plan': hashlib.sha256((output / 'bin/FineWineRunnerPlan').read_bytes()).hexdigest(),
-                                  'metalFX': True}
+        plan = (output / 'bin/FineWineRunnerPlan').read_bytes()
+        config['presentation'] = {'plan': hashlib.sha256(plan).hexdigest(), 'metalFX': True}
         runner = runpy.run_path(str(HERE / 'runner.py'))
         wine = output / runner['WINE_LIB']
         if wine.is_dir():
@@ -79,8 +79,8 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
             for feature, (name, clients) in runner['NATIVE_MARKERS'].items():
                 parts = [('WSD', host), ('Unix', modules['x86_64-unix/wineobelisk.so'])]
                 parts.extend(('PE', modules[client]) for client in clients)
-                if feature == 'fex.native-controls.v1' and not all(
-                        b'drawMacControls' in (output / path).read_bytes() for path in ('bin/FineWineRunnerPlan', 'run-fex')):
+                if feature == 'fex.native-controls.v1' and (
+                        b'drawMacControls' not in plan or b'drawMacControls' not in (output / 'run-fex').read_bytes()):
                     continue
                 if all(f'FineWine.{name}.{kind}.v1\0'.encode() in image for kind, image in parts):
                     extensions.append(feature)
@@ -94,6 +94,12 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
             config['presentation']['settings'] = {
                 path: hashlib.sha256((output / path).read_bytes()).hexdigest() for path in sorted(paths)
             }
+            # Bind the live marker to this exact signed WSD. Re-sealing a
+            # staged legacy runner or relay must not grant live controls.
+            if (b'FineWine.LiveMetalFX.WSD.v1\0' in host and b'metalFXUpscaling' in plan and
+                    all(config['presentation']['settings'][p] == hashlib.sha256((HERE / p).read_bytes()).hexdigest()
+                        for p in runner['LAUNCH_RELAY'])):
+                config['presentation']['liveMetalFX'] = runner['live_metalfx_digest'](config)
             # Old builds already shipped the same filenames. Require the plan,
             # relay and both actual consumers, then seal their individual digests.
             display = (b'FINEWINE_COMMAND_SHORTCUTS', b'FINEWINE_KEEP_CAMERA_ROWS')
@@ -101,8 +107,7 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
             options = (*display, socket_option, b'compatibilityOptions')
             if (all(k in host for k in display) and
                     socket_option in (wine / 'x86_64-unix/ntdll.so').read_bytes() and
-                    all(all(k in data for k in options) for data in
-                        ((output / 'bin/FineWineRunnerPlan').read_bytes(), (output / 'run-fex').read_bytes()))):
+                    all(all(k in data for k in options) for data in (plan, (output / 'run-fex').read_bytes()))):
                 config['presentation']['compatibilityOptions'] = True
         if shader_activity:
             dxmt = output / 'graphics/dxmt-native.framework/Versions/A/dxmt-native'

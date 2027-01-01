@@ -47,13 +47,14 @@ root = Path(__file__).parent
 state, request = map(Path, sys.argv[1:])
 assert state.is_absolute() and request.is_absolute()
 assert 'WINEPREFIX' not in os.environ
+assert 'FINEWINE_FEX_LAUNCH_ID' not in os.environ
 assert os.path.samestat(state.stat(), os.fstat(int(os.environ['FINEWINE_FEX_LOCK_FD'])))
 assert not (state / 'exit-code').exists()
 config = json.loads((root / 'behavior').read_text())
 if config.get('ignore_term'):
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 record = dict(state=str(state), request=str(request), files=sorted(p.name for p in request.iterdir()),
-              scratch=os.environ.get('TMPDIR'),
+              scratch=os.environ.get('TMPDIR'), launch=os.environ['FINEWINE_FEX_SUPERVISED_LAUNCH'],
               argv=(request / 'argv').read_bytes().decode('utf-8'),
               cwd=(request / 'cwd').read_bytes().decode('utf-8'),
               settings=json.loads((request / 'options').read_bytes()))
@@ -405,10 +406,8 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         modules[-1][0].write_bytes(b'changed')
         self.assertNotIn(feature, self.query('hello')['features'])
 
-    def test_compatibility_options_require_consumer_and_relay_markers(self):
+    def staged_settings(self):
         runner = runpy.run_path(str(self.runner))
-        build = runpy.run_path(str(RUNNER.with_name('build.py')))
-        feature = 'fex.compatibility-options.v1'
         host = self.root / 'bin/wsd'
         app = self.root / 'FineWine FEX Display.app/Contents/MacOS/wsd'
         app.parent.mkdir(parents=True)
@@ -421,6 +420,68 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
                     if not path.exists() or not path.stat().st_size:
                         path.write_bytes(name.encode())
                         path.chmod(0o700)
+        return runner, host, app
+
+    def test_live_metalfx_requires_signed_marker_plan_and_both_supervisors(self):
+        _, host, app = self.staged_settings()
+        manifest = runpy.run_path(str(RUNNER.with_name('build.py')))['graphics_manifest']
+        base, live = 'fex.metalfx.v1', 'fex.live-metalfx.v1'
+        plan, relay = self.root / 'bin/FineWineRunnerPlan', self.root / 'run-fex'
+        receipt = self.root / 'backend.json'
+        host.write_bytes(b'signed\0FineWine.LiveMetalFX.WSD.v1\0')
+        plan.write_bytes(b'metalFXUpscaling')
+        shutil.copy(RUNNER.with_name('run-fex'), relay)
+
+        def seal():
+            shutil.copy(host, app)
+            manifest(self.root, False, signed_display=host, settings=True)
+
+        def check(expected, *, scaling=True):
+            features = self.query('hello')['features']
+            self.assertEqual(features.count(base), int(scaling))
+            self.assertEqual(features.count(live), int(expected))
+
+        seal()
+        check(True)
+        live_digest = json.loads(receipt.read_bytes())['presentation']['liveMetalFX']
+        # Neither re-sealing legacy components nor copying just the live
+        # receipt from a modern installation should grant the feature.
+        for path, old in ((host, b'FineWine.LiveMetalFX.WSD.v10\0'), (plan, b'old'),
+                          (relay, b'old'), (self.runner, self.runner.read_bytes() + b'\n')):
+            with self.subTest(staged=path.name):
+                saved = path.read_bytes()
+                path.write_bytes(old)
+                seal()
+                check(False)
+                mixed = json.loads(receipt.read_bytes())
+                mixed['presentation']['liveMetalFX'] = live_digest
+                receipt.write_text(json.dumps(mixed))
+                check(False)
+                path.write_bytes(saved)
+        seal()
+        check(True)
+        for path in (self.runner, relay, plan, app, host):
+            with self.subTest(replaced=path):
+                saved = path.read_bytes()
+                path.write_bytes(saved + b'\n')
+                check(False, scaling=path in (self.runner, relay))
+                path.write_bytes(saved)
+        saved = receipt.read_bytes()
+        for key in ('metalFX', 'liveMetalFX', 'plan', 'settings', 'runner.py', 'run-fex'):
+            with self.subTest(missing=key):
+                config = json.loads(saved)
+                record = config['presentation']
+                del (record if key in record else record['settings'])[key]
+                receipt.write_text(json.dumps(config))
+                check(False, scaling=key not in ('metalFX', 'plan'))
+        receipt.write_bytes(saved)
+        (self.root / 'probes/wine-session.sh').write_bytes(b'changed guest script')
+        check(True)  # No dependency on Wine settings receipts or DXMT.
+
+    def test_compatibility_options_require_consumer_and_relay_markers(self):
+        runner, host, app = self.staged_settings()
+        build = runpy.run_path(str(RUNNER.with_name('build.py')))
+        feature = 'fex.compatibility-options.v1'
         display = b'FINEWINE_COMMAND_SHORTCUTS FINEWINE_KEEP_CAMERA_ROWS'
         socket = b'FINEWINE_DUALSTACK_IPV4_OPTIONS'
         plan = display + b' ' + socket + b' compatibilityOptions'
@@ -848,10 +909,20 @@ print(json.dumps(dict(legacy=request.get('existingPrefix', False))))
         self.assertIsNone(data['exitCode'])
 
     def test_exclusive_uuid_durable_owner_and_scoped_stop(self):
+        spoof = str(uuid.uuid4())
+        self.env.update(FINEWINE_FEX_LAUNCH_ID=spoof, FINEWINE_FEX_SUPERVISED_LAUNCH=spoof)
         p = self.start(self.prefix, self.state, self.result)
         launch, = self.query('running')['running']
         self.assertEqual(launch['name'], 'Wait.exe')
-        self.assertTrue(launch['launch'])
+        launch_id = launch['launch']
+        self.assertEqual(str(uuid.UUID(launch_id, version=4)), launch_id)
+        self.assertNotEqual(launch_id, spoof)
+        call, = self.calls()
+        self.assertEqual(call['launch'], launch_id)
+        for path in Path(call['request']).rglob('*'):
+            self.assertNotIn(launch_id, path.name)
+            if path.is_file():
+                self.assertNotIn(launch_id.encode(), path.read_bytes())
         self.call('launch', '--app-key', 'driver', status=126)
         copy = self.base / 'copy'
         self.write_prefix(copy, id=self.metadata['id'].lower())
@@ -863,6 +934,7 @@ print(json.dumps(dict(legacy=request.get('existingPrefix', False))))
         self.write_prefix(other, id=other_id)
         other_result = self.base / 'second.json'
         q = self.start(other, self.state_root / other_id, other_result, ignore_term=True)
+        self.assertNotEqual(self.calls()[-1]['launch'], launch_id)
         self.assertEqual(self.query('stop', '--force', prefix=other), {'stopped': 1})
         self.assert_terminated(q, other_result, 137)
         self.assertEqual(self.query('running')['running'], [launch])

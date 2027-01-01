@@ -201,6 +201,35 @@ class LocaleTransport(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'control appearance'):
                 self.launch(graphics=True, drawMacControls=invalid)
 
+    def test_only_wsd_receives_the_supervised_launch_id(self):
+        key, private = 'FINEWINE_FEX_LAUNCH_ID', 'FINEWINE_FEX_SUPERVISED_LAUNCH'
+        launch_id, spoof = str(uuid.uuid4()), str(uuid.uuid4())
+        options = dict(graphics=True, metalFXUpscaling=False, environment={key: spoof, private: spoof},
+                       launchID=spoof, architecture='win32')
+        with patch.dict(os.environ, {key: spoof}, clear=True):
+            baseline = self.launch(**options)
+            self.assertNotIn(key, str(baseline))
+            with patch.dict(os.environ, {private: launch_id}):
+                display, renderer, engine = self.launch(**options)
+            self.assertEqual(display[1].pop(key), launch_id)
+            self.assertEqual(display[1]['FINEWINE_METALFX_AUTO'], '0')
+            self.assertEqual([display, renderer, engine], baseline)
+            self.assertNotIn(launch_id, (self.root / 'request/options').read_text())
+            with patch.dict(os.environ, {private: launch_id}):
+                headless = self.launch(graphics=False)
+            self.assertEqual(headless, self.launch(graphics=False))
+            for name in (key, private):
+                with self.assertRaisesRegex(ValueError, 'guest compatibility'):
+                    self.launch(graphics=True, guestEnvironment={name: spoof})
+
+    def test_launch_id_rejects_noncanonical_or_non_v4_uuids(self):
+        valid = '12345678-abcd-4abc-8def-123456789abc'
+        for value in ('', valid.upper(), valid.replace('-', ''), '{' + valid + '}', valid + '\n',
+                      valid.replace('-4abc', '-1abc'), valid.replace('-8def', '-7def'), '../' + valid):
+            with self.subTest(value=value), patch.dict(os.environ, FINEWINE_FEX_SUPERVISED_LAUNCH=value), \
+                    self.assertRaisesRegex(ValueError, 'supervised launch ID'):
+                self.launch(graphics=True)
+
     def test_native_syscalls_require_explicit_guest_opt_in(self):
         key = 'WINE_HACK_NATIVE_SYSCALLS'
         cases = [({}, '1', []), (dict(nativeSyscalls=True), '0', [key + '=1'])]

@@ -331,12 +331,14 @@ def watch_leader(child):
 
 
 @contextmanager
-def backend(state, request, lock):
+def backend(state, request, lock, launch_id):
     env = {key: os.environ[key] for key in ('PATH', 'HOME', 'USER', 'LOGNAME', 'LANG', 'LC_ALL') if key in os.environ}
     # The runner outlives a forced stop. Keep cleanup here, not in the group
     # being killed, and keep the path short enough for Darwin's sun_path.
     with tempfile.TemporaryDirectory(prefix='fwfx-', dir='/private/tmp' if sys.platform == 'darwin' else None) as scratch:
-        env.update(TMPDIR=scratch, FINEWINE_FEX_LOCK_FD=str(lock))
+        # /request is guest-readable. Carry the running identity only over
+        # the private supervisor hop, never via settings or a request file.
+        env.update(TMPDIR=scratch, FINEWINE_FEX_LOCK_FD=str(lock), FINEWINE_FEX_SUPERVISED_LAUNCH=launch_id)
         with subprocess.Popen([ROOT / 'run-fex', state, request], cwd=ROOT, env=env,
                               stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(lock,)) as child:
             try:
@@ -412,7 +414,7 @@ def supervise(listener, state, request, lock, name, waiters, exe, *, msi=False):
         return 'terminated', 137 if requested == signal.SIGKILL else 143
 
     listener.settimeout(0.1)
-    with backend(state, request, lock) as child, watch_leader(child) as exited:
+    with backend(state, request, lock, launch['launch']) as child, watch_leader(child) as exited:
         while session_active(child):
             # A dead run-fex can leave wsd or a renderer running indefinitely.
             # Observe exit without reaping; internal cleanup isn't a user stop.
@@ -635,6 +637,7 @@ def stage_windows_environment(request, variables):
     records = bytearray()
     for key, value in variables.items():
         if (not re.fullmatch('[a-zA-Z_][a-zA-Z0-9_]{0,63}', key) or not isinstance(value, str)
+                or key.upper() in ('FINEWINE_FEX_LAUNCH_ID', 'FINEWINE_FEX_SUPERVISED_LAUNCH')
                 or re.search(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]', value) or len(value.encode()) > 4096):
             raise Failure('refused', 'invalid Windows variable')
         records.extend(f'{key}={value}\0'.encode())
@@ -746,7 +749,8 @@ NATIVE_MARKERS = {
 # Only the paths here may be read as settings consumers. The signed WSD
 # and plan are checked separately by verified_display/presentation_features.
 RENDERER = 'graphics/dxmt-native.framework/Versions/A/dxmt-native'
-SETTINGS_COMMON = ('runner.py', 'run-fex', 'probes/wine-session.sh')
+LAUNCH_RELAY = ('runner.py', 'run-fex')
+SETTINGS_COMMON = (*LAUNCH_RELAY, 'probes/wine-session.sh')
 SETTINGS_CONSUMERS = {
     'fex.compatibility-options.v1': (WINE_LIB + 'x86_64-unix/ntdll.so',),
     'fex.registry.v1': (WINE_LIB + 'x86_64-windows/regedit.exe', WINE_LIB + 'x86_64-windows/explorer.exe',
@@ -766,6 +770,14 @@ SETTINGS_CONSUMERS = {
 
 
 INSTALLER_CONSUMERS = ('msi.py', WINE_LIB + 'x86_64-windows/msiexec.exe', WINE_LIB + 'x86_64-windows/msi.dll')
+
+
+def live_metalfx_digest(config):
+    # Bind the four fixed-width digests as a set. An older component swapped
+    # together with its own valid receipt must not inherit the live marker.
+    record = config['presentation']
+    parts = [config['fullscreen'], record['plan'], *(record['settings'][p] for p in LAUNCH_RELAY)]
+    return hashlib.sha256(''.join(parts).encode('ascii')).hexdigest()
 
 
 def settings_features(receipt):
@@ -848,7 +860,15 @@ def display_features():
     config = verified_display()
     if config:
         features.append('fex.fullscreen.v1')
-        features.extend(presentation_features(config.get('presentation')))
+        record = config.get('presentation')
+        features.extend(presentation_features(record))
+        # Live control uses the signed display and the supervisor pair, not
+        # the guest script, shader IPC or any Wine-side settings consumer.
+        if 'fex.metalfx.v1' in features and 'liveMetalFX' in record:
+            receipt = record.get('settings')
+            if (isinstance(receipt, dict) and all(component_matches(p, receipt.get(p)) for p in LAUNCH_RELAY)
+                    and record['liveMetalFX'] == live_metalfx_digest(config)):
+                features.append('fex.live-metalfx.v1')
     if 'd3d12' in PROGRAMS:
         # A DLL name alone says nothing about the native DXMT build. Reuse
         # launch preflight without starting Wine or accessing any prefix.

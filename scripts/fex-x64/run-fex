@@ -283,7 +283,7 @@ def diagnostics():
             sys.stderr.buffer.flush()
 
 
-def spawn_graphics(stack, env, scratch, cache, options, *, input_file=None, downloads=None):
+def spawn_graphics(stack, env, scratch, cache, options, *, launch_id, input_file=None, downloads=None):
     graphics = ROOT / 'graphics'
     wsd = display_executable(ROOT)
     if options.get('programName') or options.get('programIdentity'):
@@ -300,6 +300,8 @@ def spawn_graphics(stack, env, scratch, cache, options, *, input_file=None, down
     display_env = dict(env, MTL_HUD_ENABLED='1',
                        FINEWINE_METAL_HUD='1' if options['metalHUD'] else '0',
                        FINEWINE_ROUNDED_WINDOWS='1' if options['roundedWindows'] else '0')
+    if launch_id is not None:
+        display_env['FINEWINE_FEX_LAUNCH_ID'] = launch_id
     compatibility = options.get('compatibilityOptions', {})
     if COMMAND_SHORTCUTS in compatibility:
         display_env[COMMAND_SHORTCUTS] = '1' if compatibility[COMMAND_SHORTCUTS] else '0'
@@ -418,6 +420,12 @@ def apply_guest_settings(options, variables):
 
 
 def session(state, request, scratch, lock):
+    # Older supervisors have no launch ID. Never substitute a shell WSD
+    # variable, a plan field, or a second, unrelated UUID.
+    launch_id = os.environ.pop('FINEWINE_FEX_SUPERVISED_LAUNCH', None)
+    if launch_id is not None and not re.fullmatch(
+            r'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}', launch_id):
+        fail('invalid supervised launch ID')
     verify = runpy.run_path(str(ROOT / 'verify-images.py'))
     verify['verify'](ROOT, graphics=True)
     if (ROOT / 'bin/fexdarwin.env').exists():
@@ -479,7 +487,7 @@ def session(state, request, scratch, lock):
         helpers = []
         downloads = shared_downloads(options, home)
         if options['graphics']:
-            helpers = spawn_graphics(stack, env, scratch, safe_directory(state / 'dxmt-cache'), options,
+            helpers = spawn_graphics(stack, env, scratch, safe_directory(state / 'dxmt-cache'), options, launch_id=launch_id,
                                      input_file=request / 'input.exe' if input_file else None, downloads=downloads)
             bindings['/run/obelisk'] = scratch
             variables.update(VTEST_SOCKET_NAME='/tmp/.virgl_test', NPT_DEBUG='force_vtest')

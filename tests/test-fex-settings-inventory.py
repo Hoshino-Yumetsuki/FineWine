@@ -21,7 +21,8 @@ SCRIPTS = ('runner.py', 'run-fex', 'wine-session.sh', 'shared-wine.py', 'graphic
            'display-identity.py', 'native-alert-series.py', 'native-file-series.py', 'msi.py', 'build-host.sh',
            'build.py', 'stage-files.sh', 'stage-progress.sh', 'obelisk-control.h', 'wine12-display.py', 'obelisk-file.h', 'build-dxmt-native.py', 'shader-recipes.py')
 EXTRA_SOURCES = ('runtime-extras/mac-host/FineWineControls.h', 'runtime-extras/mac-host/FineWineFiles.h', 'patches/fex-darwin/host/0026-native-files.patch',
-                 'patches/dxmt/0022-winemetal-per-prefix-mtl-binary-archive.patch')
+                 'patches/dxmt/0022-winemetal-per-prefix-mtl-binary-archive.patch',
+                 'patches/fex-darwin/host/0033-live-metalfx.patch')
 HELPERS = {Path(path).name for path in (*SCRIPTS, *EXTRA_SOURCES)}
 STATES = {'supported', 'builtin', 'unrelated', 'missing'}
 # Scope -> (source, type). Include backing metadata and nested records, not only controls.
@@ -492,6 +493,20 @@ class Inventory(unittest.TestCase):
             'OpenedFile': ['.fex(msi: hello.has("fex.msi.v1"))', 'input.kind != .msi || msi', 'input.canStageOnFEX'],
             'PrefixService+Runner': ['runnerHello?.has("fex.msi.v1")', 'ext == "msi" ? nil', 'environment.isEmpty'],
             'msi.py': ["[MSIEXEC, '/i', PACKAGE]", "('/qn', '/quiet')", 'check_tables(storage)'],
+        })
+
+    def test_live_upscale_is_a_separate_acknowledged_display_action(self):
+        if not self.integrated:
+            return
+        self.assertEqual(self.inventory['action']['liveUpscale'][0], 'supported')
+        self.witnesses({
+            'LiveUpscaling': ['display.contains(.metalFX)', 'display.contains(.liveMetalFX)', 'running.count == 1', '.applied'],
+            'MenuBarView': ['FEXUpscalingButton(prefix: prefix, inMenu: true)', 'FEXUpscalingButton(prefix: prefix, inMenu: false)'],
+            'FEXUpscalingMenu': ['LiveUpscaling.fexSession', 'stillRunning == shown.session', 'current(shown.session)'],
+            'build.py': ['FineWine.LiveMetalFX.WSD.v1', 'live_metalfx_digest'],
+            'runner.py': ["'fex.live-metalfx.v1'", "backend(state, request, lock, launch['launch'])"],
+            'run-fex': ["display_env['FINEWINE_FEX_LAUNCH_ID'] = launch_id"],
+            '0033-live-metalfx.patch': ['notify_register_dispatch', 'notify_set_state(g_fx_applied', 'fw_stop_live_metal_fx'],
         })
 
     def test_guest_game_files_are_not_metadata_or_whole_prefix_snapshots(self):
