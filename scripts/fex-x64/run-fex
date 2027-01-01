@@ -265,14 +265,14 @@ def diagnostics():
             sys.stderr.buffer.flush()
 
 
-def spawn_graphics(stack, env, scratch, cache, options):
+def spawn_graphics(stack, env, scratch, cache, options, *, input_file=None):
     graphics = ROOT / 'graphics'
     wsd = display_executable(ROOT)
     if options.get('programName') or options.get('programIdentity'):
         # cache.parent is the runner-owned state, not HOME or the guest's
         # writable socket directory. The signed template stays immutable.
         identity = runpy.run_path(str(ROOT / 'display-identity.py'))
-        wsd = identity['named_display'](stack, wsd, cache.parent, options)
+        wsd = identity['named_display'](stack, wsd, cache.parent, options, input_file=input_file)
     log = stack.enter_context(diagnostics()) if options['probe'] else sys.stderr
     command = [wsd, '--dir', scratch, '--render-percent', str(options['renderPercent'])]
     if not options['retinaMode']:
@@ -360,6 +360,8 @@ def shared_downloads(options, home):
 def apply_guest_settings(options, variables):
     # FineWineCore has already merged the program, prefix and game policies.
     # Never let a guest setting replace the supervisor's Wine or filesystem controls.
+    if options.get('unreal', {}).get('videos') is True:
+        variables['FINEWINE_UNREAL_ENGINE_VIDEOS'] = '1'
     period = options.get('input', {}).get('audioPeriod100ns')
     if period is not None:
         if type(period) is not int or not 100000 < period <= 1000000:
@@ -418,7 +420,8 @@ def session(state, request, scratch, lock):
     with ExitStack() as stack:
         helpers = []
         if options['graphics']:
-            helpers = spawn_graphics(stack, env, scratch, safe_directory(state / 'dxmt-cache'), options)
+            helpers = spawn_graphics(stack, env, scratch, safe_directory(state / 'dxmt-cache'), options,
+                                     input_file=request / 'input.exe' if input_file else None)
             bindings['/run/obelisk'] = scratch
             variables.update(VTEST_SOCKET_NAME='/tmp/.virgl_test', NPT_DEBUG='force_vtest')
         downloads = shared_downloads(options, home)
@@ -429,6 +432,10 @@ def session(state, request, scratch, lock):
         env = dict(env, FEXDARWIN_LKD='1', FEXDARWIN_ROOT=str(ROOT / 'sysroot'), FEXDARWIN_ROOT_RO='1',
                    FEXDARWIN_BIND=binds, LKD_HOST_TMP=str(tmp), LKD_HOST_SHM=str(shm),
                    FEXDARWIN_SUPERVISOR_PID=str(os.getpid()))
+        if type(options.get('ntSync', True)) is not bool:
+            fail('invalid synchronization mode')
+        if options.get('ntSync') is False:
+            env['LKD_NTSYNC'] = '0'  # native supervisor only, never the guest or WSD
         for name, value in variables.items():
             fex.extend(['--env', f'{name}={value}'])
         fex.extend(['/bin/sh', '/opt/finewine/wine-session.sh'])

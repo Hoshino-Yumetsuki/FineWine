@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: LGPL-2.1-or-later
+import Darwin
+import XCTest
+@testable import FineWineCore
+
+final class DarwinFEXUnrealTests: XCTestCase {
+    private let fm = FileManager.default
+    private var temp: URL!
+    private var state: URL { temp.appendingPathComponent("state") }
+    private var drive: URL { state.appendingPathComponent("home/prefix/drive_c") }
+    private var user: URL { drive.appendingPathComponent("users/user") }
+    private let program = #"C:\Games\Demo\Binaries\Win64\Demo-Win64-Shipping.exe"#
+    private var exe: URL { drive.appendingPathComponent("Games/Demo/Binaries/Win64/Demo-Win64-Shipping.exe") }
+    private var descriptor: Int32 = -1
+
+    override func setUpWithError() throws {
+        temp = fm.temporaryDirectory.appendingPathComponent("finewine-ue-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: temp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        try write(state.appendingPathComponent("runner.owner"), Data(temp.appendingPathComponent("metadata").path.utf8))
+        descriptor = open(state.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(descriptor, 3)
+        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
+    }
+
+    override func tearDownWithError() throws {
+        if descriptor >= 0 { close(descriptor) }
+        if let temp { try fm.removeItem(at: temp) }
+    }
+
+    private func write(_ url: URL, _ data: Data = Data("MZ".utf8)) throws {
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                               attributes: [.posixPermissions: 0o700])
+        try data.write(to: url)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    private func install() throws {
+        try write(exe)
+        try fm.createDirectory(at: user, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+
+    private func ini(_ project: String = "Demo", _ folder: String = "Windows") -> URL {
+        user.appendingPathComponent("AppData/Local/\(project)/Saved/Config/\(folder)/Engine.ini")
+    }
+
+    private func request(_ settings: PrefixSettings, path: String, id: String? = nil) throws -> Data {
+        let unreal = try JSONSerialization.jsonObject(with: JSONEncoder().encode(DarwinFEXUnreal(settings: settings)))
+        var input: [String: Any] = ["unreal": unreal, "windowsPath": path]
+        input["steamAppID"] = id
+        return try JSONSerialization.data(withJSONObject: input)
+    }
+
+    @discardableResult
+    private func apply(_ settings: PrefixSettings = PrefixSettings(), path: String? = nil,
+                       id: String? = nil, cores: Int = 6) throws -> Int {
+        try DarwinFEXUnreal.apply(input: request(settings, path: path ?? program, id: id), stateFD: descriptor,
+                                  performanceCores: cores)
+    }
+
+    func testVideoIsAnIndependentPrefixOptInWithoutRawEnvironmentOrProjectNames() throws {
+        var settings = PrefixSettings()
+        settings.environment = [EnvironmentVariable(name: "FINEWINE_UNREAL_ENGINE_VIDEOS", value: "1"),
+                                EnvironmentVariable(name: "OTHER", value: "secret")]
+        XCTAssertFalse(DarwinFEXUnreal(settings: settings).videos)
+        settings.unrealEngineVideos = true
+        settings.gameFixChanges.off = [.unrealEngine]
+        settings.skipUnrealShaderSetup = true
+        let plan = DarwinFEXUnreal(settings: settings)
+        let wire = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(plan)) as? [String: Any])
+        XCTAssertEqual(Set(wire.keys), ["videos", "ini"])
+        XCTAssertEqual(wire["videos"] as? Bool, true)
+        XCTAssertEqual(wire["ini"] as? [String: Bool], ["gameFixes": false, "tuneShaderCompilation": true,
+                                                         "skipUnrealShaderSetup": true])
+        try install()
+        try write(drive.appendingPathComponent("Games/Ordinary.exe"))
+        XCTAssertEqual(try apply(settings, path: #"C:\Games\Ordinary.exe"#), 0)
+        XCTAssertFalse(fm.fileExists(atPath: user.appendingPathComponent("AppData").path))
+    }
+
+    func testFirstRunBothPlatformsAreIdempotentAndShaderPolicyDoesNotRequireGameFixes() throws {
+        var settings = PrefixSettings()
+        settings.gameFixes = false
+        settings.skipUnrealShaderSetup = true
+        XCTAssertEqual(try apply(settings), 0)
+        XCTAssertFalse(fm.fileExists(atPath: drive.path))
+        try install()
+        XCTAssertEqual(try apply(settings, cores: 0), 2)
+        XCTAssertEqual(try apply(settings, cores: 0), 0)
+        for url in [ini(), ini("Demo", "WindowsNoEditor")] {
+            XCTAssertEqual(try String(contentsOf: url, encoding: .utf8),
+                           "[SystemSettings]\nr.ShaderPipelineCache.Enabled=0\nr.pso.PrecompileThreadPoolSize=1\n")
+        }
+        XCTAssertEqual(try apply(settings), 2)
+        XCTAssertEqual(try apply(settings), 0)
+        let custom = "[SystemSettings]\nr.ShaderPipelineCache.Enabled=1\nr.pso.PrecompileThreadPoolSize=9\n"
+        try write(ini(), Data(custom.utf8))
+        settings.tuneShaderCompilation = false
+        settings.skipUnrealShaderSetup = false
+        XCTAssertEqual(try apply(settings), 1)
+        XCTAssertEqual(try String(contentsOf: ini(), encoding: .utf8), custom)
+        XCTAssertEqual(try String(contentsOf: ini("Demo", "WindowsNoEditor"), encoding: .utf8), "[SystemSettings]\n")
+        try fm.removeItem(at: user.appendingPathComponent("AppData"))
+        XCTAssertEqual(try apply(settings), 0)
+        XCTAssertFalse(fm.fileExists(atPath: user.appendingPathComponent("AppData").path))
+    }
+
+    func testLauncherEditsOnlyExistingPlatformAndKeepsEncodingLineEndingsAndOtherSections() throws {
+        try install()
+        try write(drive.appendingPathComponent("Games/Demo.exe"))
+        let file = ini("Demo", "WindowsNoEditor")
+        let source = ";玩家\r\n[SystemSettings]\r\nr.Other=1\r\n[Elsewhere]\r\nr.pso.PrecompileThreadPoolSize=30\r\n"
+        let changed = source.replacingOccurrences(of: "[Elsewhere]", with: "r.pso.PrecompileThreadPoolSize=6\r\n[Elsewhere]")
+        for encoding in [TextFileContents.Encoding.utf8, .utf8BOM, .utf16LE, .utf16BE] {
+            try write(file, TextFileContents(text: source, encoding: encoding).encoded())
+            XCTAssertEqual(try apply(path: #"c:\Games\Demo.exe"#), 1)
+            XCTAssertEqual(try Data(contentsOf: file), TextFileContents(text: changed, encoding: encoding).encoded())
+            XCTAssertEqual(try apply(path: #"C:\Games\Demo.exe"#), 0)
+        }
+        try write(file, try XCTUnwrap(source.data(using: .utf16LittleEndian)))
+        XCTAssertEqual(try apply(path: #"C:\Games\Demo.exe"#), 1)
+        XCTAssertEqual(try Data(contentsOf: file), changed.data(using: .utf16LittleEndian))
+        XCTAssertFalse(fm.fileExists(atPath: ini().path))
+    }
+
+    func testKnownFixByIDWithIndependentOptOutAndBoundedLocalDetection() throws {
+        try install()
+        let known = ini("MGSDelta")
+        var settings = PrefixSettings()
+        settings.tuneShaderCompilation = false
+        XCTAssertEqual(try apply(settings, id: "2417610"), 2)
+        XCTAssertEqual(try String(contentsOf: known, encoding: .utf8), "[SystemSettings]\nr.pso.evictiontime=0\n")
+        XCTAssertFalse(fm.fileExists(atPath: ini().path))
+        settings.gameFixChanges.off = [.unrealEngine]
+        try write(drive.appendingPathComponent("Games/Demo/steam_appid.txt"), Data("2417610\n".utf8))
+        XCTAssertEqual(try apply(settings), 2)
+        XCTAssertEqual(try String(contentsOf: known, encoding: .utf8), "[SystemSettings]\n")
+        settings.gameFixChanges.off = []
+        XCTAssertEqual(try apply(settings, id: "1"), 0, "an explicit prefix ID wins over a sidecar")
+        XCTAssertEqual(try apply(settings), 2)
+        try write(known, Data("[SystemSettings]\nr.pso.evictiontime=12\n".utf8))
+        settings.gameFixes = false
+        XCTAssertEqual(try apply(settings), 1)
+        XCTAssertTrue(try String(contentsOf: known, encoding: .utf8).contains("evictiontime=12"))
+        let app = drive.appendingPathComponent("Steam/steamapps")
+        try write(app.appendingPathComponent("common/Delta/start.exe"))
+        try write(app.appendingPathComponent("appmanifest_2417610.acf"), Data(#""installdir" "DELTA""#.utf8))
+        settings.gameFixes = true
+        XCTAssertEqual(try apply(settings, path: #"C:\Steam\steamapps\common\Delta\start.exe"#), 2)
+    }
+
+    func testRejectsEscapingPathsAndDerivedProjectsWithoutTouchingOtherProfiles() throws {
+        try install()
+        for path in [#"Z:\Games\Demo.exe"#, #"C:Demo.exe"#, #"C:\..\Demo.exe"#, #"C:\.\Demo.exe"#,
+                     #"C:\Games\\Demo.exe"#, #"C:\Games/../../Demo.exe"#, #"C:\Games\Demo.exe:alt.exe"#,
+                     #"\\server\share\Demo.exe"#, #"C:\Games\Demo.exe "#, "C:\\Games\\bad\0.exe", "C:\\not.exe\\"] {
+            XCTAssertThrowsError(try apply(path: path, id: "2417610"), path)
+        }
+        try write(exe.deletingLastPathComponent().appendingPathComponent("..-Win64-Shipping.exe"))
+        XCTAssertThrowsError(try apply(path: #"C:\Games\Demo\Binaries\Win64\..-Win64-Shipping.exe"#))
+        let outside = temp.appendingPathComponent("other-prefix/drive_c/users/user/AppData/Local/Demo/Saved/Config/Windows/Engine.ini")
+        let other = drive.appendingPathComponent("users/other/AppData/Local/Demo/Saved/Config/Windows/Engine.ini")
+        let sentinel = Data("private\n".utf8)
+        for file in [outside, other] { try write(file, sentinel) }
+        XCTAssertEqual(try apply(), 2)
+        for file in [outside, other] { XCTAssertEqual(try Data(contentsOf: file), sentinel) }
+    }
+
+    func testRedirectedSourceOrDestinationComponentsAreRefusedAtEveryDepth() throws {
+        try install()
+        try write(ini(), Data("[SystemSettings]\n".utf8))
+        let moved = temp.appendingPathComponent("redirected")
+        let components = ["home", "home/prefix", "home/prefix/drive_c", "home/prefix/drive_c/Games",
+                          "home/prefix/drive_c/Games/Demo/Binaries/Win64", "home/prefix/drive_c/users/user",
+                          "home/prefix/drive_c/users/user/AppData/Local", "home/prefix/drive_c/users/user/AppData/Local/Demo"]
+        for file in components.map({ state.appendingPathComponent($0) }) + [exe, ini().deletingLastPathComponent(), ini()] {
+            try fm.moveItem(at: file, to: moved)
+            try fm.createSymbolicLink(at: file, withDestinationURL: moved)
+            XCTAssertThrowsError(try apply(), file.lastPathComponent)
+            try fm.removeItem(at: file)
+            try fm.moveItem(at: moved, to: file)
+        }
+        let marker = exe.deletingLastPathComponent().appendingPathComponent("steam_appid.txt")
+        try fm.createSymbolicLink(at: marker, withDestinationURL: moved)
+        XCTAssertThrowsError(try apply())
+        XCTAssertEqual(try String(contentsOf: ini(), encoding: .utf8), "[SystemSettings]\n")
+    }
+
+    func testInvalidSiblingAndLinkedFilesFailBeforeEitherPlatformIsReplaced() throws {
+        try install()
+        let first = ini(), second = ini("Demo", "WindowsNoEditor")
+        let original = Data("[SystemSettings]\nr.Other=1\n".utf8)
+        try write(first, original)
+        try write(second, Data([0, 0, 0]))
+        XCTAssertThrowsError(try apply())
+        try fm.removeItem(at: second)
+        try fm.linkItem(at: first, to: second)
+        XCTAssertThrowsError(try apply())
+        try fm.removeItem(at: second)
+        try write(second)
+        let file = try FileHandle(forWritingTo: second)
+        try file.truncate(atOffset: UInt64(TextFileContents.sizeLimit + 1))
+        try file.close()
+        XCTAssertThrowsError(try apply())
+        try fm.removeItem(at: second)
+        XCTAssertEqual(mkfifo(second.path, 0o600), 0)
+        XCTAssertThrowsError(try apply())
+        try fm.removeItem(at: second)
+        try fm.createSymbolicLink(at: second, withDestinationURL: temp.appendingPathComponent("missing"))
+        XCTAssertThrowsError(try apply())
+        XCTAssertEqual(try Data(contentsOf: first), original)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: first.deletingLastPathComponent().path), ["Engine.ini"])
+    }
+
+    func testNoFallbackToWorkingDirectoryOrUnclaimedState() throws {
+        try install()
+        let input = try request(PrefixSettings(), path: program)
+        for fd in [Int32(-1), AT_FDCWD, 0, 1, 2] {
+            XCTAssertThrowsError(try DarwinFEXUnreal.apply(input: input, stateFD: fd))
+        }
+        XCTAssertThrowsError(try DarwinFEXUnreal.apply(input: Data("{}".utf8), stateFD: descriptor))
+        try fm.removeItem(at: state.appendingPathComponent("runner.owner"))
+        XCTAssertThrowsError(try apply())
+        XCTAssertFalse(fm.fileExists(atPath: user.appendingPathComponent("AppData").path))
+    }
+
+    func testASeparateWriterCannotUseTheRunnersClaimAndCommandsDoNotEdit() throws {
+        try install()
+        let data = try request(PrefixSettings(), path: program)
+        var input = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        input["isCommand"] = true
+        XCTAssertEqual(try DarwinFEXUnreal.apply(input: JSONSerialization.data(withJSONObject: input), stateFD: descriptor), 0)
+        let other = open(state.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(other, 3)
+        defer { close(other) }
+        XCTAssertThrowsError(try DarwinFEXUnreal.apply(input: data, stateFD: other))
+        XCTAssertFalse(fm.fileExists(atPath: user.appendingPathComponent("AppData").path))
+        XCTAssertEqual(try apply(), 2)
+        XCTAssertNotEqual(flock(other, LOCK_EX | LOCK_NB), 0, "the helper must not release the runner's lock")
+    }
+}

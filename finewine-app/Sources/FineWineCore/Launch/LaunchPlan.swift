@@ -685,9 +685,7 @@ public struct LaunchPlanner {
     /// The Unreal Engine settings the game gets by itself (`GameFixes.unrealEngine`), if the
     /// prefix allows game fixes. Unlike the switches, these need nothing from the runtime.
     public func unrealEngineSettings(for program: Program) -> UnrealEngineSettings? {
-        let settings = prefix.metadata.settings
-        guard settings.gameFixes, !settings.gameFixChanges.off.contains(.unrealEngine),
-              let id = realSteamAppID(for: program) else { return nil }
+        guard UnrealPolicy(prefix.metadata.settings).gameFixes, let id = realSteamAppID(for: program) else { return nil }
         return GameFixes.fixes(forSteamAppID: id).unrealEngine
     }
 
@@ -696,18 +694,38 @@ public struct LaunchPlanner {
     public func unrealEngineEdits(for program: Program, performanceCores: Int = HostMachine.performanceCores)
         -> (project: String, set: [(name: String, value: String)], remove: [(name: String, value: String)])? {
         guard let exe = WindowsPath.macURL(for: program.windowsPath, inPrefix: prefix.directory) else { return nil }
-        let fix = unrealEngineSettings(for: program)
-        // With the fix off, what an earlier start wrote for it comes out again.
-        let unused = fix == nil ? realSteamAppID(for: program).flatMap { GameFixes.fixes(forSteamAppID: $0).unrealEngine } : nil
-        guard let project = fix?.project ?? unused?.project ?? UnrealEngineProject.name(forProgramAt: exe) else { return nil }
-        let settings = prefix.metadata.settings
-        var set = fix?.systemSettings ?? []
-        var remove = unused?.systemSettings ?? []
-        let skip = (name: Self.unrealSetupVariable, value: "0")
-        if settings.skipUnrealShaderSetup { set.append(skip) } else { remove.append(skip) }
-        let threads = (name: Self.unrealCompileThreadsVariable, value: String(max(1, performanceCores)))
-        if settings.tuneShaderCompilation { set.append(threads) } else { remove.append(threads) }
-        return (project, set, remove)
+        return UnrealPolicy(prefix.metadata.settings).edits(steamAppID: realSteamAppID(for: program),
+                                                            performanceCores: performanceCores) {
+            UnrealEngineProject.name(forProgramAt: exe)
+        }
+    }
+
+    /// Wine and FEX have different filesystem boundaries but share the same Engine.ini policy.
+    struct UnrealPolicy: Codable, Equatable, Sendable {
+        let gameFixes: Bool
+        let tuneShaderCompilation: Bool
+        let skipUnrealShaderSetup: Bool
+
+        init(_ settings: PrefixSettings) {
+            gameFixes = settings.gameFixes && !settings.gameFixChanges.off.contains(.unrealEngine)
+            tuneShaderCompilation = settings.tuneShaderCompilation
+            skipUnrealShaderSetup = settings.skipUnrealShaderSetup
+        }
+
+        typealias Edits = (project: String, set: [(name: String, value: String)], remove: [(name: String, value: String)])
+
+        func edits(steamAppID: String?, performanceCores: Int, detectProject: () throws -> String?) rethrows -> Edits? {
+            let known = steamAppID.flatMap { GameFixes.fixes(forSteamAppID: $0).unrealEngine }
+            guard let project = try known?.project ?? detectProject() else { return nil }
+            // With the fix off, take out only the values FineWine would have written.
+            var set = gameFixes ? known?.systemSettings ?? [] : []
+            var remove = gameFixes ? [] : known?.systemSettings ?? []
+            let skip = (name: LaunchPlanner.unrealSetupVariable, value: "0")
+            if skipUnrealShaderSetup { set.append(skip) } else { remove.append(skip) }
+            let threads = (name: LaunchPlanner.unrealCompileThreadsVariable, value: String(max(1, performanceCores)))
+            if tuneShaderCompilation { set.append(threads) } else { remove.append(threads) }
+            return (project, set, remove)
+        }
     }
 
     /// Unreal Engine's switch for its up-front pipeline compilation ("Setup in progress").

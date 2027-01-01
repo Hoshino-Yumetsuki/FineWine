@@ -542,11 +542,13 @@ def run(command, args, prefix, state, metadata):
             if config.get('keepDownloads') is not False:
                 raise Failure('refused', 'Downloads is private in this prefix')
             config['shareDownloads'] = True
+        if context is not None and not context['isCommand'] and config['graphics']:
+            config['gameCandidate'] = True
         if config['graphics'] and command == 'launch' and args.path:
             label = saved_display_name(metadata, args.path)
             if label:
                 config['programName'] = label
-        return launch(command, args, prefix, state, waiters, config, previous)
+        return launch(command, args, prefix, state, waiters, config, previous, context)
     finally:
         # Do not acknowledge a stop until the state lock is released.
         for conn in waiters:
@@ -594,7 +596,21 @@ def stage_windows_environment(request, variables):
     (request / 'windows.env').write_bytes(records)
 
 
-def launch(command, args, prefix, state, waiters, config, previous):
+def apply_unreal(lock, path, context, policy):
+    if path.casefold().startswith('c:\\windows\\'):
+        return
+    request = dict(windowsPath=path, unreal=policy, steamAppID=context.get('steamAppID'))
+    try:
+        result = subprocess.run([ROOT / 'bin/FineWineRunnerPlan', '--apply-unreal', str(lock)],
+                                cwd=ROOT, input=json.dumps(request, ensure_ascii=False).encode(),
+                                env={}, pass_fds=(lock,), capture_output=True, timeout=10)
+    except subprocess.TimeoutExpired as exc:
+        raise Failure('runner', 'Unreal Engine settings timed out') from exc
+    if result.returncode:
+        raise Failure('refused', 'could not safely apply Unreal Engine settings')
+
+
+def launch(command, args, prefix, state, waiters, config, previous, context):
     name, argv, cwd = program(command, args)
     defaults = config.pop('prependArguments', [])
     if not isinstance(defaults, list) or any(not isinstance(a, str) or '\0' in a for a in defaults):
@@ -618,6 +634,8 @@ def launch(command, args, prefix, state, waiters, config, previous):
         # against under the UUID lock so an intervening run cannot lose removals.
         if previous_registry(state) != previous:
             raise Failure('refused', 'registry settings changed during launch; retry')
+        if command == 'launch' and args.path and config.get('gameCandidate') and 'unreal' in config:
+            apply_unreal(lock, argv[0], context, config['unreal'])
         with tempfile.TemporaryDirectory(dir=state, prefix='request-') as directory:
             request = Path(directory)
             stage_windows_environment(request, config.pop('windowsEnvironment', {}))
@@ -649,6 +667,7 @@ def launch(command, args, prefix, state, waiters, config, previous):
 # fixed here, never read from a manifest supplied by a prefix or application.
 WINE_LIB = 'opt/wine-devel/lib/wine/'
 NATIVE_UI = {
+    'fex.native-alerts.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-windows/wineobelisk.drv', 'x86_64-windows/user32.dll'),
     'fex.native-font.v1': ('x86_64-unix/win32u.so', 'x86_64-windows/user32.dll'),
     'fex.native-menus.v1': ('x86_64-unix/wineobelisk.so', 'x86_64-unix/win32u.so',
                             'x86_64-windows/user32.dll', 'x86_64-windows/comctl32_v6.dll'),
@@ -662,8 +681,14 @@ NATIVE_UI = {
 RENDERER = 'graphics/dxmt-native.framework/Versions/A/dxmt-native'
 SETTINGS_COMMON = ('runner.py', 'run-fex', 'probes/wine-session.sh')
 SETTINGS_CONSUMERS = {
-    'fex.registry.v1': (WINE_LIB + 'x86_64-windows/regedit.exe', WINE_LIB + 'x86_64-windows/explorer.exe'),
-    'fex.launch-policy.v1': ('probes/fex-x64-launch.exe',),
+    'fex.registry.v1': (WINE_LIB + 'x86_64-windows/regedit.exe', WINE_LIB + 'x86_64-windows/explorer.exe',
+                        WINE_LIB + 'x86_64-windows/ntdll.dll'),
+    'fex.sync-mode.v1': ('bin/fexdarwin-run', WINE_LIB + 'x86_64-unix/ntdll.so', 'opt/wine-devel/bin/wineserver'),
+    'fex.game-mode.v1': ('display-identity.py',),
+    'fex.unreal-settings.v1': (),  # FineWineRunnerPlan owns the complete ini policy.
+    'fex.unreal-videos.v1': (WINE_LIB + 'x86_64-windows/winegstreamer.dll', WINE_LIB + 'x86_64-unix/winegstreamer.so'),
+    'fex.launch-policy.v1': ('probes/fex-x64-launch.exe', WINE_LIB + 'x86_64-windows/ntdll.dll',
+                             WINE_LIB + 'x86_64-unix/ntdll.so'),
     'fex.folders.v1': ('bin/fexdarwin-run',),
     'fex.input.v1': (),  # The WSD and plan already identify this contract.
     'fex.audio-period.v1': (WINE_LIB + 'x86_64-unix/wineobeliskaudio.so',),

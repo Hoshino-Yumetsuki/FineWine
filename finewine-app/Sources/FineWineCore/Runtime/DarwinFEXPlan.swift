@@ -15,6 +15,7 @@ extension RunnerHello {
         case nativeMenus = "fex.native-menus.v1"
         case nativeProgress = "fex.native-progress.v1"
         case nativeFont = "fex.native-font.v1"
+        case nativeAlerts = "fex.native-alerts.v1"
     }
 
     /// Per-prefix controls require a matching settings adapter and its backend.
@@ -26,6 +27,10 @@ extension RunnerHello {
         case input = "fex.input.v1"
         case audioPeriod = "fex.audio-period.v1"
         case pipelineArchive = "fex.pipeline-archive.v1"
+        case syncMode = "fex.sync-mode.v1"
+        case gameMode = "fex.game-mode.v1"
+        case unrealSettings = "fex.unreal-settings.v1"
+        case unrealVideos = "fex.unreal-videos.v1"
     }
 
     public var fexSettingsFeatures: Set<FEXSettingsFeature>? {
@@ -61,6 +66,9 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
     public let input: DarwinFEXInput
     public let dxmt: DarwinFEXGraphics
     public let keepDownloads: Bool
+    public let ntSync: Bool
+    public let gameMode: Bool
+    public let unreal: DarwinFEXUnreal
     public let initialColors: Data?
     public let debugChannels: String
     public let fex: [String]
@@ -90,6 +98,11 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
         input = DarwinFEXInput(settings: settings)
         dxmt = try DarwinFEXGraphics(settings: settings)
         keepDownloads = settings.keepFEXDownloadsInPrefix
+        // Preserve the existing fast/standard preference. LKD implements the
+        // NTSync device, not the Mach MSync used by the native Wine runtime.
+        ntSync = settings.syncMode != .standard
+        gameMode = settings.gameMode
+        unreal = DarwinFEXUnreal(settings: settings)
         if let initialAppearance {
             initialColors = RegistryFile.data(MacStyle.colorEdits(for: initialAppearance) +
                                                [MacStyle.themeEdit(for: initialAppearance)])

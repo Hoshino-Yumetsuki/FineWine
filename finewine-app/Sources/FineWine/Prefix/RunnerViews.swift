@@ -43,6 +43,10 @@ enum RunnerSettings: Equatable, Sendable {
     var showsInput: Bool { showsWineSettings || settingsFeatures.contains(.input) }
     var showsAudioPeriod: Bool { showsWineSettings || settingsFeatures.contains(.audioPeriod) }
     var showsPipelineArchive: Bool { showsWineSettings || settingsFeatures.contains(.pipelineArchive) }
+    var showsSyncMode: Bool { showsWineSettings || settingsFeatures.contains(.syncMode) }
+    var showsGameMode: Bool { showsWineSettings || settingsFeatures.contains(.gameMode) }
+    var showsUnrealSettings: Bool { showsWineSettings || settingsFeatures.contains(.unrealSettings) }
+    var showsUnrealVideos: Bool { showsWineSettings || settingsFeatures.contains(.unrealVideos) }
     var showsDisplay: Bool { showsWineSettings || displayFeatures != nil }
     var showsFullScreenModes: Bool { showsWineSettings || displayFeatures?.contains(.fullScreenModes) == true }
     var showsLanguage: Bool { showsWineSettings || displayFeatures?.contains(.locale) == true }
@@ -54,6 +58,11 @@ enum RunnerSettings: Equatable, Sendable {
     /// Either presentation feature in runner.py verifies the WSD and plan that carry icon style.
     /// The older display and fullscreen contracts alone do not verify that plan.
     var showsMacIcons: Bool { showsMetalFX || showsShaderOverlay }
+
+    /// The stored fast choice is shared, but FEX waits use the Linux NTSync ABI, not Mach semaphores.
+    func syncModeName(_ mode: SyncMode) -> String {
+        usesFEX && mode == .msync ? "NTSync" : mode.displayName
+    }
 
     // App keys run the runner's probes. Only an EXE path or run-file receives a launch policy.
     func showsProgramEnvironment(runnerKey: String?) -> Bool {

@@ -12,7 +12,8 @@ final class FEXConfigurationTests: XCTestCase {
     private let darwin = "fex.darwin.v1"
     private let display = "fex.display.v1"
     private let policies = ["fex.registry.v1", "fex.launch-policy.v1", "fex.folders.v1", "fex.input.v1",
-                            "fex.audio-period.v1", "fex.pipeline-archive.v1"]
+                            "fex.audio-period.v1", "fex.pipeline-archive.v1", "fex.sync-mode.v1", "fex.game-mode.v1",
+                            "fex.unreal-settings.v1", "fex.unreal-videos.v1"]
 
     func testNoSettingsInferredFromRunnerIDDisplayOrSimilarFeatureNames() {
         let all = [darwin, display] + policies
@@ -25,6 +26,9 @@ final class FEXConfigurationTests: XCTestCase {
         for old in [RunnerSettings.unconfirmedFEX, .fex, .fexDisplay([]), .fexDisplay([.shaderOverlay, .metalFX, .locale])] {
             XCTAssertFalse(old.showsRegistry || old.showsLaunchPolicy || old.showsFolders || old.showsInput)
             XCTAssertFalse(old.showsAudioPeriod || old.showsPipelineArchive)
+            XCTAssertFalse(old.showsSyncMode || old.showsGameMode || old.showsUnrealSettings || old.showsUnrealVideos)
+            XCTAssertFalse(ConfigCategory.performance.matches("NTSync", runner: old))
+            XCTAssertFalse(ConfigCategory.performance.matches(tr("config.sync_label"), runner: old))
             XCTAssertFalse(ConfigCategory.input.matches("", runner: old))
             XCTAssertFalse(ConfigCategory.folders.matches("", runner: old))
             XCTAssertFalse(ConfigCategory.advanced.matches(tr("config.env_card"), runner: old))
@@ -42,7 +46,11 @@ final class FEXConfigurationTests: XCTestCase {
             ("fex.folders.v1", .folders, ["config.folder_keep_title", "config.folder_keep_desc"]),
             ("fex.input.v1", .input, ["config.left_opt_alt", "config.right_opt_alt", "config.raw_mouse_title", "config.raw_mouse_desc"]),
             ("fex.audio-period.v1", .performance, ["config.audio_period_title"]),
-            ("fex.pipeline-archive.v1", .graphics, ["config.pipeline_archive_title", "shadercache.archive_limit", "shadercache.unlimited"])
+            ("fex.pipeline-archive.v1", .graphics, ["config.pipeline_archive_title", "shadercache.archive_limit", "shadercache.unlimited"]),
+            ("fex.sync-mode.v1", .performance, ["config.sync_label", "config.sync_detail", "sync.standard"]),
+            ("fex.game-mode.v1", .graphics, ["config.game_mode_title"]),
+            ("fex.unreal-settings.v1", .graphics, ["config.skip_unreal_setup_title", "config.skip_unreal_setup_desc"]),
+            ("fex.unreal-videos.v1", .graphics, ["config.unreal_engine_videos_title", "config.unreal_engine_videos_desc"])
         ]
         for displayEnabled in [false, true] {
             let base = displayEnabled ? [darwin, display] : [darwin]
@@ -51,6 +59,10 @@ final class FEXConfigurationTests: XCTestCase {
                 XCTAssertTrue(runner.usesFEX)
                 XCTAssertFalse(runner.showsWineSettings)
                 XCTAssertEqual(runner.showsDisplay, displayEnabled)
+                XCTAssertEqual(runner.showsSyncMode, feature == "fex.sync-mode.v1")
+                XCTAssertEqual(runner.showsGameMode, feature == "fex.game-mode.v1")
+                XCTAssertEqual(runner.showsUnrealSettings, feature == "fex.unreal-settings.v1")
+                XCTAssertEqual(runner.showsUnrealVideos, feature == "fex.unreal-videos.v1")
                 XCTAssertEqual(ConfigCategory.graphics.matches("DX12", runner: runner), displayEnabled)
                 XCTAssertEqual(ConfigCategory.graphics.matches(tr("config.retina_title"), runner: runner), displayEnabled)
                 for (required, category, keys) in entries {
@@ -60,6 +72,55 @@ final class FEXConfigurationTests: XCTestCase {
                 }
             }
         }
+    }
+
+    func testSyncPickerUsesBackendNamesWithoutChangingTheStoredChoice() throws {
+        let fex = mode([darwin, "fex.sync-mode.v1"])
+        let wine = RunnerSettings.standard
+        XCTAssertTrue(wine.showsSyncMode)
+        for stored in ["standard", "msync"] {
+            let data = Data(#"{"syncMode":"\#(stored)"}"#.utf8)
+            let settings = try JSONDecoder().decode(PrefixSettings.self, from: data)
+            let name = fex.syncModeName(settings.syncMode)
+            XCTAssertEqual(name, stored == "standard" ? tr("sync.standard") : "NTSync")
+            XCTAssertEqual(wine.syncModeName(settings.syncMode), settings.syncMode.displayName)
+            XCTAssertTrue(ConfigCategory.performance.matches(name, runner: fex))
+            XCTAssertEqual(settings.syncMode.rawValue, stored)
+        }
+        XCTAssertTrue(ConfigCategory.performance.matches("ntsync", runner: fex))
+        XCTAssertFalse(ConfigCategory.performance.matches("NTSync", runner: wine))
+        for hidden in ["MSync", "Mach", tr("sync.msync"), tr("config.msync_note")] {
+            XCTAssertFalse(ConfigCategory.performance.matches(hidden, runner: fex), hidden)
+        }
+    }
+
+    func testGameModeRequiresItsOwnClassificationContractAndNeverEnablesWarmStart() {
+        let presentation = [darwin, display, "fex.fullscreen.v1", "fex.shader-overlay.v1", "fex.metalfx.v1",
+                            "fex.launch-policy.v1", "fex.pipeline-archive.v1"]
+        let graphics = ConfigCategory.graphics
+        for extra in [[], ["fex.game-mode.v10"], ["fex.game-mode.v1"]] {
+            let runner = mode(presentation + extra)
+            XCTAssertEqual(graphics.matches(tr("config.game_mode_title"), runner: runner), extra == ["fex.game-mode.v1"])
+            for key in ["config.game_mode_desc", "config.start_wine_ahead_title", "config.start_wine_ahead_desc"] {
+                XCTAssertFalse(graphics.matches(tr(key), runner: runner), key)
+                XCTAssertTrue(graphics.matches(tr(key), runner: .standard), key)
+            }
+        }
+    }
+
+    func testUnrealSettingsAndVideoDoNotImplyDXMTOverlayOrEachOther() {
+        let settings = "fex.unreal-settings.v1", videos = "fex.unreal-videos.v1", overlay = "fex.shader-overlay.v1"
+        for features in [[], [settings], [videos], [settings, videos], [overlay], [settings, videos, overlay]] {
+            let runner = mode([darwin, display] + features)
+            XCTAssertEqual(runner.showsUnrealSettings, features.contains(settings))
+            XCTAssertEqual(runner.showsUnrealVideos, features.contains(videos))
+            XCTAssertEqual(runner.showsShaderOverlay, features.contains(overlay))
+            for key in ["shaderoverlay.card", "runner.fex.tune_compile_desc"] {
+                XCTAssertEqual(ConfigCategory.graphics.matches(tr(key), runner: runner), features.contains(overlay), key)
+            }
+        }
+        let wine = RunnerSettings.standard
+        XCTAssertTrue(wine.showsUnrealSettings && wine.showsUnrealVideos && wine.showsGameMode)
     }
 
     func testFullRunnerNeverAdvertisesARMOnlySettingsOrNativeTroubleshooting() {

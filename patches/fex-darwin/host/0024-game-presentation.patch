@@ -1,0 +1,52 @@
+wsd: remember a top-level Neptune presentation for a later launch
+
+The signed private WSD can request observation when the program has no
+static rendering import. The timestamp is from Metal, not a submitted or
+replayed frame. A receipt does not establish macOS Game Mode activation.
+No preferences, entitlement changes, guest paths or changes to the app.
+
+Test: python3 -IB tests/test-fex-x64-identity.py GameCategory
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -42,6 +42,23 @@
+ static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+ #define LOG(...) do { fprintf(stderr, "wsd: " __VA_ARGS__); fputc('\n', stderr); } while (0)
++
++/* A private receipt for display-identity.py, outside the sealed bundle.
++ * Never accept a path from Wine or change the running application's category. */
++static void fw_note_d3d_presentation(void) {
++  NSBundle *bundle = NSBundle.mainBundle;
++  if (![[bundle objectForInfoDictionaryKey:@"FineWineObserveD3D"] boolValue]) return;
++  NSURL *folder = bundle.bundleURL.URLByDeletingLastPathComponent;
++  if (![folder.lastPathComponent hasPrefix:@".display-"]) return;
++  int dir = open(folder.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
++  if (dir < 0) return;
++  struct stat st;
++  if (!fstat(dir, &st) && st.st_uid == geteuid() && !(st.st_mode & 0077)) {
++    int fd = openat(dir, ".presented-d3d", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
++    if (fd >= 0) close(fd);
++  }
++  close(dir);
++}
+
+ static id<MTLDevice> g_dev;
+ static id<MTLCommandQueue> g_queue;
+@@ -1717,6 +1734,13 @@
+       WsdWindow *root = sw.isOverlay ? sw.base : sw;
+       if (e2.presented_ns && (!redisplay || !root.shownNs)) [root frameShownAt:now_ns()];
+       if (e2.presented_ns && !redisplay) {
++        /* Only the live top-level Neptune region. GDI base frames, embedded
++         * child planes, retired generations and mailbox retries do not count. */
++        static BOOL checked_game;
++        if (!checked_game && sw.isOverlay && !sw.childId && root.overlay == sw && root.shown && !sw.layer.hidden) {
++          checked_game = YES;
++          fw_note_d3d_presentation();
++        }
+         if (sw.statLastNs && e2.presented_ns > sw.statLastNs) {
+           uint64_t d = e2.presented_ns - sw.statLastNs;
+           if (d > 50000000) { /* a hitch: wall-clock time, to match against profiles of the game */

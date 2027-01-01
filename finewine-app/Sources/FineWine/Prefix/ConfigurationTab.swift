@@ -90,6 +90,9 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
             if runner.showsLaunchPolicy {
                 visible += ["config.game_fixes_title", "gamefix.choose_label", "app.default", "profile.on", "profile.off"]
             }
+            if runner.showsGameMode { visible.append("config.game_mode_title") }
+            if runner.showsUnrealSettings { visible += ["config.skip_unreal_setup_title", "config.skip_unreal_setup_desc"] }
+            if runner.showsUnrealVideos { visible += ["config.unreal_engine_videos_title", "config.unreal_engine_videos_desc"] }
             if let status = runner.fexD3D12StatusKey {
                 visible += ["config.d3d12_label", status, "config.retina_title", "config.retina_desc",
                             "config.auto_dpi_title", "config.auto_dpi_desc_normal", "config.auto_dpi_desc_retina",
@@ -111,6 +114,7 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
                            "runner.fex.fast_x87_desc", "config.check_code_title", "config.check_code_desc",
                            "config.single_blocks_title", "config.single_blocks_desc"]
             if runner.showsAudioPeriod { visible.append("config.audio_period_title") }
+            if runner.showsSyncMode { visible += ["config.sync_label", "config.sync_detail"] }
             return visible
         case .advanced:
             var visible = ["command.title", "command.detail"]
@@ -141,6 +145,8 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
         guard let visibleKeys = visibleKeys(for: runner) else { return false }
         let needle = search.trimmingCharacters(in: .whitespaces)
         if needle.isEmpty || title.localizedCaseInsensitiveContains(needle) { return true }
+        if self == .performance && runner.usesFEX && runner.showsSyncMode,
+           SyncMode.allCases.contains(where: { runner.syncModeName($0).localizedCaseInsensitiveContains(needle) }) { return true }
         if runner.usesFEX && runner.showsLaunchPolicy {
             if self == .advanced && DarwinFEXLaunchPolicy.allowedNames.contains(where: { $0.localizedCaseInsensitiveContains(needle) }) { return true }
             if self == .graphics && FEXLaunchControls.fixes.contains(where: {
@@ -649,11 +655,13 @@ struct ConfigurationTab: View {
                              : l10n.tr("config.tune_compile_desc", "\(HostMachine.performanceCores)"))
                 }
             }
-            if runner.showsWineSettings {
+            if runner.showsUnrealSettings {
                 Toggle(isOn: $draft.skipUnrealShaderSetup) {
                     Text(l10n.tr("config.skip_unreal_setup_title"))
                     Text(l10n.tr("config.skip_unreal_setup_desc"))
                 }
+            }
+            if runner.showsUnrealVideos {
                 Toggle(isOn: $draft.unrealEngineVideos) {
                     Text(l10n.tr("config.unreal_engine_videos_title"))
                     Text(l10n.tr("config.unreal_engine_videos_desc"))
@@ -690,11 +698,15 @@ struct ConfigurationTab: View {
                     Text(l10n.tr("config.restore_gamma_desc"))
                 }
                 .disabled(lacks(.restoreGamma))
+            }
+            if runner.showsGameMode {
                 Toggle(isOn: $draft.gameMode) {
                     Text(l10n.tr("config.game_mode_title"))
-                    Text(l10n.tr("config.game_mode_desc"))
+                    if runner.showsWineSettings { Text(l10n.tr("config.game_mode_desc")) }
                 }
-                .disabled(lacks(.gameMode))
+                .disabled(runner.showsWineSettings && lacks(.gameMode))
+            }
+            if runner.showsWineSettings {
                 Toggle(isOn: $draft.startWineAhead) {
                     Text(l10n.tr("config.start_wine_ahead_title"))
                     Text(l10n.tr("config.start_wine_ahead_desc"))
@@ -829,15 +841,17 @@ struct ConfigurationTab: View {
             if runner.showsWineSettings { PerformanceReportingCard(prefix: prefix, settings: edited) }
 
             Card(title: l10n.tr("config.perf_card"), symbol: "speedometer", footnote: fex ? nil : syncNote) {
-                if runner.showsWineSettings {
+                if runner.showsSyncMode {
                     Row(label: l10n.tr("config.sync_label"), detail: l10n.tr("config.sync_detail")) {
                         Picker(l10n.tr("config.sync_label"), selection: $draft.syncMode) {
-                            ForEach(SyncMode.allCases, id: \.self) { Text($0.displayName).tag($0) }
+                            ForEach(SyncMode.allCases, id: \.self) { Text(runner.syncModeName($0)).tag($0) }
                         }
                         .labelsHidden().fixedSize()
                     }
-                    .disabled(lacks(.msync))
+                    .disabled(runner.showsWineSettings && lacks(.msync))
                     Divider()
+                }
+                if runner.showsWineSettings {
                     Toggle(isOn: $draft.hideHypervisor) {
                         Text(l10n.tr("config.hide_hypervisor_title"))
                         Text(l10n.tr("config.hide_hypervisor_desc"))

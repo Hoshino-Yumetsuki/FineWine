@@ -853,12 +853,13 @@ final class AppModel: ObservableObject {
                 sessions.compactMap { id, session in
                     guard let prefix = known.first(where: { $0.id == id }) else { return nil }
                     let running = service.value.runningProgramNames(in: prefix)
-                    let executables = service.value.runningExecutableNames(in: prefix)
+                    let fexNames = FEXDiscordIdentity.executableNames(in: prefix.metadata, running: running)
+                    let executables = fexNames ?? service.value.runningExecutableNames(in: prefix)
                     // a program takes a while to appear after it is started
                     if running.isEmpty {
                         guard Date().timeIntervalSince(session.since) < 60 else { return nil }
                         let plannedExe = prefix.metadata.programs.first { $0.name == session.name }?.windowsPath
-                        return (id, session.name, session.since, plannedExe.map { [$0] } ?? [], prefix.metadata.steamAppID)
+                        return (id, session.name, session.since, fexNames ?? plannedExe.map { [$0] } ?? [], prefix.metadata.steamAppID)
                     }
                     guard let game = DiscordPresence.game(started: session.name, running: running,
                                                           listed: prefix.metadata.programs.map(\.name)) else { return nil }

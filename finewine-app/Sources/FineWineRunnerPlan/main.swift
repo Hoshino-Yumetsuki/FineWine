@@ -6,6 +6,14 @@ import FineWineCore
 // bar. NSScreen.main would follow the focus to unrelated windows and monitors.
 do {
     let input = FileHandle.standardInput.readDataToEndOfFile()
+    if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--apply-unreal",
+       let state = Int32(CommandLine.arguments[2]) {
+        // The supervisor holds the prefix lock; no filesystem path from a
+        // profile or an environment variable is used as the state directory.
+        _ = try DarwinFEXUnreal.apply(input: input, stateFD: state)
+        exit(0)
+    }
+    guard CommandLine.arguments.count == 1 else { throw FineWineError("invalid runner plan mode") }
     let scale = NSScreen.screens.first?.backingScaleFactor ?? 1
     let appearance = MainActor.assumeIsolated {
         MacAppearance.resolve(NSAppearance.currentDrawing(), displayScale: scale)

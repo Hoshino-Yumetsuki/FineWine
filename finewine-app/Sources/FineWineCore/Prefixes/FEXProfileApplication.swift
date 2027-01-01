@@ -64,6 +64,10 @@ public struct FEXProfileApplication {
                 take(\.dllOverrides)
                 take(\.virtualDesktop)
             }
+            if features.contains(.syncMode) { take(\.syncMode) }
+            if features.contains(.gameMode) { take(\.gameMode) }
+            if features.contains(.unrealSettings) { take(\.skipUnrealShaderSetup) }
+            if features.contains(.unrealVideos) { take(\.unrealEngineVideos) }
             if features.contains(.input) {
                 take(\.rawMouse)
                 take(\.leftOptionIsAlt)
@@ -83,7 +87,8 @@ public struct FEXProfileApplication {
             let launch = features.contains(.launchPolicy)
             if launch {
                 take(\.gameFixes)
-                let switches = Set(DarwinFEXLaunchPolicy.switches)
+                var switches = Set(DarwinFEXLaunchPolicy.switches)
+                if features.contains(.unrealSettings) { switches.insert(.unrealEngine) }
                 if switches.contains(.processorLimit) { take(\.gameFixChanges.processorLimit) }
                 used.gameFixChanges.added = source.gameFixChanges.added.intersection(switches)
                 used.gameFixChanges.off = source.gameFixChanges.off.intersection(switches.union([.launchArguments, .dllOverrides]))
