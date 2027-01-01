@@ -1,0 +1,186 @@
+wsd: keep the desktop work area while a fullscreen Space hides the Dock
+
+A client joining during a native Space could maximize into the whole
+screen and then switch to fullscreen when it dropped its caption. Keep
+the desktop work area in points. Project it at the current guest scale
+and refresh it on actual changes, even when HELLO observes them first.
+
+Test: tests/winemac/run-fex-work-area.sh <prepared wsd>
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -640,6 +640,7 @@
+ - (void)close;
+ @end
+ static void set_display_mode(WsdClient *client, uint32_t width, uint32_t height);
++static BOOL update_display(WsdClient *joining, BOOL refit);
+ 
+ /* Obelisk's game overlay (its Shift+Tab panel over the game, not an overlay plane) is not an app the user left wsd
+  * for. Before it takes the keyboard, Obelisk names the app it covers in the state of a Darwin notification
+@@ -771,13 +772,59 @@
+ static CGFloat windowed_length(uint32_t pixels, double scale) {
+   return MAX(1, round(pixels / scale));
+ }
++
++/* AppKit hides the Dock and menu bar in a native Space. That changes
++ * visibleFrame, not the desktop where another client will maximize.
++ * Keep only the work rectangle in points, for the lifetime of g_space_window.
++ * A new NSScreen object need not mean a new physical display. */
++typedef struct {
++  CGDirectDisplayID display;
++  CGFloat backing;
++  NSRect screen, frame, work, spaceWork;
++} WsdSpaceDesktop;
++static WsdSpaceDesktop g_space_desktop;
+ 
++static CGDirectDisplayID screen_number(NSScreen *screen) {
++  return [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
++}
++
++static void remember_desktop(NSWindow *window) {
++  NSScreen *sc = primary_screen();
++  NSRect frame = display_frame(sc);
++  CGDirectDisplayID display = screen_number(sc);
++  if (NSScreen.screensHaveSeparateSpaces && screen_number(window.screen) != display) display = kCGNullDirectDisplay;
++  g_space_desktop = (WsdSpaceDesktop){.display = display, .backing = sc.backingScaleFactor, .screen = sc.frame,
++                                     .frame = frame, .work = NSIntersectionRect(frame, sc.visibleFrame)};
++}
++
++static NSRect desktop_work_area(NSScreen *sc, NSRect frame) {
++  NSRect live = NSIntersectionRect(frame, sc.visibleFrame);
++  WsdWindow *owner = g_space_window;
++  WsdSpaceDesktop *desktop = &g_space_desktop;
++  if (!owner || !desktop->display) return live;
++  if (screen_number(sc) != desktop->display || sc.backingScaleFactor != desktop->backing ||
++      !NSEqualRects(sc.frame, desktop->screen) || !NSEqualRects(frame, desktop->frame)) {
++    desktop->display = kCGNullDirectDisplay;
++    return live;
++  }
++  if (owner.spaceEntering || owner.spaceExiting || owner.window.onActiveSpace) {
++    desktop->spaceWork = live;
++  } else if (!NSEqualRects(live, desktop->spaceWork)) {
++    /* Switching back can take the owner off the active Space before
++     * visibleFrame changes. Once the desktop returns, track its Dock
++     * and menu bar changes even while the fullscreen window still exists. */
++    desktop->work = live;
++    desktop->spaceWork = NSZeroRect;
++  }
++  return desktop->work;
++}
++
+ /* What HELLO and EV_DISPLAY give a client: the screen with the menu bar in pixels, and its work area. */
+ static struct wsd_hello_reply display_info(void) {
+   NSScreen *sc = primary_screen();
+   WsdScale s = backing_scale_xy(nil), n = scale_at(nil, NO);
+   NSRect frame = display_frame(sc);
+-  NSRect vf = NSIntersectionRect(frame, sc.visibleFrame);
++  NSRect vf = desktop_work_area(sc, frame);
+   struct wsd_hello_reply r = {WSD_PROTOCOL_VERSION, getpid(), (uint32_t)lround(frame.size.width * s.x),
+                               (uint32_t)lround(frame.size.height * s.y), (uint32_t)sc.maximumFramesPerSecond,
+                               (uint32_t)lround(s.x * 1000), (int32_t)lround((vf.origin.x - frame.origin.x) * s.x),
+@@ -2040,6 +2087,7 @@
+     return;
+   }
+   if (!wants || g_space_window || self.spaceSuppressed || !FWMacCanEnterSpace(window)) return;
++  remember_desktop(window);
+   g_space_window = self;
+   self.spaceEntering = YES;
+   [self syncFamily];
+@@ -2060,7 +2108,10 @@
+   self.spaceExiting = YES;
+ }
+ - (void)finishSpace {
+-  if (g_space_window == self) g_space_window = nil;
++  if (g_space_window == self) {
++    g_space_window = nil;
++    update_display(nil, NO); /* the desktop may have changed before didExit */
++  }
+   self.spaceEntering = self.spaceExiting = NO;
+   [self syncFamily];
+   [self applyWindowMode];
+@@ -2646,7 +2697,7 @@
+   case WSD_HELLO: {
+     NEED(wsd_hello);
+-    struct wsd_hello_reply r = display_info();
+-    g_display = r;
++    update_display(self, NO);
++    struct wsd_hello_reply r = g_display;
+     LOG("client %d hello version %u", self.pid, m->version);
+     /* Only clients that request this extension get the extra word. */
+     uint32_t query = 0, caps = FW_WSD_CAP_MENU | FW_WSD_CAP_PROGRESS | FW_WSD_CAP_ALERT;
+@@ -3250,27 +3301,41 @@
+ 
+ /* ---------------------------------------------------------------- main */
+ 
+-/* The screen with the menu bar changed (resolution, scale, a screen plugged in or out): fullscreen windows take the
+- * new frame and the clients hear of it (EV_DISPLAY), as Wine's Mac driver tells Wine
+- * (-applicationDidChangeScreenParameters:). Include changes to the Dock and menu bar. */
+-static BOOL screens_changed(void) {
++/* HELLO can observe a change before the screen notification. Publish it
++ * to existing clients without refitting windows on every connection. */
++static BOOL update_display(WsdClient *joining, BOOL refit) {
+   struct wsd_hello_reply r = display_info();
++  if (joining && !g_display.version) {
++    g_display = r;
++    return NO;
++  }
+   BOOL rescaled = r.backing_scale_x1000 != g_display.backing_scale_x1000 ||
+                   r.display_width_px != g_display.display_width_px || r.display_height_px != g_display.display_height_px;
+   BOOL changed = rescaled || r.max_refresh_hz != g_display.max_refresh_hz ||
+                  r.work_x != g_display.work_x || r.work_y != g_display.work_y ||
+                  r.work_width != g_display.work_width || r.work_height != g_display.work_height ||
+                  r.native_width_px != g_display.native_width_px || r.native_height_px != g_display.native_height_px;
++  if (!changed && !refit) return NO;
+   g_display = r; /* fitScreen already needs the new size to place the overlay and send EV_RESIZE */
+-  for (WsdClient *c in g_clients)
+-    for (WsdWindow *w in c.windows.allValues) [w fitScreen:rescaled];
++  /* A resize or display event can synchronously disconnect a client. */
++  NSArray *clients = g_clients.allObjects;
++  if (refit || rescaled)
++    for (WsdClient *c in clients)
++      for (WsdWindow *w in c.windows.allValues) [w fitScreen:rescaled];
+   if (!changed) return NO;
+   LOG("main screen now %ux%u px at %u Hz, scale %.2f (native %ux%u)", r.display_width_px, r.display_height_px,
+       r.max_refresh_hz, r.backing_scale_x1000 / 1000.0, r.native_width_px, r.native_height_px);
+-  for (WsdClient *c in g_clients) [c send:WSD_EV_DISPLAY payload:&r len:sizeof(r) extra:nil];
++  for (WsdClient *c in clients)
++    if (c != joining) [c send:WSD_EV_DISPLAY payload:&g_display len:sizeof(g_display) extra:nil];
+   return YES;
+ }
+ 
++/* Refit on AppKit screen notifications and guest mode changes even when
++ * the primary screen is unchanged: a window can be on another screen. */
++static BOOL screens_changed(void) {
++  return update_display(nil, YES);
++}
++
+ /* SET_DISPLAY_MODE, or its owner going away (client nil, 0x0): the screen the clients see takes the size a game
+  * chose, whatever its aspect ratio, or goes back to the native one. A side of the native screen or more is not lowered.
+  * The client that asked always hears the screen as it is now (EV_DISPLAY), even when nothing changed: the driver
+@@ -3291,12 +3356,10 @@
+   g_mode_owner = want_w || want_h ? client : nil;
+   /* A window on another screen can have a different native scale. */
+   if (changed)
+-    for (WsdClient *c in g_clients)
++    for (WsdClient *c in g_clients.allObjects)
+       for (WsdWindow *w in c.windows.allValues) [w keepPixelsFromScale:scale_for_mode(w.window, old_w, old_h)];
+-  if (!screens_changed() && client && !client.dead) {
+-    struct wsd_hello_reply r = display_info();
+-    [client send:WSD_EV_DISPLAY payload:&r len:sizeof(r) extra:nil];
+-  }
++  if (!screens_changed() && client && !client.dead)
++    [client send:WSD_EV_DISPLAY payload:&g_display len:sizeof(g_display) extra:nil];
+ }
+ 
+ /* Back in wsd (Cmd-Tab, the Dock) with none of its windows visible: the largest of those in the Dock or minimized out
+@@ -3640,6 +3703,7 @@
+                                                             usingBlock:^(NSNotification *note) {
+       adjust_levels(NSApp.active);
+       sync_cursor();
++      if (g_space_window) update_display(nil, NO);
+     }];
+ 
+     [NSApplication sharedApplication];
