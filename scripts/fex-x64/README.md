@@ -106,6 +106,12 @@ llvm-mingw toolchain. Neptune handles Win32 swap chains and latency events
 in the x64 process. The native framework stays on the macOS side of the bridge. No
 Vulkan driver, x86 macOS library or alternate Wine tree is involved.
 
+The D3D12 build also compiles Neptune’s native render server so a device
+support query can return `S_FALSE` without allocating a device. Install
+native `pkg-config` alongside Ninja. The build caches the SHA-256-pinned
+`libepoxy-1.5.10.tar.xz` in the same `--cache` directory as the other
+dependencies. D3D11-only builds still use the packaged server.
+
 ```sh
 RT="$PWD/build/FineWine-FEX-x64-D3D12"
 python3 -IB scripts/fex-x64/build.py --output "$RT" --d3d12

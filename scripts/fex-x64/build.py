@@ -201,6 +201,25 @@ def stage_kmdf(output, provider, digest):
         f.write('\n')
 
 
+def build_render_server(work, cache, output):
+    script = HERE / 'build-render-server.py'
+    pin = runpy.run_path(str(script))['EPOXY']
+    name = pin['url'].rsplit('/', 1)[1]
+    epoxy = cache / name
+    if not os.path.lexists(epoxy):
+        # Use our verified snapshot even if a concurrent download wins the cache race.
+        epoxy = work / name
+        with epoxy.open('xb') as archive:
+            runpy.run_path(str(HERE / 'packages.py'))['fetch'](pin, cache, archive, name)
+    dest = work / 'render-server'
+    run(sys.executable, '-IB', script, '--epoxy', epoxy, '--patch-dir', PATCHES / 'render-server',
+        '--output', dest)
+    server = dest / 'virgl_render_server'
+    run('/usr/bin/codesign', '-s', '-', '-f', server)
+    run('/usr/bin/codesign', '--verify', '--strict', server)
+    server.replace(output / 'graphics/libexec/virgl_render_server')
+
+
 def package(args):
     target = args.output.parent.resolve() / args.output.name
     if os.path.lexists(target):
@@ -228,6 +247,9 @@ def package(args):
                                   '--output', work / 'neptune')
             aliases = pool.submit(run, HERE / 'export-fonts.sh', work / 'font-aliases.reg')
             run(*deps, '--output', output)
+            # Only D3D12 requires a newer native dispatcher than the archive supplies.
+            if args.d3d12:
+                renderer = pool.submit(build_render_server, work, args.cache, output)
             source.result()
             headers.result()
             build_wine(work, output, args.driver_fixtures, wow64=args.wow64)
@@ -235,6 +257,8 @@ def package(args):
                 stage_kmdf(output, args.kmdf_provider, args.kmdf_sha256)
             for task in (host, windows, aliases, neptune, plan):
                 task.result()
+            if args.d3d12:
+                renderer.result()
             if metal:
                 metal.result()
                 (work / 'dxmt/dxmt-native').replace(output / 'graphics/dxmt-native.framework/Versions/A/dxmt-native')
