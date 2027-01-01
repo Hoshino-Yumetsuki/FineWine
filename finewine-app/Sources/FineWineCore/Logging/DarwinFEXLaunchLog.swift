@@ -7,13 +7,14 @@ import Foundation
 public final class DarwinFEXLaunchLog: @unchecked Sendable {
     private static let filename = "fex-session.log"
     private static let signature = "FineWine Darwin FEX session v1\n"
+    private static let attachmentLimit = 4096
     private let directory: URL
     private let filename: String
     private let enabled: Bool
     private let limit: Int?
     private let lock = NSLock()
     private var finished = false
-    private var counts: [String: Int] = [:]
+    private var summary = StderrSummary()
 
     public init?(prefix: Prefix, log: URL, logsRoot: URL, limit: @autoclosure () -> LaunchLogLimit? = LaunchLogLimit()) {
         let parent = logsRoot.appendingPathComponent(prefix.directory.lastPathComponent, isDirectory: true)
@@ -34,28 +35,16 @@ public final class DarwinFEXLaunchLog: @unchecked Sendable {
     }
 
     public var notes: [String] {
-        enabled ? ["FineWine: debug logging is on; Darwin FEX session counters enabled"] : []
+        enabled ? ["FineWine: debug logging is on; Darwin FEX layer summaries enabled"] : []
     }
 
     /// Called from the existing stderr reader, never from an additional pipe or a guest.
     /// Prefix matches are diagnostic observations only, not proof of an exception or frame.
     public func record(_ line: String) {
         guard enabled else { return }
-        let start = line.prefix(160)
-        let category: String
-        if start.hasPrefix("[FEXCore E] NoExec instruction") { category = "core.noexec" }
-        else if start.hasPrefix("[FEXCore E]") { category = "core.error" }
-        else if start.hasPrefix("[fexdarwin]") { category = "engine" }
-        else if start.hasPrefix("lkd:") { category = "lkd" }
-        else if start.hasPrefix("wsd:") { category = "display" }
-        else if start.hasPrefix("neptune unixlib wsi (wsd): alive:") { category = "wsi.heartbeat" }
-        else if start.hasPrefix("neptune unixlib wsi") { category = "wsi" }
-        else if start.hasPrefix("warn:") || start.hasPrefix("err:") { category = "layer.warning_or_error" }
-        else if start.contains(":err:") { category = "wine.error" }
-        else if start.contains(":warn:") { category = "wine.warning" }
-        else { category = "other" }
+        let observation = StderrSummary.classify(line)
         lock.lock(); defer { lock.unlock() }
-        if !finished { counts[category, default: 0] += 1 }
+        if !finished { summary.add(observation) }
     }
 
     /// Call once after RunnerClient has drained stderr and closed the main log. Diagnostics
@@ -64,7 +53,7 @@ public final class DarwinFEXLaunchLog: @unchecked Sendable {
         lock.lock()
         guard !finished else { lock.unlock(); return }
         finished = true
-        let totals = counts
+        let snapshot = summary
         lock.unlock()
         guard let parent = try? DarwinFEXLocalDirectory(directory) else { return }
         let main = openat(parent.fd, filename, O_RDWR | O_APPEND | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC)
@@ -90,10 +79,9 @@ public final class DarwinFEXLaunchLog: @unchecked Sendable {
             case .terminated(let forced): text += forced ? "outcome=forced\n" : "outcome=terminated\n"
             case .failed: text += "outcome=failed\n"
             }
-            for name in totals.keys.sorted() { text += "\(name)=\(totals[name]!)\n" }
-            let data = Data(text.utf8)
+            let budget = min(limit ?? Self.attachmentLimit, Self.attachmentLimit)
             let folder = String(filename.dropLast(4)) + " debug"
-            if data.count <= min(limit ?? 4096, 4096),
+            if let data = snapshot.attachment(header: text, budget: budget),
                let debug = try? parent.directory(folder, create: true),
                (try? debug.create(Self.filename, data: data)) != nil {
                 Self.retainRecent(in: parent, keeping: folder)
@@ -130,11 +118,228 @@ public final class DarwinFEXLaunchLog: @unchecked Sendable {
         }
         var left = PrefixService.debugLogFoldersKept - 1
         for name in folders.sorted(by: >) {
-            guard let dir = try? parent.directory(name), let data = try? dir.read(filename, limit: 4096),
+            guard let dir = try? parent.directory(name), let data = try? dir.read(filename, limit: attachmentLimit),
                   data.starts(with: signature.utf8) else { continue }
             if left > 0 { left -= 1; continue }
             if unlinkat(dir.fd, filename, 0) == 0 { _ = unlinkat(parent.fd, name, AT_REMOVEDIR) }
         }
+    }
+}
+
+/// One bounded record per observed event kind, not per process, window or input line.
+/// First/last are one-based positions in this launch's stderr reader, not timestamps
+/// or offsets into the combined log. No input strings or numbers survive classification.
+private struct StderrSummary {
+    enum Counter: String {
+        case display, engine, lkd, wsi, other
+        case noexec = "core.noexec", coreError = "core.error", coreAssert = "core.assert"
+        case archive = "dxmt.archive", heartbeat = "wsi.heartbeat", warningOrError = "layer.warning_or_error"
+        case error = "wine.error", warning = "wine.warning", fixme = "wine.fixme", trace = "wine.trace"
+    }
+
+    enum Event: String, CaseIterable {
+        case listening = "wsd.listening", metalFailed = "wsd.metal_failed", hello = "wsd.client_hello"
+        case shown = "wsd.window_shown", frames = "wsd.frames_reported"
+        case stalled = "wsd.frames_stalled", resumed = "wsd.frames_resumed"
+        case requestFailed = "wsd.request_failed", backlog = "wsd.backlog_drop", disconnected = "wsd.disconnected"
+        case archiveEnabled = "dxmt.archive_enabled", lookupHit = "dxmt.lookup_hit", wrote = "dxmt.archive_written"
+        case incompatible = "dxmt.incompatible_chunk", serializeFailed = "dxmt.serialize_failed"
+        case reportHits = "dxmt.report_with_hits", reportMisses = "dxmt.report_misses_only"
+        case adapterWarning = "dxmt.adapter_warning", deviceError = "dxmt.device_error", fenceError = "dxmt.shared_fence_error"
+        case wsiReady = "neptune.wsi_ready", heartbeat = "neptune.heartbeat", driverMissing = "neptune.driver_unavailable"
+        case noWindow = "neptune.no_window", noSwapchain = "neptune.no_free_swapchain", attachFailed = "neptune.attach_failed"
+        case fenceTimeout = "neptune.fence_timeout", ignored = "neptune.present_ignored"
+        case noShown = "neptune.report_zero_shown", someShown = "neptune.report_with_shown"
+        case noexec = "fexcore.noexec", coreError = "fexcore.error", coreAssert = "fexcore.assert"
+        case initFailed = "fexdarwin.init_failed", fatal = "fexdarwin.fatal"
+        case syscall = "lkd.unimplemented_syscall", signalExit = "lkd.signal_exit", execFailed = "lkd.exec_failed"
+        case memoryFailed = "lkd.reserve_failed", socketIO = "lkd.unsupported_socket_ioctl", bug = "lkd.bug"
+        case dllLoaded = "wine.dll_loaded", importError = "wine.import_error", loaderError = "wine.loader_error"
+        case sehError = "wine.seh_error", error = "wine.other_error", warning = "wine.warning", fixme = "wine.fixme"
+    }
+
+    typealias Observation = (counter: Counter, event: Event?)
+    private struct Occurrences {
+        let first: Int
+        var last: Int
+        var count = 0
+    }
+
+    private var lines = 0
+    private var counters: [Counter: Int] = [:]
+    private var events: [Event: Occurrences] = [:]
+
+    mutating func add(_ observation: Observation) {
+        guard lines < Int.max else { return }
+        lines += 1
+        counters[observation.counter, default: 0] += 1
+        guard let event = observation.event else { return }
+        var entry = events[event] ?? Occurrences(first: lines, last: lines)
+        entry.count += 1
+        entry.last = lines
+        events[event] = entry
+    }
+
+    func attachment(header: String, budget: Int) -> Data? {
+        guard header.utf8.count <= budget else { return nil }
+        var rows = counters.sorted { $0.key.rawValue < $1.key.rawValue }.map { "\($0.key.rawValue)=\($0.value)\n" }
+        rows.append("stderr.lines=\(lines)\n")
+        for event in Event.allCases {
+            guard let entry = events[event] else { continue }
+            rows.append("event.\(event.rawValue)=\(entry.count) first=\(entry.first) last=\(entry.last)\n")
+        }
+        // For small per-log limits, preserve the outcome and then complete rows.
+        var size = rows.reduce(header.utf8.count) { $0 + $1.utf8.count }
+        if size > budget {
+            let marker = "summary.truncated=1\n"
+            while size + marker.utf8.count > budget, let row = rows.popLast() { size -= row.utf8.count }
+            if size + marker.utf8.count <= budget { rows.append(marker) }
+        }
+        return Data((header + rows.joined()).utf8)
+    }
+
+    static func classify(_ line: String) -> Observation {
+        // Bound bytes, not grapheme clusters: even a single Character can be arbitrarily long.
+        let start = String(decoding: line.utf8.prefix(160), as: UTF8.self)
+        if start.hasPrefix("wsd:") { return (.display, display(start[...])) }
+        if start.hasPrefix("dxmt-archive:") { return (.archive, archive(start)) }
+        let wsi = "neptune unixlib wsi (wsd): "
+        if start.hasPrefix(wsi) {
+            let body = start.dropFirst(wsi.count)
+            if body.hasPrefix("alive:") {
+                let report = afterNumber("alive: ", in: body)?.hasPrefix(" presents, ") == true
+                return (.heartbeat, report ? .heartbeat : nil)
+            }
+            return (.wsi, neptune(body))
+        }
+        if start.hasPrefix("[FEXCore E] NoExec instruction") { return (.noexec, .noexec) }
+        if start.hasPrefix("[FEXCore E] ") { return (.coreError, .coreError) }
+        if start.hasPrefix("[FEXCore ASSERT] ") || start.hasPrefix("[FEXCore A] ") { return (.coreAssert, .coreAssert) }
+        if start.hasPrefix("[fexdarwin] ") {
+            if start.hasPrefix("[fexdarwin] FATAL ") || start.hasPrefix("[fexdarwin] fatal: ") { return (.engine, .fatal) }
+            if start.hasPrefix("[fexdarwin] FEXCore InitCore failed") || start.hasPrefix("[fexdarwin] lkd_init failed ")
+                || start.hasPrefix("[fexdarwin] lkd_init_config failed ") { return (.engine, .initFailed) }
+            return (.engine, nil)
+        }
+        if start.hasPrefix("lkd:") {
+            if start.hasPrefix("lkd: unimplemented syscall ") { return (.lkd, .syscall) }
+            if afterNumber("lkd: pid ", in: start[...])?.hasPrefix(" dies of signal ") == true { return (.lkd, .signalExit) }
+            if start.hasPrefix("lkd: exec_image failed with ") { return (.lkd, .execFailed) }
+            if start.hasPrefix("lkd: mm: cannot reserve the guest window ") { return (.lkd, .memoryFailed) }
+            if start.hasPrefix("lkd: net: socket ioctl 0x"), start.hasSuffix(" not implemented (-ENOTTY)") {
+                return (.lkd, .socketIO)
+            }
+            if start.hasPrefix("lkd: BUG ") { return (.lkd, .bug) }
+            return (.lkd, nil)
+        }
+        if start.hasPrefix("warn:") || start.hasPrefix("err:") { return (.warningOrError, renderer(start)) }
+        return wine(start)
+    }
+
+    private static func afterNumber(_ prefix: String, in line: Substring) -> Substring? {
+        guard line.hasPrefix(prefix) else { return nil }
+        let tail = line.dropFirst(prefix.count)
+        let digits = tail.prefix { $0.isASCII && $0.isNumber }
+        guard (1...20).contains(digits.count), digits.first != "0" || digits.count == 1 else { return nil }
+        return tail[digits.endIndex...]
+    }
+
+    private static func display(_ line: Substring) -> Event? {
+        if line.hasPrefix("wsd: listening on ") { return .listening }
+        if line.hasPrefix("wsd: Metal setup failed: ") { return .metalFailed }
+        if let tail = afterNumber("wsd: window ", in: line) {
+            if tail == " shown by macOS" { return .shown }
+            if let report = afterNumber(" pid ", in: tail), afterNumber(": ", in: report)?.hasPrefix(" shown, queue ") == true {
+                return .frames
+            }
+            if tail.hasPrefix(": no frame shown for ") { return .stalled }
+            if tail.hasPrefix(": frames shown again after ") { return .resumed }
+        }
+        if let tail = afterNumber("wsd: client ", in: line) {
+            if tail.hasPrefix(" hello version ") { return .hello }
+            if tail == " disconnected" { return .disconnected }
+            if tail.hasPrefix(" output backlog over ") { return .backlog }
+            if afterNumber(": request ", in: tail)?.hasPrefix(" failed with ") == true { return .requestFailed }
+        }
+        return nil
+    }
+
+    private static func archive(_ line: String) -> Event? {
+        if line.hasPrefix("dxmt-archive: enabled at ") { return .archiveEnabled }
+        if line == "dxmt-archive: first Metal lookup hit" { return .lookupHit }
+        if line.hasPrefix("dxmt-archive: wrote ") { return .wrote }
+        if line.hasPrefix("dxmt-archive: removed incompatible chunk ") { return .incompatible }
+        if line.hasPrefix("dxmt-archive: serialize failed: ") { return .serializeFailed }
+        // A renderer may not run its exit handler. Only classify an explicit
+        // report, not the absence of a hit or the presence of an archive file.
+        let report = "dxmt-archive: finished hits="
+        if let tail = afterNumber(report, in: line[...]), afterNumber(" misses=", in: tail)?.isEmpty == true {
+            if !line.hasPrefix(report + "0 ") { return .reportHits }
+            if tail != " misses=0" { return .reportMisses }
+        }
+        return nil
+    }
+
+    // The native DXMT logger has no layer tag. Match only complete, fixed
+    // diagnostics from its adapter/device/fence code, never the severity alone.
+    private static func renderer(_ line: String) -> Event? {
+        switch line {
+        case "warn:  Failed to open D3DKMT adapter": return .adapterWarning
+        case "err:   D3D11CoreCreateDevice: Failed to create D3D11 device",
+             "err:   D3D11CreateDevice: No default adapter available",
+             "err:   D3D12CreateDevice: No default adapter available",
+             "err:   D3D12CreateDevice: Not a DXMT adapter": return .deviceError
+        case "err:   D3D11Fence: Invalid device handle",
+             "err:   D3D11Fence: Failed to create D3DKMT handle",
+             "err:   D3D11Fence: Failed to create mach port for shared fence",
+             "err:   D3D11Fence: Failed to register mach port for shared fence": return .fenceError
+        default: return nil
+        }
+    }
+
+    private static func neptune(_ body: Substring) -> Event? {
+        if body.hasPrefix("initialized for wsd window ") { return .wsiReady }
+        if body.hasPrefix("wineobelisk.so is not loaded") || body.hasPrefix("wineobelisk.so lacks the wsd API") {
+            return .driverMissing
+        }
+        if body.hasPrefix("no wsd window supplied") { return .noWindow }
+        if body.hasPrefix("no free swapchain state") { return .noSwapchain }
+        if body.hasPrefix("BUFFER_ATTACH failed for image ") { return .attachFailed }
+        if afterNumber("fence of present ", in: body)?.hasPrefix(" not signaled after ") == true { return .fenceTimeout }
+        if let tail = afterNumber("present of image ", in: body),
+           tail.hasPrefix(" ignored (") || tail.hasPrefix(" for unknown swapchain ") { return .ignored }
+        // These are cumulative snapshots, not additive frame or drop counts.
+        if let tail = afterNumber("", in: body),
+           afterNumber(" presents (", in: tail)?.hasPrefix(" shown events),") == true {
+            return tail.hasPrefix(" presents (0 ") ? .noShown : .someShown
+        }
+        return nil
+    }
+
+    // Wine's __wine_dbg_header optionally prepends seconds.milliseconds and PID
+    // before TID. Require a class and a channel at that position, never in a message.
+    private static let wineHeader = try! NSRegularExpression(pattern:
+        #"\A[ \t]*(?:[0-9]{1,10}\.[0-9]{3}:)?(?:[a-fA-F0-9]{4,8}:)?(?:[a-fA-F0-9]{4,8}|[0-9]{1,3}):(?=(?:err|warn|fixme|trace):[A-Za-z0-9_]+:)"#)
+
+    private static func wine(_ line: String) -> Observation {
+        if line.hasPrefix("wine: failed to start ") || line.hasPrefix("wine: could not load kernel32.dll,") {
+            return (.error, .loaderError)
+        }
+        guard let match = wineHeader.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+              let header = Range(match.range, in: line) else { return (.other, nil) }
+        let body = line[header.upperBound...]
+        if body.hasPrefix("err:module:import_dll ") { return (.error, .importError) }
+        if body.hasPrefix("err:module:loader_init ") || body.hasPrefix("err:module:LdrInitializeThunk ") {
+            return (.error, .loaderError)
+        }
+        if body.hasPrefix("err:seh:") { return (.error, .sehError) }
+        if body.hasPrefix("err:") { return (.error, .error) }
+        if body.hasPrefix("warn:") { return (.warning, .warning) }
+        if body.hasPrefix("fixme:") { return (.fixme, .fixme) }
+        if body.hasPrefix("trace:loaddll:build_module Loaded ") || body.hasPrefix("trace:loaddll:build_ntdll_module Loaded ") {
+            return (.trace, .dllLoaded)
+        }
+        return (.trace, nil)
     }
 }
 

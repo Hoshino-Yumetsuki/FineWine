@@ -78,6 +78,202 @@ final class DarwinFEXLaunchLogTests: XCTestCase {
         XCTAssertEqual(collector.debugFolderItems(for: prefix).map { $0.source.lastPathComponent }, ["fex-session.log"])
     }
 
+    private func report(_ lines: [String], at index: Int = 0, limit: LaunchLogLimit? = nil) throws -> String {
+        prefix.metadata.settings.debugLogging = true
+        let audit = try session(index, limit: limit)
+        try Data("ordinary log".utf8).write(to: log(index))
+        for line in lines { audit.record(line) }
+        audit.finish(outcome)
+        return try String(contentsOf: attachment(index), encoding: .utf8)
+    }
+
+    func testLayerEventsUseStderrOrderAndOnlyLocalNumbers() throws {
+        prefix.metadata.settings.debugLogging = true
+        let audit = try session()
+        // Exercise the existing line reader, including CRLF and an unterminated last line.
+        let input = [
+            "wsd: listening on /Users/PRIVATE/wsd.sock (pid 81672, device PRIVATE, max 165 Hz)",
+            "  7.941:af90:abce:trace:loaddll:build_module Loaded L\"C:\\PRIVATE.dll\" at 0xdeadbeef: native",
+            "dxmt-archive: enabled at /Users/PRIVATE/cache (9987 existing chunks)",
+            "neptune unixlib wsi (wsd): initialized for wsd window 65626 (3 images, 640x480, swapchain 9281)",
+            "wsd: window 764 shown by macOS",
+            "dxmt-archive: first Metal lookup hit",
+            "neptune unixlib wsi (wsd): fence of present 9471 not signaled after 1 s (image 387)",
+            "a private stderr message",
+            "[FEXCore E] NoExec instruction in entry block: 0xabcdef01",
+            "0100:0104:err:module:import_dll Library PRIVATE.dll not found",
+            "neptune unixlib wsi (wsd): fence of present 9532 not signaled after 1 s (image 412)",
+            "lkd: pid 81932 dies of signal 11 in tid 8871: fault at 0x888888 (si_code 375)",
+            "wsd: client 81932 disconnected",
+        ].joined(separator: "\r\n")
+        try Data(input.utf8).write(to: log())
+        let handle = try FileHandle(forReadingFrom: log())
+        defer { try? handle.close() }
+        RunnerClient.readLines(from: handle, record: { _ in }, onLine: audit.record)
+        audit.finish(outcome)
+        let text = try String(contentsOf: attachment(), encoding: .utf8)
+        XCTAssertEqual(text, """
+        FineWine Darwin FEX session v1
+        runner.status=1
+        outcome=exited
+        guest.exit=42
+        core.noexec=1
+        display=3
+        dxmt.archive=2
+        lkd=1
+        other=1
+        wine.error=1
+        wine.trace=1
+        wsi=3
+        stderr.lines=13
+        event.wsd.listening=1 first=1 last=1
+        event.wsd.window_shown=1 first=5 last=5
+        event.wsd.disconnected=1 first=13 last=13
+        event.dxmt.archive_enabled=1 first=3 last=3
+        event.dxmt.lookup_hit=1 first=6 last=6
+        event.neptune.wsi_ready=1 first=4 last=4
+        event.neptune.fence_timeout=2 first=7 last=11
+        event.fexcore.noexec=1 first=9 last=9
+        event.lkd.signal_exit=1 first=12 last=12
+        event.wine.dll_loaded=1 first=2 last=2
+        event.wine.import_error=1 first=10 last=10
+
+        """)
+        XCTAssertTrue(try String(contentsOf: log(), encoding: .utf8).hasPrefix(input))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: debug().path), ["fex-session.log"])
+    }
+
+    func testNoAttributionFromQuotedMessagesOrGenericRendererSeverity() throws {
+        let body = try report([
+            "warn:  PRIVATE dxmt-archive: first Metal lookup hit", "err:  PRIVATE device lost",
+            "title='wsd: window 778899 shown by macOS'", "C:\\PRIVATE:err:module:import_dll PRIVATE",
+            "abc123:not-a-thread:warn:game:PRIVATE", "PRIVATE [FEXCore E] NoExec instruction",
+            "wsd: client PRIVATE: request 123456 failed with -88", "lkd: PRIVATE:err:host:PRIVATE",
+            "wsd: window 778899 [show]: screen=':err:module:import_dll PRIVATE'",
+            "dxmt-archive: enabled at /PRIVATE/serialize failed: first Metal lookup hit",
+            "[fexdarwin]   host pid 992344, thread \"PRIVATE\", host pc=0xfeedface",
+            "neptune unixlib wsi (wsd): image 778899 -> buffer 0xdeadbeef (PRIVATE)",
+            "err:   D3D11Fence: Invalid device handle in PRIVATE", "warn:  Failed to open D3DKMT adapter: PRIVATE",
+            "neptune unixlib wsi (wsd): alive: PRIVATE", "wsd: window 778899 not shown by macOS: its frames wait",
+            "guest.exit=992344\nevent.wine.import_error=999", String(repeating: "\u{301}", count: 100_000) + ":err:PRIVATE",
+        ])
+        XCTAssertTrue(body.contains("layer.warning_or_error=4\n"))
+        XCTAssertEqual(body.split(separator: "\n").filter { $0.hasPrefix("event.") },
+                       ["event.dxmt.archive_enabled=1 first=10 last=10"])
+        for unexpected in ["PRIVATE", "778899", "feedface", "deadbeef", "992344", "wine.error", "wine.warning", "\u{301}"] {
+            XCTAssertFalse(body.contains(unexpected), unexpected)
+        }
+    }
+
+    func testDisplayAndRendererReportsAreNotFrameCountsOrDeviceIdentifiers() throws {
+        let wsi = "neptune unixlib wsi (wsd): "
+        let records = [
+            ("wsd: client 123456 hello version 57423", "wsd.client_hello"),
+            ("wsd: window 76543 pid 123456: 120 shown, queue 1.3 ms, acquire 0.2 ms", "wsd.frames_reported"),
+            ("wsd: window 76543: no frame shown for 11.7 s, pointer and cursor given back", "wsd.frames_stalled"),
+            ("wsd: window 76543: frames shown again after 12.2 s", "wsd.frames_resumed"),
+            ("wsd: client 123456: request 1180106754 failed with -16", "wsd.request_failed"),
+            ("wsd: client 123456 output backlog over 8 MiB, dropping it", "wsd.backlog_drop"),
+            ("dxmt-archive: wrote 18762-123456-5.mtlarchive (733 pipelines, hits=45678, misses=324)", "dxmt.archive_written"),
+            ("dxmt-archive: removed incompatible chunk /Users/PRIVATE/123456.mtlarchive", "dxmt.incompatible_chunk"),
+            ("warn:  Failed to open D3DKMT adapter", "dxmt.adapter_warning"),
+            ("err:   D3D12CreateDevice: Not a DXMT adapter", "dxmt.device_error"),
+            ("err:   D3D11Fence: Invalid device handle", "dxmt.shared_fence_error"),
+            (wsi + "alive: 123456 presents, 98654 shown events, 389 drains, in flight 2, window 76543", "neptune.heartbeat"),
+            (wsi + "wineobelisk.so is not loaded (/Users/PRIVATE/driver)", "neptune.driver_unavailable"),
+            (wsi + "no wsd window supplied", "neptune.no_window"),
+            (wsi + "no free swapchain state (8764 in use)", "neptune.no_free_swapchain"),
+            (wsi + "present of image 7531 for unknown swapchain 34567 ignored", "neptune.present_ignored"),
+            (wsi + "123456 presents (0 shown events), last 60: interval avg 11.1 ms", "neptune.report_zero_shown"),
+            (wsi + "234567 presents (98654 shown events), last 60: interval avg 12.3 ms", "neptune.report_with_shown"),
+        ]
+        let body = try report(records.map(\.0))
+        for (offset, item) in records.enumerated() {
+            XCTAssertTrue(body.contains("event.\(item.1)=1 first=\(offset + 1) last=\(offset + 1)\n"), item.1)
+        }
+        XCTAssertEqual(body.split(separator: "\n").filter { $0.hasPrefix("event.") }.count, records.count)
+        XCTAssertNil(body.range(of: #"[0-9]{3,}|PRIVATE|/|mtlarchive|D3D"#, options: .regularExpression))
+        XCTAssertFalse(body.contains("event.dxmt.lookup_hit"), "Writing a chunk does not demonstrate a Metal lookup hit")
+    }
+
+    func testUntrustedPayloadChangesDoNotChangeTheCompanion() throws {
+        func samples(_ id: String, _ payload: String) -> [String] {
+            ["[fexdarwin] lkd_init failed \(id)", "[fexdarwin] FATAL \(payload): signal \(id)",
+             "lkd: exec_image failed with \(id) after the point of no return: killing pid \(id) with SIGSEGV",
+             "lkd: mm: cannot reserve the guest window of \(id) bytes: \(id)",
+             "lkd: net: socket ioctl 0x\(id) not implemented (-ENOTTY)", "lkd: BUG \(payload):\(id)",
+             "\(id).716:\(id):\(id):err:module:loader_init Importing dlls for \(payload) failed, status \(id)",
+             "\(id):err:\(payload):\(payload) \(id)", "\(id):warn:threadname:thread_name \(payload)",
+             "\(id):trace:service:\(payload) \(payload)", "[FEXCore A] \(payload)",
+             "dxmt-archive: serialize failed: \(payload)\0\nrunner.status=\(id)"]
+        }
+        let first = try report(samples("13579", "SecretGame"))
+        let second = try report(samples("24680", "OtherTitle"), at: 1)
+        XCTAssertEqual(first, second)
+        for key in ["fexdarwin.init_failed", "fexdarwin.fatal", "lkd.exec_failed", "lkd.reserve_failed",
+                    "lkd.unsupported_socket_ioctl", "lkd.bug", "wine.loader_error", "wine.other_error",
+                    "wine.warning", "fexcore.assert", "dxmt.serialize_failed"] {
+            XCTAssertTrue(first.contains("event.\(key)=1 "), key)
+        }
+        XCTAssertFalse(first.contains("event.wine.dll_loaded"))
+        XCTAssertTrue(first.contains("wine.trace=1\n"))
+    }
+
+    func testArchiveReportsArePerObservationNotInferredFromMissingOutput() throws {
+        let text = try report([
+            "dxmt-archive: enabled at /PRIVATE (123 existing chunks)",
+            "dxmt-archive: finished hits=0 misses=0",
+            "dxmt-archive: finished hits=0 misses=98123",
+            "dxmt-archive: finished hits=65321 misses=73321",
+            "dxmt-archive: finished hits=0 misses=PRIVATE",
+            "dxmt-archive: finished hits=12345 misses=0",
+            "dxmt-archive: finished hits=0 misses=98765 PRIVATE",
+        ])
+        XCTAssertTrue(text.contains("event.dxmt.report_misses_only=1 first=3 last=3\n"))
+        XCTAssertTrue(text.contains("event.dxmt.report_with_hits=2 first=4 last=6\n"))
+        XCTAssertFalse(text.contains("event.dxmt.lookup_hit"))
+        XCTAssertNil(text.range(of: #"[0-9]{3,}|PRIVATE"#, options: .regularExpression))
+    }
+
+    func testRepeatedEventsStayBoundedAndCannotDisplaceOtherLayers() throws {
+        prefix.metadata.settings.debugLogging = true
+        let audit = try session(limit: nil)
+        try Data("start".utf8).write(to: log())
+        audit.record("wsd: Metal setup failed: PRIVATE")
+        DispatchQueue.concurrentPerform(iterations: 10_000) { i in
+            audit.record("0020:fixme:channel_\(i):private_\(i) value=\(i)")
+        }
+        audit.record("[FEXCore ASSERT] PRIVATE")
+        audit.finish(outcome)
+        audit.record("[FEXCore ASSERT] PRIVATE")
+        audit.finish(outcome)
+        let text = try String(contentsOf: attachment(), encoding: .utf8)
+        XCTAssertTrue(text.contains("event.wsd.metal_failed=1 first=1 last=1\n"))
+        XCTAssertTrue(text.contains("event.wine.fixme=10000 first=2 last=10001\n"))
+        XCTAssertTrue(text.contains("event.fexcore.assert=1 first=10002 last=10002\n"))
+        XCTAssertLessThan(text.utf8.count, 512)
+        XCTAssertFalse(text.contains("channel_"))
+        XCTAssertFalse(text.contains("private"))
+    }
+
+    func testSmallLimitKeepsOutcomeAndWholeRecords() throws {
+        let lines = ["wsd: Metal setup failed: PRIVATE", "dxmt-archive: serialize failed: PRIVATE",
+                     "neptune unixlib wsi (wsd): BUFFER_ATTACH failed for image 98234",
+                     "[FEXCore E] PRIVATE", "lkd: unimplemented syscall 778899 (PRIVATE) -> ENOSYS",
+                     "0123:err:seh:call_seh_handlers PRIVATE"]
+        let text = try report(lines, limit: LaunchLogLimit(bytes: 256))
+        XCTAssertLessThanOrEqual(text.utf8.count, 256)
+        XCTAssertTrue(text.contains("outcome=exited\nguest.exit=42\n"))
+        XCTAssertTrue(text.hasSuffix("summary.truncated=1\n"))
+        let unlimited = try report(lines, at: 1)
+        XCTAssertTrue(unlimited.hasPrefix(String(text.dropLast("summary.truncated=1\n".count))))
+        XCTAssertFalse(unlimited.contains("summary.truncated"))
+        for event in ["wsd.metal_failed", "dxmt.serialize_failed", "neptune.attach_failed", "fexcore.error",
+                      "lkd.unimplemented_syscall", "wine.seh_error"] {
+            XCTAssertTrue(unlimited.contains("event.\(event)=1 "), event)
+        }
+    }
+
     func testFinalLimitKeepsHeadAndTailAndNeverShortensTheProtocolResult() throws {
         let original = "start" + String(repeating: "x", count: 9000) + "end"
         let result = log().deletingPathExtension().appendingPathExtension("result.json")
@@ -127,13 +323,19 @@ final class DarwinFEXLaunchLogTests: XCTestCase {
 
     func testUnconfirmedWrapperStatusAndRawFinalLineCannotClaimGuestExit() throws {
         prefix.metadata.settings.debugLogging = true
-        try Data("start".utf8).write(to: log())
-        try session().finish(RunnerOutcome(status: 1, result: nil, finalLine: "private: exit 999"))
+        let main = "wsd: Metal setup failed: private stdout"
+        try Data(main.utf8).write(to: log())
+        let audit = try session()
+        audit.record("lkd: pid 90432 dies of signal 11 in tid 88345 (si_code 12)")
+        audit.record("fex-darwin-x64: exit 999 (0x000003e7)")
+        audit.finish(RunnerOutcome(status: 1, result: nil, finalLine: "private: exit 999"))
         let text = try String(contentsOf: attachment(), encoding: .utf8)
         XCTAssertTrue(text.contains("runner.status=1\noutcome=unconfirmed\n"))
+        XCTAssertTrue(text.contains("event.lkd.signal_exit=1 first=1 last=1\n"))
+        XCTAssertFalse(text.contains("wsd.metal_failed"), "Do not rescan the combined log or attribute stdout")
         XCTAssertFalse(text.contains("guest.exit="))
         XCTAssertFalse(text.contains("private"))
-        XCTAssertEqual(try String(contentsOf: log(), encoding: .utf8), "start")
+        XCTAssertEqual(try String(contentsOf: log(), encoding: .utf8), main)
     }
 
     func testUnlimitedLogStillBoundsAttachmentsAndNeverReplacesAnotherWritersFile() throws {
