@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
-"""Static inventory, not a runtime test. Read the documented Git tree or --worktree."""
+"""Audit the current worktree (default) or --baseline against the two settings inventories."""
 import argparse
 import ast
 from collections import Counter, defaultdict
+import json
 import os
 from pathlib import Path
 import re
@@ -15,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCUMENT = ROOT / 'docs/fex-settings-parity.md'
 SWIFT = 'finewine-app/Sources'
 RUNNER = 'scripts/fex-x64'
-HELPERS = ('runner.py', 'run-fex', 'wine-session.sh', 'shared-wine.py', 'graphics.py', 'heap-series.py')
+HELPERS = ('runner.py', 'run-fex', 'wine-session.sh', 'shared-wine.py', 'graphics.py', 'heap-series.py',
+           'display-identity.py', 'native-alert-series.py', 'build-host.sh', 'build.py')
 STATES = {'supported', 'builtin', 'unrelated', 'missing'}
 # Scope -> (source, type). Include backing metadata and nested records, not only controls.
 MODELS = {
@@ -61,7 +63,7 @@ def sources(rev):
         paths = [p for p in (ROOT / SWIFT).rglob('*.swift') if not p.is_symlink()]
         items = [(p, p.read_text(encoding='utf-8')) for p in paths + [ROOT / f for f in helpers if (ROOT / f).is_file()]]
     else:
-        oid = git('rev-parse', '--verify', '--end-of-options', rev + '^{commit}').decode().strip()
+        oid = rev
         tree = git('ls-tree', '-r', '--name-only', oid, '--', SWIFT, *helpers).decode().splitlines()
         names = [name for name in tree if name.endswith('.swift') or name in helpers]
         data = git('cat-file', '--batch', data=''.join(f'{oid}:{f}\n' for f in names).encode())
@@ -135,25 +137,65 @@ def tokens(cell):
     return re.findall(r'`([\w.]+)`', cell)
 
 
-REVISION = None
+REVISION = 'worktree'
+REPORT = None
+CURRENT = '<!-- current-inventory -->'
+END_CURRENT = '<!-- /current-inventory -->'
+HISTORY = '<!-- historical-af9bea0 -->'
+
+
+def current_table(inventory):
+    """Render only reviewed classifications. Do not turn an unknown field into a PASS."""
+    lines = ['| Scope | Status | Count | Keys |', '|---|---|---:|---|']
+    first = ['app', 'prefix', 'program', 'profile', 'action']
+    for scope in first + sorted(set(inventory) - set(first)):
+        for state in ('supported', 'builtin', 'missing', 'unrelated'):
+            keys = sorted(key for key, row in inventory[scope].items() if row[0] == state)
+            if keys:
+                names = ' '.join(f'`{key}`' for key in keys)
+                lines.append(f'| {scope} | {state} | {len(keys)} | {names} |')
+    return '\n'.join(lines)
 
 
 class Inventory(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         doc = DOCUMENT.read_text(encoding='utf-8')
-        cls.rev = REVISION or re.search(r'(?m)^Baseline: `([0-9a-f]{40})`', doc)[1]
+        current, marker, base = doc.partition(HISTORY)
+        if not marker:
+            raise ValueError('Missing boundary between current and historical inventories')
+        baseline = re.search(r'(?m)^Baseline: `([0-9a-f]{40})`', base)[1]
+        cls.rev = baseline if REVISION == 'baseline' else REVISION
+        if cls.rev != 'worktree':
+            cls.rev = git('rev-parse', '--verify', '--end-of-options', cls.rev + '^{commit}').decode().strip()
+        cls.candidate = cls.rev != baseline
         cls.code = sources(cls.rev)
         cls.inventory = defaultdict(dict)
         cls.choices = {}
-        base, _, delta = doc.partition('## Integration delta')
-        cls.candidate = 'enum FEXSettingsFeature:' in cls.code['DarwinFEXPlan']
         cls.read_inventory(base)
+        cls.published = current.partition(CURRENT)[2].partition(END_CURRENT)[0].strip()
         if cls.candidate:
-            cls.read_inventory(delta, overlay=True)
-        print('Inventory source:', cls.rev, '(integration)' if cls.candidate else '(baseline)')
-        for scope, items in sorted(cls.inventory.items()):
-            print(f'{scope}: {len(items)}', dict(sorted(Counter(row[0] for row in items.values()).items())))
+            cls.read_inventory(current.split('## Current evidence updates', 1)[1], overlay=True)
+        if REPORT == 'summary':
+            print(current_table(cls.inventory))
+        elif REPORT == 'json':
+            print(json.dumps({
+                'source': cls.rev, 'baseline': baseline, 'choices': cls.choices,
+                'entries': [{'scope': scope, 'key': key, 'state': row[0], 'arm': row[1],
+                             'fex': row[2], 'acceptance': row[3]}
+                            for scope, items in sorted(cls.inventory.items()) for key, row in sorted(items.items())]
+            }, ensure_ascii=False, indent=2))
+        else:
+            print('Inventory source:', cls.rev, '(current)' if cls.candidate else '(historical baseline)')
+            for scope, items in sorted(cls.inventory.items()):
+                print(f'{scope}: {len(items)}', dict(sorted(Counter(row[0] for row in items.values()).items())))
+
+    def test_published_current_inventory(self):
+        if self.candidate:
+            self.assertEqual(self.published, current_table(self.inventory),
+                             'Review changes, then refresh the current table with --summary')
+        else:
+            self.assertNotIn('keepFEXDownloadsInPrefix', self.inventory['prefix'])
 
     @classmethod
     def read_inventory(cls, doc, overlay=False):
@@ -228,7 +270,7 @@ class Inventory(unittest.TestCase):
                         refs = re.findall(r'([\w.+-]+):(\d+)\b', evidence)
                         self.assertTrue(refs, 'Missing File:line consumer or boundary: ' + evidence)
                         for file, line in refs:
-                            self.assertIn(file, self.code)
+                            self.assertTrue(file in self.code, f'Unresolved consumer: {file}')
                             self.assertTrue(1 <= int(line) <= len(self.code[file].splitlines()), evidence)
                     if state == 'unrelated':
                         self.assertIn('only', fex.lower(), 'Explain why this is outside the target')
@@ -243,12 +285,12 @@ class Inventory(unittest.TestCase):
         if self.candidate:
             features.update(cases(plan, 'FEXSettingsFeature'))
         self.assertEqual(set(re.findall(r'\bhello\.(\w+)', column)), features)
-        consumers = self.code['run-fex'] + self.code['runner.py'] + self.code.get('graphics.py', '')
+        consumers = '\n'.join(self.code.get(name, '') for name in ('run-fex', 'runner.py', 'graphics.py', 'display-identity.py'))
         for key in projected:
             self.assertTrue(re.search(rf"(?:options|config)(?:\[|\.get\()'{key}'", consumers),
                             f'No runner reader for plan.{key}')
         for flag in re.findall(r'case \w+ = "(fex\.[^"]+)"', plan):
-            self.assertIn(flag, self.code['runner.py'])
+            self.assertTrue(flag in self.code['runner.py'], f'Missing runner feature: {flag}')
 
     def test_prefix_projection_is_not_inferred_from_storage(self):
         # Read direct Swift inputs and explicitly follow the four derived groups. These are the
@@ -259,6 +301,9 @@ class Inventory(unittest.TestCase):
         readers = [plan]
         if self.candidate:
             readers += [self.code['DarwinFEX' + name] for name in ('Registry', 'Graphics', 'Input', 'LaunchPolicy')]
+            readers.append(self.code['DarwinFEXUnreal'])
+            # Only the shared UE policy is used by both runners, not the entire ARM LaunchPlan.
+            readers.append(self.code['LaunchPlan'].split('struct UnrealPolicy:', 1)[1].split('\n    }', 1)[0])
         inputs = set(re.findall(r'\bsettings\.(\w+)', '\n'.join(readers))) & stored
         for helper in ('fexCompilerOptions', 'effectiveDPI', 'renderScaleForBackend', 'defaultWineDebugChannels'):
             self.assertIn('settings.' + helper, plan)
@@ -267,11 +312,11 @@ class Inventory(unittest.TestCase):
         # Only the locale subset of environmentVariables passes the runner's filter.
         if 'settings.environmentVariables(' in plan:
             inputs.add('environment')
-        documented = {key for key, row in self.inventory['prefix'].items() if re.search(r'\b(?:plan|policy)\.', row[2])}
+        documented = {key for key, row in self.inventory['prefix'].items() if re.search(r'\b(?:plan|policy)\.\w+', row[2])}
         self.assertEqual(inputs, documented)
         for key, (state, _, fex, _) in self.inventory['prefix'].items():
             if state == 'supported':
-                self.assertRegex(fex, r'\b(?:plan|policy)\.', key)
+                self.assertRegex(fex, r'\b(?:plan|policy)\.\w+', key)
         if self.candidate:
             # Host-folder consent is deliberately *not* a profile control. The rest of the
             # projected inputs must have a home in the typed FEX preview partition.
@@ -279,7 +324,54 @@ class Inventory(unittest.TestCase):
             selected = set(re.findall(r'take\(\\\.(\w+)|used\.(\w+)', partition))
             selected = {a or b for a, b in selected} & stored
             self.assertEqual(selected, inputs - {'keepFEXDownloadsInPrefix'})
-        self.assertIn('if isOnRunner(prefix) { return prefix }', self.code['PrefixService'])
+        self.assertTrue('if isOnRunner(prefix) { return prefix }' in self.code['PrefixService'])
+
+    def test_negotiated_settings_and_payload_readers(self):
+        if not self.candidate:
+            self.assertNotIn('enum FEXSettingsFeature:', self.code['DarwinFEXPlan'])
+            return
+        swift = self.code['DarwinFEXPlan']
+        features = dict(re.findall(r'case (\w+) = "(fex\.[^"]+)"', swift))
+        tree = ast.parse(self.code['runner.py'])
+        tables = {node.targets[0].id: {ast.literal_eval(key) for key in node.value.keys}
+                  for node in tree.body if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+                  and node.targets[0].id in ('SETTINGS_CONSUMERS', 'NATIVE_UI')}
+        settings = cases(swift, 'FEXSettingsFeature')
+        self.assertEqual(tables['SETTINGS_CONSUMERS'], {features[k] for k in settings})
+        self.assertEqual(tables['NATIVE_UI'], {v for k, v in features.items() if k.startswith('native')})
+        gates = set(re.findall(r'settingsFeatures\.contains\(\.(\w+)\)', self.code['RunnerViews']))
+        self.assertEqual(gates, settings)
+        self.assertEqual(self.inventory['prefix']['macMessageBoxes'][0], 'builtin')
+        self.assertTrue('stage-alerts.sh' in self.code['build-host.sh'])
+        # The plans share a JSON object, but program policy values have separate destinations.
+        evidence = '\n'.join(v[2] for group in self.inventory.values() for v in group.values())
+        policy = fields(self.code['DarwinFEXLaunchPolicy'], 'Projection')
+        self.assertEqual(set(re.findall(r'\bpolicy\.(\w+)', evidence)), policy)
+        for field in policy:
+            self.assertTrue(re.search(rf"(?:options|config)(?:\[|\.(?:get|pop)\()'{field}'",
+                                      self.code['runner.py'] + self.code['run-fex']), field)
+
+    def test_current_boundaries_not_runtime_outcomes(self):
+        if not self.candidate:
+            self.assertNotIn('FEXDiscordIdentity', self.code['AppModel'])
+            return
+        # Source witnesses, never run user code, examine real state, or infer a system effect.
+        witnesses = {
+            'DarwinFEXPlan': ['ntSync = settings.syncMode != .standard', 'gameMode = settings.gameMode'],
+            'run-fex': ["options.get('ntSync') is False", "env['LKD_NTSYNC'] = '0'",
+                        "variables['FINEWINE_UNREAL_ENGINE_VIDEOS'] = '1'"],
+            'display-identity.py': ["options.get('gameCandidate')", "options.get('gameMode')", 'GCSupportsGameMode=True'],
+            'runner.py': ["'--apply-unreal'", "config['unreal']", "config['gameCandidate']"],
+            'FineWineRunnerPlan.main': ['DarwinFEXUnreal.apply('],
+            'DarwinFEXUnreal': ['settings.unrealEngineVideos', 'LaunchPlanner.UnrealPolicy(settings)'],
+            'AppModel': ['FEXDiscordIdentity.executableNames(in: prefix.metadata, running: running)',
+                         'fexNames ?? service.value.runningExecutableNames', 'fexNames ?? plannedExe'],
+            'FEXDiscordIdentity': ['FEXProgramDraft.supports', 'matches.count == 1', '!program.isCommand'],
+        }
+        for source, needles in witnesses.items():
+            for needle in needles:
+                with self.subTest(file=source, witness=needle):
+                    self.assertTrue(needle in self.code[source], f'Review {source}: {needle}')
 
     def test_tools_agree_with_the_actual_dispatch_table(self):
         aliases = dict(re.findall(r'case \.(\w+): return "(\w+)"', self.code['PrefixService+Runner']))
@@ -304,10 +396,16 @@ class Inventory(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__, add_help=False)
+    parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--worktree', dest='revision', action='store_const', const='worktree')
-    source.add_argument('--ref', dest='revision')
+    source.add_argument('--baseline', dest='revision', action='store_const', const='baseline',
+                        help='compare the original inventory with its pinned commit')
+    source.add_argument('--ref', dest='revision', help='audit a local Git revision (other refs use the current matrix)')
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument('--summary', dest='report', action='store_const', const='summary', help='print the Markdown table')
+    output.add_argument('--json', dest='report', action='store_const', const='json', help='print the expanded audit to stdout')
     opts, rest = parser.parse_known_args()
-    REVISION = opts.revision
+    REVISION = opts.revision or 'worktree'
+    REPORT = opts.report
     unittest.main(argv=[sys.argv[0], *rest])

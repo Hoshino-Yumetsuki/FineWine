@@ -1,10 +1,150 @@
-# Settings inventory: ARM Wine and Darwin FEX x64
+# FineWine settings: current Darwin FEX x64 inventory
+
+**Use the current table for new builds.** The [frozen ARM/FEX comparison](#historical-baseline-af9bea0) describes `af9bea0`, not the settings available now. The current review includes the worktree changes after `343d4b1`, notably the Discord identity adapter, NTSync selection, Game Mode eligibility, Unreal controls and native alerts. It is a code-path review, not a claim about any installed bundle. Check `hello` receipts for the **selected** runtime, not the Apple Silicon Wine capability list or another runner's features.
+
+- **supported** — the named option reaches a consumer in the stated scope. **builtin** — behavior or migration exists, but the corresponding option is not a working switch. **missing** — absent or incomplete; read the notes for partial paths. **unrelated** — a different product or strictly backend-specific bookkeeping. A hidden switch alone never qualifies as unrelated.
+- The scope is part of the key. For example, `prefix.metalHUD` and `steam.FINEWINE_HUD` have different launch paths. `panel` and `category` grade navigation, not every setting on the page. `app` includes preference bookkeeping. Do not sum categories, backing fields, menu actions and nested options into a single parity percentage.
+- `prefix.keepFEXDownloadsInPrefix` is **not a portable consent field**. Profiles remain a bundle of settings, not a backup of Windows files or a grant of access to Mac folders. Matching the displayed profile name is not evidence of guest application.
+
+**What the new switches prove:** `fex.sync-mode.v1` selects a wait policy; it does not establish that a process actually used the fast backend. `fex.game-mode.v1` requests eligibility, not OS activation. `fex.unreal-settings.v1` carries an INI policy for eligible installed programs. `fex.unreal-videos.v1` selects a Media Foundation decoder policy, **not successful video playback**. `fex.native-alerts.v1` advertises an integrated implementation, **not a profile switch**. Discord automatic selection uses the saved executable of an unambiguous launch, **not a guest process monitor**.
+
+## Re-audit
+
+```sh
+python3 -B tests/test-fex-settings-inventory.py                 # current worktree, including new source files
+python3 -B tests/test-fex-settings-inventory.py --baseline      # frozen af9bea0, local Git objects only
+python3 -B tests/test-fex-settings-inventory.py --ref HEAD      # committed source against the current review
+python3 -B tests/test-fex-settings-inventory.py --json          # expanded rows: ARM, FEX, acceptance, choices
+python3 -B tests/test-fex-settings-inventory.py --summary       # reproduce the Markdown status table
+```
+
+The default and `--worktree` are equivalent. `--ref af9bea0` selects the historical review; other refs use current expectations. Python 3.9+, no GUI, Swift build, prefix, live process queries, personal data or network. Output modes write to stdout only; check the test exit status. The checker reads declarations, control catalogs, feature names and consumer references. It does not prove runtime behavior. New UI-only actions or a changed meaning behind an unchanged key still need human review.
+
+For a change, inspect the UI, persistence, effective launch policy, final reader and negative control. Update the **current evidence** row, never the historical status. Add new action witnesses in the test where needed. After reviewing changes, replace only the marked table with `--summary` output and rerun both checks; a table mismatch until then is intentional. Neither output mode silently promotes an unreviewed setting.
+
+## Current inventory by scope
+
+<!-- current-inventory -->
+| Scope | Status | Count | Keys |
+|---|---|---:|---|
+| app | supported | 25 | `DiscordApplicationID` `DiscordAutoApplicationID` `DiscordPresence` `FineWineAccentPalette` `FineWineSettingsIconStyle` `FineWineSidebarLayout` `HideSteamPrefixes` `LaunchLogLimitMiB` `LaunchLogsUnlimited` `MenuPanelLayout` `MenuPanelListHeight` `PrefixTags` `PrefixTagsDeleted` `PreviousExecutableHandlers` `ShaderOverlayDetail` `ShaderOverlayLastShownDetail` `ShowPrefixesOnDisconnectedDrives` `ShowStatusWindow` `SidebarCollapsedGroups` `SidebarHiddenGroups` `UpdateChannel` `UpdateChecksAutomatically` `UpdateLastChecked` `UpdateSkippedTag` `finewine_language` |
+| app | missing | 5 | `OpenedFilePolicy` `PrepareShadersInBackground` `ShaderCacheLimitsPerPrefix` `ShaderListOffersShown` `SyncShaderListsWithICloud` |
+| app | unrelated | 2 | `MacFolderRefusalsIgnored` `MacFoldersExplained` |
+| prefix | supported | 34 | `automaticDPI` `checkRewrittenCode` `compactBlockRecords` `debugChannels` `dllOverrides` `dpi` `environment` `fastX87` `fullScreenMode` `gameMode` `keepFEXDownloadsInPrefix` `leftOptionIsAlt` `macStyleIcons` `matchAudioDevicePeriod` `metalFXUpscaling` `metalHUD` `metalPipelineArchive` `nonUnicodeLanguage` `pipelineArchiveLimit` `rawMouse` `renderScale` `renderSizeEnabled` `retinaMode` `rightOptionIsAlt` `roundedWindows` `skipUnrealShaderSetup` `syncMode` `translateSingleBlocks` `tuneShaderCompilation` `unrealEngineVideos` `useGlobalPipelineArchiveLimit` `virtualDesktop` `windowsBuild` `windowsVersion` |
+| prefix | builtin | 7 | `legacyDirect3DOnVulkan` `macMenuBar` `macMenus` `macMessageBoxes` `macProgressPanels` `macSystemFont` `nativeMacUIVersion` |
+| prefix | missing | 38 | `aceKernelCallbacks` `debugLogging` `direct3D12Backend` `direct3D9Backend` `dlssThroughMetalFX` `dualSenseAsDualShock4` `dualSenseBluetoothAsWired` `dualSenseEdgeAsDualSense` `dualSenseImprovedRumble` `dualSenseTriggerL2` `dualSenseTriggerL2Strength` `dualSenseTriggerR2` `dualSenseTriggerR2Strength` `dualSenseTriggerReplace` `dualSenseXInput` `foldersKeptInPrefix` `gameFixChanges` `gameFixes` `graphicsBackend` `hideHypervisor` `hideWineExports` `liveMacControls` `macAppearance` `macColorFontPanels` `macDockAndNotifications` `macFileDialogs` `mesaShaderLimit` `nativeDisplayMode` `reportNvidiaGPU` `restoreGamma` `starRailWorkarounds` `startWineAhead` `steamForHoYoverse` `streamlineLog` `trustFineWineNVNGX` `useGlobalMesaShaderLimit` `vulkanDriver` `zeroPages` |
+| program | supported | 8 | `arguments` `environment` `id` `name` `runnerKey` `shortcutPath` `windowsPath` `workingDirectory` |
+| program | missing | 3 | `iconPath` `isCommand` `openGLThroughDirect3D9` |
+| profile | supported | 3 | `id` `name` `settings` |
+| action | supported | 17 | `associations` `clearCache` `command` `login` `newWithProfile` `profileChoose` `profileDetach` `profileImportTarget` `profileKeep` `profileManage` `profilePreview` `profileSave` `profileShare` `profileUpdate` `steamChoice` `steamPage` `steamTool` |
+| action | missing | 14 | `discoverPrograms` `duplicate` `gameFiles` `hang` `health` `importBottle` `installer` `liveUpscale` `movePrefix` `report` `runtimeInstall` `runtimeRegenerate` `snapshots` `winetricks` |
+| action | unrelated | 2 | `runtimeMove` `runtimeRemove` |
+| bottle | unrelated | 5 | `backend` `fpsCap` `metalHUD` `msync` `upscaling` |
+| budget | supported | 2 | `input` `unlimited` |
+| category | supported | 8 | `advanced` `appearance` `diagnostics` `folders` `general` `graphics` `input` `performance` |
+| command | missing | 2 | `extraChannels` `file` |
+| desktop | supported | 2 | `height` `width` |
+| dll | supported | 3 | `id` `name` `order` |
+| draft | supported | 3 | `executable` `name` `workingDirectory` |
+| drives | supported | 3 | `customFolders` `defaultDrive` `drives` |
+| fix | supported | 1 | `processorLimit` |
+| fix | missing | 2 | `added` `off` |
+| kind | supported | 9 | `dllOverrides` `heapDelayFree` `heapTopDown` `heapZeroMemory` `ignoreStartupShowWindow` `launchArguments` `noSHAInOpenSSL` `processorLimit` `unrealEngine` |
+| kind | missing | 2 | `kosmicKrispFakeDepthBounds` `startupDialogs` |
+| known | supported | 5 | `WINE_CPU_TOPOLOGY` `WINE_HEAP_DELAY_FREE` `WINE_HEAP_TOP_DOWN` `WINE_HEAP_ZERO_MEMORY` `WINE_IGNORE_STARTUP_SHOW_WINDOW` |
+| known | missing | 20 | `FEX_SMCGRANULE` `FINEWINE_ACTIVATION_FIXES` `FINEWINE_AUDIO_FOLLOW_OUTPUT` `FINEWINE_BREAK_JOIN_DEADLOCK` `FINEWINE_CHROMIUM_FLAGS` `FINEWINE_COMMAND_SHORTCUTS` `FINEWINE_DISPLAY_RESYNC` `FINEWINE_DUALSTACK_IPV4_OPTIONS` `FINEWINE_EAGER_CODE_MAP` `FINEWINE_EMULATE_MODES` `FINEWINE_FORCE_ACTIVATION` `FINEWINE_GAME_INPUT_SOURCE` `FINEWINE_GAME_PRESENCE` `FINEWINE_KEEP_CAMERA_ROWS` `FINEWINE_MAC_DROPDOWNS` `FINEWINE_NO_REDIST_STANDIN` `FINEWINE_PRECISE_PAGES` `MESA_SHADER_CACHE_MAX_SIZE` `WINE_DISABLE_SFN` `WINE_RAM_REPORTING_BIAS` |
+| limits | supported | 1 | `archive` |
+| limits | missing | 1 | `mesa` |
+| metadata | supported | 9 | `createdAt` `id` `name` `profileID` `programs` `runnerTarget` `runtimeID` `settings` `tagIDs` |
+| metadata | missing | 1 | `steamAppID` |
+| metadata | unrelated | 3 | `appliedAppearance` `appliedSettings` `neverAskToUpgradeRuntime` |
+| panel | supported | 10 | `about` `appearance` `discord` `general` `runtimes` `shaders` `steam` `storage` `support` `updates` |
+| share | supported | 3 | `kind` `profile` `version` |
+| steam | missing | 12 | `FINEWINE_D3D12` `FINEWINE_DLSS` `FINEWINE_FULLSCREEN` `FINEWINE_GAME_MODE` `FINEWINE_GRAPHICS` `FINEWINE_HUD` `FINEWINE_METALFX` `FINEWINE_NVIDIA` `FINEWINE_RAW_MOUSE` `FINEWINE_RENDER_SCALE` `FINEWINE_SYNC` `FINEWINE_VULKAN` |
+| tag | supported | 3 | `color` `id` `name` |
+| tool | supported | 7 | `control` `notepad` `regedit` `taskmgr` `uninstaller` `winecfg` `winefile` |
+| tool | missing | 1 | `cmd` |
+| variable | supported | 3 | `id` `name` `value` |
+<!-- /current-inventory -->
+
+## Current evidence updates
+
+`same` inherits only the ARM consumer or acceptance condition from that key's historical row. All other rows retain the baseline classification unless superseded here. This is an overlay, **not** a second set of options. Historical line numbers are for `git show af9bea0:<path>`; new line references identify the integration source at review time. See `finewine-app/Sources/{FineWine,FineWineCore}` for Swift basenames, `scripts/fex-x64/` for runner scripts and `tests/runtime/fex-x64-launch.c` for the child environment. `plan.*` and `policy.*` are fields of `DarwinFEXPlan` and `DarwinFEXLaunchPolicy.Projection`; `hello.*` is a feature case, not proof of permission or effective rendering.
+
+| Scope | Keys | ARM / app consumer | FEX | FEX evidence or gap | Acceptance condition |
+|---|---|---|---|---|---|
+| action | `profileImportTarget` | same | supported | ProfilePreviewSheet:36,49 uses RunnerPresentation and FEXProgramDraft:17; global and preselected entries share the receipt | Correct x64 target plus confirmed FEX, no generic VM; missing or stale target cannot apply. |
+| action | `profilePreview` | same | supported | ProfilePreviewSheet:73 and FEXProfileApplication:18 partition stored and edited changes before AppModel:1825 | Compare supported vs stored-only groups; preserve the full library copy and previous settings, never transfer permission. |
+| category | `folders` `input` | same | supported | ConfigurationTab:138 and RunnerViews:41 gate independent subsets | Remove each receipt separately; no DualSense controls implied. |
+| category | `general` `advanced` `performance` `graphics` | same | supported | ConfigurationTab:74,84,113,117 adds negotiated registry, archive, audio, launch and environment routes | Search must track visible options when the same manifest gets a changed receipt. |
+| prefix | `keepFEXDownloadsInPrefix` | PrefixSettings:620 FEX-specific private default; ARM still uses foldersKeptInPrefix | supported | DarwinFEXPlan:100 plan.keepDownloads and hello.folders; DarwinFEXDownloads:22 and PrefixService+Runner:199 separately require local consent | Test old file, shared false, local copy, new UUID, moved path, explicitly authorized target, then revoke. Never use a real Downloads directory. |
+| prefix | `foldersKeptInPrefix` | same | missing | RunnerViews:91 intentionally does not infer FEX consent from the ARM folder list | No migration of the ARM list into host access; new FEX control is separate. |
+| prefix | `windowsVersion` `windowsBuild` `virtualDesktop` `dllOverrides` | same | supported | DarwinFEXRegistry:39 plan.wineRegistry with hello.registry → run-fex:136 and wine-session.sh:78 ownership commit | same |
+| desktop | `width` `height` | same | supported | DarwinFEXRegistry:52 checks representability and renders desktop edits | same |
+| dll | `id` `name` `order` | same | supported | DarwinFEXRegistry:45 sorted normalized names, runner.py:441 prior registry state | same |
+| prefix | `leftOptionIsAlt` `rightOptionIsAlt` `rawMouse` | same | supported | DarwinFEXInput:17 plan.input with hello.input → run-fex:285 WSD only | same |
+| prefix | `matchAudioDevicePeriod` | same | supported | DarwinFEXInput:20 plan.input with hello.audioPeriod → run-fex:363 playback hint | Compare >10 ms through 100 ms vs no hint, disabled and changed device at next launch. |
+| app | `ShaderCacheLimitsPerPrefix` | same | missing | Runner:343 transmits global DXMT size with hello.pipelineArchive; not the Mesa budget | Check independent inherited and explicit values; Mesa remains absent. |
+| limits | `archive` | same | supported | Runner:343 → runner.py:498 → DarwinFEXGraphics:26 → graphics.py:11 DXMT only | Verify finite, unlimited and disabled separately for a matching DXMT build. |
+| budget | `input` `unlimited` | same | supported | DarwinFEXGraphics:29 and graphics.py:16 validate DXMT size, not Mesa | Finite GiB→MiB, zero sentinel, omitted disabled, reject Bool and overflow. |
+| prefix | `metalPipelineArchive` `useGlobalPipelineArchiveLimit` `pipelineArchiveLimit` | same | supported | DarwinFEXPlan:99 plan.dxmt with hello.pipelineArchive → graphics.py:28 renderer only | same |
+| prefix | `environment` | same | supported | DarwinFEXPlan:128 plan.locale and DarwinFEXLaunchPolicy:155 policy.windowsEnvironment with hello.launchPolicy; runner.py:579 private Windows data | Custom allowed Windows values stay out of host/bootstrap. Verify reserved names, empty values, duplicates and explicit controls. |
+| variable | `id` `name` `value` | same | supported | DarwinFEXLaunchPolicy:165 validates and partitions controls and ordinary Windows variables | Test case-folded duplicate and reserved keys, size limits and malformed values. |
+| program | `environment` | same | supported | PrefixService+Runner:232 private invocation for path and run-file, not probes; PrefixDetailView:461 editor gate | Same EXE, two saved entries, separate environment overrides and no variables in the logged argument list. |
+| action | `command` | same | supported | RunCommandSheet:150 runner-aware environment filter, PrefixService+Runner:225 host EXE command | Switch target, preserve allowed values without carrying Wine-only controls. CommandLog and shell associations remain separate gaps. |
+| prefix | `gameFixes` `gameFixChanges` | same | missing | DarwinFEXLaunchPolicy:88 policy.guestEnvironment and policy.prependArguments; supported subset with separate UE policy, not startup dialogs or every driver-specific fix | Exercise known and added switches, commands and opt-outs, retain unrelated entries without applying them. |
+| fix | `off` `added` | same | missing | DarwinFEXLaunchPolicy:74,88 selected switches, DLL and argument exclusions only | Unsupported entries stay visible in stored-only section. |
+| fix | `processorLimit` | same | supported | DarwinFEXLaunchPolicy:109 → run-fex:371 → heap-series.py:121 Wine reported count, not physical binding | Compare accepted 1–64 vs invalid values and Wine topology; do not assume hardware affinity. |
+| kind | `heapDelayFree` `heapZeroMemory` `heapTopDown` `processorLimit` `noSHAInOpenSSL` `ignoreStartupShowWindow` | same | supported | DarwinFEXLaunchPolicy:74 → run-fex:368 validated guest controls, heap-series.py:55,121 | same |
+| kind | `dllOverrides` `launchArguments` | same | supported | DarwinFEXLaunchPolicy:92,123 policy.prependArguments and policy.dllOverrides for approved libraries only | Compare explicit vs known library order, opt-out and deduplication on real program path vs command fixture. |
+| known | `WINE_HEAP_DELAY_FREE` `WINE_HEAP_ZERO_MEMORY` `WINE_HEAP_TOP_DOWN` `WINE_CPU_TOPOLOGY` `WINE_IGNORE_STARTUP_SHOW_WINDOW` | same | supported | DarwinFEXLaunchPolicy:78 allowed controls and run-fex:368 checked guest values | Verify validated settings reach the guest on the negotiated path and cannot replace host controls. |
+| action | `clearCache` | same | supported | ConfigurationTab:1345 → DarwinFEXShaderCaches:78,84,97 locks and checks owner before clearing dxmt-cache and dxmt-pipelines; no shared cache removal | Require installed FEX metadata, inactive UUID lock and unlinked fixture directories. Reject a busy state and another owner's cache. |
+| app | `DiscordAutoApplicationID` | AppModel:846,881 → DiscordApplications:158 catalog ranking | supported | AppModel:855–862 uses FEXDiscordIdentity:9 at launch and during startup grace; nil delegates only non-FEX to PrefixService:339 | Fixture-only: verify EXE fallback for a custom label, Steam/name/alias priority and no ambiguity or stale command match. Not discovery of later children. |
+| prefix | `syncMode` | PrefixSettings:1055 WINEMSYNC, PrefixService:249 restart | supported | RunnerViews:46,63 hello.syncMode → DarwinFEXPlan:103 plan.ntSync → run-fex:435 supervisor LKD_NTSYNC | Standard sends 0; fast leaves LKD default. A separate wait/backend trace is needed to verify active NTSync; neither choice proves speed. |
+| prefix | `gameMode` | LaunchPlan:595 loader eligibility | supported | RunnerViews:47 hello.gameMode → DarwinFEXPlan:104 plan.gameMode; runner.py:545 gameCandidate → display-identity.py:152,261 temporary bundle eligibility | On/off and graphical game vs tool, command or probe; verify category and Game Mode keys, not OS activation. |
+| prefix | `skipUnrealShaderSetup` | LaunchPlan:712,723 shared UE policy | supported | DarwinFEXPlan:105 plan.unreal with hello.unrealSettings → runner.py:637 → FineWineRunnerPlan.main:13 → DarwinFEXUnreal:27 | On a synthetic installed C: project under the state lock, check set/undo, no project and command exclusions. No changes to a host game folder. |
+| prefix | `tuneShaderCompilation` | LaunchPlan:289,306,711 Metal concurrency and UE workers | supported | DarwinFEXPlan:90 plan.tuneShaderCompilation, hello.shaderOverlay → run-fex:314 renderer; separate plan.unreal with hello.unrealSettings → LaunchPlan:725 UE thread setting | Distinguish DXMT compilation, engine-specific INI and the overlay; test each receipt independently. |
+| prefix | `unrealEngineVideos` | PrefixSettings:1088 Media Foundation opt-in | supported | DarwinFEXUnreal:12 plan.unreal videos under hello.unrealVideos → run-fex:363 guest FINEWINE_UNREAL_ENGINE_VIDEOS → shared-wine.py:44 patch 0274 | Verify presence vs omission for the MF system-memory control only. Actual codec, playback and frame presentation are unverified. |
+| kind | `unrealEngine` | LaunchPlan:710,718 table-driven overrides | supported | FEXProfileApplication:91 known opt-out, DarwinFEXUnreal:44 and LaunchPlan:718 derive eligible UE edits | Check known ID, disabled kind, absent project, preserving unrelated keys and rollback. |
+| prefix | `macMessageBoxes` | PrefixSettings:1076 standard Wine alert opt-out | builtin | DarwinFEXPlan:18 hello.nativeAlerts → runner.py:670 native guest receipt; shared-wine.py:49 and build-host.sh:149 stage bridge and AppKit alert renderer. No switch in the plan. | Check present/absent receipt, ordinary message-box return values and fallback separately. Profile false is not an opt-out or proof all dialogs are native. |
+| prefix | `debugLogging` | same | missing | DarwinFEXPlan:112 plan.debugChannels and DarwinFEXLaunchPolicy:129 policy.debugChannels override plus DarwinFEXGraphics:23 plan.dxmt archive logging; still not ARM's full diagnostic set | WINEDEBUG override may silence the guest independently of archive diagnostics. |
+| command | `file` `extraChannels` | same | missing | RunCommandSheet:157 per-invocation CommandLog still disabled for runners; command variables are a separate feature | Change extra channels and file independent of guest variable support. |
+| program | `arguments` `workingDirectory` | same | supported | PrefixService+Runner:231,242 uses typed invocation on eligible paths, runner.py:466,642 stages argv and cwd, keyed fallback uses existing arguments | Check a leading dash, empty argument, program with spaces and explicit C: cwd; run-file still lacks cwd. |
+| known | `WINE_RAM_REPORTING_BIAS` | same | missing | DarwinFEXLaunchPolicy:74,155 does not carry the RAM preset even though CPU reporting is now selectable | Do not infer memory policy support from CPU count tests. |
+| action | `health` | same | missing | PrefixHealth:59 runnerNotChecked remains a notice, runner.py:778 only verifies state | No false healthy result for an empty metadata folder. |
+
+### Current consumer checks
+
+- **Launch:** `DarwinFEXLaunchPolicy` divides ordinary child variables, reviewed Wine controls and DLL orders. `runner.py` writes private Windows data and `wine-session.sh` hands the optional file to `fex-x64-launch.c:97–129,299` before CreateProcessW. This is not arbitrary host environment inheritance.
+- **Feature gates:** compare `RunnerViews.shows…`, the two Swift feature enums, `runner.py`'s `NATIVE_UI` and `SETTINGS_CONSUMERS` maps, `build.py` receipts, helper projections and final readers. A missing receipt must not promote a control. `macMessageBoxes` is a standard Wine control; FEX alerts are bundled like menus, progress and fonts.
+- **NTSync:** the runner maps shared fast/standard preferences to Linux LKD policy, not ARM Mach MSync. `patches/fex-darwin/abi12/0013-ntsync-backend-trace.patch` provides a way to distinguish the actual Wine backend in a separately authorized run. No backend trace was collected here.
+- **Global cache:** `ShaderCacheLimitsPerPrefix` is a pair. Its DXMT archive member is supported through the global override and typed renderer path; Mesa is not. A private shader DB, Metal archive, live overlay and a background recipe list are four different things.
+
+### Remaining limitations
+
+- **Storage and backup:** `PrefixService+Copies:10–61` checks active names and then local Wine activity. `PrefixSnapshots:180–205,263–325,333–357` copies the metadata folder, including for “keep current”; `Prefix:309–345` gives duplicates new IDs and deletes the local folder. `runner.py:168–213` locates state separately and checks the recorded owner path. In-place restore cannot roll back guest files; restore-as-new and duplicate do not clone the guest; moving initialized metadata can fail ownership checks. Deleting metadata is not proof of guest deletion. An implementation needs a stopped/locked runner-side operation, transactional rollback and explicit ownership handling, or it must decline before making changes. Never copy host mounts or consent. Profile backup via `AppModel:1811` only retains settings.
+- **Tools:** `FineWineApp:214`, `MainWindow:1161` and `ShellViews:233` still enumerate all Wine tools. `PrefixService+Runner:46–56` maps eight tools. Only seven names occur in `runner.py:43–48`; no interactive `cmd` entry. `AppModel:1100` switches discovery to the fixed catalog, not an installed-program scan. `PrefixHealth:59` still reports not checked. Validate capability and destination before offering a tool; a dispatch name alone is not a successful launch.
+- **Global reach:** the overlay detail is live IPC; the global DXMT limit is a typed per-launch value, not inherited preferences in a second process. Background preparation/list exchange, Mesa capacity, live upscaling from the app menu, Steam play/channel and complete guest child discovery for automatic presence remain distinct gaps. App language, theme, login, log retention and updater remain host services; they require no guest variables.
+
+
+### Discord automatic application selection
+
+`AppModel.refreshDiscord()` gates presence separately from automatic selection. The catalog matches Steam ID → name → alias → non-generic EXE; unmatched automatic lookup uses the built-in application, not the manual custom ID. `RunnerProcesses` tracks the launch label, not the guest process tree. A keyed probe, saved command, ambiguous label or empty running list is not evidence of a running guest executable. The original one-minute startup branch used the first program with a matching label; a duplicate is not a safe tie-breaker.
+
+The independent `FEXDiscordIdentity.executableNames(in:running:)` in `FineWineCore/MacIntegration` provides a local, basename-only launch hint. Pass `prefix.metadata` and the **same** `runningProgramNames` snapshot. `nil` means use the original non-FEX path; `[]` means no reliable FEX hint and **must not** trigger a host scan. A unique installed C: EXE can supply a lowercased leaf; a child started later by a launcher is still unknown. Reuse the existing catalog filter and ranking; never use the label as a path, command, network query or process-discovery key. `FEXDiscordIdentityTests` uses synthetic in-memory fixtures only. The worktree now calls this helper in `AppModel:856–862`, including the startup grace branch. No presence is sent by the adapter or its tests. A launcher-to-child handoff still needs separate guest evidence.
+
+## Historical baseline: af9bea0
+
+<details>
+<summary>Archived field-by-field evidence and acceptance checks — historical statuses only</summary>
+
+<!-- historical-af9bea0 -->
 
 Baseline: `af9bea0ecd5219157a0e289d45fd8f86e70d6a41`
 
 **ISSUES — a saved setting is not necessarily an effective setting.** This is a source audit of the FineWine app, not a measurement of a running prefix. The comparison is with the standard ARM Wine path when its required capability is present. It does not assume that a generic VM runner, an old FEX bundle and a verified FEX display have the same features.
 
-The most misleading cases at this revision:
+The most misleading cases **at af9bea0, not today**:
 
 1. The program editor accepts environment entries which never reach `launch`. The prefix environment editor is hidden; the plan only passes four locale names. Presets are not an exception.
 2. A profile can store and replace **all** prefix settings, including invisible ones. The import target picker excludes runners but the prefix's own chooser and new-prefix sheet do not. Neither a successful save nor the absence of an “unapplied” badge proves guest application.
@@ -19,13 +159,7 @@ The most misleading cases at this revision:
 - ARM: `AppModel:556` saves the draft. `PrefixService:219–271` validates, handles folders and registry deltas, refreshes applied state. `LaunchPlan:320–351,825–907` merges launch settings, program overrides and fixes. The runner returns before both native paths (`PrefixService:220,681`). `runner.py:165–188,425–472` reads metadata and invokes `FineWineRunnerPlan.main:9–15`; `DarwinFEXPlan:33–94` and `run-fex:253–367` split **guest Wine**, **FEX compiler**, **WSD display** and **DXMT renderer** settings. Never forward arbitrary host variables to close a gap.
 - `RunnerViews:5–85` and `ConfigurationTab:64–102` gate *both search and presentation*. Require the correct runtime ID, protocol, `fex.darwin.v1` and, for display settings, `fex.display.v1`. Test missing, stale, mismatched and present receipts separately (`runner.py:546–630`). A feature string is not visual evidence. A bundle without verified support must not advertise a switch. Repeat tests on a new and a reused disposable prefix; change one setting, verify the named sink and its negative control, then revert. The last column is **acceptance work**, not a list of executed tests.
 
-```sh
-python3 -B tests/test-fex-settings-inventory.py              # pinned source, current inventory
-python3 -B tests/test-fex-settings-inventory.py --worktree  # review pending integration
-python3 -B tests/test-fex-settings-inventory.py --ref HEAD  # review another local tree
-```
-
-The test uses Python 3.9+ and local Git objects. No Swift build, GUI, prefix, user defaults, network or installed runner. It checks the two-way inventory, source locations, option sets, plan outputs and selected input routes. It does **not** prove UI reachability, runtime behavior or binary parity. For updates, review the changed control, ARM consumer, FEX gate, transport and final reader; edit the relevant row and test condition, update the pinned revision and anchors together, then rerun both checks. Keep unsupported fields in the manifest. Add new non-persisted entry points to `ACTIONS` in the test. A new UI-only control or a changed implementation behind an unchanged key still needs human review.
+Reproduce this historical section with `python3 -B tests/test-fex-settings-inventory.py --baseline`. The current inventory and maintenance instructions are above.
 
 ## Global settings and app-wide surfaces
 
@@ -313,40 +447,4 @@ These are Swift case names, **not** necessarily the raw wire values. Their statu
 2. **Transport:** compare typed Swift plan and mocked runner inputs in `tests/test-fex-x64-runner.py`, `test-fex-x64-font-plan.py` and `test-fex-x64-locale.py`. Test separate guest/WSD/renderer environments and an older helper. Do not promote solely because a variable appears in a plan or a preference is writable.
 3. **Runtime:** for a future authorized run, use an isolated disposable fixture with an actual x64 consumer and a negative control. Verify the guest value, visible surface or file effect, as applicable. Avoid real prefixes, real account/profile data and privileged host paths. Include proof for both directions of a switch and its dependencies. The inventory check is intentionally independent of these runs.
 
-## Integration delta
-
-This overlay is **not part of af9bea0**. The baseline has 78 prefix fields (17 supported, 6 built in, 55 missing or partial); the integration inventory below has 79 (30 supported, 6 built in, 43 missing or partial). These are source classifications, not runtime test counts. It tracks the parallel settings work at the source level. For a tree with `RunnerHello.FEXSettingsFeature`, the inventory test overlays only these keys. `same` retains the original ARM consumer or acceptance condition. New anchors refer to the integration sources, not the frozen tree. `hello.*` now includes the six settings receipts; `policy.*` denotes the separate `DarwinFEXLaunchPolicy` projection for an eligible Windows program. A runner built before this work does not acquire support by updating the app. Check signed package contents as well as `runner.py:674` before a release.
-
-| Scope | Keys | ARM / app consumer | FEX | FEX evidence or gap | Acceptance condition |
-|---|---|---|---|---|---|
-| action | `profileImportTarget` | same | supported | ProfilePreviewSheet:36,49 uses RunnerPresentation and FEXProgramDraft:17; global and preselected entries share the receipt | Correct x64 target plus confirmed FEX, no generic VM; missing or stale target cannot apply. |
-| action | `profilePreview` | same | supported | ProfilePreviewSheet:73 and FEXProfileApplication:18 partition stored and edited changes before AppModel:1825 | Compare supported vs stored-only groups; preserve the full library copy and previous settings, never transfer permission. |
-| category | `folders` `input` | same | supported | ConfigurationTab:132 and RunnerViews:41 gate independent subsets | Remove each receipt separately; no DualSense controls implied. |
-| category | `general` `advanced` `performance` `graphics` | same | supported | ConfigurationTab:74,84,113,117 adds negotiated registry, archive, audio, launch and environment routes | Search must track visible options when the same manifest gets a changed receipt. |
-| prefix | `keepFEXDownloadsInPrefix` | PrefixSettings:620 FEX-specific private default; ARM still uses foldersKeptInPrefix | supported | DarwinFEXPlan:92 plan.keepDownloads and hello.folders; DarwinFEXDownloads:22 and PrefixService+Runner:199 separately require local consent | Test old file, shared false, local copy, new UUID, moved path, explicitly authorized target, then revoke. Never use a real Downloads directory. |
-| prefix | `foldersKeptInPrefix` | same | missing | RunnerViews:91 intentionally does not infer FEX consent from the ARM folder list | No migration of the ARM list into host access; new FEX control is separate. |
-| prefix | `windowsVersion` `windowsBuild` `virtualDesktop` `dllOverrides` | same | supported | DarwinFEXRegistry:39 plan.wineRegistry with hello.registry → run-fex:136 and wine-session.sh:78 ownership commit | same |
-| desktop | `width` `height` | same | supported | DarwinFEXRegistry:52 checks representability and renders desktop edits | same |
-| dll | `id` `name` `order` | same | supported | DarwinFEXRegistry:45 sorted normalized names, runner.py:441 prior registry state | same |
-| prefix | `leftOptionIsAlt` `rightOptionIsAlt` `rawMouse` | same | supported | DarwinFEXInput:17 plan.input with hello.input → run-fex:285 WSD only | same |
-| prefix | `matchAudioDevicePeriod` | same | supported | DarwinFEXInput:20 plan.input with hello.audioPeriod → run-fex:363 playback hint | Compare >10 ms through 100 ms vs no hint, disabled and changed device at next launch. |
-| app | `ShaderCacheLimitsPerPrefix` | same | missing | Runner:343 transmits global DXMT size with hello.pipelineArchive; not the Mesa budget | Check independent inherited and explicit values; Mesa remains absent. |
-| limits | `archive` | same | supported | Runner:343 → runner.py:498 → DarwinFEXGraphics:26 → graphics.py:11 DXMT only | Verify finite, unlimited and disabled separately for a matching DXMT build. |
-| budget | `input` `unlimited` | same | supported | DarwinFEXGraphics:29 and graphics.py:16 validate DXMT size, not Mesa | Finite GiB→MiB, zero sentinel, omitted disabled, reject Bool and overflow. |
-| prefix | `metalPipelineArchive` `useGlobalPipelineArchiveLimit` `pipelineArchiveLimit` | same | supported | DarwinFEXPlan:91 plan.dxmt with hello.pipelineArchive → graphics.py:28 renderer only | same |
-| prefix | `environment` | same | supported | DarwinFEXPlan:115 plan.locale and DarwinFEXLaunchPolicy:155 policy.windowsEnvironment with hello.launchPolicy; runner.py:579 private Windows data | Custom allowed Windows values stay out of host/bootstrap. Verify reserved names, empty values, duplicates and explicit controls. |
-| variable | `id` `name` `value` | same | supported | DarwinFEXLaunchPolicy:165 validates and partitions controls and ordinary Windows variables | Test case-folded duplicate and reserved keys, size limits and malformed values. |
-| program | `environment` | same | supported | PrefixService+Runner:232 private invocation for path and run-file, not probes; PrefixDetailView:461 editor gate | Same EXE, two saved entries, separate environment overrides and no variables in the logged argument list. |
-| action | `command` | same | supported | RunCommandSheet:150 runner-aware environment filter, PrefixService+Runner:225 host EXE command | Switch target, preserve allowed values without carrying Wine-only controls. CommandLog and shell associations remain separate gaps. |
-| prefix | `gameFixes` `gameFixChanges` | same | missing | DarwinFEXLaunchPolicy:88 policy.guestEnvironment and policy.prependArguments; supported subset only, not startup dialogs or UE edits | Exercise known and added switches, commands and opt-outs, retain unrelated entries without applying them. |
-| fix | `off` `added` | same | missing | DarwinFEXLaunchPolicy:74,88 selected switches, DLL and argument exclusions only | Unsupported entries stay visible in stored-only section. |
-| fix | `processorLimit` | same | supported | DarwinFEXLaunchPolicy:109 → run-fex:371 → heap-series.py:121 Wine reported count, not physical binding | Compare accepted 1–64 vs invalid values and Wine topology; do not assume hardware affinity. |
-| kind | `heapDelayFree` `heapZeroMemory` `heapTopDown` `processorLimit` `noSHAInOpenSSL` `ignoreStartupShowWindow` | same | supported | DarwinFEXLaunchPolicy:74 → run-fex:368 validated guest controls, heap-series.py:55,121 | same |
-| kind | `dllOverrides` `launchArguments` | same | supported | DarwinFEXLaunchPolicy:92,123 known argument prepend and approved libraries only | Compare explicit vs known library order, opt-out and deduplication on real program path vs command fixture. |
-| known | `WINE_HEAP_DELAY_FREE` `WINE_HEAP_ZERO_MEMORY` `WINE_HEAP_TOP_DOWN` `WINE_CPU_TOPOLOGY` `WINE_IGNORE_STARTUP_SHOW_WINDOW` | same | supported | DarwinFEXLaunchPolicy:78 allowed controls and run-fex:368 checked guest values | Verify validated settings reach the guest on the negotiated path and cannot replace host controls. |
-
-### Integration findings still requiring separate work
-
-- **Storage and backup:** `PrefixService+Copies:10–61` checks active names and then local Wine activity. `PrefixSnapshots:180–205,263–325,333–357` copies the metadata folder, including for “keep current”; `Prefix:309–345` gives duplicates new IDs and deletes the local folder. `runner.py:168–213` locates state separately and checks the recorded owner path. In-place restore cannot roll back guest files; restore-as-new and duplicate do not clone the guest; moving initialized metadata can fail ownership checks. Deleting metadata is not proof of guest deletion. An implementation needs a stopped/locked runner-side operation, transactional rollback and explicit ownership handling, or it must decline before making changes. Never copy host mounts or consent. Profile backup via `AppModel:1811` only retains settings.
-- **Tools:** `FineWineApp:214`, `MainWindow:1161` and `ShellViews:233` still enumerate all Wine tools. `PrefixService+Runner:46–56` maps eight tools. Only seven names occur in `runner.py:43–48`; no interactive `cmd` entry. `AppModel:1100` switches discovery to the fixed catalog, not an installed-program scan. `PrefixHealth:59` still reports not checked. Validate capability and destination before offering a tool; a dispatch name alone is not a successful launch.
-- **Global reach:** the overlay detail is live IPC; the global DXMT limit is a typed per-launch value, not inherited preferences in a second process. Background preparation/list exchange, Mesa capacity, live upscaling from the app menu, Steam play/channel and complete executable discovery for automatic presence remain distinct gaps. App language, theme, login, log retention and updater remain host services; they require no guest variables.
+</details>
