@@ -193,7 +193,8 @@ extension PrefixService {
         let directory = prefix.directory
         let pidBox = LockedBox<Int32>(0)
         let notes = extraNotes + ["FineWine: runner \(setup.runtime.id) (\(runtimeName)), target \(target)"]
-        // RunnerClient logs argv. Never put program variables or the private argument list there.
+        let audit = DarwinFEXLaunchLog(prefix: prefix, log: log, logsRoot: paths.logs)
+        // Never put program variables or the private argument list in a log header.
         let request = try launchPolicy?.write()
         var command = arguments + (request.map { ["--launch-policy", $0.path] } ?? [])
         if DarwinFEXDownloads.isShared(in: prefix), setup.runtime.id == RuntimeStore.fexRunnerID,
@@ -202,10 +203,14 @@ extension PrefixService {
         }
         var started = false
         defer { if !started, let request { unlink(request.path) } }
-        let pid = try client.start(command, in: directory, log: log, notes: notes, result: result,
-                                   onLine: { line in events?(.progress(client.progress(of: line))) },
+        let pid = try client.start(command, in: directory, log: log, notes: notes + (audit?.notes ?? []), result: result,
+                                   onLine: { line in
+            audit?.record(line)
+            events?(.progress(client.progress(of: line)))
+        },
                                    onExit: { outcome in
             if let request { unlink(request.path) }
+            audit?.finish(outcome)
             RunnerProcesses.shared.remove(pidBox.get(), prefix: directory)
             events?(.ended(outcome, message: outcome.message(runtimeName: runtimeName, target: target)))
             onExit(outcome.status)

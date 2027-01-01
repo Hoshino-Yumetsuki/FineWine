@@ -574,7 +574,9 @@ public struct RunnerClient: Sendable {
         let fd = open(normalizedLog.path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0o644)
         guard fd >= 0 else { throw FineWineError(tr("error.step_failed", normalizedLog.lastPathComponent, Int(errno))) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        let header = notes + ["FineWine: \(executable.path) " + arguments.map(Self.quoted).joined(separator: " ")]
+        let heading = runtimeID == RuntimeStore.fexRunnerID ? DarwinFEXLaunchLog.header(for: arguments.first)
+            : "FineWine: \(executable.path) " + arguments.map(Self.quoted).joined(separator: " ")
+        let header = notes + [heading]
         try? handle.write(contentsOf: Data((header.joined(separator: "\n") + "\n").utf8))
 
         let process = Process()

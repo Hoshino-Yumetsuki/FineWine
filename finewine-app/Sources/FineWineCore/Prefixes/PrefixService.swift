@@ -490,6 +490,9 @@ public struct PrefixService {
     /// a Mac app icon when the prefix's programs are, so the shortcut and the program it
     /// starts look alike in the Dock.
     public static func iconData(for program: Program, in prefix: Prefix) -> Data? {
+        if prefix.metadata.runtimeID == RuntimeStore.fexRunnerID && (program.runnerKey ?? "").isEmpty {
+            return DarwinFEXProgramIcon.data(for: program, in: prefix)
+        }
         let macStyle = prefix.metadata.settings.macStyleIcons
         if let key = program.runnerKey {
             let png = runnerIconFile(forKey: key, in: prefix)
