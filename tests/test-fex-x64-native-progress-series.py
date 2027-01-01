@@ -81,14 +81,20 @@ class ProgressSeries(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             for name in ('programs/wineboot/wineboot.c', 'dlls/browseui/progressdlg.c',
-                         'dlls/wineobelisk.drv/obelisk.c', 'dlls/wineobelisk.drv/unixlib.h'):
+                         'dlls/wineobelisk.drv/obelisk.c', 'dlls/wineobelisk.drv/unixlib.h',
+                         'dlls/wineobelisk.drv/wsd_protocol.h'):
                 (folder / name).parent.mkdir(exist_ok=True, parents=True)
                 shutil.copyfile(base / name, folder / name)
             env = dict(PATH='/usr/bin:/bin', HOME=tmp, GIT_CEILING_DIRECTORIES=str(folder.parent))
             for p in PATCHES:
                 subprocess.run(['git', 'apply', '--recount', '--whitespace=error', '-'], cwd=folder,
                                env=env, input=PROGRESS['adapt'](p), text=True, check=True)
-            for number in ('0015', '0016', '0017'):
+            # Older merged fixtures stop before the focused-paste bridge. 0016
+            # now preserves 0008's reader cleanup. Reapply the real dependency,
+            # never splice a matching line into the fixture or skip a failed hunk.
+            before = (folder / 'dlls/wineobelisk.drv/obelisk.c').read_text()
+            required = () if 'static BOOL import_paste(' in before else ('0008',)
+            for number in (*required, '0015', '0016', '0017'):
                 bridge, = BRIDGE.parent.glob(number + '-*.patch')
                 subprocess.run(['git', 'apply', '--whitespace=error', bridge], cwd=folder, env=env, check=True)
             boot = (folder / 'programs/wineboot/wineboot.c').read_text()
