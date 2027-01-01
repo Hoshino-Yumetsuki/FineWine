@@ -190,10 +190,21 @@ class LocaleTransport(unittest.TestCase):
                              ['WINEARCH=win64'] if cmd[0].name == 'fexdarwin-run' else [])
         self.assertEqual(processes, defaults)
 
-    def test_control_appearance_only_changes_wsd_capability(self):
+    def test_control_capability_stays_on_wsd_and_grayscale_is_guest_only(self):
         key = 'FINEWINE_MAC_CONTROLS'
         defaults = self.launch(graphics=True)
-        self.assertEqual(defaults, self.launch(graphics=True, drawMacControls=True))
+        gray = 'FINEWINE_FEX_GRAY_TEXT'
+        with patch.dict(os.environ, {gray: '1'}):
+            self.assertEqual(defaults, self.launch(graphics=True))
+        self.assertNotIn(gray, str(defaults))
+        enabled = self.launch(graphics=True, drawMacControls=True)
+        for cmd, env in enabled:
+            self.assertNotIn(gray, env)
+            if cmd[0].name == 'fexdarwin-run':
+                i = cmd.index(gray + '=1')
+                self.assertEqual(cmd[i - 1], '--env')
+                del cmd[i - 1:i + 1]
+        self.assertEqual(enabled, defaults)
         processes = self.launch(graphics=True, drawMacControls=False)
         for cmd, env in processes:
             self.assertEqual(env.pop(key, None), '0' if cmd[0].name == 'wsd' else None)

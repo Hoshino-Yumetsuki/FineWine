@@ -330,8 +330,6 @@ def spawn_graphics(stack, env, scratch, cache, options, *, launch_id, input_file
         display_env['FINEWINE_PROGRAM_NAME'] = wsd.parents[2].stem
     # Only the signed host decides whether to offer offscreen AppKit parts.
     # Never turn this appearance preference into a generic guest UI override.
-    if type(options.get('drawMacControls', True)) is not bool:
-        fail('invalid FineWineCore control appearance')
     if options.get('drawMacControls') is False:
         display_env['FINEWINE_MAC_CONTROLS'] = '0'
     if options.get('macStyleIcons') is False:
@@ -398,6 +396,11 @@ def shared_downloads(options, home):
 def apply_guest_settings(options, variables):
     # FineWineCore has already merged the program, prefix and game policies.
     # Never let a guest setting replace the supervisor's Wine or filesystem controls.
+    # Only opt Wine into gray text for an explicit plan. The control switch stays on WSD.
+    if type(options.get('drawMacControls', True)) is not bool:
+        fail('invalid FineWineCore control appearance')
+    if options.get('drawMacControls') is True:
+        variables['FINEWINE_FEX_GRAY_TEXT'] = '1'
     if options.get('unreal', {}).get('videos') is True:
         variables['FINEWINE_UNREAL_ENGINE_VIDEOS'] = '1'
     period = options.get('input', {}).get('audioPeriod100ns')

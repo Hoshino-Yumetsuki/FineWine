@@ -79,9 +79,14 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
             for feature, (name, clients) in runner['NATIVE_MARKERS'].items():
                 parts = [('WSD', host), ('Unix', modules['x86_64-unix/wineobelisk.so'])]
                 parts.extend(('PE', modules[client]) for client in clients)
-                if feature == 'fex.native-controls.v1' and (
-                        b'drawMacControls' not in plan or b'drawMacControls' not in (output / 'run-fex').read_bytes()):
-                    continue
+                if feature == 'fex.native-controls.v1':
+                    relay = (output / 'run-fex').read_bytes()
+                    # The control background and GDI label are drawn by separate
+                    # modules. A re-staged old win32u must not qualify as the pair.
+                    if (b'drawMacControls' not in plan or b'drawMacControls' not in relay or
+                            b'FINEWINE_FEX_GRAY_TEXT' not in relay or
+                            b'FINEWINE_FEX_GRAY_TEXT\0' not in modules['x86_64-unix/win32u.so']):
+                        continue
                 if all(f'FineWine.{name}.{kind}.v1\0'.encode() in image for kind, image in parts):
                     extensions.append(feature)
             if extensions:

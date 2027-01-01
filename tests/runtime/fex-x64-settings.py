@@ -32,7 +32,7 @@ def exercise(smoke, home):
     marker.write_bytes(b'marker')
     exe = home / 'settings.exe'
     subprocess.run(['x86_64-w64-mingw32-gcc', '-O2', '-Wall', '-Wextra', '-Werror', '-municode', '-s',
-                    HERE / 'fex-x64-settings.c', '-o', exe, '-ladvapi32', '-lntdll', '-luser32'], env=smoke.env, check=True)
+                    HERE / 'fex-x64-settings.c', '-o', exe, '-ladvapi32', '-lntdll', '-luser32', '-lgdi32'], env=smoke.env, check=True)
     meta = smoke.prefixes['A'] / 'finewine.json'
     data = json.loads(meta.read_bytes())
     state = home / 'Library/Application Support/FineWine-FEX-Darwin' / data['id']
@@ -72,7 +72,8 @@ def exercise(smoke, home):
     if 'fex.appearance.v1' in features:
         # Resolve the actual Mac palette under the same isolated HOME. Never
         # change the system appearance, even for the dark/light controls.
-        settings = dict(nativeMacUIVersion=1, macAppearance=True)
+        # A Retina desktop's automatic DPI may avoid small-size gasp ranges entirely.
+        settings = dict(nativeMacUIVersion=1, macAppearance=True, automaticDPI=False, dpi=96)
         plan = subprocess.check_output([smoke.runner.parent / 'bin/FineWineRunnerPlan'],
                                        input=json.dumps(settings).encode(), env=smoke.env, timeout=10)
         script = base64.b64decode(json.loads(plan)['wineRegistry']['data']).decode('utf-16')

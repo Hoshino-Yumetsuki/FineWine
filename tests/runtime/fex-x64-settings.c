@@ -19,6 +19,64 @@ static int reg_string(HKEY root, const WCHAR *key, const WCHAR *name, const WCHA
     return expected ? ret == ERROR_SUCCESS && !wcscmp(data, expected) : ret == ERROR_FILE_NOT_FOUND;
 }
 
+/* Check the same default font as ordinary controls, without capturing a window.
+ * A positive SPI result alone does not guarantee antialiased glyphs. */
+static int check_text(void)
+{
+    static const WCHAR text[] = L"Agmw 2987";
+    static const BYTE quality[] = {DEFAULT_QUALITY, NONANTIALIASED_QUALITY};
+    enum { width = 192, height = 48 };
+    NONCLIENTMETRICSW metrics = {0};
+    BITMAPINFO info = {0};
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bitmap, previous;
+    DWORD *bits;
+    BOOL smooth;
+    UINT type;
+
+    REQUIRE(SystemParametersInfoW(SPI_GETFONTSMOOTHING, 0, &smooth, 0) && smooth);
+    REQUIRE(SystemParametersInfoW(SPI_GETFONTSMOOTHINGTYPE, 0, &type, 0) && type == FE_FONTSMOOTHINGSTANDARD);
+    metrics.cbSize = sizeof(metrics);
+    REQUIRE(SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0));
+    info.bmiHeader.biSize = sizeof(info.bmiHeader);
+    info.bmiHeader.biWidth = width;
+    info.bmiHeader.biHeight = -height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    REQUIRE(dc);
+    bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+    REQUIRE(bitmap);
+    previous = SelectObject(dc, bitmap);
+    REQUIRE(previous && SetBkMode(dc, TRANSPARENT));
+    for (unsigned i = 0; i < ARRAYSIZE(quality); ++i)
+    {
+        LOGFONTW lf = metrics.lfMessageFont;
+        HFONT font, old;
+        unsigned ink = 0, gray = 0;
+        lf.lfQuality = quality[i];
+        font = CreateFontIndirectW(&lf);
+        REQUIRE(font);
+        old = SelectObject(dc, font);
+        REQUIRE(old && PatBlt(dc, 0, 0, width, height, WHITENESS));
+        REQUIRE(TextOutW(dc, 4, 4, text, ARRAYSIZE(text) - 1) && GdiFlush());
+        for (unsigned j = 0; j < width * height; ++j)
+        {
+            DWORD c = bits[j] & 0xffffff;
+            REQUIRE(c == (c & 255) * 0x010101); /* no colored subpixels */
+            if (c != 0xffffff) ++ink;
+            if (c && c != 0xffffff) ++gray;
+        }
+        printf("palette: height=%ld quality=%u ink=%u gray=%u\n", lf.lfHeight, lf.lfQuality, ink, gray);
+        REQUIRE(ink && (lf.lfQuality == DEFAULT_QUALITY ? gray > 0 : gray == 0));
+        SelectObject(dc, old);
+        DeleteObject(font);
+    }
+    SelectObject(dc, previous);
+    DeleteObject(bitmap);
+    DeleteDC(dc);
+    return 0;
+}
+
 int wmain(int argc, WCHAR **argv)
 {
     const WCHAR *canary = L"C:\\users\\user\\Downloads\\FineWineTest.txt";
@@ -43,6 +101,7 @@ int wmain(int argc, WCHAR **argv)
             unsigned r, g, b;
             REQUIRE(swscanf(argv[2], L"%u %u %u", &r, &g, &b) == 3);
             REQUIRE(GetSysColor(COLOR_BTNFACE) == RGB(r, g, b));
+            REQUIRE(!check_text());
         }
         puts("palette: PASS");
         return 0;

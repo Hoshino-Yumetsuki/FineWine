@@ -335,7 +335,9 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
         feature = 'fex.native-controls.v1'
         modules = {host: b'FineWine.Controls.WSD.v1\0',
                    wine / 'x86_64-unix/wineobelisk.so': b'FineWine.Controls.Unix.v1\0',
-                   self.root / 'run-fex': b'drawMacControls', self.root / 'bin/FineWineRunnerPlan': b'drawMacControls'}
+                   wine / 'x86_64-unix/win32u.so': b'FINEWINE_FEX_GRAY_TEXT\0',
+                   self.root / 'run-fex': b'drawMacControls FINEWINE_FEX_GRAY_TEXT',
+                   self.root / 'bin/FineWineRunnerPlan': b'drawMacControls'}
         for name in ('user32', 'comctl32', 'comctl32_v6', 'uxtheme'):
             modules[wine / f'x86_64-windows/{name}.dll'] = b'FineWine.Controls.PE.v1\0'
         for skip in (*modules, None):
@@ -344,6 +346,16 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
             shutil.copy(host, app)
             build['graphics_manifest'](self.root, False, signed_display=host, settings=True)
             self.assertEqual(feature in self.query('hello')['features'], skip is None, str(skip))
+        for token in (b'drawMacControls', b'FINEWINE_FEX_GRAY_TEXT'):
+            (self.root / 'run-fex').write_bytes(token)
+            build['graphics_manifest'](self.root, False, signed_display=host, settings=True)
+            self.assertNotIn(feature, self.query('hello')['features'])
+        (self.root / 'run-fex').write_bytes(modules[self.root / 'run-fex'])
+        build['graphics_manifest'](self.root, False, signed_display=host, settings=True)
+        gdi = wine / 'x86_64-unix/win32u.so'
+        gdi.write_bytes(b'old')
+        self.assertNotIn(feature, self.query('hello')['features'])
+        gdi.write_bytes(modules[gdi])
         relay = self.root / 'run-fex'
         relay.write_bytes(b'old')
         self.assertNotIn(feature, self.query('hello')['features'])

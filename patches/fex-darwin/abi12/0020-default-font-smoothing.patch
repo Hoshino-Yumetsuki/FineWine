@@ -1,0 +1,47 @@
+win32u: keep standard grayscale for default-quality outlines in Mac mode
+
+Wine enables standard smoothing by default, but a small-size gasp range
+without DOGRAY can still turn a grayscale selection into a one-bit glyph.
+A 32-bit memory DC reproduced the jagged control text before capture.
+
+Only opt in from the runner's Mac appearance preference. Keep the existing
+hinting, metrics, aliasing rules for explicit qualities, and the user's
+choice of disabled smoothing or ClearType. No font or DPI overrides.
+
+Test: tests/runtime/fex-x64-settings.py (palette and offscreen GDI)
+
+Generated-by: LLM
+
+diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -225,6 +225,7 @@
+ static struct list mappings_list = LIST_INIT( mappings_list );
+
+ static UINT default_aa_flags;
++static BOOL smooth_default_fonts;
+ static LCID system_lcid;
+
+ static BOOL freetype_set_outline_text_metrics( struct gdi_font *font );
+@@ -1422,6 +1423,9 @@
+
+ static BOOL init_freetype(void)
+ {
++    const char *smooth = getenv( "FINEWINE_FEX_GRAY_TEXT" );
++
++    smooth_default_fonts = smooth && !strcmp( smooth, "1" );
+     ft_handle = dlopen(SONAME_LIBFREETYPE, RTLD_NOW);
+     if(!ft_handle) {
+         WINE_MESSAGE(
+@@ -2093,6 +2097,11 @@
+  */
+ static UINT freetype_get_aa_flags( struct gdi_font *font, UINT aa_flags, BOOL antialias_fakes )
+ {
++    /* Mac appearance: keep standard grayscale for default-quality outlines
++     * even when gasp recommends grid-fitting without grayscale. */
++    if (smooth_default_fonts && aa_flags == GGO_GRAY4_BITMAP && font->scalable &&
++        font->lf.lfQuality == DEFAULT_QUALITY) return aa_flags;
++
+     /* fixup the antialiasing flags for that font */
+     switch (aa_flags)
+     {

@@ -445,6 +445,11 @@ and guest images. Rebuild both sides, not just the Swift app or `wsd`.
   colors to Wine when disabled. A legacy untracked palette is not claimed
   until the user launches with the setting off, then on. Font and DPI
   repairs alone do not reapply a previously managed palette.
+  With Mac appearance on, the runner asks guest GDI to keep standard gray
+  smoothing on default-quality scalable fonts even when a small-size `gasp`
+  range discourages it. This does not rewrite the prefix's smoothing values,
+  select another face, or override disabled smoothing, ClearType or explicit
+  font qualities. `fex-x64-settings.py` checks the actual 96-DPI DIB pixels.
   The 0137 projection selects the system font for Wine's own templates and
   builtins, not the game's private dialogs. `SFNS.ttf` is optional, read
   from the system binding, and never distributed in the bundle.
