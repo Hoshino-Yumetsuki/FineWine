@@ -120,6 +120,23 @@ final class FEXConfigurationTests: XCTestCase {
         }
     }
 
+    func testFEXSessionReportSearchAndConsentTranslations() {
+        let runner = mode([darwin])
+        for key in ["title", "start", "scope"] {
+            let term = tr("runner.fex.report_" + key)
+            XCTAssertTrue(ConfigCategory.performance.matches(term, runner: runner))
+            XCTAssertFalse(ConfigCategory.performance.matches(term, runner: .unconfirmedFEX))
+        }
+        for language in AppLanguage.allCases where language != .system {
+            for name in ["title", "start", "scope", "unverified", "sent", "consent", "ended", "game", "failed", "submit"] {
+                let key = "runner.fex.report_" + name
+                let value = LanguageManager.shared.tr(key, language: language.rawValue)
+                XCTAssertNotEqual(value, key, language.rawValue)
+                XCTAssertFalse(value.isEmpty, language.rawValue)
+            }
+        }
+    }
+
     func testSyncPickerUsesBackendNamesWithoutChangingTheStoredChoice() throws {
         let fex = mode([darwin, "fex.sync-mode.v1"])
         let wine = RunnerSettings.standard

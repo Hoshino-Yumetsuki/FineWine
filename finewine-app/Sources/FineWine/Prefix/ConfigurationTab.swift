@@ -113,7 +113,8 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
             guard runner.usesFEX else { return nil }
             var visible = ["config.compact_records_title", "config.compact_records_desc", "config.fast_x87_title",
                            "runner.fex.fast_x87_desc", "config.check_code_title", "config.check_code_desc",
-                           "config.single_blocks_title", "config.single_blocks_desc"]
+                           "config.single_blocks_title", "config.single_blocks_desc",
+                           "runner.fex.report_title", "runner.fex.report_start", "runner.fex.report_scope"]
             if runner.showsAudioPeriod { visible.append("config.audio_period_title") }
             if runner.showsSyncMode { visible += ["config.sync_label", "config.sync_detail"] }
             return visible
