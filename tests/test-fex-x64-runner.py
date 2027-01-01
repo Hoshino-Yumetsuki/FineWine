@@ -654,8 +654,17 @@ print(json.dumps(dict(legacy=request.get('existingPrefix', False))))
     def test_graphical_probes_and_tools_are_explicit(self):
         self.call('launch', '--app-key', 'display')
         self.call('tool', '--tool', 'notepad')
-        self.call('tool', '--tool', 'cmd', status=126)
-        display, notepad = self.calls()
+        self.call('tool', '--tool', 'cmd')
+        self.call('tool', '--tool', 'cmd', '--arg', '/c', status=127)
+        self.call('launch', '--path', r'C:\windows\system32\cmd.exe', '--arg', '/c', '--arg', 'ver')
+        display, notepad, console, redirected = self.calls()
+        self.assertEqual(console['argv'], r'C:\windows\system32\wineconsole.exe' + '\0' +
+                         r'C:\windows\system32\cmd.exe' + '\0/d\0')
+        self.assertEqual(console['cwd'], 'C:\\')
+        self.assertTrue(console['settings']['graphics'])
+        self.assertFalse(console['settings']['probe'])
+        self.assertFalse(redirected['settings']['graphics'])
+        self.assertNotIn('wineconsole', redirected['argv'])
         self.assertTrue(display['settings']['graphics'])
         self.assertTrue(notepad['settings']['graphics'])
         self.assertFalse(notepad['settings']['probe'])
@@ -685,6 +694,18 @@ print(json.dumps(dict(legacy=request.get('existingPrefix', False))))
             self.call('run-file', '--file', self.base / name, status=126)
         self.call('run-file', '--file', '../other.exe', status=126)
         self.assertEqual(len(self.calls()), 1)
+
+    def test_run_file_cannot_restage_private_guest_content(self):
+        for root in (self.state_root, self.base / 'other' / 'Library/Application Support/FineWine-FEX-Darwin'):
+            drive = root / str(uuid.uuid4()) / 'home/prefix/drive_c'
+            drive.mkdir(parents=True)
+            for name in ('Installed.exe', 'Package.msi'):
+                fp = drive / name
+                fp.write_bytes(b'private')
+                result = self.call('run-file', '--file', fp, status=126)
+                self.assertIn(b'private runner files', result.stderr)
+        self.assertFalse((self.root / 'calls').exists())
+        self.assertFalse(self.state.exists())
 
     def test_invalid_selections_never_fall_back(self):
         for status, command, *args in [

@@ -67,8 +67,7 @@ For a change, inspect the UI, persistence, effective launch policy, final reader
 | share | supported | 3 | `kind` `profile` `version` |
 | steam | missing | 12 | `FINEWINE_D3D12` `FINEWINE_DLSS` `FINEWINE_FULLSCREEN` `FINEWINE_GAME_MODE` `FINEWINE_GRAPHICS` `FINEWINE_HUD` `FINEWINE_METALFX` `FINEWINE_NVIDIA` `FINEWINE_RAW_MOUSE` `FINEWINE_RENDER_SCALE` `FINEWINE_SYNC` `FINEWINE_VULKAN` |
 | tag | supported | 3 | `color` `id` `name` |
-| tool | supported | 7 | `control` `notepad` `regedit` `taskmgr` `uninstaller` `winecfg` `winefile` |
-| tool | missing | 1 | `cmd` |
+| tool | supported | 8 | `cmd` `control` `notepad` `regedit` `taskmgr` `uninstaller` `winecfg` `winefile` |
 | variable | supported | 3 | `id` `name` `value` |
 <!-- /current-inventory -->
 
@@ -129,7 +128,7 @@ For a change, inspect the UI, persistence, effective launch policy, final reader
 - **Deferred:** clock alignment (TODO only; outside this review).
 
 - **Storage and backup:** FEX saves a UUID-owned guest tree outside the metadata directory. `PrefixStore.requireDirectoryOperation`, the service preflight and the UI now refuse metadata-only copies, snapshots, restores, moves and deletion. Rename is a display-name edit. Full support still needs a stopped, locked, transactional operation for the guest data, owner records and rollback. Profiles retain settings only.
-- **Tools:** `FineWineApp:214`, `MainWindow:1161` and `ShellViews:233` still enumerate all Wine tools. `PrefixService+Runner:46–56` maps eight tools. Only seven names occur in `runner.py:43–48`; no interactive `cmd` entry. `AppModel:1100` switches discovery to the fixed catalog, not an installed-program scan. `PrefixHealth:59` still reports not checked. Validate capability and destination before offering a tool; a dispatch name alone is not a successful launch.
+- **Tools:** The eight `WineTool` aliases now have dispatch entries. The interactive command prompt uses Wine's own x64 GUI console and does not change redirected `cmd.exe` launches. A dispatch entry is not proof that every tool operation succeeds. `PrefixHealth` remains a separate issue.
 - **Global reach:** the overlay detail is live IPC; the global DXMT limit is a typed per-launch value, not inherited preferences in a second process. Local DXMT recording and background replay are connected. Sharing those binary recipes through iCloud, Mesa capacity, live upscaling from the app menu, Steam play/channel and complete guest child discovery for automatic presence remain distinct gaps. App language, theme, login, log retention and updater remain host services; they require no guest variables.
 
 

@@ -411,6 +411,12 @@ These are independent, built-in bridges, not troubleshooting switches. They
 are not proof of native font pickers, Mono/Gecko prompts, arbitrary custom
 controls or full IME support.
 
+The **Command Prompt** tool starts Wine's bundled x64 GUI console with
+`C:\windows\system32\cmd.exe /d` in `C:\`. It accepts keyboard input in a
+normal WSD window. Direct `launch --path` calls to cmd.exe still use the
+redirected, non-graphical path. `run-file` is only for outside installers
+or programs; it refuses files in any runner's private state tree.
+
 ### Renderer activity and performance
 
 `fex.shader-overlay.v1` requires matching WSD, launcher plan and instrumented

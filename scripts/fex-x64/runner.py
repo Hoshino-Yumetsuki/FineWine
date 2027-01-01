@@ -44,7 +44,7 @@ TOOLS = {
     'notepad': SYSTEM + 'notepad.exe', 'regedit': r'C:\windows\regedit.exe',
     'control': SYSTEM + 'control.exe', 'taskmgr': SYSTEM + 'taskmgr.exe',
     'explorer': SYSTEM + 'explorer.exe', 'appsfeatures': SYSTEM + 'uninstaller.exe',
-    'settings': SYSTEM + 'winecfg.exe',
+    'settings': SYSTEM + 'winecfg.exe', 'cmd': SYSTEM + 'wineconsole.exe',
 }
 
 
@@ -229,7 +229,12 @@ def installer(command, args):
 def program(command, args):
     if command == 'tool':
         if args.tool not in TOOLS:
-            raise Failure('refused', f'tool {args.tool} is unavailable: no interactive console or unknown tool')
+            raise Failure('refused', f'unknown tool: {args.tool}')
+        if args.tool == 'cmd':
+            # A bare launch of cmd.exe inherits the supervisor's pipes. Wine's
+            # GUI console allocates its own input and screen buffer. No user
+            # argv, shell expansion, AutoRun commands or host terminal here.
+            return args.tool, [TOOLS[args.tool], SYSTEM + 'cmd.exe', '/d'], 'C:\\'
         return args.tool, [TOOLS[args.tool]], ''
     if command == 'run-file':
         if not args.file.is_absolute() or args.file.suffix.lower() not in ('.exe', '.msi'):
@@ -557,6 +562,11 @@ def saved_display_name(metadata, path):
 def run(command, args, prefix, state, metadata):
     waiters = []
     try:
+        if command == 'run-file':
+            # Never stage a private guest EXE or MSI, even if the request
+            # came from an old saved command rather than the file picker.
+            if '/library/application support/finewine-fex-darwin/' in str(plain_path(args.file)).casefold():
+                raise Failure('refused', 'private runner files cannot be staged as installers')
         context = launch_context(command, args, metadata)
         previous = previous_registry(state) if check_owner(state, prefix) else None
         if installer(command, args) and 'fex.msi.v1' not in display_features():
