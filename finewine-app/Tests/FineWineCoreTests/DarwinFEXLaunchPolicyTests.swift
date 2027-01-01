@@ -293,6 +293,25 @@ extension DarwinFEXLaunchPolicyTests {
 }
 
 extension DarwinFEXLaunchPolicyTests {
+    func testNegotiatedLaunchUsesTheWritersPrivateDirectoryDespiteAConflictingTempSetting() throws {
+        let box = Sandbox()
+        let fake = FakeRunner(in: box, hello: #"{"protocol":1,"runner":"fex-darwin-x64","features":["fex.darwin.v1","fex.launch-policy.v1"]}"#)
+        let backend = try runtime(fake)
+        let client = try XCTUnwrap(backend.runnerClient)
+        let source = ["TMPDIR": box.root.path]
+        let request = try XCTUnwrap(DarwinFEXLaunchPolicy.Invocation(runtime: backend, isCommand: true,
+                                                                    arguments: [], environment: [])).write()
+        defer { try? FileManager.default.removeItem(at: request) }
+        for verb in ["launch", "run-file"] {
+            let temp = try XCTUnwrap(client.startEnvironment(for: verb, from: source)["TMPDIR"])
+            let expected = try DarwinFEXLocalDirectory.path(URL(fileURLWithPath: temp, isDirectory: true))
+            XCTAssertEqual(request.deletingLastPathComponent().path, expected)
+        }
+        for verb in ["hello", "tool", "running"] {
+            XCTAssertEqual(client.startEnvironment(for: verb, from: source)["TMPDIR"], box.root.path)
+        }
+    }
+
     func testCommandLogStreamsAreHostOnlyAndTheResultStaysInManagedLogs() throws {
         let sandbox = Sandbox()
         let hello = #"{"protocol":1,"runner":"fex-darwin-x64","features":["fex.darwin.v1","fex.launch-policy.v1"]}"#

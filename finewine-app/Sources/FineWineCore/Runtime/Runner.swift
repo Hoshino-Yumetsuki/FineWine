@@ -336,6 +336,12 @@ public struct RunnerClient: Sendable {
         var env = processEnvironment(from: source, isolated: isolated)
         guard runtimeID == RuntimeStore.fexRunnerID, let command, ["launch", "run-file", "tool"].contains(command),
               case .success(let hello)? = RunnerHelloCache.shared.hello(self) else { return env }
+        // Darwin Foundation can ignore an overridden TMPDIR. Invocation.write()
+        // uses its per-user directory; Python must verify that very directory,
+        // not the shell's hint. Keep other runners and queries untouched.
+        if command != "tool", hello.fexSettingsFeatures?.contains(.launchPolicy) == true {
+            env["TMPDIR"] = FileManager.default.temporaryDirectory.path
+        }
         if hello.fexDisplayFeatures?.contains(.shaderOverlay) == true {
             env[ShaderOverlay.environmentVariable] = ShaderOverlay.detail.rawValue
             env["FINEWINE_SHADER_NOTIFY"] = ShaderOverlay.notificationName(isolated: isolated)
