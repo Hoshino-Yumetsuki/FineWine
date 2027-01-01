@@ -67,6 +67,7 @@ static void pump(NSTimeInterval seconds) __attribute__((unused));
 /* A visible borderless root. WSD must request each native transition. */
 @interface AreaWindow : NSObject
 @property NSRect frame;
+@property NSSize clientFrameSize;
 @property NSWindowStyleMask styleMask;
 @property NSWindowCollectionBehavior collectionBehavior;
 @property NSWindowLevel level;
