@@ -398,6 +398,7 @@ class LayoutTests(unittest.TestCase):
 
     def test_optional_d3d12_requires_a_matched_native_host_and_client(self):
         self.graphics()
+        worker = self.root / 'graphics/libexec/virgl_render_server'
         client = self.root / 'windows/d3d12.dll'
         host = self.root / 'graphics/dxmt-native.framework/Versions/A/dxmt-native'
         probe = self.root / 'probes/fex-x64-d3d12.exe'
@@ -409,7 +410,15 @@ class LayoutTests(unittest.TestCase):
         manifest = runpy.run_path(str(REPO / 'scripts/fex-x64/build.py'))['graphics_manifest']
         manifest(self.root, True)
         images.verify(self.root, graphics=True)
-        for path, replacement, error in ((host, macho(kind=6) + b'mismatch', 'D3D12 build'),
+        record = self.root / 'backend.json'
+        metadata = json.loads(record.read_bytes())
+        del metadata['d3d12']['virgl_render_server']
+        record.write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(ValueError, 'invalid D3D12 build'):
+            images.verify(self.root, graphics=True)
+        manifest(self.root, True)
+        for path, replacement, error in ((worker, macho() + b'older worker', 'D3D12 build'),
+                                          (host, macho(kind=6) + b'mismatch', 'D3D12 build'),
                                           (client, pe() + b'mismatch', 'D3D12 build'),
                                           (client, relocated(1, 6), 'ARM64X'), (probe, relocated(1, 6), 'ARM64X')):
             saved = path.read_bytes()

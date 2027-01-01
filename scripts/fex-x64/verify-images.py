@@ -331,7 +331,8 @@ def backend_config(base):
 
 def check_graphics(base, config=None):
     pair = (backend_config(base) if config is None else config).get('d3d12', {})
-    if not isinstance(pair, dict) or (pair and (set(pair) != {'dxmt-native', 'd3d12.dll'} or
+    required = {'dxmt-native', 'd3d12.dll', 'virgl_render_server'}
+    if not isinstance(pair, dict) or (pair and (set(pair) != required or
                                                not all(isinstance(v, str) for v in pair.values()))):
         raise ValueError('invalid D3D12 build record')
     with directory(base, 'graphics') as graphics:
@@ -340,7 +341,7 @@ def check_graphics(base, config=None):
         with directory(graphics, 'bin') as tools:
             check_file(tools, 'virgl_test_server', 'fex')
         with directory(graphics, 'libexec') as tools:
-            check_file(tools, 'virgl_render_server', 'fex')
+            check_file(tools, 'virgl_render_server', 'fex', pair.get('virgl_render_server'))
         with directory(graphics, 'lib') as libs:
             scan(libs, 'dylib', {'libepoxy.0.dylib', 'libvirglrenderer.1.dylib'})
         with directory(graphics, 'dxmt-native.framework/Versions/A') as framework:

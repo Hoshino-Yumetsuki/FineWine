@@ -119,7 +119,7 @@ python3 -IB scripts/fex-x64/build.py --output "$RT" --d3d12
 
 The build checks PE exports and pinned ordinals as well as both sets of native
 exports. `runner.py hello` advertises `fex.d3d12.v1` only when the graphics
-preflight verifies the native DXMT and AMD64 `d3d12.dll` hashes in `backend.json`
+preflight verifies the signed render worker, native DXMT and AMD64 `d3d12.dll` hashes in `backend.json`
 and the D3D12 probe image. This is a **package check**, not a GPU capability
 query. FineWine shows an experimental DXMT status, not a renderer selector.
 Other builds do not install or override the Neptune `d3d12.dll`. A D3D12 build

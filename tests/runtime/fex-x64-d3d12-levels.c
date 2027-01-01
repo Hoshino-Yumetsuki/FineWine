@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -34,6 +35,48 @@ static int check_options9(ID3D12Device *device)
     return hr != E_INVALIDARG;
 }
 
+/* Neptune can seed the initial value locally. Require a transition from
+ * the command queue, not just a successful read of that initial value. */
+static int check_fence(ID3D12Device *device, const char *path)
+{
+    const D3D12_COMMAND_QUEUE_DESC desc = {.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
+    ID3D12CommandQueue *queue = NULL;
+    ID3D12Fence *fence = NULL;
+    UINT64 value;
+    ULONGLONG start;
+    HRESULT hr;
+    int failed = 1;
+
+    hr = ID3D12Device_CreateFence(device, 7, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence);
+    printf("create fence: hr %#lx\n", hr);
+    if (hr != S_OK || !fence) goto done;
+    value = ID3D12Fence_GetCompletedValue(fence);
+    printf("%s fence initial: %llu\n", path, (unsigned long long)value);
+    if (value != 7) goto done;
+
+    hr = ID3D12Device_CreateCommandQueue(device, &desc, &IID_ID3D12CommandQueue, (void **)&queue);
+    printf("%s create queue: hr %#lx\n", path, hr);
+    if (hr != S_OK || !queue) goto done;
+    hr = ID3D12CommandQueue_Signal(queue, fence, 8);
+    printf("%s queue Signal(8): hr %#lx\n", path, hr);
+    if (hr != S_OK) goto done;
+
+    start = GetTickCount64();
+    while ((value = ID3D12Fence_GetCompletedValue(fence)) == 7 && GetTickCount64() - start < 10000)
+        Sleep(5);
+    printf("%s fence completed: %llu\n", path, (unsigned long long)value);
+    if (value == UINT64_MAX) fprintf(stderr, "%s fence reported device removal\n", path);
+    else if (value == 7) fprintf(stderr, "%s fence timed out waiting for 8\n", path);
+    failed = value != 8;
+
+done:
+    hr = ID3D12Device_GetDeviceRemovedReason(device);
+    printf("%s device removed reason: hr %#lx\n", path, hr);
+    if (queue) ID3D12CommandQueue_Release(queue);
+    if (fence) ID3D12Fence_Release(fence);
+    return failed || hr != S_OK;
+}
+
 static int check_probes(IUnknown *adapter)
 {
     static const struct {
@@ -47,7 +90,6 @@ static int check_probes(IUnknown *adapter)
         {D3D_FEATURE_LEVEL_10_0, E_INVALIDARG},
     };
     ID3D12Device *device = NULL;
-    ID3D12Fence *fence = NULL;
     HRESULT hr;
     int failed = 0;
 
@@ -71,10 +113,7 @@ static int check_probes(IUnknown *adapter)
     hr = D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_1, &IID_ID3D12Device, (void **)&device);
     printf("create 11_1 after probes: hr %#lx\n", hr);
     if (hr == S_OK && device) {
-        hr = ID3D12Device_CreateFence(device, 7, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence);
-        printf("create fence: hr %#lx\n", hr);
-        failed |= hr != S_OK || !fence || ID3D12Fence_GetCompletedValue(fence) != 7;
-        if (fence) ID3D12Fence_Release(fence);
+        failed |= check_fence(device, adapter ? "explicit" : "default");
     } else {
         failed = 1;
     }

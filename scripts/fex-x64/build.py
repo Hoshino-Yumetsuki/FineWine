@@ -100,9 +100,10 @@ def graphics_manifest(output, d3d12, *, signed_display=None, shader_activity=Fal
             if settings and all(marker in image for marker in (b'FW_DXMT_RECIPES_DIR\0', b'.dxmtrecipe\0')):
                 config['presentation']['dxmtRecipes'] = True
     if d3d12:
-        # Match the exact host and client verified at build time. The stock
-        # D3D11-only framework has the same name, ID and CPU architecture.
-        files = ['graphics/dxmt-native.framework/Versions/A/dxmt-native', 'windows/d3d12.dll']
+        # A stock worker has the same CPU architecture and path but different
+        # D3D12 support-query semantics. Bind the final, signed image too.
+        files = ['graphics/dxmt-native.framework/Versions/A/dxmt-native', 'windows/d3d12.dll',
+                 'graphics/libexec/virgl_render_server']
         config['d3d12'] = {Path(f).name: hashlib.sha256((output / f).read_bytes()).hexdigest() for f in files}
     manifest = json.dumps(config, separators=(',', ':')) + '\n'
     if len(manifest.encode()) > 4096:
@@ -203,7 +204,8 @@ def stage_kmdf(output, provider, digest):
 
 def build_render_server(work, cache, output):
     script = HERE / 'build-render-server.py'
-    pin = runpy.run_path(str(script))['EPOXY']
+    renderer = runpy.run_path(str(script))
+    pin = renderer['EPOXY']
     name = pin['url'].rsplit('/', 1)[1]
     epoxy = cache / name
     if not os.path.lexists(epoxy):
@@ -212,11 +214,28 @@ def build_render_server(work, cache, output):
         with epoxy.open('xb') as archive:
             runpy.run_path(str(HERE / 'packages.py'))['fetch'](pin, cache, archive, name)
     dest = work / 'render-server'
-    run(sys.executable, '-IB', script, '--epoxy', epoxy, '--patch-dir', PATCHES / 'render-server',
+    # Freeze the exact patch bytes before compiling, including for parallel builds.
+    patch_dir = work / 'render-server-patches'
+    patch_dir.mkdir()
+    inputs = []
+    for patch in sorted((PATCHES / 'render-server').iterdir()):
+        if patch.suffix not in ('.patch', '.diff'):
+            continue
+        if patch.is_symlink() or not patch.is_file():
+            raise ValueError(f'expected a regular worker patch: {patch}')
+        data = patch.read_bytes()
+        (patch_dir / patch.name).write_bytes(data)
+        inputs.append(dict(name=patch.name, sha256=hashlib.sha256(data).hexdigest()))
+    run(sys.executable, '-IB', script, '--epoxy', epoxy, '--patch-dir', patch_dir,
         '--output', dest)
     server = dest / 'virgl_render_server'
     run('/usr/bin/codesign', '-s', '-', '-f', server)
     run('/usr/bin/codesign', '--verify', '--strict', server)
+    receipt = dict(commit=renderer['NEPTUNE'].commit, libepoxy=pin, patches=inputs,
+                   signedSHA256=hashlib.sha256(server.read_bytes()).hexdigest())
+    with (output / 'licenses/render-server-source.json').open('x') as stream:
+        json.dump(receipt, stream, indent=2)
+        stream.write('\n')
     server.replace(output / 'graphics/libexec/virgl_render_server')
 
 
