@@ -1,0 +1,254 @@
+mm: keep continuous file reads valid across private replacement
+
+When replacing an unchanged readable shared view with a read-only
+private view of the same file range, avoid publishing a transient
+unmapped range to concurrent readers. Keep the normal teardown for
+changes in backing, permissions or mapping state.
+
+Test: lkd/tests/test_mm_file.c (including a read during file release)
+
+Generated-by: LLM
+
+diff --git a/lkd/src/mm/mm.c b/lkd/src/mm/mm.c
+--- a/lkd/src/mm/mm.c
++++ b/lkd/src/mm/mm.c
+@@ -559,7 +559,33 @@
+     if (anon + rest > mm->hiwater_rss) mm->hiwater_rss = anon + rest;
+ }
+
+-int mm_unmap_locked(lkd_mm *mm, uint64_t start, uint64_t end, struct mm_inval *iv)
++static int host_map_private(const mm_vma *v, uint64_t p, uint64_t q)
++{
++    off_t off = (off_t)(v->pgoff + (p - v->start) + v->bk->hbias);
++    void *m = mmap(mm_h(p), q - p, mm_host_prot_of(v->prot), MAP_PRIVATE | MAP_FIXED, v->bk->host_fd, off);
++    return m == MAP_FAILED ? (int)LKD_HOST_ERR() : 0;
++}
++
++/* A fixed, directly mappable private file view. Both ends have already been split, so every
++ * old piece must start at the next byte of this file and the pieces must cover the whole view. */
++static int same_read_view(lkd_mm *mm, const mm_vma *nv)
++{
++    const uint32_t shared = VF_SHARED | VF_HOSTSHARED, mask = shared | VF_LOCKED | VF_LOCKONFAULT;
++    if (((nv->start | nv->end) & (mm_hps - 1)) || nv->prot != LX_PROT_READ || (nv->vflags & mask) ||
++        nv->bk->file->kind != LKD_FD_FILE || nv->bk->hbias || nv->pgoff > nv->bk->file_size ||
++        nv->end - nv->start > nv->bk->file_size - nv->pgoff) return 0;
++    for (uint64_t a = nv->start; a < nv->end;) {
++        mm_vma *v = vt_find(&mm->vt, a);
++        if (!v || v->prot != LX_PROT_READ || (v->vflags & mask) != shared ||
++            !mm_same_object(v->bk, nv->bk) || v->bk->file->kind != LKD_FD_FILE || v->bk->hbias ||
++            v->pgoff != nv->pgoff + (a - nv->start) || v->pgoff + (v->end - a) > v->bk->file_size) return 0;
++        a = v->end;
++    }
++    return 1;
++}
++
++/* Return 1 if the private replacement was installed, 0 for ordinary unmap, or a negative error. */
++static int unmap_range(lkd_mm *mm, uint64_t start, uint64_t end, struct mm_inval *iv, mm_vma *replacement)
+ {
+     if (start >= end) return 0;
+     mm_vma *v = vt_first_end_after(&mm->vt, start);
+@@ -571,6 +597,14 @@
+     int r = mm_split(mm, start);
+     if (!r) r = mm_split(mm, end);
+     if (r) return r;
++    /* Keep the readable host view and the old VMAs until MAP_FIXED replaces the same bytes.
++     * The watch lock covers the test through publication. The leaf lock covers just the tree change. */
++    if (replacement && !same_read_view(mm, replacement)) replacement = NULL;
++    if (replacement) {
++        mm_watch_lock();
++        if (mm_next_watched(start, end) == end) r = host_map_private(replacement, start, end);
++        else { mm_watch_unlock(); replacement = NULL; }
++    }
+     mm_vma *list = NULL;
+     mm_wlock_range(mm, start, end);
+     while ((v = vt_first_end_after(&mm->vt, start)) && v->start < end) {
+@@ -578,7 +612,12 @@
+         v->l = list;
+         list = v;
+     }
++    if (replacement && !r) vt_insert(&mm->vt, replacement);
+     mm_wunlock_range(mm, start, end);
++    if (replacement) {
++        if (r) mm_host_reset(start, end - start);
++        mm_watch_unlock();
++    }
+     uint64_t pg_lo = HP_DOWN(start), pg_hi = HP_DOWN(end - 1);
+     int was_lo = 0, was_hi = 0;
+     while (list) {
+@@ -596,6 +635,7 @@
+         if (v->bk && v->bk->kind == MB_SYSV) mm_shm_detach_vma(v);
+         mm_vma_free(v);
+     }
++    if (replacement) return r ? r : 1;
+     /* A host page whose shared VMA is gone but that still holds inert PROT_NONE private siblings goes
+      * back to fresh private memory: the object must not stay visible behind them. */
+     for (int i = 0; i < 2; i++) {
+@@ -607,6 +647,11 @@
+     return 0;
+ }
+
++int mm_unmap_locked(lkd_mm *mm, uint64_t start, uint64_t end, struct mm_inval *iv)
++{
++    return unmap_range(mm, start, end, iv, NULL);
++}
++
+ /* After VMAs left [start, end): free host pages become fresh reservation (I1); a private page still used
+  * by another VMA keeps its other sub-pages and gets the freed ones zeroed, so a later mapping reads
+  * zeros; protections follow I2. */
+@@ -780,15 +825,21 @@
+     nv->lkind = rq->lkind;
+     if (rq->label && !(nv->label = strdup(rq->label))) { mm_vma_free(nv); return -LX_ENOMEM; }
+
+-    int r = mm_unmap_locked(mm, s, e, iv);
+-    if (r) { mm_vma_free(nv); return r; }
++    int direct = direct_ok(rq);
++    int replace = direct && rq->fixed && !rq->noreplace && (rq->lxflags & (LX_MAP_TYPE | LX_MAP_ANONYMOUS)) == LX_MAP_PRIVATE;
++    int r = unmap_range(mm, s, e, iv, replace ? nv : NULL);
++    if (r < 0) { mm_vma_free(nv); return r; }
++    if (r) {
++        mm->map_gen++;
++        mm_merge_around(mm, s, e);
++        return (int64_t)s;
++    }
+
+     mm_watch_lock();
+     if (hostshared) {
+         r = host_map_shared(rq);
+         if (r) { mm_watch_unlock(); mm_vma_free(nv); return r; }
+     } else {
+-        int direct = direct_ok(rq);
+         /* Interior host pages of the new range hold no other VMA (I1: fresh zero memory), so per-page work
+          * is limited to the pages with file data and the two boundary pages: a huge anonymous or
+          * PROT_NONE reservation costs O(1) here. */
+@@ -807,10 +858,8 @@
+                 /* Run of whole host pages backed directly by the file, copy-on-write. */
+                 uint64_t q = p + mm_hps;
+                 while (q + mm_hps <= e && !page_has_vma(mm, q) && rq->pgoff + (q - s) < rq->bk->file_size) q += mm_hps;
+-                void *m = mmap(mm_h(p), q - p, mm_host_prot_of(rq->prot), MAP_PRIVATE | MAP_FIXED,
+-                               rq->bk->host_fd, (off_t)(fo + rq->bk->hbias));
+-                if (m == MAP_FAILED) {
+-                    r = (int)LKD_HOST_ERR();
++                r = host_map_private(nv, p, q);
++                if (r) {
+                     mm_host_reset(p, q - p);
+                     break;
+                 }
+
+diff --git a/lkd/tests/test_mm_file.c b/lkd/tests/test_mm_file.c
+--- a/lkd/tests/test_mm_file.c
++++ b/lkd/tests/test_mm_file.c
+@@ -189,6 +189,104 @@
+     down();
+ }
+
++LT_TEST(private_fixed_inside_shared)
++{
++    up();
++    lkd_fdobj *o = open_obj(O_RDONLY, LX_O_RDONLY);
++    int64_t a = lkd_mm_map(T->mm, 0, 0xc000, LX_PROT_READ, LX_MAP_SHARED, o, 0x4000, NULL);
++    LT_CHECK(a > 0);
++    LT_EQ(a & 0x3fff, 0);
++    LT_CHECK(content_ok(a, 0x4000, 0xc000));
++    uint64_t mid = a + 0x4000;
++    LT_EQ(lkd_mm_map(T->mm, mid, 0x4000, LX_PROT_READ, LX_MAP_PRIVATE | LX_MAP_FIXED, o, 0x8000, NULL), mid);
++    lkd_fdobj_put(o);
++    LT_EQ(lkd_mm_check_range(a, 0xc000, 0), 0);
++    LT_CHECK(content_ok(a, 0x4000, 0xc000));
++    for (uint64_t i = 0; i < 3; i++) {
++        struct lkd_vma_info vi;
++        LT_EQ(lkd_mm_find(T->mm, a + i * 0x4000, 0, &vi), 0);
++        LT_EQ(vi.file_offset, 0x4000 + i * 0x4000);
++        LT_EQ(vi.flags & LX_MAP_TYPE, i == 1 ? LX_MAP_PRIVATE : LX_MAP_SHARED);
++        LT_EQ(vi.prot, LX_PROT_READ);
++    }
++    /* Only the private slice can become writable on a read-only file descriptor. */
++    uint8_t byte = 0xee, fb;
++    LT_ERRNO(lkd_user_write(mid + 5, &byte, 1), LX_EFAULT);
++    LT_EQ(lkd_mm_protect(T->mm, mid, 0x4000, RW), 0);
++    LT_EQ(lkd_user_write(mid + 5, &byte, 1), 0);
++    LT_EQ(H(mid)[5], byte);
++    LT_EQ(lkd_mm_unmap(T->mm, mid, 0x4000), 0);
++    LT_EQ(pread(hostfd, &fb, 1, 0x8005), 1);
++    LT_EQ(fb, pat(0x8005));
++    LT_CHECK(content_ok(a, 0x4000, 0x4000));
++    LT_CHECK(content_ok(a + 0x8000, 0xc000, 0x4000));
++    down();
++}
++
++/* The last release of the mapped file runs during replacement, after the old VMAs
++ * have left the tree. Read across their boundary here instead of racing a timer. */
++struct replacement_read {
++    uint64_t addr;
++    int result;
++    uint8_t bytes[2];
++};
++
++static void read_on_release(lkd_fdobj *o)
++{
++    struct replacement_read *r = o->priv;
++    r->result = lkd_user_read(r->addr, r->bytes, sizeof r->bytes);
++}
++
++LT_TEST(private_fixed_continuous_read)
++{
++    up();
++    struct replacement_read r = { .result = -1 };
++    lkd_fd_ops ops = file_ops;
++    ops.release = read_on_release;
++    lkd_fdobj *first = open_obj(O_RDONLY, LX_O_RDONLY), *second = open_obj(O_RDONLY, LX_O_RDONLY);
++    first->ops = &ops;
++    first->priv = &r;
++    int64_t a = lkd_mm_map(T->mm, 0, 0x8000, LX_PROT_READ, LX_MAP_SHARED, first, 0, NULL);
++    LT_CHECK(a > 0);
++    LT_EQ(lkd_mm_map(T->mm, a + 0x4000, 0x4000, LX_PROT_READ, LX_MAP_SHARED | LX_MAP_FIXED,
++                     second, 0x4000, NULL), a + 0x4000);
++    r.addr = a + 0x3fff;
++    lkd_fdobj_put(first);
++    LT_EQ(lkd_mm_map(T->mm, a, 0x8000, LX_PROT_READ, LX_MAP_PRIVATE | LX_MAP_FIXED, second, 0, NULL), a);
++    LT_EQ(r.result, 0);
++    LT_EQ(r.bytes[0], pat(0x3fff));
++    LT_EQ(r.bytes[1], pat(0x4000));
++    LT_CHECK(content_ok(a, 0, 0x8000));
++    lkd_fdobj_put(second);
++    down();
++}
++
++LT_TEST(private_fixed_different_backing)
++{
++    up();
++    lkd_fdobj *o = open_obj(O_RDONLY, LX_O_RDONLY);
++    int64_t a = lkd_mm_map(T->mm, 0, 0x8000, LX_PROT_READ, LX_MAP_SHARED, o, 0, NULL);
++    LT_CHECK(a > 0);
++    LT_CHECK(content_ok(a, 0, 0x8000));
++    /* Give a second file the first page's pattern at the second page's offset. */
++    char p2[600];
++    snprintf(p2, sizeof p2, "%s.XXXXXX", path);
++    int fd = mkstemp(p2);
++    LT_CHECK(fd >= 0);
++    unlink(p2);
++    LT_EQ(pwrite(fd, H(a), 0x4000, 0x4000), 0x4000);
++    lkd_fdobj *other = lkd_fdobj_new(LKD_FD_FILE, &file_ops, fd, LX_O_RDONLY, NULL);
++    other->gpath = strdup(o->gpath);
++    LT_EQ(lkd_mm_map(T->mm, a, 0x4000, LX_PROT_READ, LX_MAP_PRIVATE | LX_MAP_FIXED, o, 0x8000, NULL), a);
++    LT_EQ(lkd_mm_map(T->mm, a + 0x4000, 0x4000, LX_PROT_READ, LX_MAP_PRIVATE | LX_MAP_FIXED,
++                     other, 0x4000, NULL), a + 0x4000);
++    LT_CHECK(content_ok(a, 0x8000, 0x4000));
++    LT_CHECK(content_ok(a + 0x4000, 0, 0x4000));
++    lkd_fdobj_put(other);
++    lkd_fdobj_put(o);
++    down();
++}
++
+ LT_TEST(access_mode_rules)
+ {
+     up();
+@@ -259,6 +357,9 @@
+     LT_RUN(private_offset_not_host_aligned);
+     LT_RUN(ld_so_segment_pattern);
+     LT_RUN(shared_file_mapping);
++    LT_RUN(private_fixed_inside_shared);
++    LT_RUN(private_fixed_continuous_read);
++    LT_RUN(private_fixed_different_backing);
+     LT_RUN(access_mode_rules);
+     LT_RUN(syscall_path_and_deleted);
+     unlink(path);
