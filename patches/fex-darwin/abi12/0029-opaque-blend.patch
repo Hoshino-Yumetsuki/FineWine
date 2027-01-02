@@ -1,0 +1,28 @@
+win32u: simplify fully opaque constant-alpha DIB blends
+
+Without per-pixel alpha, a constant alpha of 255 removes the destination
+term. Copy all four channels for BI_RGB, or force the high byte to 255
+for other sources, just as the general blend does. Keep forward pixel
+order even when different DIB views map the same backing pages.
+
+Generated-by: LLM
+
+diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
+--- a/dlls/win32u/dibdrv/primitives.c
++++ b/dlls/win32u/dibdrv/primitives.c
+@@ -4723,6 +4723,15 @@
+                     for (x = 0; x < rc->right - rc->left; x++)
+                         dst_ptr[x] = blend_argb_alpha( dst_ptr[x], src_ptr[x], blend.SourceConstantAlpha );
+         }
++        else if (blend.SourceConstantAlpha == 255)
++        {
++            DWORD mask = src->compression == BI_RGB ? 0 : 0xff000000;
++
++            /* Distinct views of the same bitmap can alias. Keep accesses in pixel order. */
++            for (y = rc->top; y < rc->bottom; y++, dst_ptr += dst->stride / 4, src_ptr += src->stride / 4)
++                for (x = 0; x < rc->right - rc->left; x++)
++                    ((volatile DWORD *)dst_ptr)[x] = ((const volatile DWORD *)src_ptr)[x] | mask;
++        }
+         else if (src->compression == BI_RGB)
+             for (y = rc->top; y < rc->bottom; y++, dst_ptr += dst->stride / 4, src_ptr += src->stride / 4)
+                 for (x = 0; x < rc->right - rc->left; x++)
