@@ -1,0 +1,91 @@
+win32u: skip move copies on untouched window surfaces
+
+Moving a validated child can copy the white allocation fill back onto
+itself. The blit dirties the surface and presents the fill before the
+first draw.
+
+Check the surface bound to the move DC since a child can draw on its
+parent's surface. Keep the copy for pending damage or a previous paint,
+even if the application painted white. If DC acquisition fails, the
+caller still owns the exclusion region.
+
+Generated-by: LLM
+
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -1782,14 +1782,39 @@
+         UINT flags = UPDATE_NOCHILDREN | UPDATE_CLIPCHILDREN;
+         HRGN rgn = get_update_region( hwnd, &flags, NULL );
+         HDC hdc = NtUserGetDCEx( hwnd, rgn, DCX_CACHE | DCX_WINDOW | DCX_EXCLUDERGN );
++        DC *dc;
++        BOOL copy = TRUE;
+ 
+-        TRACE( "copying %s -> %s\n", wine_dbgstr_rect( &src ), wine_dbgstr_rect( &dst ));
+-        OffsetRect( &src, -rects->window.left, -rects->window.top );
+-        OffsetRect( &dst, -rects->window.left, -rects->window.top );
++        if (!hdc)
++        {
++            if (rgn) NtGdiDeleteObjectApp( rgn );
++            return;
++        }
++        if ((dc = get_dc_ptr( hdc )))
++        {
++            struct window_surface *surface;
+ 
+-        NtGdiStretchBlt( hdc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
+-                         hdc, src.left, src.top, src.right - src.left, src.bottom - src.top, SRCCOPY, 0 );
+-        NtUserReleaseDC( hwnd, hdc );
++            update_dc( dc );
++            surface = dibdrv_get_window_surface( dc );
++            if (surface && surface != &dummy_surface)
++            {
++                window_surface_lock( surface );
++                copy = surface_has_content( surface );
++                window_surface_unlock( surface );
++            }
++            release_dc_ptr( dc );
++        }
++
++        if (copy)
++        {
++            TRACE( "copying %s -> %s\n", wine_dbgstr_rect( &src ), wine_dbgstr_rect( &dst ));
++            OffsetRect( &src, -rects->window.left, -rects->window.top );
++            OffsetRect( &dst, -rects->window.left, -rects->window.top );
++
++            NtGdiStretchBlt( hdc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
++                             hdc, src.left, src.top, src.right - src.left, src.bottom - src.top, SRCCOPY, 0 );
++        }
++        NtUserReleaseDC( hwnd, hdc );
+     }
+ }
+ 
+diff --git a/dlls/win32u/dibdrv/dc.c b/dlls/win32u/dibdrv/dc.c
+--- a/dlls/win32u/dibdrv/dc.c
++++ b/dlls/win32u/dibdrv/dc.c
+@@ -557,6 +557,14 @@
+     unlock_surface( bits->param );
+ }
+ 
++/* The returned surface is borrowed while the DC is held. */
++struct window_surface *dibdrv_get_window_surface( DC *dc )
++{
++    PHYSDEV dev = find_dc_driver( dc, &window_driver );
++
++    return dev ? get_windrv_physdev( dev )->surface : NULL;
++}
++
+ void dibdrv_set_window_surface( DC *dc, struct window_surface *surface )
+ {
+     PHYSDEV windev;
+diff --git a/dlls/win32u/ntgdi_private.h b/dlls/win32u/ntgdi_private.h
+--- a/dlls/win32u/ntgdi_private.h
++++ b/dlls/win32u/ntgdi_private.h
+@@ -225,6 +225,7 @@
+                                     RGBQUAD *colors );
+ extern UINT set_dib_dc_color_table( HDC hdc, UINT startpos, UINT entries,
+                                     const RGBQUAD *colors );
++extern struct window_surface *dibdrv_get_window_surface( DC *dc );
+ extern void dibdrv_set_window_surface( DC *dc, struct window_surface *surface );
+ 
+ /* driver.c */
