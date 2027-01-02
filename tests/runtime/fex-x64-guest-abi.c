@@ -6,6 +6,10 @@
  *   x86_64-w64-mingw32-gcc -O2 fex-x64-guest-abi.c -o fex-x64-guest-abi.exe
  * Repeat with -Wl,--image-base,0x100000000,--disable-dynamicbase,--disable-reloc-section
  * on the PE link to check that early stack allocation leaves the image base free.
+ * To test the first 4 GiB of Valve Wine's Linux callback range, repeat the
+ * Unix build with -DCHECK_LOW_ELF -Wl,-Ttext-segment=0x700100000000 (GNU ld).
+ * With ld.lld use --image-base=0x700100000000 at link time. The companion
+ * rejects a relocated callback so a higher load address cannot mask a failure.
  * Place both outputs in C:\ of a disposable FEX x64 prefix (metadata $P).
  * With WINE_HACK_NATIVE_SYSCALLS=1 in the restarted prefix's settings, run:
  *   "$RT/runner.py" launch --prefix "$P" --target x64 \
