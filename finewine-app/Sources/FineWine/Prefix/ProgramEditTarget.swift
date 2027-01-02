@@ -83,8 +83,7 @@ struct ProgramEditTarget: Identifiable {
                 program.workingDirectory = "" // run-file does not support --cwd
                 if program.windowsPath.lowercased().hasSuffix(".msi") { program.environment = [] }
             }
-            guard let target = FEXCommandTarget(program, hello: hello),
-                  target != .guestDocument || current.metadata.settings.keepsFEXDownloadsPrivate else { throw invalid }
+            guard let target = FEXCommandTarget(program, hello: hello, settings: current.metadata.settings) else { throw invalid }
             if target == .localMSI { return ProgramIconEditor.edited(program, original: original) }
         } else {
             var draft = FEXProgramDraft()

@@ -268,7 +268,8 @@ extension PrefixService {
         if program.isCommand, setup.runtime.id == RuntimeStore.fexRunnerID {
             // Saved commands can predate the sheet's checks or a change of runner.
             let hello = setup.runtime.runnerHello
-            guard setup.target == RuntimeStore.fexTarget, let target = FEXCommandTarget(program, hello: hello) else {
+            guard setup.target == RuntimeStore.fexTarget,
+                  let target = FEXCommandTarget(program, hello: hello, settings: prefix.metadata.settings) else {
                 throw FineWineError(tr("command.fex_invalid"))
             }
             if let commandLog {

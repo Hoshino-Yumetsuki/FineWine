@@ -172,6 +172,29 @@ final class FEXCommandTargetTests: XCTestCase {
         XCTAssertNil(FEXCommandTarget(program, hello: hello))
     }
 
+    func testSavedDocumentRechecksFolderPolicyBeforeStartingTheRunner() throws {
+        let sandbox = Sandbox()
+        let fake = FakeRunner(in: sandbox, hello: String(decoding: try JSONEncoder().encode(openHello), as: UTF8.self))
+        let manifest = try JSONDecoder().decode(RuntimeManifest.self, from: Data(fake.manifestJSON(id: hello.runner).utf8))
+        let runtime = WineRuntime(manifest: manifest, root: fake.root, kind: .external)
+        let setup = (runtime: runtime, client: try XCTUnwrap(runtime.runnerClient), target: RuntimeStore.fexTarget)
+        let service = PrefixService(paths: sandbox.paths, runner: RecordingRunner())
+        var metadata = PrefixMetadata(name: "Commands", runtimeID: runtime.id)
+        metadata.runnerTarget = setup.target
+        let item = command(#"C:\Docs\settings.ini"#)
+        metadata.programs = [item]
+        XCTAssertEqual(FEXCommandTarget(item, hello: runtime.runnerHello, settings: metadata.settings), .guestDocument)
+        metadata.settings.keepsFEXDownloadsPrivate = false
+        let prefix = Prefix(metadata: metadata, directory: sandbox.root)
+        XCTAssertThrowsError(try service.launchOnRunner(item, in: prefix, setup: setup, events: nil, onExit: { _ in })) {
+            XCTAssertEqual($0 as? FineWineError, FineWineError(tr("command.fex_invalid")))
+        }
+        XCTAssertTrue(fake.calls("launch").isEmpty)
+        XCTAssertEqual(FEXCommandTarget(command(#"C:\Tool.exe"#), hello: openHello, settings: metadata.settings), .guestEXE)
+        metadata.settings.foldersKeptInPrefix.append(.downloads)
+        XCTAssertEqual(FEXCommandTarget(item, hello: openHello, settings: metadata.settings), .guestDocument)
+    }
+
     func testSavedCommandsAreCheckedBeforeEitherRunnerVerb() throws {
         let sandbox = Sandbox()
         let fake = FakeRunner(in: sandbox, hello: String(decoding: try JSONEncoder().encode(hello), as: UTF8.self))

@@ -735,6 +735,10 @@ def run(command, args, prefix, state, metadata):
         existing = os.path.lexists(state / 'home/prefix')
         settings = metadata.get('settings', {})
         config = options(command, args, settings, context=context, previous=previous, existing=existing)
+        # The policy may have changed since Run/Edit validated a saved document.
+        # Never mount a host directory for the private Notepad invocation.
+        if document_command(command, args) and (args.share_downloads or config.get('keepDownloads') is not True):
+            raise Failure('refused', 'a guest document requires private Downloads')
         if not context or context['isCommand'] or not config['graphics']:
             config.pop('gameInputSource', None)
         # Saved settings survive a runner change. Only send an opt-in to

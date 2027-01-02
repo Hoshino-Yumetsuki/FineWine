@@ -178,13 +178,13 @@ enum RunnerSettings: Equatable, Sendable {
     }
 
     /// Local Wine also logs shell targets. FEX only carries the invocation policy for
-    /// an ordinary EXE, not an MSI, probe, or another runner's command.
+    /// an ordinary EXE or a private document, not an MSI, probe, or another runner's command.
     func allowsCommandLog(for program: Program?, in prefix: PrefixMetadata, onRunner: Bool, hello: RunnerHello? = nil) -> Bool {
         guard onRunner else { return true }
         guard usesFEX, showsLaunchPolicy, FEXProgramDraft.supports(prefix),
               let program, program.isCommand, program.runnerKey == nil else { return false }
         if let hello {
-            guard let target = FEXCommandTarget(program, hello: hello) else { return false }
+            guard let target = FEXCommandTarget(program, hello: hello, settings: prefix.settings) else { return false }
             return target != .localMSI
         }
         let path = program.windowsPath

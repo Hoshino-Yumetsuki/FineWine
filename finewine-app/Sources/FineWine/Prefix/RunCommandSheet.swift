@@ -77,8 +77,7 @@ struct RunCommandTarget {
 
     func fexCommand(_ text: String, in prefix: Prefix, hello: RunnerHello?) -> FEXCandidate? {
         guard prefix.id == prefixID, let hello, var program = Self.parseFEXLine(text, in: prefix),
-              let destination = FEXCommandTarget(program, hello: hello),
-              destination != .guestDocument || prefix.metadata.settings.keepsFEXDownloadsPrivate else { return nil }
+              let destination = FEXCommandTarget(program, hello: hello, settings: prefix.metadata.settings) else { return nil }
         let runner = RunnerSettings(fexHello: hello)
         guard destination != .localMSI, runner.showsLaunchPolicy else {
             return FEXCandidate(program: program, allowsOptions: false, problem: nil)

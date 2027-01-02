@@ -7,6 +7,13 @@ import Foundation
 public enum FEXCommandTarget: Equatable, Sendable {
     case guestEXE, localEXE, localMSI, guestDocument
 
+    /// Re-evaluate the current folder policy when editing or running a saved
+    /// command, not just when the original document was picked.
+    public init?(_ program: Program, hello: RunnerHello?, settings: PrefixSettings) {
+        self.init(program, hello: hello)
+        if self == .guestDocument && !settings.keepsFEXDownloadsPrivate { return nil }
+    }
+
     public init?(_ program: Program, hello: RunnerHello?) {
         guard let hello, hello.isDarwinFEX, program.isCommand, program.runnerKey == nil else { return nil }
         let path = program.windowsPath

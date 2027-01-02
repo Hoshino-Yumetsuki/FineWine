@@ -371,13 +371,14 @@ class NegotiatedOptions(unittest.TestCase):
 
         def project(cmd, arg, settings, **kw):
             self.assertEqual(kw['context']['executable'], 'notepad.exe')
-            return dict(graphics=True, probe=False, windowsEnvironment={'CHECK': 'ok'})
+            return dict(graphics=True, probe=False, keepDownloads=private, windowsEnvironment={'CHECK': 'ok'})
 
         def capture(listener, state, request, *args, **kw):
             self.assertEqual((request / 'cwd').read_bytes(), b'')
             self.assertEqual((request / 'windows.env').read_bytes(), b'CHECK=ok\0')
             return (request / 'argv').read_text(), json.loads((request / 'options').read_bytes())
 
+        private = True
         hello = Mock(return_value=['fex.command-open.v1'])
         checked = Mock(return_value=b'')
         with patch.dict(runner, STATE_ROOT=case.state_root, options=project, supervise=capture,
@@ -391,6 +392,11 @@ class NegotiatedOptions(unittest.TestCase):
                 self.assertNotIn('gameCandidate', opts)
                 self.assertEqual(checked.call_args.args[1:3], ('--check-document', args.path.encode()))
             checked.reset_mock()
+            for private, grant in [(False, False), (False, True), (True, True), (None, False)]:
+                with patch.object(args, 'share_downloads', grant), self.assertRaisesRegex(runner['Failure'], 'private Downloads'):
+                    invoke()
+            private = True
+            checked.assert_not_called()
             for change in [dict(command=False), dict(arguments=['/p'])]:
                 with self.assertRaises(runner['Failure']):
                     invoke(**change)
