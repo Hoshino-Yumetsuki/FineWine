@@ -16,6 +16,7 @@
 #endif
 
 extern "C" void checkDevice(uint64_t handle);
+extern "C" void checkWorkers(int d3d12);
 
 #define CHECK(call) do { HRESULT hr = (call); if (FAILED(hr)) { \
     fprintf(stderr, "%s: %#x\n", #call, unsigned(hr)); exit(1); } } while (0)
@@ -331,6 +332,7 @@ static void pipelines12(void *image, IMTLDXGIAdapter *adapter, std::string_view 
     auto elapsed = duration<double, std::micro>(steady_clock::now() - start);
     printf("pairs=%u pipeline-us=%.3f\n", pairs, elapsed.count());
     readback12(device, queue, root, compute, graphics, gfx.RTVFormats[0], mode);
+    checkWorkers(1);
     graphics->Release(); compute->Release(); root->Release(); queue->Release(); device->Release();
 }
 #endif
@@ -353,6 +355,7 @@ extern "C" int probe(const char *library, const char *mode) {
         checkDevice(metal->GetMTLDevice().handle);
         if (!strcmp(mode, "11")) compute11(device, ctx);
         else draw11(device, ctx);
+        checkWorkers(0);
         ctx->Release(); device->Release();
     }
 #ifdef TEST_D3D12

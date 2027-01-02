@@ -101,6 +101,9 @@ def patches(d3d12):
     yield NATIVE_PATCHES / '0007-shader-activity.patch'
     if d3d12:
         yield NATIVE_PATCHES / '0008-d3d12-shader-cache.patch'
+    yield NATIVE_PATCHES / '0012-native-worker-qos.patch'
+    if d3d12:
+        yield NATIVE_PATCHES / '0013-d3d12-worker-qos.patch'
     yield ARCHIVE_PATCH
 
 

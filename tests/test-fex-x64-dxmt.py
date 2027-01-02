@@ -102,11 +102,13 @@ class NativeDXMT(unittest.TestCase):
         self.assertIn('-Denable_d3d12=true', run.call_args_list[0].args[0])
         activity = REPO / 'patches/fex-darwin/dxmt/0007-shader-activity.patch'
         cache = activity.with_name('0008-d3d12-shader-cache.patch')
+        workers = activity.with_name('0012-native-worker-qos.patch')
+        completion = activity.with_name('0013-d3d12-worker-qos.patch')
         for d3d12 in (False, True):
             series = list(dxmt.patches(d3d12))
             expected = dxmt.PATCHES + (dxmt.D3D12_PATCHES if d3d12 else ())
             self.assertEqual([p.name for p in series[:len(expected)]], list(expected))
-            self.assertEqual(series[len(expected):-1], [activity, cache] if d3d12 else [activity])
+            self.assertEqual(series[len(expected):-1], [activity, cache, workers, completion] if d3d12 else [activity, workers])
             self.assertEqual(series[-1], REPO / 'patches/dxmt/0022-winemetal-per-prefix-mtl-binary-archive.patch')
 
     def stage(self, *, d3d12):

@@ -1,0 +1,99 @@
+dxmt-native: give frame and pipeline workers distinct Darwin QoS
+
+DXMT asks for time-critical Win32 threads, but on Darwin the compatibility
+functions only log and return failure. Even an interactive submitting
+thread creates default-QoS encode and completion threads. Assign the
+frame-critical encode and fence workers interactive QoS and keep the
+expandable D3D11 pipeline pool one class below them. Use only the current
+dedicated worker; do not change any policy on the caller, the process,
+Metal's workers, or a guest thread. This is not realtime scheduling.
+
+Generated-by: LLM
+
+Tests: tests/dxmt/run-fex-shader-activity.py --d3d12 --archive --worker-qos
+
+diff --git a/src/util/util_worker_priority.hpp b/src/util/util_worker_priority.hpp
+new file mode 100644
+--- /dev/null
++++ b/src/util/util_worker_priority.hpp
+@@ -0,0 +1,26 @@
++// SPDX-License-Identifier: LGPL-2.1-or-later
++#pragma once
++
++#ifdef DXMT_NATIVE
++#include "log/log.hpp"
++#include <pthread/qos.h>
++#else
++#include "util_win32_compat.h"
++#endif
++
++namespace dxmt {
++
++enum class WorkerRole { Frame, Pipeline };
++
++// Called once on entry to a DXMT-owned worker, never on a shared pool thread.
++inline void setWorkerPriority(WorkerRole role) {
++#ifdef DXMT_NATIVE
++  auto qos = role == WorkerRole::Frame ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED;
++  if (int error = pthread_set_qos_class_self_np(qos, 0))
++    WARN("Cannot set DXMT worker QoS: ", error);
++#else
++  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
++#endif
++}
++
++} // namespace dxmt
+diff --git a/src/dxmt/dxmt_command_queue.cpp b/src/dxmt/dxmt_command_queue.cpp
+--- a/src/dxmt/dxmt_command_queue.cpp
++++ b/src/dxmt/dxmt_command_queue.cpp
+@@ -23,6 +23,7 @@
+ #include "dxgi.h"
+ #include "dxmt_statistics.hpp"
+ #include "util_env.hpp"
++#include "util_worker_priority.hpp"
+ #include "util_win32_compat.h"
+ #include <atomic>
+
+@@ -174,7 +175,7 @@
+ CommandQueue::EncodingThread() {
+ #if ASYNC_ENCODING
+   env::setThreadName("dxmt-encode-thread");
+-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
++  setWorkerPriority(WorkerRole::Frame);
+   uint64_t internal_seq = 1;
+   while (!stopped.load()) {
+     ready_for_encode.wait(internal_seq, std::memory_order_acquire);
+@@ -193,7 +194,7 @@
+ uint32_t
+ CommandQueue::WaitForFinishThread() {
+   env::setThreadName("dxmt-finish-thread");
+-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
++  setWorkerPriority(WorkerRole::Frame);
+   uint64_t internal_seq = 1;
+   while (!stopped.load()) {
+     ready_for_commit.wait(internal_seq, std::memory_order_acquire);
+diff --git a/src/dxmt/dxmt_tasks.hpp b/src/dxmt/dxmt_tasks.hpp
+--- a/src/dxmt/dxmt_tasks.hpp
++++ b/src/dxmt/dxmt_tasks.hpp
+@@ -1,7 +1,8 @@
+ #pragma once
+
+ #include "thread.hpp"
+-#include "util_win32_compat.h"
++#include "util_env.hpp"
++#include "util_worker_priority.hpp"
+ #include <atomic>
+ #include <queue>
+ #include <unordered_map>
+@@ -72,7 +73,10 @@
+ task_scheduler<Task>::worker_func() {
+   struct task_trait<Task> task_trait;
+   std::vector<Task> continuation_buffer;
+-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
++#ifdef DXMT_NATIVE
++  env::setThreadName("dxmt-pipeline");
++#endif
++  setWorkerPriority(WorkerRole::Pipeline);
+   while (!destroyed.load()) {
+     Task task;
+     {

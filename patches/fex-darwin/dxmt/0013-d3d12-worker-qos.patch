@@ -1,0 +1,29 @@
+dxmt-native: schedule the D3D12 completion worker like D3D11
+
+Apply only with the native D3D12 port (0001). Reuse 0012's helper.
+The native Metal fence wait backs the inflight limit on the frame path.
+
+Generated-by: LLM
+
+diff --git a/src/d3d12/d3d12_command_queue.cpp b/src/d3d12/d3d12_command_queue.cpp
+--- a/src/d3d12/d3d12_command_queue.cpp
++++ b/src/d3d12/d3d12_command_queue.cpp
+@@ -23,6 +23,7 @@
+ #include "dxgi_interfaces.h"
+ #include "log/log.hpp"
+ #include "util_env.hpp"
++#include "util_worker_priority.hpp"
+ #include <atomic>
+ #include "d3d10_1.h"
+ #include "d3d11_4.h"
+@@ -203,9 +204,7 @@
+   void
+   CommandBufferWaitingThread() {
+     env::setThreadName("dxmt-cmdbuf-waiting-thread");
+-#ifndef DXMT_NATIVE
+-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+-#endif
++    setWorkerPriority(WorkerRole::Frame);
+
+     uint64_t internal_seq = 1;
+     for (;;) {

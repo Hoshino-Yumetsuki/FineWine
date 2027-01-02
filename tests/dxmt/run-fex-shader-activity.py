@@ -26,6 +26,40 @@ COUNTERS = struct.Struct('<II5Q')
 HOST = r'''
 #import <Metal/Metal.h>
 #include <assert.h>
+#include <mach/mach.h>
+#include <pthread.h>
+#include <pthread/qos.h>
+
+// Inspect only the probe's own threads after the GPU result is known, while
+// the queues are still alive. Ignore Metal and system-managed worker pools.
+void checkWorkers(int d3d12) {
+    if (!getenv("CHECK_WORKER_QOS")) return;
+    thread_act_array_t threads;
+    mach_msg_type_number_t count;
+    unsigned encode = 0, finish = 0, pipeline = 0, fence = 0;
+    assert(task_threads(mach_task_self(), &threads, &count) == KERN_SUCCESS);
+    for (unsigned i = 0; i < count; i++) {
+        pthread_t thread = pthread_from_mach_thread_np(threads[i]);
+        char name[64] = {};
+        if (thread && !pthread_getname_np(thread, name, sizeof(name))) {
+            unsigned *role = !strncmp(name, "dxmt-encode-", 12) ? &encode :
+                             !strncmp(name, "dxmt-finish-", 12) ? &finish :
+                             !strncmp(name, "dxmt-cmdbuf-", 12) ? &fence :
+                             !strcmp(name, "dxmt-pipeline") ? &pipeline : NULL;
+            if (role) {
+                qos_class_t qos;
+                int relative;
+                assert(!pthread_get_qos_class_np(thread, &qos, &relative));
+                printf("%s: qos=%u relative=%d\n", name, (unsigned)qos, relative);
+                assert(qos == (role == &pipeline ? QOS_CLASS_USER_INITIATED : QOS_CLASS_USER_INTERACTIVE));
+                ++*role;
+            }
+        }
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    vm_deallocate(mach_task_self(), (vm_address_t)threads, count * sizeof(*threads));
+    assert(d3d12 ? fence > 0 : (encode && finish && pipeline));
+}
 extern int probe(const char *, const char *);
 void checkDevice(uint64_t handle) {
     id<MTLDevice> dev = (id<MTLDevice>)handle;
@@ -209,6 +243,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('image', type=Path)
     parser.add_argument('--d3d12', action='store_true')
+    parser.add_argument('--worker-qos', action='store_true', help='check the live native frame and shader worker scheduling classes')
     parser.add_argument('--archive', action='store_true', help='check cold write, cross-process Metal hit and opt-out')
     parser.add_argument('--benchmark-against', type=Path, help='compare to a local 0007 D3D12 image')
     args = parser.parse_args()
@@ -218,6 +253,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix='dxmt-shaders-') as tmp:
         work = Path(tmp).resolve()
         exports = compile_probe(work, image, args.d3d12)
+        if args.worker_qos:
+            for mode in (('draw', '12') if args.d3d12 else ('draw',)):
+                subprocess.run([work / 'probe', image, mode], cwd=work, timeout=45, check=True,
+                               env=dict(HOME=str(work), TMPDIR=str(work), PATH='/usr/bin:/bin',
+                                        DXMT_SHADER_CACHE='0', DXMT_LOG_LEVEL='error', CHECK_WORKER_QOS='1'))
         if args.archive:
             for mode in (('11', 'draw', '12') if args.d3d12 else ('11', 'draw')):
                 check_archive(work, image, mode)
