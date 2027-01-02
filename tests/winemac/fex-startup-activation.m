@@ -1,0 +1,312 @@
+/* SPDX-License-Identifier: LGPL-2.1-or-later
+ * Nothing imported from AppKit. The only simulated actions are counters on fake objects.
+ * All .inc files except runtime 0146 are extracted verbatim by fex-startup-activation.py.
+ */
+#import <Foundation/Foundation.h>
+#include <assert.h>
+#include <math.h>
+#include <pthread.h>
+#include "wsd_protocol.h"
+#include "finewine-surface.h"
+#define LOG(...) ((void)0)
+#define NSWindow FakeWindow
+#define NSScreen FakeScreen
+#define NSWorkspace FakeWorkspace
+#define NSRunningApplication FakeProcess
+#define NSProcessInfo FakeTime
+#define NSApp fakeApplication
+#define NSWindowOcclusionStateVisible 2u
+#define HIDE_DELAY_NS (100 * NSEC_PER_MSEC)
+static BOOL g_ever_active,g_terminate_pending,g_under_overlay,g_cursor_resigning;
+static uint64_t g_hide_gen;
+static NSMutableSet *g_clients;
+static const char *control;
+static unsigned countJobs, cooperative, forced, logged, orders;
+static void (^jobs[64])(void);
+static uint64_t due[64], clockNS;
+static void later(uint64_t delay, int queue, void (^cb)(void)) {
+  assert(delay==1000000000 && queue==27 && countJobs<64);
+  due[countJobs]=clockNS+delay; jobs[countJobs++]=[cb copy];
+}
+static void advance(uint64_t t) {
+  assert(clockNS<=t);clockNS=t;
+  for (unsigned i=0;i<countJobs;i++) if (jobs[i] && due[i]<=t) { jobs[i]();jobs[i]=nil; }
+}
+#define dispatch_get_main_queue() 27
+#define dispatch_time(now,delta) (delta)
+#define dispatch_after later
+#if TRIAL
+static const char *fake_value(const char *key) { assert(!strcmp(key,"FINEWINE_FORCE_ACTIVATION"));return control; }
+#define getenv fake_value
+#endif
+@interface FakeTime : NSObject
++ (instancetype)processInfo;
+- (NSTimeInterval)systemUptime;
+@end
+@implementation FakeTime
++ (instancetype)processInfo { return [self new]; }
+- (NSTimeInterval)systemUptime { return 5.+clockNS/1e9; }
+@end
+@interface FakeProcess : NSObject @end
+@implementation FakeProcess @end
+@interface FakeWorkspace : NSObject
+@property(strong) FakeProcess *frontmostApplication;
++ (instancetype)sharedWorkspace;
+@end
+static FakeWorkspace *workspace;
+@implementation FakeWorkspace
++ (instancetype)sharedWorkspace { return workspace; }
+@end
+@interface FakeScreen : NSObject
+@property CGFloat backingScaleFactor;
+@property NSRect frame;
+@end
+@implementation FakeScreen @end
+@interface FakeLayer : NSObject
+@property BOOL hidden;
+@property(weak) FakeLayer *superlayer;
+@end
+@implementation FakeLayer @end
+@interface FakeWindow : NSObject
+@property(weak) id delegate;
+@property(weak) FakeWindow *parentWindow;
+@property(strong) NSObject *attachedSheet, *screen;
+@property(copy) NSArray *childWindows;
+@property BOOL miniaturized,onActiveSpace,ignoresMouseEvents,visible;
+@property CGFloat alphaValue,backingScaleFactor;
+@property unsigned occlusionState;
+@property NSRect frame;
+- (NSRect)contentRectForFrameRect:(NSRect)f;
+- (BOOL)canBecomeKeyWindow;
+@end
+@implementation FakeWindow
+- (NSRect)contentRectForFrameRect:(NSRect)f {return f;}
+- (BOOL)canBecomeKeyWindow {return NO;}
+@end
+@interface WsdNSWindow : FakeWindow
+@property BOOL noActivate,clientRestore;
+- (BOOL)canBecomeMainWindow;
+@end
+@implementation WsdNSWindow
+#include "keys.inc"
+@end
+typedef WsdNSWindow FWOverlayWindow;
+@interface FakeApp : NSObject
+@property(getter=isActive) BOOL active;
+@property BOOL hidden;
+@property(strong) FakeWindow *modalWindow, *keyWindow;
+@end
+@implementation FakeApp
+- (void)activate { cooperative++; }
+- (void)activateIgnoringOtherApps:(BOOL)ignored { assert(ignored && !self.active && !g_ever_active);forced++; }
+@end
+static FakeApp *NSApp;
+@class WsdClient;
+typedef struct { double x,y; } WsdScale;
+static unsigned fits,resizeFits,keeps,reads,scheduled;
+@interface WsdWindow : NSObject
+@property uint32_t windowId;
+@property struct fw_surface ownerTarget;
+@property(weak) WsdClient *client;
+@property(strong) WsdNSWindow *window;
+@property(strong) FakeLayer *layer;
+@property BOOL transitioning,spaceEntering,spaceExiting,isOverlay,sourceAlpha,keyed,minimizedOut,miniaturizing,overlayGone;
+@property uint64_t pendingHide;
+@property(weak) WsdWindow *popupOwner,*base;
+@property(strong) WsdWindow *overlay;
+- (BOOL)shown;
+@end
+static __weak WsdWindow *g_focus_wanted,*g_last_popup;
+@implementation WsdWindow
+#include "shown.inc"
+- (void)orderInFront:(BOOL)activation { self.window.visible=YES; orders++; }
+- (void)sendResize {}
+- (void)hideSoon {self.pendingHide=++g_hide_gen;}
+- (void)logState:(const char *)when {if (!strcmp(when,"show+1s")) logged++;}
+- (void)fitScreen:(BOOL)rescale {fits++; if (rescale) resizeFits++;}
+- (void)keepPixelsFromScale:(WsdScale)s {assert(s.x>0 && s.y>0);keeps++;}
+@end
+@interface WsdClient : NSObject
+@property(strong) NSMutableDictionary<NSNumber *,WsdWindow *> *windows;
+@property BOOL dead;
+@property unsigned displays;
+@property struct wsd_hello_reply last;
+- (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra;
+@end
+#include "watch.inc"
+static unsigned desktopUpdates;
+typedef unsigned DWORD;
+static pthread_mutex_t display_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t display_cond=PTHREAD_COND_INITIALIZER;
+static uint64_t display_serial;
+static struct wsd_hello_reply hello;
+#define min(a,b) MIN(a,b)
+#define TRACE(...) ((void)0)
+#define NtUserGetWindowThread(unused,out) (*(out)=71)
+#define GetCurrentProcessId() 71
+#define NtUserCallNoParam(id) (++desktopUpdates)
+static void guestDisplay(const void *payload, uint32_t n) {
+  struct wsd_hdr packet={WSD_EV_DISPLAY,n},*hdr=&packet;
+  switch(hdr->type) {
+#include "guest.inc"
+  default: abort();
+  }
+}
+static WsdClient *desktop;
+@implementation WsdClient
+- (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
+  assert(type==WSD_EV_DISPLAY && n==sizeof(self.last) && !extra);
+  if (self.dead) return;
+  self.displays++; self.last=*(const struct wsd_hello_reply*)p;
+  if (self==desktop) guestDisplay(p,n);
+}
+- (WsdWindow *)win:(uint32_t)slot req:(unsigned)type {return self.windows[@(slot)];}
+- (void)wire:(uint32_t)type value:(uint32_t)value {
+  struct wsd_window_flag flag={1,value};
+  #define NEED(name) const struct name *m=(const void *)&flag
+  switch(type) {
+#include "route.inc"
+  default: abort();
+  }
+  #undef NEED
+}
+@end
+static FakeScreen *sc;
+static FakeScreen *primary_screen(void) { return sc; }
+static NSRect display_frame(FakeScreen *screen) {return screen.frame;}
+static BOOL g_retina;
+static int g_render_percent;
+static uint32_t g_mode_width_px,g_mode_height_px;
+static __weak id g_mode_owner;
+static struct wsd_hello_reply g_display;
+static WsdScale scale_at(NSWindow *,BOOL);
+static unsigned hz,work;
+static struct wsd_hello_reply display_info(void) {
+  reads++;
+  WsdScale r=scale_at(nil,YES), base=scale_at(nil,NO);
+  NSSize pt=sc.frame.size;
+  return (struct wsd_hello_reply){1,9,lround(pt.width*r.x),lround(pt.height*r.y),hz,lround(1000*r.x),0,0,
+    lround(pt.width*r.x),lround(pt.height*r.y)-work,lround(pt.width*base.x),lround(pt.height*base.y)};
+}
+static void fw_schedule_native_modes(void){ scheduled++; }
+#include "display.inc"
+static void fw_set_display_active(BOOL on){ assert(on); }
+static void unminimize_if_none_visible(void){}
+static void adjust_levels(BOOL active) {assert(active);}
+static void sync_cursor(void){}
+@interface FakeDelegate : NSObject @end
+@implementation FakeDelegate
+#include "activate.inc"
+@end
+static WsdClient *client(void) {
+  WsdClient *c=[WsdClient new]; c.windows=[NSMutableDictionary dictionary]; [g_clients addObject:c]; return c;
+}
+static WsdWindow *root(WsdClient *client) {
+  WsdWindow *w=[WsdWindow new]; w.client=client;w.windowId=1;client.windows[@1]=w;
+  w.window=[WsdNSWindow new]; w.window.delegate=w; w.window.visible=YES;
+  w.window.onActiveSpace=YES;w.window.alphaValue=1;w.window.occlusionState=2;w.window.backingScaleFactor=2;
+  w.window.frame=NSMakeRect(0,0,1024,768);w.window.screen=[NSObject new];w.layer=[FakeLayer new];return w;
+}
+static void plane(WsdWindow *w) {
+  WsdWindow *p=[WsdWindow new];p.base=w;p.client=w.client;p.isOverlay=YES;p.layer=[FakeLayer new];p.layer.superlayer=w.layer;w.overlay=p;
+}
+static WsdWindow *reset(void) {
+  for(unsigned i=0;i<countJobs;i++) jobs[i]=nil;
+  clockNS=countJobs=cooperative=forced=logged=orders=0;control=NULL;
+  g_ever_active=g_terminate_pending=g_under_overlay=g_cursor_resigning=NO;g_hide_gen=0;g_focus_wanted=g_last_popup=nil;
+#if TRIAL
+  finewine_activation_asked=0;
+#endif
+  NSApp=[FakeApp new];workspace=[FakeWorkspace new];workspace.frontmostApplication=[FakeProcess new];
+  g_clients=[NSMutableSet set];desktop=client();WsdWindow *w=root(desktop);NSApp.keyWindow=w.window;
+  sc=[FakeScreen new];sc.frame=NSMakeRect(0,0,1600,1000);sc.backingScaleFactor=2;hz=60;work=40;
+  g_render_percent=100;g_retina=YES;g_mode_owner=nil;g_mode_width_px=g_mode_height_px=0;
+  g_display=(struct wsd_hello_reply){0};reads=scheduled=fits=keeps=resizeFits=desktopUpdates=display_serial=0;
+  return w;
+}
+static void show(uint32_t value){[desktop wire:WSD_WINDOW_SHOW value:value];}
+static void focus(void){[desktop wire:WSD_WINDOW_FOCUS value:0];}
+static void active(void){NSApp.active=YES;[[FakeDelegate new] applicationDidBecomeActive:nil];}
+static void check(const char *label,unsigned wanted) {
+  advance(999999999); assert(!forced); advance(1000000000);
+  if(forced!=wanted){fprintf(stderr,"FAIL %s expected %u got %u\n",label,wanted,forced);abort();}
+  advance(3000000000);assert(forced==wanted);
+}
+static void activationTests(void) {
+  reset();show(1);assert(countJobs==1 && cooperative==1);check("show",TRIAL);assert(logged==1);
+  printf("  SHOW(1): cooperative=%u time=999ms:0 1s:%u 3s:%u callbacks=%u logs=%u\n",cooperative,forced,forced,countJobs,logged);
+  focus();show(1);advance(5000000000);assert(forced==TRIAL && logged==2);
+  reset();show(2);assert(!cooperative);check("showNA",0);assert(logged==1);
+  reset();show(2);advance(400000000);focus();assert(cooperative==1);advance(1000000000);assert(logged==1 && !forced);
+  advance(1399999999);assert(!forced);advance(1400000000);assert(forced==TRIAL);
+  printf("  SHOW(2)+FOCUS@400ms: 1s:0 1.4s:%u\n",forced);
+  reset();focus();focus();focus();assert(countJobs==TRIAL);check("focus alone",TRIAL);assert(!logged);
+  reset();control="1";show(1);focus();focus();check("repeat",TRIAL);assert(countJobs==1 && logged==1);
+  reset();control="0";show(1);focus();check("opt-out",0);assert(cooperative==2 && logged==1);
+  reset();show(1);active();NSApp.active=NO;focus();check("switched away",0);assert(g_focus_wanted!=nil && cooperative==1 && logged==1);
+  WsdWindow *w=reset();NSApp.keyWindow=nil;plane(w);show(1);check("unique plane",TRIAL);
+  w=reset();NSApp.keyWindow=nil;plane(w);plane(root(client()));show(1);check("two planes",0);
+  w=reset();NSApp.keyWindow=nil;plane(w);show(1);w.overlay.layer.hidden=YES;check("hidden plane",0);
+  w=reset();show(1);w.window.delegate=nil;desktop.windows[@1]=nil;w=nil;check("weak expiry",0);
+  w=reset();show(1);root(desktop);check("same slot new generation",0);assert(w!=nil);
+  w=reset();show(1);WsdClient *b=client();WsdWindow *other=root(b);[b wire:WSD_WINDOW_SHOW value:1];NSApp.keyWindow=other.window;
+  check("another client",0);assert(logged==2 && cooperative==2);
+  w=reset();w.window.noActivate=YES;focus();assert(!cooperative);show(1);check("noactivate",0);
+  unsigned guards=0;
+#define VETO(reason, ...) do {WsdWindow *item=reset();show(1);__VA_ARGS__;check(reason,0);assert(logged==1);++guards;(void)item;} while(0)
+  VETO("already active",NSApp.active=YES);
+  VETO("hidden",NSApp.hidden=YES);
+  VETO("front changed",workspace.frontmostApplication=[FakeProcess new]);
+  VETO("unknown front",workspace.frontmostApplication=nil);
+  VETO("no key or plane",NSApp.keyWindow=nil);
+  VETO("modal",NSApp.modalWindow=[FakeWindow new]);
+  VETO("sheet",item.window.attachedSheet=[NSObject new]);
+  VETO("overlay",g_under_overlay=YES);
+  VETO("ending session",g_terminate_pending=YES);
+  VETO("stale window",item.window.delegate=nil);
+  VETO("other key",NSApp.keyWindow=[FakeWindow new]);
+  VETO("disconnected",item.client.dead=YES);
+  VETO("deferred hide",show(0));
+  VETO("hide re-show",show(0);item.pendingHide=0);
+  VETO("other root",root(client()));
+  VETO("owned",item.ownerTarget=(struct fw_surface){.cookie=4});
+  VETO("miniaturizing",item.miniaturizing=YES);
+  VETO("ordered out",item.minimizedOut=YES);
+  VETO("miniaturized",item.window.miniaturized=YES);
+  VETO("space",item.window.onActiveSpace=NO);
+  VETO("transition",item.transitioning=YES);
+  VETO("entering",item.spaceEntering=YES);
+  VETO("exiting",item.spaceExiting=YES);
+  VETO("occluded",item.window.occlusionState=0);
+  VETO("offscreen",item.window.screen=nil);
+  VETO("invisible",item.window.visible=NO);
+  VETO("transparent",item.window.alphaValue=0);
+  VETO("ignored",item.window.ignoresMouseEvents=YES);
+  VETO("no activate now",item.window.noActivate=YES);
+  VETO("stale child",item.overlayGone=YES);
+  VETO("small",item.window.frame=NSMakeRect(0,0,12,12));
+  printf("  PASS activation: delayed vetoes=%u; opt-out, weak/slot reuse, switch away, repeated and cross-client requests\n",guards);
+}
+static void displayTests(void) {
+  reset();WsdClient *b=client();root(b);
+  assert(!update_display(desktop,NO));assert(g_display.display_width_px==3200 && !desktop.displays && !b.displays);
+  assert(!update_display(nil,NO));assert(!fits && !scheduled);
+  hz=120;active();
+  printf("  missed change: activation reads=%u sends=%u (refresh %u -> %u)\n",reads-2,desktop.displays,g_display.max_refresh_hz,hz);
+  assert(desktop.displays==RESYNC && b.displays==RESYNC);
+  assert(update_display(nil,NO)==!RESYNC);assert(desktop.displays==1 && b.displays==1 && !fits && !scheduled);
+  assert(display_serial==1 && desktopUpdates==1 && hello.max_refresh_hz==120);
+  assert(!screens_changed());assert(fits==2 && !resizeFits && scheduled==1 && desktop.displays==1);
+  work=60;assert(update_display(b,NO));assert(desktop.displays==2 && b.displays==1 && !resizeFits && fits==2);
+  set_display_mode(desktop,960,600);assert(g_mode_owner==desktop && g_display.display_width_px==960 && g_display.display_height_px==600);
+  assert(g_display.native_width_px==3200 && desktop.displays==3 && b.displays==2 && keeps==2 && resizeFits==2);
+  set_display_mode(desktop,960,600);assert(desktop.displays==4 && b.displays==2 && display_serial==4 && desktopUpdates==4);
+  assert(keeps==2 && resizeFits==2);
+  set_display_mode(nil,0,0);assert(!g_mode_owner && g_display.display_width_px==3200 && g_display.display_height_px==2000 && resizeFits==4);
+  assert(desktop.displays==5 && b.displays==3 && keeps==4 && display_serial==5);
+  g_render_percent=50;set_display_mode(b,400,250);assert(g_display.display_width_px==640 && g_display.display_height_px==480);
+  assert(g_display.native_width_px==1600 && g_display.native_height_px==1000 && g_mode_owner==b);
+  set_display_mode(b,3200,2000);assert(!g_mode_owner && g_display.display_width_px==1600 && g_display.display_height_px==1000);
+  printf("  PASS display: HELLO, refit, work area, 3200x2000 -> 960x600 -> restore, repeated ACK, 50%% floor, desktop serial=%llu\n",(unsigned long long)display_serial);
+}
+int main(void){@autoreleasepool{ activationTests();displayTests();puts("PASS"); } return 0;}

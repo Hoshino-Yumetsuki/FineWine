@@ -28,6 +28,11 @@ detach_dll() {
 case "$1" in
     cmd.exe|wineboot.exe)
         record "$*"
+        if [ ! -d "$WINEPREFIX" ]; then
+            mkdir -p "$WINEPREFIX/drive_c/windows/system32" "$WINEPREFIX/dosdevices"
+            ln -s ../drive_c "$WINEPREFIX/dosdevices/c:"
+            ln -s / "$WINEPREFIX/dosdevices/z:"
+        fi
         # Like wineboot, the timestamp can advance before installation fails.
         if [ "$MODE" != stale ]; then
             printf '%s\r\n' "$MTIME" > "$WINEPREFIX/.update-timestamp"
@@ -40,6 +45,7 @@ case "$1" in
         ;;
     regedit.exe)
         record "$*"
+        if [ "$MODE" = import-fail ]; then exit 25; fi
         if [ "$MODE" = detach-regedit ]; then detach_dll; fi
         ;;
     'C:\windows\system32\fex-x64-launch.exe')
@@ -49,6 +55,7 @@ esac
 '''
 SERVER = TRACE + r'''
 record "server $1"
+if [ "$MODE" = start-fail ] && [ "$1" = -p0 ]; then exit 22; fi
 if [ "$MODE" = wait-fail ] && [ "$1" = -w ]; then exit 24; fi
 '''
 
@@ -78,7 +85,8 @@ class BootstrapTests(unittest.TestCase):
         # Translate guest paths and GNU stat syntax. Only the exact fixture
         # inodes registered below report their bound file's identity.
         self.script = (SESSION.read_text().replace('/opt/finewine/', '"$HOME/bin"/')
-                       .replace('/request', '"$HOME/request"'))
+                       .replace('/request', '"$HOME/request"')
+                       .replace('/result/', '"$HOME/result"/'))
         if sys.platform == 'darwin':
             # The registry fixture uses only regular files as destinations.
             self.script = (self.script.replace('cp --remove-destination ', 'cp ')
@@ -147,6 +155,33 @@ exec /usr/bin/stat {flags} "$HOME/wine.inf"\n'''
     update = [f'wineboot.exe --update --restart|{BOOT}', f'server -w|{NORMAL}']
     registry_import = [fr'regedit.exe /S Z:\request\fonts.reg|{NORMAL}', f'server -w|{NORMAL}']
     launch = [f'server -p0|{NORMAL}', f'app|{NORMAL}', f'server -w|{NORMAL}']
+
+    def test_prepare_avoids_double_install_and_drains_the_registry_before_exit(self):
+        self.request_registry()
+        (self.home / 'request/prepare').touch()
+        (self.home / 'result').mkdir()
+        self.prefix.rename(self.home / 'unused')
+        cold = [f'wineboot.exe --restart|{BOOT}', f'server -w|{NORMAL}']
+        setup = [f'server -p0|{NORMAL}', *self.registry_import]
+        self.assertEqual(self.session(), cold + setup)
+        self.assertTrue(self.ready.is_file())
+        self.assertEqual((self.home / 'result/exit-code').read_text().strip(), '0')
+        self.assertFalse((self.windows / 'system32/probe.exe').exists())
+        self.ready.unlink()
+        self.assertEqual(self.session(), self.update + setup)
+        self.assertEqual(self.session(), setup)
+
+    def test_preparation_never_publishes_failed_import(self):
+        self.session()
+        self.request_registry()
+        (self.home / 'request/prepare').touch()
+        (self.home / 'result').mkdir()
+        for mode, code in [('start-fail', 22), ('import-fail', 25), ('wait-fail', 24)]:
+            with self.subTest(mode=mode):
+                self.session(mode, status=code)
+                self.assertFalse((self.home / 'result/exit-code').exists())
+                self.assertFalse((self.prefix / '.finewine-registry').exists())
+                self.assertFalse((self.prefix / '.finewine-fonts').exists())
 
     def test_first_boot_then_normal_launch(self):
         self.assertEqual(self.session(), self.boot + self.launch)

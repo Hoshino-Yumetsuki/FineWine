@@ -58,6 +58,9 @@ bootstrap() {
 }
 
 import_registry() {
+    # Preparation has no following client. Skip the idle timeout but still
+    # drain the import family before publishing the registry receipt.
+    if [ -f /request/prepare ]; then wineserver -p0; fi
     wine regedit.exe /S 'Z:\request\fonts.reg' >&2
     wineserver -w
 }
@@ -111,9 +114,12 @@ if [ ! -f "$ready" ] || needs_update; then
     # wineboot writes the timestamp *before* installing. Invalidate the old
     # marker first so a failed upgrade is retried even if the stamp advanced.
     rm -f "$ready"
-    if [ -f /request/prepare ] || [ "$recorded" = "$inf_time" ]; then
-        # Explicit preparation and an interrupted bootstrap both need the INF
-        # pass. --restart avoids running startup programs under overrides.
+    if [ -f /request/prepare ] && [ ! -d "$WINEPREFIX" ]; then
+        # ntdll already runs --init for a fresh prefix. Avoid installing the
+        # INF twice. Existing and interrupted setups must still force it.
+        set -- wineboot.exe --restart
+    elif [ -f /request/prepare ] || [ "$recorded" = "$inf_time" ]; then
+        # --restart avoids running startup programs under overrides.
         set -- wineboot.exe --update --restart
     else
         set -- cmd.exe /d /c exit 0
