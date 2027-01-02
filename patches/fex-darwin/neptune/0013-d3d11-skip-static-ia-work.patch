@@ -1,0 +1,123 @@
+Neptune: skip deferred upload work for static input assemblies
+
+Only dynamic VB/IBs can accumulate deferred writes. Discard known
+non-dynamic bindings from the guest upload tracker (not the actual IA
+bindings), bound the two VB walks, and defer the synchronous context
+type query to the first eligible map. Preserve dynamic binds before
+Map, partial rebinding, unknown descriptors, and indexed fallback when
+the index buffer is static. No change to the draw or map protocol.
+
+Tests: offscreen dynamic/static IA, d3d11-input-layout, d3d11-fence,
+fex-x64-dynamic-upload and checked D3D11 draw readbacks.
+
+Base: Zagrios/neptune 17da695fa814c14e78874fb47b1497ab1a9a43d1, after 0012.
+
+Generated-by: LLM
+
+diff --git a/mesa/src/virtio/neptune/npt_overrides_d3d11_context.c b/mesa/src/virtio/neptune/npt_overrides_d3d11_context.c
+--- a/mesa/src/virtio/neptune/npt_overrides_d3d11_context.c
++++ b/mesa/src/virtio/neptune/npt_overrides_d3d11_context.c
+@@ -368,7 +368,8 @@
+
+ struct npt_defer_ctx {
+    void *self;
+-   bool immediate;
++   bool type_known, immediate;
++   unsigned vb_limit; /* Upper bound on slots that may need a deferred upload. */
+    struct npt_d3d11_buffer *vb[NPT_DEFER_VB_SLOTS];
+    UINT vb_stride[NPT_DEFER_VB_SLOTS], vb_offset[NPT_DEFER_VB_SLOTS];
+    struct npt_d3d11_buffer *ib;
+@@ -405,7 +406,6 @@
+          struct npt_defer_ctx *c = &npt_defer_ctxs[i];
+          memset(c, 0, sizeof(*c));
+          c->self = self;
+-         c->immediate = npt_id3d11devicecontext_default_GetType(self) == D3D11_DEVICE_CONTEXT_IMMEDIATE;
+          return c;
+       }
+    return NULL;
+@@ -427,6 +427,12 @@
+    if (!aux->defer)
+       return false;
+    struct npt_defer_ctx *c = npt_defer_ctx_get(self, true);
++   /* Binding an IA buffer does not require a synchronous GetType. Only
++    * an eligible Map needs to decide whether its Unmap can be deferred. */
++   if (c && !c->type_known) {
++      c->immediate = npt_id3d11devicecontext_default_GetType(self) == D3D11_DEVICE_CONTEXT_IMMEDIATE;
++      c->type_known = true;
++   }
+    return c && c->immediate;
+ }
+
+@@ -484,7 +490,11 @@
+ static void
+ npt_defer_track(struct npt_d3d11_buffer **slot, struct npt_d3d11_buffer *b)
+ {
+-   *slot = b;
++   /* Only DYNAMIC buffers can pass npt_defer_buffer. Decide from the
++    * immutable create descriptor, not the current dirty bit: bindings
++    * can precede the first Map. Keep unknown descriptors conservative. */
++   const struct npt_d3d11_buffer_aux *aux = b ? npt_d3d11_buffer_get_aux(b) : NULL;
++   *slot = aux && aux->has_desc && aux->desc.Usage != D3D11_USAGE_DYNAMIC ? NULL : b;
+ }
+
+ static void
+@@ -513,7 +523,7 @@
+ static void
+ npt_defer_ship_bound_all(void *self, struct npt_defer_ctx *c)
+ {
+-   for (unsigned i = 0; i < NPT_DEFER_VB_SLOTS; i++)
++   for (unsigned i = 0; i < c->vb_limit; i++)
+       if (npt_defer_pending(c->vb[i]))
+          npt_defer_ship_all(self, c->vb[i]);
+    if (npt_defer_pending(c->ib))
+@@ -523,7 +533,7 @@
+ static void
+ npt_defer_ship_vertices(void *self, struct npt_defer_ctx *c, uint64_t first, uint64_t count)
+ {
+-   for (unsigned i = 0; i < NPT_DEFER_VB_SLOTS; i++) {
++   for (unsigned i = 0; i < c->vb_limit; i++) {
+       struct npt_d3d11_buffer *b = npt_defer_pending(c->vb[i]);
+       if (!b)
+          continue;
+@@ -575,7 +585,7 @@
+ npt_defer_before_draw(void *self, bool indexed, UINT count, UINT start, INT base, bool bounded)
+ {
+    struct npt_defer_ctx *c = npt_defer_ctx_get(self, false);
+-   if (!c)
++   if (!c || (!c->vb_limit && !c->ib))
+       return;
+    if (!bounded) {
+       npt_defer_ship_bound_all(self, c);
+@@ -928,13 +938,20 @@
+                                 const UINT *pStrides, const UINT *pOffsets)
+ {
+    struct npt_defer_ctx *c = npt_defer_enabled() ? npt_defer_ctx_get(self, true) : NULL;
+-   if (c)
++   if (c) {
+       for (UINT i = 0; i < NumBuffers && StartSlot + i < NPT_DEFER_VB_SLOTS; i++) {
++         const UINT slot = StartSlot + i;
+          struct npt_d3d11_buffer *b = ppVertexBuffers ? npt_d3d11_buffer_cast(ppVertexBuffers[i]) : NULL;
+-         npt_defer_track(&c->vb[StartSlot + i], b);
+-         c->vb_stride[StartSlot + i] = pStrides ? pStrides[i] : 0;
+-         c->vb_offset[StartSlot + i] = pOffsets ? pOffsets[i] : 0;
++         npt_defer_track(&c->vb[slot], b);
++         c->vb_stride[slot] = pStrides ? pStrides[i] : 0;
++         c->vb_offset[slot] = pOffsets ? pOffsets[i] : 0;
++         if (c->vb[slot] && slot >= c->vb_limit)
++            c->vb_limit = slot + 1;
+       }
++      /* The destroy hook only nulls slots. A stale high bound is safe. */
++      while (c->vb_limit && !c->vb[c->vb_limit - 1])
++         c->vb_limit--;
++   }
+    npt_id3d11devicecontext_default_IASetVertexBuffers(self, StartSlot, NumBuffers, ppVertexBuffers,
+                                                       pStrides, pOffsets);
+ }
+@@ -958,6 +975,7 @@
+    if (c) {
+       for (unsigned i = 0; i < NPT_DEFER_VB_SLOTS; i++)
+          npt_defer_track(&c->vb[i], NULL);
++      c->vb_limit = 0;
+       npt_defer_track(&c->ib, NULL);
+    }
+    npt_ctx_record_cleared(self);

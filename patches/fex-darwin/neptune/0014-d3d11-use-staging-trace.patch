@@ -1,0 +1,103 @@
+Neptune: use the opt-in staging trace for routine texture readbacks
+
+Do not duplicate the existing NPT_TRACE_STAGING=<lines> diagnostics
+with unconditional per-copy and per-map debug output. Each such log
+also calls OutputDebugStringA and WriteFile under Wine. Always log
+unexpected texture Map failures and unmatched Unmaps independently
+of the trace budget. Keep the sampling policy only for expected
+DO_NOT_WAIT / WAS_STILL_DRAWING retries. Never read undefined Map
+output. Keep mapped-copy warnings, transport errors and HRESULTs intact.
+
+Tests: offscreen changing RGBA readbacks, trace budget, failed Map,
+unmatched Unmap, d3d11-fence and fex-x64-dynamic-upload.
+
+Base: Zagrios/neptune 17da695fa814c14e78874fb47b1497ab1a9a43d1, after 0012.
+
+Generated-by: LLM
+
+diff --git a/mesa/src/virtio/neptune/npt_overrides_d3d11_context.c b/mesa/src/virtio/neptune/npt_overrides_d3d11_context.c
+--- a/mesa/src/virtio/neptune/npt_overrides_d3d11_context.c
++++ b/mesa/src/virtio/neptune/npt_overrides_d3d11_context.c
+@@ -866,16 +866,6 @@
+                                    UINT DstY, UINT DstZ, ID3D11Resource *pSrcResource, UINT SrcSubresource,
+                                    const D3D11_BOX *pSrcBox)
+ {
+-   { /* Obelisk diag */
+-      static unsigned nd;
+-      struct npt_d3d11_texture *td = npt_d3d11_texture_cast(pDstResource), *ts = npt_d3d11_texture_cast(pSrcResource);
+-      if ((td || ts) && nd++ < 120)
+-         npt_log("diag: CSR dst %p(tex %d mapped %d) sub %u at %u,%u src %p(tex %d mapped %d) sub %u box %s %u,%u-%u,%u",
+-                 pDstResource, !!td, td ? npt_d3d11_texture_get_is_mapped(td) : 0, DstSubresource, DstX, DstY,
+-                 pSrcResource, !!ts, ts ? npt_d3d11_texture_get_is_mapped(ts) : 0, SrcSubresource,
+-                 pSrcBox ? "yes" : "no", pSrcBox ? pSrcBox->left : 0, pSrcBox ? pSrcBox->top : 0,
+-                 pSrcBox ? pSrcBox->right : 0, pSrcBox ? pSrcBox->bottom : 0);
+-   }
+    if ((npt_trace_staging_interesting(pSrcResource) || npt_trace_staging_interesting(pDstResource)) &&
+        npt_trace_staging_take()) {
+       char a[64], b[64];
+@@ -904,14 +894,6 @@
+ static void NPT_STDMETHODCALLTYPE
+ ctx_CopyResource_override(void *self, ID3D11Resource *pDstResource, ID3D11Resource *pSrcResource)
+ {
+-   { /* Obelisk diag */
+-      static unsigned nd;
+-      struct npt_d3d11_texture *td = npt_d3d11_texture_cast(pDstResource), *ts = npt_d3d11_texture_cast(pSrcResource);
+-      if ((td || ts) && nd++ < 120)
+-         npt_log("diag: CR dst %p(tex %d mapped %d) src %p(tex %d mapped %d)", pDstResource, !!td,
+-                 td ? npt_d3d11_texture_get_is_mapped(td) : 0, pSrcResource, !!ts,
+-                 ts ? npt_d3d11_texture_get_is_mapped(ts) : 0);
+-   }
+    if ((npt_trace_staging_interesting(pSrcResource) || npt_trace_staging_interesting(pDstResource)) &&
+        npt_trace_staging_take()) {
+       char a[64], b[64];
+@@ -1038,15 +1020,23 @@
+    if (t) {
+       const int was_mapped = npt_d3d11_texture_get_is_mapped(t);
+       HRESULT hr = ctx_Map_texture(self, t, Subresource, MapType, MapFlags, pMappedResource);
+-      if (npt_trace_staging_interesting(pResource) && npt_trace_staging_take())
++      /* Failed Maps do not promise initialized output. Keep diagnostics
++       * for failures independent of the opt-in staging trace budget. */
++      if (NPT_FAILED(hr)) {
++         /* A non-blocking poll can legitimately retry in a tight loop.
++          * Rate-limit only that status, not unexpected failures. */
++         const HRESULT still_drawing = (HRESULT)0x887A000A; /* DXGI_ERROR_WAS_STILL_DRAWING */
++         const bool retry = (MapFlags & D3D11_MAP_FLAG_DO_NOT_WAIT) && hr == still_drawing;
++         static _Atomic unsigned retries;
++         const unsigned n = retry ? atomic_fetch_add_explicit(&retries, 1, memory_order_relaxed) : 0;
++         if (n < 60 || !(n % 500))
++            npt_log("diag: Map res %p sub %u type %u flags 0x%x -> 0x%x", pResource, Subresource,
++                    (unsigned)MapType, MapFlags, (unsigned)hr);
++      } else if (npt_trace_staging_interesting(pResource) && npt_trace_staging_take()) {
+          npt_log("stg: ctx %p Map tex %p(u%u) sub %u type %u flags 0x%x was_mapped %d -> 0x%x data %p pitch %u", self,
+                  pResource, npt_d3d11_texture_get_usage(t), Subresource, (unsigned)MapType, MapFlags, was_mapped,
+                  (unsigned)hr, pMappedResource->pData, pMappedResource->RowPitch);
+-      static int n; /* Obelisk diag */
+-      if (n < 60 || !(n % 500))
+-         npt_log("diag: Map res %p sub %u type %u flags 0x%x -> 0x%x data %p pitch %u", pResource, Subresource,
+-                 (unsigned)MapType, MapFlags, (unsigned)hr, pMappedResource->pData, pMappedResource->RowPitch);
+-      n++;
++      }
+       return hr;
+    }
+
+@@ -1069,15 +1059,12 @@
+    if (t && npt_trace_staging_take())
+       npt_log("stg: ctx %p Unmap tex %p(u%u m%d) sub %u", self, pResource, npt_d3d11_texture_get_usage(t),
+               npt_d3d11_texture_get_is_mapped(t), Subresource);
+-   { /* Obelisk diag: texture unmaps */
+-      static int n;
+-      if (n < 60 || !(n % 500))
+-         npt_log("diag: Unmap res %p tex %p sub %u mapped %d flags 0x%x", pResource, t, Subresource,
+-                 t ? npt_d3d11_texture_get_is_mapped(t) : -1, t ? npt_d3d11_texture_get_last_map_access_flags(t) : 0);
+-      n++;
+-   }
+-   if (t && npt_d3d11_texture_get_is_mapped(t))
++   if (t && npt_d3d11_texture_get_is_mapped(t)) {
+       ctx_Unmap_texture(self, t);
++   } else {
++      npt_log("diag: Unmap res %p tex %p sub %u mapped %d flags 0x%x", pResource, t, Subresource,
++              t ? 0 : -1, t ? npt_d3d11_texture_get_last_map_access_flags(t) : 0);
++   }
+ }
+
+ /*
