@@ -1,0 +1,219 @@
+vfs: resolve link-free host paths in one lookup
+
+Ask Darwin to check a simple suffix without following symlinks. Walk
+components as before for links, mount crossings and ambiguous results.
+Nothing is cached between requests.
+
+Test: lkd/tests/test_fs_vfs.c
+
+Generated-by: LLM
+
+diff --git a/lkd/src/fs/vfs.c b/lkd/src/fs/vfs.c
+--- a/lkd/src/fs/vfs.c
++++ b/lkd/src/fs/vfs.c
+@@ -1,8 +1,9 @@
+ /* vfs.c: mount table, fsctx (cwd, root, umask) and rooted path resolution.
+  *
+  * Resolution walks the guest path component by component (imported from HL vfs.c
+- * hl_vfs_resolve_at, adapted): every component is looked up with lstat on its host path (host mounts)
+- * or getattr (virtual mounts); symlinks are read and their target is resolved in the GUEST namespace
++ * hl_vfs_resolve_at, adapted), using lstat on host mounts and getattr on virtual mounts. Darwin
++ * can check a link-free suffix within one host mount in a single fstatat. Symlinks are read and
++ * their target is resolved in the GUEST namespace
+  * (absolute targets restart at the task's root), so ".." after a link applies to the directory the link
+  * led to, a chroot cannot be escaped by "..", and the host kernel never follows a link itself. Host
+  * calls on the result use O_NOFOLLOW / lstat-style variants; a symlink that appears between the walk
+@@ -486,7 +487,44 @@
+ {
+     int n = (a[0] == '/' && a[1] == 0) ? snprintf(dst, cap, "/%s", b) : snprintf(dst, cap, "%s/%s", a, b);
+     return (n < 0 || (size_t)n >= cap) ? -LX_ENAMETOOLONG : 0;
++}
++
++#if defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && defined(AT_SYMLINK_NOFOLLOW_ANY)
++#define FS_CAN_STAT_TAIL 1
++/* Return 1 to walk normally, otherwise the final fs_resolve result. Never report a length
++ * error here: an earlier component can fail or redirect the walk first. */
++static int lookup_host_tail(const char *base, const char *tail, unsigned flags, struct fs_res *r)
++{
++    for (const char *p = tail; ; ) {
++        const char *s = p;
++        while (*p && *p != '/') p++;
++        size_t len = (size_t)(p - s);
++        /* Also leave Darwin's file/..namedfork/rsrc syntax to the directory checks below. */
++        if (!len || len > LX_NAME_MAX || (s[0] == '.' && (len == 1 || s[1] == '.'))) return 1;
++        if (!*p) break;
++        p++;
++    }
++    if (join(r->gpath, sizeof r->gpath, base, tail) < 0) return 1;
++    /* If the longest match already covers base, no intervening mount (including a
++     * case-folded file bind) can cover any component of this canonical suffix. */
++    const struct fs_mount *m = fs_mount_find(r->gpath);
++    if (!m || m->kind != FS_MNT_HOST || m->file || !prefix_match(base, m->gpath, m->glen)) return 1;
++    host_of(m, r->gpath, r->host, sizeof r->host);
++    if (strlen(r->host) >= PATH_MAX) return 1;
++
++    r->mnt = m;
++    r->rel = NULL;
++    r->synthetic = 0;
++    r->magic = 0;
++    r->exists = fstatat(AT_FDCWD, r->host, &r->st, AT_SYMLINK_NOFOLLOW_ANY) == 0;
++    if (!r->exists) {
++        if (errno == ENOENT && !(flags & FS_R_CREATE) && !fs_is_mount_ancestor(r->gpath)) return -LX_ENOENT;
++        return 1;
++    }
++    /* Intermediate links fail the call, but a final link can return its own status. */
++    return S_ISLNK(r->st.st_mode) ? 1 : 0;
+ }
++#endif
+
+ /* openat2 RESOLVE_* restrictions for the resolutions of the calling thread (fs_restrict_set). */
+ static _Thread_local const struct fs_restrict *tl_restrict;
+@@ -539,6 +577,16 @@
+         char *rest = slash ? slash + 1 : comp + strlen(comp);
+         while (*rest == '/') rest++;
+         int is_final = *rest == 0;
++#ifdef FS_CAN_STAT_TAIL
++        /* Try once per walk, including restarts after a symlink, ".." or a mount boundary.
++         * Before macOS 12.3 fstatat rejects AT_SYMLINK_NOFOLLOW_ANY with EINVAL. */
++        if (!is_final && !rs && (!looked || (r->mnt && !r->gpath[r->mnt->glen]))) {
++            if (__builtin_available(macOS 12.3, *)) {
++                int rc = lookup_host_tail(resolved, comp, flags, r);
++                if (rc <= 0) return rc;
++            }
++        }
++#endif
+         snprintf(remainder, sizeof remainder, "%s", rest);
+         if (slash) *slash = 0;
+         if (is_final) r->trailing_slash = had_slash;
+
+diff --git a/lkd/tests/test_fs_vfs.c b/lkd/tests/test_fs_vfs.c
+--- a/lkd/tests/test_fs_vfs.c
++++ b/lkd/tests/test_fs_vfs.c
+@@ -603,8 +603,116 @@
+     LT_EQ(gstat("/d1/d2/d3/mnt/data.txt", &st), 0);
+     LT_EQ(st.st_size, 6);
+     LT_EQ(gstat("/d1/d2/al/mnt/data.txt", &st), 0);
++}
++
++/* Replace an intermediate directory on the host, keeping the same guest path and dirfd. */
++LT_TEST(deep_path_replacement)
++{
++    put_dir(ROOT, "home/u/lib"); put_dir(ROOT, "home/u/lib/x");
++    put_file(ROOT, "home/u/lib/x/libc.so", "local\n");
++    const char *path = "/home/u/lib/x/libc.so";
++    int64_t dfd = gopen("/home", LX_O_RDONLY | LX_O_DIRECTORY);
++    LT_CHECK(dfd >= 0);
++    struct lx_stat local, guest, st;
++    LT_EQ(gstat(path, &local), 0);
++    LT_EQ(local.st_size, 6);
++    LT_EQ(SC(T, newfstatat, dfd, P("u/lib/x/libc.so"), P(&st), 0), 0);
++    LT_EQ(st.st_ino, local.st_ino);
++
++    char old[PATH_MAX], saved[PATH_MAX];
++    snprintf(old, sizeof old, "%s/home/u/lib", ROOT);
++    snprintf(saved, sizeof saved, "%s/home/u/saved", ROOT);
++    LT_EQ(rename(old, saved), 0);
++    LT_ERRNO(gstat(path, &st), LX_ENOENT);
++    put_file(ROOT, "home/u/lib", "not a directory\n");
++    LT_ERRNO(gstat(path, &st), LX_ENOTDIR);
++    put_link(ROOT, "home/u/lib", "saved");
++    LT_EQ(gstat(path, &st), 0);
++    LT_EQ(st.st_ino, local.st_ino);
++
++    put_link(ROOT, "home/u/lib", "/usr/lib");
++    LT_EQ(gstat("/usr/lib/x/libc.so", &guest), 0);
++    LT_EQ(gstat(path, &st), 0);
++    LT_EQ(st.st_ino, guest.st_ino);
++    LT_EQ(SC(T, newfstatat, dfd, P("u/lib/x/libc.so"), P(&st), 0), 0);
++    LT_EQ(st.st_ino, guest.st_ino);
++    SC(T, close, dfd);
++    LT_EQ(glstat("/home/u/lib", &st), 0);
++    LT_EQ(st.st_mode & LX_S_IFMT, LX_S_IFLNK);
++    LT_EQ(glstat("/home/u/lib/", &st), 0);   /* even lstat follows the link before '/' */
++    LT_EQ(st.st_mode & LX_S_IFMT, LX_S_IFDIR);
++}
++
++/* The backing path exists at every level. The innermost mount must still win. */
++LT_TEST(deep_mounts)
++{
++    put_dir(ROOT, "home/u/app"); put_dir(ROOT, "home/u/app/share");
++    put_file(ROOT, "home/u/app/share/data.txt", "old\n");
++    put_file(BIND, "data.txt.old", "backup\n");
++    const char *path = "/home/u/app/share/data.txt";
++    struct lx_stat st, hosts;
++    LT_EQ(gstat(path, &st), 0);
++    LT_EQ(st.st_size, 4);
++    LT_EQ(lkd_vfs_mount_bind("/home/u/app/share", BIND, 0), 0);
++    LT_EQ(gstat(path, &st), 0);
++    LT_EQ(st.st_size, 6);
++
++    char src[PATH_MAX], etc[PATH_MAX];
++    snprintf(src, sizeof src, "%s/etc/hosts", ROOT);
++    snprintf(etc, sizeof etc, "%s/etc", ROOT);
++    LT_EQ(gstat("/etc/hosts", &hosts), 0);
++    LT_EQ(lkd_vfs_mount_file(path, src), 0);
++    LT_EQ(gstat(path, &st), 0);
++    LT_EQ(st.st_ino, hosts.st_ino);
++    LT_ERRNO(gopen(path, LX_O_WRONLY), LX_EROFS);
++    LT_EQ(gstat("/home/u/app/share/data.txt.old", &st), 0);
++    LT_EQ(st.st_size, 7);
++
++    LT_EQ(lkd_vfs_mount_bind("/home/u/app/share/generated/etc", etc, 0), 0);
++    LT_EQ(gstat("/home/u/app/share/generated", &st), 0);
++    LT_EQ(st.st_mode & LX_S_IFMT, LX_S_IFDIR);
++    LT_EQ(gstat("/home/u/app/share/generated/etc/hosts", &st), 0);
++    LT_EQ(st.st_ino, hosts.st_ino);
+ }
+
++/* The nested bind hides the drive's own lib/x for both lookup and creation. */
++LT_TEST(relative_link_nested_bind)
++{
++    put_dir(ROOT, "home/u/dosdevices");
++    put_link(ROOT, "home/u/dosdevices/c:", "../drive_c");
++    put_file(ROOT, "usr/lib/x/data.txt", "hidden\n");
++    char drive[PATH_MAX], created[PATH_MAX];
++    snprintf(drive, sizeof drive, "%s/usr", ROOT);
++    LT_EQ(lkd_vfs_mount_bind("/home/u/drive_c", drive, 0), 0);
++    LT_EQ(lkd_vfs_mount_bind("/home/u/drive_c/lib/x", BIND, 0), 0);
++
++    struct lx_stat st;
++    LT_EQ(gstat("/home/u/dosdevices/c:/lib/x/data.txt", &st), 0);
++    LT_EQ(st.st_size, 6);
++    int64_t fd = gopen("/home/u/dosdevices/c:/lib/x/new", LX_O_CREAT | LX_O_EXCL | LX_O_WRONLY);
++    LT_CHECK(fd >= 0);
++    SC(T, close, fd);
++    snprintf(created, sizeof created, "%s/new", BIND);
++    LT_EQ(access(created, F_OK), 0);
++}
++
++/* The absolute link starts at /usr; the third ".." in the next link must stay there. */
++LT_TEST(chroot_link_chain)
++{
++    put_link(ROOT, "usr/lib/start", "/lib/x/next");
++    put_link(ROOT, "usr/lib/x/next", "../../../etc");
++    put_dir(ROOT, "usr/etc");
++    put_file(ROOT, "usr/etc/hosts", "local\n");
++    lkd_task *r = fs_task();
++    r->proc->cred.euid = 0;
++    LT_EQ(SC(r, chroot, P("/usr")), 0);
++    struct lx_stat st;
++    LT_EQ(SC(r, newfstatat, AT_CWD, P("/lib/start/hosts"), P(&st), 0), 0);
++    LT_EQ(st.st_size, 6);   /* not the outer /etc/hosts */
++    LT_ERRNO(SC(r, newfstatat, AT_CWD, P("/lib/start/missing"), P(&st), 0), LX_ENOENT);
++    lkd_set_current(T);
++}
++
+ int main(void)
+ {
+     make_tmpdir(ROOT, sizeof ROOT, "root");
+@@ -629,6 +737,10 @@
+     LT_RUN(openat2_resolve);
+     LT_RUN(case_insensitivity_gap);
+     LT_RUN(deep_paths);
++    LT_RUN(deep_path_replacement);
++    LT_RUN(deep_mounts);
++    LT_RUN(relative_link_nested_bind);
++    LT_RUN(chroot_link_chain);
+     rm_rf(ROOT);
+     rm_rf(BIND);
+     return lt_finish();
