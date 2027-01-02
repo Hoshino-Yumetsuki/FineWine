@@ -1,0 +1,86 @@
+Native DXMT: stop returning every D3D12 format bit for every format
+
+Use DXMT's existing DXGI mapping and initialized Metal capability table.
+Keep unsupported tiled, feedback, video and logic-op bits clear. Do not
+infer texture support from the R32 backing of RGB32 buffer views.
+
+Test: tests/runtime/fex-x64-swapchain-api.py
+
+Generated-by: LLM
+
+diff --git a/src/d3d12/d3d12_device.cpp b/src/d3d12/d3d12_device.cpp
+--- a/src/d3d12/d3d12_device.cpp
++++ b/src/d3d12/d3d12_device.cpp
+@@ -433,9 +433,69 @@
+         return S_OK;
+       }
+ 
+-      // TODO(d3d12): report correct support
+-      out->Support1 = (D3D12_FORMAT_SUPPORT1)0xffffffff;
+-      out->Support2 = (D3D12_FORMAT_SUPPORT2)0xffffffff;
++      out->Support1 = D3D12_FORMAT_SUPPORT1_NONE;
++      out->Support2 = D3D12_FORMAT_SUPPORT2_NONE;
++      MTL_DXGI_FORMAT_DESC desc;
++      if (FAILED(MTLQueryDXGIFormat(metal, out->Format, desc)))
++        return E_INVALIDARG;
++
++      // Use the same per-device table as graphics pipeline creation. In
++      // particular Metal sparse textures do not imply D3D12 tiled resources.
++      const auto caps = GetMTLPixelFormatCapability(desc.PixelFormat);
++      auto has = [caps](FormatCapability bits) { return any_bit_set(caps & bits); };
++      UINT first = 0, second = 0;
++      if (desc.AttributeFormat)
++        first |= D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER;
++      if (out->Format == DXGI_FORMAT_R16_UINT || out->Format == DXGI_FORMAT_R32_UINT)
++        first |= D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER;
++      if (has(FormatCapability::TextureBufferRead | FormatCapability::TextureBufferReadWrite))
++        first |= D3D12_FORMAT_SUPPORT1_BUFFER;
++
++      // RGB32 uses a single-component Metal format for buffer access only.
++      // Do not inherit R32 texture, render target or atomic capabilities.
++      if (desc.BytesPerTexel != 12 && caps != FormatCapability::None) {
++        const bool bc = desc.Flag & MTL_DXGI_FORMAT_BC;
++        const bool depth = desc.Flag & (MTL_DXGI_FORMAT_DEPTH_PLANER | MTL_DXGI_FORMAT_STENCIL_PLANER);
++        first |= D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_MIP;
++        if (!bc && !depth)
++          first |= D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_TEXTURE3D;
++        if (desc.Flag & MTL_DXGI_FORMAT_TYPELESS) {
++          first |= D3D12_FORMAT_SUPPORT1_CAST_WITHIN_BIT_LAYOUT;
++        } else {
++          if (desc.Flag & MTL_DXGI_FORMAT_BACKBUFFER)
++            first |= D3D12_FORMAT_SUPPORT1_DISPLAY;
++          if (has(FormatCapability::DepthStencil))
++            first |= D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL;
++          if (has(FormatCapability::Color))
++            first |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET;
++          if (has(FormatCapability::Blend))
++            first |= D3D12_FORMAT_SUPPORT1_BLENDABLE;
++          if (has(FormatCapability::MSAA))
++            first |= D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD;
++          if (has(FormatCapability::Resolve) && !depth)
++            first |= D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE;
++          if (!depth) {
++            first |= D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
++            if (has(FormatCapability::Filter))
++              first |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_SHADER_GATHER;
++          }
++          if (has(FormatCapability::Write) && !Is_sRGBVariant(desc.PixelFormat) &&
++              has(FormatCapability::TextureBufferWrite | FormatCapability::TextureBufferReadWrite)) {
++            first |= D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
++            second |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
++            if (has(FormatCapability::TextureBufferRead | FormatCapability::TextureBufferReadWrite))
++              second |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD;
++            if (has(FormatCapability::Atomic) &&
++                (out->Format == DXGI_FORMAT_R32_UINT || out->Format == DXGI_FORMAT_R32_SINT))
++              second |= D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_ADD | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_BITWISE_OPS |
++                        D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_COMPARE_STORE_OR_COMPARE_EXCHANGE |
++                        D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_EXCHANGE | D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_SIGNED_MIN_OR_MAX |
++                        D3D12_FORMAT_SUPPORT2_UAV_ATOMIC_UNSIGNED_MIN_OR_MAX;
++          }
++        }
++      }
++      out->Support1 = static_cast<D3D12_FORMAT_SUPPORT1>(first);
++      out->Support2 = static_cast<D3D12_FORMAT_SUPPORT2>(second);
+       return S_OK;
+     }
+     default:

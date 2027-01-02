@@ -1,0 +1,117 @@
+Neptune: identify successful D3D11 and D3D12 chains on Wine Unix stderr
+
+Replace the two existing success messages, preserving their prefixes.
+Log the owning Win32 process and HWND once per returned chain, not when
+loading the backend, probing a device, resizing, or presenting. No trace
+flags, new transport commands, or additional renderer work are needed.
+
+Test: tests/runtime/fex-x64-swapchain-api.py
+
+Generated-by: LLM
+
+diff --git a/mesa/src/virtio/neptune/npt_swapchain12.c b/mesa/src/virtio/neptune/npt_swapchain12.c
+--- a/mesa/src/virtio/neptune/npt_swapchain12.c
++++ b/mesa/src/virtio/neptune/npt_swapchain12.c
+@@ -973,12 +973,8 @@
+       return hr;
+    }
+ 
+-   npt_log("guest swapchain12: created %ux%u fmt=%u buffers=%u hwnd=%p "
+-           "(async present)",
+-           s->base.desc.Width, s->base.desc.Height, s->base.desc.Format,
+-           s->base.desc.BufferCount, (void *)hwnd);
+-
+    *out_swapchain = com;
++   npt_gsc_log_created(&s->base, "D3D12");
+    return NPT_S_OK;
+ }
+ 
+diff --git a/mesa/src/virtio/neptune/npt_swapchain.c b/mesa/src/virtio/neptune/npt_swapchain.c
+--- a/mesa/src/virtio/neptune/npt_swapchain.c
++++ b/mesa/src/virtio/neptune/npt_swapchain.c
+@@ -1015,11 +1015,8 @@
+       return hr;
+    }
+ 
+-   npt_log("guest swapchain: created %ux%u fmt=%u buffers=%u hwnd=%p",
+-           s->base.desc.Width, s->base.desc.Height, s->base.desc.Format,
+-           s->base.desc.BufferCount, (void *)hwnd);
+-
+    *out_swapchain = com;
++   npt_gsc_log_created(&s->base, "D3D11");
+    return NPT_S_OK;
+ }
+ 
+diff --git a/mesa/src/virtio/neptune/npt_swapchain_common.h b/mesa/src/virtio/neptune/npt_swapchain_common.h
+--- a/mesa/src/virtio/neptune/npt_swapchain_common.h
++++ b/mesa/src/virtio/neptune/npt_swapchain_common.h
+@@ -188,6 +188,9 @@
+              HWND hwnd, const char *tag);
+ 
+ void
++npt_gsc_log_created(const struct npt_guest_swapchain_common *c, const char *api);
++
++void
+ npt_gsc_fini(struct npt_guest_swapchain_common *c);
+ 
+ /* ------------------------------------------------------------------ */
+diff --git a/mesa/src/virtio/neptune/npt_swapchain_common.c b/mesa/src/virtio/neptune/npt_swapchain_common.c
+--- a/mesa/src/virtio/neptune/npt_swapchain_common.c
++++ b/mesa/src/virtio/neptune/npt_swapchain_common.c
+@@ -18,6 +18,7 @@
+ #include "npt_shared_texture.h"
+ #include "nptunix/npt_unixlib.h"
+ 
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -718,6 +719,48 @@
+       c->desc.SampleDesc.Count = 1;
+ }
+ 
++/* The guest owns DXGI swapchains. The native renderer sees devices and
++ * resources, not the result of CreateSwapChain. Wine keeps Unix stderr
++ * across child launches even when the Win32 standard handles point at NUL.
++ * Use one bounded write instead of OutputDebugString + Win32 WriteFile. */
++void
++npt_gsc_log_created(const struct npt_guest_swapchain_common *c, const char *api)
++{
++   DWORD saved_error = GetLastError();
++   WCHAR path[1024];
++   char exe[97] = "unknown";
++   DWORD len = GetModuleFileNameW(NULL, path, ARRAY_SIZE(path));
++   if (len && len < ARRAY_SIZE(path)) {
++      DWORD start = len;
++      while (start && path[start - 1] != '\\' && path[start - 1] != '/')
++         --start;
++      /* A basename only, without whitespace, controls or log delimiters. */
++      size_t i = 0;
++      for (; start < len && i < sizeof(exe) - 1; ++i, ++start) {
++         WCHAR ch = path[start];
++         exe[i] = ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
++                   (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '_')
++                     ? (char)ch : '_';
++      }
++      exe[i] = 0;
++   }
++
++   char line[320];
++   int n = snprintf(line, sizeof(line),
++                    "neptune: %s: created api=%s pid=0x%04lx exe=%s hwnd=0x%llx "
++                    "size=%ux%u fmt=%u buffers=%u\n",
++                    c->tag, api, GetCurrentProcessId(), exe,
++                    (unsigned long long)(uintptr_t)c->hwnd, c->desc.Width,
++                    c->desc.Height, (unsigned)c->desc.Format, c->desc.BufferCount);
++   if (n > 0 && (size_t)n < sizeof(line)) {
++      struct npt_unix_rw_params p = { .fd = 2, .buf = line, .size = n };
++      if (npt_unixlib_ensure_init() != 0 ||
++          npt_wine_unix_call(npt_unix_write, &p) != 0 || p.result != n)
++         npt_log_impl("%s", line);
++   }
++   SetLastError(saved_error);
++}
++
+ struct npt_gsc_private {
+    struct npt_gsc_private *next;
+    GUID name;

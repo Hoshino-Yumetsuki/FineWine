@@ -1,0 +1,90 @@
+Neptune: avoid repeated unsupported CPU-visible heap imports
+
+The pinned Darwin worker returns E_NOTIMPL without a heap importer. Skip
+subsequent blob allocations, forced round trips and failed imports for
+that heap type. Keep the existing sync-map, persistent flush and native
+heap fallback, and retry other errors normally.
+
+Test: tests/runtime/fex-x64-swapchain-api.py
+
+Generated-by: LLM
+
+diff --git a/mesa/src/virtio/neptune/npt_d3d12_heap.h b/mesa/src/virtio/neptune/npt_d3d12_heap.h
+--- a/mesa/src/virtio/neptune/npt_d3d12_heap.h
++++ b/mesa/src/virtio/neptune/npt_d3d12_heap.h
+@@ -72,6 +72,9 @@
+ struct npt_d3d12_heap_aux *
+ npt_d3d12_heap_aux_cast(void *heap_wrapper);
+ 
++bool
++npt_d3d12_heap_import_unavailable(D3D12_HEAP_TYPE type, D3D12_HEAP_FLAGS flags);
++
+ /*
+  * Allocate a page/64KiB-aligned SHM blob of `size` bytes, import it on
+  * the host as an ID3D12Heap (sync CREATE_HEAP_FROM_SHMEM), and return
+diff --git a/mesa/src/virtio/neptune/npt_d3d12_heap.c b/mesa/src/virtio/neptune/npt_d3d12_heap.c
+--- a/mesa/src/virtio/neptune/npt_d3d12_heap.c
++++ b/mesa/src/virtio/neptune/npt_d3d12_heap.c
+@@ -210,6 +210,28 @@
+    return npt_com_family_aux(heap_wrapper, npt_d3d12_heap_aux_destroy);
+ }
+ 
++/* The renderer backend is fixed for the process. A missing heap importer
++ * returns E_NOTIMPL. Remember only ordinary UPLOAD/READBACK failures,
++ * separately: allocator pressure, unsupported flags and custom heaps must
++ * not disable other imports. Concurrent first attempts may race harmlessly. */
++static _Atomic unsigned unavailable_imports;
++
++static unsigned
++heap_import_bit(D3D12_HEAP_TYPE type, D3D12_HEAP_FLAGS flags)
++{
++   if (flags != D3D12_HEAP_FLAG_NONE ||
++       (type != D3D12_HEAP_TYPE_UPLOAD && type != D3D12_HEAP_TYPE_READBACK))
++      return 0;
++   return 1u << type;
++}
++
++bool
++npt_d3d12_heap_import_unavailable(D3D12_HEAP_TYPE type, D3D12_HEAP_FLAGS flags)
++{
++   return atomic_load_explicit(&unavailable_imports, memory_order_relaxed) &
++          heap_import_bit(type, flags);
++}
++
+ void *
+ npt_d3d12_heap_create_shmem_backed(void *device_wrapper, const GUID *riid,
+                                    uint64_t size,
+@@ -268,6 +290,10 @@
+       h->shmem->res_id, /*shmem_offset=*/0, size,
+       (uint32_t)app_desc->Properties.Type, (uint32_t)app_desc->Flags);
+    if (NPT_FAILED(hr)) {
++      if (hr == NPT_E_NOTIMPL)
++         atomic_fetch_or_explicit(&unavailable_imports,
++            heap_import_bit(app_desc->Properties.Type, app_desc->Flags),
++            memory_order_relaxed);
+       npt_log("d3d12_heap: CREATE_HEAP_FROM_SHMEM(res=%u size=%" PRIu64
+               ") failed 0x%08x", h->shmem->res_id, size, (unsigned)hr);
+       npt_d3d12_heap_shmem_free(dev->renderer, h);
+diff --git a/mesa/src/virtio/neptune/npt_overrides_d3d12_device.c b/mesa/src/virtio/neptune/npt_overrides_d3d12_device.c
+--- a/mesa/src/virtio/neptune/npt_overrides_d3d12_device.c
++++ b/mesa/src/virtio/neptune/npt_overrides_d3d12_device.c
+@@ -504,7 +504,8 @@
+           dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+           dev12_heap_props_cpu_visible(props) &&
+           !(heap_flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH) &&
+-          dev12_riid_is_resource(riid);
++          dev12_riid_is_resource(riid) &&
++          !npt_d3d12_heap_import_unavailable(props->Type, heap_flags);
+ }
+ 
+ /* Committed CPU-visible buffer -> hidden shmem heap + placed resource
+@@ -663,7 +664,8 @@
+           !(desc->Flags & D3D12_HEAP_FLAG_DENY_BUFFERS) &&
+           (desc->Alignment == 0 || desc->Alignment == 0x10000ull) &&
+           (dev12_iid_equal(riid, &NPT_IID_ID3D12Heap) ||
+-           dev12_iid_equal(riid, &NPT_IID_ID3D12Heap1));
++           dev12_iid_equal(riid, &NPT_IID_ID3D12Heap1)) &&
++          !npt_d3d12_heap_import_unavailable(desc->Properties.Type, desc->Flags);
+ }
+ 
+ static void *

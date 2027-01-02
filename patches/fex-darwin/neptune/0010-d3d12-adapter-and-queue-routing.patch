@@ -1,0 +1,172 @@
+Neptune: keep explicit adapter probes and swapchains on valid routes
+
+Do not retry a failed explicit D3D12 query on the default adapter, return
+adapter zero for WARP, or change the D3D11 ring policy on a probe or
+failed device creation. Reject queues that cannot submit
+the DIRECT lists used by the D3D12 presenter.
+
+Test: tests/runtime/fex-x64-swapchain-api.py
+
+Generated-by: LLM
+
+diff --git a/mesa/src/virtio/neptune/npt_entry_d3d12.c b/mesa/src/virtio/neptune/npt_entry_d3d12.c
+--- a/mesa/src/virtio/neptune/npt_entry_d3d12.c
++++ b/mesa/src/virtio/neptune/npt_entry_d3d12.c
+@@ -41,6 +41,10 @@
+                                  REFIID riid,
+                                  void **ppDevice)
+ {
++   if (ppDevice)
++      *ppDevice = NULL;
++   if (!riid)
++      return NPT_E_INVALIDARG;
+    npt_com_init();
+ 
+    /* Ring model, by path.
+@@ -63,8 +67,6 @@
+     * kernel packets assume, and it keeps ExecuteCommandLists free of
+     * the cross-ring drain: ring FIFO already orders a thread's
+     * recording ahead of the submission that consumes it. */
+-   if (!npt_d3d12_from_ddi)
+-      npt_env_force_perf(NPT_PERF_MULTI_RING);
+ 
+    struct npt_device *dev = npt_device_acquire();
+    if (!dev)
+@@ -78,21 +80,6 @@
+               "(caps=0x%08x)", dev->renderer->info.caps_flags);
+       npt_device_release();
+       return NPT_DXGI_ERROR_UNSUPPORTED;
+-   }
+-
+-   if (!dev->multi_ring_enabled && !npt_d3d12_from_ddi) {
+-      /* The device singleton latched multi_ring off before this call --
+-       * the usual cause is the app creating its DXGI factory (or a
+-       * D3D11 device through the D3D11 DDI), which acquires the device,
+-       * before D3D12CreateDevice runs.  Upgrading in place is safe
+-       * because TLS rings and the instance ring are created lazily off
+-       * this flag; the primary ring keeps its single-ring sizing, which
+-       * costs memory only. */
+-      static _Atomic int upgraded;
+-      if (atomic_exchange_explicit(&upgraded, 1, memory_order_relaxed) == 0)
+-         npt_log("D3D12CreateDevice: upgrading device to multi-ring "
+-                 "(device was acquired before D3D12CreateDevice)");
+-      dev->multi_ring_enabled = true;
+    }
+ 
+    /* NULL ppDevice is a capability query: the API contract says create
+@@ -103,21 +90,10 @@
+       dev->ring, pAdapter, MinimumFeatureLevel, riid,
+       ppDevice ? &raw : NULL);
+ 
+-   if (NPT_FAILED(hr) && pAdapter && !raw) {
+-      /* Host-side adapter LUID matching between the DXGI adapter and
+-       * the D3D12 backend's own enumeration can fail.  A NULL adapter
+-       * means "default adapter" -- retry once so a matching failure
+-       * doesn't take down the whole app. */
+-      npt_log("D3D12CreateDevice failed (0x%08x) with explicit adapter; "
+-              "retrying with default adapter", (unsigned)hr);
+-      hr = npt_call_D3D12CreateDevice(
+-         dev->ring, NULL, MinimumFeatureLevel, riid,
+-         ppDevice ? &raw : NULL);
+-   }
+-
++   /* A different adapter cannot answer an explicit adapter query. The
++    * encoder reserves an id before submission, but on failure the host
++    * has not registered an object for us to Release. */
+    if (NPT_FAILED(hr) || (ppDevice && !raw)) {
+-      if (raw)
+-         npt_com_send_release(dev, (uint64_t)(uintptr_t)raw);
+       npt_device_release();
+       return NPT_FAILED(hr) ? hr : NPT_E_FAIL;
+    }
+@@ -127,6 +103,13 @@
+       npt_device_release();
+       return hr;
+    }
++
++   /* A factory or D3D11 device may own the singleton. Only upgrade it
++    * for an actual D3D12 device, never for a probe or rejected level.
++    * Instance and TLS rings are allocated lazily. As with factory-first
++    * startup, the primary ring keeps its original allocation. */
++   if (!npt_d3d12_from_ddi && !dev->multi_ring_enabled)
++      dev->multi_ring_enabled = true;
+ 
+    void *device_wrapper =
+       npt_com_get_or_wrap_or_release(dev, riid,
+diff --git a/mesa/src/virtio/neptune/npt_overrides_dxgi_factory.c b/mesa/src/virtio/neptune/npt_overrides_dxgi_factory.c
+--- a/mesa/src/virtio/neptune/npt_overrides_dxgi_factory.c
++++ b/mesa/src/virtio/neptune/npt_overrides_dxgi_factory.c
+@@ -57,33 +57,16 @@
+    return NPT_DXGI_ERROR_UNSUPPORTED;
+ }
+ 
+-/* The host D3D library has no WARP device, so the wire default can't
+- * work: its fire-and-forget encode assumes success, wraps the minted
+- * guest id, and the host (which failed the call and registered
+- * nothing) fatals on the wrapper's first method.  Answer like Wine's
+- * dxgi does: hand back adapter 0.  EnumAdapters/QI return host-id'd
+- * objects, so nothing guest-minted reaches the wire. */
++/* No software rasterizer in Neptune. Do not alias WARP to adapter 0 or
++ * use the async wire default, which assumes the host created an object. */
+ static HRESULT NPT_STDMETHODCALLTYPE
+ fac4_EnumWarpAdapter_override(void *self, const IID *riid, void **ppvAdapter)
+ {
++   (void)self;
+    if (!ppvAdapter)
+       return NPT_E_POINTER;
+    *ppvAdapter = NULL;
+-   if (!riid)
+-      return NPT_E_POINTER;
+-
+-   const struct npt_idxgifactory_client_vtbl *fv =
+-      (const void *)((struct npt_com_base *)self)->lpVtbl;
+-   IDXGIAdapter *adp = NULL;
+-   HRESULT hr = fv->EnumAdapters(self, 0, &adp);
+-   if (NPT_FAILED(hr) || !adp)
+-      return NPT_FAILED(hr) ? hr : NPT_E_FAIL;
+-
+-   const struct npt_idxgifactory_client_vtbl *av =
+-      (const void *)((struct npt_com_base *)adp)->lpVtbl;
+-   hr = av->QueryInterface(adp, riid, ppvAdapter);
+-   av->Release(adp);
+-   return hr;
++   return riid ? NPT_DXGI_ERROR_NOT_FOUND : NPT_E_POINTER;
+ }
+ 
+ static HRESULT NPT_STDMETHODCALLTYPE
+diff --git a/mesa/src/virtio/neptune/npt_swapchain12.c b/mesa/src/virtio/neptune/npt_swapchain12.c
+--- a/mesa/src/virtio/neptune/npt_swapchain12.c
++++ b/mesa/src/virtio/neptune/npt_swapchain12.c
+@@ -850,12 +850,11 @@
+       return NPT_DXGI_ERROR_INVALID_CALL;
+    }
+ 
+-   /* DXGI flip-model rules: no MSAA and at least two buffers. */
+-   if (desc1->SampleDesc.Count > 1) {
+-      npt_log("guest swapchain12: SampleDesc.Count=%u rejected (flip model)",
+-              desc1->SampleDesc.Count);
+-      return NPT_DXGI_ERROR_INVALID_CALL;
+-   }
++   /* D3D12 presentation uses a single-sample flip chain. */
++   if ((desc1->SwapEffect != DXGI_SWAP_EFFECT_FLIP_DISCARD &&
++        desc1->SwapEffect != DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL) ||
++       desc1->SampleDesc.Count != 1 || desc1->SampleDesc.Quality)
++      return NPT_DXGI_ERROR_INVALID_CALL;
+    if (desc1->BufferCount < 2 ||
+        desc1->BufferCount > NPT_SC_MAX_SWAP_CHAIN_BUFFERS) {
+       npt_log("guest swapchain12: BufferCount=%u rejected (flip model)",
+@@ -886,6 +885,14 @@
+    {
+       const struct npt_id3d12commandqueue_client_vtbl *qv =
+          (const void *)((struct npt_com_base *)queue)->lpVtbl;
++      /* Present submits DIRECT lists on this queue. A successful QI
++       * alone also accepts COMPUTE and COPY queues. */
++      D3D12_COMMAND_QUEUE_DESC desc;
++      qv->GetDesc(queue, &desc);
++      if (desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
++         npt_com_default_release(queue);
++         return NPT_DXGI_ERROR_INVALID_CALL;
++      }
+       HRESULT hr = qv->GetDevice(queue, &NPT_IID_ID3D12Device, &device);
+       if (NPT_FAILED(hr) || !device) {
+          npt_log("guest swapchain12: queue GetDevice failed hr=0x%x", hr);

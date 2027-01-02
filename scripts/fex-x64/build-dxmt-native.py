@@ -67,7 +67,8 @@ D3D12 = NATIVE_PATCHES  # build.py also reads the D3D12 header adapter from this
 SHADER_IPC = HERE.parents[1] / 'runtime-extras/mac-host/FineWineShaderIPC.h'
 D3D12_PATCHES = ('0001-native-d3d12-queue.patch', '0002-neptune-shared-textures.patch',
                  '0003-feature-levels.patch', '0004-gpu-timestamps.patch', '0005-d3d12-options9.patch',
-                 '0006-d3d12-sampler-reduction.patch')
+                 '0006-d3d12-sampler-reduction.patch', '0009-d3d12-adapter-and-capability-queries.patch',
+                 '0010-d3d12-format-support.patch')
 D3D12_SHA = '3baae1bf3b464d7aa2d9fa49f2c6d9beb32593521ea247e7721d97af71adf045'
 # Homebrew bottle SHA256 (before unpacking), then the exact subset used below:
 # llvm/15 b767f1c1ae0719c1a8d1b5f7e7c7d9cead4eca26cab4b204c72800e824c06845
