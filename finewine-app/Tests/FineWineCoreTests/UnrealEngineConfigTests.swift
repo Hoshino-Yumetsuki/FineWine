@@ -78,6 +78,20 @@ final class UnrealEngineProjectTests: XCTestCase {
         XCTAssertNil(UnrealEngineProject.name(forProgramAt: root.appendingPathComponent("Other/game.exe")))
     }
 
+    func testLauncherRequiresAnExactMatchingRegularGameImage() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("ue-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let game = try makeGame(root)
+        let backup = game.shipping.appendingPathExtension("bak")
+        try fm.moveItem(at: game.shipping, to: backup)
+        XCTAssertNil(UnrealEngineProject.name(forProgramAt: game.launcher))
+        XCTAssertNil(UnrealEngineProject.name(forProgramAt: game.shipping))
+        try fm.createSymbolicLink(at: game.shipping, withDestinationURL: backup)
+        XCTAssertNil(UnrealEngineProject.name(forProgramAt: game.launcher))
+        XCTAssertNil(UnrealEngineProject.name(forProgramAt: game.shipping))
+    }
+
     func testOnlyFineWinesOwnValueIsTakenOut() {
         let text = "[SystemSettings]\nr.ShaderPipelineCache.Enabled=0\nr.Foo=1\n"
         XCTAssertEqual(UnrealEngineConfig.removing(text, name: "r.ShaderPipelineCache.Enabled", ifValue: "0"),
@@ -101,6 +115,29 @@ final class UnrealEngineProjectTests: XCTestCase {
         UnrealEngineConfig.edit(project: "Game", inPrefix: prefix, set: [],
                                 removeIfFineWines: [("r.ShaderPipelineCache.Enabled", "0")])
         XCTAssertEqual(try String(contentsOf: ini, encoding: .utf8), "[SystemSettings]\n")
+    }
+
+    func testStartupPolicyPreservesExistingOverridesAndOnlyUndoesItsOwnAdditions() throws {
+        let fm = FileManager.default
+        let prefix = fm.temporaryDirectory.appendingPathComponent("ue-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: prefix) }
+        let config = prefix.appendingPathComponent("drive_c/users/me/AppData/Local/Game/Saved/Config/Windows")
+        try fm.createDirectory(at: config, withIntermediateDirectories: true)
+        let file = config.appendingPathComponent("Engine.ini")
+        let player = "[SystemSettings]\r\nr.ShaderPipelineCache.Enabled=0\r\nr.Other=5\r\n"
+        func bytes(_ text: String) -> Data { TextFileContents(text: text, encoding: .utf16LE).encoded() }
+        try bytes(player).write(to: file)
+        var settings = PrefixSettings()
+        func launch() throws -> [URL] {
+            let edits = try XCTUnwrap(LaunchPlanner.UnrealPolicy(settings).edits(steamAppID: nil, performanceCores: 4) { "Game" })
+            return UnrealEngineConfig.edit(project: edits.project, inPrefix: prefix, set: edits.set, removeIfFineWines: edits.remove)
+        }
+        XCTAssertEqual(try launch(), [file])
+        XCTAssertEqual(try Data(contentsOf: file), bytes(player + "r.pso.PrecompileThreadPoolSize=4\r\n"))
+        settings.tuneShaderCompilation = false
+        XCTAssertEqual(try launch(), [file])
+        XCTAssertEqual(try Data(contentsOf: file), bytes(player))
+        XCTAssertTrue(try launch().isEmpty)
     }
 
     func testPrefixSettingsDefaultsAndVariable() throws {

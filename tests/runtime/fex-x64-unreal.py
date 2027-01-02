@@ -25,6 +25,8 @@ GAMES = PureWindowsPath(r'C:\FineWine UE Smoke')
 PLAIN = GAMES / 'Ordinary.exe'
 LAUNCHER = GAMES / 'FEXUnreal.exe'
 SHIPPING = GAMES / 'FEXUnreal/Binaries/Win64/FEXUnreal-Win64-Shipping.exe'
+PORTABLE = GAMES / 'Portable.exe'
+PORTABLE_SHIPPING = GAMES / 'Portable/Binaries/Win64/Portable-Win64-Shipping.exe'
 VIDEO = 'FINEWINE_UNREAL_ENGINE_VIDEOS'
 
 
@@ -87,11 +89,11 @@ def exercise(smoke, home):
     drive = directory(state, 'home/prefix/drive_c')
     local = directory(drive, 'users/user/AppData/Local', create=True)
     (drive / GAMES.name).mkdir(mode=0o700, exist_ok=False)
-    for exe in (PLAIN, LAUNCHER, SHIPPING):
+    for exe in (PLAIN, LAUNCHER, SHIPPING, PORTABLE, PORTABLE_SHIPPING):
         folder = directory(drive, Path(*exe.parent.parts[1:]), create=True)
         with (folder / exe.name).open('xb') as output:
             output.write(fixture.read_bytes())  # No symlinks or hard links to host programs.
-    for project in ('FEXUnreal', 'MGSDelta', 'Ordinary'):
+    for project in ('FEXUnreal', 'MGSDelta', 'Ordinary', 'Portable'):
         if os.path.lexists(local / project):
             raise RuntimeError('test project already exists')
 
@@ -140,6 +142,35 @@ def exercise(smoke, home):
     launch('rollback', LAUNCHER, 'FEXUnreal', '- 1 - 37', '- - - -')
     regular(files[0])
     smoke.require('rollback', files[0].read_bytes() == player, 'player settings or CRLF changed')
+
+    # The observer argument tells the fixture what to read, never the runner what to edit.
+    # A different executable in the same directory cannot nominate this package.
+    portable = directory(drive, f'{GAMES.name}/Portable/Saved/Config', create=True)
+    target = directory(portable, 'WindowsNoEditor', create=True) / 'Engine.ini'
+    original = b'[SystemSettings]\r\nr.FixtureKeep=51\r\n'
+    with target.open('xb') as ini:
+        ini.write(original)
+    before = regular(target)
+    launch('no-child-guess', PLAIN, 'Portable', 'absent', '- - - 51', tune=True, skip=True)
+    after = regular(target)
+    smoke.require('no-child-guess', (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns),
+                  'unrelated launcher replaced a local Engine.ini')
+    launch('local-default', PORTABLE_SHIPPING, 'Portable', 'absent', f'{cores} - - 51', tune=True)
+    launch('local-skip', PORTABLE, 'Portable', 'absent', '- 0 - 51', skip=True, fixes=False)
+    launch('local-undo', PORTABLE_SHIPPING, 'Portable', 'absent', '- - - 51')
+    regular(target)
+    smoke.require('local-undo', target.read_bytes() == original and not os.path.lexists(portable / 'Windows')
+                  and not os.path.lexists(local / 'Portable'), 'wrong config root, extra platform or lossy undo')
+    # Even a zero identical to our skip value may have come from the game or the player.
+    target.unlink()
+    preserved = original + b'r.ShaderPipelineCache.Enabled=0\r\nr.pso.PrecompileThreadPoolSize=31\r\n'
+    with target.open('xb') as ini:
+        ini.write(preserved)
+    before = regular(target)
+    launch('local-player', PORTABLE, 'Portable', 'absent', '31 0 - 51', tune=True)
+    after = regular(target)
+    smoke.require('local-player', target.read_bytes() == preserved and before.st_ino == after.st_ino,
+                  'default policy replaced player settings')
 
     # Bundled app ID beats filename detection. Only the pre-existing UE4 folder is used.
     known = directory(local, 'MGSDelta/Saved/Config/WindowsNoEditor', create=True) / 'Engine.ini'

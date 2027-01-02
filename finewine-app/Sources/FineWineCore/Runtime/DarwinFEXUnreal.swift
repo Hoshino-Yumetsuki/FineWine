@@ -20,6 +20,34 @@ public struct DarwinFEXUnreal: Codable, Equatable, Sendable {
         let isCommand: Bool?
     }
 
+    private typealias Directory = UnrealEngineConfig.Directory
+
+    /// A read-only observation, not a token authorizing a later edit. An empty AppData
+    /// result is just the first-launch fallback, not evidence that the game uses it.
+    struct Inspection: Equatable {
+        enum Root { case package, appData, ambiguous }
+        let project: String
+        let root: Root
+        let platforms: [String]
+        let engineIni: [String]
+    }
+
+    private struct Target {
+        let inspection: Inspection
+        let id: String?
+        let user: Directory?
+        let folders: [Directory]
+    }
+
+    /// For read-only acceptance against an already opened drive_c. No ownership claim,
+    /// directory creation, INI content reads, or helper protocol for arbitrary host paths.
+    /// Missing images fail inspection (not evidence that an installed launcher was ignored).
+    static func inspect(windowsPath: String, driveFD: Int32, steamAppID: String? = nil) throws -> Inspection? {
+        guard driveFD >= 3 else { throw invalid }
+        return try target(executable(windowsPath), drive: Directory(taking: dup(driveFD)), steamAppID: steamAppID,
+                          requireInstalled: true, detectedGame: { _ in })?.inspection
+    }
+
     /// Separate helper invocation for an installed EXE, under runner.py's UUID claim.
     /// The inherited directory descriptor is the only authority. Never resolve dosdevices,
     /// enumerate Mac profiles or use a path supplied by a preset to locate the prefix.
@@ -29,30 +57,99 @@ public struct DarwinFEXUnreal: Codable, Equatable, Sendable {
         guard stateFD >= 3, input.count <= 32 * 1024,
               let request = try? JSONDecoder().decode(Request.self, from: input) else { throw invalid }
         if request.isCommand == true { return 0 }
-        let (parts, exe) = try executable(request.windowsPath)
-        // A dup shares the runner's flock. A distinct open of an active state cannot
-        // acquire it. Do not explicitly unlock it: the runner owns the claim until exit.
+        let image = try executable(request.windowsPath)
+        // A dup must share the runner's exclusive flock, not acquire a new claim on
+        // an idle guest. A separate open must already be blocked even for a reader.
         let state = try Directory(taking: dup(stateFD))
+        let probe = openat(state.fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard probe >= 0 else { throw unsafe }
+        defer { close(probe) }
         guard let owner = try state.regular("runner.owner"), owner.st_size > 0,
+              flock(probe, LOCK_SH | LOCK_NB) != 0, errno == EWOULDBLOCK,
               flock(state.fd, LOCK_EX | LOCK_NB) == 0 else { throw unsafe }
         guard let drive = try state.directory(["home", "prefix", "drive_c"]),
-              let folder = try drive.directory(parts), try folder.regular(exe) != nil else { return 0 }
+              let match = try target(image, drive: drive, steamAppID: request.steamAppID,
+                                     requireInstalled: false, detectedGame: detectedGame),
+              match.inspection.root != .ambiguous,
+              let edits = request.unreal.ini.edits(steamAppID: match.id, performanceCores: performanceCores,
+                                                   detectProject: { match.inspection.project }),
+              edits.project == match.inspection.project else { return 0 }
+
+        var folders = match.folders
+        // Only the established AppData first-run policy can seed new platform trees.
+        if folders.isEmpty, match.inspection.root == .appData, !edits.set.isEmpty,
+           let config = try match.user?.directory(profilePath(edits.project), create: true) {
+            folders = try UnrealEngineConfig.platforms.compactMap { try config.directory([$0], create: true) }
+        }
+        // Preflight both platforms before replacing either.
+        let pending = try folders.compactMap {
+            try $0.prepare(set: edits.set, remove: edits.remove, createIfMissing: match.inspection.root == .appData)
+        }
+        for publish in pending { try publish() }
+        return pending.count
+    }
+
+    private static func profilePath(_ project: String) -> [String] {
+        ["AppData", "Local", project, "Saved", "Config"]
+    }
+
+    private static func target(_ image: ([String], String), drive: Directory, steamAppID: String?, requireInstalled: Bool,
+                               detectedGame: (String) -> Void) throws -> Target? {
+        let (parts, exe) = image
+        // Keep the project root open while checking a direct binary. Never walk back up
+        // from Win64, or re-open a different tree to find the game's Saved directory.
+        let platform = parts.count >= 2 && parts[parts.count - 2].lowercased() == "binaries" ? parts.last : nil
+        let base = parts.dropLast(platform == nil ? 0 : 2)
+        guard parts.first?.lowercased() != "windows", let anchor = try drive.directory(Array(base)),
+              let folder = try anchor.directory(Array(parts.dropFirst(base.count))),
+              try folder.regular(exe) != nil else {
+            if requireInstalled { throw invalid }
+            return nil
+        }
 
         var lookup = SteamLookup()
-        let id = try request.steamAppID ?? lookup.steamID(in: parts, drive: drive)
-        // Reuse this locked lookup even for non-Unreal games. The ini opt-out
-        // is independent of ordinary guest fixes; the prefix ID always wins.
-        if request.steamAppID == nil, let id, DarwinFEXLaunchPolicy.hasGuestFixes(id) { detectedGame(id) }
-        guard let edits = try request.unreal.ini.edits(steamAppID: id, performanceCores: performanceCores, detectProject: {
-            try project(for: String(exe.dropLast(4)), in: folder, path: parts)
-        }) else { return 0 }
-        return try edit(edits, drive: drive)
+        let id = try steamAppID ?? lookup.steamID(in: parts, drive: drive)
+        if steamAppID == nil, let id, DarwinFEXLaunchPolicy.hasGuestFixes(id) { detectedGame(id) }
+        // A bundled Steam fix names its project even on opt-out. It may identify a
+        // differently named launcher, but never a different installation to search.
+        let known = id.flatMap { GameFixes.fixes(forSteamAppID: $0).unrealEngine?.project }
+        let stem = String(exe.dropLast(4))
+        let name: String, package: Directory?
+        if let platform {
+            let direct = try UnrealEngineProject.packagedName(stem, platform: platform, parent: base.last)
+            guard let project = known ?? direct else { return nil }
+            name = project
+            package = direct?.lowercased() == project.lowercased() ? anchor : nil
+        } else {
+            name = known ?? stem
+            package = try UnrealEngineProject.launcherProject(name, beside: anchor)
+            guard package != nil || known != nil else { return nil }
+        }
+        guard UnrealEngineConfig.validName(name) else { throw invalid }
+
+        func platforms(in config: Directory?) throws -> [(String, Directory)] {
+            try UnrealEngineConfig.platforms.compactMap { platform in
+                try config?.directory([platform]).map { (platform, $0) }
+            }
+        }
+        let local = try platforms(in: package?.directory(["Saved", "Config"]))
+        let user = try drive.directory(["users", "user"])
+        let profile = try platforms(in: user?.directory(profilePath(name)))
+        if !local.isEmpty && !profile.isEmpty {
+            let conflict = Inspection(project: name, root: .ambiguous, platforms: [], engineIni: [])
+            return Target(inspection: conflict, id: id, user: nil, folders: [])
+        }
+        let root: Inspection.Root = local.isEmpty ? .appData : .package
+        let selected = local.isEmpty ? profile : local
+        let existing = try selected.filter { try $0.1.regular("Engine.ini") != nil }
+        let inspection = Inspection(project: name, root: root, platforms: selected.map(\.0), engineIni: existing.map(\.0))
+        return Target(inspection: inspection, id: id, user: user, folders: selected.map(\.1))
     }
 
     private static func executable(_ path: String) throws -> ([String], String) {
         guard path.hasPrefix(#"C:\"#) || path.hasPrefix(#"c:\"#), path.utf8.count <= 4096 else { throw invalid }
         var parts = String(path.dropFirst(3)).components(separatedBy: "\\")
-        guard parts.count <= 64, parts.allSatisfy(validName), let exe = parts.popLast(),
+        guard parts.count <= 64, parts.allSatisfy(UnrealEngineConfig.validName), let exe = parts.popLast(),
               exe.lowercased().hasSuffix(".exe"), exe.count > 4 else { throw invalid }
         return (parts, exe)
     }
@@ -89,30 +186,6 @@ public struct DarwinFEXUnreal: Codable, Equatable, Sendable {
 
     private static let invalid = FineWineError("invalid FEX Unreal Engine request")
     private static let unsafe = FineWineError("unsafe FEX Unreal Engine path or file")
-    private static let failed = FineWineError("cannot update FEX Unreal Engine settings")
-    private static let forbidden = CharacterSet(charactersIn: #"\/:*?"<>|"#).union(.controlCharacters)
-
-    private static func validName(_ name: String) -> Bool {
-        !name.isEmpty && name.utf8.count <= 255 && !name.hasSuffix(".") && !name.hasSuffix(" ") &&
-            name.rangeOfCharacter(from: forbidden) == nil
-    }
-
-    /// Same packaged-program and launcher layouts as UnrealEngineProject, with fixed
-    /// relative probes rather than FileManager traversal of the guest's directories.
-    private static func project(for stem: String, in folder: Directory, path: [String]) throws -> String? {
-        let layout = path.suffix(2).map { $0.lowercased() }
-        if layout == ["binaries", "win64"] || layout == ["binaries", "wingdk"] {
-            for suffix in UnrealEngineProject.suffixes where stem.lowercased().hasSuffix(suffix.lowercased()) {
-                return String(stem.dropLast(suffix.count))
-            }
-        }
-        guard validName(stem), let bin = try folder.directory([stem, "Binaries", "Win64"]) else { return nil }
-        for suffix in UnrealEngineProject.suffixes {
-            let file = stem + suffix + ".exe"
-            if file.utf8.count <= 255, try bin.regular(file) != nil { return stem }
-        }
-        return nil
-    }
 
     /// Probe only bundled IDs with guest consumers. Cache one complete set per steamapps
     /// directory during a preview; a partial scan cannot establish an unambiguous match.
@@ -147,117 +220,6 @@ public struct DarwinFEXUnreal: Codable, Equatable, Sendable {
             }
             let matches = libraries[library]?.filter { $0.folder.caseInsensitiveCompare(parts[common + 1]) == .orderedSame }
             return matches?.count == 1 ? matches?.first?.id : nil
-        }
-    }
-
-    private static func edit(_ edits: LaunchPlanner.UnrealPolicy.Edits, drive: Directory) throws -> Int {
-        guard validName(edits.project) else { throw invalid }
-        let create = !edits.set.isEmpty
-        guard let user = try drive.directory(["users", "user"]),
-              let config = try user.directory(["AppData", "Local", edits.project, "Saved", "Config"], create: create) else { return 0 }
-        let platforms = ["Windows", "WindowsNoEditor"]
-        var folders = try platforms.compactMap { try config.directory([$0]) }
-        if folders.isEmpty && create { folders = try platforms.compactMap { try config.directory([$0], create: true) } }
-
-        // Preflight both UE4 and UE5 files before replacing either. Never treat a
-        // damaged, binary or unreadable file as an empty file to overwrite.
-        var pending: [(Directory, Snapshot?, Data)] = []
-        for folder in folders {
-            let old = try folder.read("Engine.ini", limit: TextFileContents.sizeLimit)
-            let data = old?.data ?? Data()
-            guard var contents = TextFileContents.decode(data), !contents.text.utf8.contains(0) else { throw unsafe }
-            // TextFileContents normally adds a BOM to unmarked UTF-16LE. Keep the
-            // game's original encoding, and refuse any other lossy round trip.
-            let omitBOM = contents.encoding == .utf16LE && !data.starts(with: [0xff, 0xfe])
-            func encode(_ file: TextFileContents) -> Data {
-                let bytes = file.encoded()
-                return omitBOM ? Data(bytes.dropFirst(2)) : bytes
-            }
-            guard encode(contents) == data else { throw unsafe }
-            for item in edits.remove {
-                contents.text = UnrealEngineConfig.removing(contents.text, name: item.name, ifValue: item.value)
-            }
-            if create { contents.text = UnrealEngineConfig.updated(contents.text, with: edits.set) }
-            let updated = encode(contents)
-            guard updated.count <= TextFileContents.sizeLimit else { throw failed }
-            if updated != data { pending.append((folder, old, updated)) }
-        }
-        for (folder, old, data) in pending { try folder.replaceIni(data, replacing: old) }
-        return pending.count
-    }
-
-    private struct Snapshot: Equatable {
-        let inode: ino_t
-        let data: Data
-    }
-
-    /// Each lookup is a single component relative to an open, owned directory.
-    /// Hold the final descriptor from preflight through publication, including cleanup.
-    private final class Directory {
-        let fd: Int32
-        let device: dev_t
-
-        init(taking fd: Int32, on volume: dev_t? = nil) throws {
-            var info = stat()
-            guard fd >= 0, fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
-                  info.st_uid == getuid(), info.st_mode & 0o022 == 0, volume == nil || volume == info.st_dev else {
-                if fd >= 0 { close(fd) }
-                throw unsafe
-            }
-            self.fd = fd
-            device = info.st_dev
-        }
-
-        deinit { close(fd) }
-
-        func directory(_ components: [String], create: Bool = false) throws -> Directory? {
-            var parent = self
-            for name in components {
-                guard validName(name) else { throw unsafe }
-                if create && mkdirat(parent.fd, name, 0o700) != 0 && errno != EEXIST { throw failed }
-                let next = openat(parent.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
-                if next < 0 && errno == ENOENT && !create { return nil }
-                parent = try Directory(taking: next, on: device)
-            }
-            return parent
-        }
-
-        func regular(_ name: String) throws -> stat? {
-            guard validName(name) else { throw unsafe }
-            var info = stat()
-            if fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
-                if errno == ENOENT { return nil }
-                throw unsafe
-            }
-            guard info.st_mode & S_IFMT == S_IFREG, info.st_dev == device, info.st_uid == getuid(),
-                  info.st_nlink == 1, info.st_mode & 0o022 == 0 else { throw unsafe }
-            return info
-        }
-
-        func read(_ name: String, limit: Int) throws -> Snapshot? {
-            guard let entry = try regular(name) else { return nil }
-            let file = openat(fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-            guard file >= 0 else { throw unsafe }
-            defer { close(file) }
-            var info = stat()
-            guard fstat(file, &info) == 0, info.st_dev == device, info.st_ino == entry.st_ino,
-                  info.st_nlink == 1, info.st_size >= 0, info.st_size <= limit else { throw unsafe }
-            let handle = FileHandle(fileDescriptor: file, closeOnDealloc: false)
-            let data = try handle.read(upToCount: Int(info.st_size) + 1) ?? Data()
-            guard data.count == info.st_size else { throw unsafe }
-            return Snapshot(inode: info.st_ino, data: data)
-        }
-
-        func replaceIni(_ data: Data, replacing old: Snapshot?) throws {
-            let stage = ".finewine-ue-\(UUID().uuidString)"
-            let file = openat(fd, stage, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            guard file >= 0 else { throw failed }
-            defer { close(file); unlinkat(fd, stage, 0) }
-            try FileHandle(fileDescriptor: file, closeOnDealloc: false).write(contentsOf: data)
-            var staged = stat()
-            guard try read("Engine.ini", limit: TextFileContents.sizeLimit) == old,
-                  fstat(file, &staged) == 0, try regular(stage)?.st_ino == staged.st_ino,
-                  renameatx_np(fd, stage, fd, "Engine.ini", old == nil ? UInt32(RENAME_EXCL) : 0) == 0 else { throw failed }
         }
     }
 }
