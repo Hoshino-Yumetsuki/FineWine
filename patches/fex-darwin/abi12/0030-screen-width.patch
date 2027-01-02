@@ -1,0 +1,60 @@
+win32u: match screen-width opaque rows to the display buffer pitch
+
+A 2880-pixel screen fits a 256-byte-aligned row, but rounding the window
+surface to 2944 pixels makes the display driver copy it row by row.
+Keep the usual resize buckets up to the last one. Shorten that bucket
+only if the entire width fits and a row is already aligned for WSD.
+
+The driver target must preserve that width, or an unchanged window will
+get a different surface on every positioning request. Round the target
+out to 64 pixels after DPI mapping and keep the 128-pixel minimum.
+
+Generated-by: LLM
+
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2224,11 +2224,13 @@
+ static BOOL get_surface_rect( const RECT *visible_rect, RECT *surface_rect )
+ {
+     RECT virtual_rect = get_virtual_screen_rect( 0, MDT_RAW_DPI );
++    int screen_width = virtual_rect.right - virtual_rect.left;
++    int width = visible_rect->right - visible_rect->left, right;
+ 
+     *surface_rect = *visible_rect;
+ 
+     /* crop surfaces which are larger than the virtual screen rect, some applications create huge windows */
+-    if ((surface_rect->right - surface_rect->left > virtual_rect.right - virtual_rect.left ||
++    if ((width > screen_width ||
+          surface_rect->bottom - surface_rect->top > virtual_rect.bottom - virtual_rect.top) &&
+         !intersect_rect( surface_rect, surface_rect, &virtual_rect ))
+         return FALSE;
+@@ -2235,9 +2237,14 @@
+     OffsetRect( surface_rect, -visible_rect->left, -visible_rect->top );
+ 
+     /* round the surface coordinates to avoid re-creating them too often on resize */
++    right = (surface_rect->right + 127) & ~127;
++    /* Keep a full-width 32-bpp row contiguous when it already meets WSD's 256-byte alignment. */
++    if (!surface_rect->left && width <= screen_width && right > screen_width && !(screen_width & 63))
++        right = screen_width;
++
+     surface_rect->left &= ~127;
+     surface_rect->top  &= ~127;
+-    surface_rect->right  = max( surface_rect->left + 128, (surface_rect->right + 127) & ~127 );
++    surface_rect->right  = max( surface_rect->left + 128, right );
+     surface_rect->bottom = max( surface_rect->top + 128, (surface_rect->bottom + 127) & ~127 );
+     return TRUE;
+ }
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -268,7 +268,8 @@
+ 
+     rect.left &= ~127;
+     rect.top  &= ~127;
+-    rect.right  = max( rect.left + 128, (rect.right + 127) & ~127 );
++    /* Preserve the last resize bucket and align scaled rows to the display buffer pitch. */
++    rect.right  = max( rect.left + 128, (rect.right + 63) & ~63 );
+     rect.bottom = max( rect.top + 128, (rect.bottom + 127) & ~127 );
+ 
+     return rect;
