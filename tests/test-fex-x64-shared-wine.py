@@ -56,7 +56,7 @@ class WineSources(unittest.TestCase):
         self.assertEqual(chosen, [p for p in queue if p in chosen])
         self.assertEqual(len(chosen), len(set(chosen)))
         groups = {p.name[:4] for p in chosen if p.parent == MODULE['RUNTIME']}
-        self.assertTrue({'0029', '0062', '0063', '0078', '0161', '0185', '0191', '0218', '0223', '0256'} <= groups)
+        self.assertTrue({'0029', '0062', '0063', '0078', '0161', '0185', '0191', '0218', '0223', '0256', '0298'} <= groups)
         self.assertFalse({'0001', '0014', '0099', '0150', '0155'} & groups)
         self.assertEqual(MODULE['FILES']['0058'], MODULE['HEAP']['FILES']['0058'])
         self.assertEqual(MODULE['FILES']['0184'], 'dlls/win32u/window.c')
