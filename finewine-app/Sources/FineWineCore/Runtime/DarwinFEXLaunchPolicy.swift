@@ -16,6 +16,7 @@ public struct DarwinFEXLaunchPolicy: Encodable {
         let steamAppID: String?
         let steamProgramAppID: String? // Only on a verified installed launch, never a fix lookup alone.
         let environment: [Variable]?
+        let steamLaunchOptions: DarwinFEXSteam.LaunchOptions?
     }
 
     private struct Input: Decodable {
@@ -48,6 +49,7 @@ public struct DarwinFEXLaunchPolicy: Encodable {
     private struct Projection: Encodable {
         let prependArguments: [String]
         var steamAppID: String?
+        var steamOptionIndices: [Int]?
         let guestEnvironment: [String: String]
         let dllOverrides: [String: String]
         // Private /request/windows.env only. Never pass these to FEX, Wine bootstrap or helpers.
@@ -204,12 +206,8 @@ public struct DarwinFEXLaunchPolicy: Encodable {
         var projection = try projectEnvironment(launch.environment ?? [], settings: &settings, fixes: fixes, arguments: arguments)
         projection.steamAppID = DarwinFEXSteam.appID(saved: launch.steamProgramAppID, lookup: launch.steamAppID,
                                                     executable: launch.executable, isCommand: launch.isCommand)
-        // runner.py forwards the private rows, not argv. Only its saved --path context
-        // qualifies; prefix rows and a game-fix lookup alone cannot opt in.
-        if existingPrefix, projection.steamAppID != nil {
-            for row in launch.environment ?? [] {
-                DarwinFEXSteam.applyOption(name: row.name, value: row.value, to: &settings)
-            }
+        if existingPrefix, projection.steamAppID != nil, let options = launch.steamLaunchOptions {
+            projection.steamOptionIndices = options.apply(to: &settings)
         }
         return projection
     }
@@ -366,9 +364,10 @@ extension DarwinFEXLaunchPolicy {
         let isCommand: Bool
         let arguments: [String]
         private let environment: [Variable]
+        private let steamLaunchOptions: String?
 
         init?(runtime: WineRuntime, isCommand: Bool, arguments: [String], environment: [EnvironmentVariable],
-              installed: (program: Program, prefix: Prefix)? = nil, states: DarwinFEXShaderCaches? = nil) throws {
+              installed: (program: Program, prefix: Prefix)? = nil) throws {
             guard runtime.id == RuntimeStore.fexRunnerID, let hello = runtime.runnerHello,
                   hello.isDarwinFEX, hello.has("fex.launch-policy.v1") else { return nil }
             self.isCommand = isCommand
@@ -392,17 +391,13 @@ extension DarwinFEXLaunchPolicy {
                     .map { "\($0.key)=\($0.value)" }.joined(separator: ";")
             }
             values.merge(windows) { _, value in value }
-            var rows = values.sorted { $0.key < $1.key }.map { Variable(name: $0.key, value: $0.value) }
-            // Keep the original argument checks above and the reserved-name filter on all
-            // editable environment rows. Only validated words can add these private controls.
-            if !isCommand, let installed, installed.program.arguments == arguments,
-               let options = DarwinFEXSteam.launchOptions(for: installed.program, in: installed.prefix, hello: hello, states: states) {
-                self.arguments = options.arguments
-                rows += options.values.map { Variable(name: $0.name, value: $0.value) }
+            self.arguments = arguments
+            self.environment = values.sorted { $0.key < $1.key }.map { Variable(name: $0.key, value: $0.value) }
+            if !isCommand, let installed, installed.program.arguments == arguments {
+                steamLaunchOptions = DarwinFEXSteam.optionRequest(for: installed.program, in: installed.prefix, hello: hello)
             } else {
-                self.arguments = arguments
+                steamLaunchOptions = nil
             }
-            self.environment = rows
         }
 
         func write() throws -> URL {

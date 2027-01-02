@@ -122,8 +122,9 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
             if (current_relay and b'--check-steam-program' in plan and b'steamProgramAppID' in plan
                     and b'FineWine.SteamAppID.PE.v1\0' in (output / 'probes/fex-x64-launch.exe').read_bytes()
                     and (output / 'probes/wine-session.sh').read_bytes() == (HERE / 'wine-session.sh').read_bytes()):
-                config['presentation']['steamAppID'] = runner['settings_digest'](
-                    config['presentation'], 'fex.steam-app-id.v1')
+                mode = ('fex.steam-options.v1' if b'steamLaunchOptions' in plan and b'steamOptionIndices' in plan
+                        else 'fex.steam-app-id.v1')
+                config['presentation']['steamAppID'] = runner['settings_digest'](config['presentation'], mode)
             if current_relay and b'FineWine.LiveMetalFX.WSD.v1\0' in host and b'metalFXUpscaling' in plan:
                 config['presentation']['liveMetalFX'] = runner['live_metalfx_digest'](config)
             # KnownVariables already includes the name in old Swift binaries. Require the typed field

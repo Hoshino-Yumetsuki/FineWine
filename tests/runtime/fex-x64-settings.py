@@ -72,7 +72,7 @@ def exercise(smoke, home):
                       'incorrect scoped Downloads binding')
         smoke.require(tag, not (guest / 'drive_c/users/user/Downloads').is_symlink(), 'persistent Downloads link')
     if 'fex.steam-app-id.v1' in features:
-        installed_metadata(smoke, guest, exe, meta, data, policy)
+        installed_metadata(smoke, guest, exe, meta, data, policy, features)
     if 'fex.unreal-settings.v1' in features:
         installed_fixes(smoke, guest, exe, meta, data)
     if 'fex.appearance.v1' in features:
@@ -100,7 +100,7 @@ def exercise(smoke, home):
             previous = stamp
 
 
-def installed_metadata(smoke, guest, exe, meta, data, policy):
+def installed_metadata(smoke, guest, exe, meta, data, policy, features):
     """Synthetic library, local test EXE only. No Steam client or real game files."""
     library = guest / 'drive_c/Library/steamapps'
     dest = library / 'common/Sample/Sample.exe'
@@ -128,6 +128,34 @@ def installed_metadata(smoke, guest, exe, meta, data, policy):
             smoke.start(tag, 'launch', 'A', '--path', path, '--launch-policy', policy)
             smoke.require(tag, b'installed metadata: PASS' in smoke.finish(tag), 'wrong child metadata')
             print(f'[{tag}] application metadata: {mode}', flush=True)
+        if {'fex.steam-options.v1', 'fex.sync-mode.v1', 'fex.game-mode.v1'} <= features:
+            # Same saved words in both cases. Losing the manifest must restore
+            # argv, original render scale and the parent's real NTSync backend.
+            words = ['options', 'FINEWINE_SYNC=off', 'FINEWINE_RENDER_SCALE=73%', 'FINEWINE_GAME_MODE=off',
+                     'FINEWINE_GRAPHICS=dxmt', 'FINEWINE_GRAPHICS=dxvk', '--', 'FINEWINE_SYNC=on']
+            settings = dict(data['settings'], syncMode='msync', debugChannels='-all,+pid,trace+fexsync')
+            saved = dict(data, programs=[dict(entry, arguments=words)], steamAppID='42', settings=settings)
+            meta.write_text(json.dumps(saved))
+            original_request = json.dumps(dict(arguments=words, isCommand=False, environment=[], steamLaunchOptions='42'))
+            policy.write_text(original_request)
+            for tag, installed in [('options', True), ('options-stale', False)]:
+                if installed:
+                    manifest.write_text('"AppState" { "appid" "42" "StateFlags" "4" "installdir" "Sample" }')
+                else:
+                    manifest.unlink()
+                smoke.start(tag, 'launch', 'A', '--path', path, '--launch-policy', policy)
+                out = smoke.finish(tag)
+                result = re.search(rb'options: PASS pid=([0-9a-f]+) linked=(0|1)', out)
+                smoke.require(tag, result and int(result[2]) == installed, 'wrong option handling or rewritten argv')
+                err = smoke.log(tag, 'stderr').read_bytes()
+                backend = b'server' if installed else b'ntsync'
+                processes = re.findall(rb'(?m)^([0-9a-f]+):[0-9a-f]+:trace:fexsync:server_init_process_done backend=(ntsync|server)', err)
+                smoke.require(tag, any((int(pid, 16), mode) == (int(result[1], 16), backend) for pid, mode in processes),
+                              'wrong synchronization backend for installed child')
+                scale = 73 if installed else 100
+                smoke.require(tag, f' render={scale}\n'.encode() in err, 'wrong render scale in supervisor')
+                smoke.require(tag, json.loads(meta.read_bytes()) == saved, 'temporary options persisted')
+                print(f'[{tag}] guest argv PASS, backend={backend.decode()}, render={scale}', flush=True)
     finally:
         meta.write_bytes(original)
 

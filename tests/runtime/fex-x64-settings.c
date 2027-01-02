@@ -85,6 +85,23 @@ int wmain(int argc, WCHAR **argv)
     SYSTEM_INFO system;
     WCHAR value[128];
     BOOL custom, shared;
+    if (argc > 1 && !wcscmp(argv[1], L"options"))
+    {
+        DWORD n = GetEnvironmentVariableW(L"SteamAppId", value, ARRAYSIZE(value));
+        REQUIRE(n ? n == 2 && !wcscmp(value, L"42") : GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+        REQUIRE(argc == (n ? 5 : 9));
+        if (!n)
+        {
+            REQUIRE(!wcscmp(argv[2], L"FINEWINE_SYNC=off") && !wcscmp(argv[3], L"FINEWINE_RENDER_SCALE=73%"));
+            REQUIRE(!wcscmp(argv[4], L"FINEWINE_GAME_MODE=off") && !wcscmp(argv[5], L"FINEWINE_GRAPHICS=dxmt"));
+        }
+        REQUIRE(!wcscmp(argv[argc - 3], L"FINEWINE_GRAPHICS=dxvk") && !wcscmp(argv[argc - 2], L"--"));
+        REQUIRE(!wcscmp(argv[argc - 1], L"FINEWINE_SYNC=on"));
+        REQUIRE(!GetEnvironmentVariableW(L"FINEWINE_SYNC", value, ARRAYSIZE(value)));
+        REQUIRE(!GetEnvironmentVariableW(L"FINEWINE_GRAPHICS", value, ARRAYSIZE(value)));
+        printf("options: PASS pid=%lx linked=%d\n", GetCurrentProcessId(), !!n);
+        return 0;
+    }
     if (argc == 2 && (!wcscmp(argv[1], L"linked") || !wcscmp(argv[1], L"unlinked")))
     {
         const WCHAR *names[] = {L"SteamAppId", L"SteamGameId"};

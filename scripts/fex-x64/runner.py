@@ -602,7 +602,9 @@ def launch_context(command, args, metadata):
         with regular_file(plain_path(policy)) as stream:
             record = read_record(stream, 256 * 1024)
         argv = record['arguments']
-        if (record.keys() != {'isCommand', 'arguments', 'environment'} or not isinstance(record['isCommand'], bool)
+        if (record.keys() - {'steamLaunchOptions'} != {'isCommand', 'arguments', 'environment'}
+                or ('steamLaunchOptions' in record and not isinstance(record['steamLaunchOptions'], str))
+                or not isinstance(record['isCommand'], bool)
                 or not isinstance(record['environment'], list) or not isinstance(argv, list)
                 or any(not isinstance(v, str) or re.search(r'[\x00-\x1f\x7f-\x9f]', v) for v in argv)
                 or sum(len(v.encode('utf-16le')) // 2 + 1 for v in argv) > 32767):
@@ -616,8 +618,10 @@ def launch_context(command, args, metadata):
     # The default context, run-file staging and a lookup marker do not
     # identify an installed program. Require the private app invocation.
     if (command == 'launch' and not context['isCommand'] and 'steamAppID' in context
-            and saved_program(metadata, args.path) is not None):
+            and (saved := saved_program(metadata, args.path)) is not None):
         context['steamProgramAppID'] = app_id
+        if record.get('steamLaunchOptions') == app_id and argv and saved.get('arguments') == argv:
+            context['steamLaunchOptions'] = app_id
     return context
 
 
@@ -716,9 +720,41 @@ def managed_runtime_lock():
         yield
 
 
+def installed_app(lock, path, app_id):
+    # Only a matching FullyInstalled appmanifest and a checked AMD64
+    # image in its library can carry this ID. Never use a marker file.
+    payload = json.dumps(dict(windowsPath=path, steamAppID=app_id)).encode()
+    verified = locked_plan(lock, '--check-steam-program', payload, 'check the installed program')
+    if not verified:
+        return None
+    if not re.fullmatch(rb'[1-9][0-9]{0,9}', verified) or verified.decode() != app_id or int(verified) > 0xffffffff:
+        raise Failure('runner', 'invalid application metadata response')
+    return app_id
+
+
+def apply_steam_arguments(config, context, args):
+    indices = config.pop('steamOptionIndices', None)
+    if indices is None:
+        return
+    # The helper can consume existing words only, never insert or rewrite any.
+    end = args.arg.index('--') if '--' in args.arg else len(args.arg)
+    if (not context or not context.get('steamLaunchOptions') or not config.get('steamAppID')
+            or not isinstance(indices, list) or any(type(i) is not int or i < 0 or i >= end for i in indices)
+            or sorted(set(indices)) != indices):
+        raise Failure('runner', 'invalid application option response')
+    consumed = set(indices)
+    args.arg = [word for i, word in enumerate(args.arg) if i not in consumed]
+
+
 def run(command, args, prefix, state, metadata):
     waiters = []
-    try:
+    with ExitStack() as scope:
+        # Do not acknowledge a stop until the state lock is released.
+        @scope.callback
+        def stopped():
+            for conn in waiters:
+                reply(conn, {'stopped': 1})
+
         if command == 'run-file':
             # Never stage a private guest EXE or MSI, even if the request
             # came from an old saved command rather than the file picker.
@@ -733,6 +769,19 @@ def run(command, args, prefix, state, metadata):
         # No receipt does not mean a new prefix. Never adopt an untracked
         # palette after an upgrade, a lost receipt or a concurrent bootstrap.
         existing = os.path.lexists(state / 'home/prefix')
+        # Only a matching saved invocation can request per-launch options. Check
+        # the installation and build the plan under one UUID claim, without a
+        # second app-side drive walk or an unlocked gap before the guest starts.
+        held = features = None
+        requested_id = context.pop('steamLaunchOptions', None) if context else None
+        if existing and requested_id:
+            features = display_features()
+            if 'fex.steam-options.v1' in features and 'fex.steam-app-id.v1' in features:
+                held = scope.enter_context(claim(prefix, state))
+                if installed_app(held, guest_path(args.path), requested_id):
+                    context['steamLaunchOptions'] = dict(arguments=args.arg, features=features)
+                else:
+                    context.pop('steamProgramAppID')
         settings = metadata.get('settings', {})
         config = options(command, args, settings, context=context, previous=previous, existing=existing)
         # The policy may have changed since Run/Edit validated a saved document.
@@ -769,7 +818,8 @@ def run(command, args, prefix, state, metadata):
                 if 'wineD3D9' in dxmt:
                     requested['fex.d3d9-split.v1'] = 'wineD3D9'
         if requested:
-            features = presentation_features(verified_display().get('presentation'), settings_only=requested)
+            if features is None:
+                features = presentation_features(verified_display().get('presentation'), settings_only=requested)
             for feature, field in requested.items():
                 if feature not in features:
                     if field in ('wineD3D', 'wineD3D9'):
@@ -798,11 +848,8 @@ def run(command, args, prefix, state, metadata):
             label = saved_display_name(metadata, args.path)
             if label:
                 config['programName'] = label
-        return launch(command, args, prefix, state, waiters, config, previous, context, existing, settings)
-    finally:
-        # Do not acknowledge a stop until the state lock is released.
-        for conn in waiters:
-            reply(conn, {'stopped': 1})
+        apply_steam_arguments(config, context, args)
+        return launch(command, args, prefix, state, waiters, config, previous, context, existing, settings, held)
 
 
 @contextmanager
@@ -881,7 +928,7 @@ def apply_unreal(lock, path, context, policy):
         return output.decode('ascii')
 
 
-def launch(command, args, prefix, state, waiters, config, previous, context, existing, settings):
+def launch(command, args, prefix, state, waiters, config, previous, context, existing, settings, held=None):
     name, argv, cwd = program(command, args)
     defaults = config.pop('prependArguments', [])
     if not isinstance(defaults, list) or any(not isinstance(a, str) or '\0' in a for a in defaults):
@@ -902,7 +949,8 @@ def launch(command, args, prefix, state, waiters, config, previous, context, exi
         source = regular_file(plain_path(args.file)) if command == 'run-file' else nullcontext()
     except OSError as e:
         raise Failure('refused', 'cannot open the selected local file') from e
-    with source as exe, claim(prefix, state) as lock, shader_session(state, config):
+    session = nullcontext(held) if held is not None else claim(prefix, state)
+    with source as exe, session as lock, shader_session(state, config):
         # The guest UUID now excludes setup. Do not prevent metadata saves for
         # the lifetime of a foreground program (PrefixStore.save needs LOCK_EX).
         if command != 'prepare' and (gate := getattr(args, 'preparation_fd', None)) is not None:
@@ -912,15 +960,8 @@ def launch(command, args, prefix, state, waiters, config, previous, context, exi
         if os.path.lexists(state / 'home/prefix') != existing or previous_registry(state) != previous:
             raise Failure('refused', 'registry settings changed during launch; retry')
         app_id = config.pop('steamAppID', None)
-        if app_id is not None:
-            # Only a matching FullyInstalled appmanifest and a checked AMD64
-            # image in its library can carry this ID. Never use a marker file.
-            payload = json.dumps(dict(windowsPath=argv[0], steamAppID=app_id)).encode()
-            verified = locked_plan(lock, '--check-steam-program', payload, 'check the installed program')
-            if not verified:
-                app_id = None
-            elif not re.fullmatch(rb'[1-9][0-9]{0,9}', verified) or verified.decode() != app_id or int(verified) > 0xffffffff:
-                raise Failure('runner', 'invalid application metadata response')
+        if app_id is not None and held is None:
+            app_id = installed_app(lock, argv[0], app_id)
         if document_command(command, args):
             if locked_plan(lock, '--check-document', argv[1].encode(), 'open guest document'):
                 raise Failure('runner', 'unexpected document check response')
@@ -1085,7 +1126,8 @@ INSTALLER_CONSUMERS = ('msi.py', WINE_LIB + 'x86_64-windows/msiexec.exe', WINE_L
 # Windows associations. A package without an extension remains usable.
 DOCUMENT_HANDLER = WINE_LIB + 'x86_64-windows/notepad.exe'
 LAUNCH_MODES = {'fex.command-open.v1': ('commandOpen', (DOCUMENT_HANDLER,)),
-                'fex.steam-app-id.v1': ('steamAppID', ())}
+                'fex.steam-app-id.v1': ('steamAppID', ()),
+                'fex.steam-options.v1': ('steamAppID', ())}
 
 
 def live_metalfx_digest(config):
@@ -1171,12 +1213,18 @@ def presentation_features(record, *, settings_only=None):
     wanted = settings_only
     if wanted is not None and not LAUNCH_MODES.keys().isdisjoint(wanted):
         wanted = {*wanted, 'fex.launch-policy.v1'}
+        if 'fex.steam-app-id.v1' in wanted:
+            wanted.add('fex.steam-options.v1')
     features = settings_features(receipt, matches, wanted)
     if 'fex.launch-policy.v1' in features:
         for name, (marker, extra) in LAUNCH_MODES.items():
             if (marker in record and (wanted is None or name in wanted) and all(matches(p) for p in extra)
                     and record[marker] == settings_digest(record, name)):
                 features.append(name)
+        # New and legacy relays seal the same consumer set with different
+        # version tags. Only the newer contract includes both capabilities.
+        if 'fex.steam-options.v1' in features:
+            features.append('fex.steam-app-id.v1')
     if record.get('compatibilityOptions') is not True and 'fex.compatibility-options.v1' in features:
         features.remove('fex.compatibility-options.v1')
     for feature, (_, marker) in SEALED_SETTINGS.items():

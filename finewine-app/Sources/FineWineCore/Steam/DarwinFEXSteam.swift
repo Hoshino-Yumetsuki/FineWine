@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
-import Darwin
 import Foundation
 
 /// Only the runner can verify an installed --path against the saved prefix and the consumer
@@ -57,85 +56,72 @@ public enum DarwinFEXSteam {
         return (try? lookup.matchesSteamProgram(parts, apps: apps, id: id)) == true ? id : nil
     }
 
-    /// Only switches with existing per-launch WSD consumers. This is not a list of
-    /// environment variables a prefix or program may set.
+    /// Only settings with a real consumer in this launch. Neither prefix nor
+    /// program environment rows can opt in to the Steam argument syntax.
     private enum Option: String {
         case hud = "FINEWINE_HUD", fullscreen = "FINEWINE_FULLSCREEN", rawMouse = "FINEWINE_RAW_MOUSE"
         case renderScale = "FINEWINE_RENDER_SCALE", metalFX = "FINEWINE_METALFX"
+        case gameMode = "FINEWINE_GAME_MODE", sync = "FINEWINE_SYNC", graphics = "FINEWINE_GRAPHICS"
 
-        func supported(by hello: RunnerHello) -> Bool {
-            guard let display = hello.fexDisplayFeatures else { return false }
+        func supported(_ value: String, by hello: RunnerHello) -> Bool {
+            guard let display = hello.fexDisplayFeatures, let settings = hello.fexSettingsFeatures else { return false }
             switch self {
             case .hud: return display.contains(.metalHUD)
             case .fullscreen: return display.contains(.fullScreenModes)
-            case .rawMouse: return hello.fexSettingsFeatures?.contains(.input) == true
+            case .rawMouse: return settings.contains(.input)
             case .renderScale: return true // --render-percent is part of the base display contract.
             case .metalFX: return display.contains(.metalFX)
+            case .gameMode: return settings.contains(.gameMode)
+            case .sync: return settings.contains(.syncMode)
+            case .graphics:
+                guard let backend = GraphicsBackend(rawValue: value) else { return false }
+                return DarwinFEXGraphics.effectiveBackend(for: backend, mesaAvailable: settings.contains(.mesaGraphics)) == backend
             }
         }
     }
 
-    /// Unlike Mac Steam's collect(), never eat an unknown, malformed or unsupported game
-    /// argument. Check the saved invocation and installation before consuming even one word.
-    static func launchOptions(for program: Program, in prefix: Prefix, hello: RunnerHello,
-                              states: DarwinFEXShaderCaches? = nil)
-        -> (arguments: [String], values: [(name: String, value: String)])? {
-        guard hello.has("fex.steam-app-id.v1"), FEXProgramDraft.supports(prefix.metadata),
+    /// An invitation to check, not an installation proof. Keep all original words
+    /// until the supervisor owns the UUID, including on a stale or legacy runner.
+    static func optionRequest(for program: Program, in prefix: Prefix, hello: RunnerHello) -> String? {
+        guard hello.has("fex.steam-app-id.v1"), hello.has("fex.steam-options.v1"), FEXProgramDraft.supports(prefix.metadata),
               !program.isCommand, program.runnerKey == nil, let id = prefix.metadata.steamAppID,
-              SteamClient.isCanonicalGameAppID(id) else { return nil }
-        var values: [(name: String, value: String)] = []
-        var arguments: [String] = []
-        let end = program.arguments.firstIndex(of: "--") ?? program.arguments.endIndex
-        for word in program.arguments[..<end] {
-            guard let (name, raw) = SteamGameSettings.assignment(word), let option = Option(rawValue: name),
-                  option.supported(by: hello), let setting = SteamGameSettings.setting(named: name),
-                  let value = SteamGameSettings.normalized(setting, raw),
-                  option != .renderScale || setting.normalized(raw) != nil || raw == value || raw == value + "%" else {
-                arguments.append(word)
-                continue
-            }
-            values.removeAll { $0.name == name }
-            values.append((name, value))
-        }
-        guard !values.isEmpty else { return nil }
-        arguments.append(contentsOf: program.arguments[end...])
-
-        func matches(_ metadata: PrefixMetadata) -> Bool {
-            metadata.steamAppID == id && metadata.programs.filter {
-                !$0.isCommand && ($0.runnerKey ?? "").isEmpty &&
-                    $0.windowsPath.caseInsensitiveCompare(program.windowsPath) == .orderedSame
-            } == [program]
-        }
-        guard matches(prefix.metadata), let store = states ?? (try? DarwinFEXShaderCaches()) else { return nil }
-        // One nonblocking app-side claim. The library lookup borrows this descriptor;
-        // the runner makes its own independent claim only after Invocation returns.
-        let installed: Bool? = try? store.withState(id: prefix.id, directory: prefix.directory, exclusive: true) {
-            fd, url, data, verify -> Bool in
-            let saved = try PrefixStore.decoder.decode(PrefixMetadata.self, from: data)
-            guard matches(saved) else { return false }
-            // withState already authenticated the owner and took LOCK_EX. Use its locked
-            // drive, not the inherited-FD lock probe used by --check-steam-program.
-            let checked = verifiedAppID(id: id, path: program.windowsPath) {
-                let (state, drive) = try DarwinFEXDrive.openLocked(stateFD: fd, url: url)
-                var volume = statfs()
-                guard fstatfs(fd, &volume) == 0,
-                      volume.f_flags & UInt32(MNT_LOCAL | MNT_IGNORE_OWNERSHIP | MNT_EXPORTED) == UInt32(MNT_LOCAL),
-                      try url.resourceValues(forKeys: [.volumeIsInternalKey]).volumeIsInternal == true,
-                      try !state.exists(DarwinFEXPlacement.journal) else { throw DarwinFEXShaderCaches.Failure.unsafeState }
-                return DarwinFEXLaunchLookup(drive: drive, limit: 32_768)
-            }
-            guard checked == id else { return false }
-            try verify()
-            return true
-        }
-        guard installed == true else { return nil }
-        return (arguments: arguments, values: values)
+              SteamClient.isCanonicalGameAppID(id), program.arguments.prefix(while: { $0 != "--" }).contains(where: {
+                  guard let (name, _) = SteamGameSettings.assignment($0) else { return false }
+                  return Option(rawValue: name) != nil
+              }), prefix.metadata.programs.filter({
+                  !$0.isCommand && ($0.runnerKey ?? "").isEmpty &&
+                      $0.windowsPath.caseInsensitiveCompare(program.windowsPath) == .orderedSame
+              }) == [program] else { return nil }
+        return id
     }
 
-    static func applyOption(name: String, value: String, to settings: inout PrefixSettings) {
-        guard Option(rawValue: name) != nil, let setting = SteamGameSettings.setting(named: name),
-              SteamGameSettings.normalized(setting, value) == value else { return }
-        setting.apply(&settings, value)
+    /// The runner supplies the original saved argv and its current receipts, not
+    /// a list of environment overrides. Return only indices: no new game arguments.
+    struct LaunchOptions: Decodable {
+        let arguments: [String]
+        let features: [String]
+
+        func apply(to settings: inout PrefixSettings) -> [Int] {
+            let hello = RunnerHello(protocol: RuntimeManifest.runnerProtocolVersion, runner: RuntimeStore.fexRunnerID,
+                                    features: features)
+            guard hello.has("fex.steam-app-id.v1"), hello.has("fex.steam-options.v1") else { return [] }
+            var indices = [Int]()
+            var values = [(setting: SteamGameSetting, value: String)]()
+            for (index, word) in arguments.enumerated() {
+                if word == "--" { break }
+                guard let (name, raw) = SteamGameSettings.assignment(word), let option = Option(rawValue: name),
+                      let setting = SteamGameSettings.setting(named: name), let value = SteamGameSettings.normalized(setting, raw),
+                      option.supported(value, by: hello),
+                      option != .renderScale || setting.normalized(raw) != nil || raw == value || raw == value + "%" else { continue }
+                indices.append(index)
+                // Last occurrence wins. Do not let an earlier scale disable MetalFX
+                // if a later word explicitly cancels that scale.
+                values.removeAll { $0.setting.name == name }
+                values.append((setting, value))
+            }
+            for (setting, value) in values { setting.apply(&settings, value) }
+            return indices
+        }
     }
 }
 

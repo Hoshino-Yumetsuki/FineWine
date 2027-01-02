@@ -245,6 +245,18 @@ tool, installer, probe, marker or environment row cannot assign this metadata.
 The two numeric variables belong to the application's Unicode environment,
 not to Wine setup or the native host. Children can inherit them as usual.
 
+`fex.steam-options.v1` additionally lets a saved, verified installation use
+FineWine's normal Steam setting words for a single launch. The private request
+retains the **original** arguments. Under the UUID lock the runner matches
+the saved list and installation, then `SteamGameSettings` normalizes supported
+`FINEWINE_` words: `HUD`, `FULLSCREEN`, `RAW_MOUSE`, `METALFX`, `RENDER_SCALE`,
+`GAME_MODE`, `SYNC` and `GRAPHICS`. The fast sync choice means NTSync here;
+standard means the Wine server. Only DXMT and a verified WineD3D are eligible.
+A legacy receipt, missing installation or changed saved list leaves argv intact.
+Unknown, invalid or unavailable options and everything from `--` onward remain
+literal arguments. Prefix and program environment rows cannot supply these
+options. The app does not save the temporary settings or call Mac Steam Play.
+
 The shared settings cards show only controls supported by the selected runtime.
 DXMT is the default and the only D3D12 option. With `fex.mesa-graphics.v1`,
 WineD3D is a **software** fallback for D3D9/11 (Mesa llvmpipe), not DXVK.

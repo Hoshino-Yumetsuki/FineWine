@@ -262,54 +262,57 @@ final class DarwinFEXSteamInstallationTests: XCTestCase {
     }
 
     func testSavedSteamOptionsRoundTripThroughPrivateInvocationAndRunnerContext() throws {
-        let flags = ["fex.darwin.v1", "fex.launch-policy.v1", "fex.steam-app-id.v1", "fex.display.v1",
-                     "fex.metal-hud.v1", "fex.fullscreen.v1", "fex.input.v1", "fex.metalfx.v1"]
+        let flags = ["fex.darwin.v1", "fex.launch-policy.v1", "fex.steam-app-id.v1", "fex.steam-options.v1", "fex.display.v1",
+                     "fex.metal-hud.v1", "fex.fullscreen.v1", "fex.input.v1", "fex.metalfx.v1", "fex.sync-mode.v1",
+                     "fex.game-mode.v1", "fex.mesa-graphics.v1"]
         let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: flags)
         let fake = FakeRunner(in: box, hello: String(decoding: try JSONEncoder().encode(hello), as: UTF8.self))
         let runtime = WineRuntime(manifest: try JSONDecoder().decode(RuntimeManifest.self, from: Data(fake.manifestJSON(id: RuntimeStore.fexRunnerID).utf8)),
                                   root: fake.root, kind: .external)
         let ordinary = ["", "-arg", "two words", "FINEWINE_UNKNOWN=1", "FINEWINE_HUD=maybe", "FINEWINE_RENDER_SCALE=+67",
-                        "FINEWINE_SYNC=1", "SteamAppId=1", "-arg", "--", "FINEWINE_HUD=0"]
+                        "FINEWINE_SYNC=bad", "SteamAppId=1", "-arg", "FINEWINE_GRAPHICS=dxvk", "--", "FINEWINE_HUD=0"]
         let options = ["FINEWINE_HUD=0", "FINEWINE_RAW_MOUSE=yes", "FINEWINE_FULLSCREEN=borderless",
-                       "FINEWINE_METALFX=off", "FINEWINE_RENDER_SCALE=73%", "FINEWINE_HUD=ON"]
+                       "FINEWINE_METALFX=off", "FINEWINE_RENDER_SCALE=73%", "FINEWINE_HUD=ON",
+                       "FINEWINE_SYNC=off", "FINEWINE_GAME_MODE=off", "FINEWINE_GRAPHICS=wined3d"]
         let game = Program(name: "Game", windowsPath: path, arguments: options + ordinary,
                            environment: [.init(name: "GameFlag", value: "child"), .init(name: "FINEWINE_HUD", value: "0")])
         let prefix = try save(game)
         let file = prefix.directory.appendingPathComponent(PrefixStore.metadataName)
         let original = try Data(contentsOf: file)
-        let states = try DarwinFEXShaderCaches(environment: ["HOME": box.root.path], isolated: false)
-        func request() throws -> [String: Any] {
-            let invocation = try XCTUnwrap(DarwinFEXLaunchPolicy.Invocation(runtime: runtime, isCommand: false,
-                arguments: game.arguments, environment: game.environment, installed: (game, prefix), states: states))
+        func request(_ arguments: [String], command: Bool = false) throws -> [String: Any] {
+            let invocation = try XCTUnwrap(DarwinFEXLaunchPolicy.Invocation(runtime: runtime, isCommand: command,
+                arguments: arguments, environment: game.environment, installed: (game, prefix)))
             return try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(invocation)) as? [String: Any])
         }
-        // Busy, missing or stale state must leave even the recognized words in argv.
-        XCTAssertEqual(try request()["arguments"] as? [String], game.arguments)
-        XCTAssertEqual(flock(fd, LOCK_UN), 0)
-        box.write(acf(flags: "2"), to: manifest)
-        XCTAssertEqual(try request()["arguments"] as? [String], game.arguments)
-        box.write(acf(), to: manifest)
-        let record = try request()
-        // The app's read must have released the claim before runner.py can take it.
-        // Keep it here throughout plan decoding: the plan must not claim it again.
-        XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
-        XCTAssertEqual(Set(record.keys), ["arguments", "environment", "isCommand"])
-        XCTAssertEqual(record["arguments"] as? [String], ordinary)
+        // No re-opening the guest drive in the UI, and no filtering before the runner's claim.
+        let record = try request(game.arguments)
+        XCTAssertEqual(record["arguments"] as? [String], game.arguments)
+        XCTAssertEqual(record["steamLaunchOptions"] as? String, id)
+        XCTAssertNil(try request(game.arguments + ["-extra"])["steamLaunchOptions"])
+        XCTAssertNil(try request(game.arguments, command: true)["steamLaunchOptions"])
         let rows = try XCTUnwrap(record["environment"] as? [[String: String]])
-        XCTAssertEqual(rows.compactMap { $0["value"] }, ["child", "1", "borderless", "0", "73", "1"])
-        let settings = try JSONSerialization.jsonObject(with: JSONEncoder().encode(prefix.metadata.settings))
-        // runner.py launch_context -> options: argv stays with the runner, not the plan.
+        XCTAssertEqual(rows, [["name": "GameFlag", "value": "child"]])
+        var stored = prefix.metadata.settings
+        stored.gameMode = true
+        stored.syncMode = .msync
+        stored.graphicsBackend = .dxmt
+        let settings = try JSONSerialization.jsonObject(with: JSONEncoder().encode(stored))
         func project(_ programID: String?, command: Bool = false, existing: Bool = true,
-                     using input: [[String: String]]) throws -> [String: Any] {
-            var context: [String: Any] = ["executable": "Arcanum.exe", "steamAppID": id, "isCommand": command, "environment": input]
+                     features: [String]? = nil, words: [String]? = nil, withOptions: Bool = true) throws -> [String: Any] {
+            var context: [String: Any] = ["executable": "Arcanum.exe", "steamAppID": id, "isCommand": command,
+                                          "environment": rows + [["name": "FINEWINE_HUD", "value": "1"]]]
             context["steamProgramAppID"] = programID
+            if withOptions {
+                context["steamLaunchOptions"] = ["arguments": words ?? game.arguments, "features": features ?? flags]
+            }
             let data = try JSONSerialization.data(withJSONObject: ["settings": settings, "launch": context,
                                                                   "previousRegistry": NSNull(), "existingPrefix": existing])
             let policy = try DarwinFEXLaunchPolicy(input: data, displayScale: 1)
             return try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(policy)) as? [String: Any])
         }
-        let result = try project(id, using: rows)
+        let result = try project(id)
         XCTAssertEqual(result["steamAppID"] as? String, id)
+        XCTAssertEqual(result["steamOptionIndices"] as? [Int], Array(options.indices))
         XCTAssertEqual(result["fullScreenMode"] as? String, "borderless")
         XCTAssertEqual(result["metalHUD"] as? Bool, true)
         XCTAssertEqual(result["metalFXUpscaling"] as? Bool, false)
@@ -317,48 +320,56 @@ final class DarwinFEXSteamInstallationTests: XCTestCase {
         XCTAssertEqual((result["input"] as? [String: Any])?["rawMouse"] as? Bool, true)
         XCTAssertEqual(result["windowsEnvironment"] as? [String: String], ["GameFlag": "child"])
         XCTAssertEqual(result["guestEnvironment"] as? [String: String], [:])
-        let fx = try project(id, using: rows.filter { $0["name"] == "FINEWINE_METALFX" })
-        XCTAssertEqual(fx["metalFXUpscaling"] as? Bool, false)
-        for other in [try project(nil, using: rows), try project("553850", using: rows),
-                      try project(id, command: true, using: rows), try project(id, existing: false, using: rows),
-                      try project(id, using: [])] {
+        XCTAssertEqual(result["gameMode"] as? Bool, false)
+        XCTAssertEqual(result["ntSync"] as? Bool, false)
+        XCTAssertEqual((result["dxmt"] as? [String: Any])?["wineD3D"] as? Bool, true)
+        let noExtra = flags.filter { !["fex.game-mode.v1", "fex.sync-mode.v1", "fex.mesa-graphics.v1"].contains($0) }
+        let restricted = try project(id, features: noExtra)
+        XCTAssertEqual(restricted["steamOptionIndices"] as? [Int], Array(0..<6))
+        XCTAssertEqual(restricted["ntSync"] as? Bool, true)
+        XCTAssertEqual(restricted["gameMode"] as? Bool, true)
+        XCTAssertNil((restricted["dxmt"] as? [String: Any])?["wineD3D"])
+        let dxmt = try project(id, features: noExtra, words: ["FINEWINE_GRAPHICS=dxmt", "FINEWINE_GRAPHICS=dxvk"])
+        XCTAssertEqual(dxmt["steamOptionIndices"] as? [Int], [0])
+        let repeated = try project(id, words: ["FINEWINE_SYNC=0", "FINEWINE_SYNC=1", "FINEWINE_RENDER_SCALE=75",
+                                                "FINEWINE_RENDER_SCALE=0", "--", "FINEWINE_SYNC=off"])
+        XCTAssertEqual(repeated["steamOptionIndices"] as? [Int], [0, 1, 2, 3])
+        XCTAssertEqual(repeated["ntSync"] as? Bool, true)
+        XCTAssertEqual(repeated["metalFXUpscaling"] as? Bool, true)
+        for other in [try project(nil), try project("553850"), try project(id, command: true),
+                      try project(id, existing: false), try project(id, withOptions: false),
+                      try project(id, features: flags.filter { $0 != "fex.steam-options.v1" })] {
+            XCTAssertTrue((other["steamOptionIndices"] as? [Int] ?? []).isEmpty)
             XCTAssertEqual(other["metalHUD"] as? Bool, false)
             XCTAssertEqual(other["fullScreenMode"] as? String, "space")
             XCTAssertEqual(other["renderPercent"] as? Int, 100)
             XCTAssertEqual(other["metalFXUpscaling"] as? Bool, true)
             XCTAssertEqual((other["input"] as? [String: Any])?["rawMouse"] as? Bool, false)
         }
-        XCTAssertEqual(flock(fd, LOCK_UN), 0)
         XCTAssertEqual(try Data(contentsOf: file), original)
-        var stale = prefix.metadata
-        stale.programs[0].arguments = []
-        box.write(try PrefixStore.encoder.encode(stale), to: file)
-        XCTAssertEqual(try request()["arguments"] as? [String], game.arguments)
     }
 
     func testSteamWordsRequireUniqueSavedProgramAndNegotiatedConsumer() throws {
         let game = Program(name: "Game", windowsPath: path, arguments: ["FINEWINE_HUD=1", "FINEWINE_RAW_MOUSE=on", "-x"])
         var prefix = try save(game)
-        let states = try DarwinFEXShaderCaches(environment: ["HOME": box.root.path], isolated: false)
-        XCTAssertEqual(flock(fd, LOCK_UN), 0)
         let base = ["fex.darwin.v1", "fex.launch-policy.v1", "fex.display.v1"]
-        func arguments(_ program: Program, _ flags: [String]) -> [String]? {
+        func request(_ program: Program, _ flags: [String]) -> String? {
             let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: base + flags)
-            return DarwinFEXSteam.launchOptions(for: program, in: prefix, hello: hello, states: states)?.arguments
+            return DarwinFEXSteam.optionRequest(for: program, in: prefix, hello: hello)
         }
-        let hud = ["fex.steam-app-id.v1", "fex.metal-hud.v1"]
-        XCTAssertEqual(arguments(game, hud), ["FINEWINE_RAW_MOUSE=on", "-x"])
-        XCTAssertNil(arguments(game, ["fex.steam-app-id.v1"]))
-        XCTAssertNil(arguments(game, ["fex.metal-hud.v1"]))
+        let options = ["fex.steam-app-id.v1", "fex.steam-options.v1"]
+        XCTAssertEqual(request(game, options), id)
+        XCTAssertNil(request(game, ["fex.steam-app-id.v1", "fex.metal-hud.v1"]))
+        XCTAssertNil(request(game, ["fex.steam-options.v1"]))
         var other = game
         other.id = UUID()
-        XCTAssertNil(arguments(other, hud))
+        XCTAssertNil(request(other, options))
         other.windowsPath = path.uppercased()
         prefix.metadata.programs.append(other)
-        XCTAssertNil(arguments(game, hud))
+        XCTAssertNil(request(game, options))
         prefix.metadata.programs = [game]
         prefix.metadata.steamAppID = nil
-        XCTAssertNil(arguments(game, hud))
+        XCTAssertNil(request(game, options))
     }
 
     func testOnlyNamedManifestInTheSameLibraryConfirmsTheExecutable() throws {

@@ -344,11 +344,21 @@ class NegotiatedOptions(unittest.TestCase):
         seal(root, False, signed_display=self.display, settings=True)
         document, identity = 'fex.command-open.v1', 'fex.steam-app-id.v1'
         self.assertTrue({document, identity} <= set(self.features()))
+        options = 'fex.steam-options.v1'
+        self.assertNotIn(options, self.features())  # legacy plan: ID alone is not an option parser
+        plan.write_bytes(plan.read_bytes() + b' steamLaunchOptions steamOptionIndices')
+        seal(root, False, signed_display=self.display, settings=True)
+        self.assertTrue({document, identity, options} <= set(self.features()))
+        record = json.loads((root / 'backend.json').read_text())['presentation']
+        for requested in ([options], [identity]):
+            self.assertTrue({identity, options} <= set(runner['presentation_features'](record, settings_only=requested)))
         for path, missing in [(helper, {document, identity}), (session, {document, identity}),
                               (pe, {document}), (plan, {document, identity})]:
             original = path.read_bytes()
             path.write_bytes(b'old')
-            self.assertEqual({document, identity} - set(self.features()), missing)
+            actual = set(self.features())
+            self.assertEqual({document, identity} - actual, missing)
+            self.assertEqual(options in actual, identity not in missing)
             path.write_bytes(original)
         plan.write_bytes(b'steamAppID')
         seal(root, False, signed_display=self.display, settings=True)
@@ -464,6 +474,71 @@ class NegotiatedOptions(unittest.TestCase):
         for key in ('steamAppID', 'SteamGameID', 'SteamOverlayGameID'):
             with self.assertRaises(runner['Failure']):
                 runner['stage_windows_environment'](case.state, {key: '123'})
+
+    def test_steam_option_words_survive_stale_installation_and_identity_only_runners(self):
+        case = self.case
+        runner = self.run_program.__globals__
+        case.state.mkdir(parents=True)
+        (case.state / 'runner.owner').write_bytes(os.fsencode(case.prefix))
+        (case.state / 'home/prefix').mkdir(parents=True)
+        policy = case.base / 'finewine-fex-launch-00000000-0000-0000-0000-000000000003.json'
+        policy.touch(mode=0o600)
+        path = r'C:\Steam\steamapps\common\Foo\Foo.exe'
+        words = ['FINEWINE_SYNC=off', '-arg', 'FINEWINE_GAME_MODE=on', '--', 'FINEWINE_SYNC=on']
+        app = dict(windowsPath=path, name='Foo', isCommand=False, arguments=words)
+        both = ['fex.steam-app-id.v1', 'fex.steam-options.v1', 'fex.sync-mode.v1']
+        receipt = Mock(return_value=both)
+        check = Mock(return_value=b'123')
+
+        def invoke(saved=app, requested='123', command=False):
+            args = SimpleNamespace(path=path, app_key=None, cwd='', launch_policy=policy, arg=[], share_downloads=False)
+            record = dict(isCommand=command, arguments=words, environment=[], steamLaunchOptions=requested)
+            policy.write_text(json.dumps(record))
+            meta = dict(case.metadata, programs=[saved], steamAppID='123')
+            return self.run_program('launch', args, case.prefix, case.state, meta)
+
+        def project(cmd, arg, settings, **kw):
+            context = kw['context']
+            config = dict(graphics=True, probe=False, ntSync=True)
+            if 'steamProgramAppID' in context:
+                config['steamAppID'] = '123'
+            if opts := context.get('steamLaunchOptions'):
+                self.assertEqual(opts, dict(arguments=words, features=both))
+                self.assertEqual(check.call_count, 1)
+                config.update(steamOptionIndices=[0], ntSync=False)
+            return config
+
+        def capture(listener, state, request, lock, *args, **kw):
+            self.assertFalse((request / 'windows.env').exists())
+            config = json.loads((request / 'options').read_bytes())
+            self.assertNotIn('steamOptionIndices', config)
+            self.assertNotIn('steamLaunchOptions', config)
+            if not config['ntSync']:
+                self.assertEqual(lock, check.call_args.args[0])
+                self.assertEqual(check.call_count, 1)
+            argv = (request / 'argv').read_bytes().decode().split('\0')[1:-1]
+            return argv, config['ntSync'], (request / 'steam-app-id').exists()
+
+        with patch.dict(runner, STATE_ROOT=case.state_root, options=project, supervise=capture,
+                        presentation_features=receipt, display_features=receipt, locked_plan=check), \
+                patch('tempfile.tempdir', str(case.base)):
+            self.assertEqual(invoke(), (words[1:], False, True))
+            check.return_value = b''
+            self.assertEqual(invoke(), (words, True, False))
+            check.return_value = b'123'
+            self.assertEqual(invoke(dict(app, arguments=words[1:])), (words, True, True))
+            self.assertEqual(invoke(requested='124'), (words, True, True))
+            self.assertEqual(invoke(command=True), (words, True, False))
+            receipt.return_value = both[:1]
+            self.assertEqual(invoke(), (words, True, True))
+            receipt.return_value = []
+            self.assertEqual(invoke(), (words, True, False))
+            with self.assertRaises(runner['Failure']):
+                invoke(requested={'features': both})
+        for bad in ([-1], [1, 0], [0, 0], [True], [3], [4], ['0'], 0):
+            with self.assertRaises(runner['Failure']):
+                runner['apply_steam_arguments'](dict(steamOptionIndices=bad, steamAppID='123'),
+                                                dict(steamLaunchOptions={'arguments': words}), SimpleNamespace(arg=words))
 
     def test_game_focus_opt_out_requires_a_matching_display_and_plan(self):
         case = self.case
