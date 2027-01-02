@@ -1,0 +1,129 @@
+win32u: wait for a draw before presenting layered surface attributes
+
+Setting a color key can dirty a new window surface before it has any
+content. Showing or resizing the window then submits the white allocation
+fill, sometimes even before the display receives the new geometry.
+
+Track the first draw on the common surface, not just the scaling wrapper.
+Keep pending draws and redraw existing content on attribute changes. A
+partial first draw still needs the shape of the whole bitmap. The flag
+occupies the padding before hwnd in the x86-64 Unix driver layout.
+
+Generated-by: LLM
+
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -151,7 +151,7 @@
+     UINT                   dpi;
+     struct ratio           scale;
+     UINT                   suspended;
+-    BOOL                   reclip, painted, deferred;
++    BOOL                   reclip, deferred;
+ };
+ 
+ static struct scaled_surface *get_scaled_surface( struct window_surface *window_surface )
+@@ -184,7 +184,6 @@
+     HRGN hrgn = 0;
+     BOOL ret;
+ 
+-    surface->painted = TRUE;
+     if (surface->suspended)
+     {
+         surface->deferred = TRUE;
+@@ -287,7 +286,7 @@
+     BOOL flush = FALSE;
+ 
+     window_surface_lock( window_surface );
+-    if (previous && surface->painted && surface->target_surface != &dummy_surface)
++    if (previous && window_surface->painted && surface->target_surface != &dummy_surface)
+     {
+         window_surface->bounds = window_surface->rect;
+         OffsetRect( &window_surface->bounds, -window_surface->rect.left, -window_surface->rect.top );
+@@ -502,7 +501,7 @@
+     BITMAPINFO *shape_info = (BITMAPINFO *)shape_buf;
+     COLORREF color_key = surface->color_key;
+     void *shape_bits, *old_shape = NULL;
+-    RECT *shape_rect, tmp_rect;
++    RECT *shape_rect, tmp_rect, full;
+     WINEREGION *data;
+     BOOL ret, is_new;
+ 
+@@ -513,7 +512,13 @@
+     if ((is_new = !surface->shape_bitmap)) surface->shape_bitmap = NtGdiCreateBitmap( width, height, 1, 1, NULL );
+     if (!(shape_bits = window_surface_get_shape( surface, shape_info ))) return FALSE;
+ 
+-    if (!is_new)
++    if (is_new)
++    {
++        /* A first paint may cover only part of the new mask. */
++        SetRect( &full, 0, 0, width, height );
++        dirty = &full;
++    }
++    else
+     {
+         old_shape = malloc( shape_info->bmiHeader.biSizeImage );
+         memcpy( old_shape, shape_bits, shape_info->bmiHeader.biSizeImage );
+@@ -720,6 +725,7 @@
+         BOOL shape_changed = update_surface_shape( surface, &surface->rect, &dirty, color_info, color_bits );
+         void *shape_bits = window_surface_get_shape( surface, shape_info );
+ 
++        surface->painted = TRUE;
+         TRACE( "Flushing hwnd %p, surface %p %s, bounds %s, dirty %s\n", surface->hwnd, surface,
+                wine_dbgstr_rect( &surface->rect ), wine_dbgstr_rect( &surface->bounds ), wine_dbgstr_rect( &dirty ) );
+ 
+@@ -732,16 +738,14 @@
+ }
+ 
++static BOOL surface_has_content( const struct window_surface *surface )
++{
++    return surface->painted || !IsRectEmpty( &surface->bounds );
++}
++
+ static void invalidate_surface_attributes( struct window_surface *surface )
+ {
+-    if (surface->funcs == &scaled_surface_funcs)
+-    {
+-        struct scaled_surface *scaled = get_scaled_surface( surface );
+-
+-        /* A new backing store contains only the white allocation fill. Let the
+-         * first draw apply its attributes instead of publishing that fill. */
+-        if (scaled->suspended && !scaled->painted && IsRectEmpty( &surface->bounds )) return;
+-    }
+-    surface->bounds = surface->rect;
++    /* Apply initial attributes on the first draw, not to the allocation fill. */
++    if (surface_has_content( surface )) surface->bounds = surface->rect;
+ }
+ 
+ void window_surface_set_layered( struct window_surface *surface, COLORREF color_key, UINT alpha_bits, UINT alpha_mask )
+@@ -1808,11 +1812,14 @@
+     OffsetRect( &dst, -window_rect->left, -window_rect->top );
+ 
+     window_surface_lock( old_surface );
+-    bits = window_surface_get_color( old_surface, info );
+-    NtGdiSetDIBitsToDeviceInternal( hdc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
+-                                    src.left - old_surface->rect.left, old_surface->rect.bottom - src.bottom,
+-                                    0, old_surface->rect.bottom - old_surface->rect.top,
+-                                    bits, info, DIB_RGB_COLORS, 0, 0, FALSE, NULL );
++    if (surface_has_content( old_surface ))
++    {
++        bits = window_surface_get_color( old_surface, info );
++        NtGdiSetDIBitsToDeviceInternal( hdc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
++                                        src.left - old_surface->rect.left, old_surface->rect.bottom - src.bottom,
++                                        0, old_surface->rect.bottom - old_surface->rect.top,
++                                        bits, info, DIB_RGB_COLORS, 0, 0, FALSE, NULL );
++    }
+     window_surface_unlock( old_surface );
+     NtUserReleaseDC( hwnd, hdc );
+ }
+diff --git a/include/wine/gdi_driver.h b/include/wine/gdi_driver.h
+--- a/include/wine/gdi_driver.h
++++ b/include/wine/gdi_driver.h
+@@ -317,6 +317,7 @@
+     const struct window_surface_funcs *funcs; /* driver-specific implementations  */
+     struct list                        entry; /* entry in global list managed by user32 */
+     LONG                               ref;   /* reference count */
++    BOOL                               painted; /* first nonempty damage, protected by mutex */
+     HWND                               hwnd;  /* window the surface was created for */
+     RECT                               rect;  /* constant, no locking needed */
+ 
