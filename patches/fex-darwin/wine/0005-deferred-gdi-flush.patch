@@ -1,13 +1,13 @@
 wineobelisk: retry a blocked GDI surface when a buffer is released.
 
 A final paint can meet two in-flight presents just before the UI thread
-goes idle. Use the existing Wine surface exposure path on release instead
-of waiting for an unrelated repaint. No retry for swapchain buffers.
+goes idle. On release, retry only damage still pending on the current
+surface. A resize may have replaced it with an unpainted bitmap.
+No retry for swapchain buffers.
 
 Generated-by: LLM
 
 diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
-index cd5600f..6ef2740 100644
 --- a/dlls/wineobelisk.drv/obelisk.c
 +++ b/dlls/wineobelisk.drv/obelisk.c
 @@ -87,6 +87,7 @@ struct obelisk_win
@@ -30,7 +30,7 @@ index cd5600f..6ef2740 100644
 
      for (y = 0; y < height; y++)
      {
-@@ -1433,8 +1437,21 @@ static void handle_event( const struct wsd_hdr *hdr, const char *payload )
+@@ -1433,8 +1437,23 @@ static void handle_event( const struct wsd_hdr *hdr, const char *payload )
          pthread_mutex_lock( &win_lock );
          for (i = 0; i < WSD_MAX_WINDOWS; i++)
              for (j = 0; j < NB_BUFFERS; j++)
@@ -43,12 +43,14 @@ index cd5600f..6ef2740 100644
 +                    win->flush_blocked = FALSE;
 +                }
          pthread_mutex_unlock( &win_lock );
-+        /* Reacquire the current Wine surface by HWND outside win_lock:
-+         * a resize or destruction may have replaced it during the wait. */
++        /* Reacquire the current surface by HWND outside win_lock. An empty
++         * exposure flushes pending damage; NULL would dirty a new surface. */
 +        if (hwnd)
 +        {
++            static const RECT empty;
++
 +            TRACE( "retry blocked GDI flush for %p\n", hwnd );
-+            NtUserExposeWindowSurface( hwnd, 0, NULL );
++            NtUserExposeWindowSurface( hwnd, 0, &empty );
 +        }
          break;
      }
