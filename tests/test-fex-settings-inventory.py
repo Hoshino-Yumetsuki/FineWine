@@ -27,7 +27,7 @@ EXTRA_SOURCES = ('runtime-extras/mac-host/FineWineControls.h', 'runtime-extras/m
                  'patches/fex-darwin/host/0033-live-metalfx.patch',
                  'runtime-extras/mac-host/FineWineDisplayPolicy.h', 'runtime-extras/mac-host/FineWineShell.h',
                  'runtime-extras/mac-host/FineWineLiveControls.h', 'patches/fex-darwin/kernel/0015-private-zero-backing.patch',
-                 'patches/fex-darwin/abi12/0023-wined3d-mesa.patch', 'patches/fex-darwin/wine/0034-display-gamma.patch')
+                 'patches/fex-darwin/abi12/0025-wined3d-mesa.patch', 'patches/fex-darwin/wine/0034-display-gamma.patch')
 HELPERS = {Path(path).name for path in (*SCRIPTS, *EXTRA_SOURCES)}
 STATES = {'supported', 'builtin', 'unrelated', 'missing'}
 # Scope -> (source, type). Include backing metadata and nested records, not only controls.
@@ -495,7 +495,7 @@ class Inventory(unittest.TestCase):
             'run-fex': ["['guest_graphics_environment'](options)"],
             'graphics.py': ["'GALLIUM_DRIVER': 'llvmpipe'", 'mib // 1024 or MAX_GIB', 'MESA_SHADER_CACHE_MAX_SIZE'],
             'wine-session.sh': ['FINEWINE_FEX_SOFTWARE_GL', 'dxgi=b;d3d12,d3d12core=d'],
-            '0023-wined3d-mesa.patch': ['FINEWINE_FEX_SOFTWARE_GL'],
+            '0025-wined3d-mesa.patch': ['FINEWINE_FEX_SOFTWARE_GL'],
         })
 
     def test_runtime_maintenance_and_partial_guest_operations(self):
