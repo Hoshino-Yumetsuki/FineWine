@@ -170,6 +170,11 @@ static int exercise(WsdAppDelegate *delegate, ReopenClient *launcher, ReopenClie
     CHECK(!root.visible && anchor.visible);
     CHECK(dockClick(delegate, launcher, client, NO) == 0);
     CHECK(hideLauncher(launcher));
+    /* Activation can arrive after the last hide, before disconnect. None
+     * of the larger auxiliary windows should be brought back as a root. */
+    [delegate applicationDidBecomeActive:active];
+    CHECK(!tool.visible && !popup.visible && !transparent.visible && !clickThrough.visible && !neverShown.visible);
+    CHECK(!client.failed && !launcher.failed && !root.visible && client.restores == before);
     [launcher close];
     CHECK(dockClick(delegate, launcher, client, NO) == 0);
     CHECK(!root.visible && client.restores == before);

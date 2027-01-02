@@ -1,0 +1,23 @@
+wsd: never recover hidden tool windows as Dock roots
+
+AppKit can finish activating while the last visible launcher is hiding.
+A pending hide is not a reason to undo a client minimize on a tool,
+transparent overlay or never-shown window. Preserve native Dock restores.
+
+Test: tests/winemac/run-fex-reopen.sh
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -3724,5 +3724,8 @@
+       NSWindow *window = w.window;
+       if (w.pendingHide || window.delegate != w) continue;
+-      if (orderedOutOnly ? !can_reopen_ordered_out(w) : !w.minimizedOut && !window.miniaturized) continue;
++      /* With the last launcher pending hide, the ordered-out candidates
++       * still need to be real roots, just as when a launcher is visible.
++       * Native Dock miniatures remain eligible on ordinary activation. */
++      if (!can_reopen_ordered_out(w) && (orderedOutOnly || !window.miniaturized || ((WsdNSWindow *)window).clientRestore)) continue;
+       NSSize sz = window.frame.size;
+       double size = sz.width * sz.height;
