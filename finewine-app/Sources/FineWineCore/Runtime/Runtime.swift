@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// How a runtime provides one graphics backend: a folder of DLLs to put on Wine's DLL search
@@ -732,6 +733,10 @@ public struct RuntimeStore {
         var externalMap: [String: WineRuntime] = [:]
         for path in externalPaths() {
             let root = URL(fileURLWithPath: path, isDirectory: true)
+            // Do not turn a missing managed disk into a generic (movable) Wine
+            // folder, or follow a different disk mounted at its old path.
+            if root.lastPathComponent == Self.fexRunnerID,
+               !FEXRuntimeMaintenance.acceptsRegistration(root, in: self) { continue }
             let resPath = root.resolvingSymlinksInPath().path
             guard !seenPaths.contains(resPath) else { continue }
             let manifest = Self.readManifest(in: root) ?? Self.inferredManifest(for: root)
@@ -745,7 +750,7 @@ public struct RuntimeStore {
         for vol in mountedVolumes {
             let driveRuntimesDir = Self.runtimesFolder(on: vol)
             let subdirs = (try? fm.contentsOfDirectory(at: driveRuntimesDir, includingPropertiesForKeys: nil)) ?? []
-            for sub in subdirs {
+            for sub in subdirs where sub.lastPathComponent != Self.fexRunnerID {
                 let resPath = sub.resolvingSymlinksInPath().path
                 if !seenPaths.contains(resPath) {
                     if let manifest = Self.readManifest(in: sub) {
@@ -794,19 +799,29 @@ public struct RuntimeStore {
         guard problems.isEmpty else {
             throw FineWineError(tr("error.runtime_unusable", root.lastPathComponent, problems.joined(separator: " ")))
         }
-        var list = externalPaths()
-        if !list.contains(root.path) { list.append(root.path) }
-        try writeExternal(list)
+        try editExternal { list in
+            if !list.contains(root.path) { list.append(root.path) }
+        }
         return runtime
     }
 
     public func removeExternal(_ root: URL) throws {
-        try writeExternal(externalPaths().filter { $0 != root.standardizedFileURL.path })
+        let path = root.standardizedFileURL.path
+        try editExternal(forgetting: root.path) { $0.removeAll { $0 == path || $0 == root.path } }
     }
 
-    private func writeExternal(_ list: [String]) throws {
+    // Serialize read/modify/write with FEX relocation. A concurrent ordinary
+    // installation must not write back a stale snapshot of the registrations.
+    private func editExternal(forgetting path: String? = nil, _ edit: (inout [String]) -> Void) throws {
         try paths.ensureDirectories()
+        let fd = open(paths.runtimes.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw FineWineError(tr("error.destination_unavailable")) }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw FineWineError(tr("runtime.fex_in_use")) }
+        var list = externalPaths()
+        edit(&list)
         try JSONEncoder().encode(list).write(to: paths.externalRuntimes, options: .atomic)
+        if let path { FEXRuntimeMaintenance.forgetReceipt(for: path, in: self) }
     }
 
     // MARK: Managed & Custom Placed runtimes
@@ -874,14 +889,11 @@ public struct RuntimeStore {
         let installed = WineRuntime(manifest: manifest, root: destination, kind: kind)
         if isManaged {
             // Ensure managed destination is not lingering in external-runtimes.json
-            let list = externalPaths().filter { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path != destResolved }
-            try? writeExternal(list)
+            try? editExternal { $0.removeAll { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path == destResolved } }
         } else {
-            var list = externalPaths()
-            let destPath = destination.path
-            if !list.contains(destPath) && !list.contains(destResolved) {
-                list.append(destPath)
-                try writeExternal(list)
+            try editExternal { list in
+                let destPath = destination.path
+                if !list.contains(destPath) && !list.contains(destResolved) { list.append(destPath) }
             }
         }
         return installed
@@ -901,9 +913,14 @@ public struct RuntimeStore {
 
     /// Moves an existing runtime to another destination directory (e.g. moving between disks).
     @discardableResult
-    public func move(runtime: WineRuntime, to destination: URL) throws -> WineRuntime {
+    public func move(runtime: WineRuntime, to destination: URL, progress: CopyProgress = CopyProgress()) throws -> WineRuntime {
         guard runtime.kind != .bundled else {
             throw FineWineError(tr("error.runtime_builtin_move"))
+        }
+        if Self.isFEXPackage(runtime.folder, manifest: runtime.manifest) || Self.isFEXPackage(runtime.folder) ||
+            runtime.folder.lastPathComponent.caseInsensitiveCompare(Self.fexRunnerID) == .orderedSame {
+            let maintenance = FEXRuntimeMaintenance(store: self, progress: progress)
+            return try maintenance.move(runtime, to: destination)
         }
         let destination = destination.standardizedFileURL
         guard runtime.folder.standardizedFileURL.path != destination.path else {
@@ -931,11 +948,18 @@ public struct RuntimeStore {
 
     /// Moves an existing runtime to a `RuntimePlace` (e.g. another disk or custom folder).
     @discardableResult
-    public func move(runtime: WineRuntime, to place: RuntimePlace, volumes: VolumeProviding = SystemVolumes()) throws -> WineRuntime {
+    public func move(runtime: WineRuntime, to place: RuntimePlace, volumes: VolumeProviding? = nil,
+                     progress: CopyProgress = CopyProgress()) throws -> WineRuntime {
+        let volumes = volumes ?? self.volumes
+        if runtime.id.caseInsensitiveCompare(Self.fexRunnerID) == .orderedSame {
+            guard runtime.kind != .bundled else { throw FineWineError(tr("error.runtime_builtin_move")) }
+            let store = RuntimeStore(paths: paths, bundledRoot: bundledRoot, volumes: volumes)
+            return try FEXRuntimeMaintenance(store: store, progress: progress).move(runtime, to: place)
+        }
         guard let target = targetDirectory(for: place, runtimeID: runtime.id, volumes: volumes) else {
             throw FineWineError(tr("error.destination_unavailable"))
         }
-        return try move(runtime: runtime, to: target)
+        return try move(runtime: runtime, to: target, progress: progress)
     }
 
     public func removeManaged(id: String) throws {

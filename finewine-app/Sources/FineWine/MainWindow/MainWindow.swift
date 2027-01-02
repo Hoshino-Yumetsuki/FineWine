@@ -1096,7 +1096,7 @@ private struct RuntimeRow: View {
             }
             Spacer()
             let fex = runtime.id == RuntimeStore.fexRunnerID && runtime.isRunner
-            if !fex && runtime.kind != .bundled {
+            if runtime.kind != .bundled && (!fex || !model.service.runtimes.fexMoveDestinations(for: runtime).isEmpty) {
                 Button(l10n.tr("runtime_move.button")) { showingMoveSheet = true }.fwButton().controlSize(.small)
             }
             if fex ? runtime.kind != .external : runtime.kind != .bundled {
