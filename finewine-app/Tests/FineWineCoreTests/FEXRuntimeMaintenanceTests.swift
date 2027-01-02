@@ -67,6 +67,20 @@ final class FEXRuntimeMaintenanceTests: XCTestCase {
         XCTAssertThrowsError(try FEXRuntimeMaintenance.compareTree(first, first, progress: progress))
     }
 
+    func testLegacyManifestDoesNotAuthorizeDeletingOtherFiles() throws {
+        let store = RuntimeStore(paths: box.paths, bundledRoot: nil, volumes: FakeVolumes())
+        let fake = FakeRunner(in: box)
+        let folder = fake.install(in: box, id: id)
+        let other = folder.appendingPathComponent("unrelated")
+        box.write("mine", to: other)
+        XCTAssertThrowsError(try store.removeManaged(id: id))
+        XCTAssertEqual(try Data(contentsOf: other), Data("mine".utf8))
+        try fm.removeItem(at: other)
+        try store.removeManaged(id: id)
+        XCTAssertFalse(fm.fileExists(atPath: folder.path))
+        XCTAssertTrue(fm.fileExists(atPath: fake.executable.path))
+    }
+
     func testMissingManifestComparisonAllowsOnlyTheRootManifestToBeAbsent() throws {
         let stage = box.root.appendingPathComponent("stage"), existing = box.root.appendingPathComponent("existing")
         for folder in [stage, existing] {
@@ -88,6 +102,215 @@ final class FEXRuntimeMaintenanceTests: XCTestCase {
         XCTAssertThrowsError(try compare())
         try fm.removeItem(at: nested)
         XCTAssertThrowsError(try compare())
+    }
+
+    // Exercise the real signature, copy, publication and rollback paths without
+    // a packaged app, a mounted drive, a guest or a test-only trust bypass.
+    private let volumes = FakeVolumes()
+    private let uuid = "TEST-FEX"
+    private var disk: VolumeInfo {
+        VolumeInfo(root: box.root.appendingPathComponent("Disk", isDirectory: true), uuid: uuid,
+                   name: "Disk", fileSystem: "apfs", isInternal: false)
+    }
+    private var external: URL { RuntimeStore.runtimesFolder(on: disk).appendingPathComponent(id, isDirectory: true) }
+    private var receipt: URL { box.paths.runtimes.appendingPathComponent(".finewine-fex-location") }
+
+    private func installed() throws -> (RuntimeStore, WineRuntime) {
+        let app = box.root.appendingPathComponent("Fixture.app")
+        let contents = app.appendingPathComponent("Contents")
+        let wine = contents.appendingPathComponent("Resources/Runtime", isDirectory: true)
+        box.makeRuntime(at: wine, manifest: RuntimeManifest(id: "wine", name: "Wine", version: "1", wineVersion: "12"))
+        let runner = contents.appendingPathComponent("Resources/Runners/\(id)", isDirectory: true)
+        let plist = ["CFBundleIdentifier": "test.finewine.fixture", "CFBundleExecutable": "Fixture", "CFBundlePackageType": "APPL"]
+        box.write(try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0),
+                  to: contents.appendingPathComponent("Info.plist"))
+        box.write(#"{"formatVersion":3,"id":"\#(id)","kind":"runner","runnerProtocol":1,"runner":"runner.py"}"#,
+                  to: runner.appendingPathComponent(RuntimeStore.manifestName))
+        let script = runner.appendingPathComponent("runner.py")
+        box.write("""
+        #!/bin/sh
+        case "$1" in
+          hello) echo '{"protocol":1,"runner":"\(id)","features":["fex.darwin.v1","fex.display.v1"]}' ;;
+          targets) echo '{"targets":[{"id":"x64","name":"x64"}]}' ;;
+          *) exit 1 ;;
+        esac
+        """, to: script)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        box.write("pass\n", to: runner.appendingPathComponent("verify-images.py"))
+        let stub = URL(fileURLWithPath: "/usr/bin/true")
+        for file in [contents.appendingPathComponent("MacOS/Fixture")] + [
+            "FineWine FEX Display.app", "bin/fexdarwin-run", "bin/FineWineRunnerPlan", "graphics/bin/virgl_test_server",
+            "graphics/libexec/virgl_render_server", "graphics/dxmt-native.framework/Versions/A/dxmt-native", "graphics/lib/test.dylib"
+        ].map({ runner.appendingPathComponent($0) }) {
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: stub, to: file)
+        }
+        let sign = Process()
+        sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        sign.arguments = ["--force", "--sign", "-", app.path]
+        try sign.run()
+        sign.waitUntilExit()
+        XCTAssertEqual(sign.terminationStatus, 0)
+        volumes.list = [disk]
+        try PrefixDriveStore(paths: box.paths, volumes: volumes).use(disk)
+        let store = RuntimeStore(paths: box.paths, bundledRoot: wine, volumes: volumes)
+        return (store, try store.installFEX(from: runner))
+    }
+
+    private struct ChangingVolumes: VolumeProviding, @unchecked Sendable {
+        let base: FakeVolumes
+        let check: () throws -> Void
+        func mounted() -> [VolumeInfo] { XCTAssertNoThrow(try check()); return base.mounted() }
+        func volume(containing url: URL) -> VolumeInfo? { base.volume(containing: url) }
+    }
+
+    func testLateCancellationRestoresBothMetadataFilesInEitherDirection() throws {
+        let (store, local) = try installed()
+        func cancel(_ source: WineRuntime, to place: RuntimePlace) {
+            let progress = CopyProgress()
+            let changing = ChangingVolumes(base: volumes) { [self] in
+                if fm.fileExists(atPath: local.folder.path), fm.fileExists(atPath: external.path),
+                   store.externalPaths().contains(external.path) == (place != .thisMac) { progress.cancel() }
+            }
+            XCTAssertThrowsError(try store.move(runtime: source, to: place, volumes: changing, progress: progress)) {
+                XCTAssertEqual(($0 as? FineWineError)?.message, FolderCopy.cancelledMessage)
+            }
+            XCTAssertTrue(progress.isCancelled)
+            XCTAssertEqual(store.runtime(id: id), source)
+        }
+        cancel(local, to: .drive(uuid))
+        XCTAssertFalse(fm.fileExists(atPath: box.paths.externalRuntimes.path))
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: box.paths.runtimes.path), [id])
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: external.deletingLastPathComponent().path), [])
+
+        let moved = try store.move(runtime: local, to: .drive(uuid))
+        let saved = try Data(contentsOf: receipt)
+        let previous = try Data(contentsOf: box.paths.externalRuntimes) + Data("\n".utf8)
+        try previous.write(to: box.paths.externalRuntimes)
+        cancel(moved, to: .thisMac)
+        XCTAssertEqual(try Data(contentsOf: box.paths.externalRuntimes), previous)
+        XCTAssertEqual(try Data(contentsOf: receipt), saved)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: box.paths.runtimes.path), [receipt.lastPathComponent])
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: external.deletingLastPathComponent().path), [id])
+    }
+
+    func testFailedRegistrySwapRestoresPriorReceiptInsteadOfForgettingIt() throws {
+        let (store, local) = try installed()
+        let moved = try store.move(runtime: local, to: .drive(uuid))
+        let previous = try Data(contentsOf: receipt) + Data("\n".utf8)
+        XCTAssertEqual(try store.move(runtime: moved, to: .thisMac), local)
+        // A receipt alone can survive a crash before publication. Fail the
+        // registry rename, without blocking rollback in its Runtimes child.
+        try previous.write(to: receipt)
+        let registry = Data("[  ]\n".utf8)
+        try registry.write(to: box.paths.externalRuntimes)
+        var blocked = false
+        defer { chmod(box.paths.root.path, 0o700) }
+        let changing = ChangingVolumes(base: volumes) { [self] in
+            guard !blocked, fm.fileExists(atPath: external.path) else { return }
+            blocked = chmod(box.paths.root.path, 0o500) == 0
+        }
+        XCTAssertThrowsError(try store.move(runtime: local, to: .drive(uuid), volumes: changing))
+        XCTAssertTrue(blocked)
+        XCTAssertEqual(store.runtime(id: id), local)
+        XCTAssertFalse(fm.fileExists(atPath: external.path))
+        XCTAssertEqual(try Data(contentsOf: receipt), previous)
+        XCTAssertEqual(try Data(contentsOf: box.paths.externalRuntimes), registry)
+    }
+
+    func testRollbackNeverUnlinksAReplacementReceiptForTheSamePath() throws {
+        let (store, local) = try installed()
+        var replacement: Data?
+        let changing = ChangingVolumes(base: volumes) { [self] in
+            guard replacement == nil, fm.fileExists(atPath: external.path) else { return }
+            var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: receipt)) as? [String: Any])
+            fields["uuid"] = "other"
+            let edited = try JSONSerialization.data(withJSONObject: fields)
+            try edited.write(to: receipt, options: .atomic)
+            replacement = edited
+        }
+        XCTAssertThrowsError(try store.move(runtime: local, to: .drive(uuid), volumes: changing))
+        XCTAssertNotNil(replacement)
+        XCTAssertEqual(try Data(contentsOf: receipt), replacement)
+        XCTAssertEqual(store.runtime(id: id), local)
+        XCTAssertFalse(fm.fileExists(atPath: external.path))
+        XCTAssertFalse(fm.fileExists(atPath: box.paths.externalRuntimes.path))
+    }
+
+    func testUnexpectedFileInPublishedCopyIsNotCommittedOrSweptByRollback() throws {
+        let (store, local) = try installed()
+        let extra = external.appendingPathComponent("unrelated")
+        let changing = ChangingVolumes(base: volumes) { [self] in
+            if store.externalPaths().contains(external.path) { box.write("mine", to: extra) }
+        }
+        XCTAssertThrowsError(try store.move(runtime: local, to: .drive(uuid), volumes: changing))
+        XCTAssertEqual(store.runtime(id: id), local)
+        XCTAssertEqual(try Data(contentsOf: extra), Data("mine".utf8))
+        XCTAssertTrue(fm.fileExists(atPath: receipt.path))
+        XCTAssertFalse(fm.fileExists(atPath: box.paths.externalRuntimes.path))
+        try fm.removeItem(at: extra)
+        XCTAssertEqual(try store.move(runtime: local, to: external).folder, external)
+    }
+
+    func testRegistryReplacementBeforeRetirementKeepsSourceAndCanRetry() throws {
+        let (store, local) = try installed()
+        let other = box.root.appendingPathComponent("Other").path
+        let edited = try JSONEncoder().encode([other])
+        var published: DarwinFEXPlacement.Identity?
+        let changing = ChangingVolumes(base: volumes) { [self] in
+            guard published == nil, store.externalPaths() == [external.path] else { return }
+            published = try DarwinFEXPlacement.Identity(DarwinFEXLocalDirectory(external))
+            box.write(edited, to: box.paths.externalRuntimes)
+        }
+        XCTAssertThrowsError(try store.move(runtime: local, to: .drive(uuid), volumes: changing))
+        XCTAssertNotNil(published)
+        XCTAssertEqual(store.runtime(id: id), local)
+        XCTAssertEqual(try Data(contentsOf: box.paths.externalRuntimes), edited)
+        XCTAssertThrowsError(try store.removeManaged(id: id))
+        let moved = try store.move(runtime: local, to: .drive(uuid))
+        XCTAssertEqual(try DarwinFEXPlacement.Identity(DarwinFEXLocalDirectory(moved.folder)), published)
+        XCTAssertEqual(store.externalPaths(), [other, external.path])
+    }
+
+    func testReturnAfterDisconnectReusesOnlyOurPublishedLocalDirectory() throws {
+        let (store, local) = try installed()
+        let moved = try store.move(runtime: local, to: .drive(uuid))
+        let unplugged = box.root.appendingPathComponent("Offline")
+        let changing = ChangingVolumes(base: volumes) { [self] in
+            guard !volumes.list.isEmpty, fm.fileExists(atPath: local.folder.path), store.externalPaths().isEmpty else { return }
+            volumes.list = []
+            try fm.moveItem(at: disk.root, to: unplugged)
+        }
+        XCTAssertThrowsError(try store.move(runtime: moved, to: .thisMac, volumes: changing))
+        XCTAssertTrue(volumes.list.isEmpty)
+        XCTAssertEqual(store.runtime(id: id), local)
+        XCTAssertTrue(store.fexMoveDestinations(for: local).isEmpty)
+        let pending = try Data(contentsOf: receipt)
+        let original = try DarwinFEXPlacement.Identity(DarwinFEXLocalDirectory(local.folder))
+        try fm.moveItem(at: unplugged, to: disk.root)
+        volumes.list = [disk]
+        let aside = box.root.appendingPathComponent("Original")
+        try fm.moveItem(at: local.folder, to: aside)
+        try FolderCopy.copy(aside, to: local.folder)
+        XCTAssertTrue(store.fexMoveDestinations(for: local).isEmpty)
+        XCTAssertThrowsError(try store.move(runtime: local, to: .thisMac))
+        XCTAssertThrowsError(try store.move(runtime: local, to: .drive(uuid)))
+        XCTAssertTrue(fm.fileExists(atPath: external.path))
+        try fm.removeItem(at: local.folder)
+        try fm.moveItem(at: aside, to: local.folder)
+        XCTAssertEqual(store.fexMoveDestinations(for: local), [.thisMac])
+        XCTAssertEqual(try store.move(runtime: local, to: .thisMac), local)
+        XCTAssertEqual(try DarwinFEXPlacement.Identity(DarwinFEXLocalDirectory(local.folder)), original)
+        XCTAssertEqual(store.externalPaths(), [])
+        XCTAssertFalse(fm.fileExists(atPath: external.path))
+        XCTAssertFalse(fm.fileExists(atPath: receipt.path))
+
+        // A crash after retirement but before unlinking the receipt needs no copy.
+        try pending.write(to: receipt)
+        XCTAssertEqual(try store.move(runtime: local, to: local.folder), local)
+        XCTAssertEqual(try DarwinFEXPlacement.Identity(DarwinFEXLocalDirectory(local.folder)), original)
+        XCTAssertFalse(fm.fileExists(atPath: receipt.path))
+        XCTAssertEqual(store.fexMoveDestinations(for: local), [.drive(uuid)])
     }
 
     /// Only an explicitly supplied, prebuilt and signed dual app is used here. The

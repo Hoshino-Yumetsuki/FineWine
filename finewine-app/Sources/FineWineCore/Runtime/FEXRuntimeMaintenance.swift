@@ -60,12 +60,18 @@ struct FEXRuntimeMaintenance {
         let parent = try Directory(store.paths.runtimes)
         guard flock(parent.fd, LOCK_EX | LOCK_NB) == 0 else { throw busy }
         defer { flock(parent.fd, LOCK_UN) }
+        // This may be the only reachable copy of an interrupted move.
+        guard try !parent.exists(receiptName) else { throw refused }
         let runtime = try parent.directory(id)
         guard flock(runtime.fd, LOCK_EX | LOCK_NB) == 0 else { throw busy }
         defer { flock(runtime.fd, LOCK_UN) }
         guard let manifest = try? JSONDecoder().decode(RuntimeManifest.self,
                                                        from: runtime.read(RuntimeStore.manifestName, limit: 65536)),
               manifest.isRunner, manifest.id == id else { throw refused }
+        let path = try Directory.path(store.managedFEXFolder)
+        if manifest.root != path || (try? runtime.read(marker, limit: Int(PATH_MAX))) != Data(path.utf8) {
+            guard try FileManager.default.contentsOfDirectory(atPath: path) == [RuntimeStore.manifestName] else { throw refused }
+        }
         try parent.removeTree(id, matching: runtime)
     }
 
@@ -177,7 +183,11 @@ struct FEXRuntimeMaintenance {
         }
 
         func check() throws { try requireSame(folder, parent.directory(key)) }
-        func discard() { try? parent.removeTree(key, matching: folder) }
+        func discard(matching runtime: Directory? = nil) {
+            if let runtime, (try? folder.exists(id)) != false,
+               (try? requireSame(runtime, folder.directory(id))) == nil { return }
+            try? parent.removeTree(key, matching: folder)
+        }
     }
 
     private func existing(parent: Directory, operation: Operation) throws -> Directory? {
@@ -333,13 +343,15 @@ extension FEXRuntimeMaintenance {
     // directory. Bind the copy we published to this Mac, the drive and its
     // directory inode, independently of its mutable mount path and manifest.
     private static let receiptName = ".finewine-fex-location"
-    private struct Receipt: Codable, Equatable {
+    private struct Receipt: Codable {
         let uuid, path: String
         let folder: DarwinFEXPlacement.Identity
+        // Present only while moving back. Discovery prefers a published local
+        // copy, but a matching marker alone must not make it a resumable move.
+        let returning: DarwinFEXPlacement.Identity?
 
-        static func read(in local: Directory) throws -> Self? {
-            guard try local.exists(receiptName) else { return nil }
-            return try JSONDecoder().decode(Self.self, from: local.read(receiptName, limit: 16384))
+        static func file(in local: Directory) throws -> Record<Self> {
+            try Record(root: local, name: receiptName, limit: 16384)
         }
     }
 
@@ -402,9 +414,9 @@ extension FEXRuntimeMaintenance {
     /// Other explicit external registrations retain their existing discovery
     /// semantics. Only an owned move has a receipt. Never probe a runner here.
     static func acceptsRegistration(_ url: URL, in store: RuntimeStore) -> Bool {
-        guard let local = try? Directory(store.paths.runtimes) else { return true }
         do {
-            guard let receipt = try Receipt.read(in: local), receipt.path == url.path else { return true }
+            let local = try Directory(store.paths.runtimes)
+            guard let receipt = try Receipt.file(in: local).value, receipt.path == url.path else { return true }
             let drive = try Drive(receipt.uuid, in: store)
             let folder = try drive.runtimes().directory(id)
             guard try drive.owns(receipt, folder) else { return false }
@@ -424,7 +436,7 @@ extension FEXRuntimeMaintenance {
 
     /// Remove on an external row means forget, never delete the external tree.
     static func forgetReceipt(for path: String, in store: RuntimeStore) {
-        guard let local = try? Directory(store.paths.runtimes), let receipt = try? Receipt.read(in: local),
+        guard let local = try? Directory(store.paths.runtimes), let receipt = try? Receipt.file(in: local).value,
               receipt.path == path || URL(fileURLWithPath: receipt.path).standardizedFileURL.path == path else { return }
         _ = unlinkat(local.fd, receiptName, 0)
     }
@@ -455,31 +467,41 @@ extension FEXRuntimeMaintenance {
               Drive.safePath(store.paths.runtimes), let reference = store.bundledFEXRuntime else { return [] }
         do {
             let local = try Directory(store.paths.runtimes)
-            let receipt = try Receipt.read(in: local)
+            let receipt = try Receipt.file(in: local).value
+            let registry = try Self.registry(in: store).value ?? []
             if runtime.kind == .external {
-                guard let receipt, receipt.path == runtime.folder.path, try !local.exists(Self.id),
-                      store.externalPaths().contains(receipt.path),
+                guard let receipt, receipt.path == runtime.folder.path,
                       try Drive(receipt.uuid, in: store).owns(receipt, owned(runtime, reference: reference)) else { return [] }
+                if try !local.exists(Self.id) { return registry.contains(receipt.path) ? [.thisMac] : [] }
+                guard let returning = receipt.returning, try DarwinFEXPlacement.Identity(local.directory(Self.id)) == returning
+                else { return [] }
                 return [.thisMac]
             }
             guard try Directory.path(runtime.folder) == Directory.path(store.managedFEXFolder) else { return [] }
-            _ = try owned(runtime, reference: reference)
-            let registry = try Registry(store)
+            let folder = try owned(runtime, reference: reference)
+            if let receipt, let returning = receipt.returning {
+                let drive = try Drive(receipt.uuid, in: store)
+                let disk = try drive.runtimes()
+                guard receipt.path == drive.folder.path, try DarwinFEXPlacement.Identity(folder) == returning else { return [] }
+                if try disk.exists(Self.id) {
+                    guard try drive.owns(receipt, disk.directory(Self.id)) else { return [] }
+                } else if registry.contains(receipt.path) { return [] }
+                return [.thisMac]
+            }
             return store.volumes.mounted().compactMap { volume in
                 guard let uuid = volume.uuid, let drive = try? Drive(uuid, in: store) else { return nil }
-                if let receipt {
-                    guard receipt.uuid == uuid, receipt.path == drive.folder.path else { return nil }
-                } else if registry.paths.contains(drive.folder.path) { return nil }
+                if let receipt, receipt.uuid != uuid || receipt.path != drive.folder.path { return nil }
                 if let parent = try? drive.runtimes(), (try? parent.exists(Self.id)) != false {
                     guard let receipt, let existing = try? parent.directory(Self.id),
                           (try? drive.owns(receipt, existing)) == true else { return nil }
-                }
+                } else if registry.contains(drive.folder.path) { return nil }
                 return .drive(uuid)
             }
         } catch { return [] }
     }
 
     func move(_ runtime: WineRuntime, to url: URL) throws -> WineRuntime {
+        try progress.checkFEXCancellation()
         guard runtime.id == Self.id, runtime.isRunner, let path = try? Directory.path(url),
               let place = destinations(for: runtime).first(where: {
                   guard let target = store.targetDirectory(for: $0, runtimeID: Self.id, volumes: store.volumes) else { return false }
@@ -495,80 +517,125 @@ extension FEXRuntimeMaintenance {
             let local = try Directory(store.paths.runtimes)
             guard flock(local.fd, LOCK_EX | LOCK_NB) == 0 else { throw Self.busy }
             defer { flock(local.fd, LOCK_UN) }
-            let receipt = try Receipt.read(in: local)
+            let location = try Receipt.file(in: local)
             let uuid: String
             switch (runtime.kind, place) {
-            case (.managed, .drive(let drive)): uuid = drive
-            case (.external, .thisMac):
-                guard let receipt else { throw Self.refused }
+            case (.managed, .drive(let drive)) where location.value?.returning == nil: uuid = drive
+            case (.managed, .thisMac) where location.value?.returning != nil, (.external, .thisMac):
+                guard let receipt = location.value else { throw Self.refused }
                 uuid = receipt.uuid
             default: throw Self.refused
             }
             let drive = try Drive(uuid, in: store)
-            return try relocate(runtime, local: local, drive: drive, receipt: receipt)
+            return try relocate(runtime, outbound: place != .thisMac, local: local, drive: drive, location: location)
         } catch is Directory.Failure { throw Self.refused }
         catch is DecodingError { throw Self.refused }
     }
 }
 
 extension FEXRuntimeMaintenance {
-    // Keep the previous file (including an absent file) until retirement.
-    // A rollback must not need free space, follow a path, or re-encode it.
-    private struct Registry {
+    // Both the registry and the receipt live on this Mac. Keep the original
+    // bytes (or absence) until retirement; undo must not need space or re-encode.
+    private struct Record<Value: Decodable> {
         let root: Directory
         let name: String
+        let limit: Int
         let original: Data?
-        let paths: [String]
+        let value: Value?
 
-        init(_ store: RuntimeStore) throws {
-            root = try Directory(store.paths.root)
-            name = store.paths.externalRuntimes.lastPathComponent
-            original = try root.exists(name) ? root.read(name, limit: 4 << 20) : nil
-            paths = try original.map { try JSONDecoder().decode([String].self, from: $0) } ?? []
+        init(root: Directory, name: String, limit: Int) throws {
+            self.root = root
+            self.name = name
+            self.limit = limit
+            original = try root.exists(name) ? root.read(name, limit: limit) : nil
+            value = try original.map { try JSONDecoder().decode(Value.self, from: $0) }
         }
 
-        func update(_ next: [String], staging: Directory, rollback: Bool = false) throws {
-            let data = try JSONEncoder().encode(next)
-            let current = try root.exists(name) ? root.read(name, limit: 4 << 20) : nil
-            guard current == (rollback ? data : original) else { throw refused }
+        func check(_ expected: Data?) throws {
+            let current = try root.exists(name) ? root.read(name, limit: limit) : nil
+            guard current == expected else { throw refused }
+        }
+
+        func update(_ data: Data, staging: Directory, rollback: Bool = false) throws {
+            guard data.count <= limit else { throw refused }
             if !rollback { try staging.create(name, data: data) }
+            else if let original, try staging.read(name, limit: limit) != original { throw refused }
+            try check(rollback ? data : original)
             let from = rollback ? root : staging, to = rollback ? staging : root
             let flags = UInt32(original == nil ? RENAME_EXCL : RENAME_SWAP)
             guard renameatx_np(from.fd, name, to.fd, name, flags) == 0 else { throw refused }
         }
     }
 
-    private func relocate(_ runtime: WineRuntime, local: Directory, drive: Drive, receipt: Receipt?) throws -> WineRuntime {
-        let outbound = runtime.kind == .managed
-        let localURL = store.managedFEXFolder
-        let source = outbound ? localURL : drive.folder
-        let destination = outbound ? drive.folder : localURL
-        let registry = try Registry(store)
-        let before = registry.paths
+    private static func registry(in store: RuntimeStore) throws -> Record<[String]> {
+        try Record(root: Directory(store.paths.root), name: store.paths.externalRuntimes.lastPathComponent, limit: 4 << 20)
+    }
+
+    private func relocate(_ selection: WineRuntime, outbound: Bool, local: Directory, drive: Drive,
+                          location: Record<Receipt>) throws -> WineRuntime {
+        let registry = try Self.registry(in: store)
+        let before = registry.value ?? []
         let path = drive.folder.path
         let others = before.filter { $0 != path }
-        guard try Directory.path(source) == Directory.path(runtime.folder), before.count - others.count <= 1,
-              !others.contains(where: {
-                  let url = URL(fileURLWithPath: $0, isDirectory: true)
-                  return url.lastPathComponent.caseInsensitiveCompare(Self.id) == .orderedSame ||
-                      RuntimeStore.readManifest(in: url)?.id == Self.id
-              }), store.runtime(id: Self.id) == runtime else { throw Self.refused }
+        guard before.count - others.count <= 1, !others.contains(where: {
+            let url = URL(fileURLWithPath: $0, isDirectory: true)
+            return url.lastPathComponent.caseInsensitiveCompare(Self.id) == .orderedSame ||
+                RuntimeStore.readManifest(in: url)?.id == Self.id
+        }) else { throw Self.refused }
         // Discovery deduplicates FEX rows. Retiring the selected one must
         // never activate an unrelated registration hidden behind that row.
         for dir in try FileManager.default.contentsOfDirectory(at: store.paths.runtimes, includingPropertiesForKeys: nil)
             where dir.lastPathComponent != Self.id && RuntimeStore.readManifest(in: dir)?.id == Self.id {
             throw Self.refused
         }
+        let receipt = location.value
         if let receipt {
             guard receipt.uuid == drive.uuid, receipt.path == path else { throw Self.refused }
         } else if !outbound || before != others { throw Self.refused }
 
-        let original = try Directory(source)
+        let reference = try signedReference()
+        func copy(at url: URL, kind: WineRuntime.Kind) throws -> WineRuntime {
+            var manifest = reference.manifest
+            manifest.root = try Directory.path(url)
+            return WineRuntime(manifest: manifest, root: url, kind: kind)
+        }
+        let managed = try copy(at: store.managedFEXFolder, kind: .managed)
+        let external = try copy(at: drive.folder, kind: .external)
+        let runtime = outbound ? managed : external, result = outbound ? external : managed
+        let resumingReturn = try !outbound && local.exists(Self.id)
+        let visible = resumingReturn ? managed : runtime
+        guard selection == runtime || selection == visible, store.runtime(id: Self.id) == visible else { throw Self.refused }
+        func checkRoots(_ disk: Directory) throws {
+            try drive.check(disk, in: store)
+            try Self.requireSame(registry.root, Directory(store.paths.root))
+            try Self.requireSame(local, Directory(store.paths.runtimes))
+            try progress.checkFEXCancellation()
+        }
+        if resumingReturn, receipt?.returning == nil { throw Self.refused }
+        if resumingReturn, try !drive.runtimes().exists(Self.id) {
+            // The last rename committed but receipt cleanup was interrupted.
+            guard before == others else { throw Self.refused }
+            let disk = try drive.runtimes()
+            guard flock(disk.fd, LOCK_EX | LOCK_NB) == 0 else { throw Self.busy }
+            defer { flock(disk.fd, LOCK_UN) }
+            let returned = try owned(managed, reference: reference)
+            guard flock(returned.fd, LOCK_EX | LOCK_NB) == 0 else { throw Self.busy }
+            defer { flock(returned.fd, LOCK_UN) }
+            try Self.compareTree(reference.folder, managed.folder, progress: progress, manifest: .managed)
+            try checkRoots(disk)
+            try Self.requireSame(returned, owned(managed, reference: reference))
+            try location.check(location.original)
+            try registry.check(registry.original)
+            try progress.checkFEXCancellation()
+            guard try DarwinFEXPlacement.Identity(returned) == receipt?.returning, try !disk.exists(Self.id),
+                  unlinkat(local.fd, Self.receiptName, 0) == 0 else { throw Self.refused }
+            return managed
+        }
+        let original = try Directory(runtime.folder)
         guard flock(original.fd, LOCK_EX | LOCK_NB) == 0 else { throw Self.busy }
         defer { flock(original.fd, LOCK_UN) }
-        let reference = try signedReference()
         try Self.requireSame(original, owned(runtime, reference: reference))
-        try Self.compareTree(reference.folder, source, progress: progress, manifest: .managed)
+        try Self.compareTree(reference.folder, runtime.folder, progress: progress, manifest: .managed)
         let disk = try drive.runtimes(create: outbound)
         guard flock(disk.fd, LOCK_EX | LOCK_NB) == 0 else { throw Self.busy }
         defer { flock(disk.fd, LOCK_UN) }
@@ -576,90 +643,113 @@ extension FEXRuntimeMaintenance {
         try Self.requireSame(original, from.directory(Self.id))
         let exists = try to.exists(Self.id)
         if !outbound {
-            guard !exists, before != others, let receipt, try drive.owns(receipt, original) else { throw Self.refused }
+            guard exists == resumingReturn, exists || before != others, let receipt, try drive.owns(receipt, original)
+            else { throw Self.refused }
         } else if exists && receipt == nil {
             throw FineWineError(tr("error.path_exists", path))
-        }
+        } else if !exists && before != others { throw Self.refused }
 
-        var manifest = reference.manifest
-        manifest.root = try Directory.path(destination)
-        let result = WineRuntime(manifest: manifest, root: destination, kind: outbound ? .external : .managed)
         let temp = try Scratch(in: to)
-        defer { temp.discard() }
+        var staged: Directory?
+        defer { temp.discard(matching: staged) }
         let candidate: Directory
         if exists {
-            // Interrupted after publishing but before retiring the local tree.
-            // Resume only our own inode; never merge with or replace a collision.
+            // Resume only the exact published inode, in either direction.
             candidate = try owned(result, reference: reference)
-            guard let receipt, try drive.owns(receipt, candidate) else { throw Self.refused }
+            guard let receipt, try (outbound ? drive.owns(receipt, candidate) :
+                                     DarwinFEXPlacement.Identity(candidate) == receipt.returning) else { throw Self.refused }
         } else {
             candidate = try stageMove(runtime, to: result, in: temp, reference: reference)
         }
+        staged = candidate
         guard flock(candidate.fd, LOCK_EX | LOCK_NB) == 0 else { throw Self.busy }
         defer { flock(candidate.fd, LOCK_UN) }
-        if exists { try Self.compareTree(reference.folder, destination, progress: progress, manifest: .managed) }
+        if exists { try Self.compareTree(reference.folder, result.folder, progress: progress, manifest: .managed) }
 
-        try Self.requireSame(original, owned(runtime, reference: reference))
-        try Self.requireSame(registry.root, Directory(store.paths.root))
-        try Self.requireSame(local, Directory(store.paths.runtimes))
-        try drive.check(disk, in: store)
-        try temp.check()
+        func checkSource() throws {
+            try checkRoots(disk)
+            try Self.requireSame(original, owned(runtime, reference: reference))
+            try temp.check()
+        }
+        guard store.runtime(id: Self.id) == visible else { throw Self.refused }
+        try checkSource()
         try Self.requireSame(candidate, (exists ? to : temp.folder).directory(Self.id))
-        guard try Receipt.read(in: local) == receipt,
-              store.runtime(id: Self.id) == runtime else { throw Self.refused }
+        try location.check(location.original)
+        try registry.check(registry.original)
         try progress.checkFEXCancellation()
 
-        // Never expose the old runtime.json as an extra row, even if cleanup
-        // is interrupted. The original stays locked and discoverable until the
-        // complete new copy and its registration are both in place.
+        // Keep runtime.json below the discovery level until publication, and
+        // retain both metadata backups on this Mac even for an inbound move.
         let retired = try Scratch(in: from)
-        defer { retired.discard() }
+        defer { retired.discard(matching: original) }
         let backup = outbound ? retired.folder : temp.folder
-        let after = outbound ? others + [path] : others
-        let proof = try Receipt(uuid: drive.uuid, path: path, folder: DarwinFEXPlacement.Identity(outbound ? candidate : original))
-        if outbound && !exists {
-            // A crash before publication may leave only the local receipt.
-            guard before == others, try !to.exists(Self.id) else { throw Self.refused }
-            try retired.folder.create(Self.receiptName, data: JSONEncoder().encode(proof))
-            let flags = UInt32(receipt == nil ? RENAME_EXCL : RENAME_SWAP)
-            guard renameatx_np(retired.folder.fd, Self.receiptName, local.fd, Self.receiptName, flags) == 0 else { throw Self.refused }
+        let after = outbound ? (before == others ? before + [path] : before) : others
+        let registration = try JSONEncoder().encode(after)
+        let proof: Data
+        if exists {
+            guard let saved = location.original else { throw Self.refused }
+            proof = saved
+        } else {
+            let next = try Receipt(uuid: drive.uuid, path: path, folder: DarwinFEXPlacement.Identity(outbound ? candidate : original),
+                                   returning: outbound ? nil : DarwinFEXPlacement.Identity(candidate))
+            proof = try JSONEncoder().encode(next)
+            try location.update(proof, staging: backup)
         }
-        var published = exists, registered = false
+        var published = false, registered = false
+        func rollback() throws {
+            if registered { try registry.update(registration, staging: backup, rollback: true) }
+            guard !exists else { return }
+            if published {
+                // A detached source descriptor can still be open. Never discard
+                // the only reachable copy or an unrelated replacement at either end.
+                try Self.requireSame(original, owned(runtime, reference: reference))
+                try Self.requireSame(candidate, owned(result, reference: reference))
+                // Cancellation stops the move, not the ownership check for deletion.
+                try Self.compareTree(reference.folder, result.folder, progress: CopyProgress(), manifest: .managed)
+                try Self.requireSame(original, owned(runtime, reference: reference))
+                try temp.check()
+                try Self.renameRuntime(from: to, to: temp.folder, matching: candidate)
+            }
+            try location.update(proof, staging: backup, rollback: true)
+        }
         do {
             if !exists {
+                try progress.checkFEXCancellation()
                 try Self.renameRuntime(from: temp.folder, to: to, matching: candidate)
                 published = true
             }
+            try checkSource()
             try Self.requireSame(candidate, owned(result, reference: reference))
-            try drive.check(disk, in: store)
-            guard try Receipt.read(in: local) == proof else { throw Self.refused }
+            try location.check(proof)
             try progress.checkFEXCancellation()
-            try registry.update(after, staging: backup)
-            registered = true
+            if before != after {
+                try registry.update(registration, staging: backup)
+                registered = true
+            }
             try drive.check(disk, in: store)
-            // A newly added file in the source must not be swept away by cleanup.
-            try Self.compareTree(reference.folder, source, progress: progress, manifest: .managed)
-            try Self.requireSame(original, owned(runtime, reference: reference))
+            // Neither a modified destination nor new files in the source can
+            // authorize retirement, even if the two root inodes haven't changed.
+            try Self.compareTree(reference.folder, result.folder, progress: progress, manifest: .managed)
+            try Self.compareTree(reference.folder, runtime.folder, progress: progress, manifest: .managed)
+            // Flush the published name and registration before giving up the
+            // original. A failed flush is still on the reversible side of commit.
+            guard fcntl(to.fd, F_FULLFSYNC) == 0, fcntl(registry.root.fd, F_FULLFSYNC) == 0 else { throw Self.unavailable }
+            try checkSource()
             try Self.requireSame(candidate, owned(result, reference: reference))
-            try Self.requireSame(registry.root, Directory(store.paths.root))
-            try Self.requireSame(local, Directory(store.paths.runtimes))
-            try drive.check(disk, in: store)
+            try location.check(proof)
+            try registry.check(registered ? registration : registry.original)
             try retired.check()
             try progress.checkFEXCancellation()
             try Self.renameRuntime(from: from, to: retired.folder, matching: original)
         } catch {
-            // If rollback itself fails (e.g. an unplug), retain both copies and
-            // the inode receipt. A later retry can finish, not overwrite either.
-            if registered, (try? registry.update(after, staging: backup, rollback: true)) != nil { registered = false }
-            if !registered && !exists {
-                if published, (try? Self.renameRuntime(from: to, to: temp.folder, matching: candidate)) != nil {
-                    published = false
-                }
-                if outbound && !published { Self.forgetReceipt(for: path, in: store) }
-            }
+            // If the drive or a replacement prevents undo, keep the published
+            // copy and its receipt for a verified retry rather than guessing.
+            try rollback()
             throw error
         }
-        if !outbound { Self.forgetReceipt(for: path, in: store) }
+        // The source rename committed. An interrupted unlink is resumable
+        // from the managed row; never clear a different receipt by path.
+        if !outbound, (try? location.check(proof)) != nil { _ = unlinkat(local.fd, Self.receiptName, 0) }
         return result
     }
 
@@ -671,7 +761,6 @@ extension FEXRuntimeMaintenance {
     private func stageMove(_ runtime: WineRuntime, to result: WineRuntime, in temp: Scratch,
                            reference: WineRuntime) throws -> Directory {
         let stage = temp.stage(in: result.folder.deletingLastPathComponent())
-        try Self.requireSame(temp.folder, Directory(stage.deletingLastPathComponent()))
         var volume = statfs()
         guard fstatfs(temp.folder.fd, &volume) == 0, volume.f_flags & UInt32(MNT_RDONLY | MNT_NOEXEC) == 0,
               let free = DarwinFEXStorage.availableBytes(on: volume) else { throw Self.unavailable }
@@ -683,7 +772,10 @@ extension FEXRuntimeMaintenance {
         }
         try progress.checkFEXCancellation()
         progress.beginStage(bytes)
-        try FolderCopy.copy(runtime.folder, to: stage, progress: progress)
+        try Self.requireSame(temp.folder, Directory(stage.deletingLastPathComponent()))
+        // Scratch owns cleanup by descriptor. A path-based cleanup after an
+        // unplug could otherwise delete a replacement at the old mount point.
+        try FolderCopy.copyTree(runtime.folder, to: stage, progress: progress)
         let candidate = try temp.folder.directory(Self.id)
         try Self.requireSame(candidate, Directory(stage))
         progress.beginVerification(progress.totalBytes)
