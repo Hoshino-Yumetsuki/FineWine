@@ -1664,6 +1664,7 @@
 /* Diagnostics: Prefix health and issue summary */
 "config.health_card" = "Prefix Health & Issue Report";
 "config.health_ok" = "No prefix problems found.";
+"config.health_swapchains" = "Swapchains created in the latest launch log";
 "config.health_recent_errors" = "Recent launch log findings (%d):";
 "config.health_show_all" = "Show all (%d)";
 "config.health_show_less" = "Show fewer";

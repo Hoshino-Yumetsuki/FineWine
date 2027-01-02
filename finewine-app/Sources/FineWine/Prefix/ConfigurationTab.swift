@@ -1594,6 +1594,7 @@ struct PrefixDiagnosticsCard: View {
     let prefix: Prefix
 
     @State private var healthFindings: [PrefixHealth.Finding]?
+    @State private var swapchains: [LogDiagnostics.Swapchain] = []
     @State private var logFindings: [LogDiagnostics.Finding] = []
     @State private var showAllFindings = false
     @State private var copied = false
@@ -1603,7 +1604,8 @@ struct PrefixDiagnosticsCard: View {
         let (health, logs) = await model.prefixDiagnostics(for: prefix)
         guard !Task.isCancelled else { return }
         healthFindings = health
-        logFindings = logs
+        logFindings = logs.findings
+        swapchains = logs.swapchains
     }
 
     var body: some View {
@@ -1635,6 +1637,17 @@ struct PrefixDiagnosticsCard: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                         }
+                    }
+                }
+
+                if !swapchains.isEmpty {
+                    Divider()
+                    Label(l10n.tr("config.health_swapchains"), systemImage: "display")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    ForEach(swapchains, id: \.self) { chain in
+                        Text(verbatim: "\(chain.executable) · \(chain.api.rawValue)")
+                            .font(.callout).textSelection(.enabled)
                     }
                 }
 

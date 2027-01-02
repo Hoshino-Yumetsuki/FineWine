@@ -1558,6 +1558,7 @@
 "config.health_footnote" = "ينسخ ملخص Markdown منقّحاً (دون اسم المستخدم) يتضمن العتاد والشاشات وبيئة التشغيل وسلامة الحاوية والأخطاء المكتشفة، جاهزاً للصق في GitHub Issue.";
 "config.health_ok" = "لم يتم العثور على مشاكل في الحاوية.";
 "config.health_open_last_log" = "إظهار آخر سجل";
+"config.health_swapchains" = "سلاسل التبديل التي أُنشئت في سجل التشغيل الأخير";
 "config.health_recent_errors" = "نتائج سجل التشغيل الأخير (%d):";
 "config.health_show_all" = "إظهار الكل (%d)";
 "config.health_show_less" = "إظهار أقل";

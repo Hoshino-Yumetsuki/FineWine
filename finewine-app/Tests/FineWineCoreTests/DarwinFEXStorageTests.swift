@@ -384,3 +384,26 @@ final class DarwinFEXStorageTests: XCTestCase {
         XCTAssertEqual(try storage.report(for: prefix).total, full.total)
     }
 }
+
+extension DarwinFEXStorageTests {
+    func testExplicitStreamlineExportUsesOnlyTheOwnersPrivateRegularFile() throws {
+        try seed()
+        let drive = DarwinFEXDrive(environment: [:], home: home, isolated: false)
+        var collector = LogCollector(paths: FineWinePaths(root: home, shortcuts: home), userName: "alice")
+        let log = c.appendingPathComponent(PrefixSettings.streamlineLogName)
+        try write(log, Data("/Users/alice/renderer".utf8))
+        XCTAssertNil(collector.guestStreamlineLog(for: prefix, drive: drive))
+        prefix.metadata.settings.streamlineLog = true
+        try write(metadata, JSONEncoder().encode(prefix.metadata))
+        XCTAssertEqual(collector.guestStreamlineLog(for: prefix, drive: drive), "/Users/USER/renderer")
+        collector.maximumFileSize = 4
+        XCTAssertNil(collector.guestStreamlineLog(for: prefix, drive: drive))
+        collector.maximumFileSize = 2048
+        try fm.removeItem(at: log)
+        try fm.createSymbolicLink(at: log, withDestinationURL: owner)
+        XCTAssertNil(collector.guestStreamlineLog(for: prefix, drive: drive))
+        try fm.removeItem(at: log)
+        try fm.linkItem(at: owner, to: log)
+        XCTAssertNil(collector.guestStreamlineLog(for: prefix, drive: drive))
+    }
+}

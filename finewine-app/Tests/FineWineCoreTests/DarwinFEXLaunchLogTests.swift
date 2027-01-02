@@ -419,3 +419,83 @@ final class DarwinFEXLaunchLogTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: debug(4).path))
     }
 }
+
+extension DarwinFEXLaunchLogTests {
+    private var dx11: String {
+        "neptune: guest swapchain: created api=D3D11 pid=0x0020 exe=launcher.exe hwnd=0x1004e size=128x80 fmt=28 buffers=1"
+    }
+    private var dx12: String {
+        "neptune: guest swapchain12: created api=D3D12 pid=0x0128 exe=Game-Win64.exe hwnd=0x2004a size=144x96 fmt=28 buffers=2"
+    }
+    private func writeLaunch(_ lines: [String], at index: Int, command: String = "launch") throws {
+        let text = (["FineWine: runner fex-darwin-x64", DarwinFEXLaunchLog.header(for: command)] + lines).joined(separator: "\r\n")
+        try Data(text.utf8).write(to: log(index))
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(index) + 1000)], ofItemAtPath: log(index).path)
+    }
+
+    func testChainCreationIsNotAProbeOrAnErrorAndDoesNotLeakIntoDebugEvents() throws {
+        let long = dx12.replacingOccurrences(of: "Game-Win64.exe", with: String(repeating: "X", count: 92) + ".exe")
+        let invalid = ["dxmt: D3D12CreateDevice", "loader: " + dx11, dx12 + " injected", dx11 + "\n" + dx12,
+                       dx12.replacingOccurrences(of: "D3D12", with: "D3D11"), dx11.replacingOccurrences(of: "0020", with: "0000"),
+                       dx11.replacingOccurrences(of: "1004e", with: "0"), dx11.replacingOccurrences(of: "128x", with: "0x"),
+                       dx12.replacingOccurrences(of: "Game-", with: "../"), long.replacingOccurrences(of: ".exe", with: "Y.exe")]
+        for line in invalid { XCTAssertNil(LogDiagnostics.Swapchain(line[...])) }
+        let raw = try report([dx11, long] + invalid)
+        let events = try String(contentsOf: debug().appendingPathComponent("fex-neptune.log"), encoding: .utf8)
+        for text in [raw, events] {
+            XCTAssertTrue(text.contains("neptune.swapchain_d3d11"))
+            XCTAssertTrue(text.contains("neptune.swapchain_d3d12"))
+            for token in [".exe", "0x", "pid=", "injected", "hwnd="] { XCTAssertFalse(text.contains(token)) }
+        }
+        XCTAssertTrue(raw.contains("event.neptune.swapchain_d3d12=1 first=2 last=2"))
+    }
+
+    func testLatestLaunchDoesNotInheritAPIsFromToolsOldRunsOrOtherRuntimes() throws {
+        let collector = LogCollector(paths: paths, diagnosticReports: nil)
+        try writeLaunch([dx12], at: 1)
+        try writeLaunch(["D3D12CreateDevice probe"], at: 2)
+        try writeLaunch([dx12], at: 3, command: "tool")
+        XCTAssertTrue(collector.recentDiagnostics(for: prefix).swapchains.isEmpty)
+        try writeLaunch([dx11, dx11], at: 4, command: "run-file")
+        try fm.setAttributes([.modificationDate: Date()], ofItemAtPath: log(1).path)
+        let run = collector.recentDiagnostics(for: prefix)
+        XCTAssertEqual(run.swapchains.map(\.api), [.d3d11]); XCTAssertTrue(run.findings.isEmpty)
+        prefix.metadata.runtimeID = "wine"
+        XCTAssertTrue(collector.recentDiagnostics(for: prefix).swapchains.isEmpty)
+    }
+
+    func testReportsSeparateRequestedBackendFromCreationAndIgnoreMetadataDrive() throws {
+        var collector = LogCollector(paths: paths, diagnosticReports: root)
+        collector.displays = { [] }
+        collector.maximumFileSize = 4096
+        let lines = (0..<400).map { "padding for clipped message \($0)" }
+        try writeLaunch(lines + [dx11, dx12, dx12] + lines, at: 5)
+        prefix.metadata.settings.graphicsBackend = .dxvk
+        prefix.metadata.settings.useDefaultD3D9 = false
+        prefix.metadata.settings.direct3D9Backend = .wined3d
+        prefix.metadata.steamAppID = "123"
+        for url in [prefix.driveC.appendingPathComponent("users/Guest/AppData/Local/app.log"),
+                    prefix.driveC.appendingPathComponent(PrefixSettings.streamlineLogName),
+                    paths.logs.appendingPathComponent("steam-tool.log"), root.appendingPathComponent("wine-crash.ips")] {
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("unrelated".utf8).write(to: url)
+        }
+        XCTAssertTrue(collector.programLogs(for: prefix).isEmpty)
+        XCTAssertEqual(collector.items(for: prefix).map { $0.source.resolvingSymlinksInPath() }, [log(5).resolvingSymlinksInPath()])
+        let runtime = WineRuntime(manifest: RuntimeManifest(id: RuntimeStore.fexRunnerID, name: "runner", version: "1", wineVersion: "12"), root: root, kind: .bundled)
+        let folder = root.appendingPathComponent("report")
+        try collector.write(for: prefix, runtime: runtime, appVersion: "1", to: folder)
+        let summary = try String(contentsOf: folder.appendingPathComponent("summary.txt"), encoding: .utf8)
+        for report in [summary, collector.issueSummaryMarkdown(for: prefix, runtime: runtime, appVersion: "1")] {
+            XCTAssertTrue(report.contains("FEX x64 request: DXMT / Neptune, D3D9: WineD3D"), report)
+            XCTAssertTrue(report.contains("launcher.exe: D3D11; Game-Win64.exe: D3D12"), report)
+            XCTAssertTrue(report.contains("NTSync (requested)"), report)
+            for token in ["Vulkan in use", "vkd3d", "msync", "unrelated"] { XCTAssertFalse(report.contains(token)) }
+        }
+        prefix.metadata.settings.syncMode = .standard
+        prefix.metadata.settings.graphicsBackend = .wined3d
+        try writeLaunch(["D3D12 device created"], at: 6)
+        let issue = collector.issueSummaryMarkdown(for: prefix, runtime: runtime, appVersion: "1")
+        for token in ["FEX x64 request: WineD3D / Mesa", "standard (requested)", "not observed"] { XCTAssertTrue(issue.contains(token), issue) }
+    }
+}

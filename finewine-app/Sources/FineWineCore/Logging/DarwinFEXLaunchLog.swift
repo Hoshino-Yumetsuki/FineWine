@@ -170,6 +170,7 @@ private struct StderrSummary {
         case incompatible = "dxmt.incompatible_chunk", serializeFailed = "dxmt.serialize_failed"
         case reportHits = "dxmt.report_with_hits", reportMisses = "dxmt.report_misses_only"
         case adapterWarning = "dxmt.adapter_warning", deviceError = "dxmt.device_error", fenceError = "dxmt.shared_fence_error"
+        case d3d11 = "neptune.swapchain_d3d11", d3d12 = "neptune.swapchain_d3d12"
         case wsiReady = "neptune.wsi_ready", heartbeat = "neptune.heartbeat", driverMissing = "neptune.driver_unavailable"
         case noWindow = "neptune.no_window", noSwapchain = "neptune.no_free_swapchain", attachFailed = "neptune.attach_failed"
         case fenceTimeout = "neptune.fence_timeout", ignored = "neptune.present_ignored"
@@ -227,6 +228,9 @@ private struct StderrSummary {
         let start = String(decoding: line.utf8.prefix(160), as: UTF8.self)
         if start.hasPrefix("wsd:") { return (.display, display(start[...])) }
         if start.hasPrefix("dxmt-archive:") { return (.archive, archive(start)) }
+        if start.hasPrefix("neptune: guest swapchain"), let chain = LogDiagnostics.Swapchain(line[...]) {
+            return (.wsi, chain.api == .d3d12 ? .d3d12 : .d3d11)
+        }
         let wsi = "neptune unixlib wsi (wsd): "
         if start.hasPrefix(wsi) {
             let body = start.dropFirst(wsi.count)

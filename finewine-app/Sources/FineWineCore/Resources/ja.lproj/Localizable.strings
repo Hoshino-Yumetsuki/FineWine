@@ -1557,6 +1557,7 @@
 "config.health_footnote" = "ユーザー名を伏せた Markdown サマリー（ハードウェア、ディスプレイ、ランタイム、プレフィックス状態、検出されたエラー）をコピーします。そのまま GitHub Issue に貼り付けられます。";
 "config.health_ok" = "プレフィックスの問題は見つかりませんでした。";
 "config.health_open_last_log" = "最新のログを表示";
+"config.health_swapchains" = "直近の起動ログで作成されたスワップチェーン";
 "config.health_recent_errors" = "最近の起動ログで検出された項目（%d）：";
 "config.health_show_all" = "すべて表示（%d）";
 "config.health_show_less" = "表示を減らす";

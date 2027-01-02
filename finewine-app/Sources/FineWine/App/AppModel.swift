@@ -682,12 +682,12 @@ final class AppModel: ObservableObject {
     }
 
     /// Runs `PrefixHealth` and recent launch-log diagnostics off the main actor.
-    func prefixDiagnostics(for prefix: Prefix) async -> ([PrefixHealth.Finding], [LogDiagnostics.Finding]) {
+    func prefixDiagnostics(for prefix: Prefix) async -> ([PrefixHealth.Finding], LogCollector.RecentDiagnostics) {
         let paths = service.paths
         let runtime = runtime(for: prefix)
         return await Task.detached(priority: .utility) {
             let health = PrefixHealth().check(prefix, runtime: runtime)
-            let logs = LogCollector(paths: paths).recentDiagnosticFindings(for: prefix)
+            let logs = LogCollector(paths: paths).recentDiagnostics(for: prefix)
             return (health, logs)
         }.value
     }

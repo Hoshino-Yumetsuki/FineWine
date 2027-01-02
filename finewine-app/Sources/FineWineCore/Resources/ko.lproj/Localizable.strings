@@ -1557,6 +1557,7 @@
 "config.health_footnote" = "사용자 이름이 제거된 Markdown 요약(하드웨어, 디스플레이, 런타임, 프리픽스 상태, 감지된 오류)을 복사해 GitHub 이슈에 바로 붙여넣을 수 있습니다.";
 "config.health_ok" = "프리픽스 문제가 발견되지 않았습니다.";
 "config.health_open_last_log" = "최근 로그 보기";
+"config.health_swapchains" = "최근 실행 로그에 기록된 스왑 체인 생성 내역";
 "config.health_recent_errors" = "최근 실행 로그에서 발견된 항목(%d):";
 "config.health_show_all" = "모두 보기(%d)";
 "config.health_show_less" = "간략히 보기";

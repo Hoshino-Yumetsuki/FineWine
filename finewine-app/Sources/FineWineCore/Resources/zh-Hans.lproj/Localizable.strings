@@ -1573,6 +1573,7 @@
 "config.health_footnote" = "复制已脱敏的 Markdown 摘要（不含用户名），包含硬件、显示器、运行时、容器健康状态和检测到的错误，可直接粘贴到 GitHub Issue。";
 "config.health_ok" = "未发现容器问题。";
 "config.health_open_last_log" = "显示最新日志";
+"config.health_swapchains" = "最近一次启动日志中创建的交换链";
 "config.health_recent_errors" = "最近启动日志中发现的问题（%d）：";
 "config.health_show_all" = "显示全部（%d）";
 "config.health_show_less" = "收起部分";

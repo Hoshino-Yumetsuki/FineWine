@@ -1662,6 +1662,7 @@
 /* Diagnóstico: estado del prefijo y resumen para issues */
 "config.health_card" = "Estado del prefijo y reporte";
 "config.health_ok" = "No se encontraron problemas en el prefijo.";
+"config.health_swapchains" = "Cadenas de intercambio creadas en el último registro de inicio";
 "config.health_recent_errors" = "Hallazgos recientes en los registros (%d):";
 "config.health_show_all" = "Ver todos (%d)";
 "config.health_show_less" = "Ver menos";
