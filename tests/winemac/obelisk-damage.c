@@ -111,6 +111,29 @@ int main(void)
     paint(0, 0, crop, all, 0, FALSE);
     paint(0, 1, all, center, 0, FALSE);
     paint(0, 1, all, all, 0, FALSE);
+
+    /* Cross empty, full and split mask bytes at each possible crop offset.
+     * Vary alpha independently of RGB, including transparent non-black input. */
+    memset(pixels[0], 0xcc, sizeof(pixels[0]));
+    for (int y = 3; y < 11; ++y)
+    {
+        static const BYTE alpha[] = {0, 1, 63, 127, 128, 129, 254, 255};
+        mask[y][0] = 0xa5;
+        mask[y][1] = 0;
+        mask[y][2] = 0xff;
+        mask[y][3] = 0x81;
+        for (int x = 0; x < 40; ++x)
+            dib[1][y][x] = ((UINT32)alpha[(x + y) % 8] << 24) | 0xff8040 | x;
+    }
+    for (int x = 0; x < 8; ++x)
+    {
+        RECT strip = {x, 3, 32 + x, 11};
+        paint(1, 0, strip, outside, FW_WSD_SRC_ALPHA, TRUE);
+        paint(1, 0, strip, outside, FW_WSD_COLOR_KEY, TRUE);
+        paint(1, 0, strip, outside, FW_WSD_SRC_ALPHA, FALSE);
+    }
+    memset(pixels[0], 0xcc, sizeof(pixels[0]));
+    paint(1, 0, (RECT){33, 3, 38, 11}, outside, FW_WSD_SRC_ALPHA, TRUE);
     printf("wineobelisk: %u full-image comparisons passed\n", frame);
     return 0;
 }
