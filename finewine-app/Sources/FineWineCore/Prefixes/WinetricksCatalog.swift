@@ -42,11 +42,16 @@ public struct WinetricksCatalog: Sendable {
     private var history: Set<String> = []
     private let win64: Bool
     public private(set) var offlineSettings = false
+    /// Matches in the last flushed guest HKCU. nil means no verified report,
+    /// never that all options have their default values.
+    public private(set) var currentSettings: Set<String>?
 
-    init(fexWineD3D: Bool) {
+    init(fexWineD3D: Bool, fexTheme: Bool = false) {
         win64 = true
         offlineSettings = true
-        verbs = DarwinFEXWinetricks.allCases.filter { !$0.wineD3D || fexWineD3D }.flatMap { family in
+        verbs = DarwinFEXWinetricks.allCases.filter {
+            (!$0.wineD3D || fexWineD3D) && ($0 != .theme || fexTheme)
+        }.flatMap { family in
             family.choices.map { choice in
                 var verb = Verb(id: choice.id, category: .settings, fields: ["title": choice.title])
                 verb.wineD3D = family.wineD3D
@@ -174,9 +179,24 @@ public struct WinetricksCatalog: Sendable {
     }
 
     public func refreshed(in prefix: Prefix) async -> Self {
+        if offlineSettings {
+            return reporting(try? DarwinFEXWinetricks.read(in: prefix, caches: DarwinFEXShaderCaches()))
+        }
         var copy = self
         copy.readHistory(in: prefix)
         return copy
+    }
+
+    func reporting(_ user: WineRegistryReader?) -> Self {
+        var copy = self
+        copy.currentSettings = user.map { hive in
+            Set(verbs.compactMap { $0.fexChoice?.matches(hive) == true ? $0.id : nil })
+        }
+        return copy
+    }
+
+    public func canCheck(_ verb: Verb) -> Bool {
+        !verb.manualDownload && (currentSettings != nil || verb.fexChoice?.requiresHive != true)
     }
 
     private mutating func readHistory(in prefix: Prefix) {

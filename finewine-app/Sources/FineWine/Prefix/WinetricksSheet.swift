@@ -22,10 +22,33 @@ struct WinetricksSheet: View {
     @State private var finished = false
     @State private var closed = false
     @State private var revision: Int?
+    @State private var showingCurrent = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Winetricks").font(.headline)
+            HStack {
+                Text("Winetricks").font(.headline)
+                if let catalog, catalog.offlineSettings {
+                    Spacer()
+                    if catalog.currentSettings != nil {
+                        Toggle(isOn: $showingCurrent) {
+                            Label(l10n.tr("details.reports_card"), systemImage: "checkmark.circle.fill")
+                        }
+                        .toggleStyle(.button).help(l10n.tr("details.reports_footnote"))
+                        .disabled(installing)
+                    } else {
+                        Text(l10n.tr("runner.fex.no_registry")).font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button {
+                        self.catalog = nil
+                        finished = false
+                        attempt += 1
+                    } label: {
+                        Label(l10n.tr("runtime_dl.refresh"), systemImage: "arrow.clockwise")
+                    }
+                    .disabled(installing || model.isRunning(prefix))
+                }
+            }
             if let catalog {
                 controls.disabled(installing)
                 table(catalog).disabled(installing)
@@ -52,10 +75,13 @@ struct WinetricksSheet: View {
         .frame(minWidth: 760, idealWidth: 760, minHeight: 520, idealHeight: 600)
         .task(id: attempt) {
             error = nil
-            revision = model.restoreRevisions[prefix.id, default: 0]
+            if revision == nil { revision = model.restoreRevisions[prefix.id, default: 0] }
             do {
                 let loaded = try await model.service.winetricksCatalog(in: prefix)
-                if loaded.offlineSettings { category = .settings }
+                if loaded.offlineSettings {
+                    category = .settings
+                    updateReport(loaded)
+                }
                 catalog = loaded
             } catch { self.error = error.localizedDescription }
         }
@@ -115,7 +141,9 @@ struct WinetricksSheet: View {
     }
 
     private func table(_ catalog: WinetricksCatalog) -> some View {
-        let rows = catalog.rows(in: category, search: search, sort: sort, ascending: ascending)
+        let rows = catalog.rows(in: category, search: search, sort: sort, ascending: ascending).filter {
+            !showingCurrent || catalog.currentSettings?.contains($0.id) == true
+        }
         let direct3D = rows.filter(\.wineD3D)
         return List(selection: $highlighted) {
             if category == .settings {
@@ -134,7 +162,7 @@ struct WinetricksSheet: View {
         .overlay { if rows.isEmpty { NoSearchResults(search: search) } }
         .id(category)
         .onKeyPress(.space) {
-            let targets = rows.filter { highlighted.contains($0.id) && !$0.manualDownload }
+            let targets = rows.filter { highlighted.contains($0.id) && catalog.canCheck($0) }
             guard !targets.isEmpty, !installing else { return .ignored }
             let ids = targets.map(\.id)
             if checked.isSuperset(of: ids) { checked.subtract(ids) }
@@ -153,7 +181,10 @@ struct WinetricksSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
                             Text(verbatim: verb.id).fontWeight(.semibold)
-                            if catalog.installed.contains(verb.id) {
+                            if catalog.currentSettings?.contains(verb.id) == true {
+                                Label("HKCU", systemImage: "checkmark.circle.fill")
+                                    .font(.callout).foregroundStyle(.green).help(l10n.tr("details.reports_footnote"))
+                            } else if catalog.installed.contains(verb.id) {
                                 Label(l10n.tr("runtime_dl.installed"), systemImage: "checkmark.circle.fill")
                                     .font(.callout).foregroundStyle(.green)
                             } else if verb.manualDownload {
@@ -163,7 +194,7 @@ struct WinetricksSheet: View {
                         Text(verbatim: verb.title).fixedSize(horizontal: false, vertical: true)
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .toggleStyle(.checkbox).disabled(verb.manualDownload)
+                .toggleStyle(.checkbox).disabled(!catalog.canCheck(verb))
                 VStack(alignment: .trailing, spacing: 2) {
                     if !verb.publisher.isEmpty { Text(verbatim: verb.publisher) }
                     if !verb.year.isEmpty { Text(verbatim: verb.year).monospacedDigit() }
@@ -172,6 +203,11 @@ struct WinetricksSheet: View {
             }
             .padding(.vertical, 4)
         }
+    }
+
+    private func updateReport(_ catalog: WinetricksCatalog) {
+        if catalog.currentSettings == nil { showingCurrent = false }
+        checked.formIntersection(catalog.verbs.filter(catalog.canCheck).map(\.id))
     }
 
     private var closeButton: some View {
@@ -238,7 +274,9 @@ struct WinetricksSheet: View {
             if closed {
                 model.alert = AppAlert(title: "Winetricks — \(prefix.name)", message: error ?? l10n.tr(catalog.offlineSettings ? "config.settings_applied" : "winetricks.success"))
             } else {
-                self.catalog = await catalog.refreshed(in: prefix)
+                let updated = await catalog.refreshed(in: prefix)
+                if updated.offlineSettings { updateReport(updated) }
+                self.catalog = updated
             }
             installing = false
         }

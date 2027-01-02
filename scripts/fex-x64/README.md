@@ -306,10 +306,17 @@ prefix. A completed upgrade or downgrade runs one INF installation. Repair
 of an interrupted setup forces an update and drains queued file replacements
 before marking the guest ready. No extra server stays resident.
 
-**Winetricks** uses the shared catalog for four offline smoothing modes and,
-with a verified guest WineD3D consumer, CSMT, float constants, three shader
-model limits, renderer and video memory. These are fixed registry operations,
-not permission to run arbitrary verbs. **Import CrossOver Bottle** copies selected portable
+**Winetricks** shows matching HKCU settings from the stopped guest in the
+shared catalog. This is a registry snapshot, not an installation history.
+It offers font smoothing and gamma, plus Windows light/dark preferences when
+native controls and appearance are available. A verified guest WineD3D also
+gets CSMT, float constants, three shader model limits, GLSL, renderer and
+video memory. These options do not change DXMT. Fixed registry edits skip
+already matching values and check the flushed result; a missing hive cannot
+confirm a reset. No arbitrary verbs or downloads. Test with
+`tests/runtime/fex-x64-winetricks.py ROOT --work NEW_DIRECTORY`.
+
+**Import CrossOver Bottle** copies selected portable
 AMD64 program directories, eligible save/settings folders and compatible
 preferences into a new prefix. It does not transfer the donor's Windows
 installation, registry, services or Mac permissions.

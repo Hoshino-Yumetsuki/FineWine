@@ -528,15 +528,18 @@ class Inventory(unittest.TestCase):
             'DarwinFEXBottleImport': ['bottle.is64Bit', 'bottle.err_running', 'metadata.settings.windowsVersion = version',
                                       'try tree.copyTree(leaf, from: source.parent', 'try drive.executable(program.parts)',
                                       'preferences.applyPreferences(to: &metadata.settings, support: support)'],
-            'PrefixService+Winetricks': ['return try fexWinetricksSetup(for: prefix).catalog', 'try await installFEXWinetricks('],
+            'PrefixService+Winetricks': ['let catalog = try fexWinetricksSetup(for: prefix).catalog', 'return await catalog.refreshed(in: prefix)', 'try await installFEXWinetricks('],
             'DarwinFEXWinetricks': ['contains(.winetricksSettings)', 'let verbs = try catalog.selection(names)', 'commands.enumerated()', 'fexWineD3D: features.contains(.mesaGraphics)',
                                     'client.running(prefix: prefix.directory).isEmpty'],
         })
         self.assertEqual(cases(self.code['DarwinFEXWinetricks'], 'DarwinFEXWinetricks'),
-                         {'fontsmooth', 'csmt', 'cfc', 'gsm', 'psm', 'vsm', 'renderer', 'videomemorysize'})
+                         {'fontsmooth', 'fontgamma', 'theme', 'csmt', 'cfc', 'gsm', 'psm', 'vsm', 'renderer',
+                          'videomemorysize', 'shaderBackend'})
         self.witnesses({'WinetricksCatalog': ['DarwinFEXWinetricks.allCases', '!$0.wineD3D || fexWineD3D', 'verb.fexChoice = choice'],
-                        'DarwinFEXWinetricks': ['let setting = verb.fexChoice', 'CheckFloatConstants', 'MaxShaderModel',
-                                               'FontSmoothingType', 'VideoMemorySize', 'dword("csmt", 3)']})
+                        'DarwinFEXWinetricks': ['let choices = verbs.compactMap(\\.fexChoice)', 'CheckFloatConstants', 'MaxShaderModel',
+                                               'FontSmoothingType', 'VideoMemorySize', 'dword("csmt", 3)',
+                                               'FontSmoothingGamma', 'AppsUseLightTheme', 'shader_backend',
+                                               'let missing = choices.filter { !$0.matches(after) }']})
 
     def test_shared_runtime_options_are_not_arbitrary_environment_forwarding(self):
         if not self.integrated:

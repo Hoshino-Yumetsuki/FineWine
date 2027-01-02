@@ -2,34 +2,109 @@
 import Darwin
 import Foundation
 
-/// Families in the pinned Winetricks settings list with a packaged Wine consumer.
-/// Build each ID and its fixed argv together; never parse arguments out of a selection.
+/// Offline Winetricks settings and per-setting resets, not a script interpreter.
+/// Compile the fixed argv and the expected HKCU values from the same edits.
 enum DarwinFEXWinetricks: String, CaseIterable, Sendable {
-    case fontsmooth, csmt, cfc, gsm, psm, vsm, renderer, videomemorysize
+    case fontsmooth, fontgamma, theme, csmt, cfc, gsm, psm, vsm, renderer, videomemorysize
+    case shaderBackend = "shader_backend"
 
     static let executable = #"C:\windows\system32\reg.exe"#
-    static let desktop = #"HKCU\Control Panel\Desktop"#
-    static let direct3D = #"HKCU\Software\Wine\Direct3D"#
+    private static let desktop = #"Control Panel\Desktop"#
+    private static let personalize = #"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"#
+    private static let direct3D = #"Software\Wine\Direct3D"#
+
+    struct Edit: Sendable {
+        enum Value: Sendable { case string(String), dword(UInt32), remove }
+        let key: String
+        let name: String
+        let value: Value
+
+        var arguments: [String] {
+            let target = ["HKCU\\" + key, "/v", name]
+            switch value {
+            case .string(let s): return ["add"] + target + ["/t", "REG_SZ", "/d", s, "/f"]
+            case .dword(let n): return ["add"] + target + ["/t", "REG_DWORD", "/d", String(n), "/f"]
+            case .remove: return ["delete"] + target + ["/f"]
+            }
+        }
+
+        var removesValue: Bool {
+            if case .remove = value { return true }
+            return false
+        }
+
+        func matches(_ user: WineRegistryReader) -> Bool {
+            switch value {
+            case .string(let s): return user.string(key: key, name: name) == s
+            case .dword(let n): return user.dword(key: key, name: name) == n
+            case .remove: return user.value(key: key, name: name) == nil
+            }
+        }
+    }
 
     struct Choice: Sendable {
         let id: String
         let title: String
-        fileprivate let commands: [[String]]
+        let edits: [Edit]
+
+        var requiresHive: Bool { edits.contains(where: \.removesValue) }
+        func matches(_ user: WineRegistryReader) -> Bool { edits.allSatisfy { $0.matches(user) } }
     }
 
-    var wineD3D: Bool { self != .fontsmooth }
+    private var key: String {
+        switch self {
+        case .fontsmooth, .fontgamma: return Self.desktop
+        case .theme: return Self.personalize
+        default: return Self.direct3D
+        }
+    }
+
+    var wineD3D: Bool { key == Self.direct3D }
+
+    /// Capture only a stopped guest's flushed HKCU, never a log or a hive in the listing.
+    /// A new prefix has no snapshot. Bad ownership, a busy guest or a broken hive must not
+    /// be mistaken for an empty registry (in particular for a successful reset).
+    static func read(in prefix: Prefix, caches: DarwinFEXShaderCaches) throws -> WineRegistryReader? {
+        typealias Directory = DarwinFEXLocalDirectory
+        guard FEXProgramDraft.supports(prefix.metadata) else { throw Directory.Failure.unsafe }
+        let capture = try caches.withState(id: prefix.id, directory: prefix.directory, exclusive: true) {
+            fd, url, metadata, verify -> Data? in
+            var locked = stat(), opened = stat()
+            var folder = try Directory(url)
+            guard try PrefixStore.decoder.decode(PrefixMetadata.self, from: metadata) == prefix.metadata,
+                  fstat(fd, &locked) == 0, fstat(folder.fd, &opened) == 0,
+                  locked.st_ino == opened.st_ino, try folder.device() == locked.st_dev else { throw Directory.Failure.unsafe }
+            for part in ["home", "prefix"] {
+                guard try folder.exists(part) else { try verify(); return nil }
+                folder = try folder.directory(part)
+                guard try folder.device() == locked.st_dev else { throw Directory.Failure.unsafe }
+            }
+            guard try folder.exists("user.reg") else { try verify(); return nil }
+            var entry = stat()
+            guard fstatat(folder.fd, "user.reg", &entry, AT_SYMLINK_NOFOLLOW) == 0,
+                  entry.st_mode & S_IFMT == S_IFREG, entry.st_dev == locked.st_dev else { throw Directory.Failure.unsafe }
+            let bytes = try folder.read("user.reg", limit: 16 << 20)
+            try verify()
+            return bytes
+        }
+        guard let data = capture ?? nil else { return nil }
+        guard data.last == 10, !data.contains(0), let text = String(data: data, encoding: .utf8),
+              text.hasPrefix("WINE REGISTRY Version 2\n") || text.hasPrefix("WINE REGISTRY Version 2\r\n") else {
+            throw Directory.Failure.invalidData
+        }
+        let user = WineRegistryReader(text: text)
+        guard user.hasKey(desktop) else { throw Directory.Failure.invalidData }
+        return user
+    }
 
     var choices: [Choice] {
-        let key = wineD3D ? Self.direct3D : Self.desktop
-        func choice(_ option: String, _ title: String, _ commands: [String]...) -> Choice {
-            Choice(id: "\(rawValue)=\(option)", title: title, commands: commands)
+        func choice(_ option: String, _ title: String, _ edits: Edit...) -> Choice {
+            Choice(id: "\(rawValue)=\(option)", title: title, edits: edits)
         }
-        func string(_ name: String, _ value: String) -> [String] {
-            ["add", key, "/v", name, "/t", "REG_SZ", "/d", value, "/f"]
-        }
-        func dword(_ name: String, _ value: Int) -> [String] {
-            ["add", key, "/v", name, "/t", "REG_DWORD", "/d", String(value), "/f"]
-        }
+        func string(_ name: String, _ value: String) -> Edit { Edit(key: key, name: name, value: .string(value)) }
+        func dword(_ name: String, _ value: UInt32) -> Edit { Edit(key: key, name: name, value: .dword(value)) }
+        func remove(_ name: String) -> Edit { Edit(key: key, name: name, value: .remove) }
+        let standard = tr("app.default")
         switch self {
         case .fontsmooth:
             // Set the mode before enabling smoothing. Leave gamma and disabled subpixel preferences alone.
@@ -38,34 +113,54 @@ enum DarwinFEXWinetricks: String, CaseIterable, Sendable {
                     choice("gray", tr("tag_color.gray"), dword("FontSmoothingType", 1), enable),
                     choice("rgb", "ClearType · RGB", dword("FontSmoothingOrientation", 1), clearType, enable),
                     choice("bgr", "ClearType · BGR", dword("FontSmoothingOrientation", 0), clearType, enable)]
+        case .fontgamma:
+            // win32u/font.c clamps nonzero gamma to 1000...2200. SPI uses 0 for the Wine default.
+            let levels: [UInt32] = [1000, 1400, 1800, 2200]
+            return levels.map { choice(String($0), "FontSmoothingGamma · \($0)", dword("FontSmoothingGamma", $0)) }
+                + [choice("default", "FontSmoothingGamma · \(standard)", dword("FontSmoothingGamma", 0))]
+        case .theme:
+            // Only the Windows dark-mode preferences. The recurring Mac appearance policy owns
+            // Control Panel\Colors and ThemeManager; never replace or remove that palette here.
+            let apps = "AppsUseLightTheme", system = "SystemUsesLightTheme"
+            let title = "Windows UXTheme · ShouldAppsUseDarkMode / ShouldSystemUseDarkMode"
+            return [choice("dark", "\(title): \(tr("app.on"))", dword(apps, 0), dword(system, 0)),
+                    choice("light", "\(title): \(tr("app.off"))", dword(apps, 1), dword(system, 1)),
+                    choice("default", "\(title): \(standard)", remove(apps), remove(system))]
         case .csmt:
             // WineD3D cs.c: force combines WINED3D_CSMT_ENABLE (1) and WINED3D_CSMT_SERIALIZE (2).
             return [choice("off", tr("winetricks.csmt", tr("app.off")), dword("csmt", 0)),
                     choice("on", tr("winetricks.csmt", tr("app.on")), dword("csmt", 1)),
-                    choice("force", tr("winetricks.csmt_force"), dword("csmt", 3))]
+                    choice("force", tr("winetricks.csmt_force"), dword("csmt", 3)),
+                    choice("default", tr("winetricks.csmt", standard), remove("csmt"))]
         case .cfc:
             // wined3d_main.c compares the string to "enabled"; glsl_shader.c checks relative indices.
             return [choice("disabled", tr("winetricks.cfc", tr("app.off")), string("CheckFloatConstants", "disabled")),
-                    choice("enabled", tr("winetricks.cfc", tr("app.on")), string("CheckFloatConstants", "enabled"))]
+                    choice("enabled", tr("winetricks.cfc", tr("app.on")), string("CheckFloatConstants", "enabled")),
+                    choice("default", tr("winetricks.cfc", standard), remove("CheckFloatConstants"))]
         case .gsm, .psm, .vsm:
             // These are caps, not requests for shader support. WineD3D clamps each stage independently.
             let stage = self == .gsm ? "GS" : self == .psm ? "PS" : "VS"
-            return (0...3).map { level in
-                choice(String(level), tr("winetricks.shader_model", stage, String(level)), dword("MaxShaderModel" + stage, level))
-            }
+            let name = "MaxShaderModel" + stage
+            return (UInt32(0)...3).map { level in
+                choice(String(level), tr("winetricks.shader_model", stage, String(level)), dword(name, level))
+            } + [choice("default", tr("winetricks.shader_model", stage, standard), remove(name))]
         case .renderer:
             // Wine maps gdi and no3d to the same mode. Mesa proves GL, not a Vulkan device.
             let no3D = tr("winetricks.renderer", "GDI (3D: \(tr("app.off")))")
             return [choice("gdi", no3D, string("renderer", "gdi")),
                     choice("gl", tr("winetricks.renderer", "OpenGL"), string("renderer", "gl")),
-                    choice("no3d", no3D, string("renderer", "no3d"))]
+                    choice("no3d", no3D, string("renderer", "no3d")),
+                    choice("default", tr("winetricks.renderer", standard), remove("renderer"))]
         case .videomemorysize:
             // WineD3D uses atoi() on a positive string in MiB. Zero is not auto-detection.
             let sizes = [512, 1024, 2048].map { mib in
                 choice(String(mib), tr("winetricks.vram", "\(mib) MiB"), string("VideoMemorySize", String(mib)))
             }
-            return sizes + [choice("default", tr("winetricks.vram", tr("app.automatic")),
-                                   ["delete", key, "/v", "VideoMemorySize", "/f"])]
+            return sizes + [choice("default", tr("winetricks.vram", tr("app.automatic")), remove("VideoMemorySize"))]
+        case .shaderBackend:
+            // arb/none are not parsed by this Wine; glsl-vkd3d fails the offscreen pixel probe.
+            return [choice("glsl", "WineD3D · OpenGL GLSL", string("shader_backend", "glsl")),
+                    choice("default", "WineD3D · GLSL: \(standard)", remove("shader_backend"))]
         }
     }
 }
@@ -84,8 +179,10 @@ extension PrefixService {
               let stored = prefixes.load(directory: prefix.directory), stored.metadata == prefix.metadata else {
             throw FineWineError(tr("winetricks.unavailable"))
         }
-        // Only the Mesa receipt also covers the guest wined3d.dll.
-        return (setup.client, WinetricksCatalog(fexWineD3D: features.contains(.mesaGraphics)))
+        // The Winetricks receipt already covers win32u. Mesa covers wined3d.dll;
+        // native controls, not the appearance policy alone, covers uxtheme.dll.
+        let theme = features.contains(.appearance) && hello.fexDisplayFeatures?.contains(.nativeControls) == true
+        return (setup.client, WinetricksCatalog(fexWineD3D: features.contains(.mesaGraphics), fexTheme: theme))
     }
 
     private func fexWinetricksLogDirectory(_ log: URL, in prefix: Prefix, create: Bool) throws -> DarwinFEXLocalDirectory {
@@ -121,16 +218,29 @@ extension PrefixService {
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
-    func installFEXWinetricks(_ names: Set<String>, in prefix: Prefix, log: URL) async throws {
+    func installFEXWinetricks(_ names: Set<String>, in prefix: Prefix, log: URL, caches: DarwinFEXShaderCaches) async throws {
         let (client, catalog) = try fexWinetricksSetup(for: prefix)
         let verbs = try catalog.selection(names)
-        let commands = try verbs.flatMap { verb -> [[String]] in
-            guard let setting = verb.fexChoice else { throw FineWineError(tr("winetricks.invalid")) }
-            return setting.commands
-        }
+        let choices = verbs.compactMap(\.fexChoice)
+        guard choices.count == verbs.count else { throw FineWineError(tr("winetricks.invalid")) }
         wineAheadGate.hold(prefix.id)
         defer { wineAheadGate.release(prefix.id) }
         guard try client.running(prefix: prefix.directory).isEmpty else { throw FineWineError(tr("winetricks.running")) }
+        func readHKCU() throws -> WineRegistryReader? {
+            do { return try DarwinFEXWinetricks.read(in: prefix, caches: caches) }
+            catch DarwinFEXShaderCaches.Failure.busy { throw FineWineError(tr("winetricks.running")) }
+            catch { throw FineWineError(tr("runner.fex.no_registry")) }
+        }
+        let before = try readHKCU()
+        guard before != nil || !choices.contains(where: \.requiresHive) else {
+            throw FineWineError(tr("runner.fex.no_registry"))
+        }
+        // reg delete fails for a missing value. Skip only proven matches, never
+        // reinterpret a failing process or an unreadable hive as a successful reset.
+        let commands = choices.flatMap(\.edits).filter { edit in
+            guard let before else { return true }
+            return !edit.matches(before)
+        }.map(\.arguments)
         let parent = try fexWinetricksLogDirectory(log, in: prefix, create: true)
         let leaf = log.lastPathComponent
         let fd = openat(parent.fd, leaf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW_ANY, 0o600)
@@ -179,6 +289,17 @@ extension PrefixService {
                 try record(problem)
                 throw FineWineError(problem)
             }
+        }
+        // A successful reg.exe exit is not proof the settings persisted. In particular,
+        // check the whole batch after the last launch has reapplied its own policy.
+        do {
+            guard let after = try readHKCU() else { throw FineWineError(tr("runner.fex.no_registry")) }
+            let missing = choices.filter { !$0.matches(after) }.map(\.id)
+            guard missing.isEmpty else { throw FineWineError("HKCU ≠ " + missing.joined(separator: ", ")) }
+            try record("HKCU ✓ " + choices.map(\.id).joined(separator: " "))
+        } catch {
+            try record(error.localizedDescription)
+            throw error
         }
     }
 }

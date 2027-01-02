@@ -39,7 +39,8 @@ extension PrefixService {
 
     public func winetricksCatalog(in prefix: Prefix) async throws -> WinetricksCatalog {
         if prefix.isFEXMetadataPrefix {
-            return try fexWinetricksSetup(for: prefix).catalog
+            let catalog = try fexWinetricksSetup(for: prefix).catalog
+            return await catalog.refreshed(in: prefix)
         }
         _ = try currentWineWinetricksPrefix(prefix)
         let script = try await winetricksScript()
@@ -79,7 +80,9 @@ extension PrefixService {
     }
 
     public func installWinetricks(_ names: Set<String>, in prefix: Prefix, log: URL) async throws {
-        if prefix.isFEXMetadataPrefix { return try await installFEXWinetricks(names, in: prefix, log: log) }
+        if prefix.isFEXMetadataPrefix {
+            return try await installFEXWinetricks(names, in: prefix, log: log, caches: DarwinFEXShaderCaches())
+        }
         _ = try currentWineWinetricksPrefix(prefix)
         let script = try await winetricksScript()
         let current = try currentWineWinetricksPrefix(prefix)

@@ -147,7 +147,7 @@ For a change, inspect the UI, persistence, effective launch policy, final reader
 
 ### Remaining limitations
 
-- **Partial routes:** the common graphics picker lacks DXVK, and advance preparation exits rather than retaining a server. Bottle import copies a portable program, not its entire installation environment. Winetricks covers eight offline settings families, not arbitrary component installations. These routes remain `missing` for full parity. A managed runtime may be installed, rebuilt or removed, but moving it is distinct from moving a prefix.
+- **Partial routes:** the common graphics picker lacks DXVK, and advance preparation exits rather than retaining a server. Bottle import copies a portable program, not its entire installation environment. Winetricks covers eleven offline settings families, not arbitrary component installations. These routes remain `missing` for full parity. A managed runtime may be installed, rebuilt or removed, but moving it is distinct from moving a prefix.
 
 - **Diagnostics and appearance:** `debugLogging` adds a Wine preset, optional DXMT archive logging, bounded layer events and a summary. Hang capture samples the host engine, not Windows stacks. Explicit EXE commands support a separate one-shot log. Static AppKit drawing uses the original Wine control cache. Interactive overlays (`liveMacControls`) require their own verified consumer and enabled appearance. The legacy `aceKernelCallbacks` belongs to the ARM path only, not this backlog.
 - **Clock:** the guest CRT and Wine have a paired time-zone probe (`tests/runtime/fex-x64-clock.py`). A passing probe does not establish how a particular game selects a login scene.

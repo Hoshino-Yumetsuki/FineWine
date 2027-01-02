@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
+import Darwin
 import XCTest
 @testable import FineWineCore
 
@@ -8,18 +9,31 @@ final class DarwinFEXWinetricksTests: XCTestCase {
     private let feature = "fex.winetricks-settings.v1"
     private let mesa = "fex.mesa-graphics.v1"
     private let id = RuntimeStore.fexRunnerID
+    private var fullFeatures: [String] {
+        ["fex.darwin.v1", feature, mesa, "fex.display.v1", "fex.native-controls.v1", "fex.appearance.v1"]
+    }
+
+    private func caches(home: URL? = nil) throws -> DarwinFEXShaderCaches {
+        let path = home ?? box.root
+        return try DarwinFEXShaderCaches(environment: ["HOME": path.path], home: path, isolated: false)
+    }
+
+    private func apply(_ service: PrefixService, _ names: Set<String>, in prefix: Prefix, log: URL, home: URL? = nil) async throws {
+        try await service.installFEXWinetricks(names, in: prefix, log: log, caches: caches(home: home))
+    }
 
     private func fixture(features: [String]? = nil) throws -> (PrefixService, Prefix, FakeRunner) {
         let hello = RunnerHello(protocol: 1, runner: id, features: features ?? ["fex.darwin.v1", feature])
         let fake = FakeRunner(in: box, hello: String(decoding: try JSONEncoder().encode(hello), as: UTF8.self))
         // Reuse FakeRunner's registration and call log, but don't execute its
-        // shell stub. Record the argv and reply without interpreting guest args.
+        // shell stub. Simulate only the reg.exe data model in this test's HOME.
         box.write(#"{"running":[]}"#, to: fake.root.appendingPathComponent("running.json"))
         box.write(#"{"protocol":1,"status":"exited","exitCode":0}"#, to: fake.root.appendingPathComponent("launch.json"))
         box.write(#"""
         #!/usr/bin/python3 -IB
-        import sys
+        import json, os, sys
         from pathlib import Path
+        os.umask(0o077)
         root = Path(__file__).resolve().parents[2]
         args = sys.argv[1:]
         with (root / 'calls.log').open('a') as calls:
@@ -33,6 +47,35 @@ final class DarwinFEXWinetricksTests: XCTestCase {
             reply = root / result.name
             with result.open('xb') as dest:
                 dest.write((reply if reply.exists() else root / 'launch.json').read_bytes())
+            if json.loads(result.read_bytes()).get('exitCode') != 0 or (root / 'no-write').exists():
+                sys.exit(0)
+            prefix = Path(args[2])
+            uid = json.loads((prefix / 'finewine.json').read_bytes())['id'].lower()
+            state = root.parent / 'Library/Application Support/FineWine-FEX-Darwin' / uid
+            hive = state / 'home/prefix/user.reg'
+            hive.parent.mkdir(parents=True, exist_ok=True)
+            (state / 'runner.owner').write_text(str(prefix))
+            sections = {r'Control Panel\\Desktop': {}}
+            if hive.exists():
+                for line in hive.read_text().splitlines():
+                    if line.startswith('['):
+                        values = sections.setdefault(line[1:-1], {})
+                    elif line.startswith('"'):
+                        field, data = line.split('=', 1)
+                        values[field] = data
+            cmd = [args[i+1] for i, arg in enumerate(args) if arg == '--arg']
+            values = sections.setdefault(cmd[1][5:].replace('\\', '\\\\'), {})
+            field = json.dumps(cmd[3])
+            if cmd[0] == 'delete':
+                del values[field]
+            else:
+                values[field] = json.dumps(cmd[7]) if cmd[5] == 'REG_SZ' else 'dword:%08x' % int(cmd[7])
+            with hive.open('w') as out:
+                print('WINE REGISTRY Version 2', file=out)
+                for section, values in sections.items():
+                    print('[' + section + ']', file=out)
+                    for field, data in values.items():
+                        print(field + '=' + data, file=out)
         else:
             sys.exit(127)
         """#, to: fake.executable)
@@ -52,7 +95,9 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         box.write("fontsmooth=gray", to: prefix.directory.appendingPathComponent("winetricks.log"))
         let catalog = try await service.winetricksCatalog(in: prefix)
         XCTAssertTrue(catalog.offlineSettings)
-        XCTAssertEqual(catalog.verbs.map(\.id), ["fontsmooth=disable", "fontsmooth=gray", "fontsmooth=rgb", "fontsmooth=bgr"])
+        XCTAssertEqual(catalog.verbs.map(\.id), ["fontsmooth=disable", "fontsmooth=gray", "fontsmooth=rgb", "fontsmooth=bgr",
+                                                "fontgamma=1000", "fontgamma=1400", "fontgamma=1800", "fontgamma=2200", "fontgamma=default"])
+        XCTAssertNil(catalog.currentSettings)
         XCTAssertTrue(catalog.verbs.allSatisfy { $0.category == .settings && !$0.manualDownload && !$0.title.isEmpty })
         XCTAssertEqual(catalog.rows(in: .settings, search: "RGB", sort: .name, ascending: true).map(\.id), ["fontsmooth=rgb"])
         XCTAssertTrue(catalog.rows(in: .dlls, search: "", sort: .name, ascending: false).isEmpty)
@@ -68,7 +113,7 @@ final class DarwinFEXWinetricksTests: XCTestCase {
     func testWineD3DAndFontChoicesShareTheCatalogButNotASetting() throws {
         let catalog = WinetricksCatalog(fexWineD3D: true)
         let choices = catalog.rows(in: .settings, search: "csmt", sort: .name, ascending: true)
-        XCTAssertEqual(choices.map(\.id), ["csmt=force", "csmt=off", "csmt=on"])
+        XCTAssertEqual(choices.map(\.id), ["csmt=default", "csmt=force", "csmt=off", "csmt=on"])
         XCTAssertTrue(catalog.verbs.allSatisfy { $0.category == .settings && !$0.manualDownload && !$0.title.isEmpty })
         let off = try XCTUnwrap(choices.first { $0.id == "csmt=off" })
         let on = try XCTUnwrap(choices.last)
@@ -109,7 +154,7 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         box.write(#"{"protocol":1,"runner":"fex-darwin-x64","features":["fex.darwin.v1","fex.winetricks-settings.v1","fex.mesa-graphics.v10"]}"#,
                   to: fake.root.appendingPathComponent("hello.json"))
         let log = service.logFile(for: prefix, name: "Stale")
-        await refuse { try await service.installWinetricks(names, in: prefix, log: log) }
+        await refuse { try await apply(service, names, in: prefix, log: log) }
         XCTAssertFalse(FileManager.default.fileExists(atPath: log.path))
         XCTAssertTrue(fake.calls("launch").isEmpty && wine.started.isEmpty && wine.ran.isEmpty)
         let current = try await service.winetricksCatalog(in: prefix)
@@ -120,12 +165,162 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         XCTAssertNoThrow(try current.selection(["fontsmooth=gray"]))
     }
 
+    func testThemeRequiresTheUXThemeConsumerAndDoesNotOverwriteTheManagedPalette() async throws {
+        let (service, prefix, fake) = try fixture(features: fullFeatures)
+        let catalog = try await service.winetricksCatalog(in: prefix)
+        let choices: Set<String> = ["fontgamma=1800", "theme=dark"]
+        XCTAssertEqual(try catalog.selection(choices).map(\.id), ["fontgamma=1800", "theme=dark"])
+        XCTAssertThrowsError(try catalog.selection(choices.union(["theme=light"])))
+        let reset = try XCTUnwrap(catalog.verbs.first { $0.id == "theme=default" })
+        XCTAssertFalse(catalog.canCheck(reset))
+        await refuse {
+            try await apply(service, [reset.id, "fontgamma=1800"], in: prefix, log: service.logFile(for: prefix, name: "Empty"))
+        }
+        XCTAssertTrue(fake.calls("launch").isEmpty)
+        try await apply(service, choices, in: prefix, log: service.logFile(for: prefix, name: "Dark"))
+        let key = #"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"#
+        let expected = [(#"HKCU\Control Panel\Desktop"#, "FontSmoothingGamma", "1800"),
+                        (key, "AppsUseLightTheme", "0"), (key, "SystemUsesLightTheme", "0")]
+        XCTAssertEqual(fake.calls("launch").count, expected.count)
+        for (call, edit) in zip(fake.calls("launch"), expected) {
+            let result = URL(fileURLWithPath: try XCTUnwrap(call.last))
+            XCTAssertEqual(call, RunnerClient.launchArguments(prefix: prefix.directory, target: "x64",
+                program: .path(DarwinFEXWinetricks.executable), arguments: ["add", edit.0,
+                    "/v", edit.1, "/t", "REG_DWORD", "/d", edit.2, "/f"], result: result))
+        }
+        let report = catalog.reporting(try DarwinFEXWinetricks.read(in: prefix, caches: caches()))
+        XCTAssertTrue(report.canCheck(reset))
+        XCTAssertTrue(try XCTUnwrap(report.currentSettings).isSuperset(of: choices))
+        for missing in ["fex.native-controls.v1", "fex.display.v1", "fex.appearance.v1"] {
+            let hello = RunnerHello(protocol: 1, runner: id, features: fullFeatures.filter { $0 != missing } + [missing + "0"])
+            box.write(try JSONEncoder().encode(hello), to: fake.root.appendingPathComponent("hello.json"))
+            await refuse {
+                try await apply(service, ["theme=light", "fontgamma=1000"], in: prefix, log: service.logFile(for: prefix, name: "Stale"))
+            }
+        }
+        XCTAssertEqual(fake.calls("launch").count, expected.count)
+    }
+
+    func testReadbackChecksTypesCompleteGroupsAndOnlyGlobalHKCU() throws {
+        let user = WineRegistryReader(text: #"""
+        WINE REGISTRY Version 2
+        [Control Panel\\Desktop]
+        "FontSmoothing"="2"
+        "FontSmoothingType"=dword:00000002
+        "FontSmoothingOrientation"=dword:00000000
+        "FontSmoothingGamma"=dword:00000708
+        [Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize]
+        "AppsUseLightTheme"=dword:00000000
+        "SystemUsesLightTheme"=dword:00000001
+        [SOFTWARE\\Wine\\Direct3D]
+        "CSMT"=dword:00000003
+        "MaxShaderModelGS"="2"
+        "MaxShaderModelPS"=dword:00000005
+        "renderer"="no3d"
+        "shader_backend"="arb"
+        [Software\\Wine\\AppDefaults\\Other.exe\\Direct3D]
+        "MaxShaderModelVS"=dword:00000001
+        "renderer"="gl"
+        "VideoMemorySize"="512"
+        """#)
+        let catalog = WinetricksCatalog(fexWineD3D: true, fexTheme: true).reporting(user)
+        XCTAssertEqual(catalog.currentSettings, ["fontsmooth=bgr", "fontgamma=1800", "csmt=force", "cfc=default",
+                                                 "vsm=default", "renderer=no3d", "videomemorysize=default"])
+        XCTAssertTrue(catalog.installed.isEmpty)
+        XCTAssertNil(catalog.reporting(nil).currentSettings)
+        let partial = WineRegistryReader(text: #"""
+        [Control Panel\\Desktop]
+        "FontSmoothing"="2"
+        "FontSmoothingType"=dword:00000002
+        [Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize]
+        "AppsUseLightTheme"=dword:00000001
+        """#)
+        XCTAssertEqual(WinetricksCatalog(fexWineD3D: false, fexTheme: true).reporting(partial).currentSettings, [])
+    }
+
+    func testRepeatedApplyAndSelectiveResetSkipOnlyProvenMatches() async throws {
+        let (service, prefix, fake) = try fixture(features: fullFeatures)
+        let user = try caches()
+        let catalog = try await service.winetricksCatalog(in: prefix)
+        let choices: Set<String> = ["theme=light", "fontgamma=2200", "csmt=on", "psm=2"]
+        try await apply(service, choices, in: prefix, log: service.logFile(for: prefix, name: "First"))
+        let first = fake.calls("launch").count
+        XCTAssertEqual(first, 5)
+        try await apply(service, choices, in: prefix, log: service.logFile(for: prefix, name: "Repeat"))
+        XCTAssertEqual(fake.calls("launch").count, first)
+        let reset: Set<String> = ["theme=default", "csmt=default", "vsm=default", "videomemorysize=default"]
+        for index in 1...2 {
+            try await apply(service, reset, in: prefix, log: service.logFile(for: prefix, name: "Reset \(index)"))
+            XCTAssertEqual(fake.calls("launch").count, first + 3)
+            let report = catalog.reporting(try DarwinFEXWinetricks.read(in: prefix, caches: user))
+            XCTAssertTrue(try XCTUnwrap(report.currentSettings).isSuperset(of: reset.union(["fontgamma=2200", "psm=2"])))
+        }
+        let deleted = fake.calls("launch").dropFirst(first)
+        XCTAssertTrue(deleted.allSatisfy { $0.contains("delete") && $0.contains("/v") })
+        XCTAssertEqual(deleted.compactMap { args in args.first { ["AppsUseLightTheme", "SystemUsesLightTheme", "csmt"].contains($0) } },
+                       ["AppsUseLightTheme", "SystemUsesLightTheme", "csmt"])
+    }
+
+    func testExitZeroWithoutPersistingIsNotSuccessAndDoesNotLogTheHive() async throws {
+        let (service, prefix, fake) = try fixture(features: fullFeatures)
+        try await apply(service, ["theme=dark"], in: prefix, log: service.logFile(for: prefix, name: "Initial"))
+        box.write("", to: fake.root.appendingPathComponent("no-write"))
+        let log = service.logFile(for: prefix, name: "Unchanged")
+        await refuse { try await apply(service, ["theme=light"], in: prefix, log: log) }
+        let output = try String(contentsOf: log, encoding: .utf8)
+        XCTAssertTrue(output.contains("HKCU ≠ theme=light"))
+        XCTAssertFalse(output.contains("WINE REGISTRY"))
+        XCTAssertFalse(service.wineAheadGate.isHeld(prefix.id))
+        XCTAssertTrue(RunnerProcesses.shared.pids(prefix: prefix.directory).isEmpty)
+    }
+
+    func testBusyUnownedRedirectedOrCorruptHiveNeverProvidesDefaultsOrAllowsAnEdit() async throws {
+        let (service, prefix, fake) = try fixture(features: fullFeatures)
+        let store = try caches()
+        let state = store.root.appendingPathComponent(prefix.id.uuidString.lowercased())
+        let hive = state.appendingPathComponent("home/prefix/user.reg")
+        box.write("WINE REGISTRY Version 2\n[Control Panel\\\\Desktop]\n", to: prefix.directory.appendingPathComponent("user.reg"))
+        XCTAssertNil(try DarwinFEXWinetricks.read(in: prefix, caches: store))
+        try await apply(service, ["fontsmooth=disable"], in: prefix, log: service.logFile(for: prefix, name: "Create"))
+        let saved = try Data(contentsOf: hive)
+        func reject() async {
+            XCTAssertThrowsError(try DarwinFEXWinetricks.read(in: prefix, caches: store))
+            await refuse { try await apply(service, ["fontgamma=1000", "csmt=default"], in: prefix,
+                                            log: service.logFile(for: prefix, name: "Reject")) }
+            XCTAssertEqual(fake.calls("launch").count, 1)
+        }
+        let claim = try DarwinFEXLocalDirectory(state)
+        XCTAssertEqual(flock(claim.fd, LOCK_EX | LOCK_NB), 0)
+        await reject()
+        XCTAssertEqual(flock(claim.fd, LOCK_UN), 0)
+        let fm = FileManager.default
+        let outside = box.root.appendingPathComponent("outside.reg")
+        try fm.moveItem(at: hive, to: outside)
+        try fm.createSymbolicLink(at: hive, withDestinationURL: outside)
+        await reject()
+        try fm.removeItem(at: hive)
+        try fm.linkItem(at: outside, to: hive)
+        await reject()
+        try fm.removeItem(at: hive)
+        XCTAssertEqual(mkfifo(hive.path, 0o600), 0)
+        await reject()
+        try fm.removeItem(at: hive)
+        for bad in ["", "bad\n", "WINE REGISTRY Version 2\n", "WINE REGISTRY Version 2\n[Control Panel\\\\Desktop]\n\0\n"] {
+            box.write(bad, to: hive)
+            await reject()
+        }
+        box.write(saved, to: hive)
+        box.write("wrong", to: state.appendingPathComponent("runner.owner"))
+        await reject()
+        XCTAssertEqual(try Data(contentsOf: outside), saved)
+    }
+
     func testOnlyFixedGuestRegistryArgumentsNoShellOrFolderGrants() async throws {
         let (service, prefix, fake) = try fixture(features: ["fex.darwin.v1", feature, mesa])
         let log = service.logFile(for: prefix, name: "Winetricks")
         let metadata = prefix.directory.appendingPathComponent(PrefixStore.metadataName)
         let old = try Data(contentsOf: metadata)
-        try await service.installWinetricks(["csmt=on", "fontsmooth=bgr"], in: prefix, log: log)
+        try await apply(service, ["csmt=on", "fontsmooth=bgr"], in: prefix, log: log)
         let calls = fake.calls("launch")
         let desktop = #"HKCU\Control Panel\Desktop"#
         let edits = [(desktop, "FontSmoothingOrientation", "REG_DWORD", "0"), (desktop, "FontSmoothingType", "REG_DWORD", "2"),
@@ -157,7 +352,7 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         let (service, prefix, fake) = try fixture(features: ["fex.darwin.v1", feature, mesa])
         for (name, value) in [("csmt=on", "1"), ("csmt=off", "0"), ("csmt=force", "3")] {
             let log = service.logFile(for: prefix, name: name)
-            try await service.installWinetricks([name], in: prefix, log: log)
+            try await apply(service, [name], in: prefix, log: log)
             let call = try XCTUnwrap(fake.calls("launch").last)
             let result = URL(fileURLWithPath: try XCTUnwrap(call.last))
             XCTAssertEqual(call, RunnerClient.launchArguments(prefix: prefix.directory, target: "x64",
@@ -172,25 +367,26 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         let (service, prefix, fake) = try fixture(features: ["fex.darwin.v1", feature, mesa])
         let catalog = try await service.winetricksCatalog(in: prefix)
         let key = #"HKCU\Software\Wine\Direct3D"#
-        let levels = ["0", "1", "2", "3"]
-        let families = [("cfc", "CheckFloatConstants", "REG_SZ", ["disabled", "enabled"]),
+        let levels = ["0", "1", "2", "3", "default"]
+        let families = [("cfc", "CheckFloatConstants", "REG_SZ", ["disabled", "enabled", "default"]),
                         ("gsm", "MaxShaderModelGS", "REG_DWORD", levels),
-                        ("psm", "MaxShaderModelPS", "REG_DWORD", ["3", "2", "1", "0"]),
-                        ("vsm", "MaxShaderModelVS", "REG_DWORD", ["1", "2", "3", "0"]),
-                        ("renderer", "renderer", "REG_SZ", ["gl", "no3d", "gdi"]),
-                        ("videomemorysize", "VideoMemorySize", "REG_SZ", ["1024", "2048", "512", "default"])]
+                        ("psm", "MaxShaderModelPS", "REG_DWORD", ["3", "2", "1", "0", "default"]),
+                        ("vsm", "MaxShaderModelVS", "REG_DWORD", ["1", "2", "3", "0", "default"]),
+                        ("renderer", "renderer", "REG_SZ", ["gl", "no3d", "gdi", "default"]),
+                        ("videomemorysize", "VideoMemorySize", "REG_SZ", ["1024", "2048", "512", "default"]),
+                        ("shader_backend", "shader_backend", "REG_SZ", ["glsl", "default"])]
         var tested = Set<String>()
         for round in levels.indices {
             var names = Set<String>(), expected: [[String]] = []
             for (family, value, type, options) in families where round < options.count {
                 let option = options[round]
                 names.insert("\(family)=\(option)")
-                expected.append(option == "default" ? ["delete", key, "/v", "VideoMemorySize", "/f"] :
+                expected.append(option == "default" ? ["delete", key, "/v", value, "/f"] :
                                     ["add", key, "/v", value, "/t", type, "/d", option, "/f"])
             }
             let log = service.logFile(for: prefix, name: "WineD3D \(round)")
             let before = fake.calls("launch").count
-            try await service.installWinetricks(names, in: prefix, log: log)
+            try await apply(service, names, in: prefix, log: log)
             let calls = fake.calls("launch").dropFirst(before)
             XCTAssertEqual(calls.count, expected.count)
             for (call, command) in zip(calls, expected) {
@@ -217,8 +413,11 @@ final class DarwinFEXWinetricksTests: XCTestCase {
                                        ["fontsmooth=bgr", "csmt=off", "d3dx9"], ["csmt=on", "sandbox"],
                                        ["cfc=enabled", "psm=4"], ["gsm=-1"], ["vsm=03"], ["cfc=on"], ["renderer=vulkan"],
                                        ["videomemorysize=0"], ["videomemorysize=1024 /f"], ["videomemorysize=default\n"],
+                                       ["shader_backend=arb"], ["shader_backend=glsl-vkd3d"], ["shader_backend=none"],
+                                       ["fontgamma=0"], ["fontgamma=1800 /f"], ["fontgamma=1000", "fontgamma=default"],
+                                       ["csmt=default", "csmt=force"], ["theme=dark"], ["theme=default"],
                                        ["cfc=enabled", "renderer=gl", "renderer=no3d"], ["csmt=on", "csmt=force"]]
-        for names in invalid { await refuse { try await service.installWinetricks(names, in: prefix, log: log) } }
+        for names in invalid { await refuse { try await apply(service, names, in: prefix, log: log) } }
         XCTAssertTrue(fake.calls("launch").isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: log.path))
     }
@@ -228,7 +427,7 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         _ = try await service.winetricksCatalog(in: prefix)
         box.write(#"{"protocol":1,"runner":"fex-darwin-x64","features":["fex.darwin.v1","fex.registry.v1","fex.winetricks-settings.v10"]}"#,
                   to: fake.root.appendingPathComponent("hello.json"))
-        await refuse { try await service.installWinetricks(["fontsmooth=gray"], in: prefix, log: service.logFile(for: prefix, name: "Offline")) }
+        await refuse { try await apply(service, ["fontsmooth=gray"], in: prefix, log: service.logFile(for: prefix, name: "Offline")) }
         await refuse { _ = try await service.winetricksCatalog(in: prefix) }
         XCTAssertTrue(fake.calls("launch").isEmpty && wine.started.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: box.paths.root.appendingPathComponent("Winetricks").path))
@@ -263,7 +462,7 @@ final class DarwinFEXWinetricksTests: XCTestCase {
             XCTAssertNil(service.winetricksLogReader(log, in: prefix), log.absoluteString)
             let launches = fake.calls("launch").count
             do {
-                try await service.installWinetricks(["fontsmooth=disable"], in: prefix, log: log)
+                try await apply(service, ["fontsmooth=disable"], in: prefix, log: log)
                 XCTFail("Expected refusal for \(log.absoluteString)")
             } catch { }
             XCTAssertEqual(fake.calls("launch").count, launches, log.absoluteString)
@@ -278,7 +477,7 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         let parent = service.logFile(for: prefix, name: "Ignored").deletingLastPathComponent()
         let literal = try XCTUnwrap(URL(string: parent.absoluteString + "truncated%2500tail.log"))
         let invalid = try XCTUnwrap(URL(string: parent.absoluteString + "truncated%00tail.log"))
-        try await service.installWinetricks(["fontsmooth=disable"], in: prefix, log: literal)
+        try await apply(service, ["fontsmooth=disable"], in: prefix, log: literal)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: parent.path), ["truncated%00tail.log"])
         let reader = try XCTUnwrap(service.winetricksLogReader(literal, in: prefix))
         try reader.close()
@@ -294,16 +493,16 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(at: log, withDestinationURL: outside)
         XCTAssertNil(service.winetricksLogReader(log, in: prefix))
-        await refuse { try await service.installWinetricks(["fontsmooth=gray"], in: prefix, log: log) }
+        await refuse { try await apply(service, ["fontsmooth=gray"], in: prefix, log: log) }
         XCTAssertEqual(try String(contentsOf: outside, encoding: .utf8), "keep")
         try FileManager.default.removeItem(at: log)
         var stale = prefix
         stale.metadata.name = "Different"
-        await refuse { try await service.installWinetricks(["fontsmooth=gray"], in: stale, log: log) }
+        await refuse { try await apply(service, ["fontsmooth=gray"], in: stale, log: log) }
         stale.metadata.runnerTarget = "arm64"
         await refuse { _ = try await service.winetricksCatalog(in: stale) }
         box.write(#"{"running":[{"launch":"one","name":"active"}]}"#, to: fake.root.appendingPathComponent("running.json"))
-        await refuse { try await service.installWinetricks(["fontsmooth=gray"], in: prefix, log: log) }
+        await refuse { try await apply(service, ["fontsmooth=gray"], in: prefix, log: log) }
         XCTAssertTrue(fake.calls("launch").isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: log.path))
     }
@@ -314,7 +513,7 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         let parent = log.deletingLastPathComponent()
         let fm = FileManager.default
         XCTAssertNil(service.winetricksLogReader(log, in: prefix))
-        try await service.installWinetricks(["fontsmooth=disable"], in: prefix, log: log)
+        try await apply(service, ["fontsmooth=disable"], in: prefix, log: log)
         let saved = box.root.appendingPathComponent("saved.log")
         try fm.linkItem(at: log, to: saved)
         XCTAssertNil(service.winetricksLogReader(log, in: prefix))
@@ -324,7 +523,7 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         try fm.createSymbolicLink(at: parent, withDestinationURL: moved)
         XCTAssertNil(service.winetricksLogReader(log, in: prefix))
         let next = service.logFile(for: prefix, name: "Redirected")
-        await refuse { try await service.installWinetricks(["fontsmooth=gray"], in: prefix, log: next) }
+        await refuse { try await apply(service, ["fontsmooth=gray"], in: prefix, log: next) }
         XCTAssertEqual(fake.calls("launch").count, 1)
         XCTAssertFalse(fm.fileExists(atPath: moved.appendingPathComponent(next.lastPathComponent).path))
     }
@@ -333,7 +532,7 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         let (service, prefix, fake) = try fixture(features: ["fex.darwin.v1", feature, mesa])
         box.write(#"{"protocol":1,"status":"exited","exitCode":null}"#, to: fake.root.appendingPathComponent("launch.json"))
         let log = service.logFile(for: prefix, name: "Unknown")
-        await refuse { try await service.installWinetricks(["fontsmooth=disable", "csmt=off"], in: prefix, log: log) }
+        await refuse { try await apply(service, ["fontsmooth=disable", "csmt=off"], in: prefix, log: log) }
         XCTAssertEqual(fake.calls("launch").count, 1)
         XCTAssertFalse(service.wineAheadGate.isHeld(prefix.id))
         XCTAssertTrue(RunnerProcesses.shared.pids(prefix: prefix.directory).isEmpty)
@@ -343,7 +542,7 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         let (service, prefix, fake) = try fixture(features: ["fex.darwin.v1", feature, mesa])
         box.write(#"{"protocol":1,"status":"exited","exitCode":256}"#, to: fake.root.appendingPathComponent("1.result.json"))
         let log = service.logFile(for: prefix, name: "Mid-batch failure")
-        await refuse { try await service.installWinetricks(["fontsmooth=disable", "cfc=enabled", "psm=2"], in: prefix, log: log) }
+        await refuse { try await apply(service, ["fontsmooth=disable", "cfc=enabled", "psm=2"], in: prefix, log: log) }
         let calls = fake.calls("launch")
         XCTAssertEqual(calls.count, 2)
         XCTAssertTrue(calls.first?.contains("FontSmoothing") == true)
@@ -351,7 +550,7 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         XCTAssertFalse(try String(contentsOf: log, encoding: .utf8).contains("MaxShaderModelPS"))
         XCTAssertFalse(service.wineAheadGate.isHeld(prefix.id))
         XCTAssertTrue(RunnerProcesses.shared.pids(prefix: prefix.directory).isEmpty)
-        try await service.installWinetricks(["psm=2"], in: prefix, log: service.logFile(for: prefix, name: "Retry"))
+        try await apply(service, ["psm=2"], in: prefix, log: service.logFile(for: prefix, name: "Retry"))
         XCTAssertTrue(fake.calls("launch").last?.contains("MaxShaderModelPS") == true)
     }
 
@@ -442,7 +641,7 @@ extension DarwinFEXWinetricksTests {
             let log = service.logFile(for: prefix, name: "Winetricks \(mode)")
             var names: Set<String> = ["fontsmooth=" + mode]
             if let csmt { names.insert("csmt=" + csmt) }
-            try await service.installWinetricks(names, in: prefix, log: log)
+            try await apply(service, names, in: prefix, log: log, home: proxy)
             let rows = try query(#"HKCU\Control Panel\Desktop"#)
             XCTAssertTrue(rows.contains(["FontSmoothing", "REG_SZ", enabled]), mode)
             XCTAssertTrue(rows.contains(["FontSmoothingType", "REG_DWORD", type]), mode)
@@ -453,7 +652,7 @@ extension DarwinFEXWinetricksTests {
             }
         }
         let key = #"HKCU\Software\Wine\Direct3D"#
-        try await service.installWinetricks(graphics, in: prefix, log: service.logFile(for: prefix, name: "WineD3D"))
+        try await apply(service, graphics, in: prefix, log: service.logFile(for: prefix, name: "WineD3D"), home: proxy)
         let values = try query(key)
         for row in [["csmt", "REG_DWORD", "0x3"], ["CheckFloatConstants", "REG_SZ", "enabled"],
                     ["MaxShaderModelGS", "REG_DWORD", "0x0"], ["MaxShaderModelPS", "REG_DWORD", "0x2"],
@@ -461,8 +660,8 @@ extension DarwinFEXWinetricksTests {
                     ["VideoMemorySize", "REG_SZ", "1024"]] {
             XCTAssertTrue(values.contains(row), row.joined(separator: " "))
         }
-        try await service.installWinetricks(["cfc=disabled", "videomemorysize=default"], in: prefix,
-                                            log: service.logFile(for: prefix, name: "VRAM reset"))
+        try await apply(service, ["cfc=disabled", "videomemorysize=default"], in: prefix,
+                                            log: service.logFile(for: prefix, name: "VRAM reset"), home: proxy)
         let reset = try query(key)
         XCTAssertFalse(reset.contains { $0.first == "VideoMemorySize" })
         XCTAssertTrue(reset.contains(["CheckFloatConstants", "REG_SZ", "disabled"]))
