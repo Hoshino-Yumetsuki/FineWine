@@ -10,7 +10,20 @@
 #include "winuser.h"
 #include "wsd_protocol.h"
 #include "finewine-surface.h"
+
+/* Measure actual writer traffic without a timing threshold. */
+static size_t copied;
+
+static void *count_copy(void *dst, const void *src, size_t size)
+{
+    copied += size;
+    return memcpy(dst, src, size);
+}
+
+#undef memcpy
+#define memcpy count_copy
 #include "pixels.inc"
+#undef memcpy
 
 enum { width = 128, height = 49, stride = 128 };
 static UINT32 dib[2][height][width], pixels[NB_BUFFERS][height][stride];
@@ -94,6 +107,19 @@ int main(void)
     paint(0, 1, crop, left, 0, FALSE);
     paint(0, 1, crop, outside, 0, FALSE);
     paint(0, 0, crop, outside, 0, FALSE);
+
+    /* Slot 1 missed a column. Returning it with a new row must update
+     * both strips without recopying the whole crop around their crossing. */
+    paint(0, 0, crop, (RECT){43, 0, 44, height}, 0, FALSE);
+    copied = 0;
+    paint(0, 1, crop, (RECT){0, 31, width, 32}, 0, FALSE);
+    if (copied > 2 * sizeof(UINT32) * (crop.right - crop.left + crop.bottom - crop.top))
+    {
+        fprintf(stderr, "frame %u: copied %zu bytes for two crossing strips\n", frame, copied);
+        return 1;
+    }
+    paint(0, 0, crop, outside, 0, FALSE);
+
     paint(0, 1, moved, center, 0, FALSE);
     paint(0, 0, moved, right, 0, FALSE);
     paint(0, 1, crop, overlap, 0, FALSE);
