@@ -1,0 +1,126 @@
+mm: preserve continuous reads through a partial file page
+
+A mapping can end in the zero-filled tail of the last host page.
+Use the same extent as a direct private mapping when the old views
+cover the same file bytes and agree on the file size. A whole page
+past EOF still takes the ordinary unmap path.
+
+Test: lkd/tests/test_mm_file.c
+
+Generated-by: LLM
+
+diff --git a/lkd/src/mm/mm.c b/lkd/src/mm/mm.c
+--- a/lkd/src/mm/mm.c
++++ b/lkd/src/mm/mm.c
+@@ -571,14 +571,21 @@
+ static int same_read_view(lkd_mm *mm, const mm_vma *nv)
+ {
+     const uint32_t shared = VF_SHARED | VF_HOSTSHARED, mask = shared | VF_LOCKED | VF_LOCKONFAULT;
++    const uint64_t size = nv->bk->file_size;
+     if (((nv->start | nv->end) & (mm_hps - 1)) || nv->prot != LX_PROT_READ || (nv->vflags & mask) ||
+-        nv->bk->file->kind != LKD_FD_FILE || nv->bk->hbias || nv->pgoff > nv->bk->file_size ||
+-        nv->end - nv->start > nv->bk->file_size - nv->pgoff) return 0;
++        nv->bk->file->kind != LKD_FD_FILE || nv->bk->hbias || nv->pgoff >= size) return 0;
++    /* A direct map can include the zero tail of the last host page, not a page starting at EOF. */
++    uint64_t len = nv->end - nv->start, avail = size - nv->pgoff;
++    if (len > HP_UP(avail)) return 0;
++    uint64_t base = vt_view_base(nv);
+     for (uint64_t a = nv->start; a < nv->end;) {
+         mm_vma *v = vt_find(&mm->vt, a);
+         if (!v || v->prot != LX_PROT_READ || (v->vflags & mask) != shared ||
+             !mm_same_object(v->bk, nv->bk) || v->bk->file->kind != LKD_FD_FILE || v->bk->hbias ||
+-            v->pgoff != nv->pgoff + (a - nv->start) || v->pgoff + (v->end - a) > v->bk->file_size) return 0;
++            vt_view_base(v) != base) return 0;
++        if (len > avail) {
++            if (v->bk->file_size != size || (v->end & (mm_hps - 1))) return 0;
++        } else if (v->pgoff + (v->end - a) > v->bk->file_size) return 0;
+         a = v->end;
+     }
+     return 1;
+
+diff --git a/lkd/tests/test_mm_file.c b/lkd/tests/test_mm_file.c
+--- a/lkd/tests/test_mm_file.c
++++ b/lkd/tests/test_mm_file.c
+@@ -228,7 +228,7 @@
+ struct replacement_read {
+     uint64_t addr;
+     int result;
+-    uint8_t bytes[2];
++    uint8_t bytes[0x8000]; /* Two host pages, including the partial page's zero tail. */
+ };
+
+ static void read_on_release(lkd_fdobj *o)
+@@ -237,7 +237,7 @@
+     r->result = lkd_user_read(r->addr, r->bytes, sizeof r->bytes);
+ }
+
+-LT_TEST(private_fixed_continuous_read)
++static void check_replacement_read(uint64_t off, uint64_t len, off_t old_size, off_t new_size, int expected)
+ {
+     up();
+     struct replacement_read r = { .result = -1 };
+@@ -246,21 +246,46 @@
+     lkd_fdobj *first = open_obj(O_RDONLY, LX_O_RDONLY), *second = open_obj(O_RDONLY, LX_O_RDONLY);
+     first->ops = &ops;
+     first->priv = &r;
+-    int64_t a = lkd_mm_map(T->mm, 0, 0x8000, LX_PROT_READ, LX_MAP_SHARED, first, 0, NULL);
++    if (old_size != FSIZE) LT_EQ(ftruncate(hostfd, old_size), 0);
++    int64_t a = lkd_mm_map(T->mm, 0, len, LX_PROT_READ, LX_MAP_SHARED, first, off, NULL);
+     LT_CHECK(a > 0);
+-    LT_EQ(lkd_mm_map(T->mm, a + 0x4000, 0x4000, LX_PROT_READ, LX_MAP_SHARED | LX_MAP_FIXED,
+-                     second, 0x4000, NULL), a + 0x4000);
+-    r.addr = a + 0x3fff;
++    LT_EQ(lkd_mm_map(T->mm, a + 0x4000, len - 0x4000, LX_PROT_READ, LX_MAP_SHARED | LX_MAP_FIXED,
++                     second, off + 0x4000, NULL), a + 0x4000);
++    LT_CHECK(content_ok(a, off, sizeof r.bytes));
++    r.addr = a;
+     lkd_fdobj_put(first);
+-    LT_EQ(lkd_mm_map(T->mm, a, 0x8000, LX_PROT_READ, LX_MAP_PRIVATE | LX_MAP_FIXED, second, 0, NULL), a);
+-    LT_EQ(r.result, 0);
+-    LT_EQ(r.bytes[0], pat(0x3fff));
+-    LT_EQ(r.bytes[1], pat(0x4000));
+-    LT_CHECK(content_ok(a, 0, 0x8000));
++    if (new_size != old_size) LT_EQ(ftruncate(hostfd, new_size), 0);
++    LT_EQ(lkd_mm_map(T->mm, a, len, LX_PROT_READ, LX_MAP_PRIVATE | LX_MAP_FIXED, second, off, NULL), a);
++    LT_MSG(r.result == expected, "release read at %#llx, size %lld -> %lld: got %d, want %d",
++           (unsigned long long)off, (long long)old_size, (long long)new_size, r.result, expected);
++    LT_CHECK(content_ok(a, off, sizeof r.bytes));
++    if (!r.result) LT_MEMEQ(r.bytes, H(a), sizeof r.bytes);
+     lkd_fdobj_put(second);
+     down();
++    if (new_size != FSIZE) LT_EQ(ftruncate(hostfd, FSIZE), 0);
+ }
+
++LT_TEST(private_fixed_continuous_read)
++{
++    check_replacement_read(0, 0x8000, FSIZE, FSIZE, 0);
++    check_replacement_read(0xc000, 0x8000, FSIZE, FSIZE, 0);
++}
++
++LT_TEST(private_fixed_resized_tail)
++{
++    /* A change past a completely file-backed view doesn't affect it. */
++    check_replacement_read(0, 0x8000, FSIZE, FSIZE + 1, 0);
++    /* The new byte is zero. The cached sizes differ even though the page contents match. */
++    check_replacement_read(0xc000, 0x8000, FSIZE, FSIZE + 1, -LX_EFAULT);
++    check_replacement_read(0xc000, 0x8000, FSIZE + 1, FSIZE, -LX_EFAULT);
++}
++
++LT_TEST(private_fixed_past_eof)
++{
++    /* The third host page starts beyond EOF. Only read the first two. */
++    check_replacement_read(0xc000, 0xc000, FSIZE, FSIZE, -LX_EFAULT);
++}
++
+ LT_TEST(private_fixed_different_backing)
+ {
+     up();
+@@ -359,6 +384,8 @@
+     LT_RUN(shared_file_mapping);
+     LT_RUN(private_fixed_inside_shared);
+     LT_RUN(private_fixed_continuous_read);
++    LT_RUN(private_fixed_resized_tail);
++    LT_RUN(private_fixed_past_eof);
+     LT_RUN(private_fixed_different_backing);
+     LT_RUN(access_mode_rules);
+     LT_RUN(syscall_path_and_deleted);
