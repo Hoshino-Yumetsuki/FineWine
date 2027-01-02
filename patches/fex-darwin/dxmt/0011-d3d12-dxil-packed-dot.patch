@@ -1,0 +1,44 @@
+Native DXMT: lower DXIL signed and unsigned packed 4x8 dot products
+
+Translate dx.op.dot4AddPacked.i32 opcodes 163/164 via vector integer
+extension, multiplication and wrapping accumulation. No capability or
+shader model changes. No changes to any cached translation of an already accepted shader.
+
+Generated-by: LLM
+
+diff --git a/src/airconv/nt/dxil_converter_base.cpp b/src/airconv/nt/dxil_converter_base.cpp
+--- a/src/airconv/nt/dxil_converter_base.cpp
++++ b/src/airconv/nt/dxil_converter_base.cpp
+@@ -939,6 +939,8 @@
+   case kOpFma:
+   case kOpIMad:
+   case kOpUMad:
++  case kOpDot4AddI8Packed:
++  case kOpDot4AddU8Packed:
+   case kOpIbfe:
+   case kOpUbfe:
+     return EmitTertiary(Call, OpId);
+@@ -2294,6 +2296,23 @@
+   case kOpIMad:
+   case kOpUMad:
+     return ir.CreateAdd(ir.CreateMul(*A, *B), *C);
++  case kOpDot4AddI8Packed:
++  case kOpDot4AddU8Packed: {
++    // DXIL puts the accumulator first, unlike the HLSL intrinsic. Widen each
++    // byte before multiplying and let the i32 adds wrap without saturation.
++    auto isI32 = [](Value *v) { return v && v->getType()->isIntegerTy(32); };
++    if (!Call.getType()->isIntegerTy(32) || !isI32(*A) || !isI32(*B) || !isI32(*C))
++      return unsupported("dxil: unexpected dot4AddPacked signature");
++    auto unpack = [&](Value *packed) {
++      auto bytes = ir.CreateBitCast(packed, FixedVectorType::get(ir.getInt8Ty(), 4));
++      return ir.CreateIntCast(bytes, air.getIntTy(4), OpId == kOpDot4AddI8Packed);
++    };
++    auto products = ir.CreateMul(unpack(*B), unpack(*C));
++    Value *sum = *A;
++    for (uint64_t i = 0; i < 4; ++i)
++      sum = ir.CreateAdd(sum, ir.CreateExtractElement(products, i));
++    return sum;
++  }
+   case kOpIbfe:
+   case kOpUbfe: {
+     auto Width = ir.CreateAnd(*A, 0x1F);

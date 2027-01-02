@@ -21,6 +21,8 @@
  *   draw, 6.2       vertex and pixel shader with true 16-bit floats (skipped when the device
  *                   does not offer native 16-bit shader operations).
  * A check the device does not claim to support prints "skipped" and does not fail the run.
+ * --probe-dot4add explicitly submits the packed-dot shader even below SM 6.4,
+ * without changing the feature query or opting into other higher-model checks.
  * The last line is "d3d12-dxil-draw: ok", or names what failed. */
 #define COBJMACROS
 #define WIDL_C_INLINE_WRAPPERS   /* gives the C wrappers for methods that return a struct */
@@ -233,7 +235,7 @@ static void check_words(const char *what, const unsigned int *got, const unsigne
     failures++;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     /* The 2x2 texture. Every channel is non-zero and alpha is at most 25 (0.098), which is the
      * case in which the pixel shader passes the texel through unchanged. */
@@ -252,6 +254,13 @@ int main(void)
     unsigned char got[TARGET_SIZE * TARGET_SIZE][4], want[TARGET_SIZE * TARGET_SIZE][4];
     unsigned int model, highest = 0, step, i;
 
+    int probe_dot4add = argc == 2 && !strcmp(argv[1], "--probe-dot4add");
+
+    if (argc > 1 && !probe_dot4add)
+    {
+        fprintf(stderr, "usage: d3d12-dxil-draw [--probe-dot4add]\n");
+        return 2;
+    }
     setvbuf(stdout, NULL, _IONBF, 0);
     CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&device), "D3D12CreateDevice");
 
@@ -441,7 +450,7 @@ int main(void)
     }
 
     /* compute, 6.4: three rows of (a, b, acc); the result is acc plus the sum of the four byte products. */
-    if (highest < 0x64) printf("compute, 6.4 (cs_6_4, dot4add_u8packed): skipped, the device stops at shader model %u.%u\n", highest >> 4, highest & 15);
+    if (highest < 0x64 && !probe_dot4add) printf("compute, 6.4 (cs_6_4, dot4add_u8packed): skipped, the device stops at shader model %u.%u\n", highest >> 4, highest & 15);
     else if ((pipeline = make_compute(buffers_signature, cs_dot4add, "compute, 6.4 (cs_6_4, dot4add_u8packed)")))
     {
         static const unsigned int input[9] = { 0x010203ff, 0x05ff0708, 1000,  0x01010101, 0x01010101, 0xffffffff,  0x10203040, 0x02030405, 7 };
