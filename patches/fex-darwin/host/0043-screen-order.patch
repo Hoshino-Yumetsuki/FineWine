@@ -1,0 +1,34 @@
+wsd: avoid exposing the launcher while ordering a full-screen window
+
+SHOW can precede FULLSCREEN. AppKit animates the new window into place,
+repeatedly uncovering the launcher even when neither client paints or
+changes its stacking order. Suppress that transition just for a hidden,
+opaque borderless root that already fills its screen. Restore the window's
+animation policy immediately so later transitions are unaffected.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -1647,9 +1647,16 @@
+ - (void)orderInFront:(BOOL)activate {
+   NSWindow *front = [NSApp windowWithWindowNumber:[NSWindow windowNumbersWithOptions:0].firstObject.integerValue];
+-  if (front && front != self.window && front.level > self.window.level) self.window.level = front.level;
+-  if (activate) [self.window makeKeyAndOrderFront:nil];
+-  if (self.popupOwner && !NSApp.active && g_ever_active) [self.window orderFront:nil];
+-  else [self.window orderFrontRegardless]; /* cooperative activation may leave the app inactive */
++  NSWindow *window = self.window;
++  /* SHOW can precede FULLSCREEN. A zoom here repeatedly exposes the launcher underneath. */
++  BOOL instant = !window.visible && window.opaque && !(window.styleMask & NSWindowStyleMaskTitled) &&
++                 !self.ownerTarget.cookie && NSEqualRects(window.frame, (window.screen ?: primary_screen()).frame);
++  NSWindowAnimationBehavior animation = window.animationBehavior;
++  if (instant) window.animationBehavior = NSWindowAnimationBehaviorNone;
++  if (front && front != window && front.level > window.level) window.level = front.level;
++  if (activate) [window makeKeyAndOrderFront:nil];
++  if (self.popupOwner && !NSApp.active && g_ever_active) [window orderFront:nil];
++  else [window orderFrontRegardless]; /* cooperative activation may leave the app inactive */
++  if (instant) window.animationBehavior = animation;
+   [self syncFamily];
+   if (!NSApp.keyWindow) [self.client updateAppIcon];
+   adjust_levels(NSApp.active);
