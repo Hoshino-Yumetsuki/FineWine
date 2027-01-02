@@ -3,6 +3,30 @@ import AppKit
 import Charts
 import FineWineCore
 
+/// Sidebar, details and Finder all use the same nonblocking runner lock. Serialize
+/// our own lookups off MainActor so the app doesn't report itself as a busy game.
+actor FEXStorageIO {
+    static let shared = FEXStorageIO()
+    typealias Report = Result<(StorageReport, Int64?), DarwinFEXStorage.Failure>
+
+    func size(of prefix: Prefix, request: PrefixSizeCache.Request) -> PrefixSizeCache.Outcome {
+        Result { try DarwinFEXStorage.allocatedBytes(for: prefix, isCancelled: { Task.isCancelled || request.isCancelled }) }
+            .mapError { $0 as? DarwinFEXStorage.Failure ?? .unavailable }
+    }
+
+    func report(for prefix: Prefix, parts: [String]) -> Report {
+        Result {
+            let data = try DarwinFEXStorage.report(for: prefix, relativePath: parts, isCancelled: { Task.isCancelled })
+            guard !Task.isCancelled else { throw DarwinFEXStorage.Failure.cancelled }
+            return (data, DarwinFEXStorage.freeBytes(for: prefix))
+        }.mapError { $0 as? DarwinFEXStorage.Failure ?? .unavailable }
+    }
+
+    func finderURL(for prefix: Prefix, parts: [String]) -> URL? {
+        DarwinFEXStorage.finderURL(for: prefix, relativePath: parts)
+    }
+}
+
 /// Details → Storage: where a prefix's space goes, largest first, as a ring with its parts
 /// listed beside it. A folder opens to its own parts; the path at the top goes back.
 struct PrefixStorageView: View {
@@ -21,8 +45,13 @@ struct PrefixStorageView: View {
     @State private var hovered: String?
     @State private var freeBytes: Int64?
 
-    private var key: String { path.last?.id ?? "overview" }
+    private static let overviewKey = "overview"
+    private var key: String { path.last?.id ?? Self.overviewKey }
     private var report: StorageReport? { reports[key] }
+    private var guestSize: PrefixSizeCache.Outcome? {
+        guard prefix.isFEXMetadataPrefix, let target = model.sizeTarget(for: prefix) else { return nil }
+        return model.prefixSizes.lastResult(for: target)
+    }
 
     /// The ring's parts: the seven largest, then the rest as one.
     struct Slice: Identifiable {
@@ -96,7 +125,18 @@ struct PrefixStorageView: View {
                 .glassCard()
             }
         }
-        .task(id: Request(folder: key, revision: revision)) { await load() }
+        .task(id: Request(folder: key, revision: revision), priority: .utility) { await load() }
+        .onChange(of: guestSize) { _, result in
+            guard !loading, let result else { return }
+            switch result {
+            case .success(let bytes):
+                if let root = reports[Self.overviewKey], root.total != bytes { refresh() }
+                else if path.isEmpty, failure == .busy || failure == .unavailable { refresh() }
+            case .failure(let reason):
+                reports.removeAll()
+                failure = reason
+            }
+        }
     }
 
     // MARK: Parts
@@ -111,10 +151,7 @@ struct PrefixStorageView: View {
             }
             Spacer()
             if loading, report != nil { ProgressView().controlSize(.small) }
-            Button {
-                reports.removeAll()
-                revision += 1
-            } label: {
+            Button(action: refresh) {
                 Image(systemName: "arrow.clockwise")
             }
             .fwButton()
@@ -323,6 +360,13 @@ struct PrefixStorageView: View {
 
     // MARK: Measuring
 
+    private func refresh() {
+        reports.removeAll()
+        angle = nil
+        hovered = nil
+        revision += 1
+    }
+
     private func open(_ entry: StorageEntry) {
         guard entry.kind == .folder else {
             if entry.kind == .prefixData { NSWorkspace.shared.activateFileViewerSelecting([entry.url]) }
@@ -338,14 +382,12 @@ struct PrefixStorageView: View {
             NSWorkspace.shared.activateFileViewerSelecting([entry.url])
             return
         }
-        guard let tail = DarwinFEXStorage.relativePath(for: entry, in: report) else { return }
+        guard let target = model.sizeTarget(for: prefix), model.currentSizeTarget(prefix.id) == target,
+              let tail = DarwinFEXStorage.relativePath(for: entry, in: report) else { return }
         let parts = path.map(\.name) + tail
         Task {
-            let url = await Task.detached(priority: .userInitiated) {
-                DarwinFEXStorage.finderURL(for: prefix, relativePath: parts)
-            }.value
-            guard let current = model.prefix(prefix.id), OpenedFilePresenter.sameTarget(prefix, current),
-                  model.canShowDriveC(current), let url else {
+            let url = await FEXStorageIO.shared.finderURL(for: prefix, parts: parts)
+            guard model.selection == prefix.id, model.currentSizeTarget(prefix.id) == target, let url else {
                 model.show(FineWineError(tr("error.destination_unavailable")), title: tr("app.show_in_finder"))
                 return
             }
@@ -365,24 +407,29 @@ struct PrefixStorageView: View {
         loading = reports[key] == nil
         guard loading else { return }
         defer { if scanID == id { loading = false } }
-        let folder = path.last?.url, parts = path.map(\.name), flag = CancelFlag()
-        let outcome = await withTaskCancellationHandler {
-            await Task.detached(priority: .utility) { () -> Result<(StorageReport, Int64?), DarwinFEXStorage.Failure> in
-                if prefix.isFEXMetadataPrefix {
-                    do {
-                        let data = try DarwinFEXStorage.report(for: prefix, relativePath: parts, isCancelled: { flag.isSet })
-                        return .success((data, DarwinFEXStorage.freeBytes(for: prefix)))
-                    } catch let error as DarwinFEXStorage.Failure { return .failure(error) }
-                    catch { return .failure(.unavailable) }
-                }
-                let data = folder.map { PrefixStorage.breakdown(of: $0, isCancelled: { flag.isSet }) }
-                    ?? PrefixStorage.overview(of: prefix.directory, isCancelled: { flag.isSet })
-                return .success((data, PrefixHealth.volumeFreeBytes(prefix.directory)))
-            }.value
-        } onCancel: {
-            flag.set()
+        guard let target = model.sizeTarget(for: prefix), model.currentSizeTarget(prefix.id) == target else {
+            failure = model.busy[prefix.id] != nil || model.isRunning(prefix) ? .busy : .unavailable
+            return
         }
-        guard !Task.isCancelled, scanID == id, self.key == key else { return }
+        let outcome: FEXStorageIO.Report
+        let overview = prefix.isFEXMetadataPrefix && path.isEmpty ? model.prefixSizes.begin(target) : nil
+        if prefix.isFEXMetadataPrefix {
+            outcome = await FEXStorageIO.shared.report(for: prefix, parts: path.map(\.name))
+        } else {
+            let folder = path.last?.url
+            let worker = Task.detached(priority: .utility) { () -> FEXStorageIO.Report in
+                let data = folder.map { PrefixStorage.breakdown(of: $0, isCancelled: { Task.isCancelled }) }
+                    ?? PrefixStorage.overview(of: prefix.directory, isCancelled: { Task.isCancelled })
+                return .success((data, PrefixHealth.volumeFreeBytes(prefix.directory)))
+            }
+            outcome = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+        }
+        let current = model.currentSizeTarget(prefix.id)
+        let wanted = !Task.isCancelled && scanID == id && self.key == key
+        if let overview {
+            model.prefixSizes.finish(overview, wanted ? outcome.map { $0.0.total } : .failure(.cancelled), current: current)
+        }
+        guard wanted, current == target else { return }
         switch outcome {
         case .success(let (result, free)):
             reports[key] = result
@@ -391,12 +438,4 @@ struct PrefixStorageView: View {
             failure = reason
         }
     }
-}
-
-/// Tells a background measurement to stop when the view no longer wants it.
-private final class CancelFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
-    func set() { lock.lock(); value = true; lock.unlock() }
 }

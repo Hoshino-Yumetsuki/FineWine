@@ -170,8 +170,8 @@ struct PrefixTagLine: View {
                      symbol: "square.stack.3d.up")
                     .help(l10n.tr("profile.pill_help"))
             }
-            if !fex, let size = model.sizeText(for: prefix) {
-                Pill(text: size, symbol: "internaldrive").help(l10n.tr("prefix.size_help"))
+            if let size = model.sizeText(for: prefix) {
+                Pill(text: size, symbol: "internaldrive").help(l10n.tr(fex ? "runner.fex.storage_scope" : "prefix.size_help"))
             }
             if model.isRunning(prefix) { Pill(text: l10n.tr("app.running"), symbol: "play.fill", tint: .green) }
             if prefix.metadata.hasUnappliedWineSettings(onRunner: fex || model.isOnRunner(prefix)) {
@@ -994,7 +994,7 @@ private struct DetailsTab: View {
                 if prefix.isFEXMetadataPrefix && model.isRunning(prefix) {
                     Label(l10n.tr("runner.fex.busy"), systemImage: "clock")
                 } else {
-                    PrefixStorageView(prefix: prefix).id(prefix.id)
+                    PrefixStorageView(prefix: prefix).id(model.currentSizeTarget(prefix.id))
                 }
             case .windows:
                 if prefix.isFEXMetadataPrefix && model.isRunning(prefix) {

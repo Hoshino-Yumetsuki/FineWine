@@ -2,10 +2,15 @@
 import Darwin
 import Foundation
 
-/// On-demand physical C: usage only. Run off the main thread. A missing or busy drive
+/// Physical C: usage only. Run off the main thread. A missing or busy drive
 /// is not an empty drive. Never use a report URL as authorization to open a path.
 public struct DarwinFEXStorage: Sendable {
     public enum Failure: Error, Equatable, Sendable { case busy, unavailable, cancelled, budgetExceeded }
+
+    /// The same allocated blocks as the root report, without building display rows or ranking files.
+    public static func allocatedBytes(for prefix: Prefix, isCancelled: @Sendable () -> Bool = { false }) throws -> Int64 {
+        try Self().allocatedBytes(for: prefix, isCancelled: isCancelled)
+    }
 
     public static func report(for prefix: Prefix, relativePath: [String] = [],
                               isCancelled: @Sendable () -> Bool = { false }) throws -> StorageReport {
@@ -38,6 +43,7 @@ public struct DarwinFEXStorage: Sendable {
     private typealias Directory = DarwinFEXLocalDirectory
     private let drive: DarwinFEXDrive
     private let caches: DarwinFEXShaderCaches?
+    private let health: DarwinFEXHealth
     private let limits: Limits
 
     // The launch lock is nonblocking for both parties. Bound elapsed time as well as
@@ -54,6 +60,7 @@ public struct DarwinFEXStorage: Sendable {
          isolated: Bool = FineWinePaths.isIsolatedDevelopment, limits: Limits = Limits()) {
         drive = DarwinFEXDrive(environment: environment, home: home, isolated: isolated)
         caches = try? DarwinFEXShaderCaches(environment: environment, home: home, isolated: isolated)
+        health = DarwinFEXHealth(environment: environment, home: home, isolated: isolated)
         self.limits = limits
     }
 
@@ -143,9 +150,43 @@ public struct DarwinFEXStorage: Sendable {
         }
     }
 
+    private struct Scope: Decodable { let settings: PrefixSettings }
+
+    // A failed first run can leave a populated drive_c. Check bootstrap and the saved
+    // Downloads policy under the very same nonblocking owner lock as the walk.
+    private func withPreparedDrive<T>(for prefix: Prefix, _ body: (DarwinFEXDrive.LockedDrive) throws -> T) throws -> T {
+        guard let caches else { throw Failure.unavailable }
+        do {
+            let result = try caches.withState(id: prefix.id, directory: prefix.directory, exclusive: true) {
+                fd, url, data, verify -> T in
+                let (state, locked) = try DarwinFEXDrive.openLocked(stateFD: fd, url: url)
+                let saved = try PrefixStore.decoder.decode(Scope.self, from: data)
+                guard saved.settings.keepsFEXDownloadsPrivate == prefix.metadata.settings.keepsFEXDownloadsPrivate else {
+                    throw Failure.unavailable
+                }
+                // The marker and registry are siblings of C:. Neither the walk's directory
+                // checks nor the runner's owner/metadata check can detect their removal.
+                func checkReadiness() throws {
+                    guard try health.bootstrap(in: state, device: locked.device).kind == .fexLocalInitialized else {
+                        throw Failure.unavailable
+                    }
+                }
+                try checkReadiness()
+                let value = try body(locked)
+                try verify()
+                try checkReadiness()
+                return value
+            }
+            guard let result else { throw Failure.unavailable }
+            return result
+        } catch let failure as Failure { throw failure }
+        catch DarwinFEXShaderCaches.Failure.busy { throw Failure.busy }
+        catch { throw Failure.unavailable }
+    }
+
     func finderURL(for prefix: Prefix, relativePath parts: [String]) -> URL? {
         guard (try? validate(parts, in: prefix)) != nil else { return nil }
-        return drive.withDrive(for: prefix) { locked in
+        return try? withPreparedDrive(for: prefix) { locked in
             let (parent, folder) = try directory(Array(parts.dropLast()), in: locked)
             guard let leaf = parts.last else { return folder }
             guard let info = try Self.item(leaf, in: parent, device: locked.device),
@@ -155,38 +196,35 @@ public struct DarwinFEXStorage: Sendable {
         }
     }
 
-    func report(for prefix: Prefix, relativePath parts: [String] = [],
-                isCancelled: @Sendable () -> Bool = { false }) throws -> StorageReport {
+    private func measure(_ prefix: Prefix, parts: [String], collectRows: Bool,
+                         isCancelled: @Sendable () -> Bool) throws -> (folder: URL, bytes: Int64, scan: Scan) {
         guard !isCancelled() else { throw Failure.cancelled }
         try validate(parts, in: prefix)
-        let result = drive.withDrive(for: prefix) { locked -> Result<StorageReport, Failure> in
-            do {
-                var scan = Scan(device: locked.device, privateDownloads: prefix.metadata.settings.keepsFEXDownloadsPrivate,
-                                remaining: limits.entries, depth: limits.depth, rows: limits.rows,
-                                deadline: ContinuousClock.now.advanced(by: .seconds(limits.seconds)))
-                let (folder, url) = try directory(parts, in: locked)
-                _ = try scan.visit(folder, url: url, parts: parts, top: true, isCancelled: isCancelled)
-                try Self.verify(folder, at: url)
-                try scan.check(isCancelled)
-                return .success(StorageReport(folder: url, entries: scan.entries, largestFiles: scan.largest))
-            } catch let reason as Failure { return .failure(reason) }
-            catch { return .failure(.unavailable) }
+        let result = try withPreparedDrive(for: prefix) { locked in
+            var scan = Scan(device: locked.device, privateDownloads: prefix.metadata.settings.keepsFEXDownloadsPrivate,
+                            remaining: limits.entries, depth: limits.depth, rows: limits.rows,
+                            deadline: ContinuousClock.now.advanced(by: .seconds(limits.seconds)))
+            let (folder, url) = try directory(parts, in: locked)
+            let total = try scan.visit(folder, url: collectRows ? url : nil, parts: parts, top: true, isCancelled: isCancelled)
+            try Self.verify(folder, at: url)
+            try scan.check(isCancelled)
+            return (url, total.bytes, scan)
         }
         guard !isCancelled() else { throw Failure.cancelled }
-        guard let result else {
-            // withDrive intentionally returns nil for all Finder failures. Probe contention
-            // only on that path; never enumerate without the original validated drive lock.
-            do {
-                _ = try caches?.withState(id: prefix.id, directory: prefix.directory, exclusive: true) { _, _, _, _ in () }
-            } catch DarwinFEXShaderCaches.Failure.busy { throw Failure.busy }
-            catch { throw Failure.unavailable }
-            throw Failure.unavailable
-        }
+        return result
+    }
+
+    func allocatedBytes(for prefix: Prefix, isCancelled: @Sendable () -> Bool = { false }) throws -> Int64 {
+        try measure(prefix, parts: [], collectRows: false, isCancelled: isCancelled).bytes
+    }
+
+    func report(for prefix: Prefix, relativePath parts: [String] = [],
+                isCancelled: @Sendable () -> Bool = { false }) throws -> StorageReport {
+        let (folder, _, scan) = try measure(prefix, parts: parts, collectRows: true, isCancelled: isCancelled)
         // Sorting display rows need not block a launch.
-        let report = try result.get()
-        let entries = report.entries.sorted(by: Scan.larger)
+        let entries = scan.entries.sorted(by: Scan.larger)
         guard !isCancelled() else { throw Failure.cancelled }
-        return StorageReport(folder: report.folder, entries: entries, largestFiles: report.largestFiles)
+        return StorageReport(folder: folder, entries: entries, largestFiles: scan.largest)
     }
 
     private struct Totals {
@@ -216,7 +254,7 @@ public struct DarwinFEXStorage: Sendable {
             return Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1e9)
         }
 
-        mutating func visit(_ folder: Directory, url: URL, parts: [String], top: Bool,
+        mutating func visit(_ folder: Directory, url: URL?, parts: [String], top: Bool,
                             isCancelled: () -> Bool) throws -> Totals {
             try check(isCancelled)
             var start = stat()
@@ -239,22 +277,24 @@ public struct DarwinFEXStorage: Sendable {
                 guard remaining > 0 else { throw Failure.budgetExceeded }
                 remaining -= 1
                 guard let name, validName(name) else { continue }
-                let path = parts + [name]
-                guard !excluded(path, privateDownloads: privateDownloads),
+                // The starting path was validated. Prune Downloads at its parent, not
+                // by allocating and folding a whole path for every file in a game.
+                guard privateDownloads || parts.count != 2 || !excluded(parts + [name], privateDownloads: privateDownloads),
                       let info = try item(name, in: folder, device: device) else { continue }
-                guard path.count <= depth, !top || entries.count < rows else { throw Failure.budgetExceeded }
+                guard parts.count < depth, !top || url == nil || entries.count < rows else { throw Failure.budgetExceeded }
                 let isFolder = info.st_mode & S_IFMT == S_IFDIR
-                let childURL = url.appendingPathComponent(name, isDirectory: isFolder)
+                let childURL = url?.appendingPathComponent(name, isDirectory: isFolder)
                 let child: Totals
                 if isFolder {
                     let next = try childDirectory(name, in: folder, info: info)
-                    child = try visit(next, url: childURL, parts: path, top: false, isCancelled: isCancelled)
+                    child = try visit(next, url: childURL, parts: parts + [name], top: false, isCancelled: isCancelled)
                 } else {
                     guard info.st_blocks >= 0, info.st_blocks <= Int64.max / Int64(DEV_BSIZE) else { throw Failure.unavailable }
                     child = Totals(bytes: info.st_blocks * Int64(DEV_BSIZE), files: 1, modified: modified(info))
                 }
                 guard total.bytes <= Int64.max - child.bytes else { throw Failure.unavailable }
                 total.bytes += child.bytes
+                guard let childURL else { continue }
                 total.files += child.files
                 total.folders += child.folders + (isFolder ? 1 : 0)
                 total.modified = max(total.modified, child.modified)

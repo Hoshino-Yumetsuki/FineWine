@@ -355,6 +355,7 @@ struct MainWindow: View {
             .padding(12)
         }
         .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 340)
+        .task(id: model.prefixSizeTargets, priority: .utility) { await model.measurePrefixSizes() }
         // A prefix that is no longer listed (deleted, filtered out of the app) gives way to Home.
         .onChange(of: model.listedPrefixes.map(\.id)) { _, ids in
             if case .prefix(let id) = page, !ids.contains(id) { page = .home }
