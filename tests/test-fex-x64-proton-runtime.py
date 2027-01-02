@@ -180,17 +180,17 @@ class ProtonRuntime(unittest.TestCase):
     def assert_owner_checked(self, entry):
         # Simulate a foreign owner without requiring chown privileges.
         original = entry.stat()
-        real_stat = os.stat
+        real_lstat, real_fstat = Path.lstat, os.fstat
 
-        def foreign_owner(path, **kwargs):
-            info = real_stat(path, **kwargs)
+        def foreign_owner(info):
             if not os.path.samestat(info, original):
                 return info
             fields = list(info)
             fields[stat.ST_UID] += 1
             return os.stat_result(fields)
 
-        with patch.object(os, 'stat', foreign_owner), patch.object(os, 'fstat', foreign_owner):
+        with patch.object(Path, 'lstat', lambda path: foreign_owner(real_lstat(path))), \
+             patch.object(os, 'fstat', lambda fd: foreign_owner(real_fstat(fd))):
             self.assert_rejected()
 
     def test_marker_must_belong_to_the_current_user(self):
