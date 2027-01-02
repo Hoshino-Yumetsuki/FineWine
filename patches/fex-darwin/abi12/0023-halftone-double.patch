@@ -1,0 +1,105 @@
+win32u: specialize exact 2x HALFTONE for 32-bit RGB DIBs
+
+Scaling a DPI-unaware window to a Retina display goes through StretchBlt
+on each flush. At a positive half-pixel step in both axes every sample
+is a source byte or a rounded-up midpoint. Compute the four outputs per
+source pixel together, preserving horizontal-then-vertical rounding, the
+clamp at the visible source rectangle and the zero high byte.
+
+Use packed byte averages for interior pixels on SSE2. The scalar loop
+handles the last partial block, narrow rows and non-SSE2 builds. Other
+ratios, formats and mirrored sampling retain the existing interpolator.
+
+Test: tests/runtime/fex-x64-halftone.c (pixels, or --bench for timing)
+
+Generated-by: LLM
+
+diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
+--- a/dlls/win32u/dibdrv/primitives.c
++++ b/dlls/win32u/dibdrv/primitives.c
+@@ -23,6 +23,10 @@
+ #endif
+
+ #include <assert.h>
++#include <stddef.h>
++#ifdef __SSE2__
++#include <emmintrin.h>
++#endif
+
+ #include "ntgdi_private.h"
+ #include "dibdrv.h"
+@@ -7480,6 +7484,62 @@
+     *src_start_y = mirrored_y ? src_rect->bottom - 1 : src_rect->top;
+     *fixed_src_inc_x = mirrored_x ? -((INT64)src_width << 32) / dst_width : ((INT64)src_width << 32) / dst_width;
+     *fixed_src_inc_y = mirrored_y ? -((INT64)src_height << 32) / dst_height : ((INT64)src_height << 32) / dst_height;
++}
++
++/* At 2x the sample is either the original byte or a rounded-up half.
++ * Subtract half of each differing byte from the OR, without borrowing. */
++static inline DWORD average_888( DWORD a, DWORD b )
++{
++    return (a | b) - (((a ^ b) & 0x00fefefe) >> 1);
++}
++
++static void halftone_888_double( const dib_info *dst_dib, const dib_info *src_dib, const RECT *rect )
++{
++    const ptrdiff_t src_stride = src_dib->stride / 4, dst_stride = dst_dib->stride / 4;
++    const DWORD *src = (const DWORD *)src_dib->bits.ptr + src_dib->rect.top * src_stride
++                       + (src_dib->rect.left + rect->left);
++    DWORD *dst = (DWORD *)dst_dib->bits.ptr + dst_dib->rect.top * dst_stride + dst_dib->rect.left;
++    int x, y, width = rect->right - rect->left;
++
++    for (y = rect->top; y < rect->bottom; ++y)
++    {
++        const DWORD *top = src + y * src_stride;
++        const DWORD *bottom = y + 1 < rect->bottom ? top + src_stride : top;
++        DWORD *even = dst + (y - rect->top) * (2 * dst_stride);
++        DWORD *odd = even + dst_stride;
++
++        x = 0;
++#ifdef __SSE2__
++        /* The shifted load needs one more pixel inside the clipped row. */
++        for (; x + 4 < width; x += 4)
++        {
++            const __m128i mask = _mm_set1_epi32( 0xffffff );
++            __m128i a = _mm_loadu_si128( (const __m128i *)(top + x) );
++            __m128i b = _mm_loadu_si128( (const __m128i *)(bottom + x) );
++            __m128i c = _mm_avg_epu8( a, _mm_loadu_si128( (const __m128i *)(top + x + 1) ) );
++            __m128i d = _mm_avg_epu8( b, _mm_loadu_si128( (const __m128i *)(bottom + x + 1) ) );
++
++            b = _mm_avg_epu8( a, b );
++            d = _mm_avg_epu8( c, d );
++            _mm_storeu_si128( (__m128i *)(even + 2 * x), _mm_and_si128( _mm_unpacklo_epi32( a, c ), mask ) );
++            _mm_storeu_si128( (__m128i *)(even + 2 * x + 4), _mm_and_si128( _mm_unpackhi_epi32( a, c ), mask ) );
++            _mm_storeu_si128( (__m128i *)(odd + 2 * x), _mm_and_si128( _mm_unpacklo_epi32( b, d ), mask ) );
++            _mm_storeu_si128( (__m128i *)(odd + 2 * x + 4), _mm_and_si128( _mm_unpackhi_epi32( b, d ), mask ) );
++        }
++#endif
++        for (; x < width; ++x)
++        {
++            int next = min( x + 1, width - 1 );
++            DWORD a = top[x] & 0xffffff, b = bottom[x] & 0xffffff;
++            DWORD c = average_888( a, top[next] & 0xffffff );
++            DWORD d = average_888( b, bottom[next] & 0xffffff );
++
++            even[2 * x] = a;
++            even[2 * x + 1] = c;
++            odd[2 * x] = average_888( a, b );
++            odd[2 * x + 1] = average_888( c, d );
++        }
++    }
+ }
+
+ static void halftone_888( const dib_info *dst_dib, const struct bitblt_coords *dst,
+@@ -7497,6 +7557,11 @@
+
+     calc_halftone_params( dst, src, &dst_rect, &src_rect, &src_start_x, &src_start_y, &fixed_src_inc_x,
+                           &fixed_src_inc_y );
++    if (fixed_src_inc_x == (1ll << 31) && fixed_src_inc_y == (1ll << 31))
++    {
++        halftone_888_double( dst_dib, src_dib, &src_rect );
++        return;
++    }
+
+     fixed_y = (INT64)src_start_y << 32;
+     dst_ptr = get_pixel_ptr_32( dst_dib, dst_rect.left, dst_rect.top );
