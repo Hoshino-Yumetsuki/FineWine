@@ -58,6 +58,8 @@ static GuestMode stretched_mode(GuestMode native)
 @property struct wsd_hello_reply display;
 @property struct wsd_ev_resize resize;
 @property GuestFrame frame;
+@property uint64_t lastOrder;
+@property unsigned frameErrors;
 @end
 
 @implementation GeometryClient
@@ -65,7 +67,13 @@ static GuestMode stretched_mode(GuestMode native)
 {
     if (type == WSD_EV_DISPLAY && n == sizeof(_display)) self.display = *(const struct wsd_hello_reply *)p;
     if (type == WSD_EV_RESIZE && n == sizeof(_resize)) self.resize = *(const struct wsd_ev_resize *)p;
-    if (type == WSD_EV_FRAME && n == sizeof(_frame)) self.frame = *(const GuestFrame *)p;
+    if (type == WSD_EV_FRAME && n == sizeof(_frame)) {
+        self.frame = *(const GuestFrame *)p;
+        self.lastOrder = 0;
+        if (extra.length == sizeof(_lastOrder)) [extra getBytes:&_lastOrder length:sizeof(_lastOrder)];
+        else if (extra.length) ++_frameErrors;
+    }
+    if (type == WSD_EV_ERROR) ++_frameErrors;
 }
 @end
 
@@ -436,6 +444,31 @@ static unsigned size_requests(GeometryClient *client, GuestMode native)
     return errors;
 }
 
+/* Exercise the actual message decoder and the optional reply tail. A
+ * legacy client using the same slot on another connection stays untagged. */
+static int frame_order(GeometryClient *client, GeometryClient *legacy)
+{
+    struct { GuestFrame frame; struct fw_frame_order order; } request = { ordinary, {0x100000004ULL} };
+    WsdWindow *w = client.windows[@1];
+    [client handle:WSD_WINDOW_SET_FRAME data:(const uint8_t *)&request len:sizeof(request)];
+    [w sendFrame];
+    if (client.frameErrors || client.lastOrder != request.order.serial) return 1;
+    [legacy.windows[@1] sendFrame];
+    if (legacy.frameErrors || legacy.lastOrder) return 1;
+    request.frame.width += 100;
+    NSRect before = w.window.frame;
+    [client handle:WSD_WINDOW_SET_FRAME data:(const uint8_t *)&request len:sizeof(request)];
+    [client handle:WSD_WINDOW_SET_FRAME data:(const uint8_t *)&request len:sizeof(request)-1];
+    [client handle:WSD_WINDOW_SET_FRAME data:(const uint8_t *)&request len:sizeof(request.frame)];
+    if (client.frameErrors != 3 || !NSEqualRects(before, w.window.frame)) return 1;
+    ++request.order.serial;
+    [client handle:WSD_WINDOW_SET_FRAME data:(const uint8_t *)&request len:sizeof(request)];
+    [w sendFrame];
+    if (client.frameErrors != 3 || client.lastOrder != request.order.serial || NSEqualRects(before, w.window.frame)) return 1;
+    puts("frame order: independent v1, ordered corrections, malformed and replayed requests passed");
+    return 0;
+}
+
 static int geometry(void)
 {
     @autoreleasepool {
@@ -484,6 +517,7 @@ static int geometry(void)
                 request_errors += cycle(client, control, low, native, saved, requests[i], requests[j]);
             }
         request_errors += partial_restores(client, native);
+        request_errors += frame_order(control, client);
         [w destroy];
         [control.windows[@1] destroy];
         printf("restore errors: display=%u control=%u fullscreen=%u pending=%u saved=%u requests=%u\n",

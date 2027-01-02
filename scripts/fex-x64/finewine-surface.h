@@ -6,6 +6,13 @@
 #ifndef FINEWINE_SURFACE_H
 #define FINEWINE_SURFACE_H
 
+/* Negotiated v1 tail of SET_FRAME / EV_FRAME. A per-connection sequence
+ * names the most recent SET_FRAME already processed by this window. Older
+ * peers use the unchanged 24-byte message in both directions. */
+#define FW_WSD_CAP_FRAME_ORDER 0x2000u
+struct fw_frame_order { uint64_t serial; };
+_Static_assert(sizeof(struct fw_frame_order) == 8, "frame order ABI");
+
 /* Private high bits of wsd_window_create.style / WSD_WINDOW_SET_STYLE.
  * The low WSD_STYLE_* bits and all on-wire structure sizes are unchanged.
  * Layered GDI buffers are premultiplied BGRA. Opacity scales the entire

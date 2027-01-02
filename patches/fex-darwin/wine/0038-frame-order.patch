@@ -1,0 +1,102 @@
+wineobelisk: order native corrections against Win32 moves and sizes
+
+When the app changes size before a posted frame is dispatched, retain
+its newer dimensions but still deliver the native position. Conversely,
+a newer move must not erase a genuine resize. Match the last operation
+on each axis group, not the pixel values or current screen scale.
+
+Test: tests/runtime/fex-x64-frame-order.py
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -118,4 +118,5 @@
+     BOOL  flush_blocked; /* dirty GDI surface waiting for an in-flight buffer */
+     BOOL  frame_pending;
++    UINT64 move_serial, size_serial, pending_serial; /* SET_FRAME and queued EV_FRAME, under win_lock */
+     RECT  pending;   /* visible rect the user gave the macOS window, applied by the window's thread */
+     struct obelisk_buffer buffers[NB_BUFFERS];
+@@ -870,4 +871,24 @@
+ }
+
++/* A delayed AppKit correction must not undo a newer window operation.
++ * Sequence numbers are per connection so a recycled slot cannot match a
++ * prior HWND. MOVE and SIZE advance independently; neither waits on WSD. */
++static void send_windowed_frame( struct obelisk_win *win, const struct wsd_window_frame *frame )
++{
++    static UINT64 serial; /* win_lock held */
++    struct fw_frame_order order;
++
++    if (!(fw_wsd_caps & FW_WSD_CAP_FRAME_ORDER))
++    {
++        wsd_send( WSD_WINDOW_SET_FRAME, frame, sizeof(*frame), NULL, 0, -1 );
++        return;
++    }
++    order.serial = ++serial;
++    if (!wsd_send( WSD_WINDOW_SET_FRAME, frame, sizeof(*frame), &order, sizeof(order), -1 )) return;
++    /* The first MOVE follows CREATE, which also supplied the initial size. */
++    if (!win->size_serial || (frame->flags & WSD_FRAME_SIZE)) win->size_serial = order.serial;
++    if (frame->flags & WSD_FRAME_MOVE) win->move_serial = order.serial;
++}
++
+ static void set_windowed_frame( struct obelisk_win *win, UINT width, UINT height )
+ {
+@@ -876,5 +897,5 @@
+     if (win->width != width || win->height != height) frame.flags |= WSD_FRAME_SIZE;
+     if (win->x != win->visible.left || win->y != win->visible.top) frame.flags |= WSD_FRAME_MOVE;
+-    if (frame.flags) wsd_send( WSD_WINDOW_SET_FRAME, &frame, sizeof(frame), NULL, 0, -1 );
++    if (frame.flags) send_windowed_frame( win, &frame );
+     win->width = width;
+     win->height = height;
+@@ -989,5 +1010,5 @@
+         {
+             struct wsd_window_frame frame = { win_id( win ), WSD_FRAME_MOVE, win->x, win->y, width, height };
+-            wsd_send( WSD_WINDOW_SET_FRAME, &frame, sizeof(frame), NULL, 0, -1 );
++            send_windowed_frame( win, &frame );
+         }
+     }
+@@ -1037,4 +1058,21 @@
+     }
+     win->frame_pending = FALSE;
++    /* Recheck here, not just on the socket thread: a program can call
++     * SetWindowPos between receipt and dispatch of the posted message. */
++    if (win->pending_serial < win->move_serial)
++    {
++        if (win->pending_serial < win->size_serial)
++        {
++            pthread_mutex_unlock( &win_lock );
++            return;
++        }
++        OffsetRect( &win->pending, win->visible.left - win->pending.left, win->visible.top - win->pending.top );
++        flags |= SWP_NOMOVE;
++    }
++    if (win->pending_serial < win->size_serial)
++    {
++        win->pending.right = win->pending.left + (win->visible.right - win->visible.left);
++        win->pending.bottom = win->pending.top + (win->visible.bottom - win->visible.top);
++    }
+     /* the window rect around the new visible rect, with the same non-client margins */
+     rect.left   = win->pending.left - (win->visible.left - win->window.left);
+@@ -1851,8 +1889,19 @@
+     {
+         const struct wsd_window_frame *ev = (const void *)payload;
++        struct fw_frame_order order = {0};
+         BOOL post = FALSE;
++
++        if (fw_wsd_caps & FW_WSD_CAP_FRAME_ORDER)
++        {
++            if (hdr->len != sizeof(*ev) + sizeof(order)) break;
++            memcpy( &order, ev + 1, sizeof(order) );
++        }
++        else if (hdr->len != sizeof(*ev)) break;
+         pthread_mutex_lock( &win_lock );
+-        if ((win = get_win_by_id( ev->window_id )) && win->hwnd == hwnd)
++        if ((win = get_win_by_id( ev->window_id )) && win->hwnd == hwnd &&
++            order.serial >= min( win->move_serial, win->size_serial ) &&
++            order.serial <= max( win->move_serial, win->size_serial ) && order.serial >= win->pending_serial)
+         {
++            win->pending_serial = order.serial;
+             SetRect( &win->pending, ev->x, ev->y, ev->x + (int)ev->width, ev->y + (int)ev->height );
+             post = !win->frame_pending;  /* one message for a burst of moves */

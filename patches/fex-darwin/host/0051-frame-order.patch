@@ -1,0 +1,49 @@
+wsd: tag native frame corrections with the last client request
+
+Preserve the legacy layout for clients that don't append a serial. A
+move constrained by AppKit can otherwise arrive after a later client
+resize and revert the new size. No extra packets or blocking round trips.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -287,4 +287,5 @@
+ @property(strong) id<MTLTexture> redisplayTexture;
+ @property uint64_t frameGeneration;
++@property uint64_t clientFrameSerial; /* separate from GPU frame generations */
+ @property BOOL redisplay;
+ @property int redisplayTries;
+@@ -1645,5 +1646,7 @@
+                                (int32_t)lround(NSMinX(content) * s.x), (int32_t)lround((top - NSMaxY(content)) * s.y),
+                                (uint32_t)lround(NSWidth(content) * s.x), (uint32_t)lround(NSHeight(content) * s.y)};
+-  [self sendEvent:WSD_EV_FRAME payload:&f len:sizeof(f) extra:nil];
++  struct fw_frame_order order = {self.clientFrameSerial};
++  NSData *extra = order.serial ? [NSData dataWithBytes:&order length:sizeof(order)] : nil;
++  [self sendEvent:WSD_EV_FRAME payload:&f len:sizeof(f) extra:extra];
+ }
+ /* A final origin change can arrive after entry without a resize. Moving the
+@@ -3021,5 +3024,5 @@
+     if (fw_shell_enabled()) caps |= FW_WSD_CAP_DOCK | FW_WSD_CAP_SHELL;
+     if (fw_live_enabled()) caps |= FW_WSD_CAP_LIVE;
+-    caps |= FW_WSD_CAP_TRAY;
++    caps |= FW_WSD_CAP_TRAY | FW_WSD_CAP_FRAME_ORDER;
+     if (fw_controls_enabled()) caps |= FW_WSD_CAP_CONTROL;
+     if (n == sizeof(*m) + sizeof(query)) memcpy(&query, d + sizeof(*m), sizeof(query));
+@@ -3486,4 +3489,15 @@
+       break;
+     }
++    /* Set before entering AppKit: a constraint can synchronously send
++     * the corrected frame. A v1 client never gets an extended event. */
++    if (n == sizeof(*m) + sizeof(struct fw_frame_order)) {
++      struct fw_frame_order order;
++      memcpy(&order, d + sizeof(*m), sizeof(order));
++      if (order.serial <= w.clientFrameSerial) { [self error:type code:-EINVAL]; break; }
++      w.clientFrameSerial = order.serial;
++    } else if (w.clientFrameSerial || n != sizeof(*m)) {
++      [self error:type code:-EMSGSIZE];
++      break;
++    }
+     [w setFramePx:m];
+     break;
