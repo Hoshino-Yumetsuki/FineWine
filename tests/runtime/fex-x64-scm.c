@@ -166,15 +166,24 @@ static DWORD WINAPI observe(void *arg)
     return 0;
 }
 
-static BOOL wait_state(SC_HANDLE service, DWORD wanted, SERVICE_STATUS_PROCESS *s)
+static BOOL wait_state(SC_HANDLE service, DWORD wanted, DWORD stopping_pid, SERVICE_STATUS_PROCESS *s)
 {
     DWORD start = GetTickCount(), size;
+    BOOL stop_pending = FALSE;
     do
     {
         if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO, (BYTE *)s, sizeof(*s), &size) ||
             s->dwServiceType != SERVICE_WIN32_OWN_PROCESS) return FALSE;
         if (s->dwCurrentState == wanted) return TRUE;
-        if (s->dwCurrentState != SERVICE_START_PENDING && s->dwCurrentState != SERVICE_STOP_PENDING) return FALSE;
+        /* The handler only signals stop_event. Its reply can beat service_main's
+         * STOPPED report. Only the process we successfully told to stop may
+         * still be RUNNING, and never after a STOP_PENDING report. */
+        if (s->dwCurrentState == SERVICE_RUNNING)
+        {
+            if (!stopping_pid || stop_pending || s->dwProcessId != stopping_pid || s->dwWin32ExitCode) return FALSE;
+        }
+        else if (s->dwCurrentState == SERVICE_STOP_PENDING && wanted == SERVICE_STOPPED) stop_pending = TRUE;
+        else if (s->dwCurrentState != SERVICE_START_PENDING || stopping_pid || stop_pending) return FALSE;
         Sleep(20);
     } while (GetTickCount() - start < 5000);
     return FALSE;
@@ -205,14 +214,14 @@ static BOOL timeout_elapsed(DWORD elapsed)
 static int run_test(DWORD delay, enum mode mode, const WCHAR *label)
 {
     DWORD owner = GetCurrentProcessId(), cookie, error = ERROR_GEN_FAILURE, elapsed = 0, code = STILL_ACTIVE;
-    DWORD start, retry, pid = 0;
+    DWORD start, retry, pid = 0, stopping_pid = 0;
     LARGE_INTEGER counter;
     WCHAR command[160];
     HANDLE mapping, watcher = NULL;
     static struct observation o;
     SC_HANDLE scm = NULL, service = NULL;
     SERVICE_STATUS_PROCESS state = {0};
-    SERVICE_STATUS ignored;
+    SERVICE_STATUS reply;
     BOOL ok = FALSE, running = FALSE, stopped = FALSE, deleted = FALSE, observed = FALSE;
 
     if (!QueryPerformanceCounter(&counter)) return 2;
@@ -251,7 +260,7 @@ static int run_test(DWORD delay, enum mode mode, const WCHAR *label)
     {
         /* The observer may still be using the mapping. Let process exit
          * release it, but do not abandon the service we just created. */
-        if (!error) ControlService(service, SERVICE_CONTROL_STOP, &ignored);
+        if (!error) ControlService(service, SERVICE_CONTROL_STOP, &reply);
         DeleteService(service);
         fputs("fex-x64-scm: observer timeout\n", stderr);
         ExitProcess(1);
@@ -261,12 +270,13 @@ static int run_test(DWORD delay, enum mode mode, const WCHAR *label)
     observed = shared->observed != 0;
     if (!error)
     {
-        running = wait_state(service, SERVICE_RUNNING, &state) && observed && state.dwProcessId == pid &&
+        running = wait_state(service, SERVICE_RUNNING, 0, &state) && observed && state.dwProcessId == pid &&
                   !state.dwWin32ExitCode && (state.dwControlsAccepted & SERVICE_ACCEPT_STOP) &&
                   WaitForSingleObject(o.process, 0) == WAIT_TIMEOUT;
         ok = mode == CONNECT && running && shared->dispatch && shared->slept + 32 >= delay &&
              elapsed + 32 >= delay && elapsed <= delay + 10000;
-        if (!ControlService(service, SERVICE_CONTROL_STOP, &ignored)) ok = FALSE;
+        if (!ControlService(service, SERVICE_CONTROL_STOP, &reply)) ok = FALSE;
+        else if (ok && reply.dwCurrentState == SERVICE_RUNNING) stopping_pid = pid;
     }
     else if (error == ERROR_SERVICE_REQUEST_TIMEOUT && observed && !shared->dispatch)
     {
@@ -276,11 +286,11 @@ static int run_test(DWORD delay, enum mode mode, const WCHAR *label)
              elapsed < delay + 2000 && timeout_elapsed(elapsed);
     }
 
-    stopped = wait_state(service, SERVICE_STOPPED, &state) && !state.dwProcessId;
+    stopped = wait_state(service, SERVICE_STOPPED, stopping_pid, &state) && !state.dwProcessId;
     if (error && state.dwCurrentState == SERVICE_RUNNING)
     {
         /* An unexpected live service is a failure even if cleanup succeeds. */
-        ControlService(service, SERVICE_CONTROL_STOP, &ignored);
+        ControlService(service, SERVICE_CONTROL_STOP, &reply);
         ok = FALSE;
     }
     if (!stopped || !o.process || WaitForSingleObject(o.process, 5000) != WAIT_OBJECT_0 ||
@@ -299,8 +309,9 @@ done:
     if (shared) UnmapViewOfFile(shared);
     if (mapping) CloseHandle(mapping);
     printf("fex-x64-scm: mode=%ls delay_ms=%lu elapsed_ms=%lu error=%lu pid=%lu observed=%d guest_machine=0x%04x "
-           "running=%d stopped=%d exit=%lu deleted=%d\n",
-           label, delay, elapsed, error, pid, observed, o.machine, running, stopped, code, deleted);
+           "running=%d stopped=%d exit=%lu deleted=%d controller=%04lx thread=%04lx\n",
+           label, delay, elapsed, error, pid, observed, o.machine, running, stopped, code, deleted,
+           owner, GetCurrentThreadId());
     puts(ok && deleted ? "fex-x64-scm: PASS" : "fex-x64-scm: FAIL");
     return ok && deleted ? 0 : 1;
 }

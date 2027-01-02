@@ -53,6 +53,42 @@ def registry(smoke, tag, kind, value):
     smoke.finish(tag)
 
 
+def controller_trace(lines, controller, thread, code):
+    # Boot services can use the same APIs. Only the probe's own controller
+    # thread can supply the ordered evidence, including the final query.
+    events = [m['event'] for line in lines if (m := API['RECORD'].fullmatch(line)) and
+              (m['pid'], m['tid']) == (controller, thread)]
+    if events.count(API['DEMAND']) != 1:
+        return False
+    remaining = iter(events[events.index(API['DEMAND']) + 1:])
+    event = next(remaining, None)
+    while event == b'StartServiceW win32=1055':  # ERROR_SERVICE_DATABASE_LOCKED
+        event = next(remaining, None)
+    if event != f'StartServiceW win32={code}'.encode():
+        return False
+
+    def query(state):
+        return f'QueryServiceStatusEx type=16 state={state} win32=0'.encode()
+
+    event = next(remaining, None)
+    while event == query(2):  # START_PENDING
+        event = next(remaining, None)
+    if not code:
+        if event != query(4):  # RUNNING before STOP
+            return False
+        stop = re.fullmatch(rb'ControlService control=1 type=16 state=([134]) win32=0', next(remaining, b''))
+        if not stop:
+            return False
+        event = next(remaining, None)
+        if stop[1] == b'1' and event != query(1):
+            return False
+        while stop[1] == b'4' and event == query(4):
+            event = next(remaining, None)
+    while event == query(3):  # STOP_PENDING
+        event = next(remaining, None)
+    return event == query(1) and next(remaining, None) is None
+
+
 def verify(smoke, tag, mode, delay, limit):
     result = smoke.finish(tag)
     summary = result.decode('ascii').splitlines()
@@ -63,6 +99,7 @@ def verify(smoke, tag, mode, delay, limit):
                   fields['mode'] == mode and
                   int(fields['error']) == code and int(fields['delay_ms']) == delay and
                   int(fields['running']) == (mode == 'success') and fields['stopped'] == fields['deleted'] == '1' and
+                  (mode != 'success' or fields['exit'] == '0') and
                   (mode != 'exit' or fields['exit'] == '89'), f'unexpected service evidence: {summary[0]}')
     lines = smoke.log(tag, 'stderr').read_bytes().splitlines(keepends=True)
     API['check'](lines, format_only=True)
@@ -84,10 +121,8 @@ def verify(smoke, tag, mode, delay, limit):
     else:
         valid = elapsed + 100 >= delay and int(matches[0][3]) == 0
     smoke.require(tag, valid, f'unexpected {outcome} after {elapsed} ms')
-    records = [m for line in lines if (m := API['RECORD'].fullmatch(line))]
-    callers = {(m['pid'], m['tid']) for m in records if m['event'] == API['DEMAND']}
-    smoke.require(tag, any((m['pid'], m['tid']) in callers and m['event'] == f'StartServiceW win32={code}'.encode()
-                           for m in records), 'missing StartServiceW result on the thread that created the service')
+    smoke.require(tag, controller_trace(lines, fields['controller'].encode(), fields['thread'].encode(), code),
+                  'missing or invalid controller service lifecycle through STOPPED')
     print(f'[{tag}] {summary[0]}', flush=True)
 
 
