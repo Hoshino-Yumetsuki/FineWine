@@ -1,0 +1,536 @@
+win32u: keep scaled window contents when the driver surface changes
+
+Retain the source across virtual display changes and commit a replacement
+target only after the position request succeeds. Defer drawing until the
+driver has the correct geometry, and replay painted contents on the new
+target even when the application validates WM_PAINT without redrawing.
+
+Keep initial attributes from displaying a fresh white surface. Reapply the
+clip, shape and color key, and retain failed damage for a later flush.
+This patch targets the Linux FEX guest with the Obelisk display driver.
+
+Generated-by: LLM
+
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -150,6 +150,8 @@
+     struct window_surface *target_surface;
+     UINT                   dpi;
+     struct ratio           scale;
++    UINT                   suspended;
++    BOOL                   reclip, painted, deferred;
+ };
+
+ static struct scaled_surface *get_scaled_surface( struct window_surface *window_surface )
+@@ -160,7 +162,13 @@
+ static void scaled_surface_set_clip( struct window_surface *window_surface, const RECT *rects, UINT count )
+ {
+     struct scaled_surface *surface = get_scaled_surface( window_surface );
+-    HRGN hrgn = map_dpi_region( window_surface->clip_region, surface->dpi * surface->scale.den, surface->scale.num );
++    HRGN hrgn;
++
++    surface->reclip = TRUE;
++    if (surface->suspended || surface->target_surface == &dummy_surface) return;
++    hrgn = map_dpi_region( window_surface->clip_region, surface->dpi * surface->scale.den, surface->scale.num );
++    if (window_surface->clip_region && !hrgn) return;
++    surface->reclip = FALSE;
+     window_surface_set_clip( surface->target_surface, hrgn );
+     if (hrgn) NtGdiDeleteObjectApp( hrgn );
+ }
+@@ -172,7 +180,21 @@
+     struct scaled_surface *surface = get_scaled_surface( window_surface );
+     RECT src = *dirty, dst;
+     HDC hdc_dst, hdc_src;
++    COLORREF key = window_surface->color_key;
++    HRGN hrgn = 0;
++    BOOL ret;
+
++    surface->painted = TRUE;
++    if (surface->suspended)
++    {
++        surface->deferred = TRUE;
++        return FALSE;
++    }
++    /* A future real target will replay the painted source in full. */
++    if (surface->target_surface == &dummy_surface) return TRUE;
++    if (surface->reclip) scaled_surface_set_clip( window_surface, NULL, 0 );
++    if (surface->reclip) return FALSE;
++
+     src.left &= ~7;
+     src.top &= ~7;
+     src.right = (src.right + 7) & ~7;
+@@ -183,35 +205,42 @@
+     hdc_dst = NtGdiCreateCompatibleDC( 0 );
+     hdc_src = NtGdiCreateCompatibleDC( 0 );
+
+-    NtGdiSelectBitmap( hdc_src, window_surface->color_bitmap );
+-    NtGdiSelectBitmap( hdc_dst, surface->target_surface->color_bitmap );
++    ret = hdc_src && hdc_dst && NtGdiSelectBitmap( hdc_src, window_surface->color_bitmap ) &&
++          NtGdiSelectBitmap( hdc_dst, surface->target_surface->color_bitmap );
+
+     /* FIXME: implement HALFTONE with alpha for layered surfaces */
+-    if (!window_surface->alpha_mask) set_stretch_blt_mode( hdc_dst, STRETCH_HALFTONE );
++    if (ret && !window_surface->alpha_mask) set_stretch_blt_mode( hdc_dst, STRETCH_HALFTONE );
+
+-    NtGdiStretchBlt( hdc_dst, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
+-                     hdc_src, src.left, src.top, src.right - src.left, src.bottom - src.top,
+-                     SRCCOPY, 0 );
++    if (ret) ret = NtGdiStretchBlt( hdc_dst, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
++                                   hdc_src, src.left, src.top, src.right - src.left, src.bottom - src.top,
++                                   SRCCOPY, 0 );
+
+     NtGdiDeleteObjectApp( hdc_dst );
+     NtGdiDeleteObjectApp( hdc_src );
++    if (!ret) return FALSE;
+
+     window_surface_lock( surface->target_surface );
+     add_bounds_rect( &surface->target_surface->bounds, &dst );
+     window_surface_unlock( surface->target_surface );
+
+-    if (shape_changed)
+-    {
+-        HRGN hrgn = map_dpi_region( window_surface->shape_region, surface->dpi * surface->scale.den, surface->scale.num );
+-        window_surface_set_shape( surface->target_surface, hrgn );
+-        if (hrgn) NtGdiDeleteObjectApp( hrgn );
++    /* A new color key can produce exactly the same source shape bits. */
++    if (key != CLR_INVALID) key = RGB( GetBValue(key), GetGValue(key), GetRValue(key) );
++    window_surface_set_layered( surface->target_surface, key, window_surface->alpha_bits, window_surface->alpha_mask );
+
+-        window_surface_set_layered( surface->target_surface, window_surface->color_key,
+-                                    window_surface->alpha_bits, window_surface->alpha_mask );
+-    }
++    /* A region change can leave the source mask unchanged over transparent pixels. */
++    if (window_surface->shape_region &&
++        !(hrgn = map_dpi_region( window_surface->shape_region, surface->dpi * surface->scale.den,
++                                 surface->scale.num ))) return FALSE;
++    window_surface_set_shape( surface->target_surface, hrgn );
++    if (hrgn) NtGdiDeleteObjectApp( hrgn );
+
+-    window_surface_flush( surface->target_surface );
+-    return TRUE;
++    /* Retain the source damage if the driver could not present it. */
++    window_surface_lock( surface->target_surface );
++    ret = IsRectEmpty( &surface->target_surface->bounds );
++    window_surface_unlock( surface->target_surface );
++    /* Don't retry the stretch after every GDI primitive while buffers are busy. */
++    if (!ret) window_surface->draw_start_ticks = 0;
++    return ret;
+ }
+
+ static void scaled_surface_destroy( struct window_surface *window_surface )
+@@ -230,9 +259,62 @@
+
+ static void scaled_surface_set_target( struct scaled_surface *surface, struct window_surface *target, struct ratio scale )
+ {
+-    if (surface->target_surface) window_surface_release( surface->target_surface );
+     window_surface_add_ref( (surface->target_surface = target) );
+     surface->scale = scale;
++}
++
++/* Commit only after set_window_pos succeeds. A reentrant WindowPosChanged can
++ * replace the driver again, so keep both references until the callback returns. */
++void set_window_surface_target( struct window_surface *window_surface, struct window_surface_target *target )
++{
++    struct scaled_surface *surface = get_scaled_surface( window_surface );
++
++    window_surface_lock( window_surface );
++    surface->suspended++;
++    if (surface->target_surface != target->driver)
++    {
++        target->previous = surface->target_surface;
++        scaled_surface_set_target( surface, target->driver, target->scale );
++        surface->dpi = target->dpi;
++        surface->reclip = !!window_surface->clip_region;
++    }
++    window_surface_unlock( window_surface );
++}
++
++void resume_window_surface( struct window_surface *window_surface, struct window_surface *previous )
++{
++    struct scaled_surface *surface = get_scaled_surface( window_surface );
++    BOOL flush = FALSE;
++
++    window_surface_lock( window_surface );
++    if (previous && surface->painted && surface->target_surface != &dummy_surface)
++    {
++        window_surface->bounds = window_surface->rect;
++        OffsetRect( &window_surface->bounds, -window_surface->rect.left, -window_surface->rect.top );
++    }
++    if (!--surface->suspended)
++    {
++        if (surface->reclip) scaled_surface_set_clip( window_surface, NULL, 0 );
++        flush = surface->deferred;
++        surface->deferred = FALSE;
++    }
++    window_surface_unlock( window_surface );
++    if (flush)
++    {
++        struct window_surface *current;
++
++        /* The callback may have replaced or unregistered this surface. Serialize
++         * with registration in the same lock order as flush_window_surfaces. */
++        pthread_mutex_lock( &surfaces_lock );
++        LIST_FOR_EACH_ENTRY( current, &window_surfaces, struct window_surface, entry )
++            if (current == window_surface)
++            {
++                window_surface_flush( current );
++                break;
++            }
++        pthread_mutex_unlock( &surfaces_lock );
++    }
++    if (previous) window_surface_release( previous );
+ }
+
+ static struct window_surface *scaled_surface_create( HWND hwnd, const RECT *surface_rect, UINT dpi, struct ratio scale,
+@@ -275,18 +357,25 @@
+ }
+
+ void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_rect, struct ratio scale,
+-                            struct window_surface **window_surface )
++                            struct window_surface **window_surface, struct window_surface_target *target )
+ {
+-    struct window_surface *previous, *driver_surface;
++    struct window_surface *previous = *window_surface, *driver_surface = previous;
+     UINT dpi = get_dpi_for_window( hwnd );
+     RECT monitor_rect;
+
+     monitor_rect = get_surface_rect( map_dpi_rect( *surface_rect, dpi * scale.den, scale.num ) );
+-    if ((driver_surface = get_driver_window_surface( *window_surface, scale )))
++    if (previous)
+     {
+-        /* reuse the underlying driver surface only if it also matches the target monitor rect */
+-        if (EqualRect( &driver_surface->rect, &monitor_rect )) window_surface_add_ref( driver_surface );
+-        else window_surface_add_ref( (driver_surface = &dummy_surface) );
++        if (previous->funcs == &scaled_surface_funcs)
++        {
++            struct scaled_surface *surface = get_scaled_surface( previous );
++            window_surface_lock( previous );
++            driver_surface = surface->target_surface;
++            if (dpi != surface->dpi || memcmp( &surface->scale, &scale, sizeof(scale) )) driver_surface = &dummy_surface;
++        }
++        if (!EqualRect( &driver_surface->rect, &monitor_rect )) driver_surface = &dummy_surface;
++        window_surface_add_ref( driver_surface );
++        if (previous->funcs == &scaled_surface_funcs) window_surface_unlock( previous );
+     }
+
+     if (!user_driver->pCreateWindowSurface( hwnd, create_layered, &monitor_rect, &driver_surface ))
+@@ -307,26 +396,18 @@
+         return;
+     }
+
+-    /* reuse previous scaling surface, update its target to the driver surface */
+-    if ((previous = *window_surface) && previous->funcs == &scaled_surface_funcs)
++    /* Keep the candidate separate from a live scaling surface until commit. */
++    target->driver = driver_surface;
++    target->scale = scale;
++    target->dpi = dpi;
++    if (previous && previous->funcs == &scaled_surface_funcs) return;
++    if (previous) window_surface_release( previous );
++
++    if (!(*window_surface = scaled_surface_create( hwnd, surface_rect, dpi, scale, driver_surface )))
+     {
+-        struct scaled_surface *surface = get_scaled_surface( previous );
+-        scaled_surface_set_target( surface, driver_surface, scale );
++        target->driver = NULL;
+         window_surface_release( driver_surface );
+-        return;
+     }
+-    if (previous) window_surface_release( previous );
+-
+-    *window_surface = scaled_surface_create( hwnd, surface_rect, dpi, scale, driver_surface );
+-    window_surface_release( driver_surface );
+-}
+-
+-struct window_surface *get_driver_window_surface( struct window_surface *surface, struct ratio scale )
+-{
+-    if (!surface || surface == &dummy_surface) return surface;
+-    if (surface->funcs != &scaled_surface_funcs) return surface;
+-    if (memcmp( &get_scaled_surface( surface )->scale, &scale, sizeof(scale) )) return &dummy_surface;
+-    return get_scaled_surface( surface )->target_surface;
+ }
+
+ /* window surface common helpers */
+@@ -647,6 +728,19 @@
+     }
+
+     window_surface_unlock( surface );
++}
++
++static void invalidate_surface_attributes( struct window_surface *surface )
++{
++    if (surface->funcs == &scaled_surface_funcs)
++    {
++        struct scaled_surface *scaled = get_scaled_surface( surface );
++
++        /* A new backing store contains only the white allocation fill. Let the
++         * first draw apply its attributes instead of publishing that fill. */
++        if (scaled->suspended && !scaled->painted && IsRectEmpty( &surface->bounds )) return;
++    }
++    surface->bounds = surface->rect;
+ }
+
+ void window_surface_set_layered( struct window_surface *surface, COLORREF color_key, UINT alpha_bits, UINT alpha_mask )
+@@ -662,17 +756,17 @@
+         if (color_key != surface->color_key)
+         {
+             surface->color_key = color_key;
+-            surface->bounds = surface->rect;
++            invalidate_surface_attributes( surface );
+         }
+         if (alpha_bits != surface->alpha_bits)
+         {
+             surface->alpha_bits = alpha_bits;
+-            surface->bounds = surface->rect;
++            invalidate_surface_attributes( surface );
+         }
+         if (alpha_mask != surface->alpha_mask)
+         {
+             surface->alpha_mask = alpha_mask;
+-            surface->bounds = surface->rect;
++            invalidate_surface_attributes( surface );
+         }
+     }
+     window_surface_unlock( surface );
+@@ -721,13 +815,13 @@
+     {
+         NtGdiDeleteObjectApp( surface->shape_region );
+         surface->shape_region = 0;
+-        surface->bounds = surface->rect;
++        invalidate_surface_attributes( surface );
+     }
+     else if (shape_region && !NtGdiEqualRgn( shape_region, surface->shape_region ))
+     {
+         if (!surface->shape_region) surface->shape_region = NtGdiCreateRectRgn( 0, 0, 0, 0 );
+         NtGdiCombineRgn( surface->shape_region, shape_region, 0, RGN_COPY );
+-        surface->bounds = surface->rect;
++        invalidate_surface_attributes( surface );
+     }
+
+     window_surface_unlock( surface );
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -2272,7 +2272,8 @@
+ }
+
+ static struct window_surface *get_window_surface( HWND hwnd, UINT swp_flags, BOOL create_layered,
+-                                                  struct window_rects *rects, RECT *surface_rect )
++                                                  struct window_rects *rects, RECT *surface_rect,
++                                                  struct window_surface_target *target )
+ {
+     BOOL shaped, needs_surface, create_opaque, is_layered, is_child;
+     HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
+@@ -2321,7 +2322,7 @@
+     else if (create_layered || is_layered) needs_surface = TRUE;
+
+     if (needs_surface)
+-        create_window_surface( hwnd, create_layered, surface_rect, scale, &new_surface );
++        create_window_surface( hwnd, create_layered, surface_rect, scale, &new_surface, target );
+     else if (new_surface && new_surface != &dummy_surface)
+     {
+         window_surface_release( new_surface );
+@@ -2337,7 +2338,9 @@
+         if (!NtUserGetLayeredWindowAttributes( hwnd, &key, &alpha, &lwa_flags )) lwa_flags = 0;
+         if (lwa_flags & LWA_ALPHA) alpha_bits = alpha << 24;
+         if (!(lwa_flags & LWA_COLORKEY)) key = CLR_INVALID;
+-        window_surface_set_layered( new_surface, key, alpha_bits, 0 );
++        target->set_layered = TRUE;
++        target->color_key = key;
++        target->alpha_bits = alpha_bits;
+     }
+
+     return new_surface;
+@@ -2372,32 +2375,33 @@
+  *
+  * Backend implementation of SetWindowPos.
+  */
+-static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, struct window_surface *new_surface,
+-                              const struct window_rects *new_rects, const RECT *valid_rects )
++static BOOL apply_window_pos( HWND hwnd, HWND insert_after, UINT swp_flags, struct window_rects *new_rects,
++                              const RECT *valid_rects, struct window_surface **layered, RECT *layered_rect )
+ {
+     struct window_rects monitor_rects;
+     WND *win;
+     HWND owner_hint, surface_win = 0, toplevel;
++    struct window_surface_target target = {0};
+     struct ratio scale;
+     UINT dpi = get_thread_dpi();
+-    BOOL ret, is_layered, is_child, need_icons = FALSE;
++    BOOL ret = FALSE, is_layered, is_child, need_icons = FALSE;
+     struct window_rects old_rects;
+-    RECT extra_rects[3];
+-    struct window_surface *old_surface;
++    RECT extra_rects[3], rect;
++    struct window_surface *old_surface, *new_surface;
+     HICON icon, icon_small;
+     ICONINFO ii, ii_small;
+
++    new_surface = get_window_surface( hwnd, swp_flags, !!layered, new_rects, layered_rect ? layered_rect : &rect, &target );
+     toplevel = NtUserGetAncestor( hwnd, GA_ROOT );
+     is_layered = new_surface && new_surface->alpha_mask;
+     is_child = toplevel && toplevel != hwnd;
+
+     if (is_child) scale = get_win_monitor_scale( toplevel );
+-    else monitor_dpi_from_rect( new_rects->window, dpi, &scale );
+
+     get_window_rects( hwnd, COORDS_PARENT, &old_rects, dpi );
+-    if (IsRectEmpty( &valid_rects[0] ) || is_layered) valid_rects = NULL;
++    if (!valid_rects || IsRectEmpty( &valid_rects[0] ) || is_layered) valid_rects = NULL;
+
+-    if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) return FALSE;
++    if (!(win = get_win_ptr( hwnd )) || win == WND_DESKTOP || win == WND_OTHER_PROCESS) goto done;
+     old_surface = win->surface;
+     if (old_surface != new_surface) swp_flags |= SWP_FRAMECHANGED;  /* force refreshing non-client area */
+
+@@ -2455,6 +2459,8 @@
+
+     if (ret)
+     {
++        if (target.driver) set_window_surface_target( new_surface, &target );
++        if (target.set_layered) window_surface_set_layered( new_surface, target.color_key, target.alpha_bits, 0 );
+         update_surface_region( surface_win );
+         if (((swp_flags & SWP_AGG_NOPOSCHANGE) != SWP_AGG_NOPOSCHANGE) ||
+             (swp_flags & (SWP_HIDEWINDOW | SWP_SHOWWINDOW | SWP_STATECHANGED | SWP_FRAMECHANGED)))
+@@ -2559,11 +2565,16 @@
+         if (owner_hint) owner_hint = NtUserGetAncestor(owner_hint, GA_ROOT);
+
+         user_driver->pWindowPosChanged( hwnd, insert_after, owner_hint, swp_flags, &monitor_rects,
+-                                        get_driver_window_surface( new_surface, scale ) );
++                                        target.driver ? target.driver : new_surface );
++        if (target.driver) resume_window_surface( new_surface, target.previous );
+         invalidate_opengl_swapchains( toplevel, hwnd );
+         update_client_surfaces( toplevel );
+     }
+
++done:
++    if (target.driver) window_surface_release( target.driver );
++    if (ret && layered) *layered = new_surface;
++    else if (new_surface) window_surface_release( new_surface );
+     return ret;
+ }
+
+@@ -2818,9 +2829,7 @@
+      * source actually supplies per-pixel alpha, without changing the public flags. */
+     if ((flags & ULW_ALPHA) && blend && (blend->AlphaFormat & AC_SRC_ALPHA)) flags |= WINE_ULW_SRC_ALPHA;
+
+-    surface = get_window_surface( hwnd, swp_flags, TRUE, &new_rects, &surface_rect );
+-    apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, NULL );
+-    if (!surface) return FALSE;
++    if (!apply_window_pos( hwnd, 0, swp_flags, &new_rects, NULL, &surface, &surface_rect ) || !surface) return FALSE;
+
+     if (!hdc_src || surface == &dummy_surface || NtUserWindowFromDC( hdc_src ) == hwnd)
+     {
+@@ -4166,8 +4175,7 @@
+ /* NtUserSetWindowPos implementation */
+ BOOL set_window_pos( WINDOWPOS *winpos, int parent_x, int parent_y )
+ {
+-    RECT valid_rects[2], surface_rect;
+-    struct window_surface *surface;
++    RECT valid_rects[2];
+     struct window_rects old_rects, new_rects;
+     UINT orig_flags, context;
+     BOOL ret = FALSE;
+@@ -4230,14 +4238,8 @@
+
+     calc_ncsize( winpos, &old_rects, &new_rects, valid_rects, parent_x, parent_y );
+
+-    surface = get_window_surface( winpos->hwnd, winpos->flags, FALSE, &new_rects, &surface_rect );
+-    if (!apply_window_pos( winpos->hwnd, winpos->hwndInsertAfter, winpos->flags, surface,
+-                           &new_rects, valid_rects ))
+-    {
+-        if (surface) window_surface_release( surface );
+-        goto done;
+-    }
+-    if (surface) window_surface_release( surface );
++    if (!apply_window_pos( winpos->hwnd, winpos->hwndInsertAfter, winpos->flags, &new_rects,
++                           valid_rects, NULL, NULL )) goto done;
+
+     if (winpos->flags & SWP_HIDEWINDOW)
+     {
+@@ -5013,8 +5015,7 @@
+     static const UINT swp_flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE |
+                                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW;
+     UINT context;
+-    RECT valid_rects[2], surface_rect;
+-    struct window_surface *surface;
++    RECT valid_rects[2];
+     struct window_rects new_rects;
+
+     if (!is_current_thread_window( hwnd ))
+@@ -5027,9 +5028,7 @@
+     get_window_rects( hwnd, COORDS_PARENT, &new_rects, get_thread_dpi() );
+     valid_rects[0] = valid_rects[1] = new_rects.client;
+
+-    surface = get_window_surface( hwnd, swp_flags, FALSE, &new_rects, &surface_rect );
+-    apply_window_pos( hwnd, 0, swp_flags, surface, &new_rects, valid_rects );
+-    if (surface) window_surface_release( surface );
++    apply_window_pos( hwnd, 0, swp_flags, &new_rects, valid_rects, NULL, NULL );
+
+     set_thread_dpi_awareness_context( context );
+ }
+@@ -5982,13 +5981,11 @@
+ {
+     WCHAR base_nameW[MAX_ATOM_LEN + 1];
+     UINT win_dpi;
+-    struct window_surface *surface;
+     struct window_rects new_rects;
+     CBT_CREATEWNDW cbtc;
+     HWND hwnd, toplevel, owner = 0;
+     CREATESTRUCTW cs;
+     INT sw = SW_SHOW;
+-    RECT surface_rect;
+     UINT context;
+     WND *win;
+
+@@ -6169,13 +6166,7 @@
+     if (cs.y > 0x7fffffff - cy) new_rects.window.bottom = 0x7fffffff;
+     new_rects.client = new_rects.window;
+
+-    surface = get_window_surface( hwnd, SWP_NOZORDER | SWP_NOACTIVATE, FALSE, &new_rects, &surface_rect );
+-    if (!apply_window_pos( hwnd, 0, SWP_NOZORDER | SWP_NOACTIVATE, surface, &new_rects, NULL ))
+-    {
+-        if (surface) window_surface_release( surface );
+-        goto failed;
+-    }
+-    if (surface) window_surface_release( surface );
++    if (!apply_window_pos( hwnd, 0, SWP_NOZORDER | SWP_NOACTIVATE, &new_rects, NULL, NULL, NULL )) goto failed;
+
+     /* send WM_NCCREATE */
+
+@@ -6208,9 +6199,7 @@
+         send_message( hwnd, WM_NCCALCSIZE, FALSE, (LPARAM)&new_rects.client );
+         map_window_points( 0, parent, (POINT *)&new_rects.client, 2, win_dpi );
+
+-        surface = get_window_surface( hwnd, SWP_NOACTIVATE, FALSE, &new_rects, &surface_rect );
+-        apply_window_pos( hwnd, insert_after, SWP_NOACTIVATE, surface, &new_rects, NULL );
+-        if (surface) window_surface_release( surface );
++        apply_window_pos( hwnd, insert_after, SWP_NOACTIVATE, &new_rects, NULL, NULL, NULL );
+     }
+     else goto failed;
+
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -45,9 +45,19 @@
+
+ /* dce.c */
+ extern struct window_surface dummy_surface;
++struct window_surface_target
++{
++    struct window_surface *driver, *previous;
++    struct ratio scale;
++    UINT dpi;
++    BOOL set_layered;
++    COLORREF color_key;
++    UINT alpha_bits;
++};
+ extern void create_window_surface( HWND hwnd, BOOL create_layered, const RECT *surface_rect, struct ratio scale,
+-                                   struct window_surface **window_surface );
+-extern struct window_surface *get_driver_window_surface( struct window_surface *surface, struct ratio scale );
++                                   struct window_surface **window_surface, struct window_surface_target *target );
++extern void set_window_surface_target( struct window_surface *surface, struct window_surface_target *target );
++extern void resume_window_surface( struct window_surface *surface, struct window_surface *previous );
+ extern void erase_now( HWND hwnd, UINT rdw_flags );
+ extern void flush_window_surfaces( BOOL idle );
+ extern void move_window_bits( HWND hwnd, const struct window_rects *rects, const RECT *valid_rects );
