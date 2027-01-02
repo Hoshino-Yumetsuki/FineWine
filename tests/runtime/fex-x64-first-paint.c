@@ -36,6 +36,42 @@ static void checkpoint(HWND hwnd, const char *title)
     REQUIRE(GetMessageA(&msg, hwnd, WM_SYSCOMMAND, WM_SYSCOMMAND) > 0 && msg.wParam == SC_CLOSE);
 }
 
+static void test_child_move(const WNDCLASSA *cls)
+{
+    const UINT flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+    const COLORREF green = RGB(0x15, 0x96, 0x48);
+    const RECT tile = {0, 0, 64, 64};
+    RECT bounds;
+    HWND parent = CreateWindowExA(WS_EX_NOACTIVATE, cls->lpszClassName, "FWChildMove", WS_POPUP,
+                                  0, 0, 256, 256, NULL, NULL, cls->hInstance, NULL);
+    REQUIRE(parent && GetDpiForWindow(parent) == 96);
+    HWND child = CreateWindowExA(0, cls->lpszClassName, "", WS_CHILD | WS_VISIBLE,
+                                 16, 64, 64, 64, parent, NULL, cls->hInstance, NULL);
+    REQUIRE(child);
+    ShowWindow(parent, SW_SHOWNA);
+    REQUIRE(ValidateRect(parent, NULL) && ValidateRect(child, NULL));
+    checkpoint(parent, "move-ready");
+
+    REQUIRE(IsWindowVisible(child) && !GetUpdateRect(child, NULL, FALSE));
+    REQUIRE(SetWindowPos(child, NULL, 112, 64, 0, 0, flags));
+    REQUIRE(GetWindowRect(child, &bounds) && bounds.left == 112 && bounds.top == 64);
+    checkpoint(parent, "untouched-move");
+
+    HBRUSH brush = CreateSolidBrush(green);
+    HDC dc = GetDC(child);
+    REQUIRE(brush && dc && FillRect(dc, &tile, brush));
+    REQUIRE(ReleaseDC(child, dc) && GdiFlush() && DeleteObject(brush));
+    checkpoint(parent, "painted");
+    REQUIRE(SetWindowPos(child, NULL, 16, 64, 0, 0, flags));
+    checkpoint(parent, "painted-move");
+
+    /* The parent has no WS_CLIPCHILDREN, so sample the copied tile through its DC. */
+    dc = GetDC(parent);
+    REQUIRE(dc && GetPixel(dc, 48, 96) == green);
+    REQUIRE(ReleaseDC(parent, dc));
+    REQUIRE(DestroyWindow(parent));
+}
+
 int main(void)
 {
     WNDCLASSA cls = {.lpfnWndProc = proc, .lpszClassName = "FWFirstPaint", .hInstance = GetModuleHandleA(NULL)};
@@ -61,6 +97,8 @@ int main(void)
     checkpoint(hwnd, "white");
     REQUIRE(SetLayeredWindowAttributes(hwnd, RGB(255, 255, 255), 255, LWA_COLORKEY));
     checkpoint(hwnd, "rekeyed");
-    REQUIRE(DestroyWindow(hwnd) && UnregisterClassA(cls.lpszClassName, cls.hInstance));
+    REQUIRE(DestroyWindow(hwnd));
+    test_child_move(&cls);
+    REQUIRE(UnregisterClassA(cls.lpszClassName, cls.hInstance));
     return 0;
 }
