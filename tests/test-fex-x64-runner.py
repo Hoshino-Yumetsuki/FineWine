@@ -445,6 +445,34 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
                         path.chmod(0o700)
         return runner, host, app
 
+    def test_shared_native_digests_are_explicit_path_bound_and_cached_only_for_this_call(self):
+        runner, host, app = self.staged_settings()
+        shutil.copy(host, app)
+        manifest = runpy.run_path(str(RUNNER.with_name('build.py')))['graphics_manifest']
+        manifest(self.root, False, signed_display=host, settings=True)
+        record = json.loads((self.root / 'backend.json').read_bytes())['presentation']
+        name = 'x86_64-windows/user32.dll'
+        path = runner['WINE_LIB'] + name
+        self.assertEqual(record['nativeUI'][name], 'settings')
+        expected = record['settings'][path]
+        features = runner['presentation_features']
+        check = Mock(wraps=runner['component_matches'])
+        font = 'fex.native-font.v1'
+        with patch.dict(features.__globals__, ROOT=self.root, component_matches=check):
+            self.assertIn(font, features(record))
+            self.assertEqual(sum(c.args[0] == path for c in check.call_args_list), 1)
+            del record['settings'][path]
+            self.assertNotIn(font, features(record))
+            record['settings'][path] = expected
+            for bad in (None, True, [], 'x86_64-windows/kernelbase.dll', '0' * 64):
+                record['nativeUI'][name] = bad
+                self.assertNotIn(font, features(record))
+            record['nativeUI'][name] = expected
+            self.assertIn(font, features(record))
+            record['nativeUI'][name] = 'settings'
+            (self.root / path).write_bytes(b'replaced')
+            self.assertNotIn(font, features(record))
+
     def test_live_metalfx_requires_signed_marker_plan_and_both_supervisors(self):
         _, host, app = self.staged_settings()
         manifest = runpy.run_path(str(RUNNER.with_name('build.py')))['graphics_manifest']

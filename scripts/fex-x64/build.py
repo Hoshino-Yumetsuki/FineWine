@@ -96,9 +96,18 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
             for feature, consumers in runner['SETTINGS_CONSUMERS'].items():
                 if feature != 'fex.pipeline-archive.v1' or shader_activity:
                     paths.update(consumers)
-            config['presentation']['settings'] = {
-                path: hashlib.sha256((output / path).read_bytes()).hexdigest() for path in sorted(paths)
-            }
+            # The same PE/Unix module often owns both a control and a setting.
+            # Keep a single digest per path in the bounded preflight receipt;
+            # only an explicit reference can stand in for the UI digest.
+            ui = config['presentation'].get('nativeUI', {})
+            digests = {}
+            for path in sorted(paths):
+                name = path.removeprefix(runner['WINE_LIB'])
+                if name != path and name in ui:
+                    digests[path], ui[name] = ui[name], 'settings'
+                else:
+                    digests[path] = hashlib.sha256((output / path).read_bytes()).hexdigest()
+            config['presentation']['settings'] = digests
             # Bind the live marker to this exact signed WSD. Re-sealing a
             # staged legacy runner or relay must not grant live controls.
             current_relay = all(config['presentation']['settings'][p] == hashlib.sha256((HERE / p).read_bytes()).hexdigest()

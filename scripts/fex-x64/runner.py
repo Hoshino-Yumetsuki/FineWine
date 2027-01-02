@@ -1027,15 +1027,9 @@ def settings_digest(record, feature):
     return hashlib.sha256(''.join(parts).encode('ascii')).hexdigest()
 
 
-def settings_features(receipt, only=None):
+def settings_features(receipt, matches, only=None):
     if not isinstance(receipt, dict) or not all(component_matches(p, receipt.get(p)) for p in SETTINGS_COMMON):
         return []
-
-    # Shared consumers (especially Unix ntdll) are hashed once per check,
-    # never across requests, so a replaced image invalidates the next launch.
-    @cache
-    def matches(path):
-        return component_matches(path, receipt.get(path), executable=False)
 
     features = [name for name, consumers in SETTINGS_CONSUMERS.items()
                 if (only is None or name in only) and all(matches(p) for p in consumers)]
@@ -1084,7 +1078,15 @@ def presentation_features(record, *, settings_only=None):
     # renderer. A stock DXMT framework has the exact same on-disk name.
     if not isinstance(record, dict) or not component_matches('bin/FineWineRunnerPlan', record.get('plan')):
         return []
-    features = settings_features(record.get('settings'), settings_only)
+    receipt = record.get('settings')
+
+    # Cache only this preflight, not the next hello/launch. Names come from
+    # the fixed consumer tables, never from the receipt or the prefix.
+    @cache
+    def matches(path):
+        return isinstance(receipt, dict) and component_matches(path, receipt.get(path), executable=False)
+
+    features = settings_features(receipt, matches, settings_only)
     if record.get('compatibilityOptions') is not True and 'fex.compatibility-options.v1' in features:
         features.remove('fex.compatibility-options.v1')
     for feature, (_, marker) in SEALED_SETTINGS.items():
@@ -1105,6 +1107,14 @@ def presentation_features(record, *, settings_only=None):
             features.append('fex.dxmt-recipes.v1')
     ui = record.get('nativeUI')
     if isinstance(ui, dict):
+        @cache
+        def native_matches(path):
+            digest = ui.get(path)
+            if digest == 'settings':
+                return matches(WINE_LIB + path)
+            # Legacy receipts and UI-only images have an inline digest.
+            return component_matches(WINE_LIB + path, digest, executable=False)
+
         extensions = record.get('nativeExtensions')
         for feature, images in NATIVE_UI.items():
             if feature in NATIVE_MARKERS and (not isinstance(extensions, list) or feature not in extensions):
@@ -1114,7 +1124,7 @@ def presentation_features(record, *, settings_only=None):
             if feature == 'fex.native-controls.v1' and 'fex.appearance.v1' not in features:
                 continue
             # Wine loads guest images as data, including 0644 PE files.
-            if all(component_matches(WINE_LIB + path, ui.get(path), executable=False) for path in images):
+            if all(native_matches(path) for path in images):
                 features.append(feature)
     return features
 
