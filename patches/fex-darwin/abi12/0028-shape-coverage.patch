@@ -1,0 +1,78 @@
+win32u: skip inactive tests when building a layered window shape
+
+An alpha-only surface needs just one masked comparison against zero.
+A keyed surface without alpha needs just the color comparison. Select
+the mask once per row instead of comparing each group of eight pixels
+twice. Keep both tests when both modes are active, and intersect their
+result with the existing region bits in a single write.
+
+Generated-by: LLM
+
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -392,13 +392,6 @@
+     return gdi_bits.ptr;
+ }
+
+-static BYTE shape_from_alpha_mask( UINT32 *bits, UINT32 alpha_mask, UINT32 alpha )
+-{
+-    BYTE i, bit, mask = 0;
+-    for (i = 0, bit = 7; i < 8; i++, bit--) mask |= ((bits[i] & alpha_mask) == alpha) << bit;
+-    return ~mask;
+-}
+-
+ static BYTE shape_from_color_key_16( UINT16 *bits, UINT16 color_mask, UINT16 color_key )
+ {
+     BYTE i, bit, mask = 0;
+@@ -406,7 +399,7 @@
+     return ~mask;
+ }
+
+-static BYTE shape_from_color_key_32( UINT32 *bits, UINT32 color_mask, UINT32 color_key )
++static BYTE shape_from_mask_32( const UINT32 *bits, UINT32 color_mask, UINT32 color_key )
+ {
+     BYTE i, bit, mask = 0;
+     for (i = 0, bit = 7; i < 8; i++, bit--) mask |= ((bits[i] & color_mask) == color_key) << bit;
+@@ -479,7 +472,7 @@
+     case 24: case 32:
+     {
+         BYTE *shape = shape_bits, *color = color_bits;
+-        UINT color_mask, alpha = 0;
++        UINT color_mask;
+
+         if (color_key == CLR_INVALID) color_mask = 0;
+         else if (color_info->bmiHeader.biCompression == BI_RGB) color_mask = 0xffffff;
+@@ -489,17 +482,28 @@
+             color_mask = masks[0] | masks[1] | masks[2];
+         }
+         if (!alpha_mask && !color_mask) break;
+-        if (!alpha_mask) alpha = -1;
+
+         color += dirty->top * color_stride;
+         shape += dirty->top * shape_stride;
+
+         for (y = dirty->top; y < dirty->bottom; y++, color += color_stride, shape += shape_stride)
+         {
+-            for (x = dirty->left; x < dirty->right; x += 8)
++            const UINT32 *pixels = (const UINT32 *)color;
++
++            /* Alpha alone is a masked color key of zero. */
++            if (!alpha_mask || color_key == CLR_INVALID)
+             {
+-                shape[x / 8] &= shape_from_alpha_mask( (UINT32 *)color + x, alpha_mask, alpha );
+-                shape[x / 8] &= shape_from_color_key_32( (UINT32 *)color + x, color_mask, color_key );
++                UINT mask = alpha_mask ? alpha_mask : color_mask;
++                UINT key = alpha_mask ? 0 : color_key;
++
++                for (x = dirty->left; x < dirty->right; x += 8)
++                    shape[x / 8] &= shape_from_mask_32( pixels + x, mask, key );
++            }
++            else
++            {
++                for (x = dirty->left; x < dirty->right; x += 8)
++                    shape[x / 8] &= shape_from_mask_32( pixels + x, color_mask, color_key ) &
++                                    shape_from_mask_32( pixels + x, alpha_mask, 0 );
+             }
+         }
+         break;
