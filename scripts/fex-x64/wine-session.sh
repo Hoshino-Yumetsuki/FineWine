@@ -44,6 +44,9 @@ needs_update() {
 bootstrap() {
     # Suppress addon installation only in the boot family. Drain it before
     # launching with the original overrides so .NET can load mscoree again.
+    # A one-shot preparation has no client to reuse the idle server. Only
+    # prestart it for an existing directory; Wine creates a fresh prefix itself.
+    if [ -f /request/prepare ] && [ -d "$WINEPREFIX" ]; then wineserver -p0; fi
     boot_rc=0
     WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}mscoree,mshtml=" wine "$@" >&2 || boot_rc=$?
     wineserver -w
@@ -111,20 +114,26 @@ check_proton_mounts() {
 if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then check_proton_mounts; fi
 read_stamp
 if [ ! -f "$ready" ] || needs_update; then
-    # wineboot writes the timestamp *before* installing. Invalidate the old
-    # marker first so a failed upgrade is retried even if the stamp advanced.
-    rm -f "$ready"
-    if [ -f /request/prepare ] && [ ! -d "$WINEPREFIX" ]; then
-        # ntdll already runs --init for a fresh prefix. Avoid installing the
-        # INF twice. Existing and interrupted setups must still force it.
+    if [ -f /request/prepare ] && { [ ! -d "$WINEPREFIX" ] || [ -f "$ready" ]; }; then
+        # ntdll's --init installs the INF on first boot AND when the stamp
+        # changes in a completed prefix. Don't force a second installation.
         set -- wineboot.exe --restart
     elif [ -f /request/prepare ] || [ "$recorded" = "$inf_time" ]; then
+        # Interrupted setup may already have advanced the stamp. Force repair;
         # --restart avoids running startup programs under overrides.
         set -- wineboot.exe --update --restart
     else
         set -- cmd.exe /d /c exit 0
     fi
+    # Invalidate the old marker before any server or Wine process starts.
+    rm -f "$ready"
     run_prefix_setup bootstrap "$@"
+    if [ -f /request/prepare ] && [ "$2" = --update ]; then
+        # A forced repair can queue replacements for DLLs already in use.
+        # Unlike a launch, preparation has no following client to finish those
+        # pending renames. Drain a clean boot before reporting readiness.
+        run_prefix_setup bootstrap wineboot.exe --restart
+    fi
     # Readiness records Wine's successful update, independent of the mounts.
     touch "$ready"
     if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then check_proton_mounts; fi

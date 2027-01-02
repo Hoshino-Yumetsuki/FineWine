@@ -28,6 +28,7 @@ detach_dll() {
 case "$1" in
     cmd.exe|wineboot.exe)
         record "$*"
+        if [ "$MODE" = repair-restart-fail ] && [ "$*" = 'wineboot.exe --restart' ]; then exit 26; fi
         if [ ! -d "$WINEPREFIX" ]; then
             mkdir -p "$WINEPREFIX/drive_c/windows/system32" "$WINEPREFIX/dosdevices"
             ln -s ../drive_c "$WINEPREFIX/dosdevices/c:"
@@ -154,6 +155,8 @@ exec /usr/bin/stat {flags} "$HOME/wine.inf"\n'''
 
     boot = [f'cmd.exe /d /c exit 0|{BOOT}', f'server -w|{NORMAL}']
     update = [f'wineboot.exe --update --restart|{BOOT}', f'server -w|{NORMAL}']
+    prepare_restart = [f'server -p0|{NORMAL}', f'wineboot.exe --restart|{BOOT}', f'server -w|{NORMAL}']
+    prepare_repair = [f'server -p0|{NORMAL}', *update, *prepare_restart]
     registry_import = [fr'regedit.exe /S Z:\request\fonts.reg|{NORMAL}', f'server -w|{NORMAL}']
     launch = [f'server -p0|{NORMAL}', f'app|{NORMAL}', f'server -w|{NORMAL}']
 
@@ -186,8 +189,44 @@ exec /usr/bin/stat {flags} "$HOME/wine.inf"\n'''
         self.assertEqual((self.home / 'result/exit-code').read_text().strip(), '0')
         self.assertFalse((self.windows / 'system32/probe.exe').exists())
         self.ready.unlink()
-        self.assertEqual(self.session(), self.update + setup)
+        self.assertEqual(self.session(), self.prepare_repair + setup)
         self.assertEqual(self.session(), setup)
+
+    def test_prepare_completed_prefix_installs_once_on_upgrade_and_downgrade(self):
+        self.session()
+        (self.home / 'request').mkdir(exist_ok=True)
+        prepare = self.home / 'request/prepare'
+        prepare.touch()
+        (self.home / 'result').mkdir()
+        for version in (1750000000, 1600000000):
+            with self.subTest(version=version):
+                os.utime(self.inf, (version, version))
+                self.assertEqual(self.session(), self.prepare_restart)
+                self.assertEqual(self.stamp.read_text().strip(), str(version))
+                self.assertTrue(self.ready.is_file())
+                self.assertEqual(self.session(), [])
+        prepare.unlink()
+        self.assertEqual(self.session(), self.launch)
+
+    def test_prepare_failed_upgrade_retries_even_after_stamp_advanced(self):
+        self.session()
+        (self.home / 'request').mkdir(exist_ok=True)
+        (self.home / 'request/prepare').touch()
+        (self.home / 'result').mkdir()
+        result = self.home / 'result/exit-code'
+        for mode, code in [('start-fail', 22), ('stale', 4), ('fail', 23), ('wait-fail', 24)]:
+            with self.subTest(mode=mode):
+                self.stamp.write_text('123\n')
+                result.unlink(missing_ok=True)
+                self.session(mode, status=code)
+                self.assertFalse(result.exists())
+                self.assertFalse(self.ready.exists())
+                self.assertEqual(self.session('repair-restart-fail', status=26), self.prepare_repair)
+                self.assertFalse(result.exists())
+                self.assertFalse(self.ready.exists())
+                self.assertEqual(self.session(), self.prepare_repair)
+                self.assertTrue(self.ready.is_file())
+                self.assertEqual(result.read_text().strip(), '0')
 
     def test_preparation_never_publishes_failed_import(self):
         self.session()
