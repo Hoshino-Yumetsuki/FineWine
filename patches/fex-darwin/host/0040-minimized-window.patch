@@ -1,0 +1,145 @@
+wsd: restore an ordered-out window on explicit Dock reopen
+
+An application without a minimize button has no Dock tile to restore.
+When a launcher is still visible, let an explicit Dock reopen bring back
+one independent window that was minimized from the screen. Ordinary
+activation must leave the launcher in front.
+
+Test: tests/winemac/run-fex-reopen.sh <prepared wsd>
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -298,7 +298,7 @@
+ @property NSRect overlayPx;
+ @property NSWindowStyleMask savedStyle;
+ /* WINDOW_MINIMIZE ordered it out (no minimize button, so not in the Dock): it shows again when restored */
+-@property BOOL minimizedOut;
++@property BOOL minimizedOut, minimizedFromScreen;
+ @property BOOL topmost; /* WSD_STYLE_TOPMOST (HWND_TOPMOST): above the windows that are not */
+ /* the mac keycodes the client was last told are down */
+ @property(strong) NSMutableIndexSet *heldKeys;
+@@ -1746,11 +1746,15 @@
+ }
+ - (void)minimize:(BOOL)on {
+   NSWindow *w = self.window;
++  /* A hide immediately followed by a minimize still counts as taking a
++   * window off screen. A window created hidden need never have been there. */
++  BOOL visible = on && w.visible;
+   if (on && self.pendingHide) [self hideNow]; /* hidden, then minimized: in that order, as without the delay */
+   if (on && !w.miniaturized && !self.minimizedOut) {
+     if (w.styleMask & NSWindowStyleMaskMiniaturizable) [w miniaturize:nil];
+     else {
+       self.minimizedOut = YES;
++      self.minimizedFromScreen = visible;
+       sync_cursor();
+       [w orderOut:nil];
+       adjust_levels(NSApp.active);
+@@ -2236,6 +2240,9 @@
+     update_display(nil, NO); /* the desktop may have changed before didExit */
+   }
+   self.spaceEntering = self.spaceExiting = NO;
++  /* AppKit can order the window back in while leaving its Space. A
++   * minimize during the transition still stands unless the client restored it. */
++  if (self.minimizedOut && self.window.visible) [self.window orderOut:nil];
+   [self syncFamily];
+   [self applyWindowMode];
+   [self logState:"space-ended"];
+@@ -2878,7 +2885,7 @@
+     NEED(wsd_window_flag);
+     WsdWindow *w = [self win:m->window_id req:type];
+     if (!w) break;
+-    w.minimizedOut = NO;
++    w.minimizedOut = NO; /* a real hide supersedes a minimize, even before -hideSoon runs */
+     if (m->value) {
+       if (w.pendingHide) {
+         w.pendingHide = 0; /* still on screen: the hide never happened */
+@@ -3508,4 +3515,14 @@
+       for (WsdWindow *w in c.windows.allValues) [w keepPixelsFromScale:scale_for_mode(w.window, old_w, old_h)];
+   if (!screens_changed() && client && !client.dead)
+     [client send:WSD_EV_DISPLAY payload:&g_display len:sizeof(g_display) extra:nil];
++}
++
++/* With another window open, a Dock click is the only way back to an
++ * ordered-out root. Native miniatures already have their own Dock tiles.
++ * Check the logical owner too: Cocoa children detach while hidden. */
++static BOOL can_reopen_ordered_out(WsdWindow *w) {
++  NSWindow *window = w.window;
++  return w.minimizedOut && w.minimizedFromScreen && !window.visible && !window.miniaturized && !w.miniaturizing &&
++         !w.popupOwner && !w.ownerTarget.cookie && window.canBecomeMainWindow && !window.sheetParent &&
++         !window.attachedSheet && !window.ignoresMouseEvents && window.alphaValue > 0 && !w.sourceAlpha && !w.keyed;
+ }
+@@ -3513,27 +3530,36 @@
+ /* Back in wsd (Cmd-Tab, the Dock) with none of its windows visible: the largest of those in the Dock or minimized out
+  * of sight comes back, as Wine's Mac driver brings one back (-unminimizeWindowIfNoneVisible). A game in exclusive
+  * fullscreen minimizes itself when it goes to the background (Wine's D3D9, Unreal), and nothing was left to come back
+  * to. The client hears it as the user's restore (EV_MINIMIZE 0). */
+-static void unminimize_if_none_visible(void) {
++static BOOL unminimize_largest(BOOL orderedOutOnly) {
+   WsdWindow *best = nil;
+   double area = 0;
+-  for (WsdClient *c in g_clients)
+-    for (WsdWindow *w in c.windows.allValues) {
+-      if (w.shown) return;
+-      NSSize sz = w.window.frame.size;
+-      if ((w.window.miniaturized || w.minimizedOut) && sz.width * sz.height > area) {
+-        area = sz.width * sz.height;
++  for (WsdClient *c in g_clients) {
++    if (c.dead) continue;
++    for (WsdWindow *w in c.windows.objectEnumerator) {
++      NSWindow *window = w.window;
++      if (w.pendingHide || window.delegate != w) continue;
++      if (orderedOutOnly ? !can_reopen_ordered_out(w) : !w.minimizedOut && !window.miniaturized) continue;
++      NSSize sz = window.frame.size;
++      double size = sz.width * sz.height;
++      /* Window numbers, unlike client slots, are unique across connections. */
++      if (size > area || (best && size == area && window.windowNumber < best.window.windowNumber)) {
++        area = size;
+         best = w;
+       }
+     }
+-  if (!best) return;
+-  LOG("window %u comes back: no window was visible", best.windowId);
++  }
++  if (!best) return NO;
++  if (!orderedOutOnly) LOG("window %u comes back: no window was visible", best.windowId);
+   if (best.window.miniaturized) {
+     [best.window deminiaturize:nil]; /* -windowDidDeminiaturize: tells the client */
+-    return;
++    return YES;
+   }
+   best.minimizedOut = NO;
+   [best orderInFront:YES];
++  /* Becoming key can send events and synchronously close the client. */
++  if (best.client.windows[@(best.windowId)] != best) return YES;
+   struct wsd_window_flag f = {best.windowId, 0};
+   [best sendEvent:WSD_EV_MINIMIZE payload:&f len:sizeof(f) extra:nil];
++  return YES;
+ }
+@@ -3541,3 +3567,12 @@
++/* Return NO only when another client window is already on screen. */
++static BOOL unminimize_if_none_visible(void) {
++  for (WsdClient *c in g_clients)
++    for (WsdWindow *w in c.windows.objectEnumerator)
++      if (w.shown) return NO;
++  unminimize_largest(NO);
++  return YES;
++}
++
+ /* Whether the quit is a logout, a restart or a shutdown: the reason the Apple event gives, as Wine's Mac driver reads
+  * it (-applicationShouldTerminate:). */
+ static BOOL session_ending(void) {
+@@ -3636,8 +3671,9 @@
+ - (void)applicationWillHide:(NSNotification *)n { restore_input_state(); }
+ - (void)applicationDidUnhide:(NSNotification *)n { sync_cursor(); }
+ - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)flag {
+-  unminimize_if_none_visible();
+-  return YES;
++  if (unminimize_if_none_visible()) return YES;
++  if (app.modalWindow || app.keyWindow.sheetParent) return YES;
++  return !unminimize_largest(YES); /* leave normal reopening to AppKit if we did not handle it */
+ }
+ - (void)applicationDidBecomeActive:(NSNotification *)n {
+   g_under_overlay = NO;
