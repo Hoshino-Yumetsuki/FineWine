@@ -10,6 +10,23 @@ struct ProgramEditTarget: Identifiable {
     let revision: Int
     var id: UUID { original.id }
     var keyed: Bool { prefix.isFEXMetadataPrefix && original.runnerKey != nil }
+    var editsCommandLine: Bool { prefix.isFEXMetadataPrefix && original.isCommand && !keyed }
+
+    var launchText: String {
+        RunCommandTarget.line(original.windowsPath, arguments: original.arguments, fex: prefix.isFEXMetadataPrefix)
+    }
+
+    /// Saved FEX commands have one editable Open line, just like Run. Keep the
+    /// entry's identity and options, not a newly constructed Program. A failed
+    /// parse must invalidate the target, never fall back to the old executable.
+    func launchInput(_ input: Program, text: String) -> (program: Program, arguments: String) {
+        guard editsCommandLine else { return (input, text) }
+        let command = RunCommandTarget.parseFEXLine(text, in: prefix)
+        var program = input
+        program.windowsPath = command?.windowsPath ?? ""
+        program.arguments = command?.arguments ?? []
+        return (program, program.arguments.map(ProgramScanner.quotedArgument).joined(separator: " "))
+    }
 
     func current(_ candidate: Prefix?, revision: Int, busy: Bool) -> Prefix? {
         guard !busy, revision == self.revision, let candidate, OpenedFilePresenter.sameTarget(prefix, candidate),
@@ -34,19 +51,17 @@ struct ProgramEditTarget: Identifiable {
         guard input.id == id, input.runnerKey == original.runnerKey, input.isCommand == original.isCommand,
               input.shortcutPath == original.shortcutPath, OpenedFilePresenter.sameTarget(prefix, current) else { throw unavailable }
         var program = input
-        program.name = input.name.trimmingCharacters(in: .whitespaces)
-        guard !program.name.isEmpty else { throw FineWineError(tr("editor.name_label")) }
         guard prefix.isFEXMetadataPrefix else {
+            program.name = input.name.trimmingCharacters(in: .whitespaces)
+            guard !program.name.isEmpty else { throw FineWineError(tr("editor.name_label")) }
             guard !input.windowsPath.isEmpty else { throw FineWineError(tr("editor.executable_label")) }
             if let problem = EnvironmentVariable.perProgramProblems(input.environment).first { throw FineWineError(problem) }
             program.arguments = ProgramScanner.splitArguments(arguments)
             return ProgramIconEditor.edited(program, original: original)
         }
         guard FEXProgramDraft.supports(current.metadata), let hello, hello.isDarwinFEX else { throw unavailable }
-        guard program.name != ".", program.name != "..", program.name.rangeOfCharacter(from:
-                .controlCharacters.union(.newlines).union(CharacterSet(charactersIn: "/\\"))) == nil else {
-            throw FineWineError(tr("editor.name_label"))
-        }
+        guard let name = FEXProgramDraft.displayName(input.name) else { throw FineWineError(tr("editor.name_label")) }
+        program.name = name
         let invalid = FineWineError(tr(program.isCommand ? "command.fex_invalid" : "command.invalid"))
         if keyed {
             // The runner selects the actual executable and defaults by key, not by path.

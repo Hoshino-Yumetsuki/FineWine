@@ -70,7 +70,9 @@ public enum FEXCommandTarget: Equatable, Sendable {
             // space or quote with an adjoining combining mark still needs quoting.
             var quoted = word.isEmpty, slashes = 0
             for unit in word.utf16 {
-                guard unit >= 32, !(127...159).contains(unit) else { return false }
+                // Saved argv bypasses the text parser. Refuse the same Unicode
+                // line separators here as in the Run and Edit fields.
+                guard unit >= 32, !(127...159).contains(unit), unit != 0x2028, unit != 0x2029 else { return false }
                 line += 1
                 if unit == 0x20 || unit == 0x22 { quoted = true }
                 if unit == 0x22 { line += slashes + 1 }

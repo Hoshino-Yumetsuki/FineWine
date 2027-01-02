@@ -311,7 +311,7 @@ struct ProgramTile: View {
         let target = ProgramEditTarget(prefix: prefix, original: program, revision: model.restoreRevisions[prefix.id, default: 0])
         Button(l10n.tr("app.play")) { model.launch(program, in: prefix) }
         // A Steam game's prefix: Steam starts it, so its tool is picked here too.
-        if let appID = prefix.metadata.steamAppID, model.steamClient.isInstalled {
+        if !program.isCommand, let appID = prefix.metadata.steamAppID, model.steamClient.isInstalled {
             SteamPlayWithMenu(appID: appID, name: program.name, controller: steamPlay)
         }
         if let openPrefix {
@@ -333,7 +333,11 @@ struct ProgramTile: View {
                 .disabled(!model.canShowDriveC(prefix))
         }
         Menu(l10n.tr("detail.diagnostics")) {
-            Button(l10n.tr("detail.play_memory_log")) { model.launch(program, in: prefix, memoryTrace: true) }
+            // FEX dispatches before the Wine memory-trace setup. Here this would
+            // just duplicate Play without producing the requested trace.
+            if !prefix.isFEXMetadataPrefix {
+                Button(l10n.tr("detail.play_memory_log")) { model.launch(program, in: prefix, memoryTrace: true) }
+            }
             Button(l10n.tr("context.show_logs")) {
                 let logs = model.service.paths.logs.appendingPathComponent(prefix.directory.lastPathComponent)
                 try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
@@ -414,6 +418,7 @@ private struct ProgramEditor: View {
     private var original: Program { target.original }
     @State var program: Program
     @State private var arguments: String
+    @State private var commandLine: String
     @State private var icon: NSImage?
     @State private var importingIcon = false
     @State private var browsing = false
@@ -428,9 +433,21 @@ private struct ProgramEditor: View {
 
     init(target: ProgramEditTarget) {
         self.target = target
-        let program = target.original
-        _program = State(initialValue: program)
-        _arguments = State(initialValue: program.arguments.map(ProgramScanner.quotedArgument).joined(separator: " "))
+        _program = State(initialValue: target.original)
+        _arguments = State(initialValue: target.original.arguments.map(ProgramScanner.quotedArgument).joined(separator: " "))
+        _commandLine = State(initialValue: target.editsCommandLine ? target.launchText : "")
+    }
+
+    // Parse only on input, never while rendering the editor. The raw line must
+    // remain editable even if a closing quote or the target is still missing.
+    private var executable: Binding<String> {
+        guard target.editsCommandLine else { return $program.windowsPath }
+        return Binding(get: { commandLine }, set: { text in
+            commandLine = text
+            let input = target.launchInput(program, text: text)
+            program = input.program
+            arguments = input.arguments
+        })
     }
 
     /// Finder's panel, opened where the executable is now. The field stays editable for a
@@ -444,9 +461,12 @@ private struct ProgramEditor: View {
                 defer { browsing = false }
                 guard let path = await OpenedFilePresenter.browseCommand(in: current, model: model, installedOnly: !program.isCommand),
                       model.currentProgramTarget(target) != nil else { return }
+                let previous = program
                 if isFEXPrefix { ProgramEditTarget.replaceExecutable(path, in: &program) }
                 else { program.windowsPath = path }
-                if isFEXPackage { arguments = "" }
+                if target.editsCommandLine {
+                    executable.wrappedValue = RunCommandTarget.pickedLine(path, replacing: previous, fex: true)
+                }
             }
             return
         }
@@ -457,15 +477,10 @@ private struct ProgramEditor: View {
         program.windowsPath = WindowsPath.windowsPath(for: url, inPrefix: prefix.directory)
     }
 
-    /// The program as it will be saved. A new executable brings its own icon: the icon file
-    /// the old one had is let go, unless another was chosen in this sheet.
+    private var isFEXPrefix: Bool { prefix.isFEXMetadataPrefix }
+
     private var edited: Program {
         ProgramIconEditor.edited(program, original: original)
-    }
-
-    private var isFEXPrefix: Bool { prefix.metadata.runtimeID == RuntimeStore.fexRunnerID }
-    private var isFEXPackage: Bool {
-        isFEXPrefix && program.isCommand && program.windowsPath.hasPrefix("/") && program.windowsPath.lowercased().hasSuffix(".msi")
     }
 
     /// Do not derive a Mac directory from a guest path or an imported icon token.
@@ -576,13 +591,15 @@ private struct ProgramEditor: View {
     }
 
     var body: some View {
+        let localCommand = target.editsCommandLine && program.windowsPath.hasPrefix("/")
+        let isFEXPackage = localCommand && program.windowsPath.lowercased().hasSuffix(".msi")
         let problem = validationProblem
         VStack(alignment: .leading, spacing: 16) {
             Text(l10n.tr("editor.title")).font(.title2.weight(.semibold))
             Card(title: l10n.tr("editor.program_card"), symbol: "macwindow") {
                 LabeledField(l10n.tr("editor.name_label"), text: $program.name)
                 HStack {
-                    LabeledField(program.isCommand ? l10n.tr("command.line") : l10n.tr("editor.executable_label"), text: $program.windowsPath)
+                    LabeledField(program.isCommand ? l10n.tr("command.line") : l10n.tr("editor.executable_label"), text: executable)
                         .disabled(target.keyed || browsing)
                     if !target.keyed && (program.isCommand || isFEXPrefix || !model.isOnRunner(prefix)) {
                         Button(l10n.tr("editor.choose_executable")) { chooseExecutable() }.fwButton()
@@ -590,10 +607,10 @@ private struct ProgramEditor: View {
                     }
                 }
                 iconRow
-                if !target.keyed {
+                if !target.keyed && !target.editsCommandLine {
                     LabeledField(l10n.tr("editor.args_label"), text: $arguments, prompt: l10n.tr("editor.args_prompt"))
                 }
-                if !target.keyed && (!isFEXPrefix || !program.isCommand || !program.windowsPath.hasPrefix("/")) {
+                if !target.keyed && !localCommand {
                     LabeledField(l10n.tr("editor.start_in_label"), text: $program.workingDirectory, prompt: l10n.tr("editor.start_in_prompt"))
                 }
             }

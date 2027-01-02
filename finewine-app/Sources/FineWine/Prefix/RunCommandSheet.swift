@@ -15,6 +15,28 @@ struct RunCommandTarget {
         if prefixID != id { self = RunCommandTarget(prefixID: id) }
     }
 
+    /// EXE arguments can follow a different EXE. Installer switches belong
+    /// only to the selected package, in both Run and the saved command editor.
+    static func pickedLine(_ path: String, replacing current: Program?, fex: Bool) -> String {
+        let installer = fex && (path.lowercased().hasSuffix(".msi") || current?.windowsPath.lowercased().hasSuffix(".msi") == true)
+        return line(path, arguments: installer ? [] : current?.arguments ?? [], fex: fex)
+    }
+
+    static func line(_ path: String, arguments: [String], fex: Bool) -> String {
+        var target = ProgramScanner.quotedArgument(path)
+        // A picked or saved target is already unambiguous. Don't let the pasted-file
+        // heuristic turn `/tool.exe other.exe` into a different local executable.
+        if fex, path.hasPrefix("/"), !arguments.isEmpty, target == path { target = "\"\(path)\"" }
+        return ([target] + arguments.map(ProgramScanner.quotedArgument)).joined(separator: " ")
+    }
+
+    // Program.command also recognizes a pasted, existing Mac file with spaces.
+    // Reject newlines before it trims the line. Classification still requires a receipt.
+    static func parseFEXLine(_ text: String, in prefix: Prefix) -> Program? {
+        guard FEXProgramDraft.supports(prefix.metadata), !text.contains(where: \.isNewline) else { return nil }
+        return try? Program.command(text, in: prefix, onRunner: true)
+    }
+
     // Bad options must not hide the editor that can fix them. Only an invalid
     // destination removes the candidate and its options altogether.
     struct FEXCandidate {
@@ -22,15 +44,21 @@ struct RunCommandTarget {
         let allowsOptions: Bool
         let problem: String?
 
-        func validated() throws -> Program {
+        func validated(as name: String? = nil) throws -> Program {
             if let problem { throw FineWineError(problem) }
-            return program
+            if program.windowsPath.hasPrefix("/"), DarwinFEXDrive.isInState(URL(fileURLWithPath: program.windowsPath)) {
+                throw FineWineError(tr("command.fex_invalid"))
+            }
+            guard let name else { return program }
+            guard let title = FEXProgramDraft.displayName(name) else { throw FineWineError(tr("editor.name_label")) }
+            var saved = program
+            saved.name = title
+            return saved
         }
     }
 
     func fexCommand(_ text: String, in prefix: Prefix, hello: RunnerHello?) -> FEXCandidate? {
-        guard prefix.id == prefixID, FEXProgramDraft.supports(prefix.metadata), let hello,
-              var program = try? Program.command(text, in: prefix, onRunner: true),
+        guard prefix.id == prefixID, let hello, var program = Self.parseFEXLine(text, in: prefix),
               let destination = FEXCommandTarget(program, hello: hello) else { return nil }
         let runner = RunnerSettings(fexHello: hello)
         guard destination != .localMSI, runner.showsLaunchPolicy else {
@@ -173,9 +201,7 @@ struct RunCommandSheet: View {
             guard let url = Panels.chooseExecutable(in: start, message: l10n.tr("command.detail"), shellTarget: true) else { return }
             path = WindowsPath.windowsPath(for: url, inPrefix: prefix.directory)
         }
-        // Selecting an installer must not copy switches (including silent mode) from a prior command.
-        let installer = prefix.metadata.runtimeID == RuntimeStore.fexRunnerID && path.lowercased().hasSuffix(".msi")
-        command = ([path] + (installer ? [] : current?.arguments ?? [])).map(ProgramScanner.quotedArgument).joined(separator: " ")
+        command = RunCommandTarget.pickedLine(path, replacing: current, fex: prefix.isFEXMetadataPrefix)
         commandFocused = true
     }
 
@@ -230,15 +256,11 @@ struct RunCommandSheet: View {
               !prefix.isFEXMetadataPrefix || model.copies[prefix.id] == nil else { return }
         do {
             let hello = fexHello
+            let candidate = target.fexCommand(command, in: prefix, hello: hello)
             var program: Program
             if prefix.isFEXMetadataPrefix {
-                guard let candidate = target.fexCommand(command, in: prefix, hello: hello) else {
-                    throw FineWineError(l10n.tr("command.fex_invalid"))
-                }
+                guard let candidate else { throw FineWineError(l10n.tr("command.fex_invalid")) }
                 program = try candidate.validated()
-                if program.windowsPath.hasPrefix("/"), DarwinFEXDrive.isInState(URL(fileURLWithPath: program.windowsPath)) {
-                    throw FineWineError(l10n.tr("command.fex_invalid"))
-                }
             } else {
                 program = try Program.command(command, in: prefix, onRunner: onRunner,
                                               environment: runner.commandEnvironment(target.variables, onRunner: onRunner))
@@ -251,17 +273,16 @@ struct RunCommandSheet: View {
                 guard let current = self.prefix, OpenedFilePresenter.sameTarget(prefix, current),
                       model.busy[current.id] == nil, hello == fexHello else { return }
                 if current.isFEXMetadataPrefix {
-                    guard model.copies[current.id] == nil, runtime == model.runtime(for: current),
+                    guard let candidate, model.copies[current.id] == nil, runtime == model.runtime(for: current),
                           revision == model.restoreRevisions[current.id, default: 0],
+                          current.metadata.settings == prefix.metadata.settings,
                           model.service.prefixes.load(directory: current.directory)?.metadata == current.metadata else {
                         throw FineWineError(l10n.tr("error.destination_unavailable"))
                     }
-                    guard name != ".", name != "..", name.rangeOfCharacter(from:
-                        .controlCharacters.union(.newlines).union(CharacterSet(charactersIn: "/\\"))) == nil else {
-                        throw FineWineError(l10n.tr("editor.name_label"))
-                    }
-                }
-                program.name = name
+                    // An alias can change while the name panel is open. Recheck the
+                    // selected file, not a fresh interpretation of the command text.
+                    program = try candidate.validated(as: name)
+                } else { program.name = name }
                 model.replace(try model.service.addProgram(program, to: current))
             } else {
                 let log = target.commandLog(for: program, in: prefix, runner: runner, onRunner: onRunner,

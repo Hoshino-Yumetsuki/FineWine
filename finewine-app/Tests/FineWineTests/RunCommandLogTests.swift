@@ -161,6 +161,65 @@ final class RunCommandLogTests: XCTestCase {
         XCTAssertFalse(candidate.allowsOptions)
     }
 
+    func testPickingAnotherTargetDoesNotTransferInstallerSwitchesInEitherDirection() throws {
+        let x64 = prefix()
+        let exe = try Program.command(#"C:\one.exe --flag "two words" """#, in: x64, onRunner: true)
+        let msi = try Program.command("/example/old.msi /quiet", in: x64, onRunner: true)
+        let next = #"C:\Program Files\新.exe"#
+        let package = "/example/Other Package.MSI"
+        for (current, path, expected) in [(exe, next, exe.arguments), (exe, package, []), (msi, next, []), (msi, package, [])] {
+            let text = RunCommandTarget.pickedLine(path, replacing: current, fex: true)
+            let result = try Program.command(text, in: x64, onRunner: true)
+            XCTAssertEqual(result.windowsPath, path)
+            XCTAssertEqual(result.arguments, expected)
+        }
+        XCTAssertEqual(RunCommandTarget.pickedLine(next, replacing: msi, fex: false), ProgramScanner.quotedArgument(next) + " /quiet")
+    }
+
+    func testFEXSubmissionRejectsPrivateFilesAndMultilineCommands() throws {
+        let x64 = prefix()
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: ["fex.darwin.v1", "fex.msi.v1"])
+        let run = RunCommandTarget(prefixID: x64.id)
+        for file in ["Tool.exe", "Setup.msi"] {
+            let path = "/example/Library/Application Support/FineWine-FEX-Darwin/unowned/\(file)"
+            let candidate = try XCTUnwrap(run.fexCommand(ProgramScanner.quotedArgument(path), in: x64, hello: hello))
+            XCTAssertThrowsError(try candidate.validated())
+        }
+        for line in ["\nC:\\Tool.exe", "C:\\Tool.exe\r\n", "C:\\Tool.exe --arg\u{2028}"] {
+            XCTAssertNil(run.fexCommand(line, in: x64, hello: hello))
+        }
+    }
+
+    func testNamingKeepsTheValidatedCommandButRechecksALocalAlias() throws {
+        let x64 = prefix()
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: ["fex.darwin.v1", "fex.launch-policy.v1"])
+        var run = RunCommandTarget(prefixID: x64.id)
+        run.variables = [.init(name: "AppFlag", value: "guest")]
+        run.logging = true
+        run.channels = "+tid"
+        run.logFile = chosen
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let state = folder.appendingPathComponent("Library/Application Support/FineWine-FEX-Darwin/Tool.exe")
+        let file = folder.appendingPathComponent("My Tool.exe")
+        try fm.createDirectory(at: state.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: folder) }
+        try Data().write(to: file)
+        try Data().write(to: state)
+        let line = ProgramScanner.quotedArgument(file.path) + #" "" --result"#
+        let candidate = try XCTUnwrap(run.fexCommand(line, in: x64, hello: hello))
+        var expected = try candidate.validated()
+        XCTAssertTrue(expected.isCommand)
+        XCTAssertEqual(expected.environment, run.variables)
+        XCTAssertEqual(expected.arguments, ["", "--result"])
+        expected.name = "Renamed"
+        XCTAssertEqual(try candidate.validated(as: "  Renamed  "), expected)
+        for name in [" ", ".", "..", "a/b", #"a\b"#, "a\nb"] { XCTAssertThrowsError(try candidate.validated(as: name)) }
+        try fm.removeItem(at: file)
+        try fm.createSymbolicLink(at: file, withDestinationURL: state)
+        XCTAssertThrowsError(try candidate.validated(as: "Renamed"))
+    }
+
     func testCommandNeedsCurrentFEXTargetAndIndependentReceipts() throws {
         let x64 = prefix()
         let exe = #"C:\windows\system32\notepad.exe"#

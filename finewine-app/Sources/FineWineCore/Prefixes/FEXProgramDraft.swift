@@ -28,6 +28,14 @@ public struct FEXProgramDraft: Equatable, Sendable {
     public var suggestedName: String { path.map { String(WindowsPath.lastComponent($0).dropLast(4)) } ?? "" }
     public var suggestedDirectory: String { path.map(WindowsPath.directory) ?? "" }
 
+    /// Installed entries and saved commands share a display name, not a path or a launch identity.
+    public static func displayName(_ input: String) -> String? {
+        let title = input.trimmingCharacters(in: .whitespaces)
+        guard !title.isEmpty, title != ".", title != "..", singleLine(input),
+              title.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\")) == nil else { return nil }
+        return title
+    }
+
     /// Editing is only allowed for an existing, unkeyed installed program. Keep
     /// its identity, shortcut, launch options and artwork; update only these fields.
     public func program(in prefix: PrefixMetadata, replacing item: Program? = nil) -> Result<Program, Problem> {
@@ -39,9 +47,7 @@ public struct FEXProgramDraft: Equatable, Sendable {
             guard !name.isEmpty else { return .failure(.name) }
         }
         guard let path, FEXCommandTarget.acceptsCommandLine(executable: path, arguments: []) else { return .failure(.executable) }
-        let title = (name.isEmpty ? suggestedName : name).trimmingCharacters(in: .whitespaces)
-        guard !title.isEmpty, title != ".", title != "..", Self.singleLine(name),
-              !title.contains("/"), !title.contains("\\") else { return .failure(.name) }
+        guard let title = Self.displayName(name.isEmpty ? suggestedName : name) else { return .failure(.name) }
         let directory = workingDirectory.isEmpty ? WindowsPath.directory(path) : workingDirectory
         guard let cwd = Self.guestPath(directory, directory: true), cwd.utf16.count < 32_767,
               cwd.caseInsensitiveCompare(path) != .orderedSame else { return .failure(.workingDirectory) }

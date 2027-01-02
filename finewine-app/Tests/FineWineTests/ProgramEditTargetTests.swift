@@ -113,6 +113,84 @@ final class ProgramEditTargetTests: XCTestCase {
         XCTAssertThrowsError(try edit.validated(input, arguments: "", in: edit.prefix, hello: hello))
     }
 
+    func testSavedCommandEditsOneLineWithoutLosingIdentityOrAppendingOldArguments() throws {
+        let edit = target(command: true)
+        XCTAssertTrue(edit.editsCommandLine)
+        let opened = edit.launchInput(edit.original, text: edit.launchText)
+        XCTAssertEqual(try edit.validated(opened.program, arguments: opened.arguments, in: edit.prefix, hello: hello), edit.original)
+
+        var run = RunCommandTarget(prefixID: edit.prefix.id)
+        run.variables = [.init(name: "GameFlag", value: "per-command")]
+        var input = edit.original
+        input.name = "Renamed"
+        input.environment = run.variables
+        for line in [#""C:\Program Files\新工具.exe" --result "" "a b" "C:\ends with\\" "a\"b""#,
+                     #""/example/Local Tool.exe" --prefix "data.msi""#, #""/example/Setup File.msi" /quiet"#] {
+            let immediate = try XCTUnwrap(run.fexCommand(line, in: edit.prefix, hello: hello)).validated()
+            let fields = edit.launchInput(input, text: line)
+            let saved = try edit.validated(fields.program, arguments: fields.arguments, in: edit.prefix, hello: hello)
+            XCTAssertEqual(saved.windowsPath, immediate.windowsPath)
+            XCTAssertEqual(saved.arguments, immediate.arguments)
+            XCTAssertEqual(saved.environment, immediate.environment)
+            XCTAssertEqual(saved.workingDirectory, saved.windowsPath.hasPrefix("/") ? "" : input.workingDirectory)
+            XCTAssertTrue(saved.isCommand)
+            XCTAssertEqual(saved.name, input.name)
+            XCTAssertEqual(saved.id, edit.id)
+            XCTAssertEqual(saved.shortcutPath, edit.original.shortcutPath)
+            XCTAssertNil(saved.iconPath)
+            let reopened = ProgramEditTarget(prefix: edit.prefix, original: saved, revision: edit.revision)
+            let roundTrip = reopened.launchInput(saved, text: reopened.launchText)
+            XCTAssertEqual(roundTrip.program, saved)
+        }
+    }
+
+    func testMalformedCommandLineCannotFallBackToOriginalOrChangeEntryKind() {
+        let edit = target(command: true)
+        for text in ["", #""" C:\Good.exe"#, #"C:\good.exe "unterminated"#, "notepad", "relative.exe", #"C:\folder\..\tool.exe"#,
+                     #"C:\Notes.txt Tool.exe"#, "https://example.invalid/a.exe", #"C:\Setup.msi"#, "/tmp/setup.msi /quiet /qn",
+                     "C:\\tool.exe\n", "C:\\tool.exe bad\u{2029}arg", #""/example/Library/Application Support/FineWine-FEX-Darwin/a.exe""#] {
+            let fields = edit.launchInput(edit.original, text: text)
+            XCTAssertThrowsError(try edit.validated(fields.program, arguments: fields.arguments, in: edit.prefix, hello: hello), text)
+        }
+        for other in [target(), target(key: "probe"), target(command: true, wine: true)] {
+            XCTAssertFalse(other.editsCommandLine)
+            let input = other.launchInput(other.original, text: "--test")
+            XCTAssertEqual(input.program, other.original)
+            XCTAssertEqual(input.arguments, "--test")
+        }
+        for item in [edit, target(), target(key: "probe")] {
+            var input = item.original
+            input.isCommand.toggle()
+            XCTAssertThrowsError(try item.validated(input, arguments: "", in: item.prefix, hello: hello))
+        }
+    }
+
+    func testPastedLocalFileWithSpacesUsesTheSameTargetInRunAndEdit() throws {
+        let edit = target(command: true)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).exe Other Tool.exe")
+        try Data().write(to: file, options: .withoutOverwriting)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let run = RunCommandTarget(prefixID: edit.prefix.id)
+        let immediate = try XCTUnwrap(run.fexCommand(file.path, in: edit.prefix, hello: hello)).validated()
+        let fields = edit.launchInput(edit.original, text: file.path)
+        let saved = try edit.validated(fields.program, arguments: fields.arguments, in: edit.prefix, hello: hello)
+        XCTAssertEqual(saved.windowsPath, file.path)
+        XCTAssertEqual(saved.windowsPath, immediate.windowsPath)
+        XCTAssertTrue(saved.arguments.isEmpty)
+        XCTAssertTrue(saved.workingDirectory.isEmpty)
+
+        // The opposite case: a picked EXE and its two arguments happen to
+        // spell the name of that existing file. They must stay separate.
+        let path = String(file.path.dropLast(" Other Tool.exe".count))
+        var selected = saved
+        selected.windowsPath = path
+        selected.arguments = ["Other", "Tool.exe"]
+        let reopened = ProgramEditTarget(prefix: edit.prefix, original: selected, revision: edit.revision)
+        let picked = RunCommandTarget.pickedLine(path, replacing: selected, fex: true)
+        XCTAssertEqual(reopened.launchText, picked)
+        XCTAssertEqual(reopened.launchInput(selected, text: picked).program, selected)
+    }
+
     func testLocalWineKeepsItsDriveMappingsAndLegacyArgumentHandling() throws {
         let edit = target(wine: true)
         var input = edit.original

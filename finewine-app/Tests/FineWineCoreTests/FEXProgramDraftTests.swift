@@ -82,6 +82,23 @@ final class FEXProgramDraftTests: XCTestCase {
         XCTAssertFalse(try form.program(in: prefix).get().isCommand, "saved commands are independent entries")
     }
 
+    func testLegacyInstalledEntryAndSamePathCommandCannotTradeIdentities() throws {
+        var prefix = metadata
+        var form = draft()
+        form.name = "Updated"
+        let saved = try Program.command(form.executable, in: Prefix(metadata: prefix, directory: URL(fileURLWithPath: "/example")),
+                                        onRunner: true)
+        var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(saved)) as? [String: Any])
+        fields.removeValue(forKey: "isCommand")
+        let legacy = try JSONDecoder().decode(Program.self, from: JSONSerialization.data(withJSONObject: fields))
+        XCTAssertFalse(legacy.isCommand)
+        prefix.programs = [saved]
+        XCTAssertEqual(form.program(in: prefix, replacing: legacy), .failure(.unsupportedPrefix))
+        prefix.programs = [legacy]
+        XCTAssertEqual(form.program(in: prefix, replacing: saved), .failure(.unsupportedPrefix))
+        XCTAssertFalse(try form.program(in: prefix, replacing: legacy).get().isCommand)
+    }
+
     func testEditingValidatesAgainstOtherProgramsAndPreservesIdentity() throws {
         var prefix = metadata
         let original = Program(name: "Tool", windowsPath: #"C:\Tools\Example.exe"#, arguments: ["--option", ""],

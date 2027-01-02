@@ -22,8 +22,9 @@ final class FEXCommandTargetTests: XCTestCase {
                      "/example/tool.exe/", "/example/tool\0.exe", "/example/tool\n.exe"] {
             XCTAssertNil(FEXCommandTarget(command(path, ["tool.exe"]), hello: hello), path.debugDescription)
         }
-        for argument in ["bad\0value", "bad\nvalue", String(repeating: "x", count: 32767)] {
+        for argument in ["bad\0value", "bad\nvalue", "bad\u{2028}value", "bad\u{2029}value", String(repeating: "x", count: 32767)] {
             XCTAssertNil(FEXCommandTarget(command(#"C:\tool.exe"#, [argument]), hello: hello))
+            XCTAssertNil(FEXCommandTarget(command("/example/tool.exe", [argument]), hello: hello))
         }
     }
 
@@ -130,5 +131,87 @@ final class FEXCommandTargetTests: XCTestCase {
         }
         XCTAssertTrue(fake.calls("launch").isEmpty)
         XCTAssertTrue(fake.calls("run-file").isEmpty)
+    }
+
+    func testSavedCommandIsNotTheSteamGameEvenAtTheSameGuestPath() throws {
+        let sandbox = Sandbox()
+        let service = PrefixService(paths: sandbox.paths, runner: RecordingRunner(), volumes: FakeVolumes())
+        var metadata = PrefixMetadata(name: "Commands", runtimeID: RuntimeStore.fexRunnerID)
+        metadata.runnerTarget = RuntimeStore.fexTarget
+        metadata.steamAppID = "12345"
+        let path = SteamVM.guestGameFolder(appID: "12345") + #"\game.exe"#
+        let installed = Program(name: "Game", windowsPath: path)
+        let saved = command(path, ["--diagnostics"])
+        metadata.programs = [installed, saved]
+        let prefix = Prefix(metadata: metadata, directory: sandbox.root)
+        XCTAssertNotNil(service.steamLaunchURL(for: installed, in: prefix))
+        XCTAssertNil(service.steamLaunchURL(for: saved, in: prefix))
+    }
+
+    func testImmediateAndReloadedCommandsUseTheSameRunnerRequestWithoutMergingByPath() throws {
+        let sandbox = Sandbox()
+        var receipt = hello
+        receipt.features.append("fex.launch-policy.v1")
+        let fake = FakeRunner(in: sandbox, hello: String(decoding: try JSONEncoder().encode(receipt), as: UTF8.self))
+        let capture = #"--launch-policy) /bin/cp "$2" "$DIR/request.json" || exit 126; shift 2;;"#
+        sandbox.write(FakeRunner.script.replacingOccurrences(of: "--prefix)", with: capture + "\n--prefix)"), to: fake.executable)
+        fake.install(in: sandbox, id: receipt.runner)
+        let volumes = FakeVolumes()
+        let store = RuntimeStore(paths: sandbox.paths, bundledRoot: nil, volumes: volumes)
+        let service = PrefixService(paths: sandbox.paths, runner: RecordingRunner(), runtimes: store, volumes: volumes)
+        let runtime = try XCTUnwrap(store.runtime(id: receipt.runner))
+        var prefix = try service.createPrefix(name: "Commands", runtime: runtime, runnerTarget: RuntimeStore.fexTarget)
+        let guest = #"C:\Games\测试 工具\Endfield.exe"#
+        let installed = Program(name: "Game", windowsPath: guest, shortcutPath: "/example/Game.app")
+        prefix = try service.addProgram(installed, to: prefix)
+        let local = sandbox.root.appendingPathComponent("Local Tool.exe")
+        let package = sandbox.root.appendingPathComponent("Local Setup.msi")
+        for file in [local, package] { sandbox.write("fixture", to: file) }
+        let arguments = ["--result", "two words", "", #"C:\End With\"#, #"a\"b"#]
+        let environment = [EnvironmentVariable(name: "GameFlag", value: "guest-only")]
+        var commands = [Program]()
+        for (path, argv) in [(guest, arguments), (guest, ["--other"]), (local.path, arguments), (package.path, ["/quiet"])] {
+            let msi = path == package.path
+            let line = ([path] + argv).map(ProgramScanner.quotedArgument).joined(separator: " ")
+            let item = try Program.command(line, in: prefix, onRunner: true, environment: msi ? [] : environment)
+            let verb = path == guest ? "launch" : "run-file"
+            for saved in [false, true] {
+                let status = LockedBox<Int32?>(nil)
+                let before = fake.calls(verb).count
+                if saved {
+                    try service.addProgram(item, to: prefix)
+                    prefix = try XCTUnwrap(service.prefixes.load(directory: prefix.directory))
+                    commands.append(item)
+                    XCTAssertEqual(prefix.metadata.programs, [installed] + commands)
+                    try service.launch(programID: item.id, in: prefix, onExit: { status.set($0) })
+                } else {
+                    try service.launch(item, in: prefix, onExit: { status.set($0) })
+                }
+                XCTAssertTrue(waitUntil { status.get() != nil })
+                XCTAssertEqual(status.get(), 0)
+                XCTAssertEqual(fake.calls(verb).count, before + 1)
+                let call = try XCTUnwrap(fake.calls(verb).last)
+                let selector = try XCTUnwrap(call.firstIndex(of: path == guest ? "--path" : "--file"))
+                XCTAssertEqual(call[selector + 1], path)
+                XCTAssertFalse(call.contains("--cwd"))
+                XCTAssertNil(fake.environment(of: verb)["GameFlag"])
+                XCTAssertEqual(service.prefixes.load(directory: prefix.directory)?.metadata.programs, [installed] + commands)
+                if msi {
+                    XCTAssertFalse(call.contains("--launch-policy"))
+                    let arg = try XCTUnwrap(call.firstIndex(of: "--arg"))
+                    XCTAssertEqual(call[arg + 1], "/quiet")
+                } else {
+                    XCTAssertTrue(call.contains("--launch-policy"))
+                    XCTAssertFalse(call.contains("--arg"))
+                    XCTAssertEqual(call.filter { $0 == "--result" }.count, 1)
+                    XCTAssertFalse(call.contains("guest-only"))
+                    let data = try Data(contentsOf: fake.root.appendingPathComponent("request.json"))
+                    let request = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+                    XCTAssertEqual(request["isCommand"] as? Bool, true)
+                    XCTAssertEqual(request["arguments"] as? [String], argv)
+                    XCTAssertEqual(request["environment"] as? [[String: String]], [["name": "GameFlag", "value": "guest-only"]])
+                }
+            }
+        }
     }
 }
