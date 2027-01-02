@@ -237,6 +237,7 @@
 "config.graphics_card" = "الرسوميات";
 "config.direct3d_label" = "Direct3D";
 "config.fex_mesa_desc" = "يستخدم WineD3D المعالج للتصيير البرمجي. لاستخدام DirectX 12، اختر DXMT.";
+"config.fex_d3d9_desc" = "يتولى WineD3D تصيير Direct3D 9 برمجيًا. يظل DXMT متاحًا لـ Direct3D 11 و12.";
 "config.retina_title" = "وضع الدقة العالية";
 "config.retina_desc" = "ترسم البرامج بدقة البكسل الحقيقية للشاشة، فتكون حادة مثل تطبيقات Mac. عطّله إذا كان البرنامج يعمل ببطء شديد عند الدقة الكاملة.";
 "config.metalfx_upscale_title" = "ترقية الدقة باستخدام MetalFX (تلقائي)";
@@ -348,7 +349,8 @@
 "config.env_card" = "متغيرات البيئة";
 "config.env_footnote" = "محددة لكل برنامج في هذه الحاوية.";
 "winetricks.detail" = "استخدم Winetricks لتثبيت ملفات DLL والخطوط أو تغيير إعدادات Wine في هذه الحاوية.";
-"winetricks.fex_detail" = "طبّق إعدادات تنعيم الخطوط في Winetricks على حاوية x64 هذه دون اتصال بالإنترنت. لا يتوفر تنزيل ملفات DLL أو الخطوط.";
+"winetricks.fex_detail" = "طبّق إعدادات Winetricks المدعومة دون اتصال في حاوية x64 هذه. لن يتم تنزيل ملفات DLL أو خطوط.";
+"winetricks.csmt" = "تعدد خيوط معالجة الأوامر: %@ (‏WineD3D فقط)";
 "winetricks.loading" = "جارٍ تحميل قائمة Winetricks…";
 "winetricks.fonts" = "الخطوط";
 "winetricks.general" = "عام";
@@ -736,9 +738,13 @@
 "bottle.import_btn" = "استيراد قارورة CrossOver…";
 "bottle.sheet_title" = "استيراد قارورة CrossOver";
 "bottle.sheet_desc" = "ينشئ FineWine حاوية من نسخة من القارورة، بما في ذلك برامجها وملفاتها وسجلها (Registry). لا تتغير القارورة في CrossOver. أغلق برامج القارورة أولاً. برامج الـ 32-بت فيها لن تعمل في FineWine.";
-"bottle.fex_desc" = "أغلق برامج القارورة ذات الـ 64 بت، ثم اختر ملف EXE بمعمارية x64 من داخلها. ينسخ FineWine مجلد البرنامج وإعداد إصدار Windows فقط إلى حاوية خاصة جديدة على جهاز Mac هذا. لن يُستورد السجل أو مجلدات المستخدم. قد يلزم إعادة تثبيت بعض البرامج.";
+"bottle.fex_desc" = "أغلق برامج حاوية 64 بت ثم اختر ملفات EXE ‏x64 ومجلدات البيانات المطلوبة. سيُنسخ المحتوى المحدد والإعدادات المتوافقة فقط، دون ملفات النظام أو الخدمات أو السجل.";
 "bottle.fex_invalid" = "اختر ملف EXE بمعمارية x64 من مجلد خاص بالبرنامج على محرك الأقراص \U2066C:\U2069 في القارورة. لا يمكن استيراد مجلدات النظام أو المستخدم أو الروابط أو الملفات المشتركة.";
 "bottle.fex_folder" = "المجلد المراد نسخه";
+"bottle.fex_add_programs" = "اختيار البرامج…";
+"bottle.fex_add_data" = "إضافة مجلدات بيانات…";
+"bottle.fex_data" = "الحفظ والإعدادات";
+"bottle.fex_data_msg" = "اختر مجلد اللعبة الفرعي في Saved Games أو Documents\\My Games أو AppData داخل هذه الحاوية. لا تختر مجلد المستخدم بأكمله أو روابط أو مجلدات تحتوي على برامج.";
 "bottle.card_title" = "القارورة";
 "bottle.none_found" = "لم يُعثر على قوارير في مجلد CrossOver.";
 "bottle.choose_other" = "اختيار مجلد آخر…";
@@ -928,6 +934,7 @@
 "shadercache.show" = "إظهار في فايندر";
 "shadercache.kind.kosmicKrispArchive" = "أرشيف خط معالجة (Pipeline) KosmicKrisp";
 "shadercache.kind.kosmicKrispShaders" = "ذاكرة تخزين التظليل المؤقتة لـ KosmicKrisp";
+"shadercache.kind.mesa" = "ذاكرة Mesa المؤقتة للمظللات (تصيير برمجي)";
 "shadercache.kind.vkd3dProton" = "vkd3d-proton (Direct3D 12)";
 "shadercache.kind.dxvk" = "DXVK (Direct3D 9)";
 "shadercache.kind.dxmt" = "DXMT وMetal";
@@ -1183,6 +1190,7 @@
 "runtime_move.source_card" = "الموقع الحالي";
 "runtime_move.target_card" = "الموقع الجديد";
 "runtime_move.target_footnote" = "سينسخ FineWine بيئة التشغيل إلى القرص الجديد ويحدّث الحاويات التي تستخدمها.";
+"runtime_move.fex_detail" = "انقل بيئة تشغيل FEX x64 التي تم التحقق منها بين هذا الـ Mac وقرص متصل سبق إعداده في FineWine. لن تُنقل الحاويات.";
 "runtime_move.destination_label" = "نقل إلى";
 "runtime_move.moving_msg" = "جارٍ نقل بيئة التشغيل إلى الموقع الجديد…";
 "runtime_move.action_button" = "نقل بيئة التشغيل";

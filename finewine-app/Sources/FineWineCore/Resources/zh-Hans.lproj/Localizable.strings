@@ -238,6 +238,7 @@
 "config.graphics_card" = "图形与显示";
 "config.direct3d_label" = "Direct3D 后端";
 "config.fex_mesa_desc" = "WineD3D 使用 CPU 进行软件渲染。要使用 DirectX 12，请选择 DXMT。";
+"config.fex_d3d9_desc" = "WineD3D 使用软件渲染处理 Direct3D 9；Direct3D 11 和 12 仍可使用 DXMT。";
 "config.retina_title" = "高分辨率模式 (Retina)";
 "config.retina_desc" = "程序按显示屏的实际物理像素渲染，呈现 Mac 原生级清晰度。若全分辨率下运行吃力可将其关闭。";
 "config.metalfx_upscale_title" = "用 MetalFX 锐化较低分辨率（自动）";
@@ -349,7 +350,8 @@
 "config.env_card" = "容器环境变量";
 "config.env_footnote" = "对该容器内的所有程序统一生效。";
 "winetricks.detail" = "使用 Winetricks 在此容器中安装 DLL 和字体，或更改 Wine 设置。";
-"winetricks.fex_detail" = "在此 x64 容器中离线应用 Winetricks 字体平滑设置。不支持下载 DLL 或字体。";
+"winetricks.fex_detail" = "在此 x64 容器中离线应用支持的 Winetricks 设置，不下载 DLL 或字体。";
+"winetricks.csmt" = "命令流多线程：%@（仅限 WineD3D）";
 "winetricks.loading" = "正在加载 Winetricks 组件列表…";
 "winetricks.fonts" = "字体";
 "winetricks.general" = "常规";
@@ -742,9 +744,13 @@
 "bottle.import_btn" = "导入 CrossOver 容器…";
 "bottle.sheet_title" = "导入 CrossOver 容器";
 "bottle.sheet_desc" = "FineWine 会用 CrossOver 容器的副本创建一个 FineWine 容器，包含其中的程序、文件和注册表。CrossOver 中的原容器不会被更改。请先退出容器中的程序。其中的 32 位程序无法在 FineWine 中运行。";
-"bottle.fex_desc" = "请先退出 64 位 CrossOver 容器中的程序，再选择其中的 x64 EXE。FineWine 只将所选程序的文件夹和 Windows 版本设置复制到这台 Mac 上的新容器中，不导入注册表和用户文件夹。部分程序可能需要重新安装。";
+"bottle.fex_desc" = "先退出 64 位容器中的程序，再选择 x64 EXE 和需要的数据文件夹。只复制所选内容和兼容设置，不导入系统文件、服务或注册表。";
 "bottle.fex_invalid" = "请选择原容器 C: 盘上独立程序文件夹中的 x64 EXE。无法导入系统文件夹、用户文件夹、链接或共享文件。";
 "bottle.fex_folder" = "要复制的文件夹";
+"bottle.fex_add_programs" = "选择程序…";
+"bottle.fex_add_data" = "添加数据文件夹…";
+"bottle.fex_data" = "存档与设置";
+"bottle.fex_data_msg" = "请选择该容器的 Saved Games、Documents\\My Games 或 AppData 中的游戏子文件夹。不要选择整个用户目录、链接或含程序的文件夹。";
 "bottle.card_title" = "CrossOver 容器";
 "bottle.none_found" = "在 CrossOver 的文件夹中未找到容器。";
 "bottle.choose_other" = "选择其他文件夹…";
@@ -935,6 +941,7 @@
 "shadercache.show" = "在访达中显示";
 "shadercache.kind.kosmicKrispArchive" = "KosmicKrisp 管线存档";
 "shadercache.kind.kosmicKrispShaders" = "KosmicKrisp 着色器缓存";
+"shadercache.kind.mesa" = "Mesa 着色器缓存（软件渲染）";
 "shadercache.kind.vkd3dProton" = "vkd3d-proton（Direct3D 12）";
 "shadercache.kind.dxvk" = "DXVK（Direct3D 9）";
 "shadercache.kind.dxmt" = "DXMT 与 Metal";
@@ -1242,6 +1249,7 @@
 "runtime_move.subtitle" = "把此运行时移到另一个磁盘或文件夹";
 "runtime_move.target_card" = "新位置";
 "runtime_move.target_footnote" = "FineWine 会把运行时复制到新磁盘，并更新指向它的容器。";
+"runtime_move.fex_detail" = "在这台 Mac 和已在 FineWine 中设置的在线驱动器之间移动经过验证的 FEX x64 运行时。容器保持原位。";
 "runtime_move.title" = "移动“%@”";
 
 /* Regenerating a runtime */

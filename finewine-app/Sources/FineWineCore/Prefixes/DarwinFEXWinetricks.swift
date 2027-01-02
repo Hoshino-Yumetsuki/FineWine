@@ -9,9 +9,14 @@ enum DarwinFEXWinetricks: String, CaseIterable, Sendable {
     case gray = "fontsmooth=gray"
     case rgb = "fontsmooth=rgb"
     case bgr = "fontsmooth=bgr"
+    case csmtOff = "csmt=off"
+    case csmtOn = "csmt=on"
 
     static let executable = #"C:\windows\system32\reg.exe"#
     static let desktop = #"HKCU\Control Panel\Desktop"#
+    static let direct3D = #"HKCU\Software\Wine\Direct3D"#
+
+    var wineD3D: Bool { self == .csmtOff || self == .csmtOn }
 
     var title: String {
         switch self {
@@ -19,52 +24,56 @@ enum DarwinFEXWinetricks: String, CaseIterable, Sendable {
         case .gray: return tr("tag_color.gray")
         case .rgb: return "ClearType · RGB"
         case .bgr: return "ClearType · BGR"
+        case .csmtOff, .csmtOn: return tr("winetricks.csmt", tr(self == .csmtOn ? "app.on" : "app.off"))
         }
     }
 
-    /// Configure the mode before enabling smoothing. Preserve any custom gamma.
-    /// Disabling only changes the enable bit, not the user's subpixel preference.
     var commands: [[String]] {
         func set(_ name: String, _ type: String, _ value: String) -> [String] {
-            ["add", Self.desktop, "/v", name, "/t", type, "/d", value, "/f"]
+            ["add", wineD3D ? Self.direct3D : Self.desktop, "/v", name, "/t", type, "/d", value, "/f"]
         }
-        var result = [[String]]()
-        if self == .rgb || self == .bgr {
-            result.append(set("FontSmoothingOrientation", "REG_DWORD", self == .rgb ? "1" : "0"))
+        switch self {
+        case .csmtOff, .csmtOn:
+            // WineD3D reads WINED3D_CSMT_ENABLE from a DWORD, not a string.
+            return [set("csmt", "REG_DWORD", self == .csmtOn ? "1" : "0")]
+        // Configure the mode before enabling smoothing. Preserve gamma and
+        // leave the subpixel preference alone when disabling it.
+        case .disabled: return [set("FontSmoothing", "REG_SZ", "0")]
+        case .gray: return [set("FontSmoothingType", "REG_DWORD", "1"), set("FontSmoothing", "REG_SZ", "2")]
+        case .rgb, .bgr:
+            return [set("FontSmoothingOrientation", "REG_DWORD", self == .rgb ? "1" : "0"),
+                    set("FontSmoothingType", "REG_DWORD", "2"), set("FontSmoothing", "REG_SZ", "2")]
         }
-        if self != .disabled { result.append(set("FontSmoothingType", "REG_DWORD", self == .gray ? "1" : "2")) }
-        result.append(set("FontSmoothing", "REG_SZ", self == .disabled ? "0" : "2"))
-        return result
-    }
-
-    static func selection(_ names: Set<String>) throws -> Self {
-        let verbs = try WinetricksCatalog.fexSettings.selection(names)
-        guard verbs.count == 1, let setting = Self(rawValue: verbs[0].id) else {
-            throw FineWineError(tr("winetricks.invalid"))
-        }
-        return setting
     }
 }
 
 extension PrefixService {
     /// Check the live runner and current target even if the sheet has a cached
     /// hello. The runner rechecks ownership and claims the guest on launch.
-    func fexWinetricksClient(for prefix: Prefix) throws -> RunnerClient {
+    func fexWinetricksSetup(for prefix: Prefix) throws -> (client: RunnerClient, catalog: WinetricksCatalog) {
         guard FEXProgramDraft.supports(prefix.metadata),
               let setup = try runnerSetup(for: prefix), setup.runtime.id == RuntimeStore.fexRunnerID,
               setup.target == RuntimeStore.fexTarget else { throw FineWineError(tr("winetricks.unavailable")) }
         let hello = try setup.client.hello()
-        guard hello.fexSettingsFeatures?.contains(.winetricksSettings) == true,
+        guard let features = hello.fexSettingsFeatures, features.contains(.winetricksSettings),
               try setup.client.check(prefix: prefix.directory, target: setup.target).ok,
               let stored = prefixes.load(directory: prefix.directory), stored.metadata == prefix.metadata else {
             throw FineWineError(tr("winetricks.unavailable"))
         }
-        return setup.client
+        // The Mesa receipt also covers the guest wined3d.dll. The registry
+        // tool receipt alone only proves the original font settings path.
+        return (setup.client, WinetricksCatalog(fexWineD3D: features.contains(.mesaGraphics)))
     }
 
     func installFEXWinetricks(_ names: Set<String>, in prefix: Prefix, log: URL) async throws {
-        let setting = try DarwinFEXWinetricks.selection(names)
-        let client = try fexWinetricksClient(for: prefix)
+        let (client, catalog) = try fexWinetricksSetup(for: prefix)
+        let verbs = try catalog.selection(names)
+        let commands = try verbs.flatMap { verb -> [[String]] in
+            guard let setting = DarwinFEXWinetricks(rawValue: verb.id) else { throw FineWineError(tr("winetricks.invalid")) }
+            return setting.commands
+        }
+        wineAheadGate.hold(prefix.id)
+        defer { wineAheadGate.release(prefix.id) }
         guard try client.running(prefix: prefix.directory).isEmpty else { throw FineWineError(tr("winetricks.running")) }
         let folder = paths.logs.appendingPathComponent(prefix.directory.lastPathComponent, isDirectory: true)
         guard log.isFileURL, !log.hasDirectoryPath, log.query == nil, log.fragment == nil,
@@ -79,13 +88,13 @@ extension PrefixService {
         let output = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? output.close() }
         func record(_ line: String) throws { try output.write(contentsOf: Data((line + "\n").utf8)) }
-        try record("Winetricks · FEX x64 · \(setting.rawValue)")
+        try record("Winetricks · FEX x64 · \(verbs.map(\.id).joined(separator: " "))")
         // Each launch has its own result file. The sheet follows one combined
         // log; no Downloads grant, program environment, shell or user script.
         let work = folder.appendingPathComponent(".winetricks-\(UUID().uuidString)", isDirectory: true)
         let scratch = try parent.directory(work.lastPathComponent, create: true)
         defer { try? parent.removeTree(work.lastPathComponent, matching: scratch) }
-        for (index, command) in setting.commands.enumerated() {
+        for (index, command) in commands.enumerated() {
             try Task.checkCancellation()
             guard let current = prefixes.load(directory: prefix.directory), current.metadata == prefix.metadata else {
                 throw FineWineError(tr("winetricks.unavailable"))

@@ -32,6 +32,7 @@ public struct WinetricksCatalog: Sendable {
             conflicts = (fields["conflicts"] ?? "").split(whereSeparator: \.isWhitespace).map(String.init)
             files = [fields["installed_file1"], fields["installed_exe1"]].compactMap { $0 }
                 .flatMap { $0.split(separator: "|").map(String.init) }
+            if category == .settings, id.contains("=") { setting = family }
         }
     }
 
@@ -41,14 +42,13 @@ public struct WinetricksCatalog: Sendable {
     private let win64: Bool
     public private(set) var offlineSettings = false
 
-    static var fexSettings: Self { Self(offline: DarwinFEXWinetricks.allCases) }
-
-    private init(offline: [DarwinFEXWinetricks]) {
+    init(fexWineD3D: Bool) {
         win64 = true
         offlineSettings = true
-        verbs = offline.map { item in
+        verbs = DarwinFEXWinetricks.allCases.compactMap { item in
+            guard !item.wineD3D || fexWineD3D else { return nil }
             var verb = Verb(id: item.rawValue, category: .settings, fields: ["title": item.title])
-            verb.setting = verb.family
+            verb.wineD3D = item.wineD3D
             return verb
         }
     }
@@ -111,7 +111,6 @@ public struct WinetricksCatalog: Sendable {
             let family = verbs[i].family
             verbs[i].wineD3D = direct3D.contains(family)
             if windowsVersions.contains(family) { verbs[i].setting = "winver" }
-            else if verbs[i].id.contains("=") { verbs[i].setting = family }
         }
         return verbs
     }
@@ -134,6 +133,20 @@ public struct WinetricksCatalog: Sendable {
             if order == .orderedSame { return $0.id.localizedStandardCompare($1.id) == .orderedAscending }
             return order == (ascending ? .orderedAscending : .orderedDescending)
         }
+    }
+
+    /// The checkbox and Space key both replace previous offline choices in the
+    /// same family. Keep conflicting choices in a single gesture visible to conflict(for:).
+    public func checking(_ choices: [Verb], in selected: Set<String>) -> Set<String> {
+        var result = selected
+        if offlineSettings {
+            let settings = Set(choices.compactMap(\.setting))
+            for verb in verbs {
+                if let key = verb.setting, settings.contains(key) { result.remove(verb.id) }
+            }
+        }
+        result.formUnion(choices.map(\.id))
+        return result
     }
 
     public func conflict(for selected: Set<String>) -> String? {

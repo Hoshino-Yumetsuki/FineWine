@@ -132,11 +132,11 @@ struct WinetricksSheet: View {
         .overlay { if rows.isEmpty { NoSearchResults(search: search) } }
         .id(category)
         .onKeyPress(.space) {
-            let targets = rows.filter { highlighted.contains($0.id) && !$0.manualDownload }.map(\.id)
+            let targets = rows.filter { highlighted.contains($0.id) && !$0.manualDownload }
             guard !targets.isEmpty, !installing else { return .ignored }
-            if checked.isSuperset(of: targets) { checked.subtract(targets) }
-            else if catalog.offlineSettings, targets.count == 1 { checked = Set(targets) }
-            else { checked.formUnion(targets) }
+            let ids = targets.map(\.id)
+            if checked.isSuperset(of: ids) { checked.subtract(ids) }
+            else { checked = catalog.checking(targets, in: checked) }
             return .handled
         }
     }
@@ -146,8 +146,7 @@ struct WinetricksSheet: View {
             HStack(alignment: .top, spacing: 12) {
                 Toggle(isOn: Binding(get: { checked.contains(verb.id) }, set: { on in
                     if !on { checked.remove(verb.id) }
-                    else if catalog.offlineSettings { checked = [verb.id] }
-                    else { checked.insert(verb.id) }
+                    else { checked = catalog.checking([verb], in: checked) }
                 })) {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {

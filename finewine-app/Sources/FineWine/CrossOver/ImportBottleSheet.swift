@@ -19,13 +19,19 @@ struct ImportBottleSheet: View {
 
     private var bottle: CrossOverBottle? { bottles.first { $0.id == selected } }
     @State private var runtimeID: String?
-    @State private var program: FEXBottleProgram?
+    @State private var programs: [FEXBottleProgram] = []
+    @State private var dataFolders: [FEXBottleDataFolder] = []
     @State private var inspecting = false
+    private var presentation = RunnerPresentation()
     private var runtimes: [WineRuntime] {
         model.usableRuntimes.filter { !$0.isRunner || $0.id == RuntimeStore.fexRunnerID }
     }
     // Do not fall back to a full Wine import if a chosen runner disappears mid-sheet.
-    private var runtime: WineRuntime? { runtimes.first { $0.id == runtimeID } }
+    private var runtime: WineRuntime? {
+        guard let chosen = runtimes.first(where: { $0.id == runtimeID }) else { return nil }
+        if useFEX && !presentation.settings(for: chosen, selectedID: runtimeID).showsRegistry { return nil }
+        return chosen
+    }
     private var useFEX: Bool { runtimeID == RuntimeStore.fexRunnerID }
     private var busy: Bool { importing != nil || inspecting }
 
@@ -35,7 +41,7 @@ struct ImportBottleSheet: View {
             RuntimePicker(label: l10n.tr("sheet.runtime_label"), choices: runtimes, selection: $runtimeID)
                 .disabled(busy)
                 .onChange(of: runtimeID) {
-                    program = nil
+                    clearSelection()
                     if !useFEX { measure(bottles) }
                 }
             Text(l10n.tr(useFEX ? "bottle.fex_desc" : "bottle.sheet_desc"))
@@ -51,20 +57,36 @@ struct ImportBottleSheet: View {
                         ForEach(bottles) { bottle in row(bottle) }
                     }
                 }
-                .frame(maxHeight: 180)
+                .frame(maxHeight: useFEX ? 110 : 180)
                 Button(l10n.tr("bottle.choose_other")) { chooseOther() }
                     .fwButton().controlSize(.small)
                 if useFEX {
                     Divider()
-                    Row(label: l10n.tr("editor.executable_label")) {
-                        if inspecting { ProgressView().controlSize(.small) }
-                        if let program { Text(program.executable.lastPathComponent).lineLimit(1).truncationMode(.middle) }
-                        Button(l10n.tr("editor.choose_executable")) { chooseProgram() }
+                    HStack {
+                        Button(l10n.tr("bottle.fex_add_programs")) { chooseItems(data: false) }
                             .fwButton().disabled(bottle?.is64Bit != true)
+                        Button(l10n.tr("bottle.fex_add_data")) { chooseItems(data: true) }
+                            .fwButton().disabled(programs.isEmpty)
+                        if inspecting { ProgressView().controlSize(.small) }
                     }
-                    if let program {
-                        Text(l10n.tr("bottle.fex_folder") + ": " + program.folder.path)
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .controlSize(.small)
+                    if !programs.isEmpty {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(programs, id: \.executable) { program in
+                                    selectionRow(program.executable.lastPathComponent, folder: program.folder) {
+                                        programs.removeAll { $0 == program }
+                                        if programs.isEmpty { dataFolders.removeAll() }
+                                    }
+                                }
+                                ForEach(dataFolders, id: \.folder) { data in
+                                    selectionRow(l10n.tr("bottle.fex_data"), folder: data.folder) {
+                                        dataFolders.removeAll { $0 == data }
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxHeight: 125)
                     }
                 }
             }
@@ -101,7 +123,7 @@ struct ImportBottleSheet: View {
                 Button(l10n.tr("bottle.import")) { start() }
                     .fwProminentButton()
                     .keyboardShortcut(.defaultAction)
-                    .disabled(bottle?.is64Bit != true || runtime == nil || busy || (useFEX && program == nil)
+                    .disabled(bottle?.is64Bit != true || runtime == nil || busy || (useFEX && programs.isEmpty)
                               || name.trimmingCharacters(in: .whitespaces).isEmpty)
             }
         }
@@ -109,6 +131,7 @@ struct ImportBottleSheet: View {
         .frame(width: 500)
         .background { Backdrop() }
         .interactiveDismissDisabled(importing != nil)
+        .task(id: runtimeID) { await presentation.observe(runtimeID, in: model) }
         .onAppear {
             runtimeID = runtimes.first?.id
             places = model.placeChoices()
@@ -149,7 +172,7 @@ struct ImportBottleSheet: View {
         guard let bottle else { return }
         // The name follows the bottle until the user has typed one of their own.
         if name.isEmpty || name == self.bottle?.name { name = bottle.name }
-        if selected != bottle.id { program = nil }
+        if selected != bottle.id { clearSelection() }
         selected = bottle.id
     }
 
@@ -182,28 +205,60 @@ struct ImportBottleSheet: View {
         }
     }
 
-    private func chooseProgram() {
+    private func clearSelection() {
+        programs.removeAll()
+        dataFolders.removeAll()
+    }
+
+    private func selectionRow(_ title: String, folder: URL, remove: @escaping () -> Void) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(l10n.tr("bottle.fex_folder") + ": " + folder.path)
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            Button(action: remove) { Image(systemName: "minus.circle") }
+                .buttonStyle(.plain).accessibilityLabel(l10n.tr("app.remove"))
+        }
+    }
+
+    private func chooseItems(data: Bool) {
         guard !busy, let bottle, bottle.is64Bit, useFEX else { return }
         let panel = NSOpenPanel()
         panel.directoryURL = bottle.driveC
-        panel.message = l10n.tr("bottle.fex_desc")
-        panel.allowedContentTypes = [UTType(filenameExtension: "exe")].compactMap { $0 }
-        panel.canChooseDirectories = false
+        panel.message = l10n.tr(data ? "bottle.fex_data_msg" : "bottle.fex_desc")
+        if !data { panel.allowedContentTypes = [UTType(filenameExtension: "exe")].compactMap { $0 } }
+        panel.canChooseFiles = !data
+        panel.canChooseDirectories = data
+        panel.allowsMultipleSelection = true
         panel.resolvesAliases = false
-        guard panel.runModal() == .OK, let file = panel.url else { return }
+        guard panel.runModal() == .OK else { return }
+        let files = panel.urls, previous = programs, previousData = dataFolders
         inspecting = true
-        program = nil
         Task {
             defer { inspecting = false }
-            let checked = await Task.detached(priority: .userInitiated) {
-                FEXBottleProgram(bottle: bottle, executable: file)
+            let checked = await Task.detached(priority: .userInitiated) { () -> ([FEXBottleProgram], [FEXBottleDataFolder])? in
+                var apps = previous, folders = previousData
+                for file in files {
+                    if data {
+                        guard let folder = FEXBottleDataFolder(bottle: bottle, folder: file) else { return nil }
+                        if !folders.contains(where: { $0.folder == file }) { folders.append(folder) }
+                    } else {
+                        guard let program = FEXBottleProgram(bottle: bottle, executable: file) else { return nil }
+                        if !apps.contains(where: { $0.executable == file }) { apps.append(program) }
+                    }
+                    if apps.count + folders.count > FEXBottleProgram.selectionLimit { return nil }
+                }
+                return (apps, folders)
             }.value
             guard useFEX, self.bottle == bottle else { return }
             guard let checked else {
-                model.alert = AppAlert(title: l10n.tr("bottle.err_title"), message: l10n.tr("bottle.fex_invalid"))
+                model.alert = AppAlert(title: l10n.tr("bottle.err_title"),
+                                       message: l10n.tr(data ? "bottle.fex_data_msg" : "bottle.fex_invalid"))
                 return
             }
-            program = checked
+            (programs, dataFolders) = checked
         }
     }
 
@@ -212,11 +267,14 @@ struct ImportBottleSheet: View {
         let key = UUID(), title = name
         let work: @MainActor () async -> Bool
         if useFEX {
-            guard let program, program.bottle == bottle, runtime.isRunner else { return }
+            let apps = programs, folders = dataFolders
+            guard !apps.isEmpty, apps.allSatisfy({ $0.bottle == bottle }),
+                  folders.allSatisfy({ $0.bottle == bottle }), runtime.isRunner else { return }
             work = {
                 let made = await model.copyWork(on: key, title: title, tr("bottle.stage_measuring"),
                                                 failure: tr("bottle.err_title")) { service, progress, stage in
-                    try service.importFEXBottleProgram(program, name: title, runtime: runtime, progress: progress, stage: stage)
+                    try service.importFEXBottlePrograms(apps, dataFolders: folders, name: title, runtime: runtime,
+                                                        progress: progress, stage: stage)
                 }
                 model.reload()
                 if let made { model.selection = made.id }

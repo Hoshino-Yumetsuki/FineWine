@@ -27,8 +27,7 @@ extension PrefixService {
 
     public func winetricksCatalog(in prefix: Prefix) async throws -> WinetricksCatalog {
         if prefix.isFEXMetadataPrefix {
-            _ = try fexWinetricksClient(for: prefix)
-            return .fexSettings
+            return try fexWinetricksSetup(for: prefix).catalog
         }
         guard !prefix.metadata.looksLikeRunnerPrefix, !isOnRunner(prefix) else {
             throw FineWineError(tr("winetricks.unavailable"))

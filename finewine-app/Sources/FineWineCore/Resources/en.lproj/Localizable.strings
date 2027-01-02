@@ -251,6 +251,7 @@
 "config.graphics_card" = "Graphics";
 "config.direct3d_label" = "Direct3D";
 "config.fex_mesa_desc" = "WineD3D uses the CPU for software rendering. Select DXMT for DirectX 12.";
+"config.fex_d3d9_desc" = "WineD3D renders Direct3D 9 in software. Direct3D 11 and 12 can still use DXMT.";
 "config.retina_title" = "High-resolution mode";
 "config.retina_desc" = "Programs draw at the display's real pixel resolution, so they are as sharp as Mac apps. Turn it off if a program runs too slowly at full resolution.";
 "config.retina_desc_scaled" = "Programs draw at this display's full %d × %d pixels (%d× more pixels than %d × %d), so they are as sharp as Mac apps. In 3D games this increases GPU load, memory use and heat — turn it off (or pick a lower in-game resolution) if a game stutters or runs slowly, and MetalFX will upscale automatically.";
@@ -365,7 +366,8 @@
 "config.env_card" = "Environment variables";
 "config.env_footnote" = "Set for every program in this prefix.";
 "winetricks.detail" = "Use Winetricks to install DLLs and fonts or change Wine settings in this prefix.";
-"winetricks.fex_detail" = "Apply Winetricks font smoothing settings offline in this x64 prefix. DLL and font downloads aren’t available.";
+"winetricks.fex_detail" = "Apply supported Winetricks settings offline in this x64 prefix. No DLL or font downloads.";
+"winetricks.csmt" = "Command stream multithreading: %@ (WineD3D only)";
 "winetricks.loading" = "Loading the Winetricks catalog…";
 "winetricks.fonts" = "Fonts";
 "winetricks.general" = "General";
@@ -834,9 +836,13 @@
 "bottle.import_btn" = "Import CrossOver Bottle…";
 "bottle.sheet_title" = "Import a CrossOver Bottle";
 "bottle.sheet_desc" = "FineWine makes a prefix from a copy of the bottle, with its programs, files and registry. The bottle in CrossOver is not changed. Quit the bottle's programs first. 32-bit programs in it won't run in FineWine.";
-"bottle.fex_desc" = "Quit the programs in a 64-bit bottle, then choose an x64 EXE inside it. FineWine copies only the program folder and Windows version setting to a new private prefix on this Mac. The registry and user folders aren’t imported. Some programs may need to be reinstalled.";
+"bottle.fex_desc" = "Quit programs in the 64-bit bottle, then select x64 EXEs and optional data folders. Only the selected content and compatible settings are copied, not system files, services or the registry.";
 "bottle.fex_invalid" = "Choose an x64 EXE in its own program folder on the bottle’s C: drive. System folders, user folders, links and shared files can’t be imported.";
 "bottle.fex_folder" = "Folder to copy";
+"bottle.fex_add_programs" = "Choose Programs…";
+"bottle.fex_add_data" = "Add Data Folders…";
+"bottle.fex_data" = "Saves and settings";
+"bottle.fex_data_msg" = "Choose a game subfolder under Saved Games, Documents\\My Games or AppData in this bottle. Do not select a whole user folder, links or folders containing programs.";
 "bottle.card_title" = "Bottle";
 "bottle.none_found" = "No bottles were found in CrossOver's folder.";
 "bottle.choose_other" = "Choose Another Folder…";
@@ -933,6 +939,7 @@
 "runtime_move.source_card" = "Current Location";
 "runtime_move.target_card" = "New Location";
 "runtime_move.target_footnote" = "FineWine will copy the runtime to the new disk and update prefixes pointing to it.";
+"runtime_move.fex_detail" = "Move the verified FEX x64 runtime between this Mac and a connected drive already set up in FineWine. Your prefixes stay where they are.";
 "runtime_move.destination_label" = "Move to";
 "runtime_move.moving_msg" = "Moving runtime to new location…";
 "runtime_move.action_button" = "Move Runtime";
@@ -1088,6 +1095,7 @@
 "shadercache.show" = "Show in Finder";
 "shadercache.kind.kosmicKrispArchive" = "KosmicKrisp pipeline archive";
 "shadercache.kind.kosmicKrispShaders" = "KosmicKrisp shader cache";
+"shadercache.kind.mesa" = "Mesa shader cache (software rendering)";
 "shadercache.kind.vkd3dProton" = "vkd3d-proton (Direct3D 12)";
 "shadercache.kind.dxvk" = "DXVK (Direct3D 9)";
 "shadercache.kind.dxmt" = "DXMT and Metal";

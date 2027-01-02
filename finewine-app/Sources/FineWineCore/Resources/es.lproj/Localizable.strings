@@ -251,6 +251,7 @@
 "config.graphics_card" = "Gráficos";
 "config.direct3d_label" = "Direct3D";
 "config.fex_mesa_desc" = "WineD3D usa la CPU para renderizar por software. Para usar DirectX 12, selecciona DXMT.";
+"config.fex_d3d9_desc" = "WineD3D renderiza Direct3D 9 por software. Direct3D 11 y 12 pueden seguir usando DXMT.";
 "config.retina_title" = "Modo de alta resolución";
 "config.retina_desc" = "Los programas dibujan a la resolución real en píxeles de la pantalla, así que se ven tan nítidos como las apps de Mac. Desactívalo si un programa va demasiado lento a resolución completa.";
 "config.retina_desc_scaled" = "Los programas dibujan a los %d × %d píxeles completos de esta pantalla (%d× más píxeles que %d × %d), así que se ven tan nítidos como las apps de Mac. En juegos 3D esto aumenta la carga de GPU, el uso de memoria y la temperatura — desactívalo (o baja la resolución dentro del juego) si notas tirones o pocos FPS, y MetalFX lo escalará automáticamente.";
@@ -365,7 +366,8 @@
 "config.env_card" = "Variables de entorno";
 "config.env_footnote" = "Se aplican a todos los programas de este prefijo.";
 "winetricks.detail" = "Usa Winetricks para instalar DLL y fuentes o cambiar los ajustes de Wine en este prefijo.";
-"winetricks.fex_detail" = "Aplica sin conexión los ajustes de suavizado de fuentes de Winetricks en este prefijo x64. No se pueden descargar DLL ni fuentes.";
+"winetricks.fex_detail" = "Aplica los ajustes compatibles de Winetricks sin conexión en este contenedor x64. No se descargan DLL ni fuentes.";
+"winetricks.csmt" = "Procesamiento multihilo de comandos: %@ (solo WineD3D)";
 "winetricks.loading" = "Cargando el catálogo de Winetricks…";
 "winetricks.fonts" = "Fuentes";
 "winetricks.general" = "General";
@@ -834,9 +836,13 @@
 "bottle.import_btn" = "Importar botella de CrossOver…";
 "bottle.sheet_title" = "Importar una botella de CrossOver";
 "bottle.sheet_desc" = "FineWine crea un prefijo a partir de una copia de la botella, con sus programas, archivos y registro. La botella de CrossOver no cambia. Antes, sal de los programas de la botella. Los programas de 32 bits que contenga no funcionarán en FineWine.";
-"bottle.fex_desc" = "Cierra los programas de la botella de 64 bits y elige un EXE x64 de la botella. FineWine solo copia la carpeta del programa y el ajuste de versión de Windows a un nuevo prefijo privado en este Mac. No se importan el registro ni las carpetas de usuario. Puede que tengas que reinstalar algunos programas.";
+"bottle.fex_desc" = "Cierra los programas de la botella de 64 bits y elige los EXE x64 y las carpetas de datos que necesites. Solo se copian la selección y los ajustes compatibles, no los archivos de sistema, servicios ni el registro.";
 "bottle.fex_invalid" = "Elige un EXE x64 en una carpeta exclusiva del programa en la unidad C: de la botella. No se pueden importar carpetas del sistema o de usuario, enlaces ni archivos compartidos.";
 "bottle.fex_folder" = "Carpeta que se copiará";
+"bottle.fex_add_programs" = "Elegir programas…";
+"bottle.fex_add_data" = "Añadir carpetas de datos…";
+"bottle.fex_data" = "Partidas y ajustes";
+"bottle.fex_data_msg" = "Elige una subcarpeta del juego en Saved Games, Documents\\My Games o AppData de esta botella. No selecciones carpetas de usuario completas, enlaces ni carpetas con programas.";
 "bottle.card_title" = "Botella";
 "bottle.none_found" = "No se encontraron botellas en la carpeta de CrossOver.";
 "bottle.choose_other" = "Elegir otra carpeta…";
@@ -933,6 +939,7 @@
 "runtime_move.source_card" = "Ubicación actual";
 "runtime_move.target_card" = "Nueva ubicación";
 "runtime_move.target_footnote" = "FineWine copiará el runtime al nuevo disco y actualizará los prefijos que lo usan.";
+"runtime_move.fex_detail" = "Mueve el entorno FEX x64 verificado entre este Mac y una unidad conectada ya configurada en FineWine. No se mueven los contenedores.";
 "runtime_move.destination_label" = "Mover a";
 "runtime_move.moving_msg" = "Moviendo el runtime a la nueva ubicación…";
 "runtime_move.action_button" = "Mover runtime";
@@ -1086,6 +1093,7 @@
 "shadercache.show" = "Mostrar en el Finder";
 "shadercache.kind.kosmicKrispArchive" = "Archivo de pipelines de KosmicKrisp";
 "shadercache.kind.kosmicKrispShaders" = "Caché de shaders de KosmicKrisp";
+"shadercache.kind.mesa" = "Caché de sombreadores de Mesa (renderizado por software)";
 "shadercache.kind.vkd3dProton" = "vkd3d-proton (Direct3D 12)";
 "shadercache.kind.dxvk" = "DXVK (Direct3D 9)";
 "shadercache.kind.dxmt" = "DXMT y Metal";

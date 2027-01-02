@@ -20,17 +20,31 @@ public struct CrossOverBottle: Identifiable, Equatable, Sendable {
     /// A bottle can be an untrusted directory. Inspect only a regular, local registry
     /// header; do not follow redirects or block the importer opening a named pipe.
     static func registryHeader(in root: DarwinFEXLocalDirectory) throws -> String {
+        guard let head = try readFile("system.reg", in: root, limit: 1024, headerOnly: true), !head.isEmpty else {
+            throw DarwinFEXLocalDirectory.Failure.unsafe
+        }
+        return String(decoding: head, as: UTF8.self)
+    }
+
+    /// A missing file contributes no preferences. A redirect, device, hard link or
+    /// truncated read is not an absent file. No path-based reopen after validation.
+    fileprivate static func readFile(_ name: String, in root: DarwinFEXLocalDirectory, limit: Int,
+                                     headerOnly: Bool = false) throws -> Data? {
+        guard try root.exists(name) else { return nil }
         let device = try root.device()
-        let fd = openat(root.fd, "system.reg", O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        let fd = openat(root.fd, name, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw DarwinFEXLocalDirectory.Failure.unsafe }
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_dev == device,
               info.st_uid == getuid(), info.st_nlink == 1, info.st_mode & 0o022 == 0,
-              let head = try FileHandle(fileDescriptor: fd).read(upToCount: 1024) else {
+              info.st_size >= 0, headerOnly || info.st_size <= limit else {
             throw DarwinFEXLocalDirectory.Failure.unsafe
         }
-        return String(decoding: head, as: UTF8.self)
+        let count = min(Int(info.st_size), limit)
+        let bytes = try FileHandle(fileDescriptor: fd).read(upToCount: headerOnly ? limit : count + 1) ?? Data()
+        guard bytes.count == count else { throw DarwinFEXLocalDirectory.Failure.unsafe }
+        return bytes
     }
 
     /// The bottle in a folder, or nil when the folder is not a Wine prefix.
@@ -76,6 +90,120 @@ public struct CrossOverBottle: Identifiable, Equatable, Sendable {
     }
 }
 
+/// CrossOver's EnvironmentVariables section is not an environment to run with. Both
+/// importers translate only explicit, typed preferences supported by the destination.
+struct BottleImportSettings: Equatable {
+    struct Support: Equatable {
+        let display, hud, sync, renderSize, metalFX, dlss: Bool
+        let backends: Set<GraphicsBackend>
+
+        init(wine: WineRuntime) {
+            display = true
+            hud = wine.supports(.metalHUD)
+            sync = wine.supports(.msync)
+            renderSize = wine.supports(.upscaling)
+            metalFX = renderSize
+            dlss = wine.supports(.dlss)
+            backends = Set(GraphicsBackend.allCases.filter(wine.offersGraphicsBackend))
+        }
+
+        init?(fex hello: RunnerHello) {
+            guard let features = hello.fexSettingsFeatures, features.contains(.registry) else { return nil }
+            let screen = hello.fexDisplayFeatures
+            display = screen != nil
+            renderSize = display
+            hud = screen?.contains(.metalHUD) == true
+            sync = features.contains(.syncMode)
+            metalFX = screen?.contains(.metalFX) == true
+            dlss = false // DXMT's NV extension is not the guest display upscaler.
+            backends = features.contains(.mesaGraphics) ? Set(DarwinFEXGraphics.supportedBackends) : [.dxmt]
+        }
+    }
+
+    let version: WindowsVersion?
+    private let retina, hud, sync, metalFX, nvExtension: Bool?
+    private let dpi, renderScale: Int?
+    private let backend: GraphicsBackend?
+
+    init(registry: PrefixRegistrySnapshot, configuration: String?) {
+        version = registry.windowsVersion.flatMap(WindowsVersion.init(rawValue:))
+        retina = registry.retinaMode
+        dpi = registry.dpi.flatMap { PrefixSettings.dpiRange.contains($0) ? $0 : nil }
+        let values = Self.preferences(configuration ?? "")
+        func flag(_ name: String) -> Bool? {
+            switch values[name] {
+            case "0": return false
+            case "1": return true
+            default: return nil
+            }
+        }
+        let active = values["CX_ACTIVE_GRAPHICS_BACKEND"] ?? values["CX_GRAPHICS_BACKEND"]
+        backend = active.flatMap(GraphicsBackend.init(rawValue:))
+        hud = flag("MTL_HUD_ENABLED")
+        sync = flag("WINEMSYNC")
+        metalFX = flag("FINEWINE_METALFX_AUTO") ?? (active == "d3dmetal" ? flag("D3DM_ENABLE_METALFX") : nil)
+        nvExtension = active == "dxmt" ? flag("DXMT_ENABLE_NVEXT") : nil
+        renderScale = values["FINEWINE_RENDER_SCALE"].flatMap { value in
+            guard let scale = Int(value), String(scale) == value, PrefixSettings.renderScaleRange.contains(scale) else { return nil }
+            return scale
+        }
+    }
+
+    func applyPreferences(to settings: inout PrefixSettings, support: Support) {
+        if support.display {
+            if let retina { settings.retinaMode = retina }
+            if let dpi { settings.automaticDPI = false; settings.dpi = dpi }
+        }
+        if let renderScale, support.renderSize {
+            settings.renderSizeEnabled = true
+            settings.renderScale = renderScale
+        }
+        if let hud, support.hud { settings.metalHUD = hud }
+        if let sync, support.sync { settings.syncMode = sync ? .msync : .standard }
+        if support.metalFX {
+            if settings.renderSizeEnabled { settings.metalFXUpscaling = false }
+            else if let metalFX { settings.metalFXUpscaling = metalFX }
+        }
+        if let backend, support.backends.contains(backend) {
+            settings.graphicsBackend = backend
+            if let nvExtension, support.dlss { settings.dlssThroughMetalFX = nvExtension }
+        }
+    }
+
+    /// Same quoted section and active-backend precedence as CrossOver Tools. Do not
+    /// interpret substitutions, commands, comments, or settings from other sections.
+    private static func preferences(_ text: String) -> [String: String] {
+        let allowed: Set<String> = ["CX_ACTIVE_GRAPHICS_BACKEND", "CX_GRAPHICS_BACKEND", "MTL_HUD_ENABLED",
+                                    "WINEMSYNC", "D3DM_ENABLE_METALFX", "DXMT_ENABLE_NVEXT",
+                                    "FINEWINE_METALFX_AUTO", "FINEWINE_RENDER_SCALE"]
+        var values = [String: String](), environment = false
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("[") { environment = line == "[EnvironmentVariables]"; continue }
+            guard environment, line.first == "\"", let separator = line.firstIndex(of: "=") else { continue }
+            let key = line[..<separator].trimmingCharacters(in: .whitespaces)
+            let value = line[line.index(after: separator)...].trimmingCharacters(in: .whitespaces)
+            guard key.count >= 3, key.last == "\"", value.count >= 2, value.first == "\"", value.last == "\"" else { continue }
+            let name = String(key.dropFirst().dropLast())
+            guard allowed.contains(name), values[name] == nil else { continue }
+            values[name] = String(value.dropFirst().dropLast())
+        }
+        return values
+    }
+
+    static func configuration(in root: DarwinFEXLocalDirectory) throws -> String? {
+        try text("cxbottle.conf", in: root, limit: 1 << 20)
+    }
+
+    static func text(_ name: String, in root: DarwinFEXLocalDirectory, limit: Int) throws -> String? {
+        guard let bytes = try CrossOverBottle.readFile(name, in: root, limit: limit) else { return nil }
+        guard !bytes.contains(0), let text = String(data: bytes, encoding: .utf8) else {
+            throw DarwinFEXLocalDirectory.Failure.invalidData
+        }
+        return text
+    }
+}
+
 extension PrefixService {
     /// Makes a FineWine prefix out of a CrossOver bottle. The bottle is copied (on the same
     /// APFS volume as a clone, which takes no time or space) and never changed.
@@ -87,8 +215,7 @@ extension PrefixService {
     ///   programs that wrote the old path into their own files;
     /// - the runtime then brings the prefix up to date, as Wine does for a prefix made by an
     ///   older version: its own system files replace CrossOver's;
-    /// - the prefix's settings are FineWine's defaults, except the Windows version, which is
-    ///   the bottle's;
+    /// - supported display, sync and graphics preferences and the Windows version are kept;
     /// - only C: and Z: are set up: other drive letters of the bottle are not carried over.
     public func importBottle(_ bottle: CrossOverBottle, name: String, runtime: WineRuntime,
                              place: PrefixPlace = .thisMac, appearance: MacAppearance? = nil,
@@ -138,11 +265,11 @@ extension PrefixService {
             if let old = bottle.windowsUser { try Self.renameWindowsUser(old, to: userName, in: prefix.directory) }
 
             var imported = prefix
-            if let version = PrefixRegistrySnapshot.read(prefix: prefix.directory).windowsVersion
-                .flatMap(WindowsVersion.init(rawValue:)) {
-                imported.metadata.settings.windowsVersion = version
-                try prefixes.save(imported)
-            }
+            let preferences = BottleImportSettings(registry: .read(prefix: prefix.directory),
+                configuration: try? BottleImportSettings.configuration(in: DarwinFEXLocalDirectory(bottle.directory)))
+            if let version = preferences.version { imported.metadata.settings.windowsVersion = version }
+            preferences.applyPreferences(to: &imported.metadata.settings, support: .init(wine: runtime))
+            if imported.metadata.settings != prefix.metadata.settings { try prefixes.save(imported) }
 
             stage?(tr("bottle.stage_updating"))
             try runChecked(try planner(for: imported).plan(for: .update), what: tr("error.step_update_bottle"))
