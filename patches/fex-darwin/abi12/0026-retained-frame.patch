@@ -251,7 +251,15 @@ diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
  }
 
  /* window surface common helpers */
-@@ -647,6 +728,19 @@
+@@ -595,6 +676,7 @@
+     {
+         if (surface != &dummy_surface) pthread_mutex_destroy( &surface->mutex );
+         if (surface->clip_region) NtGdiDeleteObjectApp( surface->clip_region );
++        if (surface->shape_region) NtGdiDeleteObjectApp( surface->shape_region );
+         if (surface->color_bitmap) NtGdiDeleteObjectApp( surface->color_bitmap );
+         if (surface->shape_bitmap) NtGdiDeleteObjectApp( surface->shape_bitmap );
+         surface->funcs->destroy( surface );
+@@ -647,6 +729,19 @@
      }
 
      window_surface_unlock( surface );
@@ -271,7 +279,7 @@ diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
  }
 
  void window_surface_set_layered( struct window_surface *surface, COLORREF color_key, UINT alpha_bits, UINT alpha_mask )
-@@ -662,17 +756,17 @@
+@@ -662,17 +757,17 @@
          if (color_key != surface->color_key)
          {
              surface->color_key = color_key;
@@ -292,7 +300,7 @@ diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
          }
      }
      window_surface_unlock( surface );
-@@ -721,13 +815,13 @@
+@@ -721,13 +816,13 @@
      {
          NtGdiDeleteObjectApp( surface->shape_region );
          surface->shape_region = 0;
