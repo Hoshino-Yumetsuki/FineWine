@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
- * Exercise the Dock reopen and activation callbacks without activating the
- * test process. Borderless windows order out synchronously on minimize. */
+ * Exercise the Dock reopen and activation callbacks. Borderless windows
+ * order out synchronously on minimize, but AppKit activation is asynchronous. */
 #import <Cocoa/Cocoa.h>
 #include "fex-test-window.h"
 
@@ -17,6 +17,9 @@ enum { Root = 1, Tool, Popup, Transparent, ClickThrough, NeverShown };
 @implementation ReopenClient
 - (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra
 {
+    /* Making the root key can deliver focus and held modifiers before or
+     * after the restore. They do not acknowledge a guest minimize. */
+    if (type == WSD_EV_FOCUS || type == WSD_EV_KEY || type == WSD_EV_APP_DEACTIVATED) return;
     ++_events;
     if (type == WSD_EV_ERROR) _failed = YES;
     if (type != WSD_EV_MINIMIZE) return;
@@ -67,7 +70,7 @@ static int dockClick(WsdAppDelegate *delegate, ReopenClient *launcher, ReopenCli
     unsigned events = launcher.events + client.events, restores = client.restores;
     BOOL useDefault = [delegate applicationShouldHandleReopen:NSApp hasVisibleWindows:anchor.visible || visible];
     CHECK(root.visible == (visible || restore));
-    CHECK(!NSApp.active && !client.failed && !launcher.failed);
+    CHECK(!client.failed && !launcher.failed);
     CHECK(client.restores == restores + restore && !launcher.restores);
     CHECK(launcher.events + client.events == events + restore);
     if (anchor) {
@@ -116,7 +119,7 @@ static int exercise(WsdAppDelegate *delegate, ReopenClient *launcher, ReopenClie
     CHECK(!root.visible && !root.miniaturized);
     unsigned events = launcher.events + client.events;
     [delegate applicationDidBecomeActive:active];
-    CHECK(!NSApp.active && anchor.visible && !root.visible);
+    CHECK(anchor.visible && !root.visible);
     CHECK(!tool.visible && !popup.visible && !transparent.visible && !clickThrough.visible && !neverShown.visible);
     CHECK(!client.restores && !launcher.restores && launcher.events + client.events == events);
 
@@ -128,7 +131,7 @@ static int exercise(WsdAppDelegate *delegate, ReopenClient *launcher, ReopenClie
     CHECK(dockClick(delegate, launcher, client, NO) == 0);
     events = client.events;
     flag(client, WSD_WINDOW_MINIMIZE, Root, 0);
-    CHECK(root.visible && client.events == events && !NSApp.active);
+    CHECK(root.visible && client.events == events && !client.failed);
 
     /* Minimize while the window is still on screen. Its pending hide
      * must not take it away again after the Dock restores it. */
@@ -178,7 +181,7 @@ static int exercise(WsdAppDelegate *delegate, ReopenClient *launcher, ReopenClie
     CHECK(!root.visible);
     events = client.events;
     [delegate applicationDidBecomeActive:active];
-    CHECK(root.visible && client.restores == before + 1 && client.events == events + 1 && !NSApp.active);
+    CHECK(root.visible && client.restores == before + 1 && client.events == events + 1 && !client.failed);
     flag(client, WSD_WINDOW_MINIMIZE, Root, 1);
     CHECK(!root.visible);
     CHECK(dockClick(delegate, launcher, client, YES) == 0);
