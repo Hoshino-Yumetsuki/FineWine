@@ -41,6 +41,22 @@ def check(root, guest_root, folder):
         "keys.inc", cut(code, "- (BOOL)canBecomeKeyWindow {", "/* AppKit can constrain")
     )
     out("shown.inc", fun(code, "- (BOOL)shown {"))
+    # Older prepared hosts have neither the pending state nor deferred focus.
+    dock_pending = "clientDockPending" in code
+    if dock_pending:
+        # Exercise the ordering gate and focus consumption, not AppKit's z-order.
+        order = cut(
+            code,
+            "- (void)orderInFront:(BOOL)activate {",
+            "  NSWindow *front = [NSApp windowWithWindowNumber:",
+        )
+        out("order.inc", order.split("\n", 1)[1])
+        out(
+            "dock.inc",
+            fun(code, "- (BOOL)clientDockPending {")
+            + fun(code, "- (void)hideSoon {")
+            + fun(code, "- (void)windowDidDeminiaturize:(NSNotification *)n {"),
+        )
     out(
         "watch.inc",
         (
@@ -108,6 +124,7 @@ def check(root, guest_root, folder):
         "-DTRIAL=" + str(int(istrial)),
         "-DRESYNC=0",
         "-DGAME_INPUT=" + str(int(input_source)),
+        "-DDOCK_PENDING=" + str(int(dock_pending)),
         "-I",
         folder,
         "-I",

@@ -25,7 +25,7 @@ static unsigned countJobs, cooperative, forced, logged, orders;
 static void (^jobs[64])(void);
 static uint64_t due[64], clockNS;
 static void later(uint64_t delay, int queue, void (^cb)(void)) {
-  assert(delay==1000000000 && queue==27 && countJobs<64);
+  assert((delay==NSEC_PER_SEC || delay==HIDE_DELAY_NS) && queue==27 && countJobs<64);
   due[countJobs]=clockNS+delay; jobs[countJobs++]=[cb copy];
 }
 static void advance(uint64_t t) {
@@ -112,26 +112,47 @@ static unsigned fits,resizeFits,keeps,reads,scheduled;
 @property(strong) FakeLayer *layer;
 @property BOOL transitioning,spaceEntering,spaceExiting,isOverlay,sourceAlpha,keyed,minimizedOut,miniaturizing,overlayGone;
 @property uint64_t pendingHide;
+#if DOCK_PENDING
+@property BOOL clientMiniaturizing,clientMinimized;
+@property(readonly) BOOL clientDockPending;
+@property uint64_t hideAfterDock;
+#endif
 @property(weak) WsdWindow *popupOwner,*base;
 @property(strong) WsdWindow *overlay;
 - (BOOL)shown;
-@end
-static __weak WsdWindow *g_focus_wanted,*g_last_popup;
-@implementation WsdWindow
-#include "shown.inc"
-- (void)orderInFront:(BOOL)activation { self.window.visible=YES; orders++; }
-- (void)sendResize {}
-- (void)hideSoon {self.pendingHide=++g_hide_gen;}
-- (void)logState:(const char *)when {if (!strcmp(when,"show+1s")) logged++;}
-- (void)fitScreen:(BOOL)rescale {fits++; if (rescale) resizeFits++;}
-- (void)keepPixelsFromScale:(WsdScale)s {assert(s.x>0 && s.y>0);keeps++;}
 @end
 @interface WsdClient : NSObject
 @property(strong) NSMutableDictionary<NSNumber *,WsdWindow *> *windows;
 @property BOOL dead;
 @property unsigned displays;
 @property struct wsd_hello_reply last;
+- (void)handle:(uint32_t)type data:(const uint8_t *)d len:(uint32_t)n;
 - (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra;
+@end
+static __weak WsdWindow *g_focus_wanted,*g_last_popup;
+static void sync_cursor(void){}
+@implementation WsdWindow
+#include "shown.inc"
+- (void)orderInFront:(BOOL)activate {
+#if DOCK_PENDING
+#include "order.inc"
+#endif
+  self.window.visible=YES; orders++;
+}
+- (void)sendResize {}
+#if DOCK_PENDING
+/* Drive client restore completions only: neither a second minimize nor a
+ * synthetic native user event should be produced by these cases. */
+- (void)minimize:(BOOL)on { abort(); }
+- (void)sendEvent:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra { abort(); }
+- (void)hideNow { self.window.visible=NO; self.pendingHide=0; }
+#include "dock.inc"
+#else
+- (void)hideSoon {self.pendingHide=++g_hide_gen;}
+#endif
+- (void)logState:(const char *)when {if (!strcmp(when,"show+1s")) logged++;}
+- (void)fitScreen:(BOOL)rescale {fits++; if (rescale) resizeFits++;}
+- (void)keepPixelsFromScale:(WsdScale)s {assert(s.x>0 && s.y>0);keeps++;}
 @end
 #include "watch.inc"
 static unsigned desktopUpdates;
@@ -163,7 +184,11 @@ static WsdClient *desktop;
 - (WsdWindow *)win:(uint32_t)slot req:(unsigned)type {return self.windows[@(slot)];}
 - (void)wire:(uint32_t)type value:(uint32_t)value {
   struct wsd_window_flag flag={1,value};
-  #define NEED(name) const struct name *m=(const void *)&flag
+  uint32_t size=type==WSD_WINDOW_FOCUS ? sizeof(struct wsd_window) : sizeof(flag);
+  [self handle:type data:(const uint8_t *)&flag len:size];
+}
+- (void)handle:(uint32_t)type data:(const uint8_t *)d len:(uint32_t)n {
+  #define NEED(name) assert(n==sizeof(struct name)); const struct name *m=(const void *)d
   switch(type) {
 #include "route.inc"
   default: abort();
@@ -193,7 +218,6 @@ static void fw_schedule_native_modes(void){ scheduled++; }
 static void fw_set_display_active(BOOL on){ assert(on); }
 static void unminimize_if_none_visible(void){}
 static void adjust_levels(BOOL active) {assert(active);}
-static void sync_cursor(void){}
 @interface FakeDelegate : NSObject @end
 @implementation FakeDelegate
 #include "activate.inc"
@@ -232,6 +256,50 @@ static void check(const char *label,unsigned wanted) {
   if(forced!=wanted){fprintf(stderr,"FAIL %s expected %u got %u\n",label,wanted,forced);abort();}
   advance(3000000000);assert(forced==wanted);
 }
+#if DOCK_PENDING
+static void pendingTests(void) {
+  /* The destination can reverse before WillMiniaturize. Only the restore
+   * may consume FOCUS, and its completion starts the one-second clock. */
+  WsdWindow *w=reset();show(2);w.clientMiniaturizing=YES;w.clientMinimized=YES;focus();
+  assert(w.clientDockPending && !g_focus_wanted && !cooperative);
+  w.clientMinimized=NO;focus();focus();
+  assert(g_focus_wanted==w && !cooperative && !finewine_activation_asked);
+  w.clientMiniaturizing=NO;w.window.clientRestore=YES;
+  assert(w.clientDockPending && !w.window.canBecomeKeyWindow);
+  advance(400000000);[w windowDidDeminiaturize:nil];
+  assert(!w.clientDockPending && !g_focus_wanted && cooperative==1 && finewine_activation_asked);
+  advance(1399999999);assert(!forced);advance(1400000000);assert(forced==1);
+
+  w=reset();w.window.clientRestore=YES;show(1);
+  assert(g_focus_wanted==w && !cooperative && !orders);[w windowDidDeminiaturize:nil];
+  assert(!g_focus_wanted && cooperative==1);
+  w=reset();w.window.clientRestore=YES;focus();active();
+  assert(g_focus_wanted==w && !orders);[w windowDidDeminiaturize:nil];
+  assert(!g_focus_wanted && orders==1 && !cooperative);
+  w=reset();active();NSApp.active=NO;w.window.clientRestore=YES;focus();
+  [w windowDidDeminiaturize:nil];assert(g_focus_wanted==w && !cooperative);
+  active();assert(!g_focus_wanted && !cooperative);
+  w=reset();w.window.clientRestore=YES;focus();root(desktop);
+  [w windowDidDeminiaturize:nil];assert(!g_focus_wanted && !cooperative);
+  w=reset();w.window.clientRestore=YES;focus();w.window.noActivate=YES;
+  [w windowDidDeminiaturize:nil];assert(!g_focus_wanted && !cooperative);
+
+  /* A quick re-show cancels the hide even if the Dock finishes between
+   * requests. Conversely, an expired hide waits for the Dock, not longer. */
+  w=reset();w.window.clientRestore=YES;focus();show(0);
+  advance(NSEC_PER_MSEC);[w windowDidDeminiaturize:nil];
+  assert(w.window.visible && w.pendingHide && !g_focus_wanted && !cooperative);
+  advance(5*NSEC_PER_MSEC);show(2);advance(HIDE_DELAY_NS);
+  assert(w.shown && !w.pendingHide);
+  w=reset();w.window.clientRestore=YES;show(0);[w windowDidDeminiaturize:nil];
+  advance(HIDE_DELAY_NS-1);assert(w.window.visible);
+  advance(HIDE_DELAY_NS);assert(!w.window.visible && !w.pendingHide);
+  w=reset();w.window.clientRestore=YES;show(0);advance(HIDE_DELAY_NS);
+  assert(w.window.visible && w.pendingHide);[w windowDidDeminiaturize:nil];
+  assert(!w.window.visible && !w.pendingHide);
+  puts("  PASS pending Dock: deferred startup, focus handoff, slot reuse and hide deadlines");
+}
+#endif
 static void activationTests(void) {
   reset();show(1);assert(countJobs==1 && cooperative==1);check("show",TRIAL);assert(logged==1);
   printf("  SHOW(1): cooperative=%u time=999ms:0 1s:%u 3s:%u callbacks=%u logs=%u\n",cooperative,forced,forced,countJobs,logged);
@@ -329,6 +397,9 @@ static void displayTests(void) {
 }
 int main(void){@autoreleasepool{
   activationTests();displayTests();
+#if DOCK_PENDING
+  pendingTests();
+#endif
 #if GAME_INPUT
   inputTests();
 #endif
