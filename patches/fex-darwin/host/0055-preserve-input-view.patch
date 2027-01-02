@@ -1,0 +1,33 @@
+wsd: keep the input view across AppKit frame rebuilds
+
+AppKit can replace a window's frame outside WSD's explicit style and
+fullscreen paths. The original view still hit-tests but unpressed moves
+stop at NSWindow. Restore only a previously responding WsdView that is
+still attached to the same owner. Leave sheets and controls alone. Keep
+all movement on the existing responder, cursor and Wine paths.
+
+Test: tests/winemac/run-fex-mouse-responder.sh
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -236,6 +236,17 @@
+ @property NSSize clientFrameSize; /* outer points of a titled root, zero when AppKit owns the size */
+ @end
+ @implementation WsdNSWindow
++/* AppKit can rebuild the frame outside -setStyle: and -applyWindowMode.
++ * If it dropped our input view, unpressed mouse moves now stop at the
++ * window. Restore just that responder, never replace a native control. */
++- (void)setStyleMask:(NSWindowStyleMask)mask {
++  NSResponder *previous = self.firstResponder;
++  [super setStyleMask:mask];
++  if (self.firstResponder != self || ![previous isKindOfClass:WsdView.class] || self.attachedSheet) return;
++  WsdView *view = (WsdView *)previous;
++  if (view.window == self && view.owner && view.owner == self.delegate && !view.hiddenOrHasHiddenAncestor)
++    [self makeFirstResponder:view];
++}
+ - (BOOL)canBecomeKeyWindow { return !self.noActivate && !self.clientRestore; }
+ - (BOOL)canBecomeMainWindow { return !self.noActivate && !self.clientRestore && !self.parentWindow; }
+ /* AppKit can constrain the same frame again at order-in or after setFrame:

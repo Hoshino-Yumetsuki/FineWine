@@ -274,6 +274,10 @@ on a presented game plane, not a window title. Dialogs, inactive Spaces and
 retired planes are excluded; normal clicks and frame delivery are not repeated
 focus requests. `FINEWINE_ACTIVATION_FIXES=0` disables that recovery separately
 from `FINEWINE_FORCE_ACTIVATION=0` (startup activation).
+WSD also preserves the Wine input view across AppKit frame changes when the
+window itself replaced that responder. It does not take input from sheets or
+native controls. `tests/winemac/run-fex-mouse-responder.sh` exercises ordinary
+mouse movement on hidden windows without capturing the desktop pointer.
 For local DXMT recipe import, enable background shader preparation, then
 choose `.dxmtrecipe` descriptors on the existing preparation card. Review the
 eligible count and confirm before anything is installed. This reads only
