@@ -50,7 +50,12 @@ def checked_draw_source(task):
     # centre sample is clear. Use bench-frames.c's first-triangle pixel there.
     # Keep the original readback cadence: D3D11 maps every frame;
     # D3D12 fences every frame and maps the last copy of each pass. No edits on disk.
-    source = (HERE / f'bench-{task}.c').read_text()
+    # The optional descriptor microbenchmark has its own success return.
+    # Instrument only the draw entry point, leaving every helper untouched.
+    original = (HERE / f'bench-{task}.c').read_text()
+    marker = '\nint main('
+    require(original.count(marker) == 1, f'{task}: expected one benchmark entry point')
+    helpers, _, source = original.partition(marker)
     for old, new in (
         ('SIZE / 2, SIZE / 2, 0, SIZE / 2 + 1, SIZE / 2 + 1, 1',
          'mode ? 5 : SIZE / 2, mode ? SIZE - 2 : SIZE / 2, 0, mode ? 6 : SIZE / 2 + 1, mode ? SIZE - 1 : SIZE / 2 + 1, 1'),
@@ -61,7 +66,7 @@ def checked_draw_source(task):
     ):
         require(source.count(old) == 1, f'{task}: review changed benchmark source at {old!r}')
         source = source.replace(old, new)
-    return ('static unsigned reads[2], measured[2];\n' + source).encode()
+    return ('static unsigned reads[2], measured[2];\n' + helpers + marker + source).encode()
 
 
 def build(tasks, tmp, logs):
@@ -273,6 +278,10 @@ def offline():
     bad = [('cost', cost[:-16]), ('frames', frames.replace(b'offscreen', b'present')),
            ('frames', frames.replace(b'frame_ms 2.0\n', b'', 1)), ('frames', frames.replace(b'2.0', b'nan', 1))]
     for task, recording, reads in [('d3d11', '', 35), ('d3d12', '; 1.2 recording', 1)]:
+        generated = checked_draw_source(task)
+        require(generated.count(b'printf("frames %u %u readbacks') == 1 and
+                generated.index(b'int main(') < generated.index(b'printf("frames %u %u readbacks'),
+                f'{task}: missing or misplaced draw counters')
         rows = ''.join(f'{task.upper()} 10k draws, {m}   5.00 ms per frame (worst 8.00{recording}), 2000 draws per ms\n'
                        for m in ('new constants', 'nothing changes'))
         data = (rows + f'frames 30 30 readbacks {reads} {reads}\n').encode()
