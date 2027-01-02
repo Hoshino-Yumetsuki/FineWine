@@ -1,0 +1,64 @@
+wineobelisk: keep iconic GDI draws off a restored host window
+
+A restore event changes the host state before the window thread handles
+SC_RESTORE. The application can defer or decline that command. Until
+Wine leaves the iconic state, an ordinary window DC can still draw into
+the small icon surface. Do not present it in place of the normal frame.
+
+Use the same check for a direct flush and a retry on buffer release.
+Keep host minimize notifications and focus handling independent.
+
+Test: tests/runtime/fex-x64-iconic-restore.py
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -102,6 +102,7 @@ struct obelisk_win
+     BOOL  created;   /* wsd window exists */
+     BOOL  shown;
+     BOOL  fullscreen;
+     BOOL  minimized; /* in the Dock or ordered out by wsd */
++    BOOL  iconic;    /* Wine still has a visible WS_MINIMIZE window */
+     BOOL  external;  /* a D3D swapchain (nptunix) presents into this window, GDI flushes are not shown */
+     UINT  style;     /* WSD_STYLE_* frame of the wsd window */
+@@ -557,6 +558,11 @@
+     damage->serial[index] = buf->serial = serial;
+ }
+ 
++static BOOL can_present_gdi( const struct obelisk_win *win )
++{
++    return !win->external && !win->minimized && !win->iconic;
++}
++
+ static BOOL obelisk_surface_flush( struct window_surface *surface, const RECT *rect, const RECT *dirty,
+                                 const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
+                                 const BITMAPINFO *shape_info, const void *shape_bits )
+@@ -574,6 +580,6 @@ static BOOL obelisk_surface_flush( struct window_surface *surface, const RECT *rect, const RECT *dirty,
+     pthread_mutex_lock( &win_lock );
+     if (!(win = get_win( surface->hwnd )) || !win->created) goto done;  /* stays dirty until shown */
+-    if (win->external || win->minimized) goto skipped;
++    if (!can_present_gdi( win )) goto skipped;
+ 
+     /* The surface is usually larger than the window (Wine rounds it up); present exactly the visible window:
+      * rect is the surface position relative to the visible rect, so the window starts at (-left, -top). */
+@@ -938,6 +944,9 @@ static void OBELISK_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+     {
+         if (!visible || !(win = alloc_win( hwnd ))) goto done;
+     }
++    /* WSD_EV_MINIMIZE updates the host state before posting SC_RESTORE.
++     * Only the window thread knows when the application accepts it. */
++    win->iconic = minimized;
+     if (minimized && win->created && win->shown)
+     {
+         /* into the Dock, or out of sight for a window without a minimize button, which wsd brings back when the user
+@@ -1852,7 +1861,7 @@ static void handle_event( const struct wsd_hdr *hdr, char *payload )
+                 {
+                     win = &windows[i];
+                     win->buffers[j].busy = FALSE;
+-                    if (win->flush_blocked && !win->external && !win->minimized) hwnd = win->hwnd;
++                    if (win->flush_blocked && can_present_gdi( win )) hwnd = win->hwnd;
+                     win->flush_blocked = FALSE;
+                 }
+         pthread_mutex_unlock( &win_lock );
