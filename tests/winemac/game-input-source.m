@@ -89,6 +89,15 @@ static FakeApp *fakeApp;
 #define NSApp fakeApp
 #define getenv(n) ((const char *)NULL)
 #define dispatch_async(q, b) ((void)0)
+#ifdef FW_GAME_INPUT_WSD
+static NSString *fw_input_record;
+#include "FineWineGameInput.inc"
+static void finewine_game_input_source_changed(void) {}  /* WSD forwards physical keys, no layout broadcast. */
+static void macdrv_finewine_update_game_input_source(void)
+{
+    fw_update_game_input(fakeApp.isActive && [fakeApp.keyWindow finewineDrawsWithGPU], fakeApp.isActive);
+}
+#else
 static int announced;
 static void finewine_game_input_source_changed(void);
 @interface WineApplicationController : NSObject + (id) sharedController; - (void) keyboardSelectionDidChange:(BOOL)force; @end
@@ -97,6 +106,7 @@ static void finewine_game_input_source_changed(void);
 static bool macdrv_input_source_is_open_ime(TISInputSourceRef input_source);
 #include "block.inc"
 #include "open_ime.inc"
+#endif
 
 /* ---- checks ---- */
 static int failures, checks;
@@ -142,6 +152,9 @@ static void round_trip(NSString *name, NSDictionary *im, NSDictionary *expect)
 int main(void)
 {
     @autoreleasepool {
+#ifdef FW_GAME_INPUT_WSD
+    fw_input_record = [NSTemporaryDirectory() stringByAppendingPathComponent:@"wsd-record.plist"];
+#endif
     fakeApp = [FakeApp new];
     game = [WineWindow new]; game.gpu = YES;
     other = [WineWindow new];
@@ -239,7 +252,11 @@ int main(void)
     NSDictionary *korean = src(@"com.apple.inputmethod.Korean.2SetKorean", kTISTypeKeyboardInputMode, NO, YES, @"com.apple.inputmethod.Korean.2SetKorean", nil);
     NSDictionary *russian = src(@"com.apple.keylayout.Russian", kTISTypeKeyboardLayout, NO, YES, nil, nil);
     current = pinyin; front(game);
+#ifdef FW_GAME_INPUT_WSD
+    check(@"Pinyin → ABC", current == abc7 && finewine_game_input_engaged && recordExists());
+#else
     check(@"Pinyin → ABC", current == abc7 && announced > 0);
+#endif
     current = korean; finewine_game_input_source_changed(); macdrv_finewine_update_game_input_source();
     check(@"user picks Korean in the game: it stands", current == korean);
     current = abc7; finewine_game_input_source_changed();

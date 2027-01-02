@@ -105,7 +105,7 @@ static FakeApp *NSApp;
 typedef struct { double x,y; } WsdScale;
 static unsigned fits,resizeFits,keeps,reads,scheduled;
 @interface WsdWindow : NSObject
-@property uint32_t windowId;
+@property uint32_t windowId, nPresented;
 @property struct fw_surface ownerTarget;
 @property(weak) WsdClient *client;
 @property(strong) WsdNSWindow *window;
@@ -287,6 +287,24 @@ static void activationTests(void) {
   VETO("small",item.window.frame=NSMakeRect(0,0,12,12));
   printf("  PASS activation: delayed vetoes=%u; opt-out, weak/slot reuse, switch away, repeated and cross-client requests\n",guards);
 }
+#if GAME_INPUT
+#include "input.inc"
+static void inputTests(void) {
+  WsdWindow *w=reset();NSApp.active=YES;
+  assert(!fw_game_has_key_plane()); /* a GDI view also has a Metal layer */
+  plane(w);assert(!fw_game_has_key_plane());
+  w.overlay.nPresented=1;assert(fw_game_has_key_plane());
+  w.overlay.layer.hidden=YES;assert(!fw_game_has_key_plane());w.overlay.layer.hidden=NO;
+  NSApp.modalWindow=w.window;assert(!fw_game_has_key_plane());NSApp.modalWindow=nil;
+  w.window.attachedSheet=[NSObject new];assert(!fw_game_has_key_plane());w.window.attachedSheet=nil;
+  w.pendingHide=1;assert(!fw_game_has_key_plane());w.pendingHide=0;
+  g_under_overlay=YES;assert(!fw_game_has_key_plane());g_under_overlay=NO;
+  NSApp.hidden=YES;assert(!fw_game_has_key_plane());NSApp.hidden=NO;
+  w.overlay.layer.superlayer=nil;assert(!fw_game_has_key_plane());w.overlay.layer.superlayer=w.layer;
+  assert(fw_game_has_key_plane());root(desktop);assert(!fw_game_has_key_plane());
+  puts("  PASS input: key GPU plane, GDI, first frame, focus, modal/owned, hiding and retired roots");
+}
+#endif
 static void displayTests(void) {
   reset();WsdClient *b=client();root(b);
   assert(!update_display(desktop,NO));assert(g_display.display_width_px==3200 && !desktop.displays && !b.displays);
@@ -309,4 +327,9 @@ static void displayTests(void) {
   set_display_mode(b,3200,2000);assert(!g_mode_owner && g_display.display_width_px==1600 && g_display.display_height_px==1000);
   printf("  PASS display: HELLO, refit, work area, 3200x2000 -> 960x600 -> restore, repeated ACK, 50%% floor, desktop serial=%llu\n",(unsigned long long)display_serial);
 }
-int main(void){@autoreleasepool{ activationTests();displayTests();puts("PASS"); } return 0;}
+int main(void){@autoreleasepool{
+  activationTests();displayTests();
+#if GAME_INPUT
+  inputTests();
+#endif
+  puts("PASS"); } return 0;}

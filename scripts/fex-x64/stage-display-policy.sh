@@ -15,7 +15,8 @@ import sys
 import tempfile
 
 repo, wsd = map(Path, sys.argv[1:])
-headers = (repo / 'runtime-extras/mac-host/FineWineDisplayPolicy.h', repo / 'scripts/fex-x64/finewine-gamma.h')
+headers = (repo / 'runtime-extras/mac-host/FineWineDisplayPolicy.h', repo / 'scripts/fex-x64/finewine-gamma.h',
+           repo / 'runtime-extras/mac-host/FineWineGameInput.h')
 patches = list((repo / 'patches/runtime').glob('0077-*.patch'))
 if len(patches) != 1 or any(p.is_symlink() or not p.is_file() for p in (*patches, *headers, wsd / 'wsd.m')):
     sys.exit('stage-display-policy: expected staged WSD, display policy headers and one regular 0077 patch')
@@ -49,9 +50,31 @@ check = check.replace('NSRunningApplication* front;', 'if (!still_requested()) r
 check = check[:check.index('        front = ')] + check[check.index('        if (!finewine_force_activation_enabled())'):]
 check = check.replace('finewine_activation_forced = TRUE;', 'LOG("startup activation still pending after 1 s; retrying once");')
 check = '// SPDX-License-Identifier: LGPL-2.1-or-later\nstatic NSTimeInterval finewine_activation_asked;\n' + check
+# Reuse the TIS policy from runtime 0142. Unlike winemac, WSD receives
+# physical key events directly: there is no Wine keyboard layout broadcast.
+keyboard, = (repo / 'patches/runtime').glob('0142-*.patch')
+if keyboard.is_symlink() or not keyboard.is_file():
+    sys.exit('stage-display-policy: expected one regular 0142 patch')
+raw = keyboard.read_bytes()
+if sha256(raw).hexdigest() != 'ef408e0009478832f5790930e7bd7ae976e41abc798504c3234335efc714c2eb':
+    sys.exit('stage-display-policy: review changed input-source policy in 0142')
+added = ''.join(line[1:] for line in raw.decode().splitlines(True) if line.startswith('+'))
+start = added.index('static bool macdrv_input_source_is_open_ime(TISInputSourceRef input_source)\n{')
+policy = added[start:added.index('\n}', start) + 3]
+policy += added[added.index('static BOOL finewine_game_input_engaged;'):added.index('static void macdrv_finewine_update_game_input_source(')]
+# The guest can write /tmp. Use a private host-only location per UUID instead.
+policy = policy.replace('return [NSTemporaryDirectory() stringByAppendingPathComponent:@"org.finewine.game-input-source.plist"];',
+                        'return fw_input_record;')
+policy += 'static void fw_update_game_input(BOOL want, BOOL active)\n{\n'
+policy += added[added.index('    if (want && !finewine_game_input_engaged)'):added.index('/* The input source changed while')]
+policy = policy[:policy.index('                /* tell every Wine thread')] + policy[policy.index('            }\n            else\n                WARN'):]
+policy = policy.replace('[NSApp isActive]', 'active')
+for cast in ('NSString*', 'CFStringRef', 'CFDictionaryRef'):
+    policy = policy.replace(f'({cast})', f'(__bridge {cast})')
 with tempfile.TemporaryDirectory(dir=wsd, prefix='.display-policy.') as tmp:
     out = Path(tmp)
     (out / 'FineWineActivation.inc').write_text(check)
+    (out / 'FineWineGameInput.inc').write_text('// SPDX-License-Identifier: LGPL-2.1-or-later\n' + policy)
     (out / 'FineWineDisplayModes.inc').write_text('// SPDX-License-Identifier: LGPL-2.1-or-later\n' + body)
     for path in headers:
         shutil.copyfile(path, out / path.name)

@@ -47,6 +47,45 @@ class SessionPolicy(unittest.TestCase):
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                     policy({key: value})
 
+    def test_display_resync_only_reaches_wsd(self):
+        case = fixture(self, 'compatibility-options', 'CompatibilityOptions')
+        key = 'FINEWINE_DISPLAY_RESYNC'
+        with patch.dict(os.environ, {key: 'always'}):
+            base = case.launch(True)
+            self.assertNotIn(key, base[0])
+            display, *rest = case.launch(True, displayResync='always')
+            self.assertEqual(display, dict(base[0], **{key: 'always'}))
+            self.assertEqual(tuple(rest), base[1:])
+            for bad in (None, 1, True, '1', 'ALWAYS', 'always ', [], {}):
+                with self.assertRaisesRegex(ValueError, 'resync'):
+                    case.launch(True, displayResync=bad)
+                case.spawn.assert_not_called()
+
+    def test_only_a_game_display_receives_a_private_input_record(self):
+        case = fixture(self, 'compatibility-options', 'CompatibilityOptions')
+        case.root = case.root / 'scratch'
+        case.root.mkdir()
+        key, path = 'FINEWINE_GAME_INPUT_SOURCE', 'FINEWINE_FEX_INPUT_RECORD'
+        with patch.dict(os.environ, {key: '1', path: '/outside'}):
+            base = case.launch(True)
+            self.assertEqual(case.launch(True, gameInputSource=True), base)
+            self.assertEqual(case.launch(True, gameCandidate=True, gameInputSource=False), base)
+            display, renderer, engine, guest = case.launch(True, gameCandidate=True, gameInputSource=True)
+            self.assertEqual(display.pop(key), '1')
+            record = Path(display.pop(path))
+            self.assertEqual(record.parent, case.state / 'dxmt-cache')
+            self.assertEqual((display, renderer, engine, guest), base)
+            for mount in engine['FEXDARWIN_BIND'].split(';'):
+                self.assertFalse(record.is_relative_to(mount.split('=', 1)[1].removesuffix(':ro')))
+            record.symlink_to(case.state / 'unrelated')
+            with self.assertRaisesRegex(ValueError, 'unsafe game input'):
+                case.launch(True, gameCandidate=True, gameInputSource=True)
+            case.spawn.assert_not_called()
+            for bad in (1, '0', [], None, {}):
+                with self.assertRaises(ValueError):
+                    case.launch(True, gameInputSource=bad)
+                case.spawn.assert_not_called()
+
     def test_host_optouts_do_not_enter_wine_or_the_renderer(self):
         case = fixture(self, 'compatibility-options', 'CompatibilityOptions')
         for field, key in [('followOutput', 'FINEWINE_AUDIO_FOLLOW_OUTPUT'),
@@ -274,6 +313,50 @@ class NegotiatedOptions(unittest.TestCase):
         self.assertEqual(self.capture(True), [b''])
         self.assertCountEqual(self.capture(True, env={'sl_log_path': 'other', 'Custom': 'yes'}),
                               [b'sl_log_path=other', b'Custom=yes', b''])
+
+    def test_resync_is_not_granted_by_native_mode_or_input(self):
+        root = self.case.root
+        feature = 'fex.display-resync.v1'
+        plan = root / 'bin/FineWineRunnerPlan'
+        manifest = runpy.run_path(str(SCRIPTS / 'build.py'))['graphics_manifest']
+        plan.write_bytes(b'displayResync')
+        manifest(root, False, signed_display=self.display, settings=True)
+        self.assertNotIn(feature, self.features())
+        self.display.write_bytes(b'FineWine.DisplayResync.WSD.v1\0')
+        shutil.copy(self.display, root / 'FineWine FEX Display.app/Contents/MacOS/wsd')
+        manifest(root, False, signed_display=self.display, settings=True)
+        self.assertIn(feature, self.features())
+        self.assertNotIn('fex.game-input-source.v1', self.features())
+        plan.write_bytes(b'old')
+        self.assertNotIn(feature, self.features())
+
+    def test_game_keyboard_requires_a_matching_plan_and_both_display_copies(self):
+        case = self.case
+        plan = case.root / 'bin/FineWineRunnerPlan'
+        app = case.root / 'FineWine FEX Display.app/Contents/MacOS/wsd'
+        feature = 'fex.game-input-source.v1'
+        manifest = runpy.run_path(str(SCRIPTS / 'build.py'))['graphics_manifest']
+        args = SimpleNamespace(path=r'C:\Program.exe', app_key=None, cwd='', launch_policy=None, arg=[], share_downloads=False)
+
+        def selected(command=False):
+            config = dict(graphics=True, probe=False, gameInputSource=True)
+            with patch.dict(self.run_program.__globals__, options=Mock(return_value=config), launch=lambda *args: args[5],
+                            launch_context=lambda *_: dict(isCommand=command)):
+                return self.run_program('launch', args, case.prefix, case.state, case.metadata).get('gameInputSource')
+
+        plan.write_bytes(b'gameInputSource')
+        for marker, enabled in [(b'FineWine.GameInputSource.WSD.v10\0', False), (b'FineWine.GameInputSource.WSD.v1\0', True)]:
+            self.display.write_bytes(marker)
+            shutil.copy(self.display, app)
+            manifest(case.root, False, signed_display=self.display, settings=True)
+            self.assertEqual(feature in self.features(), enabled)
+            self.assertEqual(bool(selected()), enabled)
+            self.assertIsNone(selected(True))
+        app.write_bytes(b'old')
+        self.assertIsNone(selected())
+        shutil.copy(self.display, app)
+        plan.write_bytes(b'old')
+        self.assertIsNone(selected())
 
     def test_guest_options_verify_both_combo_clients_and_the_mesa_relay(self):
         root = self.case.root

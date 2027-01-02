@@ -1,0 +1,57 @@
+wsd: share the focused-game keyboard policy from runtime 0142
+
+AppKit focus notifications cover window and application changes, but a
+key window may acquire or lose its D3D plane without changing focus.
+Schedule only at those boundaries, never once per frame.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -91,6 +91,7 @@
+  * pointer while a map loads), and turning relative mode on does not change which move that is. */
+ static CGPoint g_warp_jump;
+ static uint64_t g_hide_gen;        /* the generation of the last -hideSoon, never 0 */
++static void fw_schedule_game_input(void);
+ static BOOL g_ever_active;         /* wsd has been the active app since it started */
+ static BOOL g_terminate_pending;   /* a logout, restart or shutdown waits for the clients to leave */
+ static id<NSObject> g_app_nap_off;  /* the activity that keeps App Nap off for as long as wsd runs */
+@@ -2060,6 +2061,7 @@
+       /* A retry can be the first frame that reaches the display. Arm the
+        * stall clock then, but never count repeated pixels as fresh input. */
+       WsdWindow *root = sw.isOverlay ? sw.base : sw;
++      if (e2.presented_ns && sw.nPresented == 1 && sw.isOverlay && root.overlay == sw) fw_schedule_game_input();
+       if (e2.presented_ns && (!redisplay || !root.shownNs)) [root frameShownAt:now_ns()];
+       if (e2.presented_ns && !redisplay) {
+         /* Only the live top-level Neptune region. GDI base frames, embedded
+@@ -2387,7 +2389,7 @@
+   if (o.childId) LOG("window %u: child %u detached after %u shown", self.windowId, o.childId, o.nPresented);
+   /* Unlink before the release: a failed socket write can synchronously close the client. */
+   if (o.childId) [self.childPlanes removeObjectIdenticalTo:o];
+-  else self.overlay = nil;
++  else { self.overlay = nil; fw_schedule_game_input(); }
+   WsdBuffer *pending = o.pendingBuffer;
+   o.pendingBuffer = nil;
+   o.lastBuffer = nil;
+@@ -3912,6 +3914,7 @@
+ }
+
+ #import "FineWineShaderOverlay.h"
++#import "FineWineGameInput.h"
+ #include "FineWineActivation.inc"
+
+ /* Only watch an explicit cooperative activation, not SHOW(2), a panel or
+@@ -4060,10 +4063,12 @@
+     atexit(restore_input_state);
+     atexit(fw_stop_live_metal_fx);
+     fw_start_live_metal_fx();
++    fw_start_game_input();
+     /* a Quit from the Dock or the app menu ends the process through -terminate: say so in the log */
+     [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationWillTerminateNotification object:nil
+                                                        queue:nil usingBlock:^(NSNotification *note) {
+       LOG("application quit requested (Dock or menu), restoring input state");
++      fw_stop_game_input();
+       fw_set_display_active(NO);
+       fw_update_native_modes();
+       restore_input_state();

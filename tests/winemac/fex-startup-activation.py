@@ -58,6 +58,10 @@ def check(root, guest_root, folder):
         if istrial
         else "",
     )
+    input_source = '#import "FineWineGameInput.h"' in code
+    if input_source:
+        header = (root / "FineWineGameInput.h").read_text()
+        out("input.inc", fun(header, "static BOOL fw_game_has_key_plane(void)"))
     out(
         "route.inc",
         cut(code, "  case WSD_WINDOW_SHOW: {", "  case WSD_WINDOW_FULLSCREEN: {")
@@ -103,6 +107,7 @@ def check(root, guest_root, folder):
         "-fno-modules",
         "-DTRIAL=" + str(int(istrial)),
         "-DRESYNC=0",
+        "-DGAME_INPUT=" + str(int(input_source)),
         "-I",
         folder,
         "-I",

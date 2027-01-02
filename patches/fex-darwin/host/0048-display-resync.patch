@@ -1,0 +1,37 @@
+wsd: resync Wine's display on application activation
+
+Use the same effective display as HELLO and the AppKit screen observer.
+A missed change goes through update_display once. FINEWINE_DISPLAY_RESYNC=always
+also sends an unchanged EV_DISPLAY to every client, including the windowless
+Wine desktop. Its wineobelisk.drv calls NtUserCallNoParam_DisplayModeChanged
+on receipt. No mode request, window refit or protocol extension is needed
+for that replay.
+
+Test: python3 tests/winemac/fex-display-resync.py /prepared/wsd /exported/wine
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -4111,6 +4111,20 @@ int main(int argc, char **argv) {
+                                                   usingBlock:^(NSNotification *note) {
+       screens_changed();
+     }];
++    /* Like winemac 0033, catch a missed change on activation. HELLO already
++     * seeded the one display Wine sees. update_display sends any change;
++     * only "always" repeats an unchanged snapshot, without refitting windows. */
++    static const char fw_resync_abi[] __attribute__((used)) = "FineWine.DisplayResync.WSD.v1";
++    const char *resync = getenv("FINEWINE_DISPLAY_RESYNC");
++    BOOL always_resync = resync && !strcmp(resync, "always");
++    [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidBecomeActiveNotification
++                                                      object:NSApp queue:NSOperationQueue.mainQueue
++                                                  usingBlock:^(NSNotification *note) {
++      if (!g_clients.count || !g_display.version || !primary_screen()) return;
++      if (update_display(nil, NO) || !always_resync) return;
++      for (WsdClient *c in g_clients.allObjects)
++        [c send:WSD_EV_DISPLAY payload:&g_display len:sizeof(g_display) extra:nil];
++    }];
+
+     static dispatch_source_t acc;
+     acc = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)ls, 0, dispatch_get_main_queue());

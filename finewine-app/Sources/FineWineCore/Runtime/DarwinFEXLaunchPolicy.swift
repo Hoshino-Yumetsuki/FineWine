@@ -425,6 +425,8 @@ extension DarwinFEXLaunchPolicy {
         if !guests.isEmpty {
             let merged = (prefix.environment + environment).filter { guests.contains($0.name) }
             let split = features.contains(.splitD3D9) && DarwinFEXGraphics.separateD3D9(prefix)
+            _ = try DarwinFEXGuestOptions.displayResync(in: merged)
+            _ = try DarwinFEXGuestOptions.toggle(DarwinFEXGuestOptions.gameInput, in: merged)
             _ = try DarwinFEXGuestOptions(merged, software: prefix.graphicsBackend == .wined3d || split)
         }
         guard features.contains(.launchPolicy) else {

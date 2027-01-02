@@ -142,8 +142,11 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
                     if field.encode() not in plan:
                         continue
                     paths = runner['SETTINGS_CONSUMERS'][feature]
-                    if marker in ('nativeDisplayMode', 'restoreGamma', 'nativeShell', 'liveControls', 'dualSense'):
+                    if marker in ('nativeDisplayMode', 'restoreGamma', 'nativeShell', 'liveControls', 'dualSense',
+                                  'gameInputSource', 'displayResync'):
                         name, kinds = {
+                            'displayResync': ('DisplayResync', ('WSD',)),
+                            'gameInputSource': ('GameInputSource', ('WSD',)),
                             'nativeDisplayMode': ('NativeDisplayMode', ('WSD',)),
                             'restoreGamma': ('RestoreGamma', ('WSD', 'Unix')),
                             'nativeShell': ('Shell', ('WSD', 'Unix', 'PE')),

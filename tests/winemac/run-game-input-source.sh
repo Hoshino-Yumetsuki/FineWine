@@ -6,6 +6,14 @@ REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 SRC="${1:-$REPO/build/finewine-runtime-src}/dlls/winemac.drv/cocoa_app.m"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+if [ "${1:-}" = --wsd ]; then
+    # Compile the very same fake TIS matrix against the staged WSD policy.
+    cp "$2/FineWineGameInput.inc" "$WORK/"
+    clang -DFW_GAME_INPUT_WSD -fno-objc-arc -fsanitize=address -g -Wno-unused-function -Wno-unused-variable \
+      -framework Cocoa -framework Carbon -I "$WORK" "$REPO/tests/winemac/game-input-source.m" -o "$WORK/t"
+    TMPDIR="$WORK/" "$WORK/t"
+    exit
+fi
 awk '/^static BOOL finewine_game_input_engaged;/{p=1} p{print} p&&/^void macdrv_finewine_game_window_state_changed\(void\)/{q=1} q&&/^}/{exit}' \
   "$SRC" > "$WORK/block.inc"
 [ -s "$WORK/block.inc" ] || { echo "runtime patch 0142's code is not in $SRC"; exit 1; }

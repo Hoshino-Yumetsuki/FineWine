@@ -377,6 +377,10 @@ class Inventory(unittest.TestCase):
             partition = self.code['FEXProfileApplication']
             selected = set(re.findall(r'take\(\\\.(\w+)|used\.(\w+)', partition))
             selected = {a or b for a, b in selected} & stored
+            # Preview normalizes unsupported D3D9 values to the effective Default.
+            # Count only direct sources of `used`, never stored-only assignments.
+            for rhs in re.findall(r'^ +used\.\w+ = (.*)$', partition, re.M):
+                selected.update(set(re.findall(r'\bsource\.(\w+)', rhs)) & stored)
             local = {'keepFEXDownloadsInPrefix'}
             if self.integrated:
                 local.add('foldersKeptInPrefix')

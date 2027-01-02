@@ -43,6 +43,8 @@ extension RunnerHello {
         case liveControls = "fex.live-controls.v1"
         case winetricksSettings = "fex.winetricks-settings.v1"
         case dualSense = "fex.dualsense.v1"
+        case displayResync = "fex.display-resync.v1"
+        case gameInputSource = "fex.game-input-source.v1"
         case guestOptions = "fex.guest-options.v1"
         case splitD3D9 = "fex.d3d9-split.v1"
         case mesaGraphics = "fex.mesa-graphics.v1"
@@ -89,6 +91,8 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
     public let wineRegistry: DarwinFEXRegistry
     public let input: DarwinFEXInput
     public let dxmt: DarwinFEXGraphics
+    public let displayResync: String?
+    public let gameInputSource: Bool
     public let guestOptions: DarwinFEXGuestOptions?
     public let startWineAhead: Bool
     public let zeroPages: Bool
@@ -139,6 +143,8 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
                                              appearance: initialAppearance, existingPrefix: existingPrefix)
         input = DarwinFEXInput(settings: settings)
         dxmt = try DarwinFEXGraphics(settings: settings, splitD3D9: splitD3D9)
+        displayResync = try DarwinFEXGuestOptions.displayResync(in: settings.environment)
+        gameInputSource = try DarwinFEXGuestOptions.toggle(DarwinFEXGuestOptions.gameInput, in: settings.environment) ?? true
         guestOptions = try DarwinFEXGuestOptions(settings.environment, software: dxmt.mesaShaderMiB != nil)
         startWineAhead = settings.startWineAhead
         zeroPages = settings.zeroPages

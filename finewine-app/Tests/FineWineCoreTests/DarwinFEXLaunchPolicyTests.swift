@@ -56,6 +56,39 @@ final class DarwinFEXLaunchPolicyTests: XCTestCase {
         XCTAssertThrowsError(try launch(settings, variables: [(key, "0other")]))
     }
 
+    func testDisplayResyncAcceptsOnlyTheWinemacPolicyAndCanResetItPerProgram() throws {
+        let key = DarwinFEXGuestOptions.resync
+        XCTAssertFalse(DarwinFEXLaunchPolicy.allowedNames(features: [.guestOptions, .gameInputSource]).contains(key))
+        XCTAssertTrue(DarwinFEXLaunchPolicy.allowedNames(features: [.displayResync]).contains(key))
+        var settings = PrefixSettings()
+        settings.environment = [.init(name: key, value: "always")]
+        XCTAssertEqual(try launch(settings)["displayResync"] as? String, "always")
+        XCTAssertNil(try launch(settings, variables: [(key, "")])["displayResync"])
+        for value in ["1", "0", "ALWAYS", "always "] {
+            XCTAssertThrowsError(try launch(settings, variables: [(key, value)]))
+        }
+    }
+
+    func testInputSourceUsesItsOwnReceiptAndNeverBecomesAWindowsVariable() throws {
+        let key = DarwinFEXGuestOptions.gameInput
+        XCTAssertFalse(DarwinFEXLaunchPolicy.allowedNames(features: [.guestOptions]).contains(key))
+        XCTAssertTrue(DarwinFEXLaunchPolicy.allowedNames(features: [.gameInputSource]).contains(key))
+        var settings = PrefixSettings()
+        settings.environment = [.init(name: key, value: "0")]
+        let optedOut = try launch(settings)
+        XCTAssertEqual(optedOut["gameInputSource"] as? Bool, false)
+        XCTAssertNil(optedOut["guestOptions"])
+        XCTAssertEqual(optedOut["windowsEnvironment"] as? [String: String], [:])
+        XCTAssertEqual(optedOut["guestEnvironment"] as? [String: String], [:])
+        for value in ["1", ""] {
+            XCTAssertEqual(try launch(settings, variables: [(key, value)])["gameInputSource"] as? Bool, true)
+        }
+        settings.environment = [.init(name: key, value: "ABC")]
+        XCTAssertThrowsError(try DarwinFEXLaunchPolicy.validatePrefixEnvironment(settings, features: [.gameInputSource]))
+        XCTAssertThrowsError(try launch(settings))
+        XCTAssertEqual(try launch(settings, variables: [(key, "0")])["gameInputSource"] as? Bool, false)
+    }
+
     func testGuestOptionsMergeOverridesWithoutBecomingWindowsOrHostVariables() throws {
         let menu = "FINEWINE_MAC_DROPDOWNS", mesa = LaunchPlanner.mesaCacheSizeVariable
         var settings = PrefixSettings()

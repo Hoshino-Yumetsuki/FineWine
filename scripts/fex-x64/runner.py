@@ -711,6 +711,8 @@ def run(command, args, prefix, state, metadata):
         existing = os.path.lexists(state / 'home/prefix')
         settings = metadata.get('settings', {})
         config = options(command, args, settings, context=context, previous=previous, existing=existing)
+        if not context or context['isCommand'] or not config['graphics']:
+            config.pop('gameInputSource', None)
         # Saved settings survive a runner change. Only send an opt-in to
         # a matching consumer; do not read presentation images for defaults.
         # Two controls are on by default. A false value is a request, not absence.
@@ -718,9 +720,10 @@ def run(command, args, prefix, state, metadata):
                      if (field != 'startWineAhead' or command == 'prepare')
                      and (config.get(field) is False if field in ('macDockAndNotifications', 'restoreGamma')
                          else config.get(field))}
-        if 'guestOptions' in config and (config.get('probe') or not config['graphics']):
-            del config['guestOptions']
-            requested.pop('fex.guest-options.v1', None)
+        if config.get('probe') or not config.get('graphics'):
+            for feature in ('fex.guest-options.v1', 'fex.display-resync.v1'):
+                config.pop(SEALED_SETTINGS[feature][0], None)
+                requested.pop(feature, None)
         dxmt = config.get('dxmt', {})
         if {'wineD3D', 'wineD3D9', 'mesaShaderMiB'}.intersection(dxmt):
             if config.get('probe') or not config['graphics']:
@@ -953,6 +956,8 @@ SETTINGS_COMMON = (*LAUNCH_RELAY, 'probes/wine-session.sh')
 # Feature -> (typed launch field, component-set digest in the receipt).
 SEALED_SETTINGS = {
     'fex.wine-ahead.v1': ('startWineAhead', 'wineAhead'),
+    'fex.display-resync.v1': ('displayResync', 'displayResync'),
+    'fex.game-input-source.v1': ('gameInputSource', 'gameInputSource'),
     'fex.guest-options.v1': ('guestOptions', 'guestOptions'),
     'fex.zero-pages.v1': ('zeroPages', 'zeroPages'),
     'fex.streamline-log.v1': ('streamlineLog', 'streamlineLog'),
@@ -981,6 +986,8 @@ SETTINGS_CONSUMERS = {
     'fex.streamline-log.v1': ('probes/fex-x64-launch.exe',),
     'fex.winetricks-settings.v1': (WINE_LIB + 'x86_64-windows/reg.exe', 'probes/fex-x64-launch.exe',
                                    WINE_LIB + 'x86_64-windows/ntdll.dll', WINE_LIB + 'x86_64-unix/win32u.so'),
+    'fex.display-resync.v1': ('bin/wsd',),
+    'fex.game-input-source.v1': ('bin/wsd',),
     'fex.native-display-mode.v1': ('bin/wsd',),
     'fex.restore-gamma.v1': ('bin/wsd', WINE_LIB + 'x86_64-unix/wineobelisk.so'),
     'fex.native-shell.v1': ('bin/wsd', WINE_LIB + 'x86_64-unix/wineobelisk.so', WINE_LIB + 'x86_64-windows/explorerframe.dll'),

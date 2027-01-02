@@ -232,6 +232,14 @@ The existing environment editor supports `MESA_SHADER_CACHE_MAX_SIZE` in M/G
 or `unlimited`, plus `0` or `1` for `FINEWINE_MAC_DROPDOWNS`,
 `FINEWINE_AUDIO_FOLLOW_OUTPUT` and `FINEWINE_FORCE_ACTIVATION` with an
 `fex.guest-options.v1` runner. Empty program values restore defaults.
+With `fex.game-input-source.v1`, the same input-source policy as winemac
+(runtime 0142) temporarily selects an enabled ASCII layout for a focused game
+with a presented D3D plane. `FINEWINE_GAME_INPUT_SOURCE=0` opts out. Plain
+keyboard layouts, manual changes, launcher GDI windows, commands, tools and
+probes are left alone. Recovery after a crash uses the same prefix's private
+host cache, not the guest's `/tmp`. With `fex.display-resync.v1` WSD checks
+for a missed display change on activation. `FINEWINE_DISPLAY_RESYNC=always`
+also repeats the current screen information if unchanged.
 `FINEWINE_GAME_PRESENCE=0` suppresses FineWine's activity for the launch;
 it neither launches a stand-in nor changes third-party detection settings.
  **Start
