@@ -20,6 +20,8 @@ public struct DarwinFEXGraphics: Encodable, Equatable, Sendable {
     /// Absent on the default Neptune path. A runner must verify both the
     /// guest Wine implementation and Mesa libraries before activating these.
     public let wineD3D: Bool?
+    /// Keep D3D10/11/12 on Neptune. WineD3D only supplies the older API.
+    public let wineD3D9: Bool?
     public let mesaShaderMiB: Int?
 
     /// A binary capture is local to the renderer. Never inherit a host-specified directory.
@@ -49,14 +51,20 @@ public struct DarwinFEXGraphics: Encodable, Equatable, Sendable {
         return limit.unlimited ? 0 : gib * 1024
     }
 
-    public init(settings: PrefixSettings,
+    public static func separateD3D9(_ settings: PrefixSettings) -> Bool {
+        !settings.useDefaultD3D9 && settings.graphicsBackend == .dxmt && settings.direct3D9Backend == .wined3d
+    }
+
+    public init(settings: PrefixSettings, splitD3D9: Bool = false,
                 globalArchiveGiB: String? = ProcessInfo.processInfo.environment[Self.globalArchiveVariable],
                 globalMesaGiB: String? = ProcessInfo.processInfo.environment[Self.globalMesaVariable]) throws {
         // The runner verifies the matching guest before using this software request.
         let software = Self.effectiveBackend(for: settings.graphicsBackend, mesaAvailable: true) == .wined3d
         let limits = settings.shaderCacheLimits(defaults: ShaderPreparation.cacheLimits)
         wineD3D = software ? true : nil
-        mesaShaderMiB = software ? try Self.budget(limits.mesa, inherited: settings.useGlobalMesaShaderLimit ? globalMesaGiB : nil) : nil
+        let split = splitD3D9 && Self.separateD3D9(settings)
+        wineD3D9 = split ? true : nil
+        mesaShaderMiB = software || split ? try Self.budget(limits.mesa, inherited: settings.useGlobalMesaShaderLimit ? globalMesaGiB : nil) : nil
         let archive = !software && settings.metalPipelineArchive
         logArchive = archive && settings.debugLogging
         pipelineArchiveMiB = archive ? try Self.budget(limits.archive, inherited: settings.useGlobalPipelineArchiveLimit ? globalArchiveGiB : nil) : nil

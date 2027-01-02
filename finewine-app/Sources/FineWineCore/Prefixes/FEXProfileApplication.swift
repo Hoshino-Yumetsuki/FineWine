@@ -97,7 +97,12 @@ public struct FEXProfileApplication {
             let mesa = features.contains(.mesaGraphics)
             let backend = DarwinFEXGraphics.effectiveBackend(for: source.graphicsBackend, mesaAvailable: mesa)
             if mesa && backend == source.graphicsBackend { take(\.graphicsBackend) }
-            if backend == .wined3d {
+            let split = mesa && features.contains(.splitD3D9) && DarwinFEXGraphics.separateD3D9(source)
+            if split {
+                take(\.direct3D9Backend)
+                take(\.useDefaultD3D9)
+            }
+            if backend == .wined3d || split {
                 used.mesaShaderLimit = source.mesaShaderLimit
                 used.useGlobalMesaShaderLimit = source.useGlobalMesaShaderLimit
                 other.mesaShaderLimit = PrefixSettings().mesaShaderLimit
@@ -136,12 +141,15 @@ public struct FEXProfileApplication {
             other.environment = []
             for variable in source.environment {
                 let supported: Bool
-                if DarwinFEXLaunchPolicy.fileMemoryOptionNames.contains(variable.name.uppercased()) {
+                if DarwinFEXGuestOptions.names.contains(variable.name) {
+                    supported = DarwinFEXGuestOptions.supportedNames(features).contains(variable.name)
+                        && (variable.name != DarwinFEXGuestOptions.mesa || backend == .wined3d || split)
+                } else if DarwinFEXLaunchPolicy.fileMemoryOptionNames.contains(variable.name.uppercased()) {
                     supported = features.contains(.fileMemoryOptions)
                 } else if variable.name == DarwinFEXLaunchPolicy.chromiumFlags {
                     supported = features.contains(.chromiumDefaults)
                 } else if launch {
-                    supported = DarwinFEXLaunchPolicy.supportsEnvironmentVariable(variable.name, compatibilityOptions: compatibility)
+                    supported = DarwinFEXLaunchPolicy.supportsEnvironmentVariable(variable.name, features: features)
                 } else {
                     // Tools use prefix options even without a per-program launch policy.
                     supported = (compatibility && DarwinFEXLaunchPolicy.compatibilityOptionNames.contains(variable.name)

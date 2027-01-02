@@ -18,6 +18,72 @@ final class DarwinFEXLaunchPolicyTests: XCTestCase {
         return try wire(["settings": saved, "launch": launch])
     }
 
+    func testSplitD3D9IsNegotiatedByTheRuntimeNotPrefixMetadata() throws {
+        let launch: [String: Any] = ["executable": "app.exe", "isCommand": false]
+        var settings: [String: Any] = ["graphicsBackend": "dxmt", "direct3D9Backend": "wined3d",
+                                       "useGlobalMesaShaderLimit": false, "mesaShaderLimit": ["input": "5", "unlimited": false]]
+        func projected(_ available: Bool, app: Bool = true) throws -> [String: Any] {
+            var fields: [String: Any] = ["settings": settings, "splitD3D9": available]
+            if app { fields["launch"] = launch }
+            return try XCTUnwrap(try wire(fields)["dxmt"] as? [String: Any])
+        }
+        XCTAssertNil(try projected(true)["wineD3D9"], "Old profiles keep the fast DXMT-only default")
+        settings["useDefaultD3D9"] = false
+        let mixed = try projected(true)
+        XCTAssertEqual(mixed["wineD3D9"] as? Bool, true)
+        XCTAssertEqual(mixed["mesaShaderMiB"] as? Int, 5120)
+        XCTAssertNotNil(mixed["pipelineArchiveMiB"])
+        XCTAssertNil(mixed["wineD3D"])
+        XCTAssertNil(try projected(true, app: false)["wineD3D9"])
+        XCTAssertNil(try projected(false)["wineD3D9"])
+        settings["direct3D9Backend"] = "dxvk"
+        XCTAssertNil(try projected(true)["wineD3D9"])
+        settings["graphicsBackend"] = "wined3d"
+        XCTAssertNil(try projected(true)["wineD3D9"])
+        XCTAssertEqual(try projected(true)["wineD3D"] as? Bool, true)
+    }
+
+    func testAudioOptOutIsScopedToOneLaunchAndNeverEntersWineVariables() throws {
+        var settings = PrefixSettings()
+        let key = DarwinFEXGuestOptions.audio
+        settings.environment = [.init(name: key, value: "0")]
+        let plan = try launch(settings)
+        XCTAssertEqual(plan["guestOptions"] as? [String: Bool], ["followOutput": false])
+        XCTAssertEqual(plan["guestEnvironment"] as? [String: String], [:])
+        XCTAssertEqual(plan["windowsEnvironment"] as? [String: String], [:])
+        XCTAssertEqual(try launch(settings, variables: [(key, "1")])["guestOptions"] as? [String: Bool], ["followOutput": true])
+        XCTAssertNil(try launch(settings, variables: [(key, "")])["guestOptions"])
+        XCTAssertThrowsError(try launch(settings, variables: [(key, "0other")]))
+    }
+
+    func testGuestOptionsMergeOverridesWithoutBecomingWindowsOrHostVariables() throws {
+        let menu = "FINEWINE_MAC_DROPDOWNS", mesa = LaunchPlanner.mesaCacheSizeVariable
+        var settings = PrefixSettings()
+        settings.graphicsBackend = .wined3d
+        settings.environment = [.init(name: menu, value: "0"), .init(name: mesa, value: "16G")]
+        let base = try launch(settings)
+        let guest = try XCTUnwrap(base["guestOptions"] as? [String: Any])
+        XCTAssertEqual(guest["macDropdowns"] as? Bool, false)
+        XCTAssertEqual(guest["mesaCacheMiB"] as? Int, 16 * 1024)
+        XCTAssertEqual(base["windowsEnvironment"] as? [String: String], [:])
+        XCTAssertEqual(base["guestEnvironment"] as? [String: String], [:])
+        let changed = try launch(settings, variables: [(menu, "1"), (mesa, "384M")])
+        let next = try XCTUnwrap(changed["guestOptions"] as? [String: Any])
+        XCTAssertEqual(next["macDropdowns"] as? Bool, true)
+        XCTAssertEqual(next["mesaCacheMiB"] as? Int, 384)
+        XCTAssertNil(try launch(settings, variables: [(menu, ""), (mesa, "")])["guestOptions"])
+        XCTAssertEqual((try launch(settings, variables: [(mesa, "unlimited")])["guestOptions"] as? [String: Any])?["mesaCacheMiB"] as? Int, 0)
+        for bad in ["0", "0G", "-1M", "100.1G", "1g", "4GB", "1G;PATH=private", " 1G", "8589934592G", "99999999999999999999999M"] {
+            XCTAssertThrowsError(try launch(settings, variables: [(mesa, bad)])) {
+                XCTAssertFalse($0.localizedDescription.contains("private"))
+            }
+        }
+        XCTAssertThrowsError(try launch(settings, variables: [(menu, "off")]))
+        settings.graphicsBackend = .dxmt
+        XCTAssertNil(try launch(settings, variables: [(menu, ""), (mesa, "inactive")])["guestOptions"])
+        XCTAssertNil(try launch(variables: [(menu.lowercased(), "0"), ("MESA_SHADER_CACHE_DIR", "private")])["guestOptions"])
+    }
+
     func testStreamlineUsesTheSameWindowsEnvironmentBudgetAndOutputAsWine() throws {
         var settings = PrefixSettings()
         let regular = (0..<64).map { ("Custom\($0)", "a") }

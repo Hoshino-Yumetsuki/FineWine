@@ -499,6 +499,9 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
     public var direct3D9Backend: Direct3D9Backend = .wined3d {
         didSet { legacyDirect3DOnVulkan = direct3D9Backend == .dxvk }
     }
+    /// The normal Wine default must not initialize Mesa on every x64 DXMT launch.
+    /// This is the automatic/explicit state of the existing D3D9 picker, not a second backend.
+    public var useDefaultD3D9: Bool = true
     /// The setting `direct3D9Backend` replaced ("Direct3D 9 and older on Vulkan"), kept equal to
     /// `direct3D9Backend == .dxvk` and still written: an older FineWine reading a newer file then
     /// keeps DXVK where it was chosen (and, as it re-saves only the keys it knows, writes this
@@ -785,6 +788,7 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
         // A prefix saved before the choice existed had DXVK on or off; an unknown choice (from a
         // newer FineWine) falls back to what the older key says.
         let onVulkan = try c.decodeIfPresent(Bool.self, forKey: .legacyDirect3DOnVulkan) ?? false
+        useDefaultD3D9 = try c.decodeIfPresent(Bool.self, forKey: .useDefaultD3D9) ?? d.useDefaultD3D9
         direct3D9Backend = (try? c.decodeIfPresent(Direct3D9Backend.self, forKey: .direct3D9Backend))
             ?? (onVulkan ? .dxvk : d.direct3D9Backend)
         legacyDirect3DOnVulkan = direct3D9Backend == .dxvk

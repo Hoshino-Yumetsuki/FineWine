@@ -145,6 +145,17 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
                                 or not all(f'FineWine.{name}.{kind}.v1\0'.encode() in (output / path).read_bytes()
                                            for path, kind in zip(paths, kinds))):
                             continue
+                    elif field == 'guestOptions':
+                        # Both the classic and themed combo controls must read
+                        # the setting. A native menu receipt alone isn't enough.
+                        key = 'FINEWINE_MAC_DROPDOWNS'
+                        if (key.encode() not in relay or b'mesaCacheMiB' not in plan or b'followOutput' not in plan
+                                or b'forceActivation' not in plan
+                                or any(token not in part for part in (host, relay)
+                                       for token in (b'FINEWINE_AUDIO_FOLLOW_OUTPUT', b'FINEWINE_FORCE_ACTIVATION'))
+                                or b'mesaCacheMiB' not in (output / paths[2]).read_bytes()
+                                or not all((key + '\0').encode('utf-16le') in (output / p).read_bytes() for p in paths[:2])):
+                            continue
                     elif field == 'startWineAhead':
                         # Old sessions do not exit after setup: never advertise
                         # prepare just because wineboot and wineserver exist.
@@ -162,6 +173,13 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
                     elif field != 'streamlineLog':
                         continue  # Chromium and file/memory options have their own compatibility probes above.
                     config['presentation'][marker] = runner['settings_digest'](config['presentation'], feature)
+            if (d3d12 and not wow64 and 'mesaGraphics' in config['presentation']
+                    and all(b'wineD3D9' in b for b in (plan, relay))
+                    and (output / 'graphics.py').read_bytes() == (HERE / 'graphics.py').read_bytes()
+                    and (output / 'probes/wine-session.sh').read_bytes() == (HERE / 'wine-session.sh').read_bytes()):
+                # The mesaGraphics digest already includes the plan, session,
+                # renderer policy and all guest images for both modes.
+                config['presentation']['d3d9Split'] = True
             # Old builds already shipped the same filenames. Require the plan,
             # relay and both actual consumers, then seal their individual digests.
             display = (b'FINEWINE_COMMAND_SHORTCUTS', b'FINEWINE_KEEP_CAMERA_ROWS')

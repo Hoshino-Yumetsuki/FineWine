@@ -68,7 +68,10 @@ public enum SettingsChanges {
                 ?? new.windowsVersion.displayName)
         }
         if old.graphicsBackend != new.graphicsBackend { value("config.direct3d_label", new.graphicsBackend.displayName) }
-        if old.direct3D9Backend != new.direct3D9Backend { value("config.d3d9_label", new.direct3D9Backend.displayName) }
+        if old.direct3D9Backend != new.direct3D9Backend || old.useDefaultD3D9 != new.useDefaultD3D9 {
+            let automatic = old.useDefaultD3D9 != new.useDefaultD3D9 && new.useDefaultD3D9
+            value("config.d3d9_label", automatic ? tr("app.default") : new.direct3D9Backend.displayName)
+        }
         if old.vulkanDriver != new.vulkanDriver { value("config.vulkan_driver_label", new.vulkanDriver.displayName) }
         if old.direct3D12Backend != new.direct3D12Backend { value("config.d3d12_label", new.direct3D12Backend.displayName) }
 
@@ -79,7 +82,7 @@ public enum SettingsChanges {
             }
         }
 
-        let said: Set<String> = ["gameFixChanges", "windowsVersion", "windowsBuild", "graphicsBackend", "direct3D9Backend",
+        let said: Set<String> = ["gameFixChanges", "windowsVersion", "windowsBuild", "graphicsBackend", "direct3D9Backend", "useDefaultD3D9",
                                  "vulkanDriver", "direct3D12Backend", "environment", "dllOverrides", "foldersKeptInPrefix",
                                  "legacyDirect3DOnVulkan"] // the last one repeats direct3D9Backend
         let before = values(old), after = values(new)

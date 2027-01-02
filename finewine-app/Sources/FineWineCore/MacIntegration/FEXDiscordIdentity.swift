@@ -4,6 +4,19 @@ import Foundation
 /// Local hints for DiscordApplicationCatalog.match, not a guest process list. RunnerProcesses
 /// knows the display name of the launch, not which executable a launcher may have started.
 public enum FEXDiscordIdentity {
+    /// Reads the explicit Wine helper opt-out for this launch, not permission to publish
+    /// Rich Presence. Use the actual program, never a lookup by a possibly shared label.
+    public static let presenceVariable = "FINEWINE_GAME_PRESENCE"
+
+    public static func requestsWineHelperOptOut(for program: Program, in prefix: PrefixMetadata) -> Bool {
+        guard FEXProgramDraft.supports(prefix) else { return false }
+        let key = presenceVariable
+        let row = LaunchPlanner.programVariables(program).kept.last { $0.name == key }
+            ?? prefix.settings.environment.last { $0.name == key }
+        // winemac patch 0039 checks off[0], not a parsed boolean or an exact string.
+        return row?.value.utf8.first == UInt8(ascii: "0")
+    }
+
     /// `nil` delegates to the existing non-FEX path. An empty array is a final answer for FEX:
     /// never inspect host processes or guess a saved executable from a stale session name.
     public static func executableNames(in prefix: PrefixMetadata, running: [String]) -> [String]? {

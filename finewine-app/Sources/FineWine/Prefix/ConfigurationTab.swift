@@ -99,7 +99,8 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
                             "config.auto_dpi_title", "config.auto_dpi_desc_normal", "config.auto_dpi_desc_retina",
                             "config.screen_dpi_label", "config.screen_dpi_detail", "config.render_size_title"]
             }
-            if runner.showsMesaGraphics { visible += ["config.direct3d_label", "config.fex_mesa_desc", "shadercache.mesa_limit"] }
+            if runner.showsSplitD3D9 { visible += ["config.d3d9_label", "config.fex_d3d9_desc"] }
+            if runner.showsMesaGraphics { visible += ["config.direct3d_label", "config.fex_mesa_desc", "shadercache.mesa_limit", "shadercache.kind.mesa"] }
             if runner.showsNativeDisplayMode { visible += ["config.native_display_mode_title", "config.native_display_mode_desc"] }
             if runner.showsRestoreGamma { visible += ["config.restore_gamma_title", "config.fex_gamma_desc"] }
             if runner.showsFullScreenModes { visible += ["config.fullscreen_label", "config.fullscreen_detail"] }
@@ -649,15 +650,21 @@ struct ConfigurationTab: View {
                     Text(l10n.tr("config.trust_finewine_nvngx_desc"))
                 }
                 .disabled(lacks(.dlss) || lacks(.trustFineWineNVNGX))
-                Row(label: l10n.tr("config.d3d9_label"), detail: draft.direct3D9Backend.summary) {
-                    Picker(l10n.tr("config.d3d9_label"), selection: $draft.direct3D9Backend) {
+            }
+            if runner.showsWineSettings || runner.showsSplitD3D9 {
+                if fex { Divider() }
+                Row(label: l10n.tr("config.d3d9_label"), detail: fex ? l10n.tr("config.fex_d3d9_desc") : draft.direct3D9Backend.summary) {
+                    Picker(l10n.tr("config.d3d9_label"), selection: runner.d3d9Binding($draft)) {
+                        if fex { Text(l10n.tr("app.default")).tag(Direct3D9Backend?.none) }
                         ForEach(Direct3D9Backend.allCases, id: \.self) { backend in
-                            Text(backend.displayName).tag(backend)
-                                .disabled(selectedRuntime.map { !$0.offers(backend) } ?? false)
+                            Text(backend.displayName).tag(Optional(backend))
+                                .disabled(fex ? backend != .wined3d : selectedRuntime.map { !$0.offers(backend) } ?? false)
                         }
                     }
                     .labelsHidden().fixedSize()
                 }
+            }
+            if runner.showsWineSettings {
                 Row(label: l10n.tr("config.vulkan_driver_label"),
                     detail: l10n.tr("config.vulkan_driver_detail") + " " + draft.vulkanDriver.summary) {
                     Picker(l10n.tr("config.vulkan_driver_label"), selection: $draft.vulkanDriver) {
@@ -1392,7 +1399,10 @@ struct ShaderCacheCard: View {
     private var own: [ShaderCaches.Entry] { (entries ?? []).filter { !$0.shared } }
     private var shared: [ShaderCaches.Entry] { (entries ?? []).filter(\.shared) }
 
-    private func name(_ kind: ShaderCaches.Kind) -> String { l10n.tr("shadercache.kind.\(kind.rawValue)") }
+    private func name(_ kind: ShaderCaches.Kind) -> String {
+        if runner.usesFEX && kind == .kosmicKrispShaders { return l10n.tr("shadercache.kind.mesa") }
+        return l10n.tr("shadercache.kind.\(kind.rawValue)")
+    }
 
     private func clear(includingShared: Bool) {
         busy = true
@@ -1408,8 +1418,8 @@ struct ShaderCacheCard: View {
         let defaults = ShaderPreparation.cacheLimits(from: storedLimits)
         let limits = settings.shaderCacheLimits(defaults: defaults)
         let fex = runner.usesFEX
-        let mesa = fex ? runner.usesMesa(for: settings) : settings.vulkanDriver == .kosmickrisp
-        let dxmt = fex ? runner.showsPipelineArchive && !mesa
+        let mesa = fex ? runner.usesMesaCache(for: settings) : settings.vulkanDriver == .kosmickrisp
+        let dxmt = fex ? runner.showsPipelineArchive && !runner.usesMesa(for: settings)
             : (runtime?.effectiveGraphicsBackend(for: settings.graphicsBackend) ?? settings.graphicsBackend) == .dxmt
         let dxmtLimits = dxmt && (fex || runtime?.supportsDXMTArchiveLimits == true)
         let mesaLimits = mesa && (fex || runtime?.supportsShaderCacheLimits == true)

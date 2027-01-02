@@ -150,7 +150,7 @@ final class DarwinFEXPlanTests: XCTestCase {
         """#
         var saved = try JSONDecoder().decode(PrefixSettings.self, from: Data(json.utf8))
         saved.environment = ["FINEWINE_MAC_CONTROLS", "FINEWINE_MAC_FONT", "FINEWINE_NATIVE_PROGRESS",
-                             "FINEWINE_MAC_MENUS", "FINEWINE_MAC_MENU_BAR", "FINEWINE_MAC_DROPDOWNS"].map {
+                             "FINEWINE_MAC_MENUS", "FINEWINE_MAC_MENU_BAR"].map {
             EnvironmentVariable(name: $0, value: "0")
         }
         // The shared settings still carry the user's choices for ARM Wine.
@@ -159,6 +159,14 @@ final class DarwinFEXPlanTests: XCTestCase {
         paletteOnly.macAppearance = false
         let expected = try DarwinFEXPlan(settings: paletteOnly, displayScale: 2, initialAppearance: .standard)
         let plan = try DarwinFEXPlan(settings: saved, displayScale: 2, initialAppearance: .standard)
+        // A legacy UI opt-out is not the explicit, narrow compatibility
+        // variable. Only the latter switches combo-box lists to Wine.
+        XCTAssertNil(plan.guestOptions)
+        saved.environment.append(.init(name: "FINEWINE_MAC_DROPDOWNS", value: "0"))
+        let fallback = try DarwinFEXPlan(settings: saved, displayScale: 2, initialAppearance: .standard)
+        XCTAssertEqual(fallback.guestOptions?.macDropdowns, false)
+        XCTAssertEqual(fallback.drawMacControls, plan.drawMacControls)
+        XCTAssertEqual(fallback.wineRegistry, plan.wineRegistry)
         XCTAssertEqual(plan, expected)
         XCTAssertEqual(plan.wineRegistry.state.palette, .disabled)
         XCTAssertFalse(plan.drawMacControls)

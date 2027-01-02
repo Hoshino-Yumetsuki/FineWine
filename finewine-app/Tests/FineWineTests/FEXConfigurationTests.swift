@@ -36,6 +36,52 @@ final class FEXConfigurationTests: XCTestCase {
         }
     }
 
+    func testSplitRendererDoesNotHideThePrimaryBackend() {
+        let current = mode([darwin, display, "fex.d3d9-split.v1", "fex.mesa-graphics.v1", "fex.d3d12.v1", "fex.pipeline-archive.v1"])
+        var settings = PrefixSettings()
+        XCTAssertTrue(current.showsSplitD3D9)
+        let selection = current.d3d9Binding(Binding(get: { settings }, set: { settings = $0 }))
+        XCTAssertNil(selection.wrappedValue)
+        XCTAssertFalse(current.usesMesaCache(for: settings))
+        selection.wrappedValue = .wined3d
+        XCTAssertTrue(current.usesMesaCache(for: settings))
+        XCTAssertFalse(current.usesMesa(for: settings))
+        XCTAssertTrue(ConfigCategory.graphics.matches(tr("config.d3d9_label"), runner: current))
+        selection.wrappedValue = .mtld3d
+        XCTAssertEqual(selection.wrappedValue, .wined3d)
+        selection.wrappedValue = nil
+        XCTAssertFalse(current.usesMesaCache(for: settings))
+        XCTAssertFalse(mode([darwin, display, "fex.d3d9-split.v1"]).showsSplitD3D9)
+    }
+
+    func testGuestEnvironmentUsesSharedEditorAndIndependentCapabilities() {
+        let old = mode([darwin, display, "fex.native-menus.v1", "fex.launch-policy.v1", "fex.mesa-graphics.v1"])
+        let current = mode([darwin, display, "fex.launch-policy.v1", "fex.guest-options.v1", "fex.mesa-graphics.v1"])
+        let menu = "FINEWINE_MAC_DROPDOWNS", mesa = LaunchPlanner.mesaCacheSizeVariable
+        let withoutMesa = mode([darwin, display, "fex.launch-policy.v1", "fex.guest-options.v1"])
+        XCTAssertFalse(withoutMesa.supportsFEXVariable(mesa))
+        XCTAssertTrue(withoutMesa.supportsFEXVariable(menu))
+        for name in [menu, mesa] {
+            XCTAssertFalse(old.supportsFEXVariable(name))
+            XCTAssertTrue(current.supportsFEXVariable(name))
+            XCTAssertTrue(current.environmentSuggestions.contains(name))
+            XCTAssertFalse(current.supportsFEXVariable(name.lowercased()))
+            XCTAssertTrue(ConfigCategory.advanced.matches(name, runner: current))
+        }
+        for name in ["MESA_SHADER_CACHE_DIR", "FINEWINE_MAC_MENUS", "MESA_LOADER_DRIVER_OVERRIDE"] {
+            XCTAssertFalse(current.supportsFEXVariable(name))
+        }
+        var settings = PrefixSettings()
+        settings.environment = [.init(name: mesa, value: "bad")]
+        XCTAssertTrue(current.validationProblems(for: settings).isEmpty)
+        settings.graphicsBackend = .wined3d
+        XCTAssertFalse(current.validationProblems(for: settings).isEmpty)
+        XCTAssertTrue(old.validationProblems(for: settings).isEmpty)
+        settings.environment = [.init(name: menu, value: "bad")]
+        XCTAssertFalse(current.validationProblems(for: settings).isEmpty)
+        XCTAssertTrue(old.validationProblems(for: settings).isEmpty)
+    }
+
     func testIndependentSettingsAndSearchWithAndWithoutDisplay() {
         let entries: [(String, ConfigCategory, [String])] = [
             ("fex.registry.v1", .general, ["config.win_version_label", "config.build_number_label", "config.build_number_detail"]),

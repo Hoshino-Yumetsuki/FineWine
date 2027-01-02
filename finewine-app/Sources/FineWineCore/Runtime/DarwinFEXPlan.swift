@@ -43,6 +43,8 @@ extension RunnerHello {
         case liveControls = "fex.live-controls.v1"
         case winetricksSettings = "fex.winetricks-settings.v1"
         case dualSense = "fex.dualsense.v1"
+        case guestOptions = "fex.guest-options.v1"
+        case splitD3D9 = "fex.d3d9-split.v1"
         case mesaGraphics = "fex.mesa-graphics.v1"
         case folders = "fex.folders.v1"
         case input = "fex.input.v1"
@@ -87,6 +89,7 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
     public let wineRegistry: DarwinFEXRegistry
     public let input: DarwinFEXInput
     public let dxmt: DarwinFEXGraphics
+    public let guestOptions: DarwinFEXGuestOptions?
     public let startWineAhead: Bool
     public let zeroPages: Bool
     public let streamlineLog: Bool
@@ -112,7 +115,8 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
 
     /// Only the runner knows whether the prefix predates palette ownership.
     public init(settings: PrefixSettings, displayScale: Double, initialAppearance: MacAppearance? = nil,
-                previousRegistry: DarwinFEXRegistry.State? = nil, existingPrefix: Bool = false) throws {
+                previousRegistry: DarwinFEXRegistry.State? = nil, existingPrefix: Bool = false,
+                splitD3D9: Bool = false) throws {
         guard displayScale.isFinite, displayScale > 0,
               settings.automaticDPI || PrefixSettings.dpiRange.contains(settings.dpi) else {
             throw FineWineError("invalid display scale or manual DPI")
@@ -134,7 +138,8 @@ public struct DarwinFEXPlan: Encodable, Equatable, Sendable {
         wineRegistry = try DarwinFEXRegistry(settings: settings, displayScale: displayScale, replacing: previousRegistry,
                                              appearance: initialAppearance, existingPrefix: existingPrefix)
         input = DarwinFEXInput(settings: settings)
-        dxmt = try DarwinFEXGraphics(settings: settings)
+        dxmt = try DarwinFEXGraphics(settings: settings, splitD3D9: splitD3D9)
+        guestOptions = try DarwinFEXGuestOptions(settings.environment, software: dxmt.mesaShaderMiB != nil)
         startWineAhead = settings.startWineAhead
         zeroPages = settings.zeroPages
         streamlineLog = settings.streamlineLog

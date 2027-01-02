@@ -6,6 +6,16 @@ set -eu
 umask 077
 cd "$HOME"
 
+# WineD3D can draw D3D9 without replacing Neptune for newer APIs.
+# The signed split route is AMD64-only and requires both bundled stacks.
+split9=${FINEWINE_FEX_D3D9_ONLY:-0}
+case $split9 in
+    0) ;;
+    1) [ "${FINEWINE_FEX_SOFTWARE_GL:-}" = 1 ] && [ -n "${VTEST_SOCKET_NAME:-}" ] &&
+       [ ! -d /opt/wine/lib/wine/i386-windows ] && [ -f /opt/neptune/d3d12.dll ] || exit 4 ;;
+    *) exit 4 ;;
+esac
+
 # wineboot --init compares wine.inf's mtime in seconds, not the age of our
 # marker. A replacement runtime can have an older inf. Wine owns the stamp.
 ready=$WINEPREFIX/.finewine-ready
@@ -103,7 +113,7 @@ if [ -f /request/input.exe ]; then
     cp /request/input.exe FineWineInput/input.exe
     trap 'rm -f FineWineInput/input.exe' EXIT
 fi
-if [ "${FINEWINE_FEX_SOFTWARE_GL:-}" = 1 ]; then
+if [ "${FINEWINE_FEX_SOFTWARE_GL:-}" = 1 ] && [ "$split9" = 0 ]; then
     # Builtins must also win after a previous Neptune session on the same drive.
     export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;d3d9,d3d10,d3d10_1,d3d10core,d3d11,dxgi=b;d3d12,d3d12core=d"
 elif [ -n "${VTEST_SOCKET_NAME:-}" ]; then
@@ -118,6 +128,9 @@ elif [ -n "${VTEST_SOCKET_NAME:-}" ]; then
     order=n
     if [ -d /opt/wine/lib/wine/i386-windows ]; then
         order=n,b
+    fi
+    if [ "$split9" = 1 ]; then
+        WINEDLLOVERRIDES="$WINEDLLOVERRIDES;d3d9,wined3d,opengl32=b"
     fi
     export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;$graphics=$order"
 fi

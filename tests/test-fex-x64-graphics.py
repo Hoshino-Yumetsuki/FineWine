@@ -42,6 +42,32 @@ class GraphicsEnvironment(unittest.TestCase):
             self.assertNotIn('NPT_BACKEND', env)
         self.assertEqual(list(self.state.iterdir()), [])
 
+    def test_split_mode_reuses_mesa_and_keeps_the_dxmt_archive(self):
+        plan = dict(dxmt=dict(wineD3D9=True, mesaShaderMiB=4096, pipelineArchiveMiB=3072))
+        guest = guest_graphics_environment(plan)
+        self.assertEqual(guest['FINEWINE_FEX_D3D9_ONLY'], '1')
+        self.assertEqual(guest['MESA_SHADER_CACHE_MAX_SIZE'], '4G')
+        host = renderer_environment(plan, self.state, safe_directory)
+        self.assertEqual(host['FW_DXMT_PIPELINE_ARCHIVE_MAX_MB'], '3072')
+        self.assertFalse(set(guest).intersection(host))
+        for malformed in ({'wineD3D9': True, 'wineD3D': True}, {'wineD3D9': 1}, {'wineD3D9': False}):
+            with self.assertRaises(ValueError):
+                guest_graphics_environment(dict(dxmt=dict(malformed, mesaShaderMiB=4096)))
+
+    def test_typed_mesa_override_uses_existing_guest_cache_and_never_the_renderer(self):
+        base = dict(dxmt=dict(wineD3D=True, mesaShaderMiB=5120))
+        for size, expected in [(0, '8589934591G'), (512, '512M'), (1024, '1G'), (1536, '1536M')]:
+            opts = dict(guestOptions=dict(mesaCacheMiB=size))
+            self.assertEqual(guest_graphics_environment(opts), {})
+            env = guest_graphics_environment(dict(base, **opts))
+            self.assertEqual(env.pop('MESA_SHADER_CACHE_MAX_SIZE'), expected)
+            normal = guest_graphics_environment(base)
+            self.assertEqual(normal.pop('MESA_SHADER_CACHE_MAX_SIZE'), '5G')
+            self.assertEqual(env, normal)
+        for bad in [-1, '16G', None, {}, False, 8589934592 * 1024]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                guest_graphics_environment(dict(base, guestOptions={'mesaCacheMiB': bad}))
+
     def test_incomplete_or_non_integer_mesa_controls_are_rejected(self):
         invalid = [None, [], False, {'wineD3D': True}, {'mesaShaderMiB': 0},
                    {'wineD3D': 1, 'mesaShaderMiB': 1024}, {'wineD3D': False, 'mesaShaderMiB': 0}]

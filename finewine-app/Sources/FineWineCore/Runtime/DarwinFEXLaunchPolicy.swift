@@ -21,9 +21,10 @@ public struct DarwinFEXLaunchPolicy: Encodable {
         var settings: PrefixSettings
         let previousRegistry: DarwinFEXRegistry.State?
         let existingPrefix: Bool
+        let splitD3D9: Bool
         let launch: Launch?
 
-        private enum CodingKeys: CodingKey { case settings, previousRegistry, launch, existingPrefix }
+        private enum CodingKeys: CodingKey { case settings, previousRegistry, launch, existingPrefix, splitD3D9 }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -31,11 +32,13 @@ public struct DarwinFEXLaunchPolicy: Encodable {
                 settings = try c.decode(PrefixSettings.self, forKey: .settings)
                 previousRegistry = try c.decodeIfPresent(DarwinFEXRegistry.State.self, forKey: .previousRegistry)
                 existingPrefix = try c.decodeIfPresent(Bool.self, forKey: .existingPrefix) ?? false
+                splitD3D9 = try c.decodeIfPresent(Bool.self, forKey: .splitD3D9) ?? false
                 launch = try c.decodeIfPresent(Launch.self, forKey: .launch)
             } else {
                 settings = try PrefixSettings(from: decoder)
                 previousRegistry = nil
                 existingPrefix = false
+                splitD3D9 = false
                 launch = nil
             }
         }
@@ -63,7 +66,8 @@ public struct DarwinFEXLaunchPolicy: Encodable {
             projection = nil
         }
         plan = try DarwinFEXPlan(settings: request.settings, displayScale: displayScale, initialAppearance: initialAppearance,
-                                 previousRegistry: request.previousRegistry, existingPrefix: request.existingPrefix)
+                                 previousRegistry: request.previousRegistry, existingPrefix: request.existingPrefix,
+                                 splitD3D9: request.splitD3D9 && request.launch != nil)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -121,6 +125,20 @@ public struct DarwinFEXLaunchPolicy: Encodable {
         if chromiumDefaults { names.insert(chromiumFlags) }
         if fileMemoryOptions { names.formUnion(fileMemoryOptionNames) }
         return names
+    }
+
+    /// The app, saved profile, private invocation and helper all use this
+    /// same set; only the local helper may assume every typed capability.
+    public static func allowedNames(features: Set<RunnerHello.FEXSettingsFeature>) -> Set<String> {
+        allowedNames(compatibilityOptions: features.contains(.compatibilityOptions),
+                     chromiumDefaults: features.contains(.chromiumDefaults),
+                     fileMemoryOptions: features.contains(.fileMemoryOptions))
+            .union(DarwinFEXGuestOptions.supportedNames(features))
+    }
+
+    public static func supportsEnvironmentVariable(_ name: String, features: Set<RunnerHello.FEXSettingsFeature>) -> Bool {
+        validName(name) && (!reserved(name) || allowedNames(features: features).contains(name)
+            || (features.contains(.launchPolicy) && name == FEXDiscordIdentity.presenceVariable))
     }
 
     /// These Unix ntdll options are not ordinary Windows variables. Keep explicit
@@ -192,12 +210,12 @@ public struct DarwinFEXLaunchPolicy: Encodable {
         // Count the final winning names once, including any case-insensitive overrides.
         let logging = settings.streamlineLog ? PrefixSettings.streamlineLogVariables.map { Variable(name: $0.0, value: $0.1) } : []
         let (overrides, windows) = try explicitValues(settings.environment, adding: environment + logging,
-                                                      compatibilityOptions: true, chromiumDefaults: true, fileMemoryOptions: true)
+                                                      features: Set(RunnerHello.FEXSettingsFeature.allCases))
         // The address-space policy is prefix-only. A program cannot opt into or out of it.
         let native = settings.environment.last { $0.name == "WINE_HACK_NATIVE_SYSCALLS" }
         settings.environment = overrides.compactMap { name, value in
             guard locales.contains(name) || compatibilityOptionNames.contains(name) || name == chromiumFlags
-                || fileMemoryOptionNames.contains(name) else { return nil }
+                || fileMemoryOptionNames.contains(name) || DarwinFEXGuestOptions.names.contains(name) else { return nil }
             return EnvironmentVariable(name: name, value: value)
         }
         if let native { settings.environment.append(native) }
@@ -276,10 +294,9 @@ public struct DarwinFEXLaunchPolicy: Encodable {
     }
 
     private static func explicitValues(_ environment: [EnvironmentVariable], adding extra: [Variable] = [],
-                                       compatibilityOptions: Bool, chromiumDefaults: Bool, fileMemoryOptions: Bool) throws
+                                       features: Set<RunnerHello.FEXSettingsFeature>) throws
         -> (controls: [String: String], windows: [String: String]) {
-        let names = allowedNames(compatibilityOptions: compatibilityOptions, chromiumDefaults: chromiumDefaults,
-                                 fileMemoryOptions: fileMemoryOptions)
+        let names = allowedNames(features: features)
         var controls = [String: String](), custom = [String: Variable]()
         for entry in environment.map({ Variable(name: $0.name, value: $0.value) }) + extra {
             guard validName(entry.name) else {
@@ -289,7 +306,7 @@ public struct DarwinFEXLaunchPolicy: Encodable {
                 controls[entry.name] = entry.value
                 continue
             }
-            if fileMemoryOptions && fileMemoryOptionNames.contains(entry.name.uppercased()) {
+            if features.contains(.fileMemoryOptions) && fileMemoryOptionNames.contains(entry.name.uppercased()) {
                 throw FineWineError(tr("validation.env_invalid", entry.name))
             }
             if reserved(entry.name) { continue }
@@ -352,14 +369,11 @@ extension DarwinFEXLaunchPolicy {
                     throw FineWineError("invalid FEX program arguments")
                 }
             }
-            let compatibility = hello.fexSettingsFeatures?.contains(.compatibilityOptions) == true
-            if compatibility { _ = try DarwinFEXLaunchPolicy.compatibilityOptions(from: environment) }
-            let chromium = hello.fexSettingsFeatures?.contains(.chromiumDefaults) == true
-            if chromium { _ = try DarwinFEXLaunchPolicy.disableChromiumDefaults(from: environment) }
-            let fileMemory = hello.fexSettingsFeatures?.contains(.fileMemoryOptions) == true
-            if fileMemory { _ = try DarwinFEXLaunchPolicy.fileMemoryOptions(from: environment) }
-            let (controls, windows) = try explicitValues(environment, compatibilityOptions: compatibility,
-                                                         chromiumDefaults: chromium, fileMemoryOptions: fileMemory)
+            let features = hello.fexSettingsFeatures ?? []
+            if features.contains(.compatibilityOptions) { _ = try DarwinFEXLaunchPolicy.compatibilityOptions(from: environment) }
+            if features.contains(.chromiumDefaults) { _ = try DarwinFEXLaunchPolicy.disableChromiumDefaults(from: environment) }
+            if features.contains(.fileMemoryOptions) { _ = try DarwinFEXLaunchPolicy.fileMemoryOptions(from: environment) }
+            let (controls, windows) = try explicitValues(environment, features: features)
             var values = controls
             if let raw = values["WINEDLLOVERRIDES"] {
                 values["WINEDLLOVERRIDES"] = try orders(raw).sorted { $0.key < $1.key }
@@ -407,13 +421,17 @@ extension DarwinFEXLaunchPolicy {
     /// rows inherits the prefix budget and any negotiated logging variables.
     public static func validatePrefixEnvironment(_ prefix: PrefixSettings, features: Set<RunnerHello.FEXSettingsFeature>,
                                                  adding environment: [EnvironmentVariable] = []) throws {
+        let guests = DarwinFEXGuestOptions.supportedNames(features)
+        if !guests.isEmpty {
+            let merged = (prefix.environment + environment).filter { guests.contains($0.name) }
+            let split = features.contains(.splitD3D9) && DarwinFEXGraphics.separateD3D9(prefix)
+            _ = try DarwinFEXGuestOptions(merged, software: prefix.graphicsBackend == .wined3d || split)
+        }
         guard features.contains(.launchPolicy) else {
             if environment.isEmpty { return }
             throw FineWineError(tr("error.destination_unavailable"))
         }
-        for entry in environment where !supportsEnvironmentVariable(entry.name,
-                compatibilityOptions: features.contains(.compatibilityOptions),
-                chromiumDefaults: features.contains(.chromiumDefaults), fileMemoryOptions: features.contains(.fileMemoryOptions)) {
+        for entry in environment where !supportsEnvironmentVariable(entry.name, features: features) {
             throw FineWineError(tr("validation.env_invalid", entry.name))
         }
         var check = PrefixSettings()

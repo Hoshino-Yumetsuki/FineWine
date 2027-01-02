@@ -14,6 +14,7 @@ import re
 import runpy
 import subprocess
 import tempfile
+import uuid
 
 
 HERE = Path(__file__).resolve().parent
@@ -22,7 +23,8 @@ FEATURE = 'fex.mesa-graphics.v1'
 
 
 def exercise(smoke, home):
-    if FEATURE not in smoke.query('hello')['features']:
+    features = smoke.query('hello')['features']
+    if FEATURE not in features:
         raise RuntimeError(f'no {FEATURE} receipt')
     exe = home / 'mesa.exe'
     subprocess.run(['x86_64-w64-mingw32-gcc', '-O1', '-Wall', '-Wextra', '-Werror', '-s',
@@ -36,10 +38,14 @@ def exercise(smoke, home):
     cache = state / 'home/.cache/mesa'
     smoke.env.update(FINEWINE_FEX_MESA_GIB='5', FINEWINE_FEX_SOFTWARE_GL='1', MESA_SHADER_CACHE_DIR='/outside')
 
-    def run(tag, program, software=False, manual=False, unlimited=False):
+    def run(tag, program, software=False, manual=False, unlimited=False, override=None):
         settings = dict(graphicsBackend='wined3d' if software else 'dxmt', automaticDPI=False, dpi=96,
                         useGlobalMesaShaderLimit=not manual, mesaShaderLimit=dict(input='3', unlimited=unlimited))
-        if software:
+        if tag == 'split9':
+            settings.update(useDefaultD3D9=False, direct3D9Backend='wined3d')
+        if override:
+            settings['environment'] = [dict(id=str(uuid.uuid4()), name='MESA_SHADER_CACHE_MAX_SIZE', value=override)]
+        if software or program == exe:
             settings['debugChannels'] = '-all,trace+loaddll,trace+wgl'
         body = json.dumps(dict(data, settings=settings)).encode()
         metadata.write_bytes(body)
@@ -52,9 +58,9 @@ def exercise(smoke, home):
             smoke.require(tag, b'fex-x64-d3d: PASS' in out, 'D3D11 shader/readback failed')
         else:
             smoke.require(tag, b'fex-x64-mesa: D3D9 PASS' in out, 'D3D9 client-pixel verification failed')
-            limit = '8589934591G' if unlimited else '3G' if manual else '5G'
+            limit = override or ('8589934591G' if unlimited else '3G' if manual else '5G')
             smoke.require(tag, f'Mesa limit: {limit}'.encode() in out, f'expected a {limit} Mesa limit')
-        if software:
+        if software or program == exe:
             smoke.require(tag, b'llvmpipe' in err and b'wined3d.dll' in err.lower()
                           and b'neptune: guest swapchain: created' not in err,
                           'missing Mesa device, WineD3D client, or unexpected Neptune swap chain')
@@ -77,6 +83,10 @@ def exercise(smoke, home):
     run('unlimited9', exe, software=True, manual=True, unlimited=True)
     run('global9', exe, software=True)
     run('software11', d3d11, software=True)
+    if 'fex.guest-options.v1' in features:
+        run('override9', exe, software=True, override='512M')
+    if 'fex.d3d9-split.v1' in features:
+        run('split9', exe, manual=True)
     run('restore', d3d11)
 
 

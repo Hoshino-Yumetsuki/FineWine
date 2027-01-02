@@ -44,18 +44,16 @@ enum RunnerSettings: Equatable, Sendable {
     var showsChromiumDefaults: Bool { settingsFeatures.contains(.chromiumDefaults) }
     var showsFileMemoryOptions: Bool { settingsFeatures.contains(.fileMemoryOptions) }
     var environmentSuggestions: Set<String> {
-        let names = DarwinFEXLaunchPolicy.allowedNames(compatibilityOptions: showsCompatibilityOptions,
-                                                       chromiumDefaults: showsChromiumDefaults,
-                                                       fileMemoryOptions: showsFileMemoryOptions)
-        return showsLaunchPolicy ? names : names.subtracting(DarwinFEXLaunchPolicy.allowedNames)
+        let names = DarwinFEXLaunchPolicy.allowedNames(features: settingsFeatures)
+        // The opt-out is consumed by the app, never the guest environment.
+        return showsLaunchPolicy ? names.union([FEXDiscordIdentity.presenceVariable])
+            : names.subtracting(DarwinFEXLaunchPolicy.allowedNames)
     }
 
     func supportsFEXVariable(_ name: String) -> Bool {
         guard usesFEX else { return false }
         if !showsLaunchPolicy { return environmentSuggestions.contains(name) && EnvironmentVariable.isValidName(name) }
-        return DarwinFEXLaunchPolicy.supportsEnvironmentVariable(name, compatibilityOptions: showsCompatibilityOptions,
-                                                                  chromiumDefaults: showsChromiumDefaults,
-                                                                  fileMemoryOptions: showsFileMemoryOptions)
+        return DarwinFEXLaunchPolicy.supportsEnvironmentVariable(name, features: settingsFeatures)
     }
 
     /// An old profile may have a differently cased control. It must be removable
@@ -80,6 +78,24 @@ enum RunnerSettings: Equatable, Sendable {
     var showsLiveControls: Bool { showsWineSettings || settingsFeatures.contains(.liveControls) }
     var showsFEXWinetricks: Bool { settingsFeatures.contains(.winetricksSettings) }
     var showsDualSense: Bool { showsWineSettings || settingsFeatures.contains(.dualSense) }
+    var showsSplitD3D9: Bool { settingsFeatures.contains(.splitD3D9) && showsMesaGraphics }
+    func d3d9Binding(_ draft: Binding<PrefixSettings>) -> Binding<Direct3D9Backend?> {
+        Binding(get: {
+            if usesFEX && draft.wrappedValue.useDefaultD3D9 { return nil }
+            return draft.wrappedValue.direct3D9Backend
+        }, set: { selection in
+            if usesFEX {
+                guard showsSplitD3D9, selection == nil || selection == .wined3d else { return }
+                draft.wrappedValue.useDefaultD3D9 = selection == nil
+            }
+            if let selection { draft.wrappedValue.direct3D9Backend = selection }
+        })
+    }
+
+    func usesMesaCache(for settings: PrefixSettings) -> Bool {
+        usesMesa(for: settings) || (showsSplitD3D9 && DarwinFEXGraphics.separateD3D9(settings))
+    }
+
     var showsMesaGraphics: Bool { settingsFeatures.contains(.mesaGraphics) }
     func offers(_ backend: GraphicsBackend, runtime: WineRuntime?) -> Bool {
         if showsWineSettings { return runtime?.offersGraphicsBackend(backend) ?? true }
@@ -167,9 +183,10 @@ enum RunnerSettings: Equatable, Sendable {
             visible.automaticDPI = settings.automaticDPI
             visible.dpi = settings.dpi
         }
-        if usesMesa(for: settings) {
-            if !settings.useGlobalMesaShaderLimit { visible.mesaShaderLimit = settings.mesaShaderLimit }
-        } else if showsPipelineArchive && settings.metalPipelineArchive && !settings.useGlobalPipelineArchiveLimit {
+        if usesMesaCache(for: settings) && !settings.useGlobalMesaShaderLimit {
+            visible.mesaShaderLimit = settings.mesaShaderLimit
+        }
+        if !usesMesa(for: settings) && showsPipelineArchive && settings.metalPipelineArchive && !settings.useGlobalPipelineArchiveLimit {
             visible.pipelineArchiveLimit = settings.pipelineArchiveLimit
         }
         var problems = visible.validationProblems()

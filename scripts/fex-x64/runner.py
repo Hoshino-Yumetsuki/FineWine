@@ -612,10 +612,17 @@ def options(command, args, settings, *, context=None, previous=None, existing=Fa
     # FineWineCore merges the same two inherited locale variables as LaunchPlanner.
     # Never decode a prefix-supplied nested 'launch' or 'previousRegistry' as
     # runner authority. Both are separate from the user's settings document.
-    if {'settings', 'launch', 'previousRegistry', 'existingPrefix'} & settings.keys():
+    if {'settings', 'launch', 'previousRegistry', 'existingPrefix', 'splitD3D9'} & settings.keys():
         raise Failure('refused', 'unexpected settings envelope')
     if context is not None or previous is not None or existing:
         settings = dict(settings=settings, launch=context, previousRegistry=previous, existingPrefix=existing)
+        if context is not None and settings['settings'].get('useDefaultD3D9') is False:
+            # Never project software rendering into the headless cmd/reg path.
+            # This is a local capability hint, not an assertion from a prefix.
+            headless = command == 'launch' and args.path and args.path.casefold() in (
+                (SYSTEM + 'cmd.exe').casefold(), (SYSTEM + 'reg.exe').casefold())
+            if not headless and verified_display().get('presentation', {}).get('d3d9Split') is True:
+                settings['splitD3D9'] = True
     env = {k: os.environ[k] for k in ('HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'FINEWINE_FEX_DXMT_ARCHIVE_GIB', 'FINEWINE_FEX_MESA_GIB')
            if k in os.environ}
     try:
@@ -710,18 +717,24 @@ def run(command, args, prefix, state, metadata):
                      if (field != 'startWineAhead' or command == 'prepare')
                      and (config.get(field) is False if field in ('macDockAndNotifications', 'restoreGamma')
                          else config.get(field))}
+        if 'guestOptions' in config and (config.get('probe') or not config['graphics']):
+            del config['guestOptions']
+            requested.pop('fex.guest-options.v1', None)
         dxmt = config.get('dxmt', {})
-        if 'wineD3D' in dxmt or 'mesaShaderMiB' in dxmt:
+        if {'wineD3D', 'wineD3D9', 'mesaShaderMiB'}.intersection(dxmt):
             if config.get('probe') or not config['graphics']:
                 dxmt.pop('wineD3D', None)
+                dxmt.pop('wineD3D9', None)
                 dxmt.pop('mesaShaderMiB', None)
             else:
                 requested['fex.mesa-graphics.v1'] = 'wineD3D'
+                if 'wineD3D9' in dxmt:
+                    requested['fex.d3d9-split.v1'] = 'wineD3D9'
         if requested:
             features = presentation_features(verified_display().get('presentation'), settings_only=requested)
             for feature, field in requested.items():
                 if feature not in features:
-                    if field == 'wineD3D':
+                    if field in ('wineD3D', 'wineD3D9'):
                         raise Failure('refused', 'the selected WineD3D backend is unavailable')
                     if field == 'streamlineLog' and context is not None:
                         # The three child variables are already in the shared Swift
@@ -939,6 +952,7 @@ SETTINGS_COMMON = (*LAUNCH_RELAY, 'probes/wine-session.sh')
 # Feature -> (typed launch field, component-set digest in the receipt).
 SEALED_SETTINGS = {
     'fex.wine-ahead.v1': ('startWineAhead', 'wineAhead'),
+    'fex.guest-options.v1': ('guestOptions', 'guestOptions'),
     'fex.zero-pages.v1': ('zeroPages', 'zeroPages'),
     'fex.streamline-log.v1': ('streamlineLog', 'streamlineLog'),
     'fex.native-display-mode.v1': ('nativeDisplayMode', 'nativeDisplayMode'),
@@ -952,8 +966,16 @@ SEALED_SETTINGS = {
 }
 # These use the same receipt format as the original launch policy. Screen and
 # controller options also require the host that actually consumes the request.
+MESA_CLIENTS = ('graphics.py', 'probes/50_mesa.json', WINE_LIB + 'x86_64-unix/win32u.so',
+                WINE_LIB + 'x86_64-windows/d3d9.dll', WINE_LIB + 'x86_64-windows/d3d11.dll',
+                WINE_LIB + 'x86_64-windows/dxgi.dll', WINE_LIB + 'x86_64-windows/wined3d.dll',
+                'sysroot/usr/lib/x86_64-linux-gnu/libEGL.so.1.1.0',
+                'sysroot/usr/lib/x86_64-linux-gnu/libEGL_mesa.so.0.0.0',
+                'sysroot/usr/lib/x86_64-linux-gnu/libgallium-25.0.7-2+deb13u1.so')
 SETTINGS_CONSUMERS = {
     'fex.wine-ahead.v1': ('opt/wine-devel/bin/wineserver', WINE_LIB + 'x86_64-windows/wineboot.exe'),
+    'fex.guest-options.v1': (WINE_LIB + 'x86_64-windows/user32.dll', WINE_LIB + 'x86_64-windows/comctl32_v6.dll',
+                             'graphics.py', 'bin/wsd'),
     'fex.zero-pages.v1': ('bin/fexdarwin-run',),
     'fex.streamline-log.v1': ('probes/fex-x64-launch.exe',),
     'fex.winetricks-settings.v1': (WINE_LIB + 'x86_64-windows/reg.exe', 'probes/fex-x64-launch.exe',
@@ -965,12 +987,8 @@ SETTINGS_CONSUMERS = {
                               WINE_LIB + 'x86_64-windows/comctl32.dll', WINE_LIB + 'x86_64-windows/comctl32_v6.dll'),
     'fex.dualsense.v1': ('bin/wsd', WINE_LIB + 'x86_64-unix/winebus.so', WINE_LIB + 'x86_64-windows/winebus.sys',
                          WINE_LIB + 'x86_64-windows/hidclass.sys', WINE_LIB + 'x86_64-windows/xinput1_3.dll'),
-    'fex.mesa-graphics.v1': ('graphics.py', 'probes/50_mesa.json', WINE_LIB + 'x86_64-unix/win32u.so',
-                             WINE_LIB + 'x86_64-windows/d3d9.dll', WINE_LIB + 'x86_64-windows/d3d11.dll',
-                             WINE_LIB + 'x86_64-windows/dxgi.dll', WINE_LIB + 'x86_64-windows/wined3d.dll',
-                             'sysroot/usr/lib/x86_64-linux-gnu/libEGL.so.1.1.0',
-                             'sysroot/usr/lib/x86_64-linux-gnu/libEGL_mesa.so.0.0.0',
-                             'sysroot/usr/lib/x86_64-linux-gnu/libgallium-25.0.7-2+deb13u1.so'),
+    'fex.mesa-graphics.v1': MESA_CLIENTS,
+    'fex.d3d9-split.v1': MESA_CLIENTS,
     'fex.compatibility-options.v1': (WINE_LIB + 'x86_64-unix/ntdll.so',),
     'fex.file-memory-options.v1': (WINE_LIB + 'x86_64-unix/ntdll.so', WINE_LIB + 'x86_64-windows/kernelbase.dll'),
     'fex.chromium-defaults.v1': (WINE_LIB + 'x86_64-windows/kernelbase.dll',),
@@ -1071,6 +1089,11 @@ def presentation_features(record, *, settings_only=None):
     for feature, (_, marker) in SEALED_SETTINGS.items():
         if feature in features and record.get(marker) != settings_digest(record, feature):
             features.remove(feature)
+    # This extension uses the same verified Mesa clients and relay. Do
+    # not grant the split mode to a legacy all-software bundle or plan.
+    if ('fex.d3d9-split.v1' in features and (record.get('d3d9Split') is not True or
+            record.get('mesaGraphics') != settings_digest(record, 'fex.mesa-graphics.v1'))):
+        features.remove('fex.d3d9-split.v1')
     if settings_only is not None:
         return features  # Launch need not hash the renderer and unrelated Wine modules.
     if record.get('metalFX') is True:

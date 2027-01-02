@@ -303,6 +303,17 @@ def controller_options(options):
     return values
 
 
+HOST_SWITCHES = {'followOutput': 'FINEWINE_AUDIO_FOLLOW_OUTPUT', 'forceActivation': 'FINEWINE_FORCE_ACTIVATION'}
+
+
+def guest_options(options):
+    extra = options.get('guestOptions', {})
+    if (not isinstance(extra, dict) or extra.keys() - {'macDropdowns', 'mesaCacheMiB', *HOST_SWITCHES}
+            or any(type(extra.get(key, True)) is not bool for key in ('macDropdowns', *HOST_SWITCHES))):
+        fail('invalid guest presentation options')
+    return extra
+
+
 def display_policy(options):
     env = {}
     for key, variable, default in (('restoreGamma', 'FINEWINE_RESTORE_GAMMA', True),
@@ -318,6 +329,10 @@ def display_policy(options):
             continue
         if value != default:
             env[variable] = '1' if value else '0'
+    extra = guest_options(options)
+    for field, variable in HOST_SWITCHES.items():
+        if extra.get(field) is False:
+            env[variable] = '0'
     if controllers := controller_options(options):
         env['FINEWINE_FEX_DUALSENSE'] = '1'
         env.update(controllers)
@@ -443,6 +458,9 @@ def apply_guest_settings(options, variables):
         fail('invalid FineWineCore control appearance')
     if options.get('drawMacControls') is True:
         variables['FINEWINE_FEX_GRAY_TEXT'] = '1'
+    # Only Wine's two combo-box clients consume the drop-down override.
+    if guest_options(options).get('macDropdowns') is False:
+        variables['FINEWINE_MAC_DROPDOWNS'] = '0'
     # The guest's kernelbase already owns the defaults. No user-supplied switches.
     if type(options.get('disableChromiumDefaults', False)) is not bool:
         fail('invalid FineWineCore Chromium defaults setting')
@@ -548,7 +566,7 @@ def session(state, request, scratch, lock):
         downloads = shared_downloads(options, home)
         if options['graphics']:
             graphics_plan = options.get('dxmt', {})
-            if 'wineD3D' in graphics_plan or 'mesaShaderMiB' in graphics_plan:
+            if {'wineD3D', 'wineD3D9', 'mesaShaderMiB'}.intersection(graphics_plan):
                 variables.update(runpy.run_path(str(ROOT / 'graphics.py'))['guest_graphics_environment'](options))
             if controller_options(options):
                 variables['FINEWINE_FEX_DUALSENSE'] = '1'

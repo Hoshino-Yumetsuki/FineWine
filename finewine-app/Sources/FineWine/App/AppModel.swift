@@ -110,6 +110,7 @@ final class AppModel: ObservableObject {
     /// The program last started in each prefix, and when: what "is being played" there.
     private var playing: [UUID: (name: String, since: Date)] = [:]
     private var discordTimer: Timer?
+    private var discordRefresh: Task<Void, Never>?
     private lazy var discord = DiscordConnection { state in
         Task { @MainActor in AppModel.shared.discordState = state }
     }
@@ -870,6 +871,14 @@ final class AppModel: ObservableObject {
     /// A program was started from FineWine: it is what is being played in its prefix until
     /// nothing runs there any more.
     private func notePlaying(_ program: Program, in prefix: Prefix) {
+        if FEXDiscordIdentity.requestsWineHelperOptOut(for: program, in: prefix.metadata) {
+            // A previous launch in this same prefix may still be within its
+            // startup grace period. Revoke it before looking up running titles.
+            playing[prefix.id] = nil
+            refreshDiscord()
+            return
+        }
+        guard !program.isCommand else { return }
         playing[prefix.id] = (program.name, Date())
         refreshDiscord()
         guard discordTimer == nil else { return }
@@ -882,6 +891,10 @@ final class AppModel: ObservableObject {
 
     /// Works out what is being played now and tells Discord, or clears the activity.
     func refreshDiscord() {
+        // A stale lookup must not publish a newly hidden session, or clear
+        // activity chosen by a newer launch or a change to global preferences.
+        discordRefresh?.cancel()
+        discordRefresh = nil
         guard showsDiscordPresence, !discordApplicationID.isEmpty, !playing.isEmpty else {
             discord.show(game: nil, since: nil, others: 0, applicationID: "")
             activeDiscordApplicationName = nil
@@ -895,7 +908,7 @@ final class AppModel: ObservableObject {
         let service = UncheckedBox(service)
         let automatic = automaticDiscordApplicationID
         let fallbackID = discordApplicationID
-        Task { @MainActor in
+        discordRefresh = Task { @MainActor in
             // Which sessions still have something running, and what: a launcher may have
             // started the game and gone.
             let current = await Task.detached(priority: .utility) {
@@ -916,6 +929,7 @@ final class AppModel: ObservableObject {
                     return (id, game, session.since, executables, prefix.metadata.steamAppID)
                 }
             }.value
+            guard !Task.isCancelled, showsDiscordPresence, !discordApplicationID.isEmpty else { return }
             for id in sessions.keys where !current.contains(where: { $0.id == id }) {
                 // only forget a session nobody restarted meanwhile
                 if playing[id]?.since == sessions[id]?.since { playing[id] = nil }
@@ -1381,7 +1395,7 @@ final class AppModel: ObservableObject {
             box.pid = pid
             track(pid, in: prefix.id)
             if !driverTrace, !prefix.isFEXMetadataPrefix, allowsWineAhead(prefix) { warmPrefixes.insert(prefix.id) }
-            if !program.isCommand { notePlaying(program, in: prefix) }
+            notePlaying(program, in: prefix)
         } catch {
             StatusSplash.shared.hide(status)
             show(error, title: tr("dialog.err_prog_start", program.name))

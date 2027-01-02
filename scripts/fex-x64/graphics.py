@@ -13,18 +13,27 @@ def guest_graphics_environment(options):
     dxmt = options.get('dxmt', {})
     if not isinstance(dxmt, dict):
         raise ValueError('invalid guest graphics plan')
-    if 'wineD3D' not in dxmt and 'mesaShaderMiB' not in dxmt:
+    if not {'wineD3D', 'wineD3D9', 'mesaShaderMiB'}.intersection(dxmt):
         return {}
     mib = dxmt.get('mesaShaderMiB')
-    if (dxmt.get('wineD3D') is not True or type(mib) is not int
+    split = 'wineD3D9' in dxmt
+    if (split and 'wineD3D' in dxmt or dxmt.get('wineD3D9' if split else 'wineD3D') is not True
+            or type(mib) is not int
             or not 0 <= mib <= MAX_GIB * 1024 or mib % 1024):
         raise ValueError('invalid WineD3D/Mesa options')
     # Debian Mesa interprets 0 and "unlimited" as the one-GiB default.
     # Saturate unlimited at the largest addressable cache instead.
-    gib = mib // 1024 or MAX_GIB
-    return {'FINEWINE_FEX_SOFTWARE_GL': '1', '__EGL_VENDOR_LIBRARY_FILENAMES': '/opt/finewine/50_mesa.json',
+    guest = options.get('guestOptions', {})
+    if not isinstance(guest, dict):
+        raise ValueError('invalid guest options')
+    mib = guest.get('mesaCacheMiB', mib)
+    if type(mib) is not int or not 0 <= mib <= MAX_GIB * 1024:
+        raise ValueError('invalid guest cache limit')
+    limit = f'{mib}M' if mib % 1024 else f'{mib // 1024 or MAX_GIB}G'
+    routing = {'FINEWINE_FEX_D3D9_ONLY': '1'} if split else {}
+    return {**routing, 'FINEWINE_FEX_SOFTWARE_GL': '1', '__EGL_VENDOR_LIBRARY_FILENAMES': '/opt/finewine/50_mesa.json',
             'EGL_PLATFORM': 'surfaceless', 'LIBGL_ALWAYS_SOFTWARE': '1', 'GALLIUM_DRIVER': 'llvmpipe',
-            'MESA_SHADER_CACHE_DIR': '/home/user/.cache/mesa', 'MESA_SHADER_CACHE_MAX_SIZE': f'{gib}G'}
+            'MESA_SHADER_CACHE_DIR': '/home/user/.cache/mesa', 'MESA_SHADER_CACHE_MAX_SIZE': limit}
 
 
 def renderer_environment(options, state, safe_directory):

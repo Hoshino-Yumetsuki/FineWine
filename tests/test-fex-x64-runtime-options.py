@@ -47,6 +47,35 @@ class SessionPolicy(unittest.TestCase):
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                     policy({key: value})
 
+    def test_host_optouts_do_not_enter_wine_or_the_renderer(self):
+        case = fixture(self, 'compatibility-options', 'CompatibilityOptions')
+        for field, key in [('followOutput', 'FINEWINE_AUDIO_FOLLOW_OUTPUT'),
+                           ('forceActivation', 'FINEWINE_FORCE_ACTIVATION')]:
+            with self.subTest(field=field), patch.dict(os.environ, {key: '0'}):
+                base = case.launch(True)
+                self.assertEqual(case.launch(True, guestOptions={field: True}), base)
+                display, *rest = case.launch(True, guestOptions={field: False})
+                self.assertNotIn(key, base[0])
+                self.assertEqual(display, dict(base[0], **{key: '0'}))
+                self.assertEqual(tuple(rest), base[1:])
+                with self.assertRaises(ValueError):
+                    case.launch(True, guestOptions={field: 0})
+
+    def test_dropdown_optout_reaches_wine_but_not_the_display_or_renderer(self):
+        case = fixture(self, 'compatibility-options', 'CompatibilityOptions')
+        key = 'FINEWINE_MAC_DROPDOWNS'
+        with patch.dict(os.environ, {key: '0'}):
+            base = case.launch(True)
+            self.assertEqual(case.launch(True, guestOptions={'macDropdowns': True}), base)
+            display, renderer, engine, guest = case.launch(True, guestOptions={'macDropdowns': False})
+            self.assertEqual((display, renderer, engine), base[:3])
+            self.assertCountEqual(guest, base[3] + [key + '=0'])
+            self.assertTrue(all(key not in layer for layer in base[:3]))
+            self.assertFalse(any(row.startswith(key + '=') for row in base[3]))
+        for bad in [None, [], True, {'macDropdowns': 0}, {'macDropdowns': '0'}, {key: False}]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                case.launch(True, guestOptions=bad)
+
     def test_controller_replacements_cannot_cross_sides_or_override_bridge(self):
         left, right = DS + 'TRIGGER_L2', DS + 'TRIGGER_R2'
         for request in ({right: 'slope', left + '_REPLACE': 'on'}, {left: 'weapon', left + '_REPLACE': '1'},
@@ -245,6 +274,31 @@ class NegotiatedOptions(unittest.TestCase):
         self.assertEqual(self.capture(True), [b''])
         self.assertCountEqual(self.capture(True, env={'sl_log_path': 'other', 'Custom': 'yes'}),
                               [b'sl_log_path=other', b'Custom=yes', b''])
+
+    def test_guest_options_verify_both_combo_clients_and_the_mesa_relay(self):
+        root = self.case.root
+        runner = self.run_program.__globals__
+        feature = 'fex.guest-options.v1'
+        user, themed, graphics, display = [root / f for f in runner['SETTINGS_CONSUMERS'][feature]]
+        for file in (user, themed):
+            file.write_bytes(('FINEWINE_MAC_DROPDOWNS\0').encode('utf-16le'))
+        plan = root / 'bin/FineWineRunnerPlan'
+        plan.write_bytes(b'guestOptions macDropdowns mesaCacheMiB followOutput forceActivation')
+        display.write_bytes(b'FINEWINE_AUDIO_FOLLOW_OUTPUT\0FINEWINE_FORCE_ACTIVATION\0')
+        shutil.copy(display, root / 'FineWine FEX Display.app/Contents/MacOS/wsd')
+        shutil.copy(SCRIPTS / 'graphics.py', graphics)
+        manifest = runpy.run_path(str(SCRIPTS / 'build.py'))['graphics_manifest']
+        manifest(root, False, signed_display=self.display, settings=True)
+        self.assertIn(feature, self.features())
+        for file in (user, themed, graphics, plan, display):
+            before = file.read_bytes()
+            file.write_bytes(b'legacy')
+            self.assertNotIn(feature, self.features())
+            manifest(root, False, signed_display=self.display, settings=True)
+            self.assertNotIn(feature, self.features())
+            file.write_bytes(before)
+            manifest(root, False, signed_display=self.display, settings=True)
+            self.assertIn(feature, self.features())
 
     def test_preparation_requires_the_matching_bootstrap_not_only_wineboot(self):
         root = self.case.root
