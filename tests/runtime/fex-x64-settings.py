@@ -46,6 +46,7 @@ def exercise(smoke, home):
     data['settings'] = settings
     meta.write_text(json.dumps(data))
     policy = home / 'tmp' / f'finewine-fex-launch-{uuid.uuid4()}.json'
+    previous = None
     for tag, custom, shared in [('private', True, False), ('shared', True, True), ('rollback', False, False),
                                 ('repeat', False, False)]:
         if not custom:
