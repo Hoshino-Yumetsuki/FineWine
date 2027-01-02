@@ -169,6 +169,9 @@
 "editor.program_card" = "프로그램 정보";
 "editor.name_label" = "이름";
 "editor.executable_label" = "실행 파일";
+"editor.unreal_game" = "언리얼 엔진 게임";
+"editor.unreal_hint" = "런처 설치 폴더 안의 게임을 선택하세요. 기존 패키지 Engine.ini의 셰이더 설정만 관리하며 실행 방식은 그대로 유지합니다.";
+"editor.unreal_invalid" = "런처 폴더 내 프로젝트의 Binaries 폴더(Win64 또는 WinGDK)에서 프로젝트 이름과 일치하는 게임 EXE를 선택하세요.";
 "editor.args_label" = "실행 인수";
 "editor.args_prompt" = "선택 사항";
 "editor.start_in_label" = "작업 폴더";

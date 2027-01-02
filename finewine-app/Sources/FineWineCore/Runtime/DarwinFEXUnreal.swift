@@ -16,6 +16,7 @@ public struct DarwinFEXUnreal: Codable, Equatable, Sendable {
     private struct Request: Decodable {
         let unreal: DarwinFEXUnreal
         let windowsPath: String
+        let unrealGamePath: String?
         let steamAppID: String?
         let isCommand: Bool?
     }
@@ -67,8 +68,15 @@ public struct DarwinFEXUnreal: Codable, Equatable, Sendable {
         guard let owner = try state.regular("runner.owner"), owner.st_size > 0,
               flock(probe, LOCK_SH | LOCK_NB) != 0, errno == EWOULDBLOCK,
               flock(state.fd, LOCK_EX | LOCK_NB) == 0 else { throw unsafe }
-        guard let drive = try state.directory(["home", "prefix", "drive_c"]),
-              let match = try target(image, drive: drive, steamAppID: request.steamAppID,
+        guard let drive = try state.directory(["home", "prefix", "drive_c"]) else { return 0 }
+        if let game = request.unrealGamePath {
+            guard let selection = UnrealEngineProject.Selection(launcher: request.windowsPath, game: game) else { return 0 }
+            // Missing or ambiguous installations are ordinary launcher runs. Never
+            // project a launcher's Steam identity or overrides onto the game.
+            return try selection.apply(to: drive, users: ["user"], policy: request.unreal.ini,
+                                       performanceCores: performanceCores, requireAMD64: true)
+        }
+        guard let match = try target(image, drive: drive, steamAppID: request.steamAppID,
                                      requireInstalled: false, detectedGame: detectedGame),
               match.inspection.root != .ambiguous,
               let edits = request.unreal.ini.edits(steamAppID: match.id, performanceCores: performanceCores,

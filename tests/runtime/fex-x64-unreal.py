@@ -98,7 +98,7 @@ def exercise(smoke, home):
             raise RuntimeError('test project already exists')
 
     def launch(tag, exe, project, windows, no_editor, *, tune=False, skip=False, videos=False,
-               fixes=True, disable_known=False, command=False):
+               fixes=True, disable_known=False, command=False, linked=None):
         # Neither an ambient value nor a raw prefix variable may opt in or out.
         smoke.env[VIDEO] = '0' if videos else '1'
         data['settings'] = dict(tuneShaderCompilation=tune, skipUnrealShaderSetup=skip, unrealEngineVideos=videos,
@@ -107,12 +107,15 @@ def exercise(smoke, home):
         regular(meta)
         meta.write_text(json.dumps(data), encoding='utf-8')
         options = ['--path', str(exe), '--cwd', str(exe.parent)]
-        if command:
+        if command or linked:
             policy = home / 'tmp' / f'finewine-fex-launch-{uuid.uuid4()}.json'
             with policy.open('x', encoding='utf-8') as stream:
-                json.dump(dict(isCommand=True, arguments=[project], environment=[]), stream)
+                record = dict(isCommand=command, arguments=[project], environment=[])
+                if linked:
+                    record['unrealGamePath'] = str(linked)
+                json.dump(record, stream)
             options += ['--launch-policy', policy]
-        smoke.start(tag, 'launch', 'A', *options, args=() if command else (project,))
+        smoke.start(tag, 'launch', 'A', *options, args=() if command or linked else (project,))
         lines = [line for line in smoke.finish(tag).splitlines() if line.startswith(b'unreal: ')]
         expected = [f'unreal: videos={int(videos)}', f'unreal: Windows {windows}',
                     f'unreal: WindowsNoEditor {no_editor}', 'unreal: PASS']
@@ -155,6 +158,17 @@ def exercise(smoke, home):
     after = regular(target)
     smoke.require('no-child-guess', (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns),
                   'unrelated launcher replaced a local Engine.ini')
+    if 'fex.unreal-launcher.v1' in hello['features']:
+        # Keep launching Ordinary.exe. It reads a different packaged game's
+        # existing INI only when the private request matches the saved link.
+        data['programs'] = [dict(id=str(uuid.uuid4()), name='Store', windowsPath=str(PLAIN),
+                                 arguments=['Portable'], unrealGamePath=str(PORTABLE_SHIPPING))]
+        launch('link-stale', PLAIN, 'Portable', 'absent', '- - - 51', tune=True, linked=SHIPPING)
+        launch('link-command', PLAIN, 'Portable', 'absent', '- - - 51', tune=True, command=True, linked=PORTABLE_SHIPPING)
+        launch('link-store', PLAIN, 'Portable', 'absent', f'{cores} - - 51', tune=True, linked=PORTABLE_SHIPPING)
+        launch('link-reset', PLAIN, 'Portable', 'absent', '- - - 51', linked=PORTABLE_SHIPPING)
+        smoke.require('link-reset', target.read_bytes() == original, 'linked package did not restore the player values')
+        data.pop('programs')
     launch('local-default', PORTABLE_SHIPPING, 'Portable', 'absent', f'{cores} - - 51', tune=True)
     launch('local-skip', PORTABLE, 'Portable', 'absent', '- 0 - 51', skip=True, fixes=False)
     launch('local-undo', PORTABLE_SHIPPING, 'Portable', 'absent', '- - - 51')

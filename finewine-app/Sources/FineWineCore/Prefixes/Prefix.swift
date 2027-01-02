@@ -6,7 +6,12 @@ public struct Program: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID
     public var name: String
     /// The executable as Windows sees it, e.g. `C:\Program Files\Game\Game.exe`.
-    public var windowsPath: String
+    public var windowsPath: String = "" {
+        didSet { if oldValue != windowsPath { unrealGamePath = nil } }
+    }
+    /// An explicitly selected packaged game, not another program to run.
+    /// Never infer a project from the other EXEs in a launcher's folder.
+    public var unrealGamePath: String?
     /// Extra command-line arguments, one per element.
     public var arguments: [String]
     /// Windows working directory; empty uses the executable's folder.
@@ -60,6 +65,7 @@ public struct Program: Codable, Equatable, Identifiable, Sendable {
         openGLThroughDirect3D9 = try c.decodeIfPresent(Bool.self, forKey: .openGLThroughDirect3D9) ?? false
         runnerKey = try? c.decodeIfPresent(String.self, forKey: .runnerKey)
         isCommand = try c.decodeIfPresent(Bool.self, forKey: .isCommand) ?? false
+        unrealGamePath = try? c.decodeIfPresent(String.self, forKey: .unrealGamePath)
     }
 
     /// Arguments split from a command line that had a null in it: those before the null.

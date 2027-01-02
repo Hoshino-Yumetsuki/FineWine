@@ -346,9 +346,11 @@ class NegotiatedOptions(unittest.TestCase):
         self.assertTrue({document, identity} <= set(self.features()))
         options = 'fex.steam-options.v1'
         self.assertNotIn(options, self.features())  # legacy plan: ID alone is not an option parser
-        plan.write_bytes(plan.read_bytes() + b' steamLaunchOptions steamOptionIndices')
+        linked = 'fex.unreal-launcher.v1'
+        self.assertNotIn(linked, self.features())
+        plan.write_bytes(plan.read_bytes() + b' steamLaunchOptions steamOptionIndices --apply-unreal unrealGamePath')
         seal(root, False, signed_display=self.display, settings=True)
-        self.assertTrue({document, identity, options} <= set(self.features()))
+        self.assertTrue({document, identity, options, linked} <= set(self.features()))
         record = json.loads((root / 'backend.json').read_text())['presentation']
         for requested in ([options], [identity]):
             self.assertTrue({identity, options} <= set(runner['presentation_features'](record, settings_only=requested)))

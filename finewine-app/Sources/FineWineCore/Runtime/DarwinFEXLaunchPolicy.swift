@@ -365,6 +365,7 @@ extension DarwinFEXLaunchPolicy {
         let arguments: [String]
         private let environment: [Variable]
         private let steamLaunchOptions: String?
+        private let unrealGamePath: String?
 
         init?(runtime: WineRuntime, isCommand: Bool, arguments: [String], environment: [EnvironmentVariable],
               installed: (program: Program, prefix: Prefix)? = nil) throws {
@@ -395,8 +396,11 @@ extension DarwinFEXLaunchPolicy {
             self.environment = values.sorted { $0.key < $1.key }.map { Variable(name: $0.key, value: $0.value) }
             if !isCommand, let installed, installed.program.arguments == arguments {
                 steamLaunchOptions = DarwinFEXSteam.optionRequest(for: installed.program, in: installed.prefix, hello: hello)
+                unrealGamePath = hello.has("fex.unreal-launcher.v1") && features.contains(.unrealSettings)
+                    ? UnrealEngineProject.selection(for: installed.program, in: installed.prefix)?.game : nil
             } else {
                 steamLaunchOptions = nil
+                unrealGamePath = nil
             }
         }
 

@@ -304,6 +304,70 @@ final class DarwinFEXUnrealTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath: user.appendingPathComponent("AppData").path))
     }
 
+    func testExplicitLinkChecksBothImagesAndOnlyTheExistingPortableConfigOnEitherRuntime() throws {
+        let launcher = #"C:\Games\Store.exe"#, store = drive.appendingPathComponent("Games/Store.exe")
+        try install()
+        let file = portable(), original = Data("[SystemSettings]\r\nr.Player=51\r\n".utf8)
+        try write(store, PEBuilder.executable())
+        try write(exe, PEBuilder.executable())
+        var input = try XCTUnwrap(JSONSerialization.jsonObject(with: request(PrefixSettings(), path: launcher)) as? [String: Any])
+        input["unrealGamePath"] = program
+        func linked() throws -> Int {
+            try DarwinFEXUnreal.apply(input: JSONSerialization.data(withJSONObject: input), stateFD: descriptor, performanceCores: 4)
+        }
+        XCTAssertEqual(try linked(), 0)
+        XCTAssertFalse(fm.fileExists(atPath: file.path))
+        XCTAssertFalse(fm.fileExists(atPath: ini().path))
+        try write(file, original)
+        XCTAssertEqual(try linked(), 1)
+        XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), String(decoding: original, as: UTF8.self) +
+                       "r.pso.PrecompileThreadPoolSize=4\r\n")
+        XCTAssertEqual(try linked(), 0)
+        var metadata = PrefixMetadata(name: "Local", runtimeID: "wine")
+        metadata.settings.tuneShaderCompilation = false
+        var entry = Program(name: "Store", windowsPath: launcher)
+        entry.unrealGamePath = program
+        metadata.programs = [entry]
+        let prefix = Prefix(metadata: metadata, directory: drive.deletingLastPathComponent())
+        let selection = try XCTUnwrap(UnrealEngineProject.selection(for: entry, in: prefix))
+        XCTAssertEqual(try selection.apply(in: prefix), 1)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        try write(exe, PEBuilder.executable(machine: 0xaa64))
+        XCTAssertEqual(try linked(), 0)
+        try write(exe, PEBuilder.executable())
+        try write(store, PEBuilder.executable(dll: true))
+        XCTAssertEqual(try linked(), 0)
+        try write(store, PEBuilder.executable())
+        try write(ini(), original)
+        XCTAssertEqual(try linked(), 0)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        try fm.removeItem(at: exe)
+        try fm.createSymbolicLink(at: exe, withDestinationURL: store)
+        XCTAssertThrowsError(try linked())
+        XCTAssertEqual(try Data(contentsOf: file), original)
+    }
+
+    func testLinkDoesNotFollowAReassignedProgramOrAuthorizeArbitraryPaths() throws {
+        let launcher = #"C:\Games\Store.exe"#
+        XCTAssertTrue(UnrealEngineProject.acceptsGame(program, for: launcher))
+        for path in [#"C:\Elsewhere\Demo\Binaries\Win64\Demo-Win64-Shipping.exe"#,
+                     #"C:\Games\..\Demo\Binaries\Win64\Demo-Win64-Shipping.exe"#,
+                     #"C:\Games\Demo\Binaries\Win64\Other-Win64-Shipping.exe"#,
+                     #"C:\Games\Demo\Binaries\Win64\Demo-Win64-Shipping.exe:foo.exe"#,
+                     #"Z:\Games\Demo\Binaries\Win64\Demo-Win64-Shipping.exe"#, launcher] {
+            XCTAssertFalse(UnrealEngineProject.acceptsGame(path, for: launcher), path)
+        }
+        var entry = Program(name: "Store", windowsPath: launcher)
+        entry.unrealGamePath = program
+        XCTAssertEqual(try JSONDecoder().decode(Program.self, from: JSONEncoder().encode(entry)), entry)
+        var metadata = PrefixMetadata(name: "Demo")
+        metadata.programs = [entry, entry]
+        let prefix = Prefix(metadata: metadata, directory: temp)
+        XCTAssertNil(UnrealEngineProject.selection(for: entry, in: prefix))
+        entry.windowsPath = #"C:\Games\AnotherStore.exe"#
+        XCTAssertNil(entry.unrealGamePath)
+    }
+
     func testOnlyAnIdentifiedProjectBesideADifferentlyNamedLauncherCanUseLocalSettings() throws {
         try install()
         let launcher = #"C:\Games\Store.exe"#

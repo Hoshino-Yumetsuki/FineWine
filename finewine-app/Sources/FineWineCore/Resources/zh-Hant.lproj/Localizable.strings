@@ -169,6 +169,9 @@
 "editor.program_card" = "程式資訊";
 "editor.name_label" = "名稱";
 "editor.executable_label" = "可執行檔";
+"editor.unreal_game" = "關聯虛幻引擎遊戲";
+"editor.unreal_hint" = "選擇啟動器安裝目錄中的遊戲。僅管理遊戲目錄中現有 Engine.ini 的著色器設定，仍透過原啟動器啟動。";
+"editor.unreal_invalid" = "請選擇此啟動器目錄下與專案同名的遊戲程式，位置在專案的 Binaries 中，平台為 Win64 或 WinGDK。";
 "editor.args_label" = "引數";
 "editor.args_prompt" = "選用";
 "editor.start_in_label" = "起始目錄";

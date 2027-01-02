@@ -138,6 +138,18 @@ enum LinkBuilder {
 
 /// Builds a minimal PE file whose only section is a resource table with one icon group.
 enum PEBuilder {
+    static func executable(machine: Int = 0x8664, dll: Bool = false) -> Data {
+        var data = Data(count: 1024)
+        func put(_ offset: Int, _ value: Int) {
+            data.replaceSubrange(offset..<(offset + 2), with: Bytes.le16(value))
+        }
+        put(0, 0x5a4d); put(60, 64); put(64, 0x4550)
+        put(68, machine); put(70, 1); put(84, 240); put(86, dll ? 0x2002 : 2)
+        put(88, machine == 0x14c ? 0x10b : 0x20b); put(148, 512)
+        put(340, 4096); put(344, 512); put(348, 512)
+        return data
+    }
+
     /// `images` are (width, height, bytes) of each icon image in the group.
     static func make(images: [(width: Int, height: Int, data: [UInt8])], pe32Plus: Bool = true,
                      includeResources: Bool = true) -> Data {

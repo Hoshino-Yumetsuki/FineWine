@@ -168,6 +168,9 @@
 "editor.program_card" = "البرنامج";
 "editor.name_label" = "الاسم";
 "editor.executable_label" = "الملف التنفيذي";
+"editor.unreal_game" = "لعبة Unreal Engine";
+"editor.unreal_hint" = "اختر لعبة داخل مجلد تثبيت المشغّل. تقتصر الإدارة على إعدادات المظللات في ملف Engine.ini الموجود في حزمة اللعبة. يظل التشغيل عبر المشغّل نفسه.";
+"editor.unreal_invalid" = "اختر ملف اللعبة المطابق لاسم المشروع من مجلد Binaries داخل مجلد المشغّل، ضمن Win64 أو WinGDK.";
 "editor.args_label" = "الوسائط";
 "editor.args_prompt" = "اختياري";
 "editor.start_in_label" = "البدء في";

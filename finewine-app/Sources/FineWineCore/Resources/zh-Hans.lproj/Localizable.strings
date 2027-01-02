@@ -169,6 +169,9 @@
 "editor.program_card" = "程序信息";
 "editor.name_label" = "名称";
 "editor.executable_label" = "可执行文件";
+"editor.unreal_game" = "关联虚幻引擎游戏";
+"editor.unreal_hint" = "选择启动器安装目录中的游戏。仅管理游戏目录中已有 Engine.ini 的着色器设置，仍通过原启动器启动。";
+"editor.unreal_invalid" = "请选择此启动器目录下与项目同名的游戏程序，位置在项目的 Binaries 中，平台为 Win64 或 WinGDK。";
 "editor.args_label" = "启动参数";
 "editor.args_prompt" = "可选";
 "editor.start_in_label" = "工作目录";

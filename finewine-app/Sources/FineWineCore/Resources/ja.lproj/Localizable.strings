@@ -169,6 +169,9 @@
 "editor.program_card" = "プログラム";
 "editor.name_label" = "名前";
 "editor.executable_label" = "実行ファイル";
+"editor.unreal_game" = "Unreal Engine ゲーム";
+"editor.unreal_hint" = "ランチャーのインストール先にあるゲームを選択します。パッケージ内の既存の Engine.ini のシェーダー設定のみを管理し、起動方法は変更しません。";
+"editor.unreal_invalid" = "ランチャーのフォルダ内にあるプロジェクトの Binaries（Win64 または WinGDK）から、プロジェクト名と一致するゲームの EXE を選択してください。";
 "editor.args_label" = "引数";
 "editor.args_prompt" = "任意";
 "editor.start_in_label" = "作業フォルダ";

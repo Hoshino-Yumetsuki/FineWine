@@ -37,6 +37,13 @@ struct ProgramEditTarget: Identifiable {
         return candidate
     }
 
+    func canLinkGame(hello: RunnerHello?) -> Bool {
+        guard !keyed, !original.isCommand else { return false }
+        if !prefix.isFEXMetadataPrefix { return !prefix.metadata.looksLikeRunnerPrefix }
+        return hello?.isDarwinFEX == true && hello?.has("fex.launch-policy.v1") == true &&
+            hello?.has("fex.unreal-settings.v1") == true && hello?.has("fex.unreal-launcher.v1") == true
+    }
+
     /// Follow changes of the default folder, but keep an explicit working directory.
     static func replaceExecutable(_ path: String, in program: inout Program) {
         if program.isCommand && (path.hasPrefix("/") || DarwinFEXDocument.validPath(path)) {
@@ -53,6 +60,11 @@ struct ProgramEditTarget: Identifiable {
         let unavailable = FineWineError(tr("error.destination_unavailable"))
         guard input.id == id, input.runnerKey == original.runnerKey, input.isCommand == original.isCommand,
               input.shortcutPath == original.shortcutPath, OpenedFilePresenter.sameTarget(prefix, current) else { throw unavailable }
+        if let game = input.unrealGamePath, game != original.unrealGamePath || input.windowsPath != original.windowsPath {
+            guard canLinkGame(hello: hello), UnrealEngineProject.acceptsGame(game, for: input.windowsPath) else {
+                throw FineWineError(tr("editor.unreal_invalid"))
+            }
+        }
         var program = input
         guard prefix.isFEXMetadataPrefix else {
             program.name = input.name.trimmingCharacters(in: .whitespaces)

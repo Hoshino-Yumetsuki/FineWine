@@ -301,6 +301,17 @@ cache also withdraws an outstanding local offer.
 `FINEWINE_GAME_PRESENCE=0` suppresses FineWine's activity for the launch;
 it neither launches a stand-in nor changes third-party detection settings.
 
+**Unreal Engine launchers.** Direct games and same-name bootstraps are still
+recognized automatically. For a separate launcher, use **Edit Program →
+Unreal Engine game** to choose the packaged game EXE under the launcher's
+installation. This is a settings link; the launcher and arguments do not
+change. Only a matching saved launch, not a command or a neighboring EXE,
+can use it. A linked game needs an existing, unambiguous package Engine.ini.
+Only the common shader switches are managed, not storefront-specific game
+fixes. Changing the launcher clears the link. Revert any managed settings by
+launching with those options disabled before removing the link. This does not
+force a game to include a shader library or perform an up-front compile.
+
 **Start Wine ahead** prepares Wine and its registry on an idle, non-Steam
 prefix. A completed upgrade or downgrade runs one INF installation. Repair
 of an interrupted setup forces an update and drains queued file replacements

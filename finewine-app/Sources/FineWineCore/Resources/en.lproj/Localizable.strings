@@ -182,6 +182,9 @@
 "editor.program_card" = "Program";
 "editor.name_label" = "Name";
 "editor.executable_label" = "Executable";
+"editor.unreal_game" = "Unreal Engine game";
+"editor.unreal_hint" = "Select the game in the launcher’s installation folder. Only shader settings in an existing package Engine.ini are managed. The launcher still starts as usual.";
+"editor.unreal_invalid" = "Choose the matching game EXE under Project\\Binaries\\Win64 or WinGDK in this launcher’s folder.";
 "editor.args_label" = "Arguments";
 "editor.args_prompt" = "Optional";
 "editor.start_in_label" = "Start in";

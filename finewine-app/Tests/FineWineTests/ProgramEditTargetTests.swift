@@ -59,6 +59,26 @@ final class ProgramEditTargetTests: XCTestCase {
         XCTAssertThrowsError(try edit.validated(input, arguments: "", in: current, hello: hello))
     }
 
+    func testExplicitGameLinkUsesTheSameEditorAndPreservesTheLaunchCommand() throws {
+        let supported = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                    features: ["fex.darwin.v1", "fex.launch-policy.v1", "fex.unreal-settings.v1", "fex.unreal-launcher.v1"])
+        XCTAssertFalse(target().canLinkGame(hello: hello))
+        XCTAssertFalse(target(command: true).canLinkGame(hello: supported))
+        XCTAssertFalse(target(key: "probe").canLinkGame(hello: supported))
+        for wine in [false, true] {
+            let edit = target(wine: wine), receipt = wine ? nil : supported
+            XCTAssertTrue(edit.canLinkGame(hello: receipt))
+            var entry = edit.original
+            entry.unrealGamePath = #"C:\工具\Installed\Project\Binaries\Win64\Project-Win64-Shipping.exe"#
+            let saved = try edit.validated(entry, arguments: #"one "two words""#, in: edit.prefix, hello: receipt)
+            XCTAssertEqual(saved.unrealGamePath, entry.unrealGamePath)
+            XCTAssertEqual(saved.windowsPath, edit.original.windowsPath)
+            XCTAssertEqual(saved.arguments, edit.original.arguments)
+            entry.unrealGamePath = #"C:\工具\Other.exe"#
+            XCTAssertThrowsError(try edit.validated(entry, arguments: "", in: edit.prefix, hello: receipt))
+        }
+    }
+
     func testInvalidArgumentsEnvironmentAndMissingReceiptAreRefused() {
         let edit = target()
         var input = edit.original

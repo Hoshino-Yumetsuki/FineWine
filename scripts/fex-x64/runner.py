@@ -602,8 +602,10 @@ def launch_context(command, args, metadata):
         with regular_file(plain_path(policy)) as stream:
             record = read_record(stream, 256 * 1024)
         argv = record['arguments']
-        if (record.keys() - {'steamLaunchOptions'} != {'isCommand', 'arguments', 'environment'}
+        if (record.keys() - {'steamLaunchOptions', 'unrealGamePath'} != {'isCommand', 'arguments', 'environment'}
                 or ('steamLaunchOptions' in record and not isinstance(record['steamLaunchOptions'], str))
+                or ('unrealGamePath' in record and (not isinstance(record['unrealGamePath'], str)
+                    or not 1 <= len(record['unrealGamePath'].encode()) <= 4096))
                 or not isinstance(record['isCommand'], bool)
                 or not isinstance(record['environment'], list) or not isinstance(argv, list)
                 or any(not isinstance(v, str) or re.search(r'[\x00-\x1f\x7f-\x9f]', v) for v in argv)
@@ -617,11 +619,16 @@ def launch_context(command, args, metadata):
         raise Failure('refused', 'invalid private program request') from exc
     # The default context, run-file staging and a lookup marker do not
     # identify an installed program. Require the private app invocation.
-    if (command == 'launch' and not context['isCommand'] and 'steamAppID' in context
+    if (command == 'launch' and not context['isCommand']
             and (saved := saved_program(metadata, args.path)) is not None):
-        context['steamProgramAppID'] = app_id
-        if record.get('steamLaunchOptions') == app_id and argv and saved.get('arguments') == argv:
-            context['steamLaunchOptions'] = app_id
+        if 'steamAppID' in context:
+            context['steamProgramAppID'] = app_id
+            if record.get('steamLaunchOptions') == app_id and argv and saved.get('arguments') == argv:
+                context['steamLaunchOptions'] = app_id
+        game = record.get('unrealGamePath')
+        if (game and saved.get('unrealGamePath') == game and saved.get('windowsPath') == args.path
+                and saved.get('arguments', []) == argv):
+            context['unrealGamePath'] = game
     return context
 
 
@@ -773,10 +780,11 @@ def run(command, args, prefix, state, metadata):
         # the installation and build the plan under one UUID claim, without a
         # second app-side drive walk or an unlocked gap before the guest starts.
         held = features = None
+        game = context.pop('unrealGamePath', None) if context else None
         requested_id = context.pop('steamLaunchOptions', None) if context else None
-        if existing and requested_id:
+        if existing and (requested_id or game):
             features = display_features()
-            if 'fex.steam-options.v1' in features and 'fex.steam-app-id.v1' in features:
+            if requested_id and 'fex.steam-options.v1' in features and 'fex.steam-app-id.v1' in features:
                 held = scope.enter_context(claim(prefix, state))
                 if installed_app(held, guest_path(args.path), requested_id):
                     context['steamLaunchOptions'] = dict(arguments=args.arg, features=features)
@@ -844,6 +852,8 @@ def run(command, args, prefix, state, metadata):
             config['shareDownloads'] = True
         if context is not None and not context['isCommand'] and config['graphics']:
             config['gameCandidate'] = True
+            if game and existing and 'fex.unreal-launcher.v1' in features:
+                context['unrealGamePath'] = game
         if config['graphics'] and command == 'launch' and args.path and not document_command(command, args):
             label = saved_display_name(metadata, args.path)
             if label:
@@ -921,6 +931,8 @@ def apply_unreal(lock, path, context, policy):
     if path.casefold().startswith('c:\\windows\\'):
         return
     request = dict(windowsPath=path, unreal=policy, steamAppID=context.get('steamAppID'))
+    if 'unrealGamePath' in context:
+        request['unrealGamePath'] = context['unrealGamePath']
     output = locked_plan(lock, '--apply-unreal', json.dumps(request, ensure_ascii=False).encode(), 'apply Unreal Engine settings')
     if output:
         if not re.fullmatch(rb'[1-9][0-9]{0,11}', output):
@@ -1225,6 +1237,9 @@ def presentation_features(record, *, settings_only=None):
         # version tags. Only the newer contract includes both capabilities.
         if 'fex.steam-options.v1' in features:
             features.append('fex.steam-app-id.v1')
+    if (record.get('unrealLauncher') is True and 'fex.unreal-settings.v1' in features
+            and 'fex.launch-policy.v1' in features):
+        features.append('fex.unreal-launcher.v1')
     if record.get('compatibilityOptions') is not True and 'fex.compatibility-options.v1' in features:
         features.remove('fex.compatibility-options.v1')
     for feature, (_, marker) in SEALED_SETTINGS.items():

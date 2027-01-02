@@ -112,6 +112,10 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
             # staged legacy runner or relay must not grant live controls.
             current_relay = all(config['presentation']['settings'][p] == hashlib.sha256((HERE / p).read_bytes()).hexdigest()
                                 for p in runner['LAUNCH_RELAY'])
+            # Both keys are part of the same hashed plan and supervisor. An
+            # older helper would silently ignore a nominated packaged game.
+            if current_relay and b'--apply-unreal' in plan and b'unrealGamePath' in plan:
+                config['presentation']['unrealLauncher'] = True
             handler = runner['DOCUMENT_HANDLER']
             if current_relay and b'--check-document' in plan and (output / handler).is_file():
                 image = (output / handler).read_bytes()

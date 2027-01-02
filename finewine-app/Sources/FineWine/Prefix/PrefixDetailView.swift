@@ -581,6 +581,51 @@ private struct ProgramEditor: View {
         }
     }
 
+    /// This is a settings association, not a change of launch target or arguments.
+    /// The same editor and installed-file picker serve Wine and Darwin FEX.
+    private func chooseUnrealGame() {
+        guard !browsing, let current = model.currentProgramTarget(target) else { return }
+        let launcher = program.windowsPath
+        browsing = true
+        Task {
+            defer { browsing = false }
+            let path: String?
+            if isFEXPrefix {
+                path = await OpenedFilePresenter.browseCommand(in: current, model: model, installedOnly: true)
+            } else {
+                let folder = WindowsPath.folderToBrowse(from: launcher, inPrefix: current.directory)
+                path = Panels.chooseExecutable(in: folder, message: l10n.tr("editor.unreal_hint"))
+                    .map { WindowsPath.windowsPath(for: $0, inPrefix: current.directory) }
+            }
+            guard let path, launcher == program.windowsPath, model.currentProgramTarget(target) != nil else { return }
+            guard UnrealEngineProject.acceptsGame(path, for: launcher) else {
+                saveError = l10n.tr("editor.unreal_invalid")
+                return
+            }
+            saveError = nil
+            program.unrealGamePath = path
+        }
+    }
+
+    private var unrealRow: some View {
+        HStack {
+            Text(l10n.tr("editor.unreal_game"))
+            if let path = program.unrealGamePath {
+                Text(verbatim: WindowsPath.lastComponent(path)).lineLimit(1).truncationMode(.middle)
+                    .foregroundStyle(.secondary).help(path)
+            }
+            Spacer()
+            if program.unrealGamePath != nil {
+                Button(l10n.tr("app.remove")) { program.unrealGamePath = nil; saveError = nil }.fwButton()
+            }
+            if target.canLinkGame(hello: hello) {
+                Button(l10n.tr("editor.choose_executable")) { chooseUnrealGame() }.fwButton()
+            }
+        }
+        .help(l10n.tr("editor.unreal_hint"))
+        .disabled(browsing || importingIcon)
+    }
+
     private var validationProblem: String? {
         guard let current = model.currentProgramTarget(target) else {
             return l10n.tr(isFEXPrefix && model.isRunning(prefix) ? "runner.fex.busy" : "error.destination_unavailable")
@@ -607,6 +652,10 @@ private struct ProgramEditor: View {
                     }
                 }
                 iconRow
+                if !target.keyed && !program.isCommand && (program.unrealGamePath != nil ||
+                    (target.canLinkGame(hello: hello) && WindowsPath.driveLetter(program.windowsPath) == "c")) {
+                    unrealRow
+                }
                 if !target.keyed && !target.editsCommandLine {
                     LabeledField(l10n.tr("editor.args_label"), text: $arguments, prompt: l10n.tr("editor.args_prompt"))
                 }

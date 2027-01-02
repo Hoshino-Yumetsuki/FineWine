@@ -182,6 +182,9 @@
 "editor.program_card" = "Programa";
 "editor.name_label" = "Nombre";
 "editor.executable_label" = "Ejecutable";
+"editor.unreal_game" = "Juego de Unreal Engine";
+"editor.unreal_hint" = "Selecciona un juego instalado dentro de la carpeta del lanzador. Solo se gestionan los sombreadores del Engine.ini existente. El lanzador se inicia como siempre.";
+"editor.unreal_invalid" = "Elige el EXE del juego en Binaries, dentro de la carpeta del proyecto de este lanzador (Win64 o WinGDK).";
 "editor.args_label" = "Argumentos";
 "editor.args_prompt" = "Opcional";
 "editor.start_in_label" = "Iniciar en";

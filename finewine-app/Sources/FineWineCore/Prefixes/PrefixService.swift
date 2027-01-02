@@ -916,6 +916,10 @@ public struct PrefixService {
     /// settings, and takes out what FineWine set for a setting that is now off. Returns lines
     /// for the game's log.
     func applyUnrealEngineSettings(for program: Program, planner: LaunchPlanner, in prefix: Prefix) -> [String] {
+        if let selection = UnrealEngineProject.selection(for: program, in: prefix) {
+            guard let count = try? selection.apply(in: prefix), count > 0 else { return [] }
+            return ["FineWine: updated Unreal Engine shader settings in \(count) package Engine.ini file(s)"]
+        }
         guard let edits = planner.unrealEngineEdits(for: program) else { return [] }
         UnrealEngineConfig.edit(project: edits.project, inPrefix: prefix.directory,
                                 set: edits.set, removeIfFineWines: edits.remove)
