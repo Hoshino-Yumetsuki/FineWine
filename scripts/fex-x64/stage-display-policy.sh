@@ -32,8 +32,26 @@ body = body.replace('(NSString*)kCGDisplayShowDuplicateLowResolutionModes',
 body = body.replace('[(NSArray*)CGDisplayCopyAllDisplayModes(display, (CFDictionaryRef)options) autorelease]',
                     'CFBridgingRelease(CGDisplayCopyAllDisplayModes(display, (__bridge CFDictionaryRef)options))')
 body = body.replace('(CGDisplayModeRef)modeObject', '(__bridge CGDisplayModeRef)modeObject')
+# Runtime 0146, hunk post-image (the closing brace is a context line).
+# WSD already records activation; do not copy a second ever-active bit,
+# NSWorkspace identity logging or the native driver's notification method.
+activation, = (repo / 'patches/runtime').glob('0146-*.patch')
+if activation.is_symlink() or not activation.is_file():
+    sys.exit('stage-display-policy: expected one regular 0146 patch')
+raw = activation.read_bytes()
+if sha256(raw).hexdigest() != 'e8a13e92edccbccbbd1a69574b4031aaeb793ce12dd60e4cb0a090a75c739125':
+    sys.exit('stage-display-policy: review changed activation policy in 0146')
+post = ''.join(line[1:] for line in raw.decode().splitlines(True) if line.startswith(('+', ' ')))
+check = post[post.index('static BOOL finewine_force_activation_enabled('):post.index('static void finewine_note_activation(')]
+check = check.replace('finewine_check_activation(void)', 'finewine_check_activation(BOOL (^still_requested)(void))')
+check = check.replace('finewine_ever_active', 'g_ever_active')
+check = check.replace('NSRunningApplication* front;', 'if (!still_requested()) return;')
+check = check[:check.index('        front = ')] + check[check.index('        if (!finewine_force_activation_enabled())'):]
+check = check.replace('finewine_activation_forced = TRUE;', 'LOG("startup activation still pending after 1 s; retrying once");')
+check = '// SPDX-License-Identifier: LGPL-2.1-or-later\nstatic NSTimeInterval finewine_activation_asked;\n' + check
 with tempfile.TemporaryDirectory(dir=wsd, prefix='.display-policy.') as tmp:
     out = Path(tmp)
+    (out / 'FineWineActivation.inc').write_text(check)
     (out / 'FineWineDisplayModes.inc').write_text('// SPDX-License-Identifier: LGPL-2.1-or-later\n' + body)
     for path in headers:
         shutil.copyfile(path, out / path.name)

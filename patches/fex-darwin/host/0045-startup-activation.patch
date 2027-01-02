@@ -1,0 +1,74 @@
+wsd: reuse the startup activation retry from runtime 0146
+
+Only retry the original cooperative request after one second, while
+that same visible game root and foreground application are current.
+Use the existing overlay root selection and the system activation state.
+Do not reactivate after a switch away, minimize, close, slot reuse or hide.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -2483,6 +2483,8 @@
+ #import "FineWineShell.h"
+ #import "FineWineLiveControls.h"
+
++static BOOL fw_watch_start_activation(WsdWindow *w, BOOL showing);
++
+ @implementation WsdClient
+ - (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
+   if (self.dead) return;
+@@ -2974,8 +2976,10 @@
+       [w orderInFront:activate];
+       [w sendResize];
+       [w logState:"show"];
+-      __weak WsdWindow *ww = w;
+-      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000000000), dispatch_get_main_queue(), ^{ [ww logState:"show+1s"]; });
++      if (!activate || !fw_watch_start_activation(w, YES)) {
++        __weak WsdWindow *ww = w;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [ww logState:"show+1s"]; });
++      }
+     } else {
+       [w hideSoon];
+     }
+@@ -3468,6 +3472,7 @@
+     else if (!g_ever_active) {
+       [NSApp activate];
+       [w orderInFront:YES];
++      fw_watch_start_activation(w, NO);
+     } else
+       g_focus_wanted = w;
+     break;
+@@ -3855,6 +3860,31 @@
+ }
+
+ #import "FineWineShaderOverlay.h"
++#include "FineWineActivation.inc"
++
++/* Only watch an explicit cooperative activation, not SHOW(2), a panel or
++ * a key notification. One shot per WSD, not per socket. A live window
++ * in the old slot is not evidence that it made the original request. */
++static BOOL fw_watch_start_activation(WsdWindow *w, BOOL showing) {
++  if (g_ever_active || finewine_activation_asked || NSApp.active || NSApp.hidden || NSApp.modalWindow ||
++      g_terminate_pending || g_under_overlay || w.popupOwner || w.ownerTarget.cookie || !w.window.canBecomeMainWindow ||
++      !w.shown || w.client.dead || !finewine_force_activation_enabled()) return NO;
++  __weak WsdWindow *weak = w;
++  NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
++  uint64_t hide = g_hide_gen;
++  finewine_check_activation(^BOOL{
++    WsdWindow *target = weak;
++    if (showing) [target logState:"show+1s"];
++    if (!target || g_ever_active || NSApp.active || NSApp.hidden || g_terminate_pending || g_hide_gen != hide ||
++        target.client.dead || target.client.windows[@(target.windowId)] != target || target.miniaturizing ||
++        target.window.ignoresMouseEvents || ![front isEqual:NSWorkspace.sharedWorkspace.frontmostApplication]) return NO;
++    /* The same visible game-root selection as the shader overlay. With no
++     * key window it requires a unique presented plane. Never guess a HWND. */
++    WsdNSWindow *root = overlay_choose_target(NSApp.keyWindow, NSMakeSize(320, 200));
++    return root && root == target.window && root.delegate == target && !overlay_transitioning(root);
++  });
++  return YES;
++}
+
+ static const char fw_live_metal_fx[] __attribute__((used)) = "FineWine.LiveMetalFX.WSD.v1";
+ static int g_fx_command = NOTIFY_TOKEN_INVALID, g_fx_applied = NOTIFY_TOKEN_INVALID;

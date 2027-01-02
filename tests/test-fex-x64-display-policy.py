@@ -12,6 +12,9 @@ SCRIPT = Path('scripts/fex-x64/stage-display-policy.sh')
 MODE, = (ROOT / 'patches/runtime').glob('0077-*.patch')
 
 
+ACTIVATION, = (ROOT / 'patches/runtime').glob('0146-*.patch')
+
+
 class DisplayPolicy(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -20,7 +23,7 @@ class DisplayPolicy(unittest.TestCase):
         self.output = self.root / 'stage'
         self.output.mkdir()
         (self.output / 'wsd.m').touch()
-        for src in (ROOT / SCRIPT, MODE, ROOT / 'scripts/fex-x64/finewine-gamma.h',
+        for src in (ROOT / SCRIPT, MODE, ACTIVATION, ROOT / 'scripts/fex-x64/finewine-gamma.h',
                     ROOT / 'runtime-extras/mac-host/FineWineDisplayPolicy.h'):
             dest = self.root / src.relative_to(ROOT)
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -40,6 +43,22 @@ class DisplayPolicy(unittest.TestCase):
         self.assertIn(b'finewine_release_native_mode(', projected)
         self.assertNotIn(b'autorelease]', projected)
         self.stage(True)
+        self.assertEqual({p.name: p.read_bytes() for p in self.output.iterdir()}, before)
+
+    def test_one_shot_activation_projection_and_pin(self):
+        self.stage(True)
+        before = {p.name: p.read_bytes() for p in self.output.iterdir()}
+        helper = before['FineWineActivation.inc']
+        self.assertIn(b'getenv("FINEWINE_FORCE_ACTIVATION")', helper)
+        self.assertEqual(helper.count(b'activateIgnoringOtherApps:YES'), 1)
+        self.assertNotIn(b'NSWorkspace', helper)
+        self.assertNotIn(b'finewine_ever_active', helper)
+        source = self.root / ACTIVATION.relative_to(ROOT)
+        source.write_bytes(source.read_bytes() + b'\n')
+        self.stage(False)
+        source.unlink()
+        source.symlink_to(ACTIVATION)
+        self.stage(False)
         self.assertEqual({p.name: p.read_bytes() for p in self.output.iterdir()}, before)
 
     def test_source_drift_or_alias_never_replaces_output(self):

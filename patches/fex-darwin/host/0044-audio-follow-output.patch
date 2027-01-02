@@ -1,0 +1,84 @@
+wsd: honor the Mac playback output opt-out
+
+WSD already uses Apple's DefaultOutput, which tracks the user's chosen
+output. Unlike runtime 0041's device-bound winecoreaudio streams it needs
+no listener, unit swap or retry loop. The missing case is the opt-out:
+with FINEWINE_AUDIO_FOLLOW_OUTPUT=0 the original WSD still chose DefaultOutput.
+
+Only for that case, create an output AUHAL and bind it to the current
+playback device once per open. Share the existing input binding path,
+using the respective default selector. Fail setup rather than silently
+following a different device. Do not set hardware properties or change
+the shared ring, clock, capture routing or protocol.
+
+Test: tests/winemac/run-fex-audio-follow.sh <prepared-wsd> (synthetic units,
+real WSD requests, render callback and clock; no physical route change).
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -355,7 +355,7 @@
+  * is ready takes to start a unit, shorter than a game waits for its sound to move (see audio_clock_tick). */
+ #define AUDIO_PATIENCE_NS (100 * NSEC_PER_MSEC)
+
+-/* Audio output stream (WSD_AUDIO_*): one default-output AudioUnit per stream, whose render callback reads the
++/* Audio output stream (WSD_AUDIO_*): one output AudioUnit per stream, whose render callback reads the
+  * client's shared ring directly (no copy in between, no message per buffer). CoreAudio converts the client format
+  * and rate to the device and mixes the streams. */
+ struct wsd_audio_rt {
+@@ -467,14 +467,31 @@
+ @property struct wsd_audio_rt *rt;
+ @property BOOL input; /* the server writes the ring and the client reads it */
+ @end
++
++/* On g_audio_queue: bind this AUHAL instance, never change the system default. */
++static OSStatus audio_pin_default_device(AudioUnit unit, AudioObjectPropertySelector selector) {
++  const AudioObjectPropertyAddress addr = {selector, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
++  AudioDeviceID dev = kAudioObjectUnknown;
++  UInt32 size = sizeof(dev);
++  OSStatus e = AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &dev);
++  if (e != noErr) return e;
++  if (size != sizeof(dev) || dev == kAudioObjectUnknown) return kAudioHardwareBadDeviceError;
++  return AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &dev, sizeof(dev));
++}
++
+ @implementation WsdAudio
+-/* On g_audio_queue: a default-output unit that plays the ring in the client's format. */
++/* DefaultOutput already follows the Mac's output. Only runtime 0041's opt-out
++ * needs an explicit device, sampled once per stream on g_audio_queue. */
+ - (OSStatus)setUp:(struct wsd_audio_open)o sample:(uint32_t)sample {
+-  AudioComponentDescription desc = {kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput,
++  const char *follow = getenv("FINEWINE_AUDIO_FOLLOW_OUTPUT");
++  BOOL pin = follow && follow[0] == '0';
++  AudioComponentDescription desc = {kAudioUnitType_Output,
++                                    pin ? kAudioUnitSubType_HALOutput : kAudioUnitSubType_DefaultOutput,
+                                     kAudioUnitManufacturer_Apple, 0, 0};
+   AudioComponent comp = AudioComponentFindNext(NULL, &desc);
+   AudioComponentInstance unit = NULL;
+   OSStatus e = comp ? AudioComponentInstanceNew(comp, &unit) : -1;
++  if (e == noErr && pin) e = audio_pin_default_device(unit, kAudioHardwarePropertyDefaultOutputDevice);
+   if (e == noErr) {
+     AudioStreamBasicDescription f = {0};
+     f.mSampleRate = o.rate;
+@@ -505,18 +522,10 @@
+   AudioComponentInstance unit = NULL;
+   OSStatus e = comp ? AudioComponentInstanceNew(comp, &unit) : -1;
+   UInt32 on = 1, off = 0, size;
+-  AudioDeviceID dev = kAudioObjectUnknown;
+-  AudioObjectPropertyAddress addr = {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal,
+-                                     kAudioObjectPropertyElementMain};
+   AudioStreamBasicDescription f = {0};
+   if (e == noErr) e = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &on, sizeof(on));
+   if (e == noErr) e = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &off, sizeof(off));
+-  if (e == noErr) {
+-    size = sizeof(dev);
+-    e = AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &dev);
+-    if (e == noErr && dev == kAudioObjectUnknown) e = kAudioHardwareBadDeviceError; /* no microphone */
+-  }
+-  if (e == noErr) e = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &dev, sizeof(dev));
++  if (e == noErr) e = audio_pin_default_device(unit, kAudioHardwarePropertyDefaultInputDevice);
+   if (e == noErr) {
+     size = sizeof(f);
+     e = AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 1, &f, &size);
