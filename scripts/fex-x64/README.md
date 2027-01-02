@@ -255,6 +255,14 @@ probes are left alone. Recovery after a crash uses the same prefix's private
 host cache, not the guest's `/tmp`. With `fex.display-resync.v1` WSD checks
 for a missed display change on activation. `FINEWINE_DISPLAY_RESYNC=always`
 also repeats the current screen information if unchanged.
+For local DXMT recipe import, enable background shader preparation, then
+choose `.dxmtrecipe` descriptors on the existing preparation card. Review the
+eligible count and confirm before anything is installed. This reads only
+local selections, requires matching libraries already in the private cache,
+and never imports a `.metallib` from the selection. The isolated build does
+not consult iCloud or start a sharing service. Clearing that prefix's shader
+cache also withdraws an outstanding local offer.
+
 `FINEWINE_GAME_PRESENCE=0` suppresses FineWine's activity for the launch;
 it neither launches a stand-in nor changes third-party detection settings.
  **Start

@@ -905,6 +905,23 @@ class Inventory(unittest.TestCase):
                                                                    'descriptor.binaryArchives = fw_dxmt_archive.lookup_archives'],
         })
 
+    def test_restricted_launch_modes_share_existing_consumers(self):
+        if not self.integrated:
+            return
+        self.assertEqual(self.inventory['program']['isCommand'][0], 'missing')  # no general shell
+        self.assertEqual(self.inventory['metadata']['steamAppID'][0], 'missing')  # no Steam Play channel
+        self.witnesses({
+            'DarwinFEXCommand': ['DarwinFEXDocument.supported(by: hello)', 'fex.command-open.v1',
+                                 'walk.checkFile(components)', '"system32", "notepad.exe"'],
+            'DarwinFEXLaunchLookup': ['DarwinFEXDrive.openLocked(', 'O_NOFOLLOW_ANY', 'LOCK_EX | LOCK_NB'],
+            'DarwinFEXSteam': ['SteamClient.isCanonicalGameAppID', 'WindowsSteam.installedFolder(', 'drive.executable('],
+            'FineWineRunnerPlan.main': ['DarwinFEXDocument.check(', 'DarwinFEXSteam.verifiedAppID('],
+            'runner.py': ["'--check-document'", "'--check-steam-program'", "config.pop('steamAppID', None)",
+                          "'fex.steam-app-id.v1'", "'fex.command-open.v1'", 'settings_digest(record, name)'],
+            'wine-session.sh': ['--steam-app-id "$app_id"'],
+            'build.py': ['FineWine.SteamAppID.PE.v1', 'steamProgramAppID', 'DOCUMENT_HANDLER'],
+        })
+
     def test_local_shader_work_is_not_icloud_sharing_or_shared_cache_deletion(self):
         self.assertEqual(self.inventory['app']['ShaderCacheLimitsPerPrefix'][0], 'supported' if self.integrated else 'missing')
         for key in ('SyncShaderListsWithICloud', 'ShaderListOffersShown'):
