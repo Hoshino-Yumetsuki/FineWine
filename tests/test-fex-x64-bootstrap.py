@@ -20,6 +20,11 @@ record() {
 }
 '''
 WINE = TRACE + r'''
+detach_dll() {
+    dll=$WINEPREFIX/drive_c/windows/syswow64/easyanticheat_x86.dll
+    mv "$dll" "$dll.mounted"
+    cp "$dll.mounted" "$dll"
+}
 case "$1" in
     cmd.exe|wineboot.exe)
         record "$*"
@@ -31,11 +36,11 @@ case "$1" in
         printf 'registry\n' > "$WINEPREFIX/system.reg"
         windows=$WINEPREFIX/drive_c/windows
         touch "$windows/system32/kernel32.dll"
-        if [ "$MODE" = detach ]; then
-            dll=$windows/syswow64/easyanticheat_x86.dll
-            mv "$dll" "$dll.mounted"
-            cp "$dll.mounted" "$dll"
-        fi
+        if [ "$MODE" = detach ]; then detach_dll; fi
+        ;;
+    regedit.exe)
+        record "$*"
+        if [ "$MODE" = detach-regedit ]; then detach_dll; fi
         ;;
     'C:\windows\system32\fex-x64-launch.exe')
         record app ;;
@@ -74,6 +79,10 @@ class BootstrapTests(unittest.TestCase):
         # inodes registered below report their bound file's identity.
         self.script = (SESSION.read_text().replace('/opt/finewine/', '"$HOME/bin"/')
                        .replace('/request', '"$HOME/request"'))
+        if sys.platform == 'darwin':
+            # The registry fixture uses only regular files as destinations.
+            self.script = (self.script.replace('cp --remove-destination ', 'cp ')
+                           .replace('mv -fT ', 'mv -f '))
         flags = '-f %m' if sys.platform == 'darwin' else '-c %Y'
         identity = '-f %l:%d:%i' if sys.platform == 'darwin' else '-c %h:%d:%i'
         stat = f'''if [ "$1 $2" = '-c %h:%d:%i' ]; then
@@ -111,6 +120,14 @@ exec /usr/bin/stat {flags} "$HOME/wine.inf"\n'''
             mounted.write_bytes(source.read_bytes())
             (binds / identity(mounted)).write_text(identity(source) + '\n')
 
+    def request_registry(self):
+        request = self.home / 'request'
+        request.mkdir(exist_ok=True)
+        (request / 'fonts.list').touch()
+        (request / 'fonts.reg').touch()
+        (request / 'registry-owner').write_bytes(b'new names')
+        (request / 'font-id').write_bytes(b'new fonts')
+
     def session(self, mode='ok', status=0, overrides=NORMAL, proton=False, dllpath=None):
         calls = self.home / 'calls'
         calls.write_text('')
@@ -128,6 +145,7 @@ exec /usr/bin/stat {flags} "$HOME/wine.inf"\n'''
 
     boot = [f'cmd.exe /d /c exit 0|{BOOT}', f'server -w|{NORMAL}']
     update = [f'wineboot.exe --update --restart|{BOOT}', f'server -w|{NORMAL}']
+    registry_import = [fr'regedit.exe /S Z:\request\fonts.reg|{NORMAL}', f'server -w|{NORMAL}']
     launch = [f'server -p0|{NORMAL}', f'app|{NORMAL}', f'server -w|{NORMAL}']
 
     def test_first_boot_then_normal_launch(self):
@@ -179,9 +197,38 @@ exec /usr/bin/stat {flags} "$HOME/wine.inf"\n'''
         return [f'{call}|{self.runtime}|{self.dllpath}' for call in self.launch]
 
     def test_unselected_boot_keeps_inherited_dllpath(self):
+        self.request_registry()
         dllpath = '/opt/custom/wine'
         self.assertEqual(self.session(dllpath=dllpath),
-                         [f'{call}|{dllpath}' for call in self.boot + self.launch])
+                         [f'{call}|{dllpath}' for call in self.boot + self.registry_import + self.launch])
+
+    def test_proton_registry_import_isolated_until_launch(self):
+        self.mount_runtime()
+        self.request_registry()
+        policy = NORMAL + ';mscoree=n,b'
+        calls = self.boot + self.registry_import + self.proton_launch
+        self.assertEqual(self.session(proton=True, overrides=policy),
+                         [call.replace(NORMAL, policy) for call in calls])
+
+    def test_proton_rechecks_mounts_before_publishing_registry(self):
+        self.mount_runtime()
+        self.session(proton=True)
+        self.request_registry()
+        owner = self.prefix / '.finewine-registry'
+        fonts = self.prefix / '.finewine-fonts'
+        owner.write_bytes(b'old names')
+        fonts.write_bytes(b'old fonts')
+        for mode, status in [('wait-fail', 24), ('detach-regedit', 4)]:
+            with self.subTest(mode=mode):
+                self.assertEqual(self.session(mode, status, proton=True), self.registry_import)
+                self.assertEqual(owner.read_bytes(), b'old names')
+                self.assertEqual(fonts.read_bytes(), b'old fonts')
+                self.assertTrue(self.ready.is_file())
+        dll = self.windows / 'syswow64/easyanticheat_x86.dll'
+        dll.with_suffix('.dll.mounted').replace(dll)
+        self.assertEqual(self.session(proton=True), self.registry_import + self.proton_launch)
+        self.assertEqual(owner.read_bytes(), b'new names')
+        self.assertEqual(fonts.read_bytes(), b'new fonts')
 
     def test_proton_selection_never_updates_a_ready_prefix(self):
         self.session()

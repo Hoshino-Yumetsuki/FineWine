@@ -47,6 +47,21 @@ bootstrap() {
     test -f "$WINEPREFIX/drive_c/windows/system32/kernel32.dll"
 }
 
+import_registry() {
+    wine regedit.exe /S 'Z:\request\fonts.reg' >&2
+    wineserver -w
+}
+
+# The optional runtime belongs to the launch only. Keep it out of both
+# prefix setup families through their server waits.
+run_prefix_setup() {
+    if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then
+        (unset WINEDLLPATH PROTON_EAC_RUNTIME; "$@")
+    else
+        "$@"
+    fi
+}
+
 invalid_proton_path() {
     echo "Missing or unsafe Proton runtime path: $1" >&2
     exit 4
@@ -93,13 +108,7 @@ if [ ! -f "$ready" ] || needs_update; then
     else
         set -- cmd.exe /d /c exit 0
     fi
-    if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then
-        # Wine must not install the external runtime into the prefix. Limit
-        # the environment change to the bootstrap family, including its wait.
-        (unset WINEDLLPATH PROTON_EAC_RUNTIME; bootstrap "$@")
-    else
-        bootstrap "$@"
-    fi
+    run_prefix_setup bootstrap "$@"
     # Readiness records Wine's successful update, independent of the mounts.
     touch "$ready"
     if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then check_proton_mounts; fi
@@ -119,8 +128,8 @@ if [ -f /request/fonts.list ]; then
             ln -s -- "$font" "$entry"
         fi
     done </request/fonts.list
-    wine regedit.exe /S 'Z:\request\fonts.reg' >&2
-    wineserver -w
+    run_prefix_setup import_registry
+    if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then check_proton_mounts; fi
     if [ -f /request/registry-owner ]; then
         # Publish the managed names only AFTER the guest accepted the edits.
         # The stamp comes last; an interrupted import must be retried.
