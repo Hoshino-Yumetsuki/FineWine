@@ -1,0 +1,87 @@
+wsd: retry a missed static frame when the window becomes visible
+
+A window that only paints once can remain blank if every drawable
+reports a zero presentation time. After the normal retries stop, let
+a fresh visibility transition request one more display-link attempt.
+Use the retained image, never the released producer texture. Ignore
+late failures from an older draw, even on the same buffer.
+
+Test: tests/winemac/run-fex-region-release.sh <prepared wsd>
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -1365,4 +1365,5 @@
+   NSSize _reportedSize; /* view points at the last EV_RESIZE, not the requested pixels */
+   WsdScale _reportedScale;
++  BOOL _occluded, _retryOnReveal, _revealedSinceDraw;
+ }
+ /* Keep the logical relation while hidden. Adding a Cocoa child can show it,
+@@ -1641,4 +1642,11 @@
+   sync_cursor();
+   [self sendFrame];
++}
++/* The last zero timestamp can arrive on either side of the reveal.
++ * Allow one more display-link attempt, not another full retry budget. */
++- (void)planeRevealed {
++  if (_pendingBuffer) return;
++  if (_retryOnReveal) _redisplay = YES;
++  else if (_pendingDrawables) _revealedSinceDraw = YES;
+ }
+ - (void)windowDidChangeOcclusionState:(NSNotification *)n {
+@@ -1646,4 +1654,11 @@
+   sync_cursor();
+   BOOL shown = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
++  if (shown && _occluded) {
++    [self planeRevealed];
++    [self.overlay planeRevealed];
++    for (WsdWindow *plane in self.childPlanes)
++      if (!plane.layer.hidden) [plane planeRevealed];
++  }
++  _occluded = !shown;
+   LOG("window %u %s", self.windowId, shown ? "shown by macOS" : "not shown by macOS: its frames wait");
+ }
+@@ -1942,4 +1957,5 @@
+   if (self.lastBuffer != buffer) return;
+   self.redisplay = NO;
++  _retryOnReveal = NO;
+   self.lastBuffer = nil;
+   self.redisplayTexture = nil;
+@@ -1980,4 +1996,5 @@
+   self.pendingDrawables++;
+   self.redisplay = NO;
++  _retryOnReveal = _revealedSinceDraw = NO;
+   if (!redisplay) {
+     self.pendingBuffer = nil;
+@@ -1986,7 +2003,7 @@
+     self.redisplayTries = 0;
+     self.overlayGone = NO;
+-    self.frameGeneration++;
+   }
+-  uint64_t generation = self.frameGeneration;
++  /* A gamma refresh can supersede an in-flight retry of the same image. */
++  uint64_t generation = ++self.frameGeneration;
+
+   MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+@@ -2103,7 +2120,10 @@
+       /* A newer submission can reuse the same buffer before this callback. */
+       if (!e2.presented_ns && !sw.pendingBuffer && sw.frameGeneration == generation &&
+-          sw.lastBuffer == b && !b.detached && sw.redisplayTexture && sw.redisplayTries < 240) {
+-        sw.redisplayTries++;
+-        sw.redisplay = YES;
++          sw.lastBuffer == b && !b.detached && sw.redisplayTexture) {
++        if (sw.redisplayTries < 240) {
++          sw.redisplayTries++;
++          sw.redisplay = YES;
++        } else if (sw->_revealedSinceDraw) sw.redisplay = YES;
++        else sw->_retryOnReveal = YES;
+       }
+       if (!redisplay) [producer send:WSD_EV_PRESENTED payload:&e2 len:sizeof(e2) extra:nil];
+@@ -3330,4 +3350,5 @@
+       [CATransaction commit];
+       o.availableTick = NO;
++      if (m->visible) [o planeRevealed];
+       if (g_metal_hud) [w updateMetalHUD];
+       LOG("window %u: child %u visible %u", w.windowId, child, m->visible);
