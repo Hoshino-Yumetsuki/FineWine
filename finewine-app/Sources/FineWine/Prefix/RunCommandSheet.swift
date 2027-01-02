@@ -18,7 +18,9 @@ struct RunCommandTarget {
     /// EXE arguments can follow a different EXE. Installer switches belong
     /// only to the selected package, in both Run and the saved command editor.
     static func pickedLine(_ path: String, replacing current: Program?, fex: Bool) -> String {
-        let carryArguments = !fex || (path.lowercased().hasSuffix(".exe") && current?.windowsPath.lowercased().hasSuffix(".exe") == true)
+        let old = current?.windowsPath ?? ""
+        let carryArguments = !fex || (path.lowercased().hasSuffix(".exe") && old.lowercased().hasSuffix(".exe") &&
+                                     (old.hasPrefix("/") || old.lowercased().hasPrefix(#"c:\"#)))
         return line(path, arguments: carryArguments ? current?.arguments ?? [] : [], fex: fex)
     }
 
@@ -33,8 +35,24 @@ struct RunCommandTarget {
     // Program.command also recognizes a pasted, existing Mac file with spaces.
     // Reject newlines before it trims the line. Classification still requires a receipt.
     static func parseFEXLine(_ text: String, in prefix: Prefix) -> Program? {
-        guard FEXProgramDraft.supports(prefix.metadata), !text.contains(where: \.isNewline) else { return nil }
-        return try? Program.command(text, in: prefix, onRunner: true)
+        guard FEXProgramDraft.supports(prefix.metadata), !text.contains(where: \.isNewline),
+              let parsed = try? Program.command(text, in: prefix, onRunner: true) else { return nil }
+        return DarwinFEXDocument.notepadCommand(parsed) ?? parsed
+    }
+
+    // These are runner `tool` requests, not programs resolved through PATH.
+    // No shell, explorer, parameters, command environment, output override or saved alias.
+    func fexTools(in prefix: Prefix, hello: RunnerHello?) -> [WineTool] {
+        guard prefix.id == prefixID, FEXProgramDraft.supports(prefix.metadata),
+              prefix.metadata.settings.keepsFEXDownloadsPrivate,
+              let hello, hello.isDarwinFEX, hello.has("fex.display.v1") else { return [] }
+        return [.notepad, .regedit, .taskmgr, .control, .winecfg, .uninstaller]
+    }
+
+    func fexTool(_ text: String, in prefix: Prefix, hello: RunnerHello?) -> WineTool? {
+        guard text.utf8.allSatisfy({ $0 < 128 }) else { return nil }
+        let name = text.trimmingCharacters(in: .whitespaces).lowercased()
+        return fexTools(in: prefix, hello: hello).first { name == $0.rawValue || name == $0.rawValue + ".exe" }
     }
 
     // Bad options must not hide the editor that can fix them. Only an invalid
@@ -59,7 +77,8 @@ struct RunCommandTarget {
 
     func fexCommand(_ text: String, in prefix: Prefix, hello: RunnerHello?) -> FEXCandidate? {
         guard prefix.id == prefixID, let hello, var program = Self.parseFEXLine(text, in: prefix),
-              let destination = FEXCommandTarget(program, hello: hello) else { return nil }
+              let destination = FEXCommandTarget(program, hello: hello),
+              destination != .guestDocument || prefix.metadata.settings.keepsFEXDownloadsPrivate else { return nil }
         let runner = RunnerSettings(fexHello: hello)
         guard destination != .localMSI, runner.showsLaunchPolicy else {
             return FEXCandidate(program: program, allowsOptions: false, problem: nil)
@@ -112,8 +131,13 @@ struct RunCommandSheet: View {
 
     var body: some View {
         let empty = command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let documents = prefix.map {
+            FEXProgramDraft.supports($0.metadata) && $0.metadata.settings.keepsFEXDownloadsPrivate && DarwinFEXDocument.supported(by: fexHello)
+        } ?? false
+        let tools = prefix.map { target.fexTools(in: $0, hello: fexHello) } ?? []
+        let tool = prefix.flatMap { target.fexTool(command, in: $0, hello: fexHello) }
         let candidate = prefix.flatMap { target.fexCommand(command, in: $0, hello: fexHello) }
-        let problem = fex && !empty && candidate == nil ? l10n.tr("command.fex_invalid") : candidate?.problem
+        let problem = fex && !empty && tool == nil && candidate == nil ? l10n.tr("command.fex_invalid") : candidate?.problem
         let showsOptions = fex ? candidate?.allowsOptions == true : !onRunner
         let disabled = browsing || empty || problem != nil || prefix == nil || model.busy[prefixID] != nil
             || (fex && model.copies[prefixID] != nil)
@@ -134,16 +158,33 @@ struct RunCommandSheet: View {
                 HStack {
                     Text(l10n.tr("command.line"))
                     TextField(l10n.tr("command.line"), text: $command,
-                              prompt: Text(fex ? l10n.tr("command.fex_placeholder") : #"notepad "C:\My Files\notes.txt""#))
+                              prompt: Text(fex && !documents ? l10n.tr("command.fex_placeholder") : #"notepad "C:\My Files\notes.txt""#))
                         .labelsHidden().textFieldStyle(.roundedBorder).font(.body.monospaced())
                         .focused($commandFocused)
+                    if !tools.isEmpty {
+                        Menu {
+                            ForEach(tools) { item in
+                                Button { command = item.rawValue; commandFocused = true } label: {
+                                    Label(item.displayName, systemImage: item.symbol)
+                                }
+                            }
+                        } label: {
+                            Label(l10n.tr("context.wine_tools"), systemImage: "wrench.and.screwdriver").labelStyle(.iconOnly)
+                        }
+                        .fixedSize().disabled(browsing).help(l10n.tr("context.wine_tools"))
+                    }
                     Button(l10n.tr("command.browse")) { Task { await browse() } }
                         .fwButton().fixedSize().disabled(browsing || !canRun)
                 }
                 if fex {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(l10n.tr("command.fex_detail"))
-                        if DarwinFEXDocument.supported(by: fexHello) { Text(l10n.tr("command.fex_documents")) }
+                        if let tool {
+                            Label(tool.displayName, systemImage: tool.symbol)
+                            Text(tool.summary)
+                        } else {
+                            Text(l10n.tr("command.fex_detail"))
+                            if documents { Text(l10n.tr("command.fex_documents")) }
+                        }
                     }
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
@@ -166,7 +207,7 @@ struct RunCommandSheet: View {
             }
             HStack {
                 Button(l10n.tr("command.save")) { submit(save: true) }
-                    .fwButton().disabled(disabled)
+                    .fwButton().disabled(disabled || tool != nil)
                 Spacer()
                 Button(l10n.tr("app.cancel")) { dismiss() }.fwButton().keyboardShortcut(.cancelAction)
                 Button(l10n.tr("dialog.run_btn")) { submit(save: false) }
@@ -190,7 +231,8 @@ struct RunCommandSheet: View {
 
     private func browse() async {
         guard let prefix, !browsing else { return }
-        let current = try? Program.command(command, in: prefix, onRunner: onRunner)
+        let current = fex ? RunCommandTarget.parseFEXLine(command, in: prefix)
+                          : (try? Program.command(command, in: prefix, onRunner: onRunner))
         let path: String
         if onRunner {
             let opened = target.opened, original = command
@@ -259,9 +301,19 @@ struct RunCommandSheet: View {
               !prefix.isFEXMetadataPrefix || model.copies[prefix.id] == nil else { return }
         do {
             let hello = fexHello
-            let candidate = target.fexCommand(command, in: prefix, hello: hello)
             var program: Program
+            let candidate = target.fexCommand(command, in: prefix, hello: hello)
             if prefix.isFEXMetadataPrefix {
+                // Re-check the private target at dispatch, not just when the sheet appeared.
+                guard model.isOnRunner(prefix),
+                      model.service.prefixes.load(directory: prefix.directory)?.metadata == prefix.metadata else {
+                    throw FineWineError(l10n.tr("error.destination_unavailable"))
+                }
+                if !save, let tool = target.fexTool(command, in: prefix, hello: hello) {
+                    model.launch(tool, in: prefix)
+                    dismiss()
+                    return
+                }
                 guard let candidate else { throw FineWineError(l10n.tr("command.fex_invalid")) }
                 program = try candidate.validated()
             } else {

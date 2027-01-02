@@ -208,6 +208,36 @@ final class DarwinFEXDocumentTests: XCTestCase {
         try DarwinFEXDocument.check(input: input ?? raw, stateFD: fd ?? lock, package: SnapshotDirectory(package))
     }
 
+    func testExplicitNotepadUsesTheSameLockedDocumentAndHandlerAfterSaving() throws {
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                features: ["fex.darwin.v1", "fex.launch-policy.v1", "fex.command-open.v1"])
+        var request = Program(name: "Notepad", windowsPath: "NOTEPAD.EXE", arguments: [String(decoding: raw, as: UTF8.self)])
+        request.isCommand = true
+        XCTAssertNil(FEXCommandTarget(request, hello: hello), "bare EXE names never reach launch --path")
+        let documentCommand = try XCTUnwrap(DarwinFEXDocument.notepadCommand(request))
+        let saved = try JSONDecoder().decode(Program.self, from: JSONEncoder().encode(documentCommand))
+        XCTAssertEqual(FEXCommandTarget(saved, hello: hello), .guestDocument)
+        XCTAssertEqual(saved.id, request.id)
+        XCTAssertTrue(saved.arguments.isEmpty)
+        let bytes = Data(saved.windowsPath.utf8)
+        XCTAssertEqual(bytes, raw)
+        try check(bytes)
+        try fm.removeItem(at: document)
+        XCTAssertThrowsError(try check(bytes), "Notepad must not create a missing file")
+        sandbox.write("restored", to: document)
+        try check(bytes)
+        try fm.removeItem(at: editor)
+        XCTAssertThrowsError(try check(bytes), "the requested application cannot choose its own handler")
+        request.isCommand = false
+        XCTAssertNil(DarwinFEXDocument.notepadCommand(request))
+        request.isCommand = true
+        request.runnerKey = "architecture"
+        XCTAssertNil(DarwinFEXDocument.notepadCommand(request))
+        request.runnerKey = nil
+        request.workingDirectory = #"C:\other"#
+        XCTAssertNil(DarwinFEXDocument.notepadCommand(request))
+    }
+
     func testRawUTF8AndTheInheritedExclusiveLockAreRequired() throws {
         let other = try DarwinFEXLocalDirectory(state)
         let inherited = dup(lock)

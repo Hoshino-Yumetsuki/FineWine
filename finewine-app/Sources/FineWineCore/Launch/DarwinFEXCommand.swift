@@ -53,7 +53,7 @@ public enum FEXCommandTarget: Equatable, Sendable {
     }
 
     fileprivate static func acceptsDocument(_ program: Program) -> Bool {
-        program.arguments.isEmpty && program.workingDirectory.isEmpty && DarwinFEXDocument.parts(program.windowsPath) != nil
+        program.arguments.isEmpty && program.workingDirectory.isEmpty && DarwinFEXDocument.validPath(program.windowsPath)
     }
 
     /// Unlike legacy shortcut import, the editable argument field must not silently
@@ -103,6 +103,23 @@ public enum FEXCommandTarget: Equatable, Sendable {
 public enum DarwinFEXDocument {
     public static let extensions = ["txt", "ini"]
 
+    /// Syntax only. Run and Edit must agree on when a previous EXE's cwd no
+    /// longer applies. Eligibility still requires both receipts and a locked lookup.
+    public static func validPath(_ path: String) -> Bool { parts(path) != nil }
+
+    /// Accept the ordinary Windows Run spelling, but never turn the editor name
+    /// into an EXE launch. Persist just the document, like a selection in Browse.
+    public static func notepadCommand(_ command: Program) -> Program? {
+        guard command.isCommand, command.runnerKey == nil, command.workingDirectory.isEmpty,
+              ["notepad", "notepad.exe"].contains(command.windowsPath.lowercased()),
+              command.arguments.count == 1, let path = command.arguments.first, let file = parts(path)?.last else { return nil }
+        var document = command
+        document.name = (file as NSString).deletingPathExtension
+        document.windowsPath = path
+        document.arguments = []
+        return document
+    }
+
     public static func supported(by hello: RunnerHello?) -> Bool {
         guard let hello, hello.isDarwinFEX else { return false }
         return hello.has("fex.command-open.v1") && hello.has("fex.launch-policy.v1")
@@ -115,7 +132,8 @@ public enum DarwinFEXDocument {
     }
 
     static func commandPath(for file: URL, in prefix: Prefix, hello: RunnerHello?, drive: DarwinFEXDrive) -> String? {
-        guard supported(by: hello), !file.hasDirectoryPath, file.query == nil, file.fragment == nil,
+        guard supported(by: hello), prefix.metadata.settings.keepsFEXDownloadsPrivate,
+              !file.hasDirectoryPath, file.query == nil, file.fragment == nil,
               extensions.contains(file.pathExtension.lowercased()), let path = try? DarwinFEXLocalDirectory.path(file)
         else { return nil }
         return drive.withDrive(for: prefix) { locked in
@@ -135,7 +153,7 @@ public enum DarwinFEXDocument {
     private static let unsafe = DarwinFEXLocalDirectory.Failure.unsafe
 
     /// Wine's txtfile and inifile open verbs take one filename in Notepad's WCHAR[MAX_PATH].
-    fileprivate static func parts(_ path: String) -> [String]? {
+    private static func parts(_ path: String) -> [String]? {
         guard path.utf16.count < 260, extensions.contains((path as NSString).pathExtension.lowercased()),
               WindowsPath.driveLetter(path) == "c", path.rangeOfCharacter(from: CharacterSet(charactersIn: "%~")) == nil,
               FEXProgramDraft.guestPath(path, directory: false) != nil else { return nil }

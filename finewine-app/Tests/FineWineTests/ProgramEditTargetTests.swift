@@ -144,6 +144,48 @@ final class ProgramEditTargetTests: XCTestCase {
         }
     }
 
+    func testSwitchFromEXEToNotepadDocumentClearsOldArgumentsAndWorkingDirectoryOnly() throws {
+        let edit = target(command: true)
+        var receipt = hello
+        receipt.features += ["fex.display.v1", "fex.command-open.v1"]
+        var input = edit.original
+        input.environment = [.init(name: "AppFlag", value: "keep")]
+        let path = #"C:\设置 文件\游戏 & 工具.InI"#
+        let literal = ProgramScanner.quotedArgument(path)
+        for line in [literal, "notepad " + literal, "Notepad.EXE " + literal] {
+            let fields = edit.launchInput(input, text: line)
+            XCTAssertEqual(fields.arguments, "")
+            XCTAssertTrue(fields.program.workingDirectory.isEmpty)
+            let saved = try edit.validated(fields.program, arguments: fields.arguments, in: edit.prefix, hello: receipt)
+            XCTAssertEqual(FEXCommandTarget(saved, hello: receipt), .guestDocument)
+            XCTAssertEqual(saved.windowsPath, path)
+            XCTAssertEqual(saved.id, input.id)
+            XCTAssertEqual(saved.name, input.name)
+            XCTAssertEqual(saved.shortcutPath, input.shortcutPath)
+            XCTAssertEqual(saved.environment, input.environment)
+            XCTAssertTrue(saved.arguments.isEmpty && saved.workingDirectory.isEmpty)
+            let reopened = ProgramEditTarget(prefix: edit.prefix, original: saved, revision: edit.revision)
+            XCTAssertEqual(reopened.launchText, literal)
+            XCTAssertEqual(reopened.launchInput(saved, text: reopened.launchText).program, saved)
+            XCTAssertThrowsError(try edit.validated(fields.program, arguments: "", in: edit.prefix, hello: hello))
+            XCTAssertThrowsError(try edit.validated(fields.program, arguments: "/p", in: edit.prefix, hello: receipt))
+            var shared = edit.prefix
+            shared.metadata.settings.keepsFEXDownloadsPrivate = false
+            XCTAssertThrowsError(try edit.validated(fields.program, arguments: "", in: shared, hello: receipt))
+            var withCWD = fields.program
+            withCWD.workingDirectory = #"C:\custom"#
+            XCTAssertThrowsError(try edit.validated(withCWD, arguments: "", in: edit.prefix, hello: receipt))
+        }
+        input.workingDirectory = #"C:\custom"#
+        ProgramEditTarget.replaceExecutable(path, in: &input)
+        XCTAssertTrue(input.workingDirectory.isEmpty)
+        for line in ["notepad.exe", "taskmgr", #"notepad C:\x.txt /p"#, #"notepad C:\x.txt C:\y.ini"#,
+                     #"notepad Z:\notes.txt"#, #"notepad C:\x.exe"#, #"notepad C:\x.reg"#, #"start C:\notes.txt"#] {
+            let fields = edit.launchInput(edit.original, text: line)
+            XCTAssertThrowsError(try edit.validated(fields.program, arguments: fields.arguments, in: edit.prefix, hello: receipt), line)
+        }
+    }
+
     func testMalformedCommandLineCannotFallBackToOriginalOrChangeEntryKind() {
         let edit = target(command: true)
         for text in ["", #""" C:\Good.exe"#, #"C:\good.exe "unterminated"#, "notepad", "relative.exe", #"C:\folder\..\tool.exe"#,

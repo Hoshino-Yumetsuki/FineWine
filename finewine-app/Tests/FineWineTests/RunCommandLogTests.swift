@@ -57,6 +57,107 @@ final class RunCommandLogTests: XCTestCase {
         XCTAssertNil(target.fexCommand(line, in: x64, hello: nil))
     }
 
+    func testToolNamesUseFixedRunnerRequestsNotCommandsOrTheirOptions() throws {
+        let x64 = prefix()
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                features: ["fex.darwin.v1", "fex.display.v1", "fex.launch-policy.v1"])
+        var run = RunCommandTarget(prefixID: x64.id)
+        run.variables = [.init(name: "Flag", value: "private")]
+        run.logging = true
+        run.logFile = chosen
+        run.channels = "+pid"
+        let names = ["notepad": "notepad", "regedit": "regedit", "control": "control", "taskmgr": "taskmgr",
+                     "winecfg": "settings", "uninstaller": "appsfeatures"]
+        XCTAssertEqual(Set(run.fexTools(in: x64, hello: hello).map(\.rawValue)), Set(names.keys))
+        for (name, key) in names {
+            for spelling in [name, " \(name.uppercased()).ExE\t"] {
+                let tool = try XCTUnwrap(run.fexTool(spelling, in: x64, hello: hello), spelling)
+                XCTAssertEqual(RunnerClient.toolArguments(prefix: x64.directory, target: "x64", tool: tool.runnerTool, result: nil),
+                               ["tool", "--prefix", x64.directory.path, "--target", "x64", "--tool", key])
+                XCTAssertNil(run.fexCommand(spelling, in: x64, hello: hello), "a tool isn't a saveable program")
+            }
+        }
+        XCTAssertEqual(run.variables.first?.value, "private")
+        XCTAssertEqual(run.logFile, chosen)
+    }
+
+    func testNoToolOnWrongPrefixHeadlessRunnerOrWithShellSyntax() {
+        let x64 = prefix()
+        let run = RunCommandTarget(prefixID: x64.id)
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: ["fex.darwin.v1", "fex.display.v1"])
+        XCTAssertNil(run.fexTool("notepad", in: x64, hello: nil))
+        XCTAssertNil(run.fexTool("notepad", in: prefix(), hello: hello))
+        XCTAssertEqual(run.fexTool("notepad", in: x64, hello: hello), .notepad)
+        XCTAssertNil(run.fexCommand(#"notepad C:\notes.txt"#, in: x64, hello: hello))
+        var wrong = hello
+        wrong.runner = "another-runner"
+        XCTAssertTrue(run.fexTools(in: x64, hello: wrong).isEmpty)
+        wrong = hello
+        wrong.protocol = 2
+        XCTAssertTrue(run.fexTools(in: x64, hello: wrong).isEmpty)
+        for other in [prefix(target: "arm64"), prefix(runtime: "wine", target: nil), prefix(runtime: "vm")] {
+            XCTAssertTrue(RunCommandTarget(prefixID: other.id).fexTools(in: other, hello: hello).isEmpty)
+        }
+        for features in [["fex.display.v1"], ["fex.darwin.v1"], ["fex.darwin.v1", "fex.display.v10"]] {
+            var old = hello
+            old.features = features
+            XCTAssertTrue(run.fexTools(in: x64, hello: old).isEmpty)
+        }
+        for text in ["cmd", "cmd.exe /c ver", "start", "powershell", "explorer", "winefile", "rundll32", "msiexec",
+                     "regedit /s C:\\evil.reg", "taskmgr /x", "control appwiz.cpl", "winecfg /v win7", "uninstaller /remove",
+                     "notepad /p", "notepad.exe \"\"", "notepad\n", "regedit\0", "tasKmgr", "notepad & calc", "notepad|cmd", "./notepad.exe",
+                     #"%SYSTEMROOT%\notepad.exe"#, "https://example.invalid/notepad.exe", "settings", "appsfeatures"] {
+            XCTAssertNil(run.fexTool(text, in: x64, hello: hello), text.debugDescription)
+            XCTAssertNil(run.fexCommand(text, in: x64, hello: hello), text.debugDescription)
+        }
+    }
+
+    func testNotepadWithOneGuestDocumentUsesTheDocumentRouteAndReceipts() throws {
+        let x64 = prefix()
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                features: ["fex.darwin.v1", "fex.display.v1", "fex.command-open.v1", "fex.launch-policy.v1"])
+        var run = RunCommandTarget(prefixID: x64.id)
+        run.variables = [.init(name: "AppFlag", value: "guest")]
+        run.logging = true
+        for path in [#"C:\Notes.txt"#, #"c:\目录 A\设置 & B.InI"#] {
+            let literal = ProgramScanner.quotedArgument(path)
+            for line in [literal, "notepad " + literal, "NOTEPAD.ExE " + literal] {
+                XCTAssertNil(run.fexTool(line, in: x64, hello: hello))
+                let candidate = try XCTUnwrap(run.fexCommand(line, in: x64, hello: hello), line)
+                let doc = try candidate.validated()
+                XCTAssertEqual(doc.windowsPath, path)
+                XCTAssertEqual(doc.name, (WindowsPath.lastComponent(path) as NSString).deletingPathExtension)
+                XCTAssertTrue(doc.arguments.isEmpty && doc.workingDirectory.isEmpty)
+                XCTAssertEqual(doc.environment, run.variables)
+                XCTAssertEqual(FEXCommandTarget(doc, hello: hello), .guestDocument)
+                XCTAssertEqual(run.commandLog(for: doc, in: x64, runner: RunnerSettings(fexHello: hello), onRunner: true,
+                                              hello: hello, defaultFile: fallback)?.file, fallback)
+                for feature in ["fex.command-open.v1", "fex.launch-policy.v1"] {
+                    var old = hello
+                    old.features.removeAll { $0 == feature }
+                    XCTAssertNil(run.fexCommand(line, in: x64, hello: old))
+                    XCTAssertNil(FEXCommandTarget(doc, hello: old))
+                }
+            }
+        }
+        for line in [#"notepad /p C:\a.txt"#, #"notepad.exe C:\a.ini C:\b.txt"#, #"notepad C:\a.txt & cmd"#,
+                     #"notepad C:\a.exe"#, #"notepad C:\a.reg"#, #"notepad C:\a.lnk"#, #"notepad C:\a.url"#, #"notepad C:\a.log"#,
+                     #"notepad C:\a.txt:stream.ini"#, #"notepad C:\users\user\Downloads\a.txt"#, #"notepad Z:\tmp\a.txt"#,
+                     #"notepad \\host\share\a.txt"#, #"notepad C:\..\a.txt"#, "notepad /tmp/a.txt", "notepad https://example.invalid/a.txt",
+                     #"notepad "C:\a.txt"#, #"notepad "C:\a.txt" """#, #"regedit C:\a.txt"#, #"start C:\a.txt"#] {
+            XCTAssertNil(run.fexCommand(line, in: x64, hello: hello), line)
+            XCTAssertNil(run.fexTool(line, in: x64, hello: hello), line)
+        }
+        let old = try Program.command(#"notepad.exe "C:\private notes.txt""#, in: x64, onRunner: true)
+        XCTAssertEqual(RunCommandTarget.pickedLine(#"C:\next.exe"#, replacing: old, fex: true), #"C:\next.exe"#)
+        var shared = x64
+        shared.metadata.settings.keepsFEXDownloadsPrivate = false
+        XCTAssertTrue(run.fexTools(in: shared, hello: hello).isEmpty)
+        XCTAssertNil(run.fexCommand(#"notepad C:\Notes.txt"#, in: shared, hello: hello))
+        XCTAssertNil(run.fexCommand(#"C:\Notes.txt"#, in: shared, hello: hello))
+        XCTAssertNotNil(run.fexCommand(#"C:\existing.exe"#, in: shared, hello: hello))
+    }
+
     func testMSIAndNonEXECommandsNeverReceiveAnEnabledEXELog() throws {
         let x64 = prefix()
         let runner = mode(["fex.darwin.v1", "fex.display.v1", "fex.launch-policy.v1", "fex.msi.v1"])

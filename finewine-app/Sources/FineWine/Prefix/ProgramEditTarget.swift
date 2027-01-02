@@ -25,6 +25,9 @@ struct ProgramEditTarget: Identifiable {
         var program = input
         program.windowsPath = command?.windowsPath ?? ""
         program.arguments = command?.arguments ?? []
+        if program.windowsPath != input.windowsPath, DarwinFEXDocument.validPath(program.windowsPath) {
+            program.workingDirectory = "" // A document cannot inherit the previous EXE's cwd.
+        }
         return (program, program.arguments.map(ProgramScanner.quotedArgument).joined(separator: " "))
     }
 
@@ -36,7 +39,7 @@ struct ProgramEditTarget: Identifiable {
 
     /// Follow changes of the default folder, but keep an explicit working directory.
     static func replaceExecutable(_ path: String, in program: inout Program) {
-        if program.isCommand && path.hasPrefix("/") {
+        if program.isCommand && (path.hasPrefix("/") || DarwinFEXDocument.validPath(path)) {
             program.workingDirectory = ""
         } else if !program.workingDirectory.isEmpty,
                   program.workingDirectory.caseInsensitiveCompare(WindowsPath.directory(program.windowsPath)) == .orderedSame {
@@ -80,7 +83,8 @@ struct ProgramEditTarget: Identifiable {
                 program.workingDirectory = "" // run-file does not support --cwd
                 if program.windowsPath.lowercased().hasSuffix(".msi") { program.environment = [] }
             }
-            guard let target = FEXCommandTarget(program, hello: hello) else { throw invalid }
+            guard let target = FEXCommandTarget(program, hello: hello),
+                  target != .guestDocument || current.metadata.settings.keepsFEXDownloadsPrivate else { throw invalid }
             if target == .localMSI { return ProgramIconEditor.edited(program, original: original) }
         } else {
             var draft = FEXProgramDraft()
