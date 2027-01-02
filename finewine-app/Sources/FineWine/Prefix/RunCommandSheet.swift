@@ -32,12 +32,9 @@ struct RunCommandTarget {
         return ([target] + arguments.map(ProgramScanner.quotedArgument)).joined(separator: " ")
     }
 
-    // Program.command also recognizes a pasted, existing Mac file with spaces.
-    // Reject newlines before it trims the line. Classification still requires a receipt.
+    // Run and the saved-command editor must interpret a pasted path identically.
     static func parseFEXLine(_ text: String, in prefix: Prefix) -> Program? {
-        guard FEXProgramDraft.supports(prefix.metadata), !text.contains(where: \.isNewline),
-              let parsed = try? Program.command(text, in: prefix, onRunner: true) else { return nil }
-        return DarwinFEXDocument.notepadCommand(parsed) ?? parsed
+        FEXCommandTarget.parse(text, in: prefix)
     }
 
     // These are runner `tool` requests, not programs resolved through PATH.

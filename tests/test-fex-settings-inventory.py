@@ -924,7 +924,9 @@ class Inventory(unittest.TestCase):
         self.assertEqual(self.inventory['metadata']['steamAppID'][0], 'missing')  # no Steam Play channel
         self.witnesses({
             'DarwinFEXCommand': ['DarwinFEXDocument.supported(by: hello)', 'fex.command-open.v1',
-                                 'walk.checkFile(components)', '"system32", "notepad.exe"'],
+                                 'walk.checkFile(components)', '"system32", "notepad.exe"',
+                                 'DarwinFEXDocument.pastedCommand(', '!DarwinFEXDocument.isNotepad(path)'],
+            'RunCommandSheet': ['FEXCommandTarget.parse(text, in: prefix)'],
             'DarwinFEXLaunchLookup': ['DarwinFEXDrive.openLocked(', 'O_NOFOLLOW_ANY', 'LOCK_EX | LOCK_NB'],
             'DarwinFEXSteam': ['SteamClient.isCanonicalGameAppID', 'WindowsSteam.installedFolder(', 'drive.executable(',
                                'SteamGameSettings.assignment(', 'SteamGameSettings.normalized(', 'setting.apply(&settings, value)'],

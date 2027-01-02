@@ -7,6 +7,18 @@ import Foundation
 public enum FEXCommandTarget: Equatable, Sendable {
     case guestEXE, localEXE, localMSI, guestDocument
 
+    /// Syntax only. Reject newlines before Program.command trims the input. The
+    /// current receipt, sharing policy and locked guest lookup still apply.
+    public static func parse(_ text: String, in prefix: Prefix) -> Program? {
+        guard FEXProgramDraft.supports(prefix.metadata), !text.contains(where: \.isNewline),
+              let parsed = try? Program.command(text, in: prefix, onRunner: true) else { return nil }
+        guard !parsed.arguments.isEmpty else { return parsed }
+        let editor = DarwinFEXDocument.isNotepad(parsed.windowsPath)
+        if editor, parsed.arguments.count == 1 { return DarwinFEXDocument.notepadCommand(parsed) }
+        if let document = DarwinFEXDocument.pastedCommand(parsed, line: text, afterEditor: editor) { return document }
+        return editor ? nil : parsed
+    }
+
     /// Re-evaluate the current folder policy when editing or running a saved
     /// command, not just when the original document was picked.
     public init?(_ program: Program, hello: RunnerHello?, settings: PrefixSettings) {
@@ -41,6 +53,9 @@ public enum FEXCommandTarget: Equatable, Sendable {
             // the runner checks the file and supplies the fixed Wine handler.
             self = .guestDocument
         } else {
+            // A saved raw System32 editor + argv would bypass --check-document.
+            // Only the normalized document may carry a filename to this handler.
+            guard program.arguments.isEmpty || !DarwinFEXDocument.isNotepad(path) else { return nil }
             // The parser has already removed command-line quotes. Don't let the
             // installed-program editor trim or unquote an otherwise invalid path.
             var draft = FEXProgramDraft()
@@ -109,6 +124,17 @@ public enum FEXCommandTarget: Equatable, Sendable {
 /// can verify a document and its fixed handler on the selected private drive.
 public enum DarwinFEXDocument {
     public static let extensions = ["txt", "ini"]
+    private static let handler = ["windows", "system32", "notepad.exe"]
+    private static let handlerPath = "c:\\" + handler.joined(separator: "\\")
+
+    /// Only the editor the runner actually verifies. No basename matching on
+    /// arbitrary paths, %SystemRoot% substitution, current directory or PATH.
+    fileprivate static func isNotepad(_ path: String) -> Bool {
+        guard path.utf8.count <= handlerPath.utf8.count, path.utf8.allSatisfy({ $0 < 128 }) else { return false }
+        let name = path.lowercased()
+        let executable = name.hasSuffix(".exe") ? name : name + ".exe"
+        return executable == "notepad.exe" || executable == handlerPath
+    }
 
     /// Syntax only. Run and Edit must agree on when a previous EXE's cwd no
     /// longer applies. Eligibility still requires both receipts and a locked lookup.
@@ -117,9 +143,35 @@ public enum DarwinFEXDocument {
     /// Accept the ordinary Windows Run spelling, but never turn the editor name
     /// into an EXE launch. Persist just the document, like a selection in Browse.
     public static func notepadCommand(_ command: Program) -> Program? {
+        guard isNotepad(command.windowsPath), command.arguments.count == 1 else { return nil }
+        return document(command, path: command.arguments[0])
+    }
+
+    /// ARM can stat a pasted path with spaces. Here only the supervisor knows
+    /// C:. Keep the literal spelling (including doubled spaces) and let it check
+    /// the whole file under claim. Never retry a missing file as a shorter EXE.
+    fileprivate static func pastedCommand(_ command: Program, line: String, afterEditor: Bool) -> Program? {
+        guard afterEditor || WindowsPath.driveLetter(command.windowsPath) == "c" else { return nil }
+        var raw = line.trimmingCharacters(in: .whitespaces)[...]
+        if afterEditor {
+            // Neither accepted editor spelling contains whitespace, even if quoted.
+            raw = raw.drop(while: { $0 != " " && $0 != "\t" }).drop(while: { $0 == " " || $0 == "\t" })
+        }
+        let path = String(raw)
+        guard let result = document(command, path: path),
+              path.rangeOfCharacter(from: CharacterSet(charactersIn: "\"&;^`")) == nil else { return nil }
+        // Don't swallow an EXE and its argv, a second document, or switches.
+        // Ambiguous filenames still work when explicitly quoted.
+        let words = path.split(separator: " ")
+        guard words.count > 1,
+              !words.dropLast().contains(where: { WindowsPath.lastComponent(String($0)).contains(".") }),
+              !words.dropFirst().contains(where: { $0.hasPrefix("-") || $0.hasPrefix("\\") }) else { return nil }
+        return result
+    }
+
+    private static func document(_ command: Program, path: String) -> Program? {
         guard command.isCommand, command.runnerKey == nil, command.workingDirectory.isEmpty,
-              ["notepad", "notepad.exe"].contains(command.windowsPath.lowercased()),
-              command.arguments.count == 1, let path = command.arguments.first, let file = parts(path)?.last else { return nil }
+              let file = parts(path)?.last else { return nil }
         var document = command
         document.name = (file as NSString).deletingPathExtension
         document.windowsPath = path
@@ -194,7 +246,7 @@ public enum DarwinFEXDocument {
         let reference = try wine.read("notepad.exe", limit: 8 << 20)
         guard reference.dropFirst(PrefixHealth.wineDLLMarkerOffset).starts(with: "Wine builtin DLL\0".utf8) else { throw unsafe }
         try walk.checkFile(components)
-        try walk.checkFile(["windows", "system32", "notepad.exe"], builtin: reference)
+        try walk.checkFile(handler, builtin: reference)
     }
 }
 
@@ -223,7 +275,7 @@ private extension DarwinFEXLaunchLookup {
         guard fstat(fd, &info) == 0, regular(info) else { throw DarwinFEXLocalDirectory.Failure.unsafe }
         // Never read the document. Check the whole handler, not a forgeable DOS stub.
         if let builtin {
-            let url = drive.url.appendingPathComponent("windows/system32/notepad.exe", isDirectory: false)
+            let url = drive.url.appendingPathComponent(parts.joined(separator: "/"), isDirectory: false)
             guard info.st_size == builtin.count, OpenedFileInput(url, descriptor: fd)?.kind == .amd64,
                   try FileHandle(fileDescriptor: fd).read(upToCount: builtin.count + 1) == builtin else { throw DarwinFEXLocalDirectory.Failure.unsafe }
         }

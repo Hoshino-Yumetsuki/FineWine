@@ -238,6 +238,36 @@ final class DarwinFEXDocumentTests: XCTestCase {
         XCTAssertNil(DarwinFEXDocument.notepadCommand(request))
     }
 
+    func testSystemEditorPasteNeedsTheExactDocumentAndVerifiedHandlerOnEveryLaunch() throws {
+        var metadata = PrefixMetadata(id: id, name: "Commands", runtimeID: RuntimeStore.fexRunnerID)
+        metadata.runnerTarget = RuntimeStore.fexTarget
+        let prefix = Prefix(metadata: metadata, directory: sandbox.root.appendingPathComponent("prefix"))
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                features: ["fex.darwin.v1", "fex.launch-policy.v1", "fex.command-open.v1"])
+        let path = #"C:\Docs\Release  Notes.txt"#
+        let line = #"C:\Windows\SYSTEM32\Notepad.exe "# + path
+        let rawEXE = try Program.command(line, in: prefix, onRunner: true)
+        XCTAssertNil(FEXCommandTarget(rawEXE, hello: hello), "raw saved argv must not skip the document check")
+        let item = try XCTUnwrap(FEXCommandTarget.parse(line, in: prefix))
+        let saved = try JSONDecoder().decode(Program.self, from: JSONEncoder().encode(item))
+        XCTAssertEqual(FEXCommandTarget(saved, hello: hello), .guestDocument)
+        XCTAssertEqual(saved.windowsPath, path)
+        XCTAssertTrue(saved.arguments.isEmpty && saved.workingDirectory.isEmpty)
+        let input = Data(saved.windowsPath.utf8)
+        sandbox.write("other", to: drive.appendingPathComponent("Docs/Release Notes.txt"))
+        XCTAssertThrowsError(try check(input), "do not rebuild a different filename from split argv")
+        sandbox.write("fixture", to: drive.appendingPathComponent("Docs/Release  Notes.txt"))
+        try check(input)
+        let alias = drive.appendingPathComponent("windows/system32/NOTEPAD.exe.")
+        sandbox.write("shadow", to: alias)
+        XCTAssertThrowsError(try check(input))
+        try fm.removeItem(at: alias)
+        var forged = try Data(contentsOf: reference)
+        forged[forged.count - 1] ^= 1
+        try forged.write(to: editor)
+        XCTAssertThrowsError(try check(input))
+    }
+
     func testRawUTF8AndTheInheritedExclusiveLockAreRequired() throws {
         let other = try DarwinFEXLocalDirectory(state)
         let inherited = dup(lock)

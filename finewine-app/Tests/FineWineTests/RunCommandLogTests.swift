@@ -121,7 +121,8 @@ final class RunCommandLogTests: XCTestCase {
         run.logging = true
         for path in [#"C:\Notes.txt"#, #"c:\目录 A\设置 & B.InI"#] {
             let literal = ProgramScanner.quotedArgument(path)
-            for line in [literal, "notepad " + literal, "NOTEPAD.ExE " + literal] {
+            for line in [literal, "notepad " + literal, "NOTEPAD.ExE " + literal,
+                         #"c:\WINDOWS\System32\Notepad "# + literal, #""C:\Windows\system32\notepad.exe" "# + literal] {
                 XCTAssertNil(run.fexTool(line, in: x64, hello: hello))
                 let candidate = try XCTUnwrap(run.fexCommand(line, in: x64, hello: hello), line)
                 let doc = try candidate.validated()
@@ -156,6 +157,50 @@ final class RunCommandLogTests: XCTestCase {
         XCTAssertNil(run.fexCommand(#"notepad C:\Notes.txt"#, in: shared, hello: hello))
         XCTAssertNil(run.fexCommand(#"C:\Notes.txt"#, in: shared, hello: hello))
         XCTAssertNotNil(run.fexCommand(#"C:\existing.exe"#, in: shared, hello: hello))
+    }
+
+    func testPastedPrivateDocumentKeepsSpacesAcrossRunSaveAndEdit() throws {
+        let x64 = prefix()
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                features: ["fex.darwin.v1", "fex.display.v1", "fex.command-open.v1", "fex.launch-policy.v1"])
+        let run = RunCommandTarget(prefixID: x64.id)
+        let path = #"C:\Program Files (x86)\My App\用户  设置.InI"#
+        var shared = x64
+        shared.metadata.settings.keepsFEXDownloadsPrivate = false
+        for line in [path, "notepad " + path, "  NOTEPAD.exe\t" + path, #"C:\Windows\SYSTEM32\Notepad.ExE "# + path] {
+            let candidate = try XCTUnwrap(run.fexCommand(line, in: x64, hello: hello), line)
+            let doc = try candidate.validated()
+            XCTAssertEqual(doc.windowsPath, path)
+            XCTAssertEqual(doc.name, "用户  设置")
+            XCTAssertEqual(FEXCommandTarget(doc, hello: hello), .guestDocument)
+            XCTAssertNil(run.fexCommand(line, in: shared, hello: hello))
+            let saved = try candidate.validated(as: "Preferences")
+            let edit = ProgramEditTarget(prefix: x64, original: saved, revision: 0)
+            XCTAssertEqual(edit.launchText, ProgramScanner.quotedArgument(path))
+            let fields = edit.launchInput(saved, text: line)
+            XCTAssertEqual(fields.arguments, "")
+            XCTAssertEqual(try edit.validated(fields.program, arguments: fields.arguments, in: x64, hello: hello), saved)
+        }
+    }
+
+    func testPastedDocumentDoesNotAbsorbSwitchesExtraFilesOrExecutableArguments() throws {
+        let x64 = prefix()
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                features: ["fex.darwin.v1", "fex.launch-policy.v1", "fex.command-open.v1"])
+        let run = RunCommandTarget(prefixID: x64.id)
+        for first in ["", "notepad ", #"C:\windows\system32\notepad.exe "#] {
+            for rest in [#"C:\first.txt second.ini"#, #"C:\first.txt C:\other.txt"#, #"C:\first --flag second.ini"#,
+                         #"C:\My Files\x.txt /p"#, #"C:\x & calc.txt"#, #"C:\x | cmd.txt"#, #"C:\x "y.txt""#,
+                         #"C:\My Files\..\x.ini"#, #"C:\Users\user\Downloads\a b.ini"#, #"C:\My Files\CON.txt"#,
+                         #"%TEMP%\My Notes.txt"#, #"Z:\My Notes.txt"#, #"\\server\My Notes.txt"#, "https://example.invalid/a.txt"] {
+                XCTAssertNil(run.fexCommand(first + rest, in: x64, hello: hello), first + rest)
+            }
+        }
+        let line = #"C:\Tools\notepad.exe Read Me.txt"#
+        let other = try XCTUnwrap(run.fexCommand(line, in: x64, hello: hello)).validated()
+        XCTAssertEqual(FEXCommandTarget(other, hello: hello), .guestEXE)
+        XCTAssertEqual(other.windowsPath, #"C:\Tools\notepad.exe"#)
+        XCTAssertEqual(other.arguments, ["Read", "Me.txt"])
     }
 
     func testMSIAndNonEXECommandsNeverReceiveAnEnabledEXELog() throws {
