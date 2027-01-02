@@ -1,0 +1,163 @@
+wsd: honor client reversals during Dock animations
+
+A restore can arrive before AppKit even announces that minimization
+has started. Apply the latest request when the animation finishes.
+Do not report client transitions as new user actions: Wine may have
+already changed state again before it reads the socket.
+
+Test: tests/winemac/run-fex-reopen.sh <prepared wsd>
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -300,4 +300,8 @@
+ @property BOOL relative, clip, fullscreen, transitioning;
+ @property BOOL cursorHidden, miniaturizing;
++/* AppKit can return from miniaturize: before even the Will notification.
++ * Track the client operation and its latest destination separately. */
++@property BOOL clientMiniaturizing, clientMinimized;
++@property(readonly) BOOL clientDockPending;
+ /* fullscreen is the Win32 request. AppKit completes a Space asynchronously. */
+ @property BOOL spaceEntering, spaceExiting, spaceSuppressed, restorePending;
+@@ -725,5 +729,7 @@
+   for (NSNumber *n in [NSWindow windowNumbersWithOptions:0]) {
+     WsdWindow *w = byNumber[n];
+-    if (!w) continue;
++    /* Reordering a window here can cancel its Dock animation before Will.
++     * Its restore calls orderInFront: and recomputes the levels. */
++    if (!w || w.clientDockPending) continue;
+     if ([w floatsForActive:active]) [order insertObject:w atIndex:floating++];
+     else [order addObject:w];
+@@ -1648,5 +1654,6 @@
+   LOG("window %u %s", self.windowId, shown ? "shown by macOS" : "not shown by macOS: its frames wait");
+ }
+-/* Also sent after WINDOW_MINIMIZE (the animation ends later): the client ignores a state it already has. */
++/* Only native actions are input. The client may already have reversed its
++ * request by the time AppKit completes the animation. */
+ - (void)windowWillMiniaturize:(NSNotification *)n {
+   fw_schedule_native_modes();
+@@ -1658,4 +1665,9 @@
+   self.miniaturizing = NO;
+   sync_cursor();
++  if (self.clientMiniaturizing) {
++    self.clientMiniaturizing = NO;
++    if (!self.clientMinimized || self.pendingHide) [self minimize:NO];
++    return;
++  }
+   struct wsd_window_flag f = {self.windowId, 1};
+   [self sendEvent:WSD_EV_MINIMIZE payload:&f len:sizeof(f) extra:nil];
+@@ -1666,7 +1678,12 @@
+   WsdNSWindow *window = (WsdNSWindow *)self.window;
+   self.miniaturizing = NO;
+-  BOOL user = !window.clientRestore;
+-  window.clientRestore = NO;
+-  [self orderInFront:user];
++  if (window.clientRestore) {
++    window.clientRestore = NO;
++    if (self.pendingHide) [self hideNow];
++    else if (self.clientMinimized) [self minimize:YES];
++    else [self orderInFront:NSApp.active && g_focus_wanted == self];
++    return;
++  }
++  [self orderInFront:YES];
+   struct wsd_window_flag f = {self.windowId, 0};
+   [self sendEvent:WSD_EV_MINIMIZE payload:&f len:sizeof(f) extra:nil];
+@@ -1673,7 +1690,18 @@
+ }
++- (BOOL)clientDockPending {
++  return self.clientMiniaturizing || ((WsdNSWindow *)self.window).clientRestore;
++}
+ /* Shows the window in front of wsd's others: at the level of the front one first, which a window of its own level
+  * would stay under (a fullscreen window above the menu bar), then at the level adjust_levels gives it. Without
+  * activate, the key window stays where it is (Win32 SWP_NOACTIVATE, WS_EX_NOACTIVATE). */
+ - (void)orderInFront:(BOOL)activate {
++  /* Ordering in before WillMiniaturize can cancel both notifications.
++   * Let the completion order in and honor any outstanding focus request. */
++  if (self.clientDockPending || self.window.miniaturized) {
++    if (activate) g_focus_wanted = self;
++    if (!self.clientDockPending) [self minimize:NO];
++    return;
++  }
++  if (activate) g_focus_wanted = nil;
+   NSWindow *front = [NSApp windowWithWindowNumber:[NSWindow windowNumbersWithOptions:0].firstObject.integerValue];
+   NSWindow *window = self.window;
+@@ -1785,4 +1813,9 @@
+   self.pendingHide = gen;
+   sync_cursor();
++  /* A restore still in flight would undo an orderOut. Its completion
++   * consumes this hide unless a subsequent SHOW cancels it. */
++  if (g_focus_wanted == self) g_focus_wanted = nil;
++  if (self.clientDockPending) return;
++  if (self.window.miniaturized) { [self minimize:NO]; return; }
+   __weak WsdWindow *ww = self;
+   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, HIDE_DELAY_NS), dispatch_get_main_queue(), ^{
+@@ -1805,12 +1838,20 @@
+ }
+ - (void)minimize:(BOOL)on {
+-  NSWindow *w = self.window;
++  WsdNSWindow *w = (WsdNSWindow *)self.window;
++  if (on && g_focus_wanted == self) g_focus_wanted = nil;
++  self.clientMinimized = on;
++  if (self.clientDockPending) {
++    if (on) self.pendingHide = 0;
++    return;
++  }
+   /* A hide immediately followed by a minimize still counts as taking a
+    * window off screen. A window created hidden need never have been there. */
+   BOOL visible = on && w.visible;
+   if (on && self.pendingHide) [self hideNow]; /* hidden, then minimized: in that order, as without the delay */
+   if (on && !w.miniaturized && !self.minimizedOut) {
+-    if (w.styleMask & NSWindowStyleMaskMiniaturizable) [w miniaturize:nil];
+-    else {
++    if (w.visible && (w.styleMask & NSWindowStyleMaskMiniaturizable)) {
++      self.clientMiniaturizing = YES;
++      [w miniaturize:nil];
++    } else {
+       self.minimizedOut = YES;
+       self.minimizedFromScreen = visible;
+@@ -1820,5 +1861,5 @@
+     }
+   } else if (!on && w.miniaturized) {
+-    ((WsdNSWindow *)w).clientRestore = YES;
++    w.clientRestore = YES;
+     [w deminiaturize:nil];
+   } else if (!on && self.minimizedOut) {
+@@ -2973,5 +3014,5 @@
+     WsdWindow *w = [self win:m->window_id req:type];
+     if (!w) break;
+-    w.minimizedOut = NO; /* a real hide supersedes a minimize, even before -hideSoon runs */
++    w.minimizedOut = w.clientMinimized = NO; /* SHOW supersedes even an in-flight minimize */
+     if (m->value) {
+       if (w.pendingHide) {
+@@ -3475,5 +3516,10 @@
+     NEED(wsd_window);
+     WsdWindow *w = [self win:m->window_id req:type];
+-    if (!w || !w.shown || ((WsdNSWindow *)w.window).noActivate) break;
++    if (!w || w.pendingHide || ((WsdNSWindow *)w.window).noActivate) break;
++    if (w.clientDockPending) {
++      if (!w.clientMinimized) g_focus_wanted = w;
++      break;
++    }
++    if (!w.shown) break;
+     /* Wine activated the window (SetForegroundWindow, a dialog taking the focus): the key window follows, as Wine's
+      * Mac driver gives it in ActivateWindow. wsd itself becomes active this way only at the game's start; later, a
+@@ -3796,5 +3842,6 @@
+   }
+-  if (w.shown && w.window.canBecomeKeyWindow) [w orderInFront:YES];
++  if (w.clientDockPending) g_focus_wanted = w;
++  else if (w.shown && w.window.canBecomeKeyWindow) [w orderInFront:YES];
+   adjust_levels(YES);
+   if (last.shown) [last logState:"owner-active"];
+   g_cursor_resigning = NO;
+diff --git a/wsd/PROTOCOL.md b/wsd/PROTOCOL.md
+--- a/wsd/PROTOCOL.md
++++ b/wsd/PROTOCOL.md
+@@ -80,5 +80,5 @@
+ | 113 | EV_ERROR | `wsd_ev_error` |
+ | 114 | EV_FRAME | `wsd_window_frame` (MOVE and SIZE set): the user moved or resized the window, or AppKit placed it (content, screen pixels). Not sent for WINDOW_SET_FRAME that lands where asked, nor while fullscreen or in the Dock |
+-| 115 | EV_MINIMIZE | `wsd_window_flag`: 1 the window went into the Dock, 0 it came back (also after WINDOW_MINIMIZE: the client ignores a state it already has) |
++| 115 | EV_MINIMIZE | `wsd_window_flag`: 1 the user minimized the window, 0 the host restored it. Client WINDOW_MINIMIZE requests are not echoed. |
+ | 116 | EV_ZOOM | `wsd_window`: the zoom (green) button; the client maximizes or restores and sets the frame itself |
+ | 117 | EV_DISPLAY | `wsd_hello_reply`: the screen with the menu bar changed size, scale or refresh rate, or a client set a display mode (not sent for its work area alone) |

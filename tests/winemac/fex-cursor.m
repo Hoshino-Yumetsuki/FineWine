@@ -26,6 +26,10 @@ static NSPoint mouse;
 static NSInteger front;
 static uint64_t clock_ns;
 static uint64_t now_ns(void) { return clock_ns; }
+/* Display reconfiguration is deferred to the main queue. Pointer release
+ * must not wait for that work or for a subsequent Dock animation. */
+static BOOL displayPending;
+static void fw_schedule_native_modes(void) { displayPending = YES; }
 static CGError CGAssociateMouseAndMouseCursorPosition(bool associate)
 {
     if (!associate && rejectCapture) return 1;
@@ -96,6 +100,8 @@ static CGPoint warp_point(WsdClient *client, int32_t x, int32_t y) { return CGPo
 @property(strong) NSWindow *window;
 @property(strong) WsdView *view;
 @property BOOL cursorHidden, relative, clip, stalled, minimizedOut, miniaturizing, fullscreen;
+@property BOOL clientMiniaturizing, clientMinimized;
+@property unsigned restoreRequests;
 @property NSRect clipPx;
 @property uint64_t pendingHide, shownNs;
 @property(readonly) BOOL shown;
@@ -123,6 +129,12 @@ static CGPoint warp_point(WsdClient *client, int32_t x, int32_t y) { return CGPo
 - (void)pressHeldModifiers {}
 - (void)releaseHeldKeys {}
 - (void)syncCapsLock:(BOOL)on {}
+- (void)minimize:(BOOL)on
+{
+    assert(!on && self.window.miniaturized);
+    assert(!g_relative_global && !g_cursor_owner && current != blank);
+    ++self.restoreRequests;
+}
 - (void)sendEvent:(uint32_t)t payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra
 {
     if (t == WSD_EV_RELATIVE) ++relativeEvents;
@@ -289,6 +301,14 @@ int main(void)
         assert(g_relative_global && current == blank);
         [game windowWillMiniaturize:nil]; free_pointer();
         game.window.miniaturized = YES; [game windowDidMiniaturize:nil]; free_pointer();
+        game.window.miniaturized = NO; sync_cursor(); assert(g_relative_global);
+        /* A restore was requested before the client minimize finished. */
+        game.clientMiniaturizing = YES;
+        displayPending = NO;
+        [game windowWillMiniaturize:nil]; free_pointer();
+        game.window.miniaturized = YES;
+        [game windowDidMiniaturize:nil]; free_pointer();
+        assert(displayPending && game.restoreRequests == 1);
         game.window.miniaturized = NO; sync_cursor(); assert(g_relative_global);
 #define SUSPEND(field, v) do { __auto_type old = (field); (field) = (v); sync_cursor(); free_pointer(); \
         (field) = old; sync_cursor(); assert(g_relative_global && current == blank); } while (0)
