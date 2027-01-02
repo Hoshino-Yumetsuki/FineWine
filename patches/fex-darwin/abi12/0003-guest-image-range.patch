@@ -5,8 +5,8 @@ upper bound isn't a power of two. Refine the existing probe using only
 non-replacing mappings, to Wine allocation granularity, as in the Voile
 loader. This keeps Wine's top-down reservations out of the host-only tail.
 
-Use the 8 GiB immediately above the end of Wine's randomized DLL pool for
-the server's randomized EXE range, not the top of a bare 47-bit process.
+Place the randomized x64 EXE range just below Wine's DLL pool. Both
+must fit below the guest ELF interval used by native callbacks.
 Keep the original 64K alignment, interval width, randomization and the
 usual conflict handling. The fixed base of non-relocatable images is
 unchanged. Only for the x64 Darwin FEX build.
@@ -49,9 +49,9 @@ diff --git a/server/mapping.c b/server/mapping.c
      {
 -        start = 0x7ff600000000;
 -        end   = 0x7ff800000000;
-+        /* Above ranges64 (see init_memory), below LKD's guest ceiling. */
-+        start = 0x700000000000;
-+        end   = start + 0x200000000;
++        /* Keep the whole EXE range below ranges64 (see init_memory). */
++        end   = 0x600000000000;
++        start = end - 0x200000000;
          if (size >= end - start) return 0;
          end -= size;
      }
