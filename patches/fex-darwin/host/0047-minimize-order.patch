@@ -12,16 +12,23 @@ Generated-by: LLM
 diff --git a/wsd/wsd.m b/wsd/wsd.m
 --- a/wsd/wsd.m
 +++ b/wsd/wsd.m
-@@ -300,4 +300,8 @@
+@@ -300,4 +300,9 @@
  @property BOOL relative, clip, fullscreen, transitioning;
  @property BOOL cursorHidden, miniaturizing;
 +/* AppKit can return from miniaturize: before even the Will notification.
 + * Track the client operation and its latest destination separately. */
 +@property BOOL clientMiniaturizing, clientMinimized;
 +@property(readonly) BOOL clientDockPending;
++@property uint64_t hideAfterDock; /* expired hide generation waiting for restore */
  /* fullscreen is the Win32 request. AppKit completes a Space asynchronously. */
  @property BOOL spaceEntering, spaceExiting, spaceSuppressed, restorePending;
-@@ -725,5 +729,7 @@
+@@ -673,4 +678,5 @@
+ @property BOOL dead;
+ - (void)updateAppIcon;
++- (void)handle:(uint32_t)type data:(const uint8_t *)d len:(uint32_t)n;
+ - (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra;
+ - (void)close;
+@@ -725,5 +731,7 @@
    for (NSNumber *n in [NSWindow windowNumbersWithOptions:0]) {
      WsdWindow *w = byNumber[n];
 -    if (!w) continue;
@@ -30,7 +37,7 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 +    if (!w || w.clientDockPending) continue;
      if ([w floatsForActive:active]) [order insertObject:w atIndex:floating++];
      else [order addObject:w];
-@@ -1648,5 +1654,6 @@
+@@ -1648,5 +1656,6 @@
    LOG("window %u %s", self.windowId, shown ? "shown by macOS" : "not shown by macOS: its frames wait");
  }
 -/* Also sent after WINDOW_MINIMIZE (the animation ends later): the client ignores a state it already has. */
@@ -38,7 +45,7 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 + * request by the time AppKit completes the animation. */
  - (void)windowWillMiniaturize:(NSNotification *)n {
    fw_schedule_native_modes();
-@@ -1658,4 +1665,9 @@
+@@ -1658,4 +1667,9 @@
    self.miniaturizing = NO;
    sync_cursor();
 +  if (self.clientMiniaturizing) {
@@ -48,7 +55,7 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 +  }
    struct wsd_window_flag f = {self.windowId, 1};
    [self sendEvent:WSD_EV_MINIMIZE payload:&f len:sizeof(f) extra:nil];
-@@ -1666,7 +1678,12 @@
+@@ -1666,7 +1680,23 @@
    WsdNSWindow *window = (WsdNSWindow *)self.window;
    self.miniaturizing = NO;
 -  BOOL user = !window.clientRestore;
@@ -56,15 +63,26 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 -  [self orderInFront:user];
 +  if (window.clientRestore) {
 +    window.clientRestore = NO;
-+    if (self.pendingHide) [self hideNow];
-+    else if (self.clientMinimized) [self minimize:YES];
-+    else [self orderInFront:NSApp.active && g_focus_wanted == self];
++    if (self.pendingHide) {
++      if (self.hideAfterDock == self.pendingHide) [self hideNow];
++      return;
++    }
++    if (self.clientMinimized) { [self minimize:YES]; return; }
++    [self orderInFront:NSApp.active && g_focus_wanted == self && window.canBecomeKeyWindow];
++    /* While inactive, let WINDOW_FOCUS decide whether to activate at startup
++     * or wait for a switch back. Ordering in can close the client. */
++    if (g_focus_wanted != self) return;
++    g_focus_wanted = nil;
++    WsdClient *client = self.client;
++    if (client.dead || client.windows[@(self.windowId)] != self) return;
++    struct wsd_window focus = {self.windowId};
++    [client handle:WSD_WINDOW_FOCUS data:(const uint8_t *)&focus len:sizeof(focus)];
 +    return;
 +  }
 +  [self orderInFront:YES];
    struct wsd_window_flag f = {self.windowId, 0};
    [self sendEvent:WSD_EV_MINIMIZE payload:&f len:sizeof(f) extra:nil];
-@@ -1673,7 +1690,18 @@
+@@ -1673,7 +1703,18 @@
  }
 +- (BOOL)clientDockPending {
 +  return self.clientMiniaturizing || ((WsdNSWindow *)self.window).clientRestore;
@@ -83,17 +101,22 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 +  if (activate) g_focus_wanted = nil;
    NSWindow *front = [NSApp windowWithWindowNumber:[NSWindow windowNumbersWithOptions:0].firstObject.integerValue];
    NSWindow *window = self.window;
-@@ -1785,4 +1813,9 @@
+@@ -1785,8 +1826,13 @@
    self.pendingHide = gen;
    sync_cursor();
-+  /* A restore still in flight would undo an orderOut. Its completion
-+   * consumes this hide unless a subsequent SHOW cancels it. */
 +  if (g_focus_wanted == self) g_focus_wanted = nil;
-+  if (self.clientDockPending) return;
-+  if (self.window.miniaturized) { [self minimize:NO]; return; }
    __weak WsdWindow *ww = self;
    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, HIDE_DELAY_NS), dispatch_get_main_queue(), ^{
-@@ -1805,12 +1838,20 @@
+     WsdWindow *w = ww;
+-    if (w.pendingHide == gen) [w hideNow];
++    if (w.pendingHide != gen) return;
++    /* A restore can undo orderOut. Wait for both the delay and the Dock. */
++    if (w.clientDockPending) w.hideAfterDock = gen;
++    else [w hideNow];
+   });
++  if (!self.clientDockPending && self.window.miniaturized) [self minimize:NO];
+ }
+@@ -1805,12 +1851,20 @@
  }
  - (void)minimize:(BOOL)on {
 -  NSWindow *w = self.window;
@@ -117,21 +140,29 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 +    } else {
        self.minimizedOut = YES;
        self.minimizedFromScreen = visible;
-@@ -1820,5 +1861,5 @@
+@@ -1820,5 +1874,5 @@
      }
    } else if (!on && w.miniaturized) {
 -    ((WsdNSWindow *)w).clientRestore = YES;
 +    w.clientRestore = YES;
      [w deminiaturize:nil];
    } else if (!on && self.minimizedOut) {
-@@ -2973,5 +3014,5 @@
+@@ -2973,5 +3027,5 @@
      WsdWindow *w = [self win:m->window_id req:type];
      if (!w) break;
 -    w.minimizedOut = NO; /* a real hide supersedes a minimize, even before -hideSoon runs */
 +    w.minimizedOut = w.clientMinimized = NO; /* SHOW supersedes even an in-flight minimize */
      if (m->value) {
        if (w.pendingHide) {
-@@ -3475,5 +3516,10 @@
+@@ -2982,4 +3036,6 @@
+       BOOL activate = m->value == 1;
+-      if (activate && w.popupOwner && !NSApp.active && g_ever_active) {
++      /* Request startup activation only once, when the window can take focus. */
++      if (activate && !NSApp.active &&
++          (g_ever_active ? w.popupOwner != nil : w.clientDockPending || w.window.miniaturized)) {
+         g_focus_wanted = w;
+         activate = NO;
+@@ -3475,5 +3531,10 @@
      NEED(wsd_window);
      WsdWindow *w = [self win:m->window_id req:type];
 -    if (!w || !w.shown || ((WsdNSWindow *)w.window).noActivate) break;
@@ -143,7 +174,7 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 +    if (!w.shown) break;
      /* Wine activated the window (SetForegroundWindow, a dialog taking the focus): the key window follows, as Wine's
       * Mac driver gives it in ActivateWindow. wsd itself becomes active this way only at the game's start; later, a
-@@ -3796,5 +3842,6 @@
+@@ -3796,5 +3857,6 @@
    }
 -  if (w.shown && w.window.canBecomeKeyWindow) [w orderInFront:YES];
 +  if (w.clientDockPending) g_focus_wanted = w;
