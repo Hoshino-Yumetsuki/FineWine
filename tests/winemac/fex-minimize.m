@@ -46,6 +46,13 @@ static BOOL complete(NSWindow *window, BOOL minimized, void (^request)(void))
     return done && window.miniaturized == minimized;
 }
 
+static BOOL hidden(NSWindow *window)
+{
+    uint64_t deadline = now_ns() + NSEC_PER_SEC;
+    while (window.visible && now_ns() < deadline) pump(0.01);
+    return !window.visible;
+}
+
 static int exercise(DockClient *client)
 {
     struct wsd_window_create create = {1, 400, 220, WSD_STYLE_TITLED | WSD_STYLE_MINIATURIZABLE | WSD_STYLE_NOACTIVATE};
@@ -99,9 +106,20 @@ static int exercise(DockClient *client)
     CHECK(complete(window, YES, ^{ guest(client, YES); }));
     CHECK(complete(window, YES, ^{ guest(client, NO); guest(client, YES); }));
     CHECK(complete(window, NO, ^{ guest(client, NO); REQUEST(WSD_WINDOW_SHOW, hide); }));
-    CHECK(!window.visible && !client.failed && client.minimizes == 1 && client.restores == 1);
+    CHECK(hidden(window) && !client.failed && client.minimizes == 1 && client.restores == 1);
     REQUEST(WSD_WINDOW_SHOW, show);
     CHECK(window.visible && !window.miniaturized && !client.failed);
+
+    /* A fast restore can finish between a hide and a restyle's re-show.
+     * Deliver the notification in this turn, before the hide deadline. */
+    ((WsdNSWindow *)window).clientRestore = YES;
+    REQUEST(WSD_WINDOW_SHOW, hide);
+    [client.windows[@1] windowDidDeminiaturize:
+        [NSNotification notificationWithName:NSWindowDidDeminiaturizeNotification object:window]];
+    CHECK(window.visible);
+    REQUEST(WSD_WINDOW_SHOW, show);
+    pump(2.0 * HIDE_DELAY_NS / NSEC_PER_SEC);
+    CHECK(window.visible && !client.failed && client.minimizes == 1 && client.restores == 1);
 
     /* Restyle before the restore finishes. A borderless hide does not
      * send its own MINIMIZE(0); SHOW must supersede the queued minimize. */
@@ -120,9 +138,7 @@ static int exercise(DockClient *client)
     guest(client, NO);
     CHECK(window.visible && !window.miniaturized);
     REQUEST(WSD_WINDOW_SHOW, hide);
-    uint64_t deadline = now_ns() + NSEC_PER_SEC;
-    while (window.visible && now_ns() < deadline) pump(0.01);
-    CHECK(!window.visible && !client.failed && client.minimizes == 1 && client.restores == 1);
+    CHECK(hidden(window) && !client.failed && client.minimizes == 1 && client.restores == 1);
     puts("minimize: guest reversals, native actions, hide and reshow passed");
     return 0;
 }
