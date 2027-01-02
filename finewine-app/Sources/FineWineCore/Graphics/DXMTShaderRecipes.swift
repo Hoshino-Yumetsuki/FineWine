@@ -27,7 +27,7 @@ public struct DXMTShaderRecipes {
         value.utf8.count == length && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    struct Function: Decodable {
+    struct Function: Codable {
         let name, library: String
         var valid: Bool {
             isHex(library, length: 64) && !name.isEmpty && name.utf8.count <= 255 &&
@@ -35,7 +35,7 @@ public struct DXMTShaderRecipes {
         }
     }
 
-    struct Color: Decodable {
+    struct Color: Codable {
         let format, mask, rgb, alpha, srcRGB, dstRGB, srcAlpha, dstAlpha: UInt
         let blend: Bool
 
@@ -57,7 +57,7 @@ public struct DXMTShaderRecipes {
         }
     }
 
-    struct Render: Decodable {
+    struct Render: Codable {
         let colors: [Color]
         let fragmentBuffers: UInt32
         let depth, stencil, topology, partition, step, winding: UInt
@@ -90,8 +90,8 @@ public struct DXMTShaderRecipes {
         for i in 0..<31 where mask & (1 << i) != 0 { buffers[i].mutability = .immutable }
     }
 
-    struct Recipe: Decodable {
-        enum Kind: String, Decodable { case compute, render }
+    struct Recipe: Codable {
+        enum Kind: String, Codable { case compute, render }
         let version: Int
         let driver: String
         let kind: Kind
@@ -130,6 +130,17 @@ public struct DXMTShaderRecipes {
         return data
     }
 
+    static func readRecipe(_ key: String, at fd: Int32) throws -> (Data, Recipe) {
+        let data = try read(key, ext: ".dxmtrecipe", at: fd)
+        return (data, try JSONDecoder().decode(Recipe.self, from: data))
+    }
+
+    static func readLibrary(_ key: String, at fd: Int32) throws -> Data {
+        let binary = try read(key, ext: ".metallib", at: fd)
+        guard binary.starts(with: "MTLB".utf8) else { throw Failure.invalid }
+        return binary
+    }
+
     /// Reuse the existing preparer's stop/result contract. Invalid or incomplete
     /// records are never marked warm, and never block an independent pipeline.
     func visit(stop: () -> Bool, build: (Recipe, (String) throws -> Data) throws -> Bool) throws -> ShaderPreparer.Result {
@@ -152,15 +163,10 @@ public struct DXMTShaderRecipes {
             let ext = ".dxmtrecipe"
             guard name.hasSuffix(ext) else { continue }
             do {
-                let data = try Self.read(String(name.dropLast(ext.count)), ext: ext, at: fd)
-                let recipe = try JSONDecoder().decode(Recipe.self, from: data)
+                let (_, recipe) = try Self.readRecipe(String(name.dropLast(ext.count)), at: fd)
                 if recipe.driver != driver { result.skipped += 1; continue }
                 try recipe.validate(driver: driver)
-                let built = try build(recipe) { key in
-                    let binary = try Self.read(key, ext: ".metallib", at: fd)
-                    guard binary.starts(with: "MTLB".utf8) else { throw Failure.invalid }
-                    return binary
-                }
+                let built = try build(recipe) { try Self.readLibrary($0, at: fd) }
                 if built { result.built += 1 } else { result.skipped += 1 }
             } catch { result.failed += 1 }
         }

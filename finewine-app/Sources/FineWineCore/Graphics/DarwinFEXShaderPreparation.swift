@@ -29,13 +29,17 @@ public struct DarwinFEXShaderPreparation: Codable, Sendable {
 
     /// Never infer support from a DXMT file name, archive or shader IPC alone.
     public static func pending(for prefix: Prefix, runtime: WineRuntime?, stamp: String) throws -> Self? {
-        guard FEXProgramDraft.supports(prefix.metadata), ShaderPreparation.isLocalShaderPath(prefix.directory),
-              ShaderPreparation.prepares, prefix.metadata.settings.metalPipelineArchive, let runtime, runtime.isRunner,
-              runtime.id == RuntimeStore.fexRunnerID, ShaderPreparation.isLocalShaderPath(runtime.root),
-              let hello = runtime.runnerHello, supports(hello),
-              let driver = driverID(in: runtime.root) else { return nil }
+        guard let runtime, let driver = recipeDriver(for: prefix, runtime: runtime) else { return nil }
         return try pending(for: prefix, runtime: runtime.root, driver: driver, stamp: stamp,
                            caches: DarwinFEXShaderCaches())
+    }
+
+    static func recipeDriver(for prefix: Prefix, runtime: WineRuntime) -> String? {
+        guard FEXProgramDraft.supports(prefix.metadata), ShaderPreparation.isLocalShaderPath(prefix.directory),
+              ShaderPreparation.prepares, prefix.metadata.settings.metalPipelineArchive, runtime.isRunner,
+              runtime.id == RuntimeStore.fexRunnerID, ShaderPreparation.isLocalShaderPath(runtime.root),
+              let hello = runtime.runnerHello, supports(hello) else { return nil }
+        return driverID(in: runtime.root)
     }
 
     private static func driverID(in runtime: URL) -> String? {
@@ -53,7 +57,7 @@ public struct DarwinFEXShaderPreparation: Codable, Sendable {
     // Snapshot names and file identities. The recording bridge publishes only
     // immutable files. A clear/recreate, new recording, archive eviction, new
     // driver or OS/GPU change invalidates a successful preparation receipt.
-    private struct Snapshot {
+    struct Snapshot {
         let state: DarwinFEXLocalDirectory
         let records: DarwinFEXLocalDirectory
         let archives: DarwinFEXLocalDirectory

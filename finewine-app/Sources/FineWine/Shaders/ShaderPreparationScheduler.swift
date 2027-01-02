@@ -17,20 +17,41 @@ enum ShaderPreparationScope: Equatable, Sendable {
         allowsSharedLists && requested()
     }
 
+    func showsSharedOptions(in prefixes: [Prefix]) -> Bool {
+        allowsSharedLists && (prefixes.isEmpty || prefixes.contains { !$0.metadata.looksLikeRunnerPrefix })
+    }
+
+    /// The local picker is available in both builds. Gate the prefix before runtime lookup,
+    /// and let the worker verify the runner's receipts and actual renderer off the UI thread.
+    func localRuntime(for prefix: Prefix, localRoot: URL, runtimeFor: (Prefix) -> WineRuntime?) -> WineRuntime? {
+        guard DarwinFEXShaderList.supports(prefix, localRoot: localRoot), let runtime = runtimeFor(prefix),
+              runtime.isRunner, runtime.id == RuntimeStore.fexRunnerID else { return nil }
+        return runtime
+    }
+
     func candidates(in prefixes: [Prefix], localRoot: URL,
                     runtimeFor: (Prefix) -> WineRuntime?) -> [(Prefix, WineRuntime?)] {
         if self == .standard { return prefixes.map { ($0, runtimeFor($0)) } }
-        guard localRoot.isFileURL, (localRoot.host ?? "").isEmpty else { return [] }
         return prefixes.compactMap { prefix in
-            guard FEXProgramDraft.supports(prefix.metadata), prefix.place == .thisMac,
-                  prefix.metadata.settings.metalPipelineArchive,
-                  prefix.directory.isFileURL, (prefix.directory.host ?? "").isEmpty,
-                  prefix.directory.deletingLastPathComponent().path == localRoot.path,
-                  !prefix.directory.lastPathComponent.isEmpty, !prefix.directory.lastPathComponent.hasPrefix("."),
-                  let runtime = runtimeFor(prefix), runtime.isRunner, runtime.id == RuntimeStore.fexRunnerID else { return nil }
-            // pending() checks local-only paths, the two receipts, driver, UUID and state owner.
-            return (prefix, runtime)
+            localRuntime(for: prefix, localRoot: localRoot, runtimeFor: runtimeFor).map { (prefix, $0) }
         }
+    }
+}
+
+/// Only automatically discovered KK offers have persistent notification history.
+extension ShaderListSync.Offer {
+    private static let offersShownKey = "ShaderListOffersShown"
+
+    /// Persist only a content fingerprint. Neither a path nor a machine name belongs in defaults.
+    func firstPresentation(for id: UUID, defaults: UserDefaults) -> Bool {
+        var shown = defaults.dictionary(forKey: Self.offersShownKey) as? [String: String] ?? [:]
+        let previous = shown[id.uuidString]
+        guard previous != mark else { return false }
+        shown[id.uuidString] = mark
+        defaults.set(shown, forKey: Self.offersShownKey)
+        // Upgrade an existing KK reminder without notifying a second time. A legacy
+        // timestamp/count is never sufficient to authorize an import.
+        return previous != "\(newest)-\(pipelines)"
     }
 }
 
@@ -51,12 +72,16 @@ enum ShaderPreparationScope: Equatable, Sendable {
 @MainActor
 final class ShaderPreparationScheduler: NSObject, ObservableObject {
     static let shared = ShaderPreparationScheduler()
-    private let scope: ShaderPreparationScope = FineWinePaths.isIsolatedDevelopment ? .isolatedFEX : .standard
+    let scope: ShaderPreparationScope = FineWinePaths.isIsolatedDevelopment ? .isolatedFEX : .standard
 
     /// What preparing is doing, for Settings.
     @Published private(set) var status = ""
-    /// Lists another Mac shared, by prefix, waiting for the user.
+    /// Shared offers can be accepted from Settings or their matching notification.
     @Published private(set) var offers: [UUID: ShaderListSync.Offer] = [:]
+    /// A manual selection exists only in memory, never in notifications or shared defaults.
+    @Published private(set) var localOffers: [UUID: DarwinFEXShaderList] = [:]
+    @Published private var listWork: (id: UUID, task: Task<Void, Never>)?
+    var reviewingList: Bool { listWork != nil }
 
     let idleNeeded: TimeInterval = 600
     private var timer: Timer?
@@ -64,7 +89,6 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
     private var job: Process?
     private var scan: Task<Void, Never>?
     private var turn = 0
-    private static let offersShownKey = "ShaderListOffersShown"
     private static let category = "SHADER_LISTS"
     private static let importAction = "IMPORT"
 
@@ -120,8 +144,9 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
 
     func tick() {
         let scope = self.scope
-        if scope.shouldSync(ShaderPreparation.syncs) { syncLists() }
-        else if !offers.isEmpty { offers = [:] }
+        if scope.showsSharedOptions(in: AppModel.shared.prefixes), scope.shouldSync(ShaderPreparation.syncs) { syncLists() }
+        else if !offers.isEmpty { stopSharing() }
+        if !localOffers.isEmpty { localOffers = localOffers.filter { dxmtTarget($0.key) != nil } }
         guard job == nil, scan == nil, mayPrepare else {
             if !ShaderPreparation.prepares { status = "" }
             return
@@ -233,6 +258,9 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
     /// Stops a running preparation (a game is starting, or the setting went off).
     func stop() {
         scan?.cancel()
+        listWork?.task.cancel()
+        listWork = nil
+        if !ShaderPreparation.prepares { localOffers = [:] }
         if let job, job.isRunning { job.terminate() }
     }
 
@@ -241,9 +269,12 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
     private func registerNotifications() {
         let take = UNNotificationAction(identifier: Self.importAction, title: tr("shaderprep.notify_import"))
         AppNotifications.shared.register(UNNotificationCategory(identifier: Self.category, actions: [take], intentIdentifiers: [])) { response in
-            guard let id = (response.notification.request.content.userInfo["prefix"] as? String).flatMap(UUID.init) else { return }
-            if response.actionIdentifier == Self.importAction { ShaderPreparationScheduler.shared.takeOffer(for: id) }
-            else { AppModel.shared.openMainWindow() }
+            let info = response.notification.request.content.userInfo
+            guard let id = (info["prefix"] as? String).flatMap(UUID.init) else { return }
+            if response.actionIdentifier == Self.importAction {
+                guard let mark = info["mark"] as? String else { return }
+                ShaderPreparationScheduler.shared.takeOffer(for: id, mark: mark)
+            } else { AppModel.shared.openMainWindow() }
         }
     }
 
@@ -264,7 +295,6 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
         guard !eligible.isEmpty, let cloud = ShaderListSync.defaultCloudRoot() else { return }
         let sync = ShaderListSync(cloudRoot: cloud)
         let machine = ShaderPreparation.machineID
-        var shown = UserDefaults.standard.dictionary(forKey: Self.offersShownKey) as? [String: String] ?? [:]
         for (prefix, driver) in eligible {
             let store = store(for: prefix)
             let game = sync.gameFolder(for: prefix)
@@ -276,51 +306,102 @@ final class ShaderPreparationScheduler: NSObject, ObservableObject {
                 offers[prefix.id] = nil
                 continue
             }
-            offers[prefix.id] = offer
-            let mark = "\(offer.newest)-\(offer.pipelines)"
-            if shown[prefix.id.uuidString] != mark {
-                shown[prefix.id.uuidString] = mark
-                notify(offer, prefix: prefix)
-            }
+            present(offer, for: prefix)
         }
-        UserDefaults.standard.set(shown, forKey: Self.offersShownKey)
     }
 
-    private func notify(_ offer: ShaderListSync.Offer, prefix: Prefix) {
-        guard scope.allowsSharedLists else { return }
-        let prefixName = prefix.metadata.name
-        let prefixID = prefix.id.uuidString
-        let category = Self.category
+    func stopSharing() { offers = [:] }
+
+    private func present(_ offer: ShaderListSync.Offer, for prefix: Prefix) {
+        guard scope.shouldSync(ShaderPreparation.syncs) else { return }
+        offers[prefix.id] = offer
+        guard offer.firstPresentation(for: prefix.id, defaults: ShaderPreparation.defaults) else { return }
         Task { @MainActor in
             let center = UNUserNotificationCenter.current()
             guard (try? await center.requestAuthorization(options: [.alert])) == true else { return }
+            guard scope.shouldSync(ShaderPreparation.syncs), offers[prefix.id] == offer,
+                  AppModel.shared.prefix(prefix.id) == prefix else { return }
             let content = UNMutableNotificationContent()
-            content.title = tr("shaderprep.notify_title", prefixName)
+            content.title = tr("shaderprep.notify_title", prefix.metadata.name)
             content.body = tr("shaderprep.notify_body", offer.fromName, "\(offer.pipelines)")
-            content.categoryIdentifier = category
-            content.userInfo = ["prefix": prefixID]
-            try? await center.add(UNNotificationRequest(identifier: "shader-lists-\(prefixID)", content: content, trigger: nil))
+            content.categoryIdentifier = Self.category
+            content.userInfo = ["prefix": prefix.id.uuidString, "mark": offer.mark]
+            try? await center.add(UNNotificationRequest(identifier: "shader-lists-\(prefix.id.uuidString)", content: content, trigger: nil))
         }
     }
 
-    /// Takes another Mac's lists into a prefix; preparing then builds them when the Mac is idle.
-    func takeOffer(for prefixID: UUID) {
-        guard scope.shouldSync(ShaderPreparation.syncs), let prefix = AppModel.shared.prefix(prefixID),
-              !AppModel.shared.isRunning(prefix), let driver = driverBuild(for: prefix),
-              let offer = offers[prefixID], let cloud = ShaderListSync.defaultCloudRoot() else { return }
+    func takeOffer(for prefixID: UUID, mark: String) {
+        guard scope.shouldSync(ShaderPreparation.syncs), let offer = offers[prefixID], offer.mark == mark,
+              let prefix = AppModel.shared.prefix(prefixID), !AppModel.shared.isRunning(prefix),
+              let driver = driverBuild(for: prefix), let cloud = ShaderListSync.defaultCloudRoot() else { return }
         let sync = ShaderListSync(cloudRoot: cloud)
         let store = store(for: prefix)
         let game = sync.gameFolder(for: prefix)
-        // A notification can outlive a driver update or a change of runtime.
         guard sync.offer(for: store, game: game, machine: ShaderPreparation.machineID, driver: driver) == offer else {
             offers[prefixID] = nil
             return
         }
-        try? FileManager.default.createDirectory(at: store.listsDirectory, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: store.libsDirectory, withIntermediateDirectories: true)
-        let taken = sync.take(offer, into: store, game: game)
-        guard taken == offer.files.count else { return }
+        guard sync.take(offer, into: store, game: game) == offer.files.count else { return }
         offers[prefixID] = nil
-        status = tr("shaderprep.status_taken", "\(offer.pipelines)", prefix.metadata.name)
+        status = tr("shaderprep.status_taken", "\(offer.pipelines)", prefix.name)
+    }
+
+    // MARK: Explicit local DXMT selections
+
+    /// A manual FEX clear removes the exact libraries that qualified this offer.
+    func discardDXMTOffer(for id: UUID) {
+        if listWork?.id == id {
+            listWork?.task.cancel()
+            listWork = nil
+        }
+        localOffers[id] = nil
+    }
+
+    private func dxmtTarget(_ id: UUID) -> (Prefix, WineRuntime)? {
+        guard ShaderPreparation.prepares else { return nil }
+        let model = AppModel.shared
+        guard let prefix = model.prefix(id), !model.isRunning(prefix), model.busy[id] == nil, model.copies[id] == nil,
+              let runtime = scope.localRuntime(for: prefix, localRoot: model.service.paths.prefixes, runtimeFor: model.runtime(for:))
+        else { return nil }
+        return (prefix, runtime)
+    }
+
+    /// Only explicit file selections enter this path. No folder discovery, automatic upload or
+    /// fallback to KK. Taking rechecks both receipts, driver identity, owner and local libraries.
+    func reviewDXMT(for id: UUID, files: [URL]) {
+        runDXMT(for: id, taking: false) { prefix, runtime in
+            try DarwinFEXShaderList.offer(for: prefix, runtime: runtime, files: files)
+        }
+    }
+
+    func takeDXMT(_ list: DarwinFEXShaderList, for id: UUID) {
+        guard localOffers[id] == list else { return }
+        runDXMT(for: id, taking: true) { prefix, runtime in
+            try list.take(for: prefix, runtime: runtime) ? list : nil
+        }
+    }
+
+    private func runDXMT(for id: UUID, taking: Bool,
+                         operation: @escaping @Sendable (Prefix, WineRuntime) throws -> DarwinFEXShaderList?) {
+        guard listWork == nil, let (prefix, runtime) = dxmtTarget(id) else { return }
+        localOffers[id] = nil
+        let task = Task.detached(priority: .utility) {
+            let list = try? operation(prefix, runtime)
+            await MainActor.run {
+                guard !Task.isCancelled else { return }
+                self.listWork = nil
+                guard let current = self.dxmtTarget(id), current.0 == prefix, current.1 == runtime else { return }
+                guard let list else {
+                    self.status = tr("shaderprep.offer", prefix.name, tr("drive.this_mac"), "0")
+                    return
+                }
+                if taking {
+                    self.status = tr("shaderprep.status_taken", "\(list.pipelines)", prefix.name)
+                } else {
+                    self.localOffers[id] = list
+                }
+            }
+        }
+        listWork = (id, task)
     }
 }

@@ -346,6 +346,7 @@ final class AppModel: ObservableObject {
         if prefix.isFEXMetadataPrefix {
             guard !includingShared else { throw FineWineError(tr("error.destination_unavailable")) }
             _ = try await Task.detached(priority: .utility) { try DarwinFEXShaderCaches.clear(for: prefix) }.value
+            ShaderPreparationScheduler.shared.discardDXMTOffer(for: prefix.id)
             return
         }
         let caches = service.value.shaderCaches

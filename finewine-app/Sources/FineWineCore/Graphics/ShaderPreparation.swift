@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Metal
 
@@ -158,9 +159,13 @@ public struct ShaderRecipeStore {
 
     public static func header(of url: URL) -> Header? {
         guard let text = try? String(contentsOf: url, encoding: .utf8),
-              let first = text.split(separator: "\n").first,
-              let d = (try? JSONSerialization.jsonObject(with: Data(first.utf8))) as? [String: Any],
-              d["header"] != nil else { return nil }
+              let first = text.split(separator: "\n").first else { return nil }
+        return header(first)
+    }
+
+    fileprivate static func header(_ first: Substring) -> Header? {
+        guard let d = (try? JSONSerialization.jsonObject(with: Data(first.utf8))) as? [String: Any],
+              d["header"] as? Int == 1 else { return nil }
         return Header(machine: d["machine"] as? String ?? "?", name: d["name"] as? String ?? "?",
                       os: d["os"] as? String ?? "?", gpu: d["gpu"] as? String ?? "?",
                       driver: d["kk"] as? String ?? "?", time: d["time"] as? Int ?? 0)
@@ -460,21 +465,58 @@ public struct ShaderListSync {
         Set(((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(suffix) })
     }
 
-    static func copy(_ from: URL, to: URL) -> Bool {
+    static func copy(_ from: URL, to: URL, expected: Data? = nil) -> Bool {
+        guard (try? from.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return false }
         try? FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let tmp = to.deletingLastPathComponent().appendingPathComponent(".\(to.lastPathComponent).part")
-        try? FileManager.default.removeItem(at: tmp)
+        let tmp = to.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).part")
         guard (try? FileManager.default.copyItem(at: from, to: tmp)) != nil else { return false }
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        if let expected {
+            guard let data = try? Data(contentsOf: tmp), Data(SHA256.hash(data: data)) == expected else { return false }
+        }
         return (try? FileManager.default.moveItem(at: tmp, to: to)) != nil
     }
 
-    /// The libraries a list file names.
-    static func libraries(of list: URL) -> Set<String> {
-        var out = Set<String>()
-        for d in ShaderRecipeStore.lines(of: list) {
-            for k in ["lib", "vlib", "flib"] { if let v = d[k] as? String { out.insert(v) } }
+    /// A shared KK list is not an arbitrary JSONL file. Validate the whole session,
+    /// including references used as file names, before offering or copying anything.
+    private struct List {
+        let header: ShaderRecipeStore.Header
+        let digest: Data
+        var keys = Set<String>()
+        var libraries = Set<String>()
+
+        init?(_ file: URL) {
+            guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+                  let data = try? Data(contentsOf: file), let text = String(data: data, encoding: .utf8) else { return nil }
+            let lines = text.split(separator: "\n")
+            guard lines.count > 1, let header = ShaderRecipeStore.header(lines[0]),
+                  !header.machine.isEmpty, file.lastPathComponent.hasPrefix(header.machine + "-") else { return nil }
+            self.header = header
+            digest = Data(SHA256.hash(data: data))
+            for line in lines.dropFirst() {
+                guard let d = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+                      d["header"] == nil, let key = d["k"] as? String, !key.isEmpty, d["cache"] is String,
+                      let type = d["t"] as? String, type == "c" || type == "r",
+                      d[type == "c" ? "lib" : "vlib"] is String else { return nil }
+                keys.insert(key)
+                for field in ["lib", "vlib", "flib"] where d[field] != nil {
+                    guard let name = d[field] as? String, !name.isEmpty,
+                          name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
+                    libraries.insert(name)
+                }
+            }
         }
-        return out
+    }
+
+    /// A shared library can appear in several sessions in the same batch.
+    private static func copyLibraries(_ list: List, from: URL, to: URL, have: inout Set<String>) -> Bool {
+        for key in list.libraries {
+            let name = key + ".msl.z"
+            if have.contains(name) { continue }
+            guard copy(from.appendingPathComponent(name), to: to.appendingPathComponent(name)) else { return false }
+            have.insert(name)
+        }
+        return true
     }
 
     /// Copies this Mac's finished list files, and the libraries they name, that the cloud folder
@@ -483,71 +525,69 @@ public struct ShaderListSync {
     public func upload(from store: ShaderRecipeStore, game: URL, machine: String, driver: String? = nil) -> Int {
         let cloudLists = game.appendingPathComponent("lists"), cloudLibs = game.appendingPathComponent("libs")
         let haveLists = Self.names(in: cloudLists, suffix: ".jsonl")
-        let haveLibs = Self.names(in: cloudLibs, suffix: ".msl.z")
+        var haveLibs = Self.names(in: cloudLibs, suffix: ".msl.z")
+        let before = haveLibs.count
         var sent = 0
-        for list in store.listFiles() where list.lastPathComponent.hasPrefix(machine + "-") && !haveLists.contains(list.lastPathComponent) {
-            if let driver {
-                guard let header = ShaderRecipeStore.header(of: list), header.driver == driver, header.machine == machine
-                else { continue }
-            }
-            // Libraries first: a list on the other Mac never names a library that is not there.
-            var complete = true
-            for lib in Self.libraries(of: list) where !haveLibs.contains("\(lib).msl.z") {
-                let src = store.libsDirectory.appendingPathComponent("\(lib).msl.z")
-                if Self.copy(src, to: cloudLibs.appendingPathComponent("\(lib).msl.z")) { sent += 1 } else { complete = false }
-            }
-            if complete, Self.copy(list, to: cloudLists.appendingPathComponent(list.lastPathComponent)) { sent += 1 }
+        for file in store.listFiles() where file.lastPathComponent.hasPrefix(machine + "-") && !haveLists.contains(file.lastPathComponent) {
+            guard let list = List(file), list.header.machine == machine, driver == nil || list.header.driver == driver,
+                  Self.copyLibraries(list, from: store.libsDirectory, to: cloudLibs, have: &haveLibs) else { continue }
+            if Self.copy(file, to: cloudLists.appendingPathComponent(file.lastPathComponent)) { sent += 1 }
         }
-        return sent
+        return sent + haveLibs.count - before
     }
 
-    /// Lists another Mac shared that this prefix does not have, made with the same driver build
-    /// (only that one writes the same Metal source), newest first.
     public struct Offer: Equatable, Sendable {
-        public var files: [URL]
-        public var fromName: String
-        public var newest: Int
-        public var pipelines: Int
+        public let files: [URL]
+        public let fromName: String
+        public let newest: Int
+        public let pipelines: Int
+        public let mark: String
+        fileprivate let game: URL
+        fileprivate let destination: URL
+        fileprivate let digests: [Data]
     }
 
+    /// Offer only sessions made on another Mac by the same KK driver, with genuinely new keys.
     public func offer(for store: ShaderRecipeStore, game: URL, machine: String, driver: String) -> Offer? {
         let local = Set(store.listFiles().map(\.lastPathComponent))
         let lists = game.appendingPathComponent("lists")
         let files = ((try? FileManager.default.contentsOfDirectory(at: lists, includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.pathExtension == "jsonl" && !$0.lastPathComponent.hasPrefix(machine + "-") && !local.contains($0.lastPathComponent) }
-        var chosen: [(URL, ShaderRecipeStore.Header)] = []
-        for file in files {
-            guard let header = ShaderRecipeStore.header(of: file), header.driver == driver else { continue }
-            chosen.append((file, header))
-        }
-        guard !chosen.isEmpty else { return nil }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard !files.isEmpty else { return nil }
         let known = Set(store.recipes().map(\.key))
-        var newKeys = Set<String>()
-        for (file, _) in chosen {
-            for d in ShaderRecipeStore.lines(of: file) {
-                if let k = d["k"] as? String, !known.contains(k) { newKeys.insert(k) }
-            }
+        var chosen: [URL] = [], digests: [Data] = [], newKeys = Set<String>()
+        var newest: ShaderRecipeStore.Header?
+        for file in files {
+            guard let list = List(file), list.header.driver == driver, list.header.machine != machine,
+                  !list.keys.isSubset(of: known) else { continue }
+            chosen.append(file)
+            digests.append(list.digest)
+            newKeys.formUnion(list.keys.subtracting(known))
+            if newest.map({ $0.time < list.header.time }) ?? true { newest = list.header }
         }
-        guard !newKeys.isEmpty else { return nil }
-        let newest = chosen.max { $0.1.time < $1.1.time }!
-        return Offer(files: chosen.map(\.0).sorted { $0.lastPathComponent < $1.lastPathComponent },
-                     fromName: newest.1.name, newest: newest.1.time, pipelines: newKeys.count)
+        guard let newest else { return nil }
+        // Time and count alone cannot bind a notification to the session the user saw.
+        var hash = SHA256()
+        hash.update(data: Data(game.lastPathComponent.utf8))
+        for digest in digests { hash.update(data: digest) }
+        hash.update(data: Data(newKeys.sorted().joined(separator: "\0").utf8))
+        return Offer(files: chosen, fromName: newest.name, newest: newest.time, pipelines: newKeys.count,
+                     mark: "kk-v1-" + Data(hash.finalize()).base64EncodedString(), game: game,
+                     destination: store.root, digests: digests)
     }
 
     /// Brings an offer's lists, and the libraries they name, into the prefix. Returns the lists taken.
     @discardableResult
     public func take(_ offer: Offer, into store: ShaderRecipeStore, game: URL) -> Int {
+        guard offer.game == game, offer.destination == store.root else { return 0 }
         let cloudLibs = game.appendingPathComponent("libs")
-        let haveLibs = Self.names(in: store.libsDirectory, suffix: ".msl.z")
+        var haveLibs = Self.names(in: store.libsDirectory, suffix: ".msl.z")
         var taken = 0
-        for list in offer.files {
-            var complete = true
-            for lib in Self.libraries(of: list) where !haveLibs.contains("\(lib).msl.z") {
-                if !Self.copy(cloudLibs.appendingPathComponent("\(lib).msl.z"), to: store.libsDirectory.appendingPathComponent("\(lib).msl.z")) {
-                    complete = false     // not downloaded from iCloud yet: try again later
-                }
-            }
-            if complete, Self.copy(list, to: store.listsDirectory.appendingPathComponent(list.lastPathComponent)) { taken += 1 }
+        for (file, digest) in zip(offer.files, offer.digests) {
+            guard let list = List(file), list.digest == digest,
+                  Self.copyLibraries(list, from: cloudLibs, to: store.libsDirectory, have: &haveLibs) else { continue }
+            if Self.copy(file, to: store.listsDirectory.appendingPathComponent(file.lastPathComponent), expected: digest) { taken += 1 }
         }
         return taken
     }

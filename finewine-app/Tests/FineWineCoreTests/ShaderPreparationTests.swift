@@ -192,3 +192,56 @@ final class ShaderPreparationTests: XCTestCase {
         XCTAssertEqual(result.failed, 1)
     }
 }
+
+extension ShaderPreparationTests {
+    func testTwoSessionsCanShareALibraryInOneUploadAndImport() throws {
+        let source = ShaderRecipeStore(root: root.appendingPathComponent("source"))
+        let target = ShaderRecipeStore(root: root.appendingPathComponent("target"))
+        let sync = ShaderListSync(cloudRoot: root.appendingPathComponent("offline"))
+        let game = sync.cloudRoot.appendingPathComponent("game")
+        for i in 1...2 {
+            let name = "sender-\(i).jsonl"
+            try writeList(source, name: name, machine: "sender", driver: "d1", keys: ["k\(i)"])
+            let url = source.listsDirectory.appendingPathComponent(name)
+            let text = try String(contentsOf: url, encoding: .utf8).replacingOccurrences(of: "libk2", with: "libk1")
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        }
+        XCTAssertEqual(sync.upload(from: source, game: game, machine: "sender", driver: "d1"), 3)
+        let offer = try XCTUnwrap(sync.offer(for: target, game: game, machine: "here", driver: "d1"))
+        XCTAssertEqual(offer.pipelines, 2)
+        XCTAssertEqual(sync.take(offer, into: target, game: game), 2)
+        XCTAssertEqual(target.recipes().map(\.key), ["k1", "k2"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: target.libsDirectory.path), ["libk1.msl.z"])
+        XCTAssertNil(sync.offer(for: target, game: game, machine: "here", driver: "d1"))
+    }
+
+    func testStaleMalformedOrMisdirectedSharedSessionsCannotBeTaken() throws {
+        let sync = ShaderListSync(cloudRoot: root.appendingPathComponent("offline"))
+        let game = sync.cloudRoot.appendingPathComponent("game")
+        let source = ShaderRecipeStore(root: game)
+        let target = ShaderRecipeStore(root: root.appendingPathComponent("target"))
+        let name = "sender-1.jsonl"
+        try writeList(source, name: name, machine: "sender", driver: "d1", keys: ["k1"])
+        func offer() -> ShaderListSync.Offer? { sync.offer(for: target, game: game, machine: "here", driver: "d1") }
+        let original = try XCTUnwrap(offer())
+        XCTAssertEqual(sync.take(original, into: ShaderRecipeStore(root: root), game: game), 0)
+        XCTAssertEqual(sync.take(original, into: target, game: root), 0)
+        try writeList(source, name: name, machine: "sender", driver: "d1", keys: ["k2"])
+        let replacement = try XCTUnwrap(offer())
+        XCTAssertEqual(original.newest, replacement.newest)
+        XCTAssertEqual(original.pipelines, replacement.pipelines)
+        XCTAssertNotEqual(original.mark, replacement.mark)
+        XCTAssertEqual(sync.take(original, into: target, game: game), 0)
+        let file = source.listsDirectory.appendingPathComponent(name)
+        let text = try String(contentsOf: file, encoding: .utf8)
+        for malformed in [text.replacingOccurrences(of: "libk2", with: "../../other"),
+                          text.replacingOccurrences(of: "sender", with: "here"),
+                          text.replacingOccurrences(of: "\"header\":1", with: "\"header\":2"),
+                          text + #"{"kind":"compute","driver":"d1","version":1}"#, text + "{"] {
+            try malformed.write(to: file, atomically: true, encoding: .utf8)
+            XCTAssertNil(offer())
+            XCTAssertEqual(sync.take(replacement, into: target, game: game), 0)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.root.path))
+    }
+}
