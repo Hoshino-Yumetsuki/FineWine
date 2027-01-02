@@ -1,0 +1,54 @@
+winevulkan: pass null memory through when binding a swapchain image
+
+vkBindImageMemory2 and vkBindImageMemory2KHR take the backing memory from
+VkBindImageMemorySwapchainInfoKHR when an application binds an image to a
+swapchain slot. The memory field must then be VK_NULL_HANDLE. Wine tried to
+unwrap that handle before converting the chain and hit an access violation
+in the Unix call.
+
+The registry marks this field noautovalidity, not optional. Use the existing
+optional handle conversion for this field only, in both guest widths. The
+driver still receives the swapchain and index, and ordinary bindings still
+unwrap the application's memory object.
+
+Test: tests/runtime/vulkan-upscale.c, run as vulkan-upscale 1 alias.
+
+Generated-by: LLM
+
+diff --git a/dlls/winevulkan/make_vulkan b/dlls/winevulkan/make_vulkan
+--- a/dlls/winevulkan/make_vulkan
++++ b/dlls/winevulkan/make_vulkan
+@@ -1790,6 +1790,12 @@ class Record(Type):
+         returnedonly = "returnedonly" in struct.attrib
+         members = filter(is_api_supported, struct.findall("member"))
+         members = [VkMember.from_xml(member, returnedonly) for member in members]
++
++        # VkBindImageMemorySwapchainInfoKHR supplies the memory instead of a handle.
++        if struct.get("name") == "VkBindImageMemoryInfo":
++            for member in members:
++                if member.name == "memory":
++                    member.optional = True
+ 
+         # don't flag dynamic arrays with input/output lengths as returnedonly
+         for member in filter(lambda m: m.returnedonly, members):
+diff --git a/dlls/winevulkan/vulkan_thunks.c b/dlls/winevulkan/vulkan_thunks.c
+--- a/dlls/winevulkan/vulkan_thunks.c
++++ b/dlls/winevulkan/vulkan_thunks.c
+@@ -12397,7 +12397,7 @@ static void convert_VkBindImageMemoryInfo_win64_to_host(struct conversion_context *ctx, const VkBindImageMemoryInfo *in, VkBindImageMemoryInfo *out)
+     out->sType = in->sType;
+     out->pNext = NULL;
+     out->image = in->image;
+-    out->memory = vulkan_device_memory_from_handle(in->memory)->host.device_memory;
++    out->memory = in->memory ? vulkan_device_memory_from_handle(in->memory)->host.device_memory : 0;
+     out->memoryOffset = in->memoryOffset;
+ 
+     for (in_header = (void *)in->pNext; in_header; in_header = (void *)in_header->pNext)
+@@ -12488,7 +12488,7 @@ static void convert_VkBindImageMemoryInfo_win32_to_host(struct conversion_context *ctx, const VkBindImageMemoryInfo32 *in, VkBindImageMemoryInfo *out)
+     out->sType = in->sType;
+     out->pNext = NULL;
+     out->image = in->image;
+-    out->memory = vulkan_device_memory_from_handle(in->memory)->host.device_memory;
++    out->memory = in->memory ? vulkan_device_memory_from_handle(in->memory)->host.device_memory : 0;
+     out->memoryOffset = in->memoryOffset;
+ 
+     for (in_header = UlongToPtr(in->pNext); in_header; in_header = UlongToPtr(in_header->pNext))
