@@ -386,8 +386,16 @@ or mismatched digest withholds the feature. The digest is not a mode or a launch
 `presentation.plan` in `backend.json` also pins the `FineWineRunnerPlan` executable.
 For matching WSD and plan digests, `presentation.metalFX: true` enables spatial
 scaling and `presentation.shaderIPC` must match the native DXMT digest for the
-shader overlay. These flags identify packaged implementations, not a device or
+shader overlay. When the current packager seals the same renderer for the pipeline
+archive, `shaderIPC: "settings"` explicitly references the SHA-256 under the fixed
+`presentation.settings["graphics/dxmt-native.framework/Versions/A/dxmt-native"]`
+key. It is not a path. The executable must still match on each preflight. Older
+packages use an inline digest. These flags identify implementations, not a device or
 per-game support guarantee. Older packages without them keep their previous UI.
+
+The independent `fex.activation-fixes.v1` receipt binds the plan, relay and WSD
+for the fullscreen focus handoff. `FINEWINE_ACTIVATION_FIXES=0` opts out in WSD
+only; `FINEWINE_FORCE_ACTIVATION=0` controls the startup retry separately.
 
 The plan's `fullScreenMode` sets `FINEWINE_FULLSCREEN` for the display server (WSD) alone.
 An older plan without the field leaves it unset. `space` (the prefix default) requests an AppKit

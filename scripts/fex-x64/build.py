@@ -215,9 +215,13 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
                     all(all(k in data for k in options) for data in (plan, relay))):
                 config['presentation']['compatibilityOptions'] = True
         if shader_activity:
-            dxmt = output / 'graphics/dxmt-native.framework/Versions/A/dxmt-native'
+            dxmt = output / runner['RENDERER']
             image = dxmt.read_bytes()
-            config['presentation']['shaderIPC'] = hashlib.sha256(image).hexdigest()
+            digest = hashlib.sha256(image).hexdigest()
+            # Older readers only accept the inline digest. When both readers
+            # are current reuse the archive's fixed path, never a supplied path.
+            shared = settings and current_relay and digests.get(runner['RENDERER']) == digest
+            config['presentation']['shaderIPC'] = 'settings' if shared else digest
             # Reuse this exact digest. Counters and 0022 predate the writer, so
             # neither is enough to qualify an older renderer for local replay.
             if settings and all(marker in image for marker in (b'FW_DXMT_RECIPES_DIR\0', b'.dxmtrecipe\0')):

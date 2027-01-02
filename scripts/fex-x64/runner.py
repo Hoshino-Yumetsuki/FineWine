@@ -1157,9 +1157,12 @@ def presentation_features(record, *, settings_only=None):
 
     # Cache only this preflight, not the next hello/launch. Names come from
     # the fixed consumer tables, never from the receipt or the prefix.
+    shader = record.get('shaderIPC')
+
     @cache
     def matches(path):
-        return isinstance(receipt, dict) and component_matches(path, receipt.get(path), executable=False)
+        executable = path == RENDERER and shader == 'settings'
+        return isinstance(receipt, dict) and component_matches(path, receipt.get(path), executable=executable)
 
     wanted = settings_only
     if wanted is not None and not LAUNCH_MODES.keys().isdisjoint(wanted):
@@ -1184,7 +1187,8 @@ def presentation_features(record, *, settings_only=None):
         return features  # Launch need not hash the renderer and unrelated Wine modules.
     if record.get('metalFX') is True:
         features.append('fex.metalfx.v1')
-    if component_matches(RENDERER, record.get('shaderIPC')):
+    shader_matches = matches(RENDERER) if shader == 'settings' else component_matches(RENDERER, shader)
+    if shader_matches:
         features.append('fex.shader-overlay.v1')
         if record.get('dxmtRecipes') is True and 'fex.pipeline-archive.v1' in features:
             features.append('fex.dxmt-recipes.v1')

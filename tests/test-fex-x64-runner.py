@@ -473,6 +473,47 @@ print(json.dumps({'plan': settings.get('testID', 'default')}))
             (self.root / path).write_bytes(b'replaced')
             self.assertNotIn(font, features(record))
 
+    def test_shader_receipt_reuses_only_the_fixed_renderer_and_rechecks_each_hello(self):
+        runner, host, app = self.staged_settings()
+        shutil.copy(host, app)
+        relay = self.root / 'run-fex'
+        shutil.copy(RUNNER.with_name('run-fex'), relay)
+        manifest = runpy.run_path(str(RUNNER.with_name('build.py')))['graphics_manifest']
+        path = runner['RENDERER']
+        image = self.root / path
+        image.write_bytes(b'FW_DXMT_RECIPES_DIR\0.dxmtrecipe\0')
+        image.chmod(0o755)
+        overlay, replay = 'fex.shader-overlay.v1', 'fex.dxmt-recipes.v1'
+
+        def seal(settings):
+            manifest(self.root, False, signed_display=host, shader_activity=True, settings=settings)
+            return json.loads((self.root / 'backend.json').read_bytes())['presentation']
+
+        legacy = seal(False)
+        current = seal(True)
+        self.assertEqual(current['shaderIPC'], 'settings')
+        self.assertEqual(current['settings'][path], legacy['shaderIPC'])
+        features = runner['presentation_features']
+        checked = Mock(wraps=runner['component_matches'])
+        with patch.dict(features.__globals__, ROOT=self.root, component_matches=checked):
+            self.assertTrue({overlay, replay}.issubset(features(current)))
+            self.assertEqual(sum(c.args[0] == path for c in checked.call_args_list), 1)
+            self.assertIn(overlay, features(legacy))
+            self.assertNotIn(replay, features(legacy))
+            for bad in (None, True, [], 'settings/' + path, '0' * 64):
+                self.assertNotIn(overlay, features(dict(current, shaderIPC=bad)))
+            del current['settings'][path]
+            self.assertNotIn(overlay, features(current))
+            current['settings'][path] = legacy['shaderIPC']
+            image.chmod(0o644)
+            self.assertNotIn(overlay, features(current))
+            image.chmod(0o755)
+            image.write_bytes(b'stale')
+            self.assertTrue({overlay, replay}.isdisjoint(features(current)))
+        relay.write_bytes(b'previous release')
+        old_relay = seal(True)
+        self.assertEqual(old_relay['shaderIPC'], old_relay['settings'][path])
+
     def test_live_metalfx_requires_signed_marker_plan_and_both_supervisors(self):
         _, host, app = self.staged_settings()
         manifest = runpy.run_path(str(RUNNER.with_name('build.py')))['graphics_manifest']
