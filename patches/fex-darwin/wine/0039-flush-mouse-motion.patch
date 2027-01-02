@@ -1,0 +1,24 @@
+wineobelisk: deliver standalone mouse motion before a button or wheel event
+
+Like winemac, finish each move at the user-driver boundary. Unlike the
+Wayland driver, this socket has no frame event for flushing win32u.
+Do not change raw device selection, button flags, or the cursor grab.
+
+Test: tests/runtime/fex-x64-mouse-motion.py
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -1673,6 +1673,10 @@
+     input.mi.dx = x;
+     input.mi.dy = y;
+     input.mi.mouseData = data;
++    /* WSD sends complete samples, without a frame delimiter. Match
++     * winemac: otherwise win32u holds motion on the reader thread
++     * until a button, wheel or target change flushes it. */
++    if (flags & MOUSEEVENTF_MOVE) flags |= MOUSEEVENTF_MOVE_NOCOALESCE;
+     input.mi.dwFlags = flags;
+     TRACE( "hwnd %p flags %#x %d,%d data %#x\n", hwnd, (UINT)flags, x, y, (UINT)data );
+     NtUserSendHardwareInput( hwnd, 0, &input, 0 );
