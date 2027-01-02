@@ -1,0 +1,58 @@
+wineobelisk: send a changed window rectangle after leaving fullscreen
+
+A single SetWindowPos can leave fullscreen at a new position and size.
+The host first restores the previous windowed frame. Forward changes
+after the fullscreen request, since wsd rejects frame requests while
+fullscreen. Keep the normal move and size comparison for both paths.
+
+Test: tests/runtime/fex-x64-fullscreen-frame.py
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -820,5 +820,18 @@
+ }
+
++static void set_windowed_frame( struct obelisk_win *win, UINT width, UINT height )
++{
++    struct wsd_window_frame frame = { win_id( win ), 0, win->visible.left, win->visible.top, width, height };
++
++    if (win->width != width || win->height != height) frame.flags |= WSD_FRAME_SIZE;
++    if (win->x != win->visible.left || win->y != win->visible.top) frame.flags |= WSD_FRAME_MOVE;
++    if (frame.flags) wsd_send( WSD_WINDOW_SET_FRAME, &frame, sizeof(frame), NULL, 0, -1 );
++    win->width = width;
++    win->height = height;
++    win->x = win->visible.left;
++    win->y = win->visible.top;
++}
++
+ static void OBELISK_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+                                    const struct window_rects *rects, struct window_surface *surface )
+ {
+@@ -892,15 +905,5 @@
+     OffsetRect( &win->client, -rects->visible.left, -rects->visible.top );
+
+-    if (visible && win->created && !fullscreen && !win->fullscreen)
+-    {
+-        struct wsd_window_frame frame = { win_id( win ), 0, rects->visible.left, rects->visible.top, width, height };
+-        if (win->width != width || win->height != height) frame.flags |= WSD_FRAME_SIZE;
+-        if (win->x != rects->visible.left || win->y != rects->visible.top) frame.flags |= WSD_FRAME_MOVE;
+-        if (frame.flags) wsd_send( WSD_WINDOW_SET_FRAME, &frame, sizeof(frame), NULL, 0, -1 );
+-        win->width = width;
+-        win->height = height;
+-        win->x = rects->visible.left;
+-        win->y = rects->visible.top;
+-    }
++    if (visible && win->created && !fullscreen && !win->fullscreen) set_windowed_frame( win, width, height );
+     if (visible && (width > 16384 || height > 16384))
+     {
+@@ -956,4 +959,7 @@
+         wsd_send( WSD_WINDOW_FULLSCREEN, &(struct wsd_window_flag){ win_id( win ), fullscreen }, sizeof(struct wsd_window_flag), NULL, 0, -1 );
+         win->fullscreen = fullscreen;
++        /* wsd restores the old windowed frame on exit. A single SetWindowPos can
++         * leave fullscreen and request a different rectangle in the same call. */
++        if (!fullscreen) set_windowed_frame( win, width, height );
+     }
+ done:
