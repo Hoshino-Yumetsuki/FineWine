@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: LGPL-2.1-or-later
 """Verify the real startup, focus and display branches with synthetic events.
 
-Usage: fex-startup-activation.py PREPARED_WSD_DIR EXPORTED_WINE_SOURCE
+Usage: fex-startup-activation.py PREPARED_WSD_DIR EXPORTED_WINE_SOURCE [--baseline]
 No window server or device is started; link only the Foundation test harness.
 """
 
@@ -23,12 +23,14 @@ def fun(s, a):
 
 
 def run(*args):
-    return subprocess.check_output(
-        args, stderr=subprocess.STDOUT, timeout=45, text=True
-    )
+    try:
+        return subprocess.check_output(args, stderr=subprocess.STDOUT, timeout=45, text=True)
+    except subprocess.CalledProcessError as exc:
+        print(exc.output, file=sys.stderr)
+        raise
 
 
-def check(root, guest_root, folder):
+def check(root, guest_root, folder, *, baseline=False):
     code = (root / "wsd.m").read_text()
     overlay = (root / "FineWineShaderOverlay.h").read_text()
 
@@ -77,15 +79,27 @@ def check(root, guest_root, folder):
     input_source = '#import "FineWineGameInput.h"' in code
     if input_source:
         header = (root / "FineWineGameInput.h").read_text()
-        out("input.inc", fun(header, "static BOOL fw_game_has_key_plane(void)"))
+        plane = "static BOOL fw_game_has_plane(WsdWindow *w)"
+        out("input.inc", (fun(header, plane) if plane in header else "")
+            + fun(header, "static BOOL fw_game_has_key_plane(void)"))
+    game_focus = "static void fw_sync_game_focus(WsdWindow *w, BOOL press) {"
+    assert baseline or (game_focus in code and dock_pending and input_source), "missing focus handoff"
+    if game_focus in code:
+        out("focus.inc", fun(code, "static WsdWindow *cursor_key_window(void) {") + fun(code, game_focus))
+    if dock_pending:
+        out("key.inc", fun(code, "- (void)windowDidBecomeKey:(NSNotification *)n {"))
+        out("button.inc", fun(code, "- (void)button:(NSEvent *)e which:"))
     out(
         "route.inc",
         cut(code, "  case WSD_WINDOW_SHOW: {", "  case WSD_WINDOW_FULLSCREEN: {")
         + cut(code, "  case WSD_WINDOW_FOCUS: {", "  case WSD_SCREEN_SAVER: {"),
     )
+    out("deactivate.inc", fun(code, "static void tell_deactivated(void) {")
+        + (fun(code, "static void overlay_left(void) {") if game_focus in code else ""))
     out(
         "activate.inc",
-        fun(code, "- (void)applicationDidBecomeActive:(NSNotification *)n {"),
+        fun(code, "- (void)applicationDidBecomeActive:(NSNotification *)n {")
+        + fun(code, "- (void)applicationDidResignActive:(NSNotification *)n {"),
     )
     out(
         "display.inc",
@@ -124,6 +138,7 @@ def check(root, guest_root, folder):
         "-DTRIAL=" + str(int(istrial)),
         "-DRESYNC=0",
         "-DGAME_INPUT=" + str(int(input_source)),
+        "-DGAME_FOCUS=" + str(int(game_focus in code)),
         "-DDOCK_PENDING=" + str(int(dock_pending)),
         "-I",
         folder,
@@ -150,11 +165,11 @@ def check(root, guest_root, folder):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or not __debug__:
+    if sys.argv[3:] not in ([], ["--baseline"]) or len(sys.argv) < 3 or not __debug__:
         sys.exit(__doc__)
     with tempfile.TemporaryDirectory() as work:
         check(
             Path(sys.argv[1]).resolve(strict=True),
             Path(sys.argv[2]).resolve(strict=True),
-            Path(work),
+            Path(work), baseline=len(sys.argv) == 4,
         )

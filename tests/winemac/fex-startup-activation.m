@@ -20,7 +20,7 @@
 static BOOL g_ever_active,g_terminate_pending,g_under_overlay,g_cursor_resigning;
 static uint64_t g_hide_gen;
 static NSMutableSet *g_clients;
-static const char *control;
+static const char *control, *focusControl;
 static unsigned countJobs, cooperative, forced, logged, orders;
 static void (^jobs[64])(void);
 static uint64_t due[64], clockNS;
@@ -36,7 +36,10 @@ static void advance(uint64_t t) {
 #define dispatch_time(now,delta) (delta)
 #define dispatch_after later
 #if TRIAL
-static const char *fake_value(const char *key) { assert(!strcmp(key,"FINEWINE_FORCE_ACTIVATION"));return control; }
+static const char *fake_value(const char *key) {
+  if (!strcmp(key,"FINEWINE_ACTIVATION_FIXES")) return focusControl;
+  assert(!strcmp(key,"FINEWINE_FORCE_ACTIVATION"));return control;
+}
 #define getenv fake_value
 #endif
 @interface FakeTime : NSObject
@@ -73,6 +76,8 @@ static FakeWorkspace *workspace;
 @property(strong) NSObject *attachedSheet, *screen;
 @property(copy) NSArray *childWindows;
 @property BOOL miniaturized,onActiveSpace,ignoresMouseEvents,visible;
+@property(readonly) BOOL keyWindow;
+- (void)makeKeyWindow;
 @property CGFloat alphaValue,backingScaleFactor;
 @property unsigned occlusionState;
 @property NSRect frame;
@@ -82,6 +87,8 @@ static FakeWorkspace *workspace;
 @implementation FakeWindow
 - (NSRect)contentRectForFrameRect:(NSRect)f {return f;}
 - (BOOL)canBecomeKeyWindow {return NO;}
+- (BOOL)keyWindow { return NO; }
+- (void)makeKeyWindow { abort(); }
 @end
 @interface WsdNSWindow : FakeWindow
 @property BOOL noActivate,clientRestore;
@@ -104,6 +111,22 @@ static FakeApp *NSApp;
 @class WsdClient;
 typedef struct { double x,y; } WsdScale;
 static unsigned fits,resizeFits,keeps,reads,scheduled;
+#if DOCK_PENDING
+#define NSEventModifierFlagCommand (1u << 20)
+#define NSEventModifierFlagCapsLock (1u << 16)
+@interface NSEvent : NSObject
+@property unsigned modifierFlags;
+@property(strong) NSWindow *window;
+@end
+@implementation NSEvent
++ (unsigned)modifierFlags { return 0; }
++ (NSPoint)mouseLocation { return NSMakePoint(150,200); }
+@end
+static BOOL g_injecting __attribute__((unused)), hit;
+@class WsdWindow;
+static __weak WsdWindow *g_focus_plane __attribute__((unused));
+static unsigned focusCount, pressCount, focusAtPress, keyCount;
+#endif
 @interface WsdWindow : NSObject
 @property uint32_t windowId, nPresented;
 @property struct fw_surface ownerTarget;
@@ -112,6 +135,7 @@ static unsigned fits,resizeFits,keeps,reads,scheduled;
 @property(strong) FakeLayer *layer;
 @property BOOL transitioning,spaceEntering,spaceExiting,isOverlay,sourceAlpha,keyed,minimizedOut,miniaturizing,overlayGone;
 @property uint64_t pendingHide;
+@property BOOL fullscreen, stalled, clientHidden;
 #if DOCK_PENDING
 @property BOOL clientMiniaturizing,clientMinimized;
 @property(readonly) BOOL clientDockPending;
@@ -127,6 +151,7 @@ static unsigned fits,resizeFits,keeps,reads,scheduled;
 @property unsigned displays;
 @property struct wsd_hello_reply last;
 - (void)handle:(uint32_t)type data:(const uint8_t *)d len:(uint32_t)n;
+- (void)updateAppIcon;
 - (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra;
 @end
 static __weak WsdWindow *g_focus_wanted,*g_last_popup;
@@ -144,7 +169,19 @@ static void sync_cursor(void){}
 /* Drive client restore completions only: neither a second minimize nor a
  * synthetic native user event should be produced by these cases. */
 - (void)minimize:(BOOL)on { abort(); }
-- (void)sendEvent:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra { abort(); }
+- (void)sendEvent:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
+  if (type == WSD_EV_FOCUS) {
+    const struct wsd_window_flag *f = p;
+    assert(n == sizeof(*f) && f->window_id == self.windowId && f->value == 1); focusCount++;
+  } else if (type == WSD_EV_BUTTON) {
+    const struct wsd_ev_button *b = p;
+    assert(n == sizeof(*b) && b->window_id == self.windowId && b->x == 32 && b->y == 65);
+    focusAtPress = focusCount; pressCount++;
+  } else abort();
+}
+- (void)pressHeldModifiers {}
+- (void)syncCapsLock:(BOOL)on {}
+#include "key.inc"
 - (void)hideNow { self.window.visible=NO; self.pendingHide=0; }
 #include "dock.inc"
 #else
@@ -155,7 +192,34 @@ static void sync_cursor(void){}
 - (void)keepPixelsFromScale:(WsdScale)s {assert(s.x>0 && s.y>0);keeps++;}
 @end
 #include "watch.inc"
-static unsigned desktopUpdates;
+#if GAME_INPUT
+#include "input.inc"
+#endif
+#if DOCK_PENDING
+@interface GameWindow : WsdNSWindow @end
+@implementation GameWindow
+- (BOOL)keyWindow { return self == NSApp.keyWindow; }
+- (void)makeKeyWindow {
+  assert(!NSApp.keyWindow && NSApp.active && hit);
+  NSApp.keyWindow = self; keyCount++; [self.delegate windowDidBecomeKey:nil];
+}
+@end
+#if GAME_FOCUS
+static WsdWindow *g_cursor_owner;
+static unsigned g_cursor_menu_depth;
+static BOOL cursor_hits(WsdWindow *w, NSPoint p) { return hit; }
+#include "focus.inc"
+#endif
+@interface GameView : NSObject
+@property(strong) WsdWindow *ww;
+@end
+@implementation GameView
+- (uint64_t)evNs:(NSEvent *)e { return 123; }
+- (void)pixelPoint:(NSEvent *)e x:(float *)x y:(float *)y { *x=32; *y=65; }
+#include "button.inc"
+@end
+#endif
+static unsigned desktopUpdates, deactivated;
 typedef unsigned DWORD;
 static pthread_mutex_t display_lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t display_cond=PTHREAD_COND_INITIALIZER;
@@ -175,7 +239,9 @@ static void guestDisplay(const void *payload, uint32_t n) {
 }
 static WsdClient *desktop;
 @implementation WsdClient
+- (void)updateAppIcon {}
 - (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
+  if(type==WSD_EV_APP_DEACTIVATED) { assert(!p && !n && !extra); deactivated++; return; }
   assert(type==WSD_EV_DISPLAY && n==sizeof(self.last) && !extra);
   if (self.dead) return;
   self.displays++; self.last=*(const struct wsd_hello_reply*)p;
@@ -217,7 +283,11 @@ static void fw_schedule_native_modes(void){ scheduled++; }
 #include "display.inc"
 static void fw_set_display_active(BOOL on){ assert(on); }
 static void unminimize_if_none_visible(void){}
-static void adjust_levels(BOOL active) {assert(active);}
+static void adjust_levels(BOOL active) {assert(active==NSApp.active);}
+#if GAME_FOCUS
+static BOOL covered_by_overlay(void) {return NO;}
+#endif
+#include "deactivate.inc"
 @interface FakeDelegate : NSObject @end
 @implementation FakeDelegate
 #include "activate.inc"
@@ -227,7 +297,12 @@ static WsdClient *client(void) {
 }
 static WsdWindow *root(WsdClient *client) {
   WsdWindow *w=[WsdWindow new]; w.client=client;w.windowId=1;client.windows[@1]=w;
-  w.window=[WsdNSWindow new]; w.window.delegate=w; w.window.visible=YES;
+#if DOCK_PENDING
+  w.window=[GameWindow new];
+#else
+  w.window=[WsdNSWindow new];
+#endif
+  w.window.delegate=w; w.window.visible=YES;
   w.window.onActiveSpace=YES;w.window.alphaValue=1;w.window.occlusionState=2;w.window.backingScaleFactor=2;
   w.window.frame=NSMakeRect(0,0,1024,768);w.window.screen=[NSObject new];w.layer=[FakeLayer new];return w;
 }
@@ -356,7 +431,6 @@ static void activationTests(void) {
   printf("  PASS activation: delayed vetoes=%u; opt-out, weak/slot reuse, switch away, repeated and cross-client requests\n",guards);
 }
 #if GAME_INPUT
-#include "input.inc"
 static void inputTests(void) {
   WsdWindow *w=reset();NSApp.active=YES;
   assert(!fw_game_has_key_plane()); /* a GDI view also has a Metal layer */
@@ -371,6 +445,71 @@ static void inputTests(void) {
   w.overlay.layer.superlayer=nil;assert(!fw_game_has_key_plane());w.overlay.layer.superlayer=w.layer;
   assert(fw_game_has_key_plane());root(desktop);assert(!fw_game_has_key_plane());
   puts("  PASS input: key GPU plane, GDI, first frame, focus, modal/owned, hiding and retired roots");
+}
+#endif
+#if DOCK_PENDING && GAME_INPUT
+static void handoffTests(void) {
+  WsdWindow *w=reset(); w.fullscreen=YES; plane(w); w.overlay.nPresented=1;
+  NSApp.active=YES; [w windowDidBecomeKey:nil]; assert(focusCount==1);
+  NSApp.active=NO; [[FakeDelegate new] applicationDidResignActive:nil]; assert(deactivated==1);
+  active(); /* AppKit kept its key. No new didBecomeKey. */
+  assert(focusCount==1+GAME_FOCUS);
+  GameView *view=[GameView new]; view.ww=w;
+  NSEvent *e=[NSEvent new]; e.window=w.window;
+  [view button:e which:0 down:YES]; [view button:e which:0 down:NO];
+  assert(focusCount==1+GAME_FOCUS && focusAtPress==focusCount && pressCount==2);
+  printf("  after deactivation with unchanged key: focus before button=%u\n",focusAtPress-1);
+#if GAME_FOCUS
+  unsigned guards=0;
+  // A replacement plane must prove its first presentation. Do not keep
+  // sending FOCUS (which resets the guest's fractional mouse deltas).
+  plane(w); active(); assert(focusCount==2); w.overlay.nPresented=1;
+  [view button:e which:1 down:YES]; assert(focusAtPress==3);
+  for(unsigned i=0;i<30;i++) [view button:e which:0 down:YES];
+  assert(focusCount==3 && pressCount==33 && !keyCount);
+  w=reset(); w.fullscreen=YES; plane(w); w.overlay.nPresented=1; view.ww=w; e.window=w.window;
+  NSApp.active=YES; hit=YES;
+#define VETO_PRESS(setup, restore) do { setup; [view button:e which:0 down:YES]; \
+    assert(focusCount==3 && !keyCount); restore; guards++; } while(0)
+  VETO_PRESS(g_injecting=YES,g_injecting=NO);
+  VETO_PRESS(e.modifierFlags=NSEventModifierFlagCommand,e.modifierFlags=0);
+  VETO_PRESS(e.window=nil,e.window=w.window);
+  VETO_PRESS(focusControl="0",focusControl=NULL);
+  VETO_PRESS(w.fullscreen=NO,w.fullscreen=YES);
+  VETO_PRESS(NSApp.active=NO,NSApp.active=YES);
+  VETO_PRESS(NSApp.hidden=YES,NSApp.hidden=NO);
+  VETO_PRESS(NSApp.modalWindow=w.window,NSApp.modalWindow=nil);
+  VETO_PRESS(w.window.attachedSheet=[NSObject new],w.window.attachedSheet=nil);
+  VETO_PRESS(w.window.childWindows=@[root(client()).window],w.window.childWindows=nil);
+  VETO_PRESS(g_under_overlay=YES,g_under_overlay=NO);
+  VETO_PRESS(g_terminate_pending=YES,g_terminate_pending=NO);
+  VETO_PRESS(g_cursor_menu_depth=1,g_cursor_menu_depth=0);
+  VETO_PRESS(g_cursor_resigning=YES,g_cursor_resigning=NO);
+  VETO_PRESS(g_cursor_owner=root(client()),g_cursor_owner=nil);
+  VETO_PRESS(g_focus_wanted=root(client()),g_focus_wanted=nil);
+  VETO_PRESS(w.window.delegate=nil,w.window.delegate=w);
+  VETO_PRESS(w.client.windows[@1]=[WsdWindow new],w.client.windows[@1]=w);
+  VETO_PRESS(w.client.dead=YES,w.client.dead=NO);
+  VETO_PRESS(w.window.onActiveSpace=NO,w.window.onActiveSpace=YES);
+  VETO_PRESS(w.spaceEntering=YES,w.spaceEntering=NO);
+  VETO_PRESS(w.spaceExiting=YES,w.spaceExiting=NO);
+  VETO_PRESS(w.window.ignoresMouseEvents=YES,w.window.ignoresMouseEvents=NO);
+  VETO_PRESS(w.miniaturizing=YES,w.miniaturizing=NO);
+  VETO_PRESS(w.clientHidden=YES,w.clientHidden=NO);
+  VETO_PRESS(w.pendingHide=1,w.pendingHide=0);
+  VETO_PRESS(w.stalled=YES,w.stalled=NO);
+  VETO_PRESS(NSApp.keyWindow=root(client()).window,NSApp.keyWindow=w.window);
+  NSApp.keyWindow=nil; active(); assert(!NSApp.keyWindow && !keyCount);
+  VETO_PRESS(hit=NO,hit=YES);
+#undef VETO_PRESS
+  [view button:e which:0 down:NO]; assert(!keyCount && focusCount==3);
+  [view button:e which:0 down:YES]; assert(keyCount==1 && focusAtPress==4 && NSApp.keyWindow==w.window);
+  [view button:e which:0 down:YES]; assert(focusCount==4 && !orders && !forced && !cooperative);
+  g_under_overlay=YES; NSApp.active=NO; [[FakeDelegate new] applicationDidResignActive:nil];
+  assert(deactivated==1); overlay_left(); assert(deactivated>1); active();
+  assert(focusCount==5 && keyCount==1);
+  printf("  PASS handoff: %u vetoes; replacement, reactivation, physical press ordering and deduplication\n",guards);
+#endif
 }
 #endif
 static void displayTests(void) {
@@ -397,6 +536,9 @@ static void displayTests(void) {
 }
 int main(void){@autoreleasepool{
   activationTests();displayTests();
+#if DOCK_PENDING && GAME_INPUT
+  handoffTests();
+#endif
 #if DOCK_PENDING
   pendingTests();
 #endif

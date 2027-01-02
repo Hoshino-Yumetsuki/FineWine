@@ -1,0 +1,122 @@
+wsd: reconcile a fullscreen GPU root after Wine gives up the foreground
+
+WSD_EV_APP_DEACTIVATED can move Wine focus to the desktop even if AppKit
+keeps a key window. Send the ordinary focus event once for the active
+presented root. A real click may fill an empty key slot; never take one
+from another window. No event injection, pointer warps or wire changes.
+
+Test: tests/winemac/fex-startup-activation.py on the prepared trees.
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+index 48c17d6..c6a47ac 100644
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -358,6 +358,10 @@ static void probe_frame(WsdBuffer *b, uint64_t client_ns, uint64_t rx_ns) {
+
+ static __weak WsdWindow *g_space_window; /* only one primary per display host */
+ static uint64_t g_space_request;
++/* AppKit key status can survive a trip to the desktop. Wine's foreground
++ * does not. Track the presented plane, never a reusable socket slot. */
++static __weak WsdWindow *g_focus_plane;
++static void fw_sync_game_focus(WsdWindow *w, BOOL press);
+ static __weak WsdWindow *g_last_popup; /* key owned window when switching apps */
+ static __weak WsdWindow *g_focus_wanted; /* WINDOW_FOCUS while wsd was not active: made key once it is */
+
+@@ -1299,7 +1303,12 @@ static NSData *paste_payload(NSString *text) {
+ - (void)button:(NSEvent *)e which:(uint32_t)b down:(BOOL)down {
+   struct wsd_ev_button m = {self.ww.windowId, b, down, (uint32_t)(e.modifierFlags >> 16), 0, 0, [self evNs:e]};
+   [self pixelPoint:e x:&m.x y:&m.y];
+-  [self.ww sendEvent:WSD_EV_BUTTON payload:&m len:sizeof(m) extra:nil];
++  WsdWindow *w = self.ww;
++  if (down && !g_injecting && !(e.modifierFlags & NSEventModifierFlagCommand) && e.window == w.window)
++    fw_sync_game_focus(w, YES);
++  /* Making key may run a delegate and retire this socket-local slot. */
++  if (self.ww == w && w.client.windows[@(m.window_id)] == w)
++    [w sendEvent:WSD_EV_BUTTON payload:&m len:sizeof(m) extra:nil];
+ }
+ - (void)mouseDown:(NSEvent *)e { [self button:e which:0 down:YES]; }
+ - (void)mouseUp:(NSEvent *)e { [self button:e which:0 down:NO]; }
+@@ -1578,6 +1587,7 @@ static void fw_live_layout(WsdWindow *root);
+ }
+ - (void)windowDidBecomeKey:(NSNotification *)n {
+   [self.client updateAppIcon];
++  g_focus_plane = self.overlay.nPresented ? self.overlay : nil;
+   struct wsd_window_flag f = {self.windowId, 1};
+   [self sendEvent:WSD_EV_FOCUS payload:&f len:sizeof(f) extra:nil];
+   [self pressHeldModifiers];
+@@ -2152,7 +2162,10 @@ static void fw_live_layout(WsdWindow *root);
+       /* A retry can be the first frame that reaches the display. Arm the
+        * stall clock then, but never count repeated pixels as fresh input. */
+       WsdWindow *root = sw.isOverlay ? sw.base : sw;
+-      if (e2.presented_ns && sw.nPresented == 1 && sw.isOverlay && root.overlay == sw) fw_schedule_game_input();
++      if (e2.presented_ns && sw.nPresented == 1 && sw.isOverlay && root.overlay == sw) {
++        fw_schedule_game_input();
++        fw_sync_game_focus(root, NO);
++      }
+       if (e2.presented_ns && (!redisplay || !root.shownNs)) [root frameShownAt:now_ns()];
+       if (e2.presented_ns && !redisplay) {
+         /* Only the live top-level Neptune region. GDI base frames, embedded
+@@ -2440,6 +2453,7 @@ static void fw_live_layout(WsdWindow *root);
+   [self sendResize];
+   [self logState:"space-entered"];
+   [self updateSpace];
++  fw_sync_game_focus(self, NO);
+ }
+ - (void)windowWillExitFullScreen:(NSNotification *)notification {
+   if (g_space_window != self) return;
+@@ -2520,6 +2534,7 @@ static void fw_live_layout(WsdWindow *root);
+   if (g_space_window != self) [self applyWindowMode];
+   [self updateSpace];
+   sync_cursor();
++  if (on) fw_sync_game_focus(self, NO);
+   [self logState:on ? "fullscreen-on" : "fullscreen-off"];
+ }
+
+@@ -3895,6 +3910,7 @@ static BOOL session_ending(void) {
+ #define SESSION_END_WAIT (30 * NSEC_PER_SEC)
+
+ static void tell_deactivated(void) {
++  g_focus_plane = nil;
+   for (WsdClient *c in g_clients) [c send:WSD_EV_APP_DEACTIVATED payload:NULL len:0 extra:nil];
+ }
+
+@@ -4000,6 +4016,7 @@ static void overlay_left(void) {
+   adjust_levels(YES);
+   if (last.shown) [last logState:"owner-active"];
+   g_cursor_resigning = NO;
++  fw_sync_game_focus(cursor_key_window(), NO);
+   sync_cursor();
+ }
+ @end
+@@ -4101,6 +4118,29 @@ static int parse_render_percent(const char *arg) {
+
+ #import "FineWineShaderOverlay.h"
+ #import "FineWineGameInput.h"
++
++/* Runtime 0187: request Wine focus before a real press. Normal activation,
++ * the first GPU presentation and Space entry can only reconcile the current
++ * key root. Repeated FOCUS resets partial mouse deltas in wineobelisk.drv. */
++static const char fw_focus_abi[] __attribute__((used)) = "FineWine.GameFocus.WSD.v1";
++static void fw_sync_game_focus(WsdWindow *w, BOOL press) {
++  if (!w.fullscreen || !NSApp.active || g_cursor_resigning || g_cursor_menu_depth || g_terminate_pending ||
++      w.clientHidden || w.miniaturizing || w.clientDockPending || w.stalled || w.window.ignoresMouseEvents ||
++      (g_focus_wanted && g_focus_wanted != w) || (g_cursor_owner && g_cursor_owner != w) ||
++      !fw_game_has_plane(w) || overlay_transitioning((WsdNSWindow *)w.window)) return;
++  const char *value = getenv("FINEWINE_ACTIVATION_FIXES");
++  if (value && !strcmp(value, "0")) return;
++  if (NSApp.keyWindow != w.window) {
++    /* Do not order a window, displace a dialog or activate a background app. */
++    if (press && !NSApp.keyWindow && w.window.canBecomeKeyWindow && cursor_hits(w, NSEvent.mouseLocation))
++      [w.window makeKeyWindow]; /* windowDidBecomeKey sends the ordinary event */
++    return;
++  }
++  if (g_focus_plane == w.overlay || !w.window.keyWindow) return;
++  g_focus_plane = w.overlay;
++  struct wsd_window_flag f = {w.windowId, 1};
++  [w sendEvent:WSD_EV_FOCUS payload:&f len:sizeof(f) extra:nil];
++}
+ #include "FineWineActivation.inc"
+
+ /* Only watch an explicit cooperative activation, not SHOW(2), a panel or

@@ -95,11 +95,12 @@ static CGPoint warp_point(WsdClient *client, int32_t x, int32_t y) { return CGPo
 - (void)updateAppIcon;
 @end
 @interface WsdWindow : NSObject
-@property uint32_t windowId;
+@property uint32_t windowId, nPresented;
+@property(strong) WsdWindow *overlay;
 @property(weak) WsdClient *client;
 @property(strong) NSWindow *window;
 @property(strong) WsdView *view;
-@property BOOL cursorHidden, relative, clip, stalled, minimizedOut, miniaturizing, fullscreen;
+@property BOOL cursorHidden, relative, clip, stalled, minimizedOut, miniaturizing, fullscreen, layered;
 @property BOOL clientMiniaturizing, clientMinimized;
 @property unsigned restoreRequests;
 @property NSRect clipPx;
@@ -115,6 +116,7 @@ static CGPoint warp_point(WsdClient *client, int32_t x, int32_t y) { return CGPo
 @property NSRect visibleRect;
 - (NSPoint)convertPoint:(NSPoint)p fromView:(id)view;
 @end
+static __weak WsdWindow *g_focus_plane __attribute__((unused));
 #include "policy.inc"
 
 @implementation WsdView
@@ -126,6 +128,7 @@ static CGPoint warp_point(WsdClient *client, int32_t x, int32_t y) { return CGPo
 @end
 @implementation WsdWindow
 - (CGPoint)screenPointForPixel:(NSPoint)p { return p; }
+- (void)updateSpace {} /* tested separately by fex-work-area.m */
 - (void)pressHeldModifiers {}
 - (void)releaseHeldKeys {}
 - (void)syncCapsLock:(BOOL)on {}

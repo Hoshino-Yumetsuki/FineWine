@@ -67,9 +67,14 @@ static BOOL CGEventSourceKeyState(int source, uint16_t code)
 @end
 #include "keys.inc"
 
+/* The shared producer records a copy generation for paste events. No
+ * pasteboard is involved in physical modifier and focus transitions. */
+static __weak id g_paste_client __attribute__((unused));
+static uint64_t g_paste_event __attribute__((unused));
 @class WsdView;
 @interface WsdWindow : NSObject
 @property uint32_t windowId;
+@property(strong) id client;
 @property(strong) WsdView *view;
 @property(strong) NSMutableIndexSet *heldKeys, *heldISOKeys;
 - (void)noteKey:(uint32_t)code down:(BOOL)down;
@@ -109,6 +114,7 @@ static void restore_input_state(void) { abort(); } /* cursor ownership has a sep
 static WsdWindow *window(void)
 {
     WsdWindow *w = [WsdWindow new];
+    w.client = [NSObject new];
     w.windowId = 1; /* separate connections may share this slot */
     w.view = [WsdView new];
     w.view.ww = w;

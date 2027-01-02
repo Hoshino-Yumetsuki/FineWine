@@ -47,6 +47,20 @@ class SessionPolicy(unittest.TestCase):
                 with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                     policy({key: value})
 
+    def test_game_focus_switch_is_private_to_wsd_and_not_the_startup_retry(self):
+        case = fixture(self, 'compatibility-options', 'CompatibilityOptions')
+        key = 'FINEWINE_ACTIVATION_FIXES'
+        with patch.dict(os.environ, {key: '0'}):
+            base = case.launch(True)
+            self.assertNotIn(key, base[0])
+            self.assertEqual(case.launch(True, activationFixes=True), base)
+            display, *rest = case.launch(True, activationFixes=False)
+            self.assertEqual(display, dict(base[0], **{key: '0'}))
+            self.assertEqual(tuple(rest), base[1:])
+            for bad in ('0', 0, 1, None, []):
+                with self.assertRaisesRegex(ValueError, 'display option'):
+                    case.launch(True, activationFixes=bad)
+
     def test_display_resync_only_reaches_wsd(self):
         case = fixture(self, 'compatibility-options', 'CompatibilityOptions')
         key = 'FINEWINE_DISPLAY_RESYNC'
@@ -444,6 +458,35 @@ class NegotiatedOptions(unittest.TestCase):
         for key in ('steamAppID', 'SteamGameID', 'SteamOverlayGameID'):
             with self.assertRaises(runner['Failure']):
                 runner['stage_windows_environment'](case.state, {key: '123'})
+
+    def test_game_focus_opt_out_requires_a_matching_display_and_plan(self):
+        case = self.case
+        plan = case.root / 'bin/FineWineRunnerPlan'
+        app = case.root / 'FineWine FEX Display.app/Contents/MacOS/wsd'
+        feature = 'fex.activation-fixes.v1'
+        manifest = runpy.run_path(str(SCRIPTS / 'build.py'))['graphics_manifest']
+        args = SimpleNamespace(path=r'C:\Program.exe', app_key=None, cwd='', launch_policy=None, arg=[], share_downloads=False)
+
+        def selected(probe=False):
+            config = dict(graphics=True, probe=probe, activationFixes=False)
+            with patch.dict(self.run_program.__globals__, options=Mock(return_value=config), launch=lambda *args: args[5],
+                            launch_context=lambda *_: dict(isCommand=False)):
+                return self.run_program('launch', args, case.prefix, case.state, case.metadata).get('activationFixes')
+
+        plan.write_bytes(b'activationFixes')
+        for marker, enabled in [(b'FineWine.GameFocus.WSD.v10\0', False), (b'FineWine.GameFocus.WSD.v1\0', True)]:
+            self.display.write_bytes(marker)
+            shutil.copy(self.display, app)
+            manifest(case.root, False, signed_display=self.display, settings=True)
+            self.assertEqual(feature in self.features(), enabled)
+            self.assertIs(selected(), False if enabled else None)
+            self.assertIsNone(selected(probe=True))
+        app.write_bytes(b'other host')
+        self.assertIsNone(selected())
+        shutil.copy(self.display, app)
+        plan.write_bytes(b'old')
+        self.assertNotIn(feature, self.features())
+        self.assertIsNone(selected())
 
     def test_resync_is_not_granted_by_native_mode_or_input(self):
         root = self.case.root

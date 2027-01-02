@@ -22,7 +22,8 @@ SCRIPTS = ('runner.py', 'run-fex', 'wine-session.sh', 'shared-wine.py', 'graphic
            'native-live-series.py', 'stage-display-policy.sh', 'stage-controllers.sh', 'controller-series.py',
            'dualsense-guest.h', 'dualsense-host.c', 'obelisk-live.h',
            'build.py', 'stage-files.sh', 'stage-progress.sh', 'obelisk-control.h', 'wine12-display.py', 'obelisk-file.h', 'build-dxmt-native.py', 'shader-recipes.py')
-EXTRA_SOURCES = ('patches/fex-darwin/host/0044-audio-follow-output.patch', 'patches/fex-darwin/host/0045-startup-activation.patch',
+EXTRA_SOURCES = ('patches/fex-darwin/host/0054-game-focus.patch',
+                 'patches/fex-darwin/host/0044-audio-follow-output.patch', 'patches/fex-darwin/host/0045-startup-activation.patch',
                  'runtime-extras/mac-host/FineWineControls.h', 'runtime-extras/mac-host/FineWineFiles.h', 'patches/fex-darwin/host/0026-native-files.patch',
                  'patches/dxmt/0022-winemetal-per-prefix-mtl-binary-archive.patch',
                  'patches/fex-darwin/host/0033-live-metalfx.patch',
@@ -322,7 +323,7 @@ class Inventory(unittest.TestCase):
         consumers = '\n'.join(self.code.get(name, '') for name in ('run-fex', 'runner.py', 'graphics.py', 'display-identity.py'))
         indirect = set()
         if self.integrated:
-            # These four booleans are consumed by one table-driven WSD policy.
+            # These booleans are consumed by one table-driven WSD policy.
             script = self.code['run-fex']
             policy = next(n for n in ast.parse(script).body if isinstance(n, ast.FunctionDef) and n.name == 'display_policy')
             loop, = (n for n in policy.body if isinstance(n, ast.For) and isinstance(n.iter, ast.Tuple))
@@ -331,6 +332,7 @@ class Inventory(unittest.TestCase):
             self.assertIn('display_env.update(display_policy(options))', script)
             mapping = {name: (env, default) for name, env, default in ast.literal_eval(loop.iter)}
             self.assertEqual(mapping, {'restoreGamma': ('FINEWINE_RESTORE_GAMMA', True),
+                                       'activationFixes': ('FINEWINE_ACTIVATION_FIXES', True),
                                        'nativeDisplayMode': ('FINEWINE_NATIVE_DISPLAY_MODE', False),
                                        'macDockAndNotifications': ('FINEWINE_MAC_SHELL', True),
                                        'liveMacControls': ('FINEWINE_LIVE_CONTROLS', False)})
@@ -541,7 +543,7 @@ class Inventory(unittest.TestCase):
             return
         self.witnesses({
             'DarwinFEXGuestOptions': ['FINEWINE_MAC_DROPDOWNS', 'FINEWINE_AUDIO_FOLLOW_OUTPUT',
-                                      'FINEWINE_FORCE_ACTIVATION', 'LaunchPlanner.mesaCacheSizeVariable'],
+                                      'FINEWINE_FORCE_ACTIVATION', 'FINEWINE_ACTIVATION_FIXES', 'LaunchPlanner.mesaCacheSizeVariable'],
             'DarwinFEXPlan': ['guestOptions = try DarwinFEXGuestOptions', 'splitD3D9: splitD3D9'],
             'DarwinFEXGraphics': ['!settings.useDefaultD3D9', 'settings.direct3D9Backend == .wined3d'],
             'ConfigurationTab': ['runner.d3d9Binding($draft)', 'runner.usesMesaCache(for: settings)'],
@@ -549,6 +551,7 @@ class Inventory(unittest.TestCase):
             'runner.py': ['settings_digest(record, \'fex.mesa-graphics.v1\')', "requested['fex.d3d9-split.v1']"],
             'run-fex': ['guest_options(options)', 'FINEWINE_MAC_DROPDOWNS', 'HOST_SWITCHES.items()'],
             '0044-audio-follow-output.patch': ['kAudioUnitSubType_HALOutput', 'kAudioHardwarePropertyDefaultOutputDevice'],
+            '0054-game-focus.patch': ['fw_sync_game_focus', 'FINEWINE_ACTIVATION_FIXES', 'FineWine.GameFocus.WSD.v1'],
             '0045-startup-activation.patch': ['fw_watch_start_activation', 'g_ever_active', '!target'],
             'stage-display-policy.sh': ['0146-*.patch', 'FineWineActivation.inc'],
             'AppModel': ['FEXDiscordIdentity.requestsWineHelperOptOut(', 'discordRefresh?.cancel()', 'guard !Task.isCancelled, showsDiscordPresence'],

@@ -451,6 +451,7 @@ def guest_options(options):
 def display_policy(options):
     env = {}
     for key, variable, default in (('restoreGamma', 'FINEWINE_RESTORE_GAMMA', True),
+                                   ('activationFixes', 'FINEWINE_ACTIVATION_FIXES', True),
                                    ('nativeDisplayMode', 'FINEWINE_NATIVE_DISPLAY_MODE', False),
                                    ('macDockAndNotifications', 'FINEWINE_MAC_SHELL', True),
                                    ('liveMacControls', 'FINEWINE_LIVE_CONTROLS', False)):

@@ -56,6 +56,24 @@ final class DarwinFEXLaunchPolicyTests: XCTestCase {
         XCTAssertThrowsError(try launch(settings, variables: [(key, "0other")]))
     }
 
+    func testActivationOptOutIsIndependentOfStartupActivationAndNeverEntersTheGuest() throws {
+        let name = DarwinFEXGuestOptions.activationFixes
+        XCTAssertFalse(DarwinFEXLaunchPolicy.allowedNames(features: [.guestOptions, .displayResync]).contains(name))
+        XCTAssertTrue(DarwinFEXLaunchPolicy.allowedNames(features: [.activationFixes]).contains(name))
+        var settings = PrefixSettings()
+        settings.environment = [.init(name: name, value: "0"), .init(name: DarwinFEXGuestOptions.activation, value: "1")]
+        let plan = try launch(settings)
+        XCTAssertEqual(plan["activationFixes"] as? Bool, false)
+        XCTAssertEqual(plan["guestOptions"] as? [String: Bool], ["forceActivation": true])
+        XCTAssertEqual(plan["guestEnvironment"] as? [String: String], [:])
+        XCTAssertEqual(plan["windowsEnvironment"] as? [String: String], [:])
+        XCTAssertEqual(try launch(settings, variables: [(name, "1")])["activationFixes"] as? Bool, true)
+        XCTAssertNil(try launch(settings, variables: [(name, "")])["activationFixes"])
+        settings.environment = [.init(name: name, value: "false")]
+        XCTAssertThrowsError(try DarwinFEXLaunchPolicy.validatePrefixEnvironment(settings, features: [.activationFixes]))
+        XCTAssertThrowsError(try launch(settings))
+    }
+
     func testDisplayResyncAcceptsOnlyTheWinemacPolicyAndCanResetItPerProgram() throws {
         let key = DarwinFEXGuestOptions.resync
         XCTAssertFalse(DarwinFEXLaunchPolicy.allowedNames(features: [.guestOptions, .gameInputSource]).contains(key))

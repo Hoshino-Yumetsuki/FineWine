@@ -7,15 +7,23 @@ static const char fw_input_abi[] __attribute__((used)) = "FineWine.GameInputSour
 static NSString *fw_input_record;
 static BOOL fw_input_pending;
 
-/* A GDI window also has a Metal layer. Require a presented, attached top-level
- * D3D plane on the actual key root, not the overlay's pre-frame heuristic. */
+/* Both the keyboard layout and the focus handoff require an actual
+ * presentation. A GDI view also has a Metal layer. Reject slot reuse. */
+static BOOL fw_game_has_plane(WsdWindow *w)
+{
+    NSWindow *window = w.window;
+    return [window isKindOfClass:WsdNSWindow.class] && window.delegate == w &&
+           !NSApp.hidden && !NSApp.modalWindow && !g_under_overlay &&
+           !w.client.dead && w.client.windows[@(w.windowId)] == w &&
+           w.overlay.nPresented && overlay_visible_plane(w, NSMakeSize(320, 200));
+}
+
 static BOOL fw_game_has_key_plane(void)
 {
     NSWindow *key = NSApp.keyWindow;
-    if (![key isKindOfClass:WsdNSWindow.class] || NSApp.hidden || NSApp.modalWindow || g_under_overlay) return NO;
+    if (![key isKindOfClass:WsdNSWindow.class]) return NO;
     WsdWindow *w = (WsdWindow *)key.delegate;
-    return w && w.window == key && !w.client.dead && w.client.windows[@(w.windowId)] == w &&
-           w.overlay.nPresented && overlay_visible_plane(w, NSMakeSize(320, 200));
+    return w.window == key && fw_game_has_plane(w);
 }
 
 #define TRACE(...) do {} while (0)

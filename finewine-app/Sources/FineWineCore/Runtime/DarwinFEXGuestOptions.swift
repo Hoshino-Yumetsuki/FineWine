@@ -8,10 +8,11 @@ public struct DarwinFEXGuestOptions: Encodable, Equatable, Sendable {
     public static let mesa = LaunchPlanner.mesaCacheSizeVariable
     public static let audio = "FINEWINE_AUDIO_FOLLOW_OUTPUT"
     public static let activation = "FINEWINE_FORCE_ACTIVATION"
+    public static let activationFixes = "FINEWINE_ACTIVATION_FIXES"
     public static let gameInput = "FINEWINE_GAME_INPUT_SOURCE"
     public static let resync = "FINEWINE_DISPLAY_RESYNC"
     private static let base: Set<String> = [dropdowns, mesa, audio, activation]
-    public static let names = base.union([gameInput, resync])
+    public static let names = base.union([gameInput, resync, activationFixes])
 
     public let macDropdowns: Bool?
     public let followOutput: Bool?
@@ -21,6 +22,7 @@ public struct DarwinFEXGuestOptions: Encodable, Equatable, Sendable {
     public static func supportedNames(_ features: Set<RunnerHello.FEXSettingsFeature>) -> Set<String> {
         var supported = features.contains(.guestOptions) ? base : []
         if !features.contains(.mesaGraphics) { supported.remove(mesa) }
+        if features.contains(.activationFixes) { supported.insert(activationFixes) }
         if features.contains(.gameInputSource) { supported.insert(gameInput) }
         if features.contains(.displayResync) { supported.insert(resync) }
         return supported

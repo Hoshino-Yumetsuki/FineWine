@@ -155,8 +155,9 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
                         continue
                     paths = runner['SETTINGS_CONSUMERS'][feature]
                     if marker in ('nativeDisplayMode', 'restoreGamma', 'nativeShell', 'liveControls', 'dualSense',
-                                  'gameInputSource', 'displayResync'):
+                                  'gameInputSource', 'displayResync', 'gameFocus'):
                         name, kinds = {
+                            'gameFocus': ('GameFocus', ('WSD',)),
                             'displayResync': ('DisplayResync', ('WSD',)),
                             'gameInputSource': ('GameInputSource', ('WSD',)),
                             'nativeDisplayMode': ('NativeDisplayMode', ('WSD',)),
