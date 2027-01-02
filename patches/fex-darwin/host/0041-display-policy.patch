@@ -159,7 +159,7 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 +- (void)applicationWillHide:(NSNotification *)n { fw_set_display_active(NO); restore_input_state(); }
 +- (void)applicationDidUnhide:(NSNotification *)n { fw_set_display_active(NSApp.active); sync_cursor(); }
  - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)flag {
-   unminimize_if_none_visible();
+   if (unminimize_if_none_visible()) return YES;
 @@ -3673,4 +3717,5 @@
  }
  - (void)applicationDidBecomeActive:(NSNotification *)n {
