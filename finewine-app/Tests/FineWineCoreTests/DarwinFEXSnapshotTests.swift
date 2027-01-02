@@ -150,6 +150,57 @@ final class DarwinFEXSnapshotTests: XCTestCase {
         XCTAssertEqual(store.list(), [source])
     }
 
+    func testSnapshotDuplicateAndRestoreDoNotTraverseLiveMesaCache() throws {
+        let mesa = "home/.cache/mesa", other = "home/.cache/game/slot.sav"
+        box.write(save, to: state.appendingPathComponent(other))
+        let before = try store.takeSnapshot(of: source)
+        let shader = state.appendingPathComponent(mesa + "/mesa_shader_cache/index")
+        box.write("compiled", to: shader)
+        try fm.createSymbolicLink(atPath: state.appendingPathComponent(mesa + "/stale").path, withDestinationPath: "missing")
+
+        let snapshot = try store.takeSnapshot(of: source)
+        XCTAssertEqual(snapshot.bytes, before.bytes)
+        let duplicate = try store.duplicateFEX(source, as: "Copy", using: DarwinFEXDuplicate(states: states))
+        let new = try store.restoreAsNew(snapshot, name: "Restored")
+        XCTAssertEqual(try Data(contentsOf: shader), Data("compiled".utf8))
+        let restored = try store.restore(snapshot, over: source)
+        for root in [snapshot.directory.appendingPathComponent("FEX"), state(duplicate), state(new), state(restored)] {
+            XCTAssertFalse(fm.fileExists(atPath: root.appendingPathComponent(mesa).path))
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(other)), save)
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(savePath)), save)
+        }
+    }
+
+    func testRestoreRejectsEvenAnEmptyUnrecordedMesaDirectory() throws {
+        box.write("keep", to: state.appendingPathComponent("home/.cache/other"))
+        let snapshot = try snapshotBeforeChanges()
+        let added = snapshot.directory.appendingPathComponent("FEX/home/.cache/mesa")
+        try fm.createDirectory(at: added, withIntermediateDirectories: false)
+        try assertCannotRestore(snapshot)
+    }
+
+    func testVersionOneSnapshotStillVerifiesAndRestoresRecordedMesaCache() throws {
+        // Recreate a pre-exclusion payload without changing the byte counts or snapshot header.
+        let index = "home/.cache/mesa/mesa_shader_cache/index"
+        box.write("compiled", to: state.appendingPathComponent("home/.cache/old/mesa_shader_cache/index"))
+        let snapshot = try snapshotBeforeChanges()
+        let archive = try DarwinFEXSnapshot.open(snapshot, store: store)
+        let payload = snapshot.directory.appendingPathComponent("FEX"), cache = payload.appendingPathComponent("home/.cache")
+        try fm.moveItem(at: cache.appendingPathComponent("old"), to: cache.appendingPathComponent("mesa"))
+        let manifest = DarwinFEXSnapshot.Manifest(
+            version: 1, snapshotID: snapshot.id, prefixID: source.id,
+            metadataDigest: archive.manifest.metadataDigest, sizes: archive.manifest.sizes,
+            digests: try archive.trees.fingerprints(progress: CopyProgress(), contents: true))
+        try JSONEncoder().encode(manifest).write(to: payload.appendingPathComponent("manifest.json"))
+
+        let file = payload.appendingPathComponent(index)
+        try Data("tampered".utf8).write(to: file)
+        try assertCannotRestore(snapshot)
+        try Data("compiled".utf8).write(to: file)
+        let copy = try store.restoreAsNew(snapshot, name: "Legacy")
+        XCTAssertEqual(try Data(contentsOf: state(copy).appendingPathComponent(index)), Data("compiled".utf8))
+    }
+
     func testRestoreAsNewRebindsOwnerProgramsAndCommittedEditorHistory() throws {
         let (original, _) = try shareDownloads()
         let before = try files.save(edited, replacing: openConfig(in: original), in: original)

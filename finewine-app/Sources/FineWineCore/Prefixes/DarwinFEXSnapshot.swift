@@ -25,6 +25,9 @@ struct DarwinFEXSnapshot {
 
     struct Trees {
         let guest, entry: Directory
+        // Only filter the locked live source. A v1 manifest or interrupted move
+        // can already commit to Mesa files, so verify copied trees in full.
+        var liveGuest = false
 
         func root(for name: String) -> Directory {
             guestTrees.contains(name) ? guest : entry
@@ -38,7 +41,7 @@ struct DarwinFEXSnapshot {
         /// Only the private guest and committed editor history travel with C:.
         /// Sockets, runtime sources, GPU caches and Mac folder grants are not state.
         func measure(progress: CopyProgress, archive: Bool = false) throws -> [String: Int64] {
-            let tree = DarwinFEXTreeCopy(progress: progress, archive: archive)
+            let tree = DarwinFEXTreeCopy(progress: progress, archive: archive, liveGuest: liveGuest)
             var sizes: [String: Int64] = [:]
             for name in guestTrees + icons where try root(for: name).exists(name) {
                 sizes[name] = try tree.measureTree(name, from: root(for: name)).bytes
@@ -50,7 +53,7 @@ struct DarwinFEXSnapshot {
         // Portable checksums travel in the manifest. The cheaper local identities
         // catch concurrent edits without reading multi-gigabyte game files again.
         func fingerprints(progress: CopyProgress, contents: Bool, archive: Bool = false) throws -> [String: Data] {
-            let tree = DarwinFEXTreeCopy(progress: progress, archive: archive)
+            let tree = DarwinFEXTreeCopy(progress: progress, archive: archive, liveGuest: liveGuest)
             var result: [String: Data] = [:]
             for name in guestTrees + icons where try root(for: name).exists(name) {
                 result[name] = try tree.fingerprint(name, from: root(for: name), contents: contents)
@@ -60,7 +63,7 @@ struct DarwinFEXSnapshot {
 
         func copy(into output: Trees, settings: Data, sizes: [String: Int64], progress: CopyProgress,
                   archive: Bool = false) throws {
-            let tree = DarwinFEXTreeCopy(progress: progress, archive: archive)
+            let tree = DarwinFEXTreeCopy(progress: progress, archive: archive, liveGuest: liveGuest)
             let total = try Self.total(sizes, settings: settings)
             progress.beginStage(total)
             for name in guestTrees + icons {
@@ -190,7 +193,7 @@ extension PrefixStore {
             let entry = try DarwinFEXLocalDirectory(prefix.directory)
             var current = prefix
             current.metadata = try Self.decoder.decode(PrefixMetadata.self, from: data)
-            let trees = DarwinFEXSnapshot.Trees(guest: state, entry: entry)
+            let trees = DarwinFEXSnapshot.Trees(guest: state, entry: entry, liveGuest: true)
             return try withoutActuallyEscaping(verify) { check in
                 try body(current, trees, url) {
                     try check()

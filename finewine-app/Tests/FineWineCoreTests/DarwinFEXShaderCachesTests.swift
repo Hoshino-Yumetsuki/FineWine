@@ -14,6 +14,8 @@ final class DarwinFEXShaderCachesTests: XCTestCase {
     private var metadata: URL { prefix.directory.appendingPathComponent(PrefixStore.metadataName) }
     private var database: URL { state.appendingPathComponent("dxmt-cache/shaders_310.db") }
     private var archive: URL { state.appendingPathComponent("dxmt-pipelines/123-456-1.mtlarchive") }
+    private var mesa: URL { state.appendingPathComponent("home/.cache/mesa", isDirectory: true) }
+    private var shader: URL { mesa.appendingPathComponent("mesa_shader_cache/ab/1234") }
 
     override func setUpWithError() throws {
         temp = fm.temporaryDirectory.appendingPathComponent("FEX Cache \(UUID().uuidString)", isDirectory: true)
@@ -36,9 +38,13 @@ final class DarwinFEXShaderCachesTests: XCTestCase {
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
 
-    private func seed() throws {
+    private func claim() throws {
         let path = prefix.directory.path
         try write(owner, data: Data(((path.hasPrefix("/var/") || path.hasPrefix("/tmp/") ? "/private" : "") + path).utf8))
+    }
+
+    private func seed() throws {
+        try claim()
         try write(database)
         try write(archive)
     }
@@ -61,27 +67,87 @@ final class DarwinFEXShaderCachesTests: XCTestCase {
     func testPrivateAllocatedBytesAndIdempotentClearLeaveEverythingElseAlone() throws {
         try seed()
         let nested = state.appendingPathComponent("dxmt-cache/com.apple.metal/1/functions.data")
-        try write(nested)
+        let index = mesa.appendingPathComponent("mesa_shader_cache/index")
+        for file in [nested, shader, index] { try write(file) }
         let kept = [state.appendingPathComponent("home/prefix/drive_c/game.exe"), state.appendingPathComponent("exit-code"),
+                    state.appendingPathComponent("home/.cache/mesa-old/index"), state.appendingPathComponent("home/.cache/keep"),
+                    temp.appendingPathComponent(".cache/mesa/index"),
+                    ShaderCaches.mesaDirectory(inPrefix: prefix.directory).appendingPathComponent("index"),
                     root.appendingPathComponent("\(UUID().uuidString.lowercased())/dxmt-cache/shaders_310.db"),
                     ShaderCaches.dxmtArchiveDirectory(inPrefix: prefix.directory).appendingPathComponent("old.mtlarchive"),
                     ShaderPreparation.recipesDirectory(inPrefix: prefix.directory).appendingPathComponent("records.jsonl"),
                     temp.appendingPathComponent("Library/Caches/org.finewine.game/com.apple.metal/functions.data")]
         for file in kept { try write(file) }
+        let sibling = state.appendingPathComponent("home/.cache/unrelated")
+        try fm.createSymbolicLink(at: sibling, withDestinationURL: prefix.directory)
         func allocated(_ url: URL) -> Int64 {
             var info = stat()
             XCTAssertEqual(lstat(url.path, &info), 0)
             return Int64(DEV_BSIZE) * info.st_blocks
         }
         let entries = try caches.entries(for: prefix)
-        XCTAssertEqual(entries.map { $0.url.lastPathComponent }, ["dxmt-cache", "dxmt-pipelines"])
-        XCTAssertTrue(entries.allSatisfy { $0.kind == .dxmt && !$0.shared })
-        XCTAssertEqual(entries.map(\.bytes), [allocated(database) + allocated(nested), allocated(archive)])
+        XCTAssertEqual(entries.map { $0.url.lastPathComponent }, ["dxmt-cache", "dxmt-pipelines", "mesa"])
+        XCTAssertEqual(entries.map(\.kind), [.dxmt, .dxmt, .kosmicKrispShaders])
+        XCTAssertTrue(entries.allSatisfy { !$0.shared })
+        XCTAssertEqual(entries.map(\.bytes), [allocated(database) + allocated(nested), allocated(archive),
+                                             allocated(shader) + allocated(index)])
         XCTAssertEqual(try caches.clear(for: prefix), entries.map(\.url))
         XCTAssertTrue(try caches.entries(for: prefix).isEmpty)
         XCTAssertTrue(try caches.clear(for: prefix).isEmpty)
+        XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: sibling.path), prefix.directory.path)
         for url in kept + [metadata, owner] { XCTAssertTrue(fm.fileExists(atPath: url.path), url.path) }
         for url in entries.map(\.url) { XCTAssertFalse(fm.fileExists(atPath: url.path)) }
+    }
+
+    func testMesaOnlyDoesNotCreateOrRemoveItsParents() throws {
+        try claim()
+        let parent = mesa.deletingLastPathComponent()
+        for missing in [parent.deletingLastPathComponent(), parent, mesa] {
+            XCTAssertTrue(try caches.entries(for: prefix).isEmpty)
+            XCTAssertTrue(try caches.clear(for: prefix).isEmpty)
+            XCTAssertFalse(fm.fileExists(atPath: missing.path))
+            try fm.createDirectory(at: missing, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        }
+        XCTAssertTrue(try caches.entries(for: prefix).isEmpty)
+        try write(shader)
+        let expected = caches.root.appendingPathComponent(prefix.id.uuidString.lowercased(), isDirectory: true)
+            .appendingPathComponent("home/.cache/mesa", isDirectory: true)
+        XCTAssertEqual(try caches.entries(for: prefix).map(\.url), [expected])
+        XCTAssertEqual(try caches.clear(for: prefix), [expected])
+        XCTAssertFalse(fm.fileExists(atPath: mesa.path))
+        XCTAssertTrue(fm.fileExists(atPath: parent.path))
+    }
+
+    func testMovedGuestUsesOnlyTheReceiptedLiveTree() throws {
+        try seed()
+        try write(shader) // A leftover in the local UUID anchor is not the moved cache.
+        let entry = try DarwinFEXLocalDirectory(prefix.directory)
+        let guest = try DarwinFEXPlacement.guest(in: entry, id: prefix.id, create: true)
+        let receipt = try DarwinFEXPlacement.receipt(id: prefix.id, entry: entry, state: guest)
+        try entry.create(DarwinFEXPlacement.marker, data: receipt)
+        try guest.create("runner.owner", data: receipt)
+        try write(owner, data: receipt)
+        let moved = prefix.directory.appendingPathComponent(DarwinFEXShaderCaches.statePath)
+            .appendingPathComponent(prefix.id.uuidString.lowercased())
+        let live = moved.appendingPathComponent("home/.cache/mesa", isDirectory: true)
+        let snapshot = temp.appendingPathComponent("snapshot/FEX/home/.cache/mesa/index")
+        let index = live.appendingPathComponent("index")
+        try write(index)
+        try write(snapshot)
+        for marker in [prefix.directory.appendingPathComponent(DarwinFEXSnapshot.sentinel),
+                       moved.appendingPathComponent(DarwinFEXRestoreTransaction.marker),
+                       state.appendingPathComponent(DarwinFEXPlacement.journal)] {
+            try write(marker)
+            refused()
+            XCTAssertTrue(fm.fileExists(atPath: index.path))
+            try fm.removeItem(at: marker)
+        }
+        XCTAssertEqual(try caches.entries(for: prefix).map(\.url), [live])
+        XCTAssertEqual(try caches.clear(for: prefix), [live])
+        XCTAssertFalse(fm.fileExists(atPath: live.path))
+        for file in [snapshot, shader, database, owner, moved.appendingPathComponent("runner.owner")] {
+            XCTAssertTrue(fm.fileExists(atPath: file.path), file.path)
+        }
     }
 
     func testOnlyTheClaimedPrefixAndCurrentDedicatedMetadataAreAccepted() throws {
@@ -125,18 +191,51 @@ final class DarwinFEXShaderCachesTests: XCTestCase {
 
     func testRunnerDirectoryLockForbidsClearButNotLiveSizes() throws {
         try seed()
+        try write(shader)
         let fd = open(state.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         XCTAssertGreaterThanOrEqual(fd, 0)
         defer { close(fd) }
         XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
-        XCTAssertEqual(try caches.entries(for: prefix).count, 2)
+        XCTAssertEqual(try caches.entries(for: prefix).count, 3)
         XCTAssertThrowsError(try caches.clear(for: prefix)) {
             XCTAssertEqual($0 as? DarwinFEXShaderCaches.Failure, .busy)
         }
         XCTAssertTrue(fm.fileExists(atPath: database.path))
         XCTAssertTrue(fm.fileExists(atPath: archive.path))
+        XCTAssertTrue(fm.fileExists(atPath: shader.path))
         XCTAssertEqual(flock(fd, LOCK_UN), 0)
-        XCTAssertEqual(try caches.clear(for: prefix).count, 2)
+        XCTAssertEqual(try caches.clear(for: prefix).count, 3)
+    }
+
+    func testUnsafeMesaFailsBeforeClearingAnyTree() throws {
+        try seed()
+        let parent = mesa.deletingLastPathComponent()
+        let ordinaryFile = parent.appendingPathComponent("mesa", isDirectory: false)
+        try write(ordinaryFile, data: Data("keep".utf8))
+        refused()
+        XCTAssertEqual(try Data(contentsOf: ordinaryFile), Data("keep".utf8))
+        try fm.removeItem(at: ordinaryFile)
+
+        try write(shader)
+        for url in [parent.deletingLastPathComponent(), parent, mesa, shader.deletingLastPathComponent(), shader] {
+            let original = temp.appendingPathComponent("original")
+            try fm.moveItem(at: url, to: original)
+            try fm.createSymbolicLink(at: url, withDestinationURL: original)
+            refused()
+            try fm.removeItem(at: url)
+            try fm.moveItem(at: original, to: url)
+            try fm.setAttributes([.posixPermissions: url == mesa ? 0o755 : 0o777], ofItemAtPath: url.path)
+            refused()
+            try fm.setAttributes([.posixPermissions: url == shader ? 0o600 : 0o700], ofItemAtPath: url.path)
+        }
+        let link = parent.appendingPathComponent("outside")
+        try fm.linkItem(at: shader, to: link)
+        refused()
+        try fm.removeItem(at: link)
+        XCTAssertEqual(mkfifo(mesa.appendingPathComponent("pipe").path, 0o600), 0)
+        refused()
+        XCTAssertTrue(fm.fileExists(atPath: shader.path))
+        XCTAssertTrue(fm.fileExists(atPath: archive.path))
     }
 
     func testNeverFollowRedirectsInAncestorsRecordsOrEitherTree() throws {

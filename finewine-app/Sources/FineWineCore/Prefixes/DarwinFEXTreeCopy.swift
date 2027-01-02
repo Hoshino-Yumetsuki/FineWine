@@ -9,6 +9,7 @@ struct DarwinFEXTreeCopy {
     private typealias Failure = DarwinFEXShaderCaches.Failure
     private let progress: CopyProgress
     private let archive: Bool
+    private let omitMesaCache: Bool
     private let clone: (Int32, Int32, String) -> Int32
 
     static func cloneFile(_ input: Int32, _ parent: Int32, _ name: String) -> Int32 {
@@ -16,10 +17,11 @@ struct DarwinFEXTreeCopy {
     }
 
     /// Only a completed archive can use the committed history independently of its original inodes.
-    init(progress: CopyProgress = CopyProgress(), archive: Bool = false,
+    init(progress: CopyProgress = CopyProgress(), archive: Bool = false, liveGuest: Bool = true,
          clone: @escaping (Int32, Int32, String) -> Int32 = DarwinFEXTreeCopy.cloneFile) {
         self.progress = progress
         self.archive = archive
+        self.omitMesaCache = liveGuest && !archive
         self.clone = clone
     }
 
@@ -101,6 +103,9 @@ struct DarwinFEXTreeCopy {
             let isDir = info.st_mode & S_IFMT == S_IFDIR
             guard isDir || (info.st_mode & S_IFMT == S_IFREG && info.st_nlink == 1),
                   info.st_mode & 0o7002 == 0 else { throw Failure.unsafeState }
+            // The software GL runner fixes MESA_SHADER_CACHE_DIR here. Only omit the
+            // actual directory, never a link, a sibling cache or a path inside C:.
+            if omitMesaCache, isDir, path == ["home", ".cache", "mesa"] { return nil }
             let history = path.first == GameFileBackups.folderName
             let key = history && !isDir ? DarwinFEXGameFiles.BackupName(name) : nil
             if let key {

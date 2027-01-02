@@ -74,7 +74,8 @@ public struct DarwinFEXShaderCaches: Sendable {
         let uuid = id.uuidString.lowercased()
         let placement = try DarwinFEXPlacement.resolve(id: id, entry: directory, root: root)
         let url = placement.url
-        let parent = open(url.deletingLastPathComponent().path, Self.directoryFlags)
+        // Embedded placements inherit the listing's /var or /tmp spelling, unlike the local root.
+        let parent = open(try Self.plainPath(url.deletingLastPathComponent().path), Self.directoryFlags)
         if parent < 0 && errno == ENOENT { return nil }
         guard parent >= 0 else { throw Failure.unsafeState }
         defer { close(parent) }
@@ -103,7 +104,7 @@ public struct DarwinFEXShaderCaches: Sendable {
         }
         let data = try Self.verifyOwner(state: state, path: path, uuid: uuid, expected: placement.owner)
         return try body(state, url, data) {
-            let check = open(url.path, Self.directoryFlags)
+            let check = open(try Self.plainPath(url.path), Self.directoryFlags)
             guard check >= 0 else { throw Failure.unsafeState }
             defer { close(check) }
             let current = try Self.privateDirectory(check)
@@ -116,20 +117,53 @@ public struct DarwinFEXShaderCaches: Sendable {
     private func inspect(_ prefix: Prefix, removing: Bool) throws -> [ShaderCaches.Entry] {
         guard FEXProgramDraft.supports(prefix.metadata) else { throw Failure.unsafeState }
         return try withState(id: prefix.id, directory: prefix.directory, exclusive: removing) { state, url, _, verify in
-            let info = try Self.privateDirectory(state)
-            var caches: [Node] = []
-            for name in ["dxmt-cache", "dxmt-pipelines", "dxmt-recipes"] {
-                guard let file = try Self.lookup(name, at: state) else { continue }
-                guard file.st_mode & S_IFMT == S_IFDIR, file.st_mode & 0o077 == 0 else { throw Failure.unsafeState }
-                caches.append(try Node(name, at: state, info: file, device: info.st_dev, depth: 0))
+            let device = try Self.privateDirectory(state).st_dev
+            var caches: [(parent: Int32, node: Node, entry: ShaderCaches.Entry)] = []
+            var ancestors: [(parent: Int32, name: String, inode: ino_t, fd: Int32)] = []
+            defer { for dir in ancestors { close(dir.fd) } }
+
+            func directory(_ name: String, at parent: Int32, requirePrivate: Bool = false) throws -> stat? {
+                guard let info = try Self.lookup(name, at: parent) else { return nil }
+                guard info.st_mode & S_IFMT == S_IFDIR, info.st_dev == device,
+                      info.st_uid == getuid(), info.st_mode & (requirePrivate ? 0o077 : 0o022) == 0 else {
+                    throw Failure.unsafeState
+                }
+                return info
             }
+
+            func collect(_ name: String, kind: ShaderCaches.Kind, under path: [String] = []) throws {
+                var parent = state, folder = url
+                // Only the leaf is disposable. Pin each ancestor without scanning its siblings.
+                for part in path {
+                    guard let info = try directory(part, at: parent) else { return }
+                    let fd = try Node.openDirectory(part, at: parent, inode: info.st_ino, device: device)
+                    ancestors.append((parent, part, info.st_ino, fd))
+                    parent = fd
+                    folder.appendPathComponent(part, isDirectory: true)
+                }
+                guard let info = try directory(name, at: parent, requirePrivate: true) else { return }
+                let node = try Node(name, at: parent, info: info, device: device, depth: 0)
+                let entry = ShaderCaches.Entry(kind: kind, url: folder.appendingPathComponent(name, isDirectory: true),
+                                               bytes: node.bytes, shared: false)
+                caches.append((parent, node, entry))
+            }
+
+            for name in ["dxmt-cache", "dxmt-pipelines", "dxmt-recipes"] { try collect(name, kind: .dxmt) }
+            // The existing Mesa disk-cache kind; the guest uses llvmpipe, not KosmicKrisp.
+            try collect("mesa", kind: .kosmicKrispShaders, under: ["home", ".cache"])
             if removing {
                 // Preflight all trees and recheck ownership before the first unlink.
                 try verify()
-                for cache in caches { try cache.remove(at: state, device: info.st_dev) }
+                for dir in ancestors {
+                    guard try directory(dir.name, at: dir.parent)?.st_ino == dir.inode else { throw Failure.unsafeState }
+                }
+                for cache in caches {
+                    guard try directory(cache.node.name, at: cache.parent, requirePrivate: true)?.st_ino == cache.node.inode
+                    else { throw Failure.unsafeState }
+                }
+                for cache in caches { try cache.node.remove(at: cache.parent, device: device) }
             }
-            return caches.map { ShaderCaches.Entry(kind: .dxmt, url: url.appendingPathComponent($0.name, isDirectory: true),
-                                                   bytes: $0.bytes, shared: false) }
+            return caches.map(\.entry)
         } ?? []
     }
 
@@ -195,7 +229,7 @@ public struct DarwinFEXShaderCaches: Sendable {
         let bytes: Int64
 
         init(_ name: String, at parent: Int32, info: stat, device: dev_t, depth: Int) throws {
-            // DXMT's DB and chunks are flat. Allow Metal's subdirectories, but
+            // DXMT's DB and chunks are flat. Allow Metal and Mesa subdirectories, but
             // do not recurse without bound through an unexpected tree.
             guard depth < 32, info.st_dev == device, info.st_uid == getuid(), info.st_mode & 0o022 == 0 else {
                 throw Failure.unsafeState
@@ -235,11 +269,12 @@ public struct DarwinFEXShaderCaches: Sendable {
             children = items
         }
 
-        private static func openDirectory(_ name: String, at parent: Int32, inode: ino_t, device: dev_t) throws -> Int32 {
+        static func openDirectory(_ name: String, at parent: Int32, inode: ino_t, device: dev_t) throws -> Int32 {
             let fd = openat(parent, name, directoryFlags)
             guard fd >= 0 else { throw Failure.unsafeState }
             var info = stat()
-            guard fstat(fd, &info) == 0, info.st_dev == device, info.st_ino == inode else {
+            guard fstat(fd, &info) == 0, info.st_dev == device, info.st_ino == inode,
+                  info.st_uid == getuid(), info.st_mode & 0o022 == 0 else {
                 close(fd)
                 throw Failure.unsafeState
             }

@@ -49,6 +49,46 @@ final class DarwinFEXTreeCopyTests: XCTestCase {
         XCTAssertEqual(progress.copiedBytes, 9)
     }
 
+    func testLiveMesaCacheIsAbsentFromMeasurementFingerprintsAndCopy() throws {
+        let home = box.root.appendingPathComponent("source/home")
+        let keep = [".cache/mesa-old/save", "prefix/drive_c/Game/.cache/mesa/save"]
+        for name in keep { box.write("save", to: home.appendingPathComponent(name)) }
+        let before = try tree.measureTree("home", from: source)
+        let digest = try tree.fingerprint("home", from: source)
+
+        let shader = home.appendingPathComponent(".cache/mesa/mesa_shader_cache/index")
+        box.write(Data(repeating: 7, count: (1 << 20) + 17), to: shader)
+        let measured = try tree.measureTree("home", from: source)
+        XCTAssertEqual(measured.bytes, before.bytes)
+        XCTAssertEqual(measured.allocated, before.allocated)
+        progress.beginVerification(.max) // Do not cap the counter at the expected size.
+        XCTAssertEqual(try tree.fingerprint("home", from: source), digest)
+        XCTAssertEqual(progress.stage.completedBytes, before.bytes)
+        progress.endVerification()
+
+        try tree.copyTree("home", from: source, to: target)
+        XCTAssertEqual(progress.copiedBytes, before.bytes)
+        let copied = box.root.appendingPathComponent("target/home")
+        XCTAssertFalse(fm.fileExists(atPath: copied.appendingPathComponent(".cache/mesa").path))
+        for name in keep { XCTAssertEqual(try Data(contentsOf: copied.appendingPathComponent(name)), Data("save".utf8)) }
+
+        let identity = try tree.fingerprint("home", from: source, contents: false)
+        try Data([1]).write(to: shader)
+        XCTAssertEqual(try tree.fingerprint("home", from: source, contents: false), identity)
+    }
+
+    func testMesaNameDoesNotExemptFilesOrLinksFromGuestRules() throws {
+        let mesa = box.root.appendingPathComponent("source/home/.cache/mesa")
+        box.write("save", to: mesa)
+        XCTAssertEqual(try tree.measureTree("home", from: source).bytes, 4)
+        try fm.removeItem(at: mesa)
+        try fm.createSymbolicLink(atPath: mesa.path, withDestinationPath: "../prefix")
+        XCTAssertThrowsError(try tree.measureTree("home", from: source))
+        XCTAssertThrowsError(try tree.fingerprint("home", from: source))
+        XCTAssertThrowsError(try tree.fingerprint("home", from: source, contents: false))
+        XCTAssertThrowsError(try tree.copyTree("home", from: source, to: target))
+    }
+
     func testPortableFingerprintBindsTreeShapeNamesAndEmptyEntriesNotCreationOrder() throws {
         for (root, names) in [("source", ["a", "b"]), ("target", ["b", "a"])] {
             let home = box.root.appendingPathComponent(root + "/home")
