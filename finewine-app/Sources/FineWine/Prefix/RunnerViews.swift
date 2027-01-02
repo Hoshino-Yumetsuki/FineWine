@@ -7,8 +7,8 @@ enum RunnerSettings: Equatable, Sendable {
     typealias SettingsFeature = RunnerHello.FEXSettingsFeature
 
     case standard, unconfirmedFEX
-    case fexSettings(Set<SettingsFeature>)
-    case fexDisplay(Set<DisplayFeature>, settings: Set<SettingsFeature> = [])
+    case fexSettings(Set<SettingsFeature>, prefixEditor: Bool = false)
+    case fexDisplay(Set<DisplayFeature>, settings: Set<SettingsFeature> = [], prefixEditor: Bool = false)
 
     static let fex = Self.fexSettings([])
 
@@ -24,14 +24,14 @@ enum RunnerSettings: Equatable, Sendable {
     }
 
     var displayFeatures: Set<DisplayFeature>? {
-        guard case let .fexDisplay(features, _) = self else { return nil }
+        guard case let .fexDisplay(features, _, _) = self else { return nil }
         return features
     }
 
-    private var settingsFeatures: Set<SettingsFeature> {
+    var settingsFeatures: Set<SettingsFeature> {
         switch self {
         case .standard, .unconfirmedFEX: return []
-        case let .fexSettings(features), let .fexDisplay(_, features): return features
+        case let .fexSettings(features, _), let .fexDisplay(_, features, _): return features
         }
     }
 
@@ -43,16 +43,38 @@ enum RunnerSettings: Equatable, Sendable {
     var showsCompatibilityOptions: Bool { settingsFeatures.contains(.compatibilityOptions) }
     var showsChromiumDefaults: Bool { settingsFeatures.contains(.chromiumDefaults) }
     var showsFileMemoryOptions: Bool { settingsFeatures.contains(.fileMemoryOptions) }
+
+    /// Only the configuration card edits the prefix. Keep the shared program and
+    /// command editors on the narrower invocation policy, even for the same hello.
+    var prefixEnvironment: RunnerSettings {
+        switch self {
+        case .standard, .unconfirmedFEX: return self
+        case let .fexSettings(features, _): return .fexSettings(features, prefixEditor: true)
+        case let .fexDisplay(display, features, _): return .fexDisplay(display, settings: features, prefixEditor: true)
+        }
+    }
+
+    private var editsPrefix: Bool {
+        switch self {
+        case .standard, .unconfirmedFEX: return false
+        case let .fexSettings(_, prefix), let .fexDisplay(_, _, prefix): return prefix
+        }
+    }
+
     var environmentSuggestions: Set<String> {
         let names = DarwinFEXLaunchPolicy.allowedNames(features: settingsFeatures)
         // The opt-out is consumed by the app, never the guest environment.
-        return showsLaunchPolicy ? names.union([FEXDiscordIdentity.presenceVariable])
+        var suggestions = showsLaunchPolicy ? names.union([FEXDiscordIdentity.presenceVariable])
             : names.subtracting(DarwinFEXLaunchPolicy.allowedNames)
+        if editsPrefix && showsLanguage { suggestions.formUnion(FEXProfileApplication.localeVariables) }
+        if editsPrefix && showsLaunchPolicy { suggestions.insert(FEXProfileApplication.nativeSyscalls) }
+        return suggestions
     }
 
     func supportsFEXVariable(_ name: String) -> Bool {
         guard usesFEX else { return false }
         if !showsLaunchPolicy { return environmentSuggestions.contains(name) && EnvironmentVariable.isValidName(name) }
+        if name == FEXProfileApplication.nativeSyscalls { return editsPrefix }
         return DarwinFEXLaunchPolicy.supportsEnvironmentVariable(name, features: settingsFeatures)
     }
 
@@ -140,7 +162,7 @@ enum RunnerSettings: Equatable, Sendable {
 
     /// The stored fast choice is shared, but FEX waits use the Linux NTSync ABI, not Mach semaphores.
     func syncModeName(_ mode: SyncMode) -> String {
-        usesFEX && mode == .msync ? "NTSync" : mode.displayName
+        SettingsChanges.syncModeName(mode, fex: usesFEX)
     }
 
     // App keys run the runner's probes. Only an EXE path or run-file receives a launch policy.
@@ -152,7 +174,7 @@ enum RunnerSettings: Equatable, Sendable {
     func commandEnvironment(_ variables: [EnvironmentVariable], onRunner: Bool) -> [EnvironmentVariable] {
         guard onRunner else { return variables }
         guard usesFEX && showsLaunchPolicy else { return [] }
-        return variables.filter { supportsFEXVariable($0.name) }
+        return variables.filter { DarwinFEXLaunchPolicy.supportsEnvironmentVariable($0.name, features: settingsFeatures) }
     }
 
     /// Local Wine also logs shell targets. FEX only carries the invocation policy for
@@ -192,6 +214,10 @@ enum RunnerSettings: Equatable, Sendable {
             visible.pipelineArchiveLimit = settings.pipelineArchiveLimit
         }
         var problems = visible.validationProblems()
+        if showsRegistry && problems.isEmpty {
+            do { try FEXProfileApplication.validateRegistry(visible) }
+            catch { problems.append(error.localizedDescription) }
+        }
         if let problem = DarwinFEXPlan.debugChannelsProblem(for: settings) { problems.append(problem) }
         if showsCompatibilityOptions {
             do { _ = try DarwinFEXLaunchPolicy.compatibilityOptions(from: settings.environment) }
@@ -202,7 +228,7 @@ enum RunnerSettings: Equatable, Sendable {
             catch { problems.append(error.localizedDescription) }
         }
         if let problem = fileMemoryProblem(in: settings.environment) { problems.append(problem) }
-        do { try DarwinFEXLaunchPolicy.validatePrefixEnvironment(settings, features: settingsFeatures) }
+        do { try FEXProfileApplication.validateEnvironment(settings, display: displayFeatures, features: settingsFeatures) }
         catch { problems.append(error.localizedDescription) }
         return problems
     }

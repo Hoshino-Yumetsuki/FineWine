@@ -4,10 +4,29 @@ import Foundation
 /// A profile is stored in full. Only the preview is split: unsupported preferences must
 /// stay visible to the user and survive a later export, not be fed to the runner as overrides.
 public struct FEXProfileApplication {
+    /// Exact names read from the prefix by DarwinFEXPlan, not a general WINE_* grant.
+    public static let nativeSyscalls = "WINE_HACK_NATIVE_SYSCALLS"
+    public static let localeVariables: Set<String> = ["LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES"]
+
     public let profile: SettingsProfile
     public let changes: [String]
     public let storedOnly: [String]
     public let problem: String?
+
+    /// Only Apply on the prefix's Folders card owns the local access decision.
+    /// Keep the portable Wine folder list when updating a profile from FEX.
+    public static func portableSettings(_ draft: PrefixSettings, updating profile: SettingsProfile? = nil) -> PrefixSettings {
+        var copy = draft
+        if let profile { copy.foldersKeptInPrefix = profile.settings.foldersKeptInPrefix }
+        copy.keepFEXDownloadsInPrefix = true
+        return copy
+    }
+
+    public static func matches(_ profile: SettingsProfile, draft: PrefixSettings) -> Bool {
+        var applied = profile.settings
+        applied.preserveFEXFolders(from: draft)
+        return applied == draft
+    }
 
     /// The caller supplies the capabilities of the confirmed runner for this prefix.
     public init?(prefix: PrefixMetadata, edited: PrefixSettings?, profile: SettingsProfile, shared: Bool,
@@ -25,27 +44,63 @@ public struct FEXProfileApplication {
         let compareSplit = features.isSuperset(of: [.mesaGraphics, .splitD3D9])
             && DarwinFEXGraphics.canSplitD3D9(reviewed.settings)
             && (split(reviewed.settings) || split(prefix.settings) || edited.map(split) == true)
-        let partition = Partition(display: display, features: features,
+        let partition = Partition(display: display, features: features, target: reviewed.settings,
                                   splitTarget: compareSplit ? reviewed.settings.direct3D9Backend : nil)
         let before = partition.split(prefix.settings)
         let draft = edited.map(partition.split)
-        let after = partition.split(reviewed.settings)
-        changes = SettingsChanges.summary(from: before.used, edited: draft?.used, to: after.used)
+        // The imported copy stays portable. AppModel.apply keeps both local folder
+        // preferences, so neither can be a change caused by the proposed profile.
+        var applied = reviewed.settings
+        applied.preserveFEXFolders(from: prefix.settings)
+        let after = partition.split(applied)
+        changes = SettingsChanges.summary(from: before.used, edited: draft?.used, to: after.used, fex: true)
         storedOnly = SettingsChanges.summary(from: before.other, edited: draft?.other, to: after.other)
         do {
             _ = try DarwinFEXLaunchPolicy.compatibilityOptions(from: after.used.environment)
             _ = try DarwinFEXLaunchPolicy.disableChromiumDefaults(from: after.used.environment)
             _ = try DarwinFEXLaunchPolicy.fileMemoryOptions(from: after.used.environment)
-            try DarwinFEXLaunchPolicy.validatePrefixEnvironment(after.used, features: features)
+            try Self.validateEnvironment(after.used, display: display, features: features)
+            if features.contains(.registry), after.used.validationProblems().isEmpty {
+                try Self.validateRegistry(after.used)
+            }
             problem = DarwinFEXPlan.debugChannelsProblem(for: after.used) ?? after.used.validationProblems().first
         } catch {
             problem = error.localizedDescription
         }
     }
 
+    /// Wine's shared checks do not reject multiline DLL names or desktop sizes
+    /// outside the runner's Int32 range. Use its encoder, never import the script.
+    public static func validateRegistry(_ settings: PrefixSettings) throws {
+        guard !settings.dllOverrides.isEmpty || settings.virtualDesktop != nil else { return }
+        _ = try DarwinFEXRegistry(settings: settings, displayScale: 1)
+    }
+
+    /// The normal prefix budget check only projects ordinary Windows names. Feed
+    /// the explicit Wine controls through the same validator as program overrides
+    /// so a bad winning value fails before Apply, not on the next EXE launch.
+    public static func validateEnvironment(_ settings: PrefixSettings, display: Set<RunnerHello.FEXDisplayFeature>?,
+                                           features: Set<RunnerHello.FEXSettingsFeature>) throws {
+        let launch = features.contains(.launchPolicy)
+        let controls = launch ? settings.environment.filter { DarwinFEXLaunchPolicy.allowedNames.contains($0.name) } : []
+        try DarwinFEXLaunchPolicy.validatePrefixEnvironment(settings, features: features, adding: controls)
+        if !launch, display?.contains(.locale) == true {
+            var locale = PrefixSettings()
+            locale.environment = settings.environment.filter { localeVariables.contains($0.name) }
+            guard !locale.environment.isEmpty else { return }
+            locale.nonUnicodeLanguage = settings.nonUnicodeLanguage
+            locale.matchAudioDevicePeriod = false
+            locale.metalPipelineArchive = false
+            _ = try DarwinFEXPlan(settings: locale, displayScale: 1)
+        }
+    }
+
     private struct Partition {
         let display: Set<RunnerHello.FEXDisplayFeature>?
         let features: Set<RunnerHello.FEXSettingsFeature>
+        // Compare the same fields in all three snapshots. Moving a retained
+        // preference between groups would invent both a removal and a reset.
+        let target: PrefixSettings
         let splitTarget: Direct3D9Backend?
 
         /// Partition typed data, not localized summary strings. New fields default to stored-only.
@@ -96,16 +151,16 @@ public struct FEXProfileApplication {
                 take(\.dualSenseEdgeAsDualSense)
                 take(\.dualSenseImprovedRumble)
                 take(\.dualSenseTriggerL2)
-                take(\.dualSenseTriggerL2Strength)
+                if target.dualSenseTriggerL2 != .off { take(\.dualSenseTriggerL2Strength) }
                 take(\.dualSenseTriggerR2)
-                take(\.dualSenseTriggerR2Strength)
-                take(\.dualSenseTriggerReplace)
-                take(\.dualSenseXInput)
+                if target.dualSenseTriggerR2 != .off { take(\.dualSenseTriggerR2Strength) }
+                if target.dualSenseTriggerL2 != .off || target.dualSenseTriggerR2 != .off { take(\.dualSenseTriggerReplace) }
+                if target.dualSenseXInput == target.displayedXInput { take(\.dualSenseXInput) }
             }
             let mesa = features.contains(.mesaGraphics)
-            let backend = DarwinFEXGraphics.effectiveBackend(for: source.graphicsBackend, mesaAvailable: mesa)
-            if mesa && backend == source.graphicsBackend { take(\.graphicsBackend) }
-            let split = mesa && features.contains(.splitD3D9) && DarwinFEXGraphics.separateD3D9(source)
+            let backend = DarwinFEXGraphics.effectiveBackend(for: target.graphicsBackend, mesaAvailable: mesa)
+            if mesa && DarwinFEXGraphics.supportedBackends.contains(source.graphicsBackend) { take(\.graphicsBackend) }
+            let split = mesa && features.contains(.splitD3D9) && DarwinFEXGraphics.separateD3D9(target)
             if let splitTarget {
                 // FEX can only switch between Default and WineD3D. Report a retained
                 // DXVK/mtld3d backend separately, never as the active renderer.
@@ -127,10 +182,8 @@ public struct FEXProfileApplication {
                 take(\.rightOptionIsAlt)
             }
             if features.contains(.audioPeriod) { take(\.matchAudioDevicePeriod) }
-            // Even with the folders feature, AppModel.apply keeps the local consent instead
-            // of applying the profile's Downloads preference. Leave it in the second group.
             if features.contains(.pipelineArchive) && backend == .dxmt { take(\.metalPipelineArchive) }
-            if features.contains(.pipelineArchive) && backend == .dxmt && source.metalPipelineArchive {
+            if features.contains(.pipelineArchive) && backend == .dxmt && target.metalPipelineArchive {
                 // The manual limit's didSet clears inheritance, even when assigned through a key path.
                 used.pipelineArchiveLimit = source.pipelineArchiveLimit
                 used.useGlobalPipelineArchiveLimit = source.useGlobalPipelineArchiveLimit
@@ -152,7 +205,10 @@ public struct FEXProfileApplication {
             other.environment = []
             for variable in source.environment {
                 let supported: Bool
-                if DarwinFEXGuestOptions.names.contains(variable.name) {
+                if variable.name == FEXProfileApplication.nativeSyscalls {
+                    // The bare plan reads the prefix even when there is no launch envelope.
+                    supported = true
+                } else if DarwinFEXGuestOptions.names.contains(variable.name) {
                     supported = DarwinFEXGuestOptions.supportedNames(features).contains(variable.name)
                         && (variable.name != DarwinFEXGuestOptions.mesa || backend == .wined3d || split)
                 } else if DarwinFEXLaunchPolicy.fileMemoryOptionNames.contains(variable.name.uppercased()) {
@@ -165,7 +221,7 @@ public struct FEXProfileApplication {
                     // Tools use prefix options even without a per-program launch policy.
                     supported = (compatibility && DarwinFEXLaunchPolicy.compatibilityOptionNames.contains(variable.name)
                                  && EnvironmentVariable.isValidName(variable.name))
-                        || (locale && ["LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES"].contains(variable.name))
+                        || (locale && FEXProfileApplication.localeVariables.contains(variable.name))
                 }
                 if supported { used.environment.append(variable) }
                 else { other.environment.append(variable) }

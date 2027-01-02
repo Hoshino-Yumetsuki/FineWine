@@ -32,7 +32,105 @@ final class FEXConfigurationTests: XCTestCase {
             XCTAssertFalse(ConfigCategory.performance.matches(tr("config.sync_label"), runner: old))
             XCTAssertFalse(ConfigCategory.input.matches("", runner: old))
             XCTAssertFalse(ConfigCategory.folders.matches("", runner: old))
-            XCTAssertFalse(ConfigCategory.advanced.matches(tr("config.env_card"), runner: old))
+            XCTAssertEqual(ConfigCategory.advanced.matches(tr("config.env_card"), runner: old), old.showsLanguage)
+        }
+    }
+
+    func testLocaleOnlyRunnerExposesExactlyTheFourPrefixOverrides() {
+        let current = mode([darwin, display, "fex.locale.v1"])
+        let names: Set<String> = ["LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES"]
+        XCTAssertEqual(current.prefixEnvironment.environmentSuggestions, names)
+        XCTAssertFalse(current.showsProgramEnvironment(runnerKey: nil))
+        XCTAssertTrue(current.commandEnvironment([.init(name: "LANG", value: "ja_JP")], onRunner: true).isEmpty)
+        for name in names {
+            XCTAssertTrue(ConfigCategory.advanced.matches(name, runner: current))
+            XCTAssertTrue(current.prefixEnvironment.supportsFEXVariable(name))
+            XCTAssertFalse(current.prefixEnvironment.supportsFEXVariable(name.lowercased()))
+        }
+        for name in ["LC_TIME", "WINEDEBUG", "WINEPREFIX", "GameFlag"] {
+            XCTAssertFalse(current.prefixEnvironment.supportsFEXVariable(name))
+        }
+        for old in [mode([darwin, "fex.locale.v1"]), mode([darwin, display, "fex.locale.v10"]), .unconfirmedFEX] {
+            XCTAssertTrue(old.prefixEnvironment.environmentSuggestions.isEmpty)
+        }
+    }
+
+    func testNativeSyscallsIsOnlyInThePrefixEditorAndNeverInCommandOverrides() {
+        let key = "WINE_HACK_NATIVE_SYSCALLS"
+        let current = mode([darwin, display, "fex.launch-policy.v1"])
+        let prefix = current.prefixEnvironment
+        XCTAssertTrue(prefix.environmentSuggestions.contains(key))
+        XCTAssertTrue(ConfigCategory.advanced.matches(key, runner: current))
+        XCTAssertTrue(prefix.showsFEXVariable(key))
+        XCTAssertFalse(prefix.supportsFEXVariable(key.lowercased()))
+        XCTAssertFalse(prefix.supportsFEXVariable("WINE_HACK_OTHER"))
+        XCTAssertFalse(current.environmentSuggestions.contains(key))
+        XCTAssertFalse(current.showsFEXVariable(key))
+        let ordinary = EnvironmentVariable(name: "GameFlag", value: "ok")
+        for runner in [current, prefix] {
+            XCTAssertEqual(runner.commandEnvironment([ordinary, .init(name: key, value: "1")], onRunner: true), [ordinary])
+        }
+        XCTAssertFalse(RunnerSettings.unconfirmedFEX.prefixEnvironment.showsFEXVariable(key))
+    }
+
+    func testPrefixApplyAndProfileValidateTheSameWinningWineControls() throws {
+        var target = PrefixMetadata(name: "Guest", runtimeID: RuntimeStore.fexRunnerID)
+        target.runnerTarget = RuntimeStore.fexTarget
+        let policy = mode([darwin, "fex.launch-policy.v1"])
+        let locale = mode([darwin, display, "fex.locale.v1"])
+        for (key, bad, good) in [("WINEDEBUG", "bad value", "-all"), ("LC_CTYPE", "bad locale", "ja_JP"),
+                                 ("WINEDLLOVERRIDES", "ddraw=bad", "ddraw=n,b"), ("WINE_CPU_TOPOLOGY", "-1", "4")] {
+            var settings = PrefixSettings()
+            settings.environment = [.init(name: key, value: bad)]
+            for runner in [policy, locale, .fex] {
+                let problem = runner.validationProblems(for: settings).first
+                XCTAssertEqual(problem != nil, runner == policy || (runner == locale && key == "LC_CTYPE"), key)
+                let profile = SettingsProfile(name: "Fixture", settings: settings)
+                let review = try XCTUnwrap(FEXProfileApplication(prefix: target, edited: nil, profile: profile, shared: true,
+                                                                display: runner.displayFeatures, features: runner.settingsFeatures))
+                XCTAssertEqual(review.problem, problem, key)
+            }
+            settings.environment.append(.init(name: key, value: good))
+            XCTAssertTrue(policy.validationProblems(for: settings).isEmpty, key)
+            XCTAssertTrue(locale.validationProblems(for: settings).isEmpty, key)
+        }
+    }
+
+    func testDualSenseOnlySearchAndTemporaryDualShockModePreserveTheDraft() {
+        let runner = mode([darwin, "fex.dualsense.v1"])
+        XCTAssertTrue(ConfigCategory.input.matches(tr("config.dualsense_card"), runner: runner))
+        XCTAssertFalse(ConfigCategory.input.matches(tr("config.raw_mouse_title"), runner: runner))
+        var settings = PrefixSettings()
+        settings.dualSenseXInput = .pad
+        let binding = Binding(get: { settings }, set: { settings = $0 }).displayedXInput
+        settings.dualSenseAsDualShock4 = true
+        XCTAssertEqual(binding.wrappedValue, .off)
+        XCTAssertEqual(settings.dualSenseXInput, .pad)
+        settings.dualSenseAsDualShock4 = false
+        XCTAssertEqual(binding.wrappedValue, .pad)
+        settings.dualSenseAsDualShock4 = true
+        binding.wrappedValue = .rumble
+        binding.wrappedValue = .pad
+        XCTAssertEqual(settings.dualSenseXInput, .rumble)
+    }
+
+    func testRegistryEditorAndProfileRejectOnlyNegotiatedUnencodableValues() throws {
+        var prefix = PrefixMetadata(name: "Guest", runtimeID: RuntimeStore.fexRunnerID)
+        prefix.runnerTarget = RuntimeStore.fexTarget
+        var desktop = PrefixSettings(), library = PrefixSettings()
+        desktop.virtualDesktop = VirtualDesktop(width: Int(Int32.max) + 1, height: 1080)
+        library.dllOverrides = [.init(name: "dinput\nother", order: .nativeThenBuiltin)]
+        for settings in [desktop, library] {
+            XCTAssertTrue(settings.validationProblems().isEmpty)
+            for runner in [mode([darwin, "fex.registry.v1"]), .fex] {
+                let problem = runner.validationProblems(for: settings).first
+                XCTAssertEqual(problem != nil, runner.showsRegistry)
+                let profile = SettingsProfile(name: "Fixture", settings: settings)
+                let review = try XCTUnwrap(FEXProfileApplication(prefix: prefix, edited: nil, profile: profile, shared: true,
+                                                                display: nil, features: runner.settingsFeatures))
+                XCTAssertEqual(review.problem, problem)
+                XCTAssertEqual(review.profile.settings, settings)
+            }
         }
     }
 

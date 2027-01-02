@@ -1,8 +1,24 @@
 import Foundation
 
+extension PrefixSettings {
+    /// Match dualSenseVariables() without normalizing a saved choice when a
+    /// profile is loaded or the temporary DualShock 4 mode is toggled.
+    public var displayedXInput: DualSenseXInputMode {
+        get { dualSenseAsDualShock4 && dualSenseXInput == .pad ? .off : dualSenseXInput }
+        set {
+            guard !dualSenseAsDualShock4 || newValue != .pad else { return }
+            dualSenseXInput = newValue
+        }
+    }
+}
+
 /// Says in plain words what changes when a prefix goes from one set of settings to another:
 /// what a shared profile does, before it does it.
 public enum SettingsChanges {
+    public static func syncModeName(_ mode: SyncMode, fex: Bool) -> String {
+        fex && mode == .msync ? "NTSync" : mode.displayName
+    }
+
     /// The settings with a title of their own in the Configuration tab.
     static let titles: [String: String] = [
         "nonUnicodeLanguage": "config.nonunicode_label", "retinaMode": "config.retina_title",
@@ -18,7 +34,7 @@ public enum SettingsChanges {
         "steamForHoYoverse": "config.hoyoverse_steam_title", "starRailWorkarounds": "config.star_rail_title",
         "gameFixes": "config.game_fixes_title", "hideWineExports": "config.hide_wine_title",
         "aceKernelCallbacks": "config.ace_callbacks_title", "metalHUD": "config.metal_hud_title",
-        "syncMode": "config.sync_label", "hideHypervisor": "config.hide_hypervisor_title",
+        "hideHypervisor": "config.hide_hypervisor_title",
         "zeroPages": "config.zero_pages_title", "compactBlockRecords": "config.compact_records_title",
         "fastX87": "config.fast_x87_title", "checkRewrittenCode": "config.check_code_title",
         "translateSingleBlocks": "config.single_blocks_title", "matchAudioDevicePeriod": "config.audio_period_title",
@@ -30,33 +46,37 @@ public enum SettingsChanges {
         "liveMacControls": "config.live_controls_title", "rawMouse": "config.raw_mouse_title",
         "leftOptionIsAlt": "config.left_opt_alt", "rightOptionIsAlt": "config.right_opt_alt",
         "debugLogging": "config.debug_logging_title", "streamlineLog": "config.streamline_log_title",
-        "dualSenseBluetoothAsWired": "config.ds_bluetooth_title", "dualSenseTriggerR2": "config.ds_trigger_r2_label",
-        "dualSenseTriggerL2": "config.ds_trigger_l2_label", "dualSenseTriggerReplace": "config.ds_trigger_replace_title",
+        "dualSenseBluetoothAsWired": "config.ds_bluetooth_title",
+        "dualSenseTriggerReplace": "config.ds_trigger_replace_title",
         "dualSenseEdgeAsDualSense": "config.ds_edge_title", "dualSenseAsDualShock4": "config.ds_ds4_title",
         "dualSenseImprovedRumble": "config.ds_rumble_improved_title",
     ]
 
     /// The same, when some settings were also edited and not applied: what differs from either.
-    public static func summary(from stored: PrefixSettings, edited: PrefixSettings?, to new: PrefixSettings) -> [String] {
-        let lines = summary(from: stored, to: new)
-        return lines + (edited.map { summary(from: $0, to: new) } ?? []).filter { !lines.contains($0) }
+    public static func summary(from stored: PrefixSettings, edited: PrefixSettings?, to new: PrefixSettings,
+                               fex: Bool = false) -> [String] {
+        let lines = summary(from: stored, to: new, fex: fex)
+        return lines + (edited.map { summary(from: $0, to: new, fex: fex) } ?? []).filter { !lines.contains($0) }
     }
 
     /// One line per change; empty when nothing changes. A setting with no title is in the last
     /// line by its name in the file, so none is left unsaid.
-    public static func summary(from old: PrefixSettings, to new: PrefixSettings) -> [String] {
+    public static func summary(from old: PrefixSettings, to new: PrefixSettings, fex: Bool = false) -> [String] {
         var lines: [String] = []
         // Names and values are written out: they are what a shared profile could misuse,
         // so they also come first.
-        // Of a name that is there twice, the last value counts.
-        func inUse(_ all: [EnvironmentVariable]) -> [String] {
-            all.enumerated().filter { item in !all[(item.offset + 1)...].contains { $0.name == item.element.name } }
-                .map { "\($0.element.name)=\($0.element.value)" }
+        // The FEX child uses case-insensitive Windows names. Fold only its active
+        // projection, never the portable Wine rows or the profile being stored.
+        func key(_ row: EnvironmentVariable) -> String { fex ? row.name.uppercased() : row.name }
+        func inUse(_ all: [EnvironmentVariable]) -> [EnvironmentVariable] {
+            var seen = Set<String>()
+            return all.reversed().filter { seen.insert(key($0)).inserted }.reversed()
         }
         let oldVariables = inUse(old.environment), newVariables = inUse(new.environment)
-        lines += newVariables.filter { !oldVariables.contains($0) }.map { tr("profile.change_env_set", $0) }
-        let names = Set(new.environment.map(\.name))
-        lines += old.environment.map(\.name).filter { !names.contains($0) }.map { tr("profile.change_env_removed", $0) }
+        let previous = Dictionary(uniqueKeysWithValues: oldVariables.map { (key($0), $0.value) })
+        lines += newVariables.filter { previous[key($0)] != $0.value }.map { tr("profile.change_env_set", "\($0.name)=\($0.value)") }
+        let names = Set(newVariables.map(key))
+        lines += oldVariables.filter { !names.contains(key($0)) }.map { tr("profile.change_env_removed", $0.name) }
         let oldDLLs = old.dllOverrides.map { "\($0.name) (\($0.order.displayName))" }, newDLLs = new.dllOverrides.map { "\($0.name) (\($0.order.displayName))" }
         lines += newDLLs.filter { !oldDLLs.contains($0) }.map { tr("profile.change_dll_set", $0) }
         let libraries = Set(new.dllOverrides.map(\.name))
@@ -74,6 +94,18 @@ public enum SettingsChanges {
         }
         if old.vulkanDriver != new.vulkanDriver { value("config.vulkan_driver_label", new.vulkanDriver.displayName) }
         if old.direct3D12Backend != new.direct3D12Backend { value("config.d3d12_label", new.direct3D12Backend.displayName) }
+        if old.syncMode != new.syncMode { value("config.sync_label", syncModeName(new.syncMode, fex: fex)) }
+        if old.dualSenseXInput != new.dualSenseXInput { value("config.ds_xinput_label", new.dualSenseXInput.displayName) }
+        func trigger(_ label: String, _ effect: KeyPath<PrefixSettings, DualSenseTriggerEffect>, _ strength: KeyPath<PrefixSettings, Int>) {
+            if old[keyPath: effect] != new[keyPath: effect] { value(label, new[keyPath: effect].displayName) }
+            if old[keyPath: strength] != new[keyPath: strength] {
+                let count = new[keyPath: strength]
+                let amount = count > 0 && PrefixSettings.dualSenseStrengthRange.contains(count) ? String(count) : tr("config.ds_trigger_strength_default")
+                value(label, "\(tr("config.ds_trigger_strength")) \(amount)")
+            }
+        }
+        trigger("config.ds_trigger_l2_label", \.dualSenseTriggerL2, \.dualSenseTriggerL2Strength)
+        trigger("config.ds_trigger_r2_label", \.dualSenseTriggerR2, \.dualSenseTriggerR2Strength)
 
         for folder in ProtectedMacFolder.allCases {
             let kept = new.foldersKeptInPrefix.contains(folder)
@@ -84,6 +116,7 @@ public enum SettingsChanges {
 
         let said: Set<String> = ["gameFixChanges", "windowsVersion", "windowsBuild", "graphicsBackend", "direct3D9Backend", "useDefaultD3D9",
                                  "vulkanDriver", "direct3D12Backend", "environment", "dllOverrides", "foldersKeptInPrefix",
+                                 "syncMode", "dualSenseXInput", "dualSenseTriggerL2", "dualSenseTriggerL2Strength", "dualSenseTriggerR2", "dualSenseTriggerR2Strength",
                                  "legacyDirect3DOnVulkan"] // the last one repeats direct3D9Backend
         let before = values(old), after = values(new)
         var titled: [(title: String, line: String)] = [], others: [String] = []

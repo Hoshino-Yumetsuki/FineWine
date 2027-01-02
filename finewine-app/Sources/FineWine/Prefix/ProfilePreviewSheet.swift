@@ -53,13 +53,11 @@ struct ProfilePreviewSheet: View {
     }
 
     private func application(for prefix: Prefix) -> FEXProfileApplication? {
-        switch runner {
-        case .standard, .unconfirmedFEX: return nil
-        case let .fexSettings(features), let .fexDisplay(_, features):
-            return FEXProfileApplication(prefix: prefix.metadata, edited: model.drafts[prefix.id],
-                                         profile: preview.profile, shared: preview.isShared,
-                                         display: runner.displayFeatures, features: features)
-        }
+        let runner = runner
+        guard runner.usesFEX else { return nil }
+        return FEXProfileApplication(prefix: prefix.metadata, edited: model.drafts[prefix.id],
+                                     profile: preview.profile, shared: preview.isShared,
+                                     display: runner.displayFeatures, features: runner.settingsFeatures)
     }
 
     private func lines(_ changes: [String]) -> some View {

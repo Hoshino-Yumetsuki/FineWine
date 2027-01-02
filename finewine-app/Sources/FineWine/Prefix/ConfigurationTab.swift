@@ -55,7 +55,7 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
         case .performance: return ["config.audio_period_desc", "config.audio_period_title", "config.compact_records_desc", "config.compact_records_title", "config.fast_x87_desc", "config.fast_x87_title", "config.hide_hypervisor_desc", "config.hide_hypervisor_title", "config.perf_card", "config.sync_detail", "config.sync_label", "config.zero_pages_desc", "config.zero_pages_title"]
         case .appearance: return ["config.appearance_card", "config.appearance_footnote", "config.live_controls_desc", "config.live_controls_title", "config.mac_appearance_desc", "config.mac_appearance_title", "config.mac_file_dialogs_desc", "config.mac_file_dialogs_title", "config.mac_font_desc", "config.mac_font_title", "config.mac_icons_desc", "config.mac_icons_title", "config.mac_menu_bar_desc", "config.mac_menu_bar_title", "config.mac_menus_desc", "config.mac_menus_title", "config.mac_message_boxes_desc", "config.mac_message_boxes_title", "config.mac_pickers_desc", "config.mac_pickers_title", "config.mac_progress_desc", "config.mac_progress_title", "config.mac_shell_desc", "config.mac_shell_title", "config.native_troubleshooting_desc", "config.native_troubleshooting_title"]
         case .folders: return ["config.folder_keep_desc", "config.folder_keep_title", "config.folders_card", "config.folders_footnote"]
-        case .input: return ["config.ds_bluetooth_desc", "config.ds_bluetooth_title", "config.ds_ds4_desc", "config.ds_ds4_title", "config.ds_edge_desc", "config.ds_edge_title", "config.ds_rumble_improved_desc", "config.ds_rumble_improved_title", "config.ds_trigger_l2_label", "config.ds_trigger_r2_label", "config.ds_trigger_replace_desc", "config.ds_trigger_replace_title", "config.ds_xinput_detail", "config.ds_xinput_label", "config.ds_xinput_pad_note", "config.dualsense_card", "config.dualsense_footnote", "config.keyboard_card", "config.left_opt_alt", "config.raw_mouse_desc", "config.raw_mouse_title", "config.right_opt_alt"]
+        case .input: return ["config.ds_bluetooth_desc", "config.ds_bluetooth_title", "config.ds_ds4_desc", "config.ds_ds4_title", "config.ds_edge_desc", "config.ds_edge_title", "config.ds_rumble_improved_desc", "config.ds_rumble_improved_title", "config.ds_trigger_l2_label", "config.ds_trigger_r2_label", "config.ds_trigger_detail", "config.ds_trigger_strength", "config.ds_trigger_strength_default", "config.ds_trigger_replace_desc", "config.ds_trigger_replace_title", "config.ds_xinput_detail", "config.ds_xinput_label", "config.ds_xinput_pad_note", "config.dualsense_card", "config.dualsense_footnote", "config.keyboard_card", "config.left_opt_alt", "config.raw_mouse_desc", "config.raw_mouse_title", "config.right_opt_alt"]
         case .advanced: return ["config.add_override", "config.dll_overrides_card", "config.dll_overrides_footnote", "config.env_card", "config.env_footnote", "config.order_label", "config.remove_override", "winetricks.detail", "command.title", "command.detail"]
         case .diagnostics: return ["config.health_card", "config.health_ok", "config.health_copy_summary", "config.health_copied", "config.health_collect_logs", "config.health_open_last_log", "config.health_show_all", "config.health_show_less", "config.health_footnote", "config.health_recent_errors", "config.debug_card", "config.debug_footnote", "config.debug_logging_desc", "config.debug_logging_title", "config.hang_capture", "config.hang_card", "config.hang_desc", "config.hang_footnote", "config.hang_show", "config.streamline_log_desc", "config.streamline_log_title"]
         }
@@ -134,10 +134,11 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
                 visible += ["config.dll_overrides_card", "config.dll_overrides_footnote", "config.add_override",
                             "config.remove_override", "config.order_label"]
             }
-            if !runner.environmentSuggestions.isEmpty {
+            let suggestions = runner.prefixEnvironment.environmentSuggestions
+            if !suggestions.isEmpty {
                 visible += ["config.env_card", "editor.add_variable", "editor.remove_variable", "editor.known_variables",
                             "config.env_name_placeholder", "config.env_value_placeholder"]
-                visible += runner.environmentSuggestions.compactMap { KnownVariable.named($0)?.descriptionKey }
+                visible += suggestions.compactMap { KnownVariable.named($0)?.descriptionKey }
             }
             return visible
         case .diagnostics:
@@ -159,7 +160,7 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
             return runner.showsFolders ? ["config.folders_card", "config.folder_keep_title", "config.folder_keep_desc"] : nil
         case .input:
             if runner.showsDualSense && runner.showsInput { return keys }
-            if runner.showsDualSense { return keys.filter { $0.hasPrefix("config.ds_") } }
+            if runner.showsDualSense { return keys.filter { $0.hasPrefix("config.ds_") || $0.hasPrefix("config.dualsense_") } }
             guard runner.showsInput else { return nil }
             return ["config.keyboard_card", "config.left_opt_alt", "config.right_opt_alt", "config.raw_mouse_title", "config.raw_mouse_desc"]
         }
@@ -172,7 +173,7 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
         if self == .performance && runner.usesFEX && runner.showsSyncMode,
            SyncMode.allCases.contains(where: { runner.syncModeName($0).localizedCaseInsensitiveContains(needle) }) { return true }
         if self == .advanced, runner.usesFEX,
-           runner.environmentSuggestions.contains(where: { $0.localizedCaseInsensitiveContains(needle) }) { return true }
+           runner.prefixEnvironment.environmentSuggestions.contains(where: { $0.localizedCaseInsensitiveContains(needle) }) { return true }
         if self == .graphics && runner.fexGameFixKinds.contains(where: {
             FEXLaunchControls.title($0).localizedCaseInsensitiveContains(needle)
         }) { return true }
@@ -399,6 +400,14 @@ struct ConfigurationTab: View {
     /// The profile the draft follows, and whether the draft still matches it.
     private var currentProfile: SettingsProfile? { model.profiles.first { $0.id == profileID } }
 
+    private func profileMatches(_ profile: SettingsProfile) -> Bool {
+        runtimePolicy.isFEX ? FEXProfileApplication.matches(profile, draft: edited) : profile.settings == edited
+    }
+
+    private func profileSettings(updating profile: SettingsProfile? = nil) -> PrefixSettings {
+        runtimePolicy.isFEX ? FEXProfileApplication.portableSettings(edited, updating: profile) : edited
+    }
+
     private var profileCard: some View {
         // A profile stores the full draft. Validate the portable settings as well
         // as the currently negotiated runner controls before saving or updating.
@@ -420,12 +429,12 @@ struct ConfigurationTab: View {
                     }
                     Divider()
                     Button(l10n.tr("profile.save_new")) {
-                        if let saved = model.saveProfile(edited, suggestedName: prefix.name) { profileID = saved.id }
+                        if let saved = model.saveProfile(profileSettings(), suggestedName: prefix.name) { profileID = saved.id }
                     }
                     .disabled(!canSave)
                     if let current = currentProfile {
-                        Button(l10n.tr("profile.update", current.name)) { model.updateProfile(current, with: edited) }
-                            .disabled(current.settings == edited || !canSave)
+                        Button(l10n.tr("profile.update", current.name)) { model.updateProfile(current, with: profileSettings(updating: current)) }
+                            .disabled(profileMatches(current) || !canSave)
                         Button(l10n.tr("profile.detach", current.name)) { profileID = nil }
                     }
                     Divider()
@@ -452,7 +461,7 @@ struct ConfigurationTab: View {
 
     private var profileDetail: String {
         guard let current = currentProfile else { return l10n.tr("profile.none_in_prefix") }
-        return current.settings == edited ? l10n.tr("profile.matches") : l10n.tr("profile.differs")
+        return profileMatches(current) ? l10n.tr("profile.matches") : l10n.tr("profile.differs")
     }
 
     @ViewBuilder private var generalCards: some View {
@@ -1124,10 +1133,11 @@ struct ConfigurationTab: View {
             }
         }
 
-        if !runner.environmentSuggestions.isEmpty {
+        let editor = runner.prefixEnvironment
+        if !editor.environmentSuggestions.isEmpty {
             Card(title: l10n.tr("config.env_card"), symbol: "terminal",
                  footnote: runner.showsWineSettings ? l10n.tr("config.env_footnote") : nil) {
-                EnvironmentEditor(variables: $draft.environment, runner: runner)
+                EnvironmentEditor(variables: $draft.environment, runner: editor)
             }
         }
 
@@ -1157,7 +1167,7 @@ struct ConfigurationTab: View {
             .disabled((!fex && lacks(.dualSense)))
             Divider()
             Row(label: l10n.tr("config.ds_xinput_label"), detail: l10n.tr("config.ds_xinput_detail")) {
-                Picker(l10n.tr("config.ds_xinput_label"), selection: $draft.dualSenseXInput) {
+                Picker(l10n.tr("config.ds_xinput_label"), selection: $draft.displayedXInput) {
                     ForEach(DualSenseXInputMode.allCases, id: \.self) { mode in
                         Text(mode.displayName).tag(mode)
                             .disabled(mode == .pad && draft.dualSenseAsDualShock4)
@@ -1166,7 +1176,7 @@ struct ConfigurationTab: View {
                 .labelsHidden().fixedSize()
             }
             .disabled((!fex && lacks(.dualSense)))
-            if draft.dualSenseXInput == .pad {
+            if draft.displayedXInput == .pad {
                 Label(l10n.tr("config.ds_xinput_pad_note"), systemImage: "info.circle")
                     .font(.footnote).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1193,10 +1203,6 @@ struct ConfigurationTab: View {
                 Text(l10n.tr("config.ds_ds4_desc"))
             }
             .disabled((!fex && lacks(.dualSense)))
-            .onChange(of: draft.dualSenseAsDualShock4) { _, on in
-                // As a DualShock 4 the pad is not also an XInput controller.
-                if on, draft.dualSenseXInput == .pad { draft.dualSenseXInput = .off }
-            }
             Divider()
             Toggle(isOn: $draft.dualSenseImprovedRumble) {
                 Text(l10n.tr("config.ds_rumble_improved_title"))
