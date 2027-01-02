@@ -20,6 +20,7 @@ struct ImportBottleSheet: View {
     private var bottle: CrossOverBottle? { bottles.first { $0.id == selected } }
     @State private var runtimeID: String?
     @State private var programs: [FEXBottleProgram] = []
+    @State private var candidates: [FEXBottleProgram]?
     @State private var dataFolders: [FEXBottleDataFolder] = []
     @State private var inspecting = false
     private var presentation = RunnerPresentation()
@@ -34,8 +35,13 @@ struct ImportBottleSheet: View {
     }
     private var useFEX: Bool { runtimeID == RuntimeStore.fexRunnerID }
     private var busy: Bool { importing != nil || inspecting }
+    private var discoveryBottle: CrossOverBottle? {
+        guard useFEX, let bottle, bottle.is64Bit, runtime?.isRunner == true else { return nil }
+        return bottle
+    }
 
     var body: some View {
+        let donor = discoveryBottle
         VStack(alignment: .leading, spacing: 16) {
             Text(l10n.tr("bottle.sheet_title")).font(.title2.weight(.semibold))
             RuntimePicker(label: l10n.tr("sheet.runtime_label"), choices: runtimes, selection: $runtimeID)
@@ -67,27 +73,10 @@ struct ImportBottleSheet: View {
                             .fwButton().disabled(bottle?.is64Bit != true)
                         Button(l10n.tr("bottle.fex_add_data")) { chooseItems(data: true) }
                             .fwButton().disabled(programs.isEmpty)
-                        if inspecting { ProgressView().controlSize(.small) }
+                        if inspecting || (donor != nil && candidates == nil) { ProgressView().controlSize(.small) }
                     }
                     .controlSize(.small)
-                    if !programs.isEmpty {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ForEach(programs, id: \.executable) { program in
-                                    selectionRow(program.executable.lastPathComponent, folder: program.folder) {
-                                        programs.removeAll { $0 == program }
-                                        if programs.isEmpty { dataFolders.removeAll() }
-                                    }
-                                }
-                                ForEach(dataFolders, id: \.folder) { data in
-                                    selectionRow(l10n.tr("bottle.fex_data"), folder: data.folder) {
-                                        dataFolders.removeAll { $0 == data }
-                                    }
-                                }
-                            }
-                        }
-                        .frame(maxHeight: 125)
-                    }
+                    review(offers: donor == nil ? [] : candidates ?? [])
                 }
             }
             .disabled(busy)
@@ -132,6 +121,7 @@ struct ImportBottleSheet: View {
         .background { Backdrop() }
         .interactiveDismissDisabled(importing != nil)
         .task(id: runtimeID) { await presentation.observe(runtimeID, in: model) }
+        .task(id: donor) { await discoverPrograms(in: donor) }
         .onAppear {
             runtimeID = runtimes.first?.id
             places = model.placeChoices()
@@ -208,15 +198,75 @@ struct ImportBottleSheet: View {
     private func clearSelection() {
         programs.removeAll()
         dataFolders.removeAll()
+        candidates = nil
+    }
+
+    private func discoverPrograms(in donor: CrossOverBottle?) async {
+        guard !Task.isCancelled, let bottle = donor else { return }
+        candidates = nil
+        let scan = Task.detached(priority: .utility) { DarwinFEXPrograms.scan(in: bottle) }
+        let found = await withTaskCancellationHandler {
+            await scan.value
+        } onCancel: {
+            scan.cancel()
+        }
+        guard !Task.isCancelled, discoveryBottle == bottle else { return }
+        // Never replace a manual choice (including its verified identity) with a scan result.
+        candidates = found
+    }
+
+    private func removeProgram(_ program: FEXBottleProgram) {
+        programs.removeAll { $0 == program }
+        if programs.isEmpty { dataFolders.removeAll() }
+    }
+
+    @ViewBuilder private func review(offers: [FEXBottleProgram]) -> some View {
+        let manual = programs.filter { !offers.contains($0) }
+        if !programs.isEmpty || !offers.isEmpty {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(manual, id: \.windowsPath) { program in
+                        selectionRow(program.executable.lastPathComponent, folder: program.folder) { removeProgram(program) }
+                    }
+                    ForEach(dataFolders, id: \.folder) { data in
+                        selectionRow(l10n.tr("bottle.fex_data"), folder: data.folder) {
+                            dataFolders.removeAll { $0 == data }
+                        }
+                    }
+                    ForEach(offers, id: \.windowsPath) { app in
+                        if !manual.contains(where: { $0.hasSameDestination(as: app) }) { candidateRow(app) }
+                    }
+                }
+            }
+            .frame(maxHeight: 125)
+        }
+    }
+
+    private func candidateRow(_ app: FEXBottleProgram) -> some View {
+        let full = programs.count + dataFolders.count >= FEXBottleProgram.selectionLimit
+        return Toggle(isOn: Binding(get: { programs.contains(app) }, set: { selected in
+            if !selected { removeProgram(app); return }
+            guard discoveryBottle == app.bottle, !busy, !programs.contains(where: { $0.hasSameDestination(as: app) }),
+                  programs.count + dataFolders.count < FEXBottleProgram.selectionLimit else { return }
+            programs.append(app)
+        })) {
+            selectionLabel(app.windowsPath, folder: app.folder)
+        }
+        .toggleStyle(.checkbox)
+        .disabled(full && !programs.contains(app))
+    }
+
+    private func selectionLabel(_ title: String, folder: URL) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+            Text(l10n.tr("bottle.fex_folder") + ": " + folder.path)
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func selectionRow(_ title: String, folder: URL, remove: @escaping () -> Void) -> some View {
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                Text(l10n.tr("bottle.fex_folder") + ": " + folder.path)
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
+            selectionLabel(title, folder: folder)
             Spacer()
             Button(action: remove) { Image(systemName: "minus.circle") }
                 .buttonStyle(.plain).accessibilityLabel(l10n.tr("app.remove"))
@@ -246,7 +296,7 @@ struct ImportBottleSheet: View {
                         if !folders.contains(where: { $0.folder == file }) { folders.append(folder) }
                     } else {
                         guard let program = FEXBottleProgram(bottle: bottle, executable: file) else { return nil }
-                        if !apps.contains(where: { $0.executable == file }) { apps.append(program) }
+                        if !apps.contains(where: { $0.hasSameDestination(as: program) }) { apps.append(program) }
                     }
                     if apps.count + folders.count > FEXBottleProgram.selectionLimit { return nil }
                 }

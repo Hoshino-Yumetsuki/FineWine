@@ -98,22 +98,42 @@ public struct FEXBottleProgram: Sendable, Equatable {
     /// Bound both the review list and the number of source descriptors held during a copy.
     public static let selectionLimit = 64
     public let bottle: CrossOverBottle
-    public let executable: URL
+    // The panel and the scanner can spell the same Darwin root /private/var and /var.
+    // Derive the URL only from the checked parts, so synthesized equality still compares
+    // the donor and the complete file identity, not the panel's spelling of the root.
+    public var executable: URL { bottle.driveC.appendingPathComponent(parts.joined(separator: "/"), isDirectory: false) }
     public let folder: URL
+    public var windowsPath: String { "C:\\" + parts.joined(separator: "\\") }
     fileprivate let parts: [String]
     fileprivate let folderParts: [String]
     fileprivate let identity: BottleIdentity
 
+    /// A collision prevents a second selection. It never authorizes replacing a reviewed file.
+    public func hasSameDestination(as other: Self) -> Bool {
+        bottle == other.bottle && windowsPath.caseInsensitiveCompare(other.windowsPath) == .orderedSame
+    }
+
+    fileprivate static let installRoots = ["Program Files", "Program Files (x86)", "Games"]
+    fileprivate static let excludedRoots: Set<String> = [
+        "windows", "winnt", "users", "programdata", "documents and settings", "finewineinput", "$recycle.bin",
+        "system volume information", "perflogs", "recovery", "temp", "dosdevices", "system32", "syswow64",
+        "program files (arm)", "program files (arm64)"
+    ]
+    fileprivate static let sharedFolders: Set<String> = [
+        "common files", "windows nt", "internet explorer", "windows media player", "windows defender",
+        "windowsapps", "microsoft shared"
+    ]
+
     public init?(bottle: CrossOverBottle, executable: URL) {
+        self.init(bottle: bottle, executable: executable, source: nil)
+    }
+
+    fileprivate init?(bottle: CrossOverBottle, executable: URL, source: BottleSource?) {
         guard !executable.hasDirectoryPath, executable.pathExtension.lowercased() == "exe",
               let parts = BottleSource.parts(of: executable, in: bottle), let first = parts.first?.lowercased(),
-              !["windows", "winnt", "users", "programdata", "documents and settings", "finewineinput", "$recycle.bin",
-                "system volume information", "perflogs", "recovery", "temp", "dosdevices", "system32", "syswow64",
-                "program files (arm)", "program files (arm64)"].contains(first) else { return nil }
-        let boundary = ["program files", "program files (x86)", "games"].contains(first) ? 1 : 0
-        guard parts.count > boundary + 1,
-              !["common files", "windows nt", "internet explorer", "windows media player", "windows defender",
-                "windowsapps", "microsoft shared"].contains(parts[boundary].lowercased()) else { return nil }
+              !Self.excludedRoots.contains(first) else { return nil }
+        let boundary = Self.installRoots.contains(where: { $0.lowercased() == first }) ? 1 : 0
+        guard parts.count > boundary + 1, !Self.sharedFolders.contains(parts[boundary].lowercased()) else { return nil }
         // Share Game Files' title boundaries, never the whole library or vendor directory.
         let parents = parts.dropLast().map { $0.lowercased() }
         var index = parts.count - 2
@@ -127,13 +147,106 @@ public struct FEXBottleProgram: Sendable, Equatable {
               !GameFiles.installIgnoredFolders.contains(parents[index]),
               !parents.contains(where: { ["dosdevices", "windows", "system32", "syswow64", "finewineinput"].contains($0) }),
               FEXProgramDraft.guestPath("C:\\" + parts.joined(separator: "\\"), directory: false) != nil,
-              let identity = try? BottleSource(bottle).executable(executable, parts: parts) else { return nil }
+              let identity = try? (source ?? BottleSource(bottle)).executable(executable, parts: parts) else { return nil }
         self.bottle = bottle
-        self.executable = executable
         self.parts = parts
         self.identity = identity
         folderParts = Array(parts[...index])
         folder = folderParts.reduce(bottle.driveC) { $0.appendingPathComponent($1, isDirectory: true) }
+    }
+}
+
+extension DarwinFEXPrograms {
+    /// Call off the main thread. Donors have no runner lock or trusted shell folders.
+    /// Search installation roots, not profiles, shortcuts or Steam manifests. Import still
+    /// needs an explicit selection, a matching EXE identity and a full tree audit.
+    public static func scan(in bottle: CrossOverBottle) -> [FEXBottleProgram] {
+        guard !Task.isCancelled, let source = try? BottleSource(bottle) else { return [] }
+        var search = BottleSearch(bottle: bottle, source: source)
+        let found = search.scan()
+        guard !Task.isCancelled, let current = try? BottleSource(bottle),
+              (try? DarwinFEXDuplicate.same(source.root, current.root)) == true,
+              (try? DarwinFEXDuplicate.same(source.drive, current.drive)) == true else { return [] }
+        return found
+    }
+
+    private struct BottleSearch {
+        let bottle: CrossOverBottle
+        let source: BottleSource
+        // Bound work across the bottle, including rejected names and non-x64 images.
+        var entriesLeft = 8192
+        var probesLeft = 256
+        static let ignored = FEXBottleProgram.excludedRoots.union(FEXBottleProgram.sharedFolders)
+            .union(GameFiles.installIgnoredFolders).union([
+                "drive_c", "home", "finewine-fex-darwin", "downloads", "userdata", "user data", "appdata", "documents",
+                "saved games", "desktop", "cache", "config", "content", "data", "logs", "webcache", "services", "drivers"
+            ])
+
+        static func isLauncher(_ name: String) -> Bool {
+            guard ProgramScanner.isProgram(name: "", target: name),
+                  let title = FEXProgramDraft.displayName(String(name.dropLast(4)))?.lowercased(),
+                  WineTool(rawValue: title) == nil, !title.hasPrefix("fex-x64-"), !title.hasSuffix("service") else { return false }
+            return !["setup", "install", "installer", "update", "updater", "steam", "steamwebhelper",
+                     "crashreportclient", "unitycrashhandler64"].contains(title)
+        }
+
+        mutating func scan() -> [FEXBottleProgram] {
+            // Breadth first: offer top-level launchers before deeply nested tools.
+            var pending = FEXBottleProgram.installRoots.map { [$0] }, index = 0
+            var found = [FEXBottleProgram]()
+            while index < pending.count, entriesLeft > 0, probesLeft > 0, found.count < FEXBottleProgram.selectionLimit {
+                if Task.isCancelled { return [] }
+                let parts = pending[index]
+                index += 1
+                guard let folder = try? source.directory(parts[...]) else { continue }
+                let url = bottle.driveC.appendingPathComponent(parts.joined(separator: "/"), isDirectory: true)
+                for name in names(in: folder) {
+                    if Task.isCancelled { return [] }
+                    if probesLeft == 0 || found.count == FEXBottleProgram.selectionLimit { break }
+                    let lower = name.lowercased()
+                    var info = stat()
+                    guard !Self.ignored.contains(lower), !lower.hasSuffix(".app"),
+                          fstatat(folder.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                          info.st_dev == source.device, info.st_uid == getuid(), info.st_mode & 0o7022 == 0 else { continue }
+                    if info.st_mode & S_IFMT == S_IFDIR {
+                        // Do not walk the library's downloads, user data or staging directories.
+                        let child = parts + (lower == "steamapps" ? [name, "common"] : [name])
+                        guard child.count <= 8, ShaderPreparation.isLocalShaderPath(url.appendingPathComponent(name, isDirectory: true))
+                        else { continue }
+                        pending.append(child)
+                        continue
+                    }
+                    guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1, parts.count > 1,
+                          Self.isLauncher(name) else { continue }
+                    probesLeft -= 1
+                    let file = url.appendingPathComponent(name, isDirectory: false)
+                    guard let app = FEXBottleProgram(bottle: bottle, executable: file, source: source),
+                          !found.contains(where: { $0.hasSameDestination(as: app) })
+                    else { continue }
+                    found.append(app)
+                }
+            }
+            return found.sorted { $0.windowsPath.localizedStandardCompare($1.windowsPath) == .orderedAscending }
+        }
+
+        mutating func names(in folder: Directory) -> [String] {
+            let copy = fcntl(folder.fd, F_DUPFD_CLOEXEC, 0)
+            guard copy >= 0 else { return [] }
+            guard let stream = fdopendir(copy) else { close(copy); return [] }
+            defer { closedir(stream) }
+            var names = [String]()
+            while !Task.isCancelled {
+                errno = 0
+                guard let entry = readdir(stream) else { return errno == 0 ? names.sorted() : [] }
+                guard entriesLeft > 0 else { return [] }
+                entriesLeft -= 1
+                let length = Int(entry.pointee.d_namlen)
+                let name = withUnsafeBytes(of: &entry.pointee.d_name) { String(bytes: $0.prefix(length), encoding: .utf8) }
+                guard let name, !name.hasPrefix("."), BottleSource.validName(name) else { continue }
+                names.append(name)
+            }
+            return []
+        }
     }
 }
 
@@ -176,7 +289,7 @@ private struct BottleTree {
 
     static func selected(_ programs: [FEXBottleProgram], dataFolders: [FEXBottleDataFolder]) throws -> [Self] {
         guard let bottle = programs.first?.bottle, programs.count + dataFolders.count <= FEXBottleProgram.selectionLimit,
-              Set(programs.map { $0.executable.path.lowercased() }).count == programs.count,
+              Set(programs.map { $0.windowsPath.lowercased() }).count == programs.count,
               programs.allSatisfy({ $0.bottle == bottle }), dataFolders.allSatisfy({ $0.bottle == bottle })
         else { throw invalidBottle }
         let choices = programs.map { Self(parts: $0.folderParts, destination: $0.folderParts) }

@@ -71,6 +71,122 @@ final class DarwinFEXBottleImportTests: XCTestCase {
         }
     }
 
+    func testBottleDiscoveryOffersManualEquivalentChoicesNotWholeLibraries() throws {
+        let first = try fixture(), bottle = first.bottle
+        let title = bottle.driveC.appendingPathComponent("Program Files (x86)/Steam/steamapps/common/Example")
+        let game = title.appendingPathComponent("Example/Binaries/Win64/Play.EXE")
+        let editor = bottle.driveC.appendingPathComponent("Games/Vendor/Tools/bin64/Edit.exe")
+        let custom = bottle.driveC.appendingPathComponent("Custom/Portable/Tool.exe")
+        for file in [game, editor, custom] { box.write(image(), to: file) }
+        let found = DarwinFEXPrograms.scan(in: bottle)
+        XCTAssertEqual(found.count, 3)
+        XCTAssertTrue(found.contains(first))
+        XCTAssertTrue(found.contains(try XCTUnwrap(FEXBottleProgram(bottle: bottle, executable: editor))))
+        let manual = try XCTUnwrap(FEXBottleProgram(bottle: bottle, executable: game))
+        let selected = try XCTUnwrap(found.first { $0 == manual })
+        XCTAssertEqual(selected.folder.path, title.path)
+        XCTAssertEqual(selected.windowsPath, #"C:\Program Files (x86)\Steam\steamapps\common\Example\Example\Binaries\Win64\Play.EXE"#)
+        XCTAssertNotNil(FEXBottleProgram(bottle: bottle, executable: custom), "Other roots remain manual-only")
+        XCTAssertEqual(DarwinFEXPrograms.scan(in: bottle), found)
+        try assertNoCopy()
+    }
+
+    func testBottleDiscoveryDeduplicatesDarwinAliasesButNotReplacedFiles() throws {
+        let first = try fixture(), bottle = first.bottle, store = try store()
+        let path = try DarwinFEXLocalDirectory.path(app)
+        let physical = URL(fileURLWithPath: path, isDirectory: false)
+        let selected = try XCTUnwrap(FEXBottleProgram(bottle: bottle, executable: physical))
+        let scanned = try XCTUnwrap(DarwinFEXPrograms.scan(in: bottle).first)
+        XCTAssertEqual(selected, scanned)
+        XCTAssertEqual(selected.executable, scanned.executable)
+        XCTAssertTrue(selected.hasSameDestination(as: scanned))
+        if path.hasPrefix("/private/var/") || path.hasPrefix("/private/tmp/") {
+            let alias = URL(fileURLWithPath: String(path.dropFirst("/private".count)), isDirectory: false)
+            XCTAssertNotEqual(physical, alias)
+            let choice = try XCTUnwrap(FEXBottleProgram(bottle: bottle, executable: alias))
+            XCTAssertEqual(choice, selected)
+            XCTAssertEqual(choice.executable, selected.executable)
+        }
+        XCTAssertThrowsError(try store.importFEXBottlePrograms([selected, scanned], name: "Twice", support: basic,
+                                                               progress: CopyProgress()) {})
+        try fm.moveItem(at: app, to: box.root.appendingPathComponent("Previous.exe"))
+        box.write(image(), to: app)
+        let replacement = try XCTUnwrap(DarwinFEXPrograms.scan(in: bottle).first)
+        XCTAssertTrue(selected.hasSameDestination(as: replacement))
+        XCTAssertNotEqual(selected, replacement)
+        XCTAssertThrowsError(try store.importFEXBottlePrograms([selected], name: "Stale", support: basic,
+                                                               progress: CopyProgress()) {})
+        try assertNoCopy()
+    }
+
+    func testBottleDiscoveryDoesNotOfferProfilesSystemHelpersLinksOrUnusableImages() throws {
+        let first = try fixture(), bottle = first.bottle
+        for path in ["windows/Tools/Run.exe", "users/crossover/Desktop/App/Run.exe", "ProgramData/Other/Run.exe",
+                     "Program Files/Common Files/Shared/Run.exe", "Program Files/Studio/System32/App.exe",
+                     "Program Files/Steam/steamapps/downloading/Title/Run.exe", "Program Files/Steam/userdata/App/Run.exe",
+                     "Games/Direct.exe", "Games/.Hidden/Run.exe", "Games/Tools/Redist/Extras/Run.exe",
+                     "Games/App/Setup.exe", "Games/App/unins000.exe", "Games/App/REGEDIT.exe", "Games/App/ClientService.exe",
+                     "Games/App/User Data/Helper.exe", "Games/Mac.app/Contents/Tool.exe", "Games/App/UnityCrashHandler64.exe",
+                     "Games/App/Uninstall Me.exe", "Games/App/One/Two/Three/Four/Five/Six/Seven/Deep.exe"] {
+            box.write(image(), to: bottle.driveC.appendingPathComponent(path))
+        }
+        let tools = bottle.driveC.appendingPathComponent("Games/Tools")
+        for machine in [0xaa64, 0x14c] { box.write(image(machine: machine), to: tools.appendingPathComponent("\(machine).exe")) }
+        let writable = tools.appendingPathComponent("Writable.exe")
+        box.write(image(), to: writable)
+        XCTAssertEqual(chmod(writable.path, 0o666), 0)
+        let outside = box.root.appendingPathComponent("Outside/Other.exe")
+        box.write(image(), to: outside)
+        try fm.createSymbolicLink(at: tools.appendingPathComponent("File.exe"), withDestinationURL: outside)
+        try fm.createSymbolicLink(at: tools.appendingPathComponent("Folder"), withDestinationURL: outside.deletingLastPathComponent())
+        try fm.linkItem(at: outside, to: tools.appendingPathComponent("Hard.exe"))
+        XCTAssertEqual(mkfifo(tools.appendingPathComponent("Pipe.exe").path, 0o600), 0)
+        XCTAssertEqual(DarwinFEXPrograms.scan(in: bottle), [first])
+        box.write("WINE REGISTRY Version 2\n#arch=win32\n", to: donor.appendingPathComponent("system.reg"))
+        XCTAssertTrue(DarwinFEXPrograms.scan(in: bottle).isEmpty)
+        try assertNoCopy()
+    }
+
+    func testDiscoveredSelectionReloadsAsAnIndependentGuestEntryWithoutImplicitData() throws {
+        let first = try fixture(), bottle = first.bottle, store = try store()
+        box.write(image(), to: bottle.driveC.appendingPathComponent("Games/Other/Not Selected.exe"))
+        box.write("private", to: saves.appendingPathComponent("slot.sav"))
+        box.write(LinkBuilder.make(target: first.windowsPath, workingDirectory: #"Z:\Host"#, arguments: "--ignored",
+                                   unicodeLinkInfo: true), to: bottle.driveC.appendingPathComponent("users/crossover/Desktop/Link.lnk"))
+        let offers = DarwinFEXPrograms.scan(in: bottle)
+        XCTAssertEqual(offers.count, 2)
+        let chosen = try XCTUnwrap(offers.first { $0 == first })
+        XCTAssertEqual(try DarwinFEXLocalDirectory.path(chosen.executable), try DarwinFEXLocalDirectory.path(app))
+        let copy = try store.importFEXBottlePrograms([chosen], name: "Selected", support: basic, progress: CopyProgress()) {}
+        try fm.removeItem(at: donor)
+        let reloaded = try XCTUnwrap(store.load(directory: copy.directory))
+        XCTAssertEqual(reloaded.metadata.programs.map(\.windowsPath), [first.windowsPath])
+        let program = try XCTUnwrap(reloaded.metadata.programs.first)
+        XCTAssertEqual(program.workingDirectory, #"C:\Program Files\示例 App\Bin"#)
+        XCTAssertEqual(program.arguments, [])
+        XCTAssertNil(program.runnerKey)
+        XCTAssertNil(program.shortcutPath)
+        let drive = DarwinFEXDrive(environment: [:], home: box.root, isolated: false)
+        let file = try XCTUnwrap(drive.executableURL(for: program, in: reloaded))
+        XCTAssertEqual(drive.windowsPath(for: file, in: reloaded), first.windowsPath)
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: driveC(reloaded).path), ["Program Files"])
+    }
+
+    func testBottleDiscoveryIsBoundedAndDoesNotBypassImportRevalidation() throws {
+        let bottle = try fixture().bottle, store = try store()
+        for index in 0...FEXBottleProgram.selectionLimit {
+            box.write(image(), to: bottle.driveC.appendingPathComponent("Games/Title/Play\(index).exe"))
+        }
+        let found = DarwinFEXPrograms.scan(in: bottle)
+        XCTAssertEqual(found.count, FEXBottleProgram.selectionLimit)
+        XCTAssertEqual(DarwinFEXPrograms.scan(in: bottle), found)
+        let chosen = try XCTUnwrap(found.first)
+        try fm.moveItem(at: chosen.executable, to: box.root.appendingPathComponent("Old.exe"))
+        box.write(image(), to: chosen.executable)
+        XCTAssertThrowsError(try store.importFEXBottlePrograms([chosen], name: "Stale", support: basic, progress: CopyProgress()) {})
+        try assertNoCopy()
+    }
+
     func testOnlyExplicitPortableProgramAndVersionAreCopiedToFreshGuest() throws {
         let program = try fixture(), store = try store(), progress = CopyProgress()
         let original = try Data(contentsOf: donor.appendingPathComponent("user.reg"))
