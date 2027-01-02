@@ -223,19 +223,35 @@ for a prefix will provision the framework at its next Wine setup/update.
 
 The shared settings cards show only controls supported by the selected runtime.
 DXMT is the default and the only D3D12 option. With `fex.mesa-graphics.v1`,
-WineD3D is a **software** fallback for D3D9/11 (Mesa llvmpipe), not a fast
-alternative or DXVK. Its cache uses the shared Mesa limit controls. **Start
+WineD3D is a **software** fallback for D3D9/11 (Mesa llvmpipe), not DXVK.
+With `fex.d3d9-split.v1`, explicitly choosing WineD3D in the existing D3D9
+picker keeps D3D11/12 on DXMT. Leave D3D9 at **Default** to avoid loading Mesa
+for a DXMT-only game. Both paths reuse the shared cache controls. Only the
+private guest Mesa cache is cleared; live snapshots omit this regenerable cache.
+The existing environment editor supports `MESA_SHADER_CACHE_MAX_SIZE` in M/G
+or `unlimited`, plus `0` or `1` for `FINEWINE_MAC_DROPDOWNS`,
+`FINEWINE_AUDIO_FOLLOW_OUTPUT` and `FINEWINE_FORCE_ACTIVATION` with an
+`fex.guest-options.v1` runner. Empty program values restore defaults.
+`FINEWINE_GAME_PRESENCE=0` suppresses FineWine's activity for the launch;
+it neither launches a stand-in nor changes third-party detection settings.
+ **Start
 Wine ahead** prepares Wine and its registry on an idle, non-Steam prefix;
 it does not keep a second server resident. **Winetricks** offers only four
-offline font smoothing modes here. **Import CrossOver Bottle** can copy an
-explicitly selected portable AMD64 application directory into a new prefix,
-not the bottle's Windows installation, registry, services or Mac permissions.
+offline font smoothing modes and, with a verified WineD3D consumer, the
+CSMT on/off settings. **Import CrossOver Bottle** copies selected portable
+AMD64 program directories, eligible save/settings folders and compatible
+preferences into a new prefix. It does not transfer the donor's Windows
+installation, registry, services or Mac permissions.
 
 **Add Runtime** can install a managed local copy matching the running app's
 signed FEX payload. **Regenerate** restores that copy from the bundle, not
 from arbitrary downloads or a source build. An intact managed tree whose
 manifest alone was lost can be verified and repaired via **Add Runtime**.
 This does not replace an unrecognized directory or an external registration.
+**Move Runtime** can relocate a verified copy between this Mac and a writable
+drive already registered with FineWine, without moving any prefix. It is not
+offered for the bundled original or arbitrary external registrations. The
+isolated development build does not discover real drives.
 
 **Run Command** can write an invocation-specific host log for an installed
 C: executable or one local AMD64 EXE on a runner with `fex.launch-policy.v1`.
