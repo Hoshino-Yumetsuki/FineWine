@@ -352,6 +352,11 @@
 "winetricks.detail" = "使用 Winetricks 在此容器中安装 DLL 和字体，或更改 Wine 设置。";
 "winetricks.fex_detail" = "在此 x64 容器中离线应用支持的 Winetricks 设置，不下载 DLL 或字体。";
 "winetricks.csmt" = "命令流多线程：%@（仅限 WineD3D）";
+"winetricks.csmt_force" = "命令流多线程：强制串行化（仅限 WineD3D）";
+"winetricks.cfc" = "检查浮点常量：%@（仅限 WineD3D）";
+"winetricks.shader_model" = "%@ 着色器模型上限：%@（仅限 WineD3D）";
+"winetricks.renderer" = "渲染器：%@（仅限 WineD3D）";
+"winetricks.vram" = "显存：%@（仅限 WineD3D）";
 "winetricks.loading" = "正在加载 Winetricks 组件列表…";
 "winetricks.fonts" = "字体";
 "winetricks.general" = "常规";

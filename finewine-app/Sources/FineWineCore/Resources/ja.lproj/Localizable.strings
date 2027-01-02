@@ -352,6 +352,11 @@
 "winetricks.detail" = "Winetricks でこのプレフィックスに DLL やフォントをインストールしたり、Wine の設定を変更したりします。";
 "winetricks.fex_detail" = "この x64 コンテナで対応する Winetricks 設定をオフラインで適用します。DLL やフォントはダウンロードしません。";
 "winetricks.csmt" = "コマンドストリームのマルチスレッド化：%@（WineD3D のみ）";
+"winetricks.csmt_force" = "コマンドストリームのマルチスレッド化：直列化を強制（WineD3D のみ）";
+"winetricks.cfc" = "浮動小数点定数の確認：%@（WineD3D のみ）";
+"winetricks.shader_model" = "%@ シェーダーモデルの上限：%@（WineD3D のみ）";
+"winetricks.renderer" = "レンダラー：%@（WineD3D のみ）";
+"winetricks.vram" = "ビデオメモリ：%@（WineD3D のみ）";
 "winetricks.loading" = "Winetricks の一覧を読み込み中…";
 "winetricks.fonts" = "フォント";
 "winetricks.general" = "一般";

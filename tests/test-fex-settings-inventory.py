@@ -530,7 +530,11 @@ class Inventory(unittest.TestCase):
             'DarwinFEXWinetricks': ['contains(.winetricksSettings)', 'let verbs = try catalog.selection(names)', 'commands.enumerated()', 'fexWineD3D: features.contains(.mesaGraphics)',
                                     'client.running(prefix: prefix.directory).isEmpty'],
         })
-        self.assertEqual(cases(self.code['DarwinFEXWinetricks'], 'DarwinFEXWinetricks'), {'disabled', 'gray', 'rgb', 'bgr', 'csmtOff', 'csmtOn'})
+        self.assertEqual(cases(self.code['DarwinFEXWinetricks'], 'DarwinFEXWinetricks'),
+                         {'fontsmooth', 'csmt', 'cfc', 'gsm', 'psm', 'vsm', 'renderer', 'videomemorysize'})
+        self.witnesses({'WinetricksCatalog': ['DarwinFEXWinetricks.allCases', '!$0.wineD3D || fexWineD3D', 'verb.fexChoice = choice'],
+                        'DarwinFEXWinetricks': ['let setting = verb.fexChoice', 'CheckFloatConstants', 'MaxShaderModel',
+                                               'FontSmoothingType', 'VideoMemorySize', 'dword("csmt", 3)']})
 
     def test_shared_runtime_options_are_not_arbitrary_environment_forwarding(self):
         if not self.integrated:

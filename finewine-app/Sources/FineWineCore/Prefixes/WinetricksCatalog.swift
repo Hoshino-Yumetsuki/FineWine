@@ -14,6 +14,7 @@ public struct WinetricksCatalog: Sendable {
         public let year: String
         public let manualDownload: Bool
         public fileprivate(set) var wineD3D = false
+        fileprivate(set) var fexChoice: DarwinFEXWinetricks.Choice?
         fileprivate let conflicts: [String]
         fileprivate let files: [String]
         fileprivate var family: String { String(id.prefix { $0 != "=" }) }
@@ -45,11 +46,13 @@ public struct WinetricksCatalog: Sendable {
     init(fexWineD3D: Bool) {
         win64 = true
         offlineSettings = true
-        verbs = DarwinFEXWinetricks.allCases.compactMap { item in
-            guard !item.wineD3D || fexWineD3D else { return nil }
-            var verb = Verb(id: item.rawValue, category: .settings, fields: ["title": item.title])
-            verb.wineD3D = item.wineD3D
-            return verb
+        verbs = DarwinFEXWinetricks.allCases.filter { !$0.wineD3D || fexWineD3D }.flatMap { family in
+            family.choices.map { choice in
+                var verb = Verb(id: choice.id, category: .settings, fields: ["title": choice.title])
+                verb.wineD3D = family.wineD3D
+                verb.fexChoice = choice
+                return verb
+            }
         }
     }
 

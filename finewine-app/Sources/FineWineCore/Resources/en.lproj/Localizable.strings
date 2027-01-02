@@ -368,6 +368,11 @@
 "winetricks.detail" = "Use Winetricks to install DLLs and fonts or change Wine settings in this prefix.";
 "winetricks.fex_detail" = "Apply supported Winetricks settings offline in this x64 prefix. No DLL or font downloads.";
 "winetricks.csmt" = "Command stream multithreading: %@ (WineD3D only)";
+"winetricks.csmt_force" = "Command stream multithreading: force serialization (WineD3D only)";
+"winetricks.cfc" = "Check floating-point constants: %@ (WineD3D only)";
+"winetricks.shader_model" = "%@ shader model limit: %@ (WineD3D only)";
+"winetricks.renderer" = "Renderer: %@ (WineD3D only)";
+"winetricks.vram" = "Video memory: %@ (WineD3D only)";
 "winetricks.loading" = "Loading the Winetricks catalog…";
 "winetricks.fonts" = "Fonts";
 "winetricks.general" = "General";

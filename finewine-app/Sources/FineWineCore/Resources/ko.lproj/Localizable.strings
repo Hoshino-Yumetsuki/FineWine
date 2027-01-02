@@ -352,6 +352,11 @@
 "winetricks.detail" = "Winetricks로 이 프리픽스에 DLL과 글꼴을 설치하거나 Wine 설정을 변경합니다.";
 "winetricks.fex_detail" = "이 x64 컨테이너에서 지원하는 Winetricks 설정을 오프라인으로 적용합니다. DLL이나 글꼴을 다운로드하지 않습니다.";
 "winetricks.csmt" = "명령 스트림 멀티스레딩: %@ (WineD3D 전용)";
+"winetricks.csmt_force" = "명령 스트림 멀티스레딩: 직렬화 강제 (WineD3D 전용)";
+"winetricks.cfc" = "부동 소수점 상수 확인: %@ (WineD3D 전용)";
+"winetricks.shader_model" = "%@ 셰이더 모델 상한: %@ (WineD3D 전용)";
+"winetricks.renderer" = "렌더러: %@ (WineD3D 전용)";
+"winetricks.vram" = "비디오 메모리: %@ (WineD3D 전용)";
 "winetricks.loading" = "Winetricks 목록을 불러오는 중…";
 "winetricks.fonts" = "글꼴";
 "winetricks.general" = "일반";

@@ -31,7 +31,7 @@ struct WinetricksSheet: View {
                 table(catalog).disabled(installing)
                 if let log {
                     Text(l10n.tr("runtime_regen.console_output")).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                    WinetricksOutput(file: log, running: installing)
+                    WinetricksOutput(running: installing) { model.service.winetricksLogReader(log, in: prefix) }
                         .id(log).frame(height: 150).border(.separator)
                 }
                 footer(catalog).padding(.top, 10)
@@ -77,12 +77,14 @@ struct WinetricksSheet: View {
             }
             Spacer(minLength: 0)
             Menu {
-                Picker(sortTitle, selection: $sort) {
-                    Text(l10n.tr("winetricks.sort_name")).tag(WinetricksCatalog.Sort.name)
-                    Text(l10n.tr("winetricks.sort_publisher")).tag(WinetricksCatalog.Sort.publisher)
-                    Text(l10n.tr("winetricks.sort_year")).tag(WinetricksCatalog.Sort.year)
-                }.pickerStyle(.inline)
-                Divider()
+                if catalog?.offlineSettings != true {
+                    Picker(sortTitle, selection: $sort) {
+                        Text(l10n.tr("winetricks.sort_name")).tag(WinetricksCatalog.Sort.name)
+                        Text(l10n.tr("winetricks.sort_publisher")).tag(WinetricksCatalog.Sort.publisher)
+                        Text(l10n.tr("winetricks.sort_year")).tag(WinetricksCatalog.Sort.year)
+                    }.pickerStyle(.inline)
+                    Divider()
+                }
                 Picker(l10n.tr("config.order_label"), selection: $ascending) {
                     Text(l10n.tr("winetricks.ascending")).tag(true)
                     Text(l10n.tr("winetricks.descending")).tag(false)
@@ -196,7 +198,14 @@ struct WinetricksSheet: View {
                 Label(l10n.tr(catalog.offlineSettings ? "config.settings_applied" : "winetricks.success"), systemImage: "checkmark.circle.fill").foregroundStyle(.green)
             }
             if let log, FileManager.default.fileExists(atPath: log.path) {
-                Button(l10n.tr("winetricks.log")) { NSWorkspace.shared.open(log) }.buttonStyle(.link).fixedSize()
+                Button(l10n.tr("winetricks.log")) {
+                    guard let handle = model.service.winetricksLogReader(log, in: prefix) else {
+                        error = l10n.tr("winetricks.unavailable")
+                        return
+                    }
+                    try? handle.close()
+                    NSWorkspace.shared.open(log)
+                }.buttonStyle(.link).fixedSize()
             }
             Spacer(minLength: 4)
             closeButton
@@ -222,6 +231,7 @@ struct WinetricksSheet: View {
             do {
                 try await model.installWinetricks(checked, in: prefix, log: file)
                 checked.removeAll()
+                finished = true
             } catch {
                 self.error = error.localizedDescription
             }
@@ -230,15 +240,14 @@ struct WinetricksSheet: View {
             } else {
                 self.catalog = await catalog.refreshed(in: prefix)
             }
-            finished = true
             installing = false
         }
     }
 }
 
 private struct WinetricksOutput: NSViewRepresentable {
-    let file: URL
     let running: Bool
+    let openLog: () -> FileHandle?
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -248,7 +257,7 @@ private struct WinetricksOutput: NSViewRepresentable {
             view.isEditable = false
             view.isRichText = false
             view.textContainerInset = NSSize(width: 5, height: 5)
-            context.coordinator.follow(file, in: view)
+            context.coordinator.follow(openLog, in: view)
         }
         return scroll
     }
@@ -265,7 +274,7 @@ private struct WinetricksOutput: NSViewRepresentable {
         var running = true
         var task: Task<Void, Never>?
 
-        func follow(_ file: URL, in view: NSTextView) {
+        func follow(_ openLog: @escaping () -> FileHandle?, in view: NSTextView) {
             task = Task {
                 var handle: FileHandle?
                 defer { try? handle?.close() }
@@ -273,7 +282,7 @@ private struct WinetricksOutput: NSViewRepresentable {
                 while !Task.isCancelled {
                     // The sheet appears before the runner creates the file. After exit, drain
                     // everything written since the last refresh before stopping the reader.
-                    if handle == nil { handle = try? FileHandle(forReadingFrom: file) }
+                    if handle == nil { handle = openLog() }
                     let chunk = try? handle?.read(upToCount: 64 * 1024)
                     if let chunk { pending.append(chunk) }
                     let done = !running && chunk == nil

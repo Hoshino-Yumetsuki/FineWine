@@ -29,8 +29,10 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         elif args[0] == 'check' and args[-2:] == ['--target', 'x64']:
             print('{"ok":true}')
         elif args[0] == 'launch' and args[-2] == '--result':
-            with Path(args[-1]).open('xb') as dest:
-                dest.write((root / 'launch.json').read_bytes())
+            result = Path(args[-1])
+            reply = root / result.name
+            with result.open('xb') as dest:
+                dest.write((reply if reply.exists() else root / 'launch.json').read_bytes())
         else:
             sys.exit(127)
         """#, to: fake.executable)
@@ -66,10 +68,9 @@ final class DarwinFEXWinetricksTests: XCTestCase {
     func testWineD3DAndFontChoicesShareTheCatalogButNotASetting() throws {
         let catalog = WinetricksCatalog(fexWineD3D: true)
         let choices = catalog.rows(in: .settings, search: "csmt", sort: .name, ascending: true)
-        XCTAssertEqual(choices.map(\.id), ["csmt=off", "csmt=on"])
-        XCTAssertEqual(catalog.verbs.filter(\.wineD3D).map(\.id), choices.map(\.id))
-        XCTAssertTrue(catalog.verbs.allSatisfy { $0.category == .settings && !$0.manualDownload })
-        let off = try XCTUnwrap(choices.first)
+        XCTAssertEqual(choices.map(\.id), ["csmt=force", "csmt=off", "csmt=on"])
+        XCTAssertTrue(catalog.verbs.allSatisfy { $0.category == .settings && !$0.manualDownload && !$0.title.isEmpty })
+        let off = try XCTUnwrap(choices.first { $0.id == "csmt=off" })
         let on = try XCTUnwrap(choices.last)
         let rgb = try XCTUnwrap(catalog.verbs.first { $0.id == "fontsmooth=rgb" })
         let combined = catalog.checking([on], in: ["fontsmooth=gray", "csmt=off"])
@@ -81,11 +82,30 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         XCTAssertThrowsError(try WinetricksCatalog(fexWineD3D: false).selection(combined))
     }
 
+    func testOfflineSelectionReplacesOnlyTheChangedFamiliesAcrossSearchResults() throws {
+        let catalog = WinetricksCatalog(fexWineD3D: true)
+        let original: Set<String> = ["fontsmooth=bgr", "csmt=on", "cfc=disabled", "gsm=1", "psm=0", "vsm=2",
+                                     "renderer=no3d", "videomemorysize=512"]
+        let replacements = ["csmt=force", "cfc=enabled", "psm=3", "renderer=gl", "videomemorysize=default"]
+        let rows = try replacements.map { id in
+            try XCTUnwrap(catalog.rows(in: .settings, search: id.uppercased(), sort: .name, ascending: false).first { $0.id == id })
+        }
+        let selected = catalog.checking(rows, in: original)
+        XCTAssertEqual(try catalog.selection(selected).map(\.id), ["fontsmooth=bgr", "csmt=force", "cfc=enabled",
+                       "gsm=1", "psm=3", "vsm=2", "renderer=gl", "videomemorysize=default"])
+        for id in replacements {
+            XCTAssertThrowsError(try catalog.selection(original.union([id])), id)
+        }
+        let allPS = catalog.rows(in: .settings, search: "psm=", sort: .name, ascending: true)
+        XCTAssertThrowsError(try catalog.selection(catalog.checking(allPS, in: selected)))
+        XCTAssertEqual(catalog.rows(in: .settings, search: "videomemorysize=", sort: .name, ascending: false).count, 4)
+    }
+
     func testWineD3DReceiptIsRequiredAgainBeforeAnyPartOfACombination() async throws {
         let (service, prefix, fake) = try fixture(features: ["fex.darwin.v1", feature, mesa])
         let catalog = try await service.winetricksCatalog(in: prefix)
-        let names: Set<String> = ["fontsmooth=gray", "csmt=on"]
-        XCTAssertEqual(try catalog.selection(names).map(\.id), ["fontsmooth=gray", "csmt=on"])
+        let names: Set<String> = ["fontsmooth=gray", "cfc=enabled", "psm=2", "videomemorysize=1024"]
+        XCTAssertEqual(try catalog.selection(names).map(\.id), ["fontsmooth=gray", "cfc=enabled", "psm=2", "videomemorysize=1024"])
         box.write(#"{"protocol":1,"runner":"fex-darwin-x64","features":["fex.darwin.v1","fex.winetricks-settings.v1","fex.mesa-graphics.v10"]}"#,
                   to: fake.root.appendingPathComponent("hello.json"))
         let log = service.logFile(for: prefix, name: "Stale")
@@ -94,6 +114,9 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         XCTAssertTrue(fake.calls("launch").isEmpty && wine.started.isEmpty && wine.ran.isEmpty)
         let current = try await service.winetricksCatalog(in: prefix)
         XCTAssertFalse(current.verbs.contains(where: \.wineD3D))
+        for verb in catalog.verbs where verb.wineD3D {
+            XCTAssertThrowsError(try current.selection(["fontsmooth=gray", verb.id]), verb.id)
+        }
         XCTAssertNoThrow(try current.selection(["fontsmooth=gray"]))
     }
 
@@ -125,11 +148,14 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         XCTAssertTrue(text.contains("fontsmooth=bgr csmt=on"))
         XCTAssertEqual(text.components(separatedBy: "reg.exe add").count, edits.count + 1)
         XCTAssertFalse(text.contains("--share-downloads"))
+        let reader = try XCTUnwrap(service.winetricksLogReader(log, in: prefix))
+        defer { try? reader.close() }
+        XCTAssertEqual(try reader.readToEnd(), Data(text.utf8))
     }
 
     func testCSMTAloneChangesJustTheWineD3DDWord() async throws {
         let (service, prefix, fake) = try fixture(features: ["fex.darwin.v1", feature, mesa])
-        for (name, value) in [("csmt=on", "1"), ("csmt=off", "0")] {
+        for (name, value) in [("csmt=on", "1"), ("csmt=off", "0"), ("csmt=force", "3")] {
             let log = service.logFile(for: prefix, name: name)
             try await service.installWinetricks([name], in: prefix, log: log)
             let call = try XCTUnwrap(fake.calls("launch").last)
@@ -138,8 +164,48 @@ final class DarwinFEXWinetricksTests: XCTestCase {
                 program: .path(#"C:\windows\system32\reg.exe"#), arguments: ["add", #"HKCU\Software\Wine\Direct3D"#,
                     "/v", "csmt", "/t", "REG_DWORD", "/d", value, "/f"], result: result))
         }
-        XCTAssertEqual(fake.calls("launch").count, 2)
+        XCTAssertEqual(fake.calls("launch").count, 3)
         XCTAssertFalse(service.wineAheadGate.isHeld(prefix.id))
+    }
+
+    func testEveryOtherWineD3DChoiceUsesTheExpectedGuestValueTypeAndData() async throws {
+        let (service, prefix, fake) = try fixture(features: ["fex.darwin.v1", feature, mesa])
+        let catalog = try await service.winetricksCatalog(in: prefix)
+        let key = #"HKCU\Software\Wine\Direct3D"#
+        let levels = ["0", "1", "2", "3"]
+        let families = [("cfc", "CheckFloatConstants", "REG_SZ", ["disabled", "enabled"]),
+                        ("gsm", "MaxShaderModelGS", "REG_DWORD", levels),
+                        ("psm", "MaxShaderModelPS", "REG_DWORD", ["3", "2", "1", "0"]),
+                        ("vsm", "MaxShaderModelVS", "REG_DWORD", ["1", "2", "3", "0"]),
+                        ("renderer", "renderer", "REG_SZ", ["gl", "no3d", "gdi"]),
+                        ("videomemorysize", "VideoMemorySize", "REG_SZ", ["1024", "2048", "512", "default"])]
+        var tested = Set<String>()
+        for round in levels.indices {
+            var names = Set<String>(), expected: [[String]] = []
+            for (family, value, type, options) in families where round < options.count {
+                let option = options[round]
+                names.insert("\(family)=\(option)")
+                expected.append(option == "default" ? ["delete", key, "/v", "VideoMemorySize", "/f"] :
+                                    ["add", key, "/v", value, "/t", type, "/d", option, "/f"])
+            }
+            let log = service.logFile(for: prefix, name: "WineD3D \(round)")
+            let before = fake.calls("launch").count
+            try await service.installWinetricks(names, in: prefix, log: log)
+            let calls = fake.calls("launch").dropFirst(before)
+            XCTAssertEqual(calls.count, expected.count)
+            for (call, command) in zip(calls, expected) {
+                let result = URL(fileURLWithPath: try XCTUnwrap(call.last))
+                XCTAssertEqual(call, RunnerClient.launchArguments(prefix: prefix.directory, target: "x64",
+                    program: .path(#"C:\windows\system32\reg.exe"#), arguments: command, result: result))
+                XCTAssertFalse(FileManager.default.fileExists(atPath: result.deletingLastPathComponent().path))
+            }
+            tested.formUnion(names)
+        }
+        let other = catalog.verbs.filter { $0.wineD3D && !$0.id.hasPrefix("csmt=") }
+        XCTAssertEqual(other.count, tested.count)
+        XCTAssertEqual(Set(other.map(\.id)), tested)
+        XCTAssertTrue(wine.started.isEmpty && wine.ran.isEmpty && fake.calls("run-file").isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: box.paths.root.appendingPathComponent("Winetricks").path))
     }
 
     func testRejectsUnknownConflictingOrInjectedVerbsBeforeGuestStartup() async throws {
@@ -148,7 +214,10 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         let invalid: [Set<String>] = [[], ["fontsmooth=off"], ["corefonts"], ["--unattended"], ["fontsmooth=gray\n"],
                                        ["fontsmooth=gray; touch"], ["fontsmooth=rgb", "fontsmooth=gray"], ["fontsmooth=bgr", "external"],
                                        ["csmt=off", "csmt=on"], ["csmt=1"], ["csmt=on\n"], ["csmt=on /f"], ["csmt=on;cmd"],
-                                       ["fontsmooth=bgr", "csmt=off", "d3dx9"], ["csmt=on", "sandbox"]]
+                                       ["fontsmooth=bgr", "csmt=off", "d3dx9"], ["csmt=on", "sandbox"],
+                                       ["cfc=enabled", "psm=4"], ["gsm=-1"], ["vsm=03"], ["cfc=on"], ["renderer=vulkan"],
+                                       ["videomemorysize=0"], ["videomemorysize=1024 /f"], ["videomemorysize=default\n"],
+                                       ["cfc=enabled", "renderer=gl", "renderer=no3d"], ["csmt=on", "csmt=force"]]
         for names in invalid { await refuse { try await service.installWinetricks(names, in: prefix, log: log) } }
         XCTAssertTrue(fake.calls("launch").isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: log.path))
@@ -165,6 +234,58 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: box.paths.root.appendingPathComponent("Winetricks").path))
     }
 
+    func testStaleWineViewCannotUseTheScriptRouteForAnFEXDirectory() async throws {
+        let (service, prefix, fake) = try fixture()
+        var stale = prefix
+        stale.metadata.runtimeID = nil
+        stale.metadata.runnerTarget = nil
+        let native = WinetricksCatalog(script: "w_metadata cfc=enabled settings", prefix: stale)
+        let log = service.logFile(for: stale, name: "Wrong route")
+        XCTAssertThrowsError(try service.winetricksPlan(["cfc=enabled"], in: stale, catalog: native, script: fake.executable))
+        await refuse { _ = try await service.winetricksCatalog(in: stale) }
+        await refuse { try await service.installWinetricks(["cfc=enabled"], in: stale, log: log) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: box.paths.root.appendingPathComponent("Winetricks").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: log.path))
+        XCTAssertTrue(wine.started.isEmpty && wine.ran.isEmpty && fake.calls("launch").isEmpty)
+    }
+
+    func testMisdirectedLogURLsAreRejectedBeforeLaunchingOrCreatingALeaf() async throws {
+        let (service, prefix, fake) = try fixture()
+        let parent = service.logFile(for: prefix, name: "Ignored").deletingLastPathComponent()
+        let fm = FileManager.default
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        // Use the actual URL escapes; a filesystem component constructor can re-escape or discard them.
+        let paths = try ["missing/../wrong.log", "truncated%00tail.log", "split%0Aname.log", "part%2Fname.log"].map {
+            try XCTUnwrap(URL(string: parent.absoluteString + $0))
+        }
+        let outside = box.paths.logs.appendingPathComponent("wrong.log")
+        for log in paths + [outside] {
+            XCTAssertNil(service.winetricksLogReader(log, in: prefix), log.absoluteString)
+            let launches = fake.calls("launch").count
+            do {
+                try await service.installWinetricks(["fontsmooth=disable"], in: prefix, log: log)
+                XCTFail("Expected refusal for \(log.absoluteString)")
+            } catch { }
+            XCTAssertEqual(fake.calls("launch").count, launches, log.absoluteString)
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: parent.path), [], log.absoluteString)
+            XCTAssertFalse(service.wineAheadGate.isHeld(prefix.id), log.absoluteString)
+        }
+        XCTAssertFalse(fm.fileExists(atPath: outside.path))
+    }
+
+    func testLiteralPercentInLogNameDoesNotAliasAnEncodedNUL() async throws {
+        let (service, prefix, fake) = try fixture()
+        let parent = service.logFile(for: prefix, name: "Ignored").deletingLastPathComponent()
+        let literal = try XCTUnwrap(URL(string: parent.absoluteString + "truncated%2500tail.log"))
+        let invalid = try XCTUnwrap(URL(string: parent.absoluteString + "truncated%00tail.log"))
+        try await service.installWinetricks(["fontsmooth=disable"], in: prefix, log: literal)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: parent.path), ["truncated%00tail.log"])
+        let reader = try XCTUnwrap(service.winetricksLogReader(literal, in: prefix))
+        try reader.close()
+        XCTAssertNil(service.winetricksLogReader(invalid, in: prefix))
+        XCTAssertEqual(fake.calls("launch").count, 1)
+    }
+
     func testBusyWrongTargetStaleMetadataAndLogRedirectionFailClosed() async throws {
         let (service, prefix, fake) = try fixture()
         let log = service.logFile(for: prefix, name: "Refuse")
@@ -172,6 +293,7 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         box.write("keep", to: outside)
         try FileManager.default.createDirectory(at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
         try FileManager.default.createSymbolicLink(at: log, withDestinationURL: outside)
+        XCTAssertNil(service.winetricksLogReader(log, in: prefix))
         await refuse { try await service.installWinetricks(["fontsmooth=gray"], in: prefix, log: log) }
         XCTAssertEqual(try String(contentsOf: outside, encoding: .utf8), "keep")
         try FileManager.default.removeItem(at: log)
@@ -186,6 +308,27 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: log.path))
     }
 
+    func testLogReaderRejectsReplacedFilesAndParentLinksWithoutFollowingThem() async throws {
+        let (service, prefix, fake) = try fixture()
+        let log = service.logFile(for: prefix, name: "Winetricks 字体 & GL")
+        let parent = log.deletingLastPathComponent()
+        let fm = FileManager.default
+        XCTAssertNil(service.winetricksLogReader(log, in: prefix))
+        try await service.installWinetricks(["fontsmooth=disable"], in: prefix, log: log)
+        let saved = box.root.appendingPathComponent("saved.log")
+        try fm.linkItem(at: log, to: saved)
+        XCTAssertNil(service.winetricksLogReader(log, in: prefix))
+        try fm.removeItem(at: saved)
+        let moved = box.root.appendingPathComponent("saved logs", isDirectory: true)
+        try fm.moveItem(at: parent, to: moved)
+        try fm.createSymbolicLink(at: parent, withDestinationURL: moved)
+        XCTAssertNil(service.winetricksLogReader(log, in: prefix))
+        let next = service.logFile(for: prefix, name: "Redirected")
+        await refuse { try await service.installWinetricks(["fontsmooth=gray"], in: prefix, log: next) }
+        XCTAssertEqual(fake.calls("launch").count, 1)
+        XCTAssertFalse(fm.fileExists(atPath: moved.appendingPathComponent(next.lastPathComponent).path))
+    }
+
     func testZeroHostStatusWithUnknownGuestExitStopsTheBatch() async throws {
         let (service, prefix, fake) = try fixture(features: ["fex.darwin.v1", feature, mesa])
         box.write(#"{"protocol":1,"status":"exited","exitCode":null}"#, to: fake.root.appendingPathComponent("launch.json"))
@@ -194,6 +337,22 @@ final class DarwinFEXWinetricksTests: XCTestCase {
         XCTAssertEqual(fake.calls("launch").count, 1)
         XCTAssertFalse(service.wineAheadGate.isHeld(prefix.id))
         XCTAssertTrue(RunnerProcesses.shared.pids(prefix: prefix.directory).isEmpty)
+    }
+
+    func testGuestFailureInMiddleStopsLaterFamiliesAndReleasesThePrefix() async throws {
+        let (service, prefix, fake) = try fixture(features: ["fex.darwin.v1", feature, mesa])
+        box.write(#"{"protocol":1,"status":"exited","exitCode":256}"#, to: fake.root.appendingPathComponent("1.result.json"))
+        let log = service.logFile(for: prefix, name: "Mid-batch failure")
+        await refuse { try await service.installWinetricks(["fontsmooth=disable", "cfc=enabled", "psm=2"], in: prefix, log: log) }
+        let calls = fake.calls("launch")
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertTrue(calls.first?.contains("FontSmoothing") == true)
+        XCTAssertTrue(calls.last?.contains("CheckFloatConstants") == true)
+        XCTAssertFalse(try String(contentsOf: log, encoding: .utf8).contains("MaxShaderModelPS"))
+        XCTAssertFalse(service.wineAheadGate.isHeld(prefix.id))
+        XCTAssertTrue(RunnerProcesses.shared.pids(prefix: prefix.directory).isEmpty)
+        try await service.installWinetricks(["psm=2"], in: prefix, log: service.logFile(for: prefix, name: "Retry"))
+        XCTAssertTrue(fake.calls("launch").last?.contains("MaxShaderModelPS") == true)
     }
 
     func testNativeWineCatalogUsesScriptMetadataAndTheSameFamilyConflicts() throws {
@@ -259,7 +418,8 @@ extension DarwinFEXWinetricksTests {
         let old = try Data(contentsOf: metadata)
         let catalog = try await service.winetricksCatalog(in: prefix)
         XCTAssertTrue(catalog.offlineSettings)
-        XCTAssertEqual(catalog.verbs.filter(\.wineD3D).map(\.id), ["csmt=off", "csmt=on"])
+        let graphics: Set<String> = ["csmt=force", "cfc=enabled", "gsm=0", "psm=2", "vsm=3", "renderer=gl", "videomemorysize=1024"]
+        XCTAssertTrue(try catalog.selection(graphics).allSatisfy(\.wineD3D))
         func query(_ key: String) throws -> [[String]] {
             let result = service.runnerResultFile(forLog: service.logFile(for: prefix, name: UUID().uuidString))
             let arguments = RunnerClient.launchArguments(prefix: prefix.directory, target: RuntimeStore.fexTarget,
@@ -267,7 +427,11 @@ extension DarwinFEXWinetricksTests {
             let output = try client.query(arguments, in: prefix.directory, timeout: 180)
             XCTAssertFalse(output.timedOut)
             XCTAssertEqual(output.status, 0)
-            XCTAssertEqual(RunnerResult.read(from: result)?.exitCode, 0)
+            let outcome = try XCTUnwrap(RunnerResult.read(from: result))
+            XCTAssertEqual(outcome.protocol, 1)
+            XCTAssertEqual(outcome.status, "exited")
+            XCTAssertNil(outcome.failure)
+            XCTAssertEqual(outcome.exitCode, 0)
             return String(decoding: output.stdout, as: UTF8.self).split(whereSeparator: \.isNewline).map {
                 $0.split(whereSeparator: \.isWhitespace).map(String.init)
             }
@@ -288,6 +452,21 @@ extension DarwinFEXWinetricksTests {
                 XCTAssertTrue(direct3D.contains(["csmt", "REG_DWORD", csmt == "on" ? "0x1" : "0x0"]), csmt)
             }
         }
+        let key = #"HKCU\Software\Wine\Direct3D"#
+        try await service.installWinetricks(graphics, in: prefix, log: service.logFile(for: prefix, name: "WineD3D"))
+        let values = try query(key)
+        for row in [["csmt", "REG_DWORD", "0x3"], ["CheckFloatConstants", "REG_SZ", "enabled"],
+                    ["MaxShaderModelGS", "REG_DWORD", "0x0"], ["MaxShaderModelPS", "REG_DWORD", "0x2"],
+                    ["MaxShaderModelVS", "REG_DWORD", "0x3"], ["renderer", "REG_SZ", "gl"],
+                    ["VideoMemorySize", "REG_SZ", "1024"]] {
+            XCTAssertTrue(values.contains(row), row.joined(separator: " "))
+        }
+        try await service.installWinetricks(["cfc=disabled", "videomemorysize=default"], in: prefix,
+                                            log: service.logFile(for: prefix, name: "VRAM reset"))
+        let reset = try query(key)
+        XCTAssertFalse(reset.contains { $0.first == "VideoMemorySize" })
+        XCTAssertTrue(reset.contains(["CheckFloatConstants", "REG_SZ", "disabled"]))
+        XCTAssertTrue(reset.contains(["MaxShaderModelVS", "REG_DWORD", "0x3"]))
         XCTAssertTrue(try client.running(prefix: prefix.directory).isEmpty)
         XCTAssertEqual(try Data(contentsOf: metadata), old)
         XCTAssertFalse(fm.fileExists(atPath: prefix.driveC.path))

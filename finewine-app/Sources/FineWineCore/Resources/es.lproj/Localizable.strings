@@ -368,6 +368,11 @@
 "winetricks.detail" = "Usa Winetricks para instalar DLL y fuentes o cambiar los ajustes de Wine en este prefijo.";
 "winetricks.fex_detail" = "Aplica los ajustes compatibles de Winetricks sin conexión en este contenedor x64. No se descargan DLL ni fuentes.";
 "winetricks.csmt" = "Procesamiento multihilo de comandos: %@ (solo WineD3D)";
+"winetricks.csmt_force" = "Procesamiento multihilo de comandos: forzar serialización (solo WineD3D)";
+"winetricks.cfc" = "Comprobar constantes de coma flotante: %@ (solo WineD3D)";
+"winetricks.shader_model" = "Límite del modelo de sombreado %@: %@ (solo WineD3D)";
+"winetricks.renderer" = "Renderizador: %@ (solo WineD3D)";
+"winetricks.vram" = "Memoria de vídeo: %@ (solo WineD3D)";
 "winetricks.loading" = "Cargando el catálogo de Winetricks…";
 "winetricks.fonts" = "Fuentes";
 "winetricks.general" = "General";

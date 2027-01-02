@@ -25,21 +25,32 @@ extension PrefixService {
         return (file, data)
     }
 
+    /// A sheet may outlive a restore, move or runtime change. Check the directory
+    /// before even looking for the script, and again after the suspension point.
+    private func currentWineWinetricksPrefix(_ prefix: Prefix) throws -> Prefix {
+        guard !prefix.metadata.looksLikeRunnerPrefix,
+              let current = prefixes.load(directory: prefix.directory), current.id == prefix.id,
+              current.metadata.runtimeID == prefix.metadata.runtimeID,
+              !current.metadata.looksLikeRunnerPrefix, !isOnRunner(current) else {
+            throw FineWineError(tr("winetricks.unavailable"))
+        }
+        return current
+    }
+
     public func winetricksCatalog(in prefix: Prefix) async throws -> WinetricksCatalog {
         if prefix.isFEXMetadataPrefix {
             return try fexWinetricksSetup(for: prefix).catalog
         }
-        guard !prefix.metadata.looksLikeRunnerPrefix, !isOnRunner(prefix) else {
-            throw FineWineError(tr("winetricks.unavailable"))
-        }
+        _ = try currentWineWinetricksPrefix(prefix)
         let script = try await winetricksScript()
-        return WinetricksCatalog(script: String(decoding: script.data, as: UTF8.self), prefix: prefix)
+        let current = try currentWineWinetricksPrefix(prefix)
+        return WinetricksCatalog(script: String(decoding: script.data, as: UTF8.self), prefix: current)
     }
 
     func winetricksPlan(_ names: Set<String>, in prefix: Prefix, catalog: WinetricksCatalog, script: URL) throws -> LaunchPlan {
-        guard !catalog.offlineSettings, !prefix.metadata.looksLikeRunnerPrefix else { throw FineWineError(tr("winetricks.unavailable")) }
+        guard !catalog.offlineSettings else { throw FineWineError(tr("winetricks.unavailable")) }
         let verbs = try catalog.selection(names).map(\.id)
-        let planner = try planner(for: prefix)
+        let planner = try planner(for: currentWineWinetricksPrefix(prefix))
         let runtime = planner.runtime
         guard let wine = runtime.wineBinary else { throw FineWineError(tr("error.runtime_no_wine", runtime.name)) }
         guard let server = runtime.wineserverBinary else { throw FineWineError(tr("error.runtime_no_wineserver", runtime.name)) }
@@ -69,14 +80,9 @@ extension PrefixService {
 
     public func installWinetricks(_ names: Set<String>, in prefix: Prefix, log: URL) async throws {
         if prefix.isFEXMetadataPrefix { return try await installFEXWinetricks(names, in: prefix, log: log) }
-        guard !prefix.metadata.looksLikeRunnerPrefix, !isOnRunner(prefix) else {
-            throw FineWineError(tr("winetricks.unavailable"))
-        }
+        _ = try currentWineWinetricksPrefix(prefix)
         let script = try await winetricksScript()
-        guard let current = prefixes.load(directory: prefix.directory), current.id == prefix.id,
-              !current.metadata.looksLikeRunnerPrefix, !isOnRunner(current) else {
-            throw FineWineError(tr("winetricks.unavailable"))
-        }
+        let current = try currentWineWinetricksPrefix(prefix)
         let catalog = WinetricksCatalog(script: String(decoding: script.data, as: UTF8.self), prefix: current)
         let plan = try winetricksPlan(names, in: current, catalog: catalog, script: script.file)
         wineAheadGate.hold(current.id)

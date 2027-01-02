@@ -351,6 +351,11 @@
 "winetricks.detail" = "استخدم Winetricks لتثبيت ملفات DLL والخطوط أو تغيير إعدادات Wine في هذه الحاوية.";
 "winetricks.fex_detail" = "طبّق إعدادات Winetricks المدعومة دون اتصال في حاوية x64 هذه. لن يتم تنزيل ملفات DLL أو خطوط.";
 "winetricks.csmt" = "تعدد خيوط معالجة الأوامر: %@ (‏WineD3D فقط)";
+"winetricks.csmt_force" = "تعدد خيوط معالجة الأوامر: فرض التنفيذ التسلسلي (‏WineD3D فقط)";
+"winetricks.cfc" = "التحقق من ثوابت الفاصلة العائمة: %@ (‏WineD3D فقط)";
+"winetricks.shader_model" = "الحد الأقصى لنموذج التظليل %@: %@ (‏WineD3D فقط)";
+"winetricks.renderer" = "عارض الرسومات: %@ (‏WineD3D فقط)";
+"winetricks.vram" = "ذاكرة الفيديو: %@ (‏WineD3D فقط)";
 "winetricks.loading" = "جارٍ تحميل قائمة Winetricks…";
 "winetricks.fonts" = "الخطوط";
 "winetricks.general" = "عام";
