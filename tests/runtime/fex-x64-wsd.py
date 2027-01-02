@@ -73,8 +73,9 @@ class Wire:
                         reply += (self.capabilities,)
                     send(EV_HELLO, f'{len(reply)}I', *reply)
                 else:
-                    self.request(self.cases, slots, kind, data, send)
-                    if kind == PRESENT:
+                    # A probe returning True for PRESENT owns the matching RELEASE.
+                    held = self.request(self.cases, slots, kind, data, send)
+                    if kind == PRESENT and not held:
                         buf, serial = struct.unpack_from('<IQ', data, 4)
                         send(EV_RELEASE, 'IIQ', buf, 0, serial)
                 await writer.drain()
