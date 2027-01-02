@@ -146,6 +146,7 @@ static unsigned focusCount, pressCount, focusAtPress, keyCount;
 - (BOOL)shown;
 @end
 @interface WsdClient : NSObject
+@property BOOL modeCatalogue;
 @property(strong) NSMutableDictionary<NSNumber *,WsdWindow *> *windows;
 @property BOOL dead;
 @property unsigned displays;
@@ -154,6 +155,7 @@ static unsigned focusCount, pressCount, focusAtPress, keyCount;
 - (void)updateAppIcon;
 - (void)send:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra;
 @end
+#include "fex-test-no-catalogue.h"
 static __weak WsdWindow *g_focus_wanted,*g_last_popup;
 static void sync_cursor(void){}
 @implementation WsdWindow

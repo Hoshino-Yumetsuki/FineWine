@@ -16,6 +16,7 @@ import tempfile
 
 repo, wsd = map(Path, sys.argv[1:])
 headers = (repo / 'runtime-extras/mac-host/FineWineDisplayPolicy.h', repo / 'scripts/fex-x64/finewine-gamma.h',
+           repo / 'scripts/fex-x64/finewine-modes.h',
            repo / 'runtime-extras/mac-host/FineWineGameInput.h')
 patches = list((repo / 'patches/runtime').glob('0077-*.patch'))
 if len(patches) != 1 or any(p.is_symlink() or not p.is_file() for p in (*patches, *headers, wsd / 'wsd.m')):

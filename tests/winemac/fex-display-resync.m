@@ -42,6 +42,7 @@ typedef struct { double x, y; } WsdScale;
 - (void)keepPixelsFromScale:(WsdScale)old { CHECK(old.x > 0 && old.y > 0); }
 @end
 @interface WsdClient : NSObject
+@property BOOL modeCatalogue;
 @property int fd, peer;
 @property BOOL dead;
 @property uint64_t progressBytesWritten;
@@ -49,6 +50,7 @@ typedef struct { double x, y; } WsdScale;
 @property(strong) dispatch_source_t writeSrc;
 @property(strong) NSDictionary *windows;
 @end
+#include "fex-test-no-catalogue.h"
 @implementation WsdClient
 - (void)close { CHECK(NO); }
 #include "send.inc"

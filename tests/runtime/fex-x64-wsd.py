@@ -47,6 +47,12 @@ class Wire:
         self.errors = []
         self.clients = set()
 
+    def hello(self, data, send):
+        reply = (1, os.getpid(), 2560, 1600, 60, 1000 * self.dpi // 96, 0, 0, 2560, 1600, 2560, 1600)
+        if self.capabilities and data[8:] == struct.pack('<I', 0x46574331):
+            reply += (self.capabilities,)
+        send(EV_HELLO, f'{len(reply)}I', *reply)
+
     async def client(self, reader, writer):
         # A slot belongs to just this connection and may be reused after DESTROY.
         self.clients.add(asyncio.current_task())
@@ -68,10 +74,7 @@ class Wire:
                 require(length <= 4096, f'oversize WSD request {length}')
                 data = await reader.readexactly(length)
                 if kind == HELLO:
-                    reply = (1, os.getpid(), 2560, 1600, 60, 1000 * self.dpi // 96, 0, 0, 2560, 1600, 2560, 1600)
-                    if self.capabilities and data[8:] == struct.pack('<I', 0x46574331):
-                        reply += (self.capabilities,)
-                    send(EV_HELLO, f'{len(reply)}I', *reply)
+                    self.hello(data, send)
                 else:
                     # A probe returning True for PRESENT owns the matching RELEASE.
                     held = self.request(self.cases, slots, kind, data, send)

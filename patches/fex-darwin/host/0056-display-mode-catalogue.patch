@@ -1,0 +1,291 @@
+wsd: offer a bounded Quartz mode catalogue to opt-in Wine clients
+
+Keep the v1 base and ordinary capability reply intact. Only an explicit
+second HELLO elects the extension; older clients receive no mode bytes.
+Use FineWine winemac's supported 32bpp projection, original-mode Retina
+rule, existing camera inset and pre-game render ceiling. Share the current
+snapshot between subscribers, replacing it on screen notifications even
+when the work area did not change. No new path sets a display mode.
+
+Base: host/0055-preserve-input-view.patch
+Tests: tests/winemac/fex-mode-catalogue.py, tests/runtime/run-fex-x64-modes.sh
+
+Generated-by: LLM
+
+diff --git a/wsd/FineWineModeCatalogue.h b/wsd/FineWineModeCatalogue.h
+new file mode 100644
+--- /dev/null
++++ b/wsd/FineWineModeCatalogue.h
+@@ -0,0 +1,162 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later
++ * Read-only, main-queue projection of winemac.drv/display.c, 32bpp only.
++ * Copyright 2003 Alexander James Pasadyn
++ * Copyright 2011, 2012, 2013 Ken Thomases for CodeWeavers Inc.
++ *
++ * WSD does not change the physical display for a guest mode. Its original
++ * descriptor is therefore the Quartz snapshot, or 0077's saved original
++ * while WSD holds a 1x replacement. Do not query Wine's registry here. */
++#include "finewine-modes.h"
++
++static BOOL display_mode_is_supported(CGDisplayModeRef display_mode)
++{
++    uint32_t io_flags = CGDisplayModeGetIOFlags(display_mode);
++    return (io_flags & kDisplayModeValidFlag) && (io_flags & kDisplayModeSafeFlag);
++}
++
++/* winemac display_mode_matches_descriptor, with two CG modes instead of
++ * the registry descriptor. Both use IO32BitDirectPixels when testing for
++ * Retina doubling. Wine stores the initial refresh rate in hundredths. */
++static BOOL fw_original_mode(CGDisplayModeRef m, CGDisplayModeRef original)
++{
++    const uint32_t flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeStretchedFlag |
++                           kDisplayModeInterlacedFlag | kDisplayModeTelevisionFlag;
++    double refresh = trunc(CGDisplayModeGetRefreshRate(original) * 100) / 100;
++    return CGDisplayModeGetWidth(m) == CGDisplayModeGetWidth(original) &&
++           CGDisplayModeGetHeight(m) == CGDisplayModeGetHeight(original) &&
++           CGDisplayModeGetPixelWidth(m) == CGDisplayModeGetPixelWidth(original) &&
++           CGDisplayModeGetPixelHeight(m) == CGDisplayModeGetPixelHeight(original) &&
++           !((CGDisplayModeGetIOFlags(m) ^ CGDisplayModeGetIOFlags(original)) & flags) &&
++           fabs((CGDisplayModeGetRefreshRate(m) ?: 60) - (refresh ?: 60)) <= 0.1;
++}
++
++static BOOL fw_direct_32(CGDisplayModeRef m)
++{
++    CFStringRef encoding = CGDisplayModeCopyPixelEncoding(m);
++    if (!encoding) return NO;
++    BOOL result = CFEqual(encoding, CFSTR(IO32BitDirectPixels));
++    CFRelease(encoding);
++    return result;
++}
++
++/* In the 32-bit projection winemac's desktop-usable, 1x and smaller-pixel
++ * tie breakers select identical wire tuples. Only original-mode preference
++ * can affect the result: apply it BEFORE the camera inset, as winemac does. */
++static NSArray *fw_preferred_modes(NSArray *modes, CGDisplayModeRef original, BOOL retina)
++{
++    NSMutableDictionary *bySize = [NSMutableDictionary dictionary];
++    for (id value in modes) {
++        CGDisplayModeRef mode = (__bridge CGDisplayModeRef)value;
++        if (!display_mode_is_supported(mode) || !fw_direct_32(mode)) continue;
++        BOOL first = retina && fw_original_mode(mode, original);
++        unsigned scale = first ? 2 : 1;
++        uint32_t flags = CGDisplayModeGetIOFlags(mode) & (kDisplayModeInterlacedFlag |
++                                                         kDisplayModeStretchedFlag | kDisplayModeTelevisionFlag);
++        NSArray *key = @[@(CGDisplayModeGetWidth(mode) * scale), @(CGDisplayModeGetHeight(mode) * scale),
++                         @(CGDisplayModeGetRefreshRate(mode)), @(flags)];
++        if (first || !bySize[key]) bySize[key] = value;
++    }
++    return bySize.allValues;
++}
++
++static int fw_mode_compare(const void *a, const void *b)
++{
++    const struct fw_mode *x = a, *y = b;
++    if (x->width != y->width) return x->width - y->width;
++    if (x->height != y->height) return x->height - y->height;
++    if (x->hz != y->hz) return y->hz - x->hz;
++    return x->flags - y->flags;
++}
++
++static NSData *fw_encode_modes(NSArray *modes, CGDisplayModeRef original, BOOL retina, int inset,
++                               const struct wsd_hello_reply *display)
++{
++    if (!original || !modes.count) return nil;
++    /* An HDR desktop need not be 32bpp. Still list its real 32bpp modes,
++     * but none can match the original pixel encoding for Retina doubling. */
++    retina = retina && fw_direct_32(original);
++    struct fw_mode items[FW_MODE_LIMIT];
++    struct fw_mode_list head = {FW_WSD_MODES_V1, 0};
++    for (id value in fw_preferred_modes(modes, original, retina)) {
++        CGDisplayModeRef m = (__bridge CGDisplayModeRef)value;
++        size_t w = CGDisplayModeGetWidth(m), h = CGDisplayModeGetHeight(m);
++        double hz = CGDisplayModeGetRefreshRate(m);
++        if (!isfinite(hz) || hz < 0 || hz > UINT16_MAX || w > UINT16_MAX || h > UINT16_MAX) continue;
++        if (w == CGDisplayModeGetWidth(original) && h == CGDisplayModeGetHeight(original) &&
++            inset > 0 && (size_t)inset < h / 2) h -= inset;
++        if (retina && fw_original_mode(m, original)) { w *= 2; h *= 2; }
++        /* A real CG mode is not necessarily reachable with WSD's scale_for_mode.
++         * Native is the pre-game render budget, NOT the current game's size. */
++        if (w < 640 || h < 480 || w > display->native_width_px || h > display->native_height_px ||
++            w > UINT16_MAX || h > UINT16_MAX) continue;
++        struct fw_mode item = {(uint16_t)w, (uint16_t)h, (uint16_t)hz ?: 60,
++            (CGDisplayModeGetIOFlags(m) & kDisplayModeInterlacedFlag) ? FW_MODE_INTERLACED : 0};
++        unsigned i;
++        for (i = 0; i < head.count; ++i) if (!fw_mode_compare(&items[i], &item)) break;
++        if (i != head.count) continue;
++        if (head.count == FW_MODE_LIMIT) return nil; /* never publish a partial snapshot */
++        items[head.count++] = item;
++    }
++    if (!head.count) return nil;
++    qsort(items, head.count, sizeof(*items), fw_mode_compare);
++    NSMutableData *data = [NSMutableData dataWithBytes:&head length:sizeof(head)];
++    [data appendBytes:items length:head.count * sizeof(*items)];
++    return data;
++}
++
++static NSData *fw_read_modes(NSScreen *screen, const struct wsd_hello_reply *display)
++{
++    CGDirectDisplayID number = screen_number(screen);
++    if (!number) return nil;
++    int index = finewine_find_native_hold(number);
++    CGDisplayModeRef original = CGDisplayCopyDisplayMode(number);
++    if (!original) return nil;
++    /* Like finewine_release_native_mode, do not mistake a subsequent
++     * external display change for the 1x replacement WSD selected. */
++    if (index >= 0 && finewine_native_holds[index].held &&
++        CGDisplayModeGetIODisplayModeID(original) == CGDisplayModeGetIODisplayModeID(finewine_native_holds[index].held)) {
++        CGDisplayModeRelease(original);
++        original = CGDisplayModeRetain(finewine_native_holds[index].original);
++    }
++    NSDictionary *options = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
++    NSArray *modes = CFBridgingRelease(CGDisplayCopyAllDisplayModes(number, (__bridge CFDictionaryRef)options));
++    NSData *result = fw_encode_modes(modes, original, g_retina && screen.backingScaleFactor > 1,
++                                     FWMacDisplayInset(screen, g_fullscreen_mode), display);
++    CGDisplayModeRelease(original);
++    return result;
++}
++
++/* One immutable catalogue per primary screen, shared by all subscribers.
++ * A screen notification can replace a panel without resizing the desktop. */
++static NSData *fw_catalogue;
++static CGDirectDisplayID fw_catalogue_display;
++static BOOL fw_catalogue_dirty;
++
++static NSData *fw_modes_for(WsdClient *client)
++{
++    return client.modeCatalogue ? fw_catalogue : nil;
++}
++
++static BOOL fw_refresh_catalogue(WsdClient *joining, const struct wsd_hello_reply *next)
++{
++    BOOL wanted = joining.modeCatalogue;
++    if (!wanted) for (WsdClient *c in g_clients) if (c.modeCatalogue && !c.dead) { wanted = YES; break; }
++    if (!wanted) {
++        /* Legacy-only updates may advance g_display without reading CG. */
++        fw_catalogue = nil;
++        fw_catalogue_dirty = YES;
++        return NO;
++    }
++    NSScreen *screen = primary_screen();
++    CGDirectDisplayID number = screen_number(screen);
++    /* Retry a missing list on the next subscriber or screen change, not
++     * every time a window is refitted or a game changes its render size. */
++    if (fw_catalogue_display == number && !fw_catalogue_dirty && (fw_catalogue || !joining.modeCatalogue) &&
++        next->native_width_px == g_display.native_width_px && next->native_height_px == g_display.native_height_px &&
++        next->max_refresh_hz == g_display.max_refresh_hz) return NO;
++    NSData *old = fw_catalogue;
++    fw_catalogue = fw_read_modes(screen, next);
++    fw_catalogue_display = number;
++    fw_catalogue_dirty = NO;
++    return old != fw_catalogue && ![old isEqualToData:fw_catalogue];
++}
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -691,6 +691,7 @@
+ @property(strong) NSMutableDictionary<NSNumber *, NSCursor *> *cursors; /* CURSOR_DEFINE */
+ @property(strong) NSCursor *cursor; /* CURSOR_SET is local to this socket */
+ @property(nonatomic) BOOL gammaNegotiated;
++@property(nonatomic) BOOL modeCatalogue;
+ @property(nonatomic, strong) id<MTLBuffer> gammaTable;
+ @property(strong) NSArray *pendingIconImages; /* APP_ICON before the first eligible window */
+ @property(strong) NSImage *programIcon;
+@@ -910,6 +911,8 @@
+   return r;
+ }
+ static struct wsd_hello_reply g_display; /* the screen the clients were last told of */
++
++#import "FineWineModeCatalogue.h"
+
+ static NSCursor *system_cursor(uint32_t cursor) {
+   switch (cursor) {
+@@ -3127,21 +3130,27 @@
+   }
+   case WSD_HELLO: {
+     NEED(wsd_hello);
++    /* 0055 and earlier require an exact 12-byte capability request. Do not
++     * send a tail to a client which asked only for that capability word. */
++    uint32_t query = 0, tag = 0;
++    if (n == sizeof(*m) + 2 * sizeof(query)) memcpy(&tag, d + sizeof(*m) + sizeof(query), sizeof(tag));
++    if (n == sizeof(*m) + sizeof(query) || tag == FW_WSD_MODES_V1) memcpy(&query, d + sizeof(*m), sizeof(query));
++    self.modeCatalogue = m->version == WSD_PROTOCOL_VERSION && query == FW_WSD_CAP_QUERY && tag == FW_WSD_MODES_V1;
+     update_display(self, NO);
+     struct wsd_hello_reply r = g_display;
+     LOG("client %d hello version %u", self.pid, m->version);
+     /* Only clients that request this extension get the extra word. */
+-    uint32_t query = 0, caps = FW_WSD_CAP_MENU | FW_WSD_CAP_PROGRESS | FW_WSD_CAP_ALERT;
++    uint32_t caps = FW_WSD_CAP_MODES | FW_WSD_CAP_MENU | FW_WSD_CAP_PROGRESS | FW_WSD_CAP_ALERT;
+     if (getenv("FINEWINE_FEX_DRIVE_C")) caps |= FW_WSD_CAP_FILE;
+     if (fw_color_labels()) caps |= FW_WSD_CAP_COLOR | FW_WSD_CAP_FONT;
+     if (fw_shell_enabled()) caps |= FW_WSD_CAP_DOCK | FW_WSD_CAP_SHELL;
+     if (fw_live_enabled()) caps |= FW_WSD_CAP_LIVE;
+     caps |= FW_WSD_CAP_TRAY | FW_WSD_CAP_FRAME_ORDER;
+     if (fw_controls_enabled()) caps |= FW_WSD_CAP_CONTROL;
+-    if (n == sizeof(*m) + sizeof(query)) memcpy(&query, d + sizeof(*m), sizeof(query));
+     self.gammaNegotiated = query == FW_WSD_CAP_QUERY && g_gamma_pipe && g_gamma_save_pipe;
+     if (self.gammaNegotiated) caps |= FW_WSD_CAP_GAMMA;
+-    NSData *extra = query == FW_WSD_CAP_QUERY ? [NSData dataWithBytes:&caps length:sizeof(caps)] : nil;
++    NSMutableData *extra = query == FW_WSD_CAP_QUERY ? [NSMutableData dataWithBytes:&caps length:sizeof(caps)] : nil;
++    if (self.modeCatalogue && fw_catalogue) [extra appendData:fw_catalogue];
+     [self send:WSD_EV_HELLO payload:&r len:sizeof(r) extra:extra];
+     break;
+   }
+@@ -3784,6 +3793,7 @@
+  * to existing clients without refitting windows on every connection. */
+ static BOOL update_display(WsdClient *joining, BOOL refit) {
+   struct wsd_hello_reply r = display_info();
++  BOOL modesChanged = fw_refresh_catalogue(joining, &r);
+   if (joining && !g_display.version) {
+     g_display = r;
+     return NO;
+@@ -3794,19 +3804,20 @@
+                  r.work_x != g_display.work_x || r.work_y != g_display.work_y ||
+                  r.work_width != g_display.work_width || r.work_height != g_display.work_height ||
+                  r.native_width_px != g_display.native_width_px || r.native_height_px != g_display.native_height_px;
+-  if (!changed && !refit) return NO;
++  if (!changed && !modesChanged && !refit) return NO;
+   g_display = r; /* fitScreen already needs the new size to place the overlay and send EV_RESIZE */
+   /* A resize or display event can synchronously disconnect a client. */
+   NSArray *clients = g_clients.allObjects;
+   if (refit || rescaled)
+     for (WsdClient *c in clients)
+       for (WsdWindow *w in c.windows.allValues) [w fitScreen:rescaled];
+-  if (!changed) return NO;
++  if (!changed && !modesChanged) return NO;
+   LOG("main screen now %ux%u px at %u Hz, scale %.2f (native %ux%u)", r.display_width_px, r.display_height_px,
+       r.max_refresh_hz, r.backing_scale_x1000 / 1000.0, r.native_width_px, r.native_height_px);
+   for (WsdClient *c in clients)
+-    if (c != joining) [c send:WSD_EV_DISPLAY payload:&g_display len:sizeof(g_display) extra:nil];
+-  return YES;
++    if (c != joining && (changed || c.modeCatalogue))
++      [c send:WSD_EV_DISPLAY payload:&g_display len:sizeof(g_display) extra:fw_modes_for(c)];
++  return changed;
+ }
+
+ /* Refit on AppKit screen notifications and guest mode changes even when
+@@ -3839,7 +3850,7 @@
+     for (WsdClient *c in g_clients.allObjects)
+       for (WsdWindow *w in c.windows.allValues) [w keepPixelsFromScale:scale_for_mode(w.window, old_w, old_h)];
+   if (!screens_changed() && client && !client.dead)
+-    [client send:WSD_EV_DISPLAY payload:&g_display len:sizeof(g_display) extra:nil];
++    [client send:WSD_EV_DISPLAY payload:&g_display len:sizeof(g_display) extra:fw_modes_for(client)];
+ }
+
+ /* With another window open, a Dock click is the only way back to an
+@@ -4347,6 +4358,7 @@
+     [[NSNotificationCenter defaultCenter] addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                                                       object:nil queue:NSOperationQueue.mainQueue
+                                                   usingBlock:^(NSNotification *note) {
++      fw_catalogue_dirty = YES;
+       screens_changed();
+     }];
+     /* Like winemac 0033, catch a missed change on activation. HELLO already
+@@ -4361,7 +4373,7 @@
+       if (!g_clients.count || !g_display.version || !primary_screen()) return;
+       if (update_display(nil, NO) || !always_resync) return;
+       for (WsdClient *c in g_clients.allObjects)
+-        [c send:WSD_EV_DISPLAY payload:&g_display len:sizeof(g_display) extra:nil];
++        [c send:WSD_EV_DISPLAY payload:&g_display len:sizeof(g_display) extra:fw_modes_for(c)];
+     }];
+
+     static dispatch_source_t acc;

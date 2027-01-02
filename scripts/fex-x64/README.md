@@ -505,6 +505,20 @@ app, the packager records the lowercase SHA-256 of `bin/wsd` in `backend.json` a
 `FineWine FEX Display.app/Contents/MacOS/wsd` match that digest. Missing or
 stale metadata hides the control; the digest does not select the mode.
 
+Mode discovery uses the same desktop, Retina, render scale and camera-safe
+height as presentation. The first WSD handshake stays compatible with old
+peers. When both sides support the optional catalogue, a second HELLO adds
+reachable 32-bit Quartz modes and refresh rates to Wine's current and virtual
+modes. A display change replaces the whole snapshot. Old peers, missing or
+malformed catalogues retain the existing fallback list. Enumeration and
+`CDS_TEST` do not set the Mac display mode or trigger a Space transition.
+
+Use `tests/winemac/fex-mode-catalogue.py PREPARED_WSD EXPORTED_WINE ARM_DISPLAY_C`
+to compare against the actual winemac picker. For an x64 guest, run
+`tests/runtime/run-fex-x64-modes.sh OLD_WSD NEW_WSD OLD_ROOT NEW_ROOT NEW_WORK_DIR`
+with prepared WSD source directories and an unused short local path. This
+checks both mixed-version pairs as well as scaled and emulated modes.
+
 ### Native identity and window behavior
 
 - WSD and `winemac.drv` share the in-memory program name and Dock icon

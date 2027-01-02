@@ -1,0 +1,184 @@
+wineobelisk: merge negotiated display modes into the existing Wine list
+
+Apply after importing the Voile Wine display driver, not before the bridge.
+
+Request a catalogue only from hosts advertising it in the ordinary
+capability reply. Replace it atomically with display geometry. Preserve
+native, current and virtual-aspect modes, including fallback on a missing
+or invalid list. Leave win32u, EmulateModeset and mode setting unchanged.
+
+Tests: tests/winemac/fex-mode-catalogue.py, tests/runtime/run-fex-x64-modes.sh
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -57,6 +57,7 @@
+ #include "wsd_protocol.h"
+ #include "finewine-surface.h"
+ #include "finewine-gamma.h"
++#include "finewine-modes.h"
+ #include "finewine-menu.h"
+
+ WINE_DEFAULT_DEBUG_CHANNEL(obelisk);
+@@ -1466,6 +1467,58 @@
+ /***********************************************************************
+  *           display devices
+  */
++/* Together with hello, protected by display_lock once the reader starts.
++ * A tail is one complete snapshot. Never retain entries from a previous
++ * display if this one has no catalogue or the extension is malformed. */
++static struct fw_mode display_modes[FW_MODE_LIMIT];
++static UINT display_mode_count;
++
++static void store_display_modes( const void *payload, UINT len, UINT offset )
++{
++    const char *bytes = payload;
++    struct fw_mode_list list;
++    UINT i;
++
++    display_mode_count = 0;
++    if (!(fw_wsd_caps & FW_WSD_CAP_MODES) || hello.version != WSD_PROTOCOL_VERSION ||
++        len < offset + sizeof(list)) return;
++    memcpy( &list, bytes + offset, sizeof(list) );
++    offset += sizeof(list);
++    if (list.tag != FW_WSD_MODES_V1 || list.count > ARRAY_SIZE(display_modes) ||
++        len - offset != list.count * sizeof(*display_modes)) return;
++    memcpy( display_modes, bytes + offset, len - offset );
++    for (i = 0; i < list.count; ++i)
++    {
++        const struct fw_mode *m = &display_modes[i];
++        if (m->width < 640 || m->height < 480 || m->width > hello.native_width_px ||
++            m->height > hello.native_height_px || !m->hz || (m->flags & ~FW_MODE_INTERLACED)) return;
++    }
++    display_mode_count = list.count;
++    TRACE( "display catalogue %u modes\n", display_mode_count );
++}
++
++/* The second HELLO is optional. Never overwrite the ordinary HELLO or
++ * negotiate away unrelated features on a truncated/mismatched response. */
++static void store_mode_hello( const char *payload, UINT len )
++{
++    struct wsd_hello_reply next;
++    uint32_t caps;
++
++    if (len >= sizeof(next) + sizeof(caps))
++    {
++        memcpy( &next, payload, sizeof(next) );
++        memcpy( &caps, payload + sizeof(next), sizeof(caps) );
++        if (next.version == hello.version && next.server_pid == hello.server_pid && caps == fw_wsd_caps)
++        {
++            hello = next;
++            store_display_modes( payload, len, sizeof(next) + sizeof(caps) );
++            return;
++        }
++    }
++    fw_wsd_caps &= ~FW_WSD_CAP_MODES;
++    display_mode_count = 0;
++}
++
+ static UINT OBELISK_UpdateDisplayDevices( const struct gdi_device_manager *manager, void *param )
+ {
+     /* Smaller modes in the shape of each usual screen, 4:3, 16:9, 16:10 as a MacBook's and 21:9 as an ultrawide
+@@ -1476,11 +1529,14 @@
+     struct pci_id pci_id = { 0 };
+     struct gdi_monitor monitor = { 0 };
+     struct wsd_hello_reply display;
+-    DEVMODEW current = { .dmSize = sizeof(current) }, modes[ARRAY_SIZE(extra) + 2];
+-    UINT i, count = 0, hz, width, height, native_width, native_height;
++    DEVMODEW current = { .dmSize = sizeof(current) }, fallback[ARRAY_SIZE(extra) + 2], *modes = fallback;
++    struct fw_mode catalogue[FW_MODE_LIMIT];
++    UINT i, count = 0, hz, width, height, native_width, native_height, catalog_count;
+
+     pthread_mutex_lock( &display_lock );
+     display = hello;
++    catalog_count = display_mode_count;
++    memcpy( catalogue, display_modes, catalog_count * sizeof(*catalogue) );
+     pthread_mutex_unlock( &display_lock );
+
+     hz = display.max_refresh_hz ? display.max_refresh_hz : 60;
+@@ -1535,7 +1591,32 @@
+         modes[count].dmPelsWidth = width;
+         modes[count++].dmPelsHeight = height;
+     }
++    /* Preserve the native/current entries and existing virtual aspect ratios.
++     * Add only real, reachable modes; never reuse the game size as the ceiling.
++     * win32u also consumes this list as the size input to EmulateModeset. */
++    if (catalog_count && (modes = malloc( (count + catalog_count) * sizeof(*modes) )))
++    {
++        memcpy( modes, fallback, count * sizeof(*modes) );
++        for (i = 0; i < catalog_count; ++i)
++        {
++            const struct fw_mode *m = &catalogue[i];
++            DWORD flags = (m->flags & FW_MODE_INTERLACED) ? DM_INTERLACED : 0;
++            UINT j;
++
++            for (j = 0; j < count; ++j)
++                if (modes[j].dmPelsWidth == m->width && modes[j].dmPelsHeight == m->height &&
++                    modes[j].dmDisplayFrequency == m->hz && modes[j].dmDisplayFlags == flags) break;
++            if (j < count) continue;
++            modes[count] = modes[0];
++            modes[count].dmPelsWidth = m->width;
++            modes[count].dmPelsHeight = m->height;
++            modes[count].dmDisplayFrequency = m->hz;
++            modes[count++].dmDisplayFlags = flags;
++        }
++    }
++    else modes = fallback;
+     manager->add_modes( &current, count, modes, param );
++    if (modes != fallback) free( modes );
+     return STATUS_SUCCESS;
+ }
+
+@@ -1982,6 +2063,7 @@
+         memcpy( &display, payload, min( hdr->len, sizeof(display) ));
+         pthread_mutex_lock( &display_lock );
+         hello = display;
++        store_display_modes( payload, hdr->len, sizeof(display) );
+         display_serial++;
+         pthread_cond_broadcast( &display_cond );
+         pthread_mutex_unlock( &display_lock );
+@@ -2186,7 +2268,7 @@
+     const char *path = getenv( "WINE_OBELISK_SOCKET" );
+     struct sockaddr_un addr = { .sun_family = AF_UNIX };
+     struct wsd_hello req = { WSD_PROTOCOL_VERSION, getpid() };
+-    const uint32_t query = FW_WSD_CAP_QUERY;
++    const uint32_t query[] = { FW_WSD_CAP_QUERY, FW_WSD_MODES_V1 };
+     char payload[WSD_MAX_PAYLOAD];
+     struct wsd_hdr hdr;
+
+@@ -2199,14 +2281,25 @@
+         WARN( "cannot connect to wsd at %s: %s\n", path, strerror(errno) );
+         goto fail;
+     }
+-    if (!wsd_send( WSD_HELLO, &req, sizeof(req), &query, sizeof(query), -1 )) goto fail;
+-    do
+-    {
+-        if (!wsd_read( &hdr, payload )) goto fail;
+-    } while (hdr.type != WSD_EV_HELLO);
+-    memcpy( &hello, payload, min( hdr.len, sizeof(hello) ));
+-    if (hdr.len >= sizeof(hello) + sizeof(fw_wsd_caps))
+-        memcpy( &fw_wsd_caps, payload + sizeof(hello), sizeof(fw_wsd_caps) );
++    /* The initial query MUST stay 12 bytes: older WSD rejects an extended
++     * query by silently dropping every other capability. Only opt in after
++     * the ordinary HELLO, before publishing the driver to win32u. */
++    for (UINT words = 1; words <= ARRAY_SIZE(query); ++words)
++    {
++        if (!wsd_send( WSD_HELLO, &req, sizeof(req), query, words * sizeof(*query), -1 )) goto fail;
++        do
++        {
++            if (!wsd_read( &hdr, payload )) goto fail;
++        } while (hdr.type != WSD_EV_HELLO);
++        if (words == 1)
++        {
++            memcpy( &hello, payload, min( hdr.len, sizeof(hello) ));
++            if (hdr.len >= sizeof(hello) + sizeof(fw_wsd_caps))
++                memcpy( &fw_wsd_caps, payload + sizeof(hello), sizeof(fw_wsd_caps) );
++            if (hello.version != WSD_PROTOCOL_VERSION || !(fw_wsd_caps & FW_WSD_CAP_MODES)) break;
++        }
++        else store_mode_hello( payload, hdr.len );
++    }
+     TRACE( "wsd pid %u display %ux%u @%u Hz scale %u/1000\n", hello.server_pid, hello.display_width_px,
+            hello.display_height_px, hello.max_refresh_hz, hello.backing_scale_x1000 );
+     __wine_set_user_driver( &obeliskdrv_funcs, WINE_GDI_DRIVER_VERSION );
