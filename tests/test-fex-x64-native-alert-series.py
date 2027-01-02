@@ -14,6 +14,7 @@ SCRIPTS = ROOT / 'scripts/fex-x64'
 ADAPTER = runpy.run_path(str(SCRIPTS / 'native-alert-series.py'))
 SHARED, = (ROOT / 'patches/runtime').glob('0103-*.patch')
 TABS, = (ROOT / 'patches/runtime').glob('0111-*.patch')
+BUILTINS = sorted((ROOT / 'patches/runtime').glob('013[2-6]-*.patch'))
 BRIDGE = ROOT / 'patches/fex-darwin/wine'
 
 
@@ -21,21 +22,40 @@ class StaticControlTests(unittest.TestCase):
     def test_shared_selection_is_pe_only_and_ordered(self):
         build = runpy.run_path(str(SCRIPTS / 'shared-wine.py'))
         chosen = [p for p in build['profile']()[1] if build['adapter'](p) == 'native-alert-series.py']
-        self.assertEqual(chosen, [SHARED, TABS])
+        self.assertEqual(chosen, [SHARED, TABS, *BUILTINS])
+        self.assertEqual([p.name[:4] for p in BUILTINS], ['0132', '0133', '0134', '0135', '0136'])
         for patch in chosen:
             diff = ADAPTER['adapt'](patch)
             paths = re.findall(r'^\+\+\+ b/(.*)$', diff, re.M)
             self.assertEqual(tuple(paths), build['record'](patch)['only'])
             self.assertFalse(any(p.endswith('.m') or 'wineobelisk.drv/' in p for p in paths))
-            for unwanted in ('MACDRV_UNIX_', 'FINEWINE_LIVE_CONTROLS', 'L"winemac.drv"', 'LoadLibraryW('):
+            for unwanted in ('MACDRV_UNIX_', 'FINEWINE_LIVE_CONTROLS', 'L"winemac.drv"', 'LoadLibraryW(',
+                             'FINEWINE_ALERT_ANSWER', 'FINEWINE_NATIVE_MESSAGE_BOXES', 'maclook_driver('):
                 self.assertNotIn(unwanted, diff)
         with tempfile.TemporaryDirectory() as tmp:
             for patch in chosen:
                 other = Path(tmp) / 'runtime' / patch.name
                 other.parent.mkdir(exist_ok=True)
-                other.write_text(patch.read_text().replace('MACDRV_CONTROL_', 'CHANGED_'))
+                other.write_bytes(patch.read_bytes() + b'\n')
                 with self.assertRaises(ValueError):
                     ADAPTER['adapt'](other)
+
+    def test_builtin_prerequisites_and_scope(self):
+        build = runpy.run_path(str(SCRIPTS / 'shared-wine.py'))
+        ids = [p.name[:4] for p in build['profile']()[1] if p.parent == build['RUNTIME']]
+        self.assertLess(ids.index('0109'), ids.index('0132'))
+        self.assertLess(ids.index('0130'), ids.index('0133'))
+        paths = {p for patch in BUILTINS for p in build['record'](patch)['only']}
+        self.assertEqual(paths, {'dlls/shell32/shlfileop.c', 'dlls/shell32/shell32_main.c',
+                                 'dlls/appwiz.cpl/addons.c', 'programs/winedbg/crashdlg.c',
+                                 'programs/wineboot/shutdown.c', ADAPTER['DIALOGS']})
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / 'runtime'
+            runtime.mkdir()
+            patch = shutil.copy(BUILTINS[0], runtime)
+            (runtime / '0109-changed.patch').write_text('unreviewed')
+            with self.assertRaises(ValueError):
+                ADAPTER['adapt'](Path(patch))
 
     def replay(self, root, paths):
         subprocess.run(['git', 'init', '-q', '--template=', root], check=True)
@@ -103,7 +123,73 @@ class StaticControlTests(unittest.TestCase):
             self.assertEqual(system.count('try_mac_theme();'), 2)
 
 
+def stage_transport(root):
+    """Use the real 0017/0020 PE transport, request layouts and Unix token table."""
+    subprocess.run(['git', 'init', '-q', '--template=', root], check=True)
+    driver = root / 'dlls/wineobelisk.drv'
+    structures = []
+    for number in ('0017', '0020'):
+        diff, = BRIDGE.glob(number + '-*.patch')
+        subprocess.run(['git', 'apply', '--include=dlls/wineobelisk.drv/progress.h',
+                        '--include=dlls/wineobelisk.drv/progress_client.h', diff], cwd=root, check=True)
+        h = diff.read_text().split('+++ b/dlls/wineobelisk.drv/unixlib.h\n', 1)[1].split('diff --git ', 1)[0]
+        structs = ''.join(line[1:] for line in h.splitlines(True) if line.startswith('+'))
+        structures.append(structs.replace('    obeliskdrv_unix_func_progress,', 'enum { obeliskdrv_unix_func_progress };'))
+    (driver / 'unixlib.h').write_text('\n'.join(structures))
+    return driver
+
+
+def stage_dialogs(root):
+    # Seed only the preimage lines of the projected Wine C files. All five
+    # clients must replay in order, including both 0136
+    # fixups. No Wine checkout, prefix, installer or UI is required.
+    for patch in BUILTINS:
+        diff = ADAPTER['adapt'](patch)
+        for part in diff.split('diff --git a/')[1:]:
+            name = part.split(' b/', 1)[0]
+            target = root / name
+            if name.endswith('.c') and not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(''.join(line[1:] for line in part.split('@@ -', 1)[1].splitlines(True)
+                                          if line.startswith((' ', '-'))))
+        subprocess.run(['git', 'apply', '--recount', '--whitespace=error', '-'], cwd=root,
+                       input=diff, text=True, check=True)
+
+    def excerpt(file, start, end='\n}\n'):
+        source = (root / file).read_text()
+        pos = source.index(start)
+        return source[pos:source.index(end, pos) + (len(end) if end == '\n}\n' else 0)]
+
+    addons = ADAPTER['ADDONS']
+    boot = 'programs/wineboot/shutdown.c'
+    (root / 'clients.h').write_text('\n'.join([
+        excerpt('dlls/shell32/shlfileop.c', 'static int confirm_alert('),
+        excerpt('dlls/shell32/shell32_main.c', 'static BOOL about_alert('),
+        excerpt('programs/winedbg/crashdlg.c', 'static int crash_alert('),
+        excerpt(boot, 'static void endtask_alert('),
+        excerpt(addons, 'struct maclook_progress\n', 'WINE_DEFAULT_DEBUG_CHANNEL('),
+        excerpt(addons, 'static ULONGLONG panel;', 'static void set_status('),
+        excerpt(addons, 'static BOOL ask_with_alert('),
+    ]))
+    (root / 'shutdown.inc').write_text(excerpt(boot, 'case WM_INITDIALOG:', 'case WM_COMMAND:'))
+    (root / 'wait.inc').write_text(excerpt(boot, 'ret = MsgWaitForMultipleObjects(', 'if (ret == WAIT_OBJECT_0)'))
+    (root / 'panel.inc').write_text(excerpt(addons, 'case WM_INITDIALOG:', 'case WM_NOTIFY:'))
+    (root / 'ask.inc').write_text(excerpt(addons, 'BOOL install = FALSE;', 'if (msi_file)'))
+
+
 class NativeAlertTests(unittest.TestCase):
+    def test_builtin_dialog_clients(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            driver = stage_transport(root)
+            stage_dialogs(root)
+            subprocess.run(['cc', '-std=c11', '-pthread', '-fshort-wchar', '-Wall', '-Werror',
+                            '-I', SCRIPTS, '-I', driver, '-I', root, ROOT / 'tests/runtime/fex-x64-native-alerts.c',
+                            '-o', 'check'], cwd=root, check=True)
+            for args in ([], ['shell'], ['addon']):
+                with self.subTest(disconnect=args):
+                    subprocess.run([root / 'check', *args], cwd=root, check=True, timeout=8)
+
     def test_reuse_message_resources_and_modal_loop(self):
         result, = [part for part in ADAPTER['adapt'](SHARED).split('diff --git ')
                    if part.startswith('a/dlls/user32/msgbox.c ')]
@@ -127,21 +213,10 @@ class NativeAlertTests(unittest.TestCase):
         # only the public prefix of that header, never a mock copy of the state machine.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            subprocess.run(['git', 'init', '-q', '--template=', root], check=True)
-            for number in ('0017', '0020'):
-                diff, = BRIDGE.glob(number + '-*.patch')
-                subprocess.run(['git', 'apply', '--include=dlls/wineobelisk.drv/progress.h', diff], cwd=root, check=True)
-            # Compile the definitions added by 0017 and 0020 in ABI order.
-            structures = []
-            for number in ('0017', '0020'):
-                diff, = BRIDGE.glob(number + '-*.patch')
-                h = diff.read_text().split('+++ b/dlls/wineobelisk.drv/unixlib.h\n', 1)[1].split('diff --git ', 1)[0]
-                structs = ''.join(line[1:] for line in h.splitlines(True) if line.startswith('+'))
-                structures.append(structs.replace('    obeliskdrv_unix_func_progress,', ''))
-            src = HARNESS.replace('/* structs */', '\n'.join(structures))
+            driver = stage_transport(root)
             subprocess.run(['cc', '-std=c11', '-pthread', '-Wall', '-Werror', '-I', SCRIPTS,
-                            '-I', root / 'dlls/wineobelisk.drv', '-x', 'c', '-', '-o', 'check'],
-                           input=src, text=True, cwd=root, check=True)
+                            '-I', driver, '-x', 'c', '-', '-o', 'check'],
+                           input=HARNESS, text=True, cwd=root, check=True)
             subprocess.run([root / 'check'], check=True, timeout=5)
 
 
@@ -167,7 +242,7 @@ typedef int BOOL, NTSTATUS;
 #define C_ASSERT(c) _Static_assert(c, #c)
 #define WSD_MAX_WINDOWS 16
 #define WSD_MAX_PAYLOAD 4096
-/* structs */
+#include "unixlib.h"
 static UINT fw_wsd_caps;
 static BOOL wsd_send(UINT type, const void *payload, UINT len, const void *extra, UINT size, int fd);
 #include "progress.h"
