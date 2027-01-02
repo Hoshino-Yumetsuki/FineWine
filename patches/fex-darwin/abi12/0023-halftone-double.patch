@@ -17,17 +17,18 @@ Generated-by: LLM
 diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 --- a/dlls/win32u/dibdrv/primitives.c
 +++ b/dlls/win32u/dibdrv/primitives.c
-@@ -23,6 +23,9 @@
+@@ -23,6 +23,10 @@
  #endif
 
  #include <assert.h>
++#include <stddef.h>
 +#ifdef __SSE2__
 +#include <emmintrin.h>
 +#endif
 
  #include "ntgdi_private.h"
  #include "dibdrv.h"
-@@ -7480,6 +7483,58 @@
+@@ -7480,6 +7484,62 @@
      *src_start_y = mirrored_y ? src_rect->bottom - 1 : src_rect->top;
      *fixed_src_inc_x = mirrored_x ? -((INT64)src_width << 32) / dst_width : ((INT64)src_width << 32) / dst_width;
      *fixed_src_inc_y = mirrored_y ? -((INT64)src_height << 32) / dst_height : ((INT64)src_height << 32) / dst_height;
@@ -42,14 +43,18 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
 +
 +static void halftone_888_double( const dib_info *dst_dib, const dib_info *src_dib, const RECT *rect )
 +{
++    const ptrdiff_t src_stride = src_dib->stride / 4, dst_stride = dst_dib->stride / 4;
++    const DWORD *src = (const DWORD *)src_dib->bits.ptr + src_dib->rect.top * src_stride
++                       + (src_dib->rect.left + rect->left);
++    DWORD *dst = (DWORD *)dst_dib->bits.ptr + dst_dib->rect.top * dst_stride + dst_dib->rect.left;
 +    int x, y, width = rect->right - rect->left;
 +
 +    for (y = rect->top; y < rect->bottom; ++y)
 +    {
-+        const DWORD *top = get_pixel_ptr_32( src_dib, rect->left, y );
-+        const DWORD *bottom = y + 1 < rect->bottom ? top + src_dib->stride / 4 : top;
-+        DWORD *even = get_pixel_ptr_32( dst_dib, 0, 2 * (y - rect->top) );
-+        DWORD *odd = even + dst_dib->stride / 4;
++        const DWORD *top = src + y * src_stride;
++        const DWORD *bottom = y + 1 < rect->bottom ? top + src_stride : top;
++        DWORD *even = dst + (y - rect->top) * (2 * dst_stride);
++        DWORD *odd = even + dst_stride;
 +
 +        x = 0;
 +#ifdef __SSE2__
@@ -86,7 +91,7 @@ diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
  }
 
  static void halftone_888( const dib_info *dst_dib, const struct bitblt_coords *dst,
-@@ -7497,6 +7552,11 @@
+@@ -7497,6 +7557,11 @@
 
      calc_halftone_params( dst, src, &dst_rect, &src_rect, &src_start_x, &src_start_y, &fixed_src_inc_x,
                            &fixed_src_inc_y );
