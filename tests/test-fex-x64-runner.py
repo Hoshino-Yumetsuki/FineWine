@@ -1037,7 +1037,9 @@ print(json.dumps(dict(unreal={}, guestEnvironment=guest, dllOverrides=dlls,
         policy.write_text(json.dumps(dict(isCommand=True, arguments=[], environment=[])))
         policy.chmod(0o600)
         self.call('launch', '--path', path, '--launch-policy', policy)
-        self.assertEqual(self.calls()[-1]['settings']['guestEnvironment'], {})
+        settings = self.calls()[-1]['settings']
+        self.assertEqual(settings['guestEnvironment'], {})
+        self.assertIs(settings['programLaunch'], True)
         self.call('launch', '--path', path, status=125)
         self.assertEqual(len(self.calls()), 6)
 
@@ -1048,8 +1050,8 @@ print(json.dumps(dict(unreal={}, guestEnvironment=guest, dllOverrides=dlls,
         self.write_prefix(other, id=str(uuid.uuid4()), settings={'testID': 'second'})
         self.call('launch', '--app-key', 'driver', prefix=other)
         a, b = self.calls()
-        self.assertEqual(a['settings'], dict(plan='first', graphics=False, probe=True))
-        self.assertEqual(b['settings'], dict(plan='second', graphics=False, probe=True))
+        self.assertEqual(a['settings'], dict(plan='first', graphics=False, probe=True, programLaunch=False))
+        self.assertEqual(b['settings'], dict(plan='second', graphics=False, probe=True, programLaunch=False))
         self.assertNotEqual(a['state'], b['state'])
 
     def test_missing_receipt_does_not_make_an_existing_prefix_new(self):
@@ -1081,6 +1083,9 @@ print(json.dumps(dict(legacy=request.get('existingPrefix', False))))
         self.call('tool', '--tool', 'cmd', '--arg', '/c', status=127)
         self.call('launch', '--path', r'C:\windows\system32\cmd.exe', '--arg', '/c', '--arg', 'ver')
         display, notepad, console, redirected = self.calls()
+        for call in (display, notepad, console):
+            self.assertIs(call['settings']['programLaunch'], False)
+        self.assertIs(redirected['settings']['programLaunch'], True)
         self.assertEqual(console['argv'], r'C:\windows\system32\wineconsole.exe' + '\0' +
                          r'C:\windows\system32\cmd.exe' + '\0/d\0')
         self.assertEqual(console['cwd'], 'C:\\')
@@ -1093,6 +1098,30 @@ print(json.dumps(dict(legacy=request.get('existingPrefix', False))))
         self.assertFalse(notepad['settings']['probe'])
         self.assertEqual(notepad['argv'], r'C:\windows\system32\notepad.exe' + '\0')
 
+    def test_preparation_and_msi_are_not_program_launches(self):
+        runner, host, app = self.staged_settings()
+        shutil.copy(host, app)
+        shutil.copy(RUNNER.with_name('msi.py'), self.root)
+        plan = self.root / 'bin/FineWineRunnerPlan'
+        plan.write_text('#!' + sys.executable + '\nprint(\'{"startWineAhead":true}\')\n')
+
+        def digest(name):
+            return hashlib.sha256((self.root / name).read_bytes()).hexdigest()
+
+        feature = 'fex.wine-ahead.v1'
+        components = runner['SETTINGS_COMMON'] + runner['INSTALLER_CONSUMERS'] + runner['SETTINGS_CONSUMERS'][feature]
+        record = dict(plan=digest('bin/FineWineRunnerPlan'), settings={name: digest(name) for name in components})
+        record['wineAhead'] = runner['settings_digest'](record, feature)
+        (self.root / 'backend.json').write_text(json.dumps(dict(fullscreen=digest('bin/wsd'), presentation=record)))
+
+        package = self.base / 'setup.MSI'
+        package.write_bytes(runpy.run_path(str(RUNNER.parents[2] / 'tests/test-fex-x64-msi.py'))['fixture']())
+        self.call('prepare')
+        self.call('run-file', '--file', package)
+        preparation, installer = self.calls()
+        self.assertIs(preparation['settings']['programLaunch'], False)
+        self.assertIs(installer['settings']['programLaunch'], False)
+
     def test_no_legacy_backend_fallback(self):
         self.write_prefix(self.prefix, runtimeID='fex-linux-x64')
         self.assert_invalid_prefix()
@@ -1104,6 +1133,7 @@ print(json.dumps(dict(legacy=request.get('existingPrefix', False))))
         (self.base / 'other.exe').write_bytes(b'other')
         self.call('run-file', '--file', exe, '--arg', '--quiet', '--arg', '', '--wait', 'tree')
         call, = self.calls()
+        self.assertIs(call['settings']['programLaunch'], True)
         self.assertEqual(call['files'], ['argv', 'cwd', 'input.exe', 'options'])
         self.assertEqual(call['argv'], r'C:\FineWineInput\input.exe' + '\0--quiet\0\0')
         self.assertEqual(call['cwd'], '')

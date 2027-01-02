@@ -43,13 +43,14 @@ def fail(reason):
     raise ValueError(reason)
 
 
-def safe_directory(path, *, create=True):
+def safe_directory(path, *, create=True, private=False):
     if path.resolve() != path:
         fail('redirected directory: ' + str(path))
     if create:
         path.mkdir(mode=0o700, exist_ok=True)
     info = path.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+    forbidden = 0o077 if private else 0o022
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & forbidden:
         fail('unsafe directory: ' + str(path))
     return path
 
@@ -116,7 +117,9 @@ def proton_entries(directory, names, *, exact=False):
     # A Windows alias must never look like a missing destination.
     found = set()
     if directory is not None:
-        safe_directory(directory, create=False)
+        # Only the private package tree has an exact inventory. Wine's own
+        # destination directories can be readable but must not be writable by others.
+        safe_directory(directory, create=False, private=exact)
         with os.scandir(directory) as entries:
             for entry in entries:
                 if entry.name in names:
@@ -145,13 +148,18 @@ def proton_file(path, digest):
 
 
 def prepare_proton_runtime(state, request, home, options, variables, bindings):
-    if options.get('nativeSyscalls') is not True:
+    if options.get('programLaunch') is not True or options.get('nativeSyscalls') is not True:
         return
     snapshot = None
     try:
-        # Selection belongs to this UUID's host state, never the archived guest home.
-        marker = state / 'proton-eac.enabled'
-        if not proton_entries(state, {marker.name}):
+        # claim() validated this UUID's local anchor under the guest lock.
+        # Only the guest home moves; never select a package from the moved state.
+        local = Path.home().absolute()
+        if sys.platform == 'darwin' and local.parts[1:2] in (('var',), ('tmp',)):
+            local = Path('/private') / local.relative_to('/')
+        anchor = local / 'Library/Application Support/FineWine-FEX-Darwin' / state.name
+        marker = anchor / 'proton-eac.enabled'
+        if not proton_entries(anchor, {marker.name}):
             return
         info = marker.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size != len(PROTON_BUILD):
@@ -162,11 +170,11 @@ def prepare_proton_runtime(state, request, home, options, variables, bindings):
                     opened.st_mode & 0o077 or opened.st_nlink != 1 or
                     f.read(len(PROTON_BUILD) + 1) != PROTON_BUILD):
                 fail('unsafe or unrecognized Proton runtime selection')
-        if not proton_entries(state, {'proton-eac'}):
+        if not proton_entries(anchor, {'proton-eac'}):
             fail('missing Proton runtime')
         if proton_entries(request, {'proton-eac'}):
             fail('conflicting Proton runtime request')
-        source = state / 'proton-eac'
+        source = anchor / 'proton-eac'
         proton_entries(source, {'v2'}, exact=True)
         proton_entries(source / 'v2', {'lib32', 'lib64'}, exact=True)
 

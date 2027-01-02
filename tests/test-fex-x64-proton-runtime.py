@@ -22,6 +22,7 @@ FILES = {name: b'offline fixture: ' + name.encode() for dll in DLLS for name in 
 GUEST = {'PROTON_EAC_RUNTIME': '/request/proton-eac',
          'WINEDLLPATH': '/request/proton-eac/v2/lib32:/request/proton-eac/v2/lib64'}
 BASE = {'WINEPREFIX': '/home/user/prefix'}
+PROGRAM = {'nativeSyscalls': True, 'programLaunch': True}
 
 
 def dll_bindings(request):
@@ -48,12 +49,17 @@ class ProtonRuntime(unittest.TestCase):
         self.prepare.__globals__['PROTON_RUNTIME'] = {name: hashlib.sha256(data).hexdigest()
                                                        for name, data in FILES.items()}
         self.root = runner.root
+        supervisor = patch.dict(os.environ, HOME=str(self.root))
+        supervisor.start()
+        self.addCleanup(supervisor.stop)
         self.state = self.root / 'state'
         self.home = self.state / 'home'
         self.request = self.state / 'request-test'
         self.session_request = self.root / 'request'
-        self.marker = self.state / 'proton-eac.enabled'
-        self.package = self.state / 'proton-eac'
+        self.anchor = self.root / 'Library/Application Support/FineWine-FEX-Darwin' / self.state.name
+        self.anchor.mkdir(parents=True, mode=0o700)
+        self.marker = self.anchor / 'proton-eac.enabled'
+        self.package = self.anchor / 'proton-eac'
         self.windows = self.home / 'prefix/drive_c/windows'
         for path in (self.state, self.home, self.request, self.windows / 'system32', self.windows / 'syswow64'):
             path.mkdir(parents=True, mode=0o700)
@@ -71,8 +77,7 @@ class ProtonRuntime(unittest.TestCase):
 
     def assert_rejected(self):
         with self.assertRaises((ValueError, OSError)):
-            self.prepare(self.state, self.request, self.home, {'nativeSyscalls': True},
-                         self.variables, self.file_bindings)
+            self.prepare(self.state, self.request, self.home, PROGRAM, self.variables, self.file_bindings)
         self.assert_unselected()
 
     def assert_snapshot(self, request):
@@ -92,7 +97,7 @@ class ProtonRuntime(unittest.TestCase):
             shutil.rmtree(self.session_request)
         with patch.dict(os.environ, PROTON_EAC_RUNTIME=str(self.package), WINEDLLPATH=str(self.home),
                         FEXDARWIN_FILE_BIND=f'/home/user/foreign.dll={self.package}/foreign.dll'):
-            (command, env), = self.launch(nativeSyscalls=native)
+            (command, env), = self.launch(nativeSyscalls=native, programLaunch=True)
         return command, env
 
     def assert_launch(self, expected, *, native=True):
@@ -120,11 +125,35 @@ class ProtonRuntime(unittest.TestCase):
         (self.package / 'v2/lib32/easyanticheat_x86.so').unlink()
         for build in (BUILD, b'wrong'):
             self.marker.write_bytes(build)
-            for options in ({}, {'nativeSyscalls': False}, {'nativeSyscalls': 1}, {'nativeSyscalls': 'true'}):
+            for options in ({}, {'nativeSyscalls': True}, {'programLaunch': True},
+                            *(dict(PROGRAM, nativeSyscalls=value) for value in (False, 1, 'true')),
+                            *(dict(PROGRAM, programLaunch=value) for value in (False, 1, 'true'))):
                 with self.subTest(build=build, options=options):
                     self.prepare(self.state, self.request, self.home, options, self.variables, self.file_bindings)
                     self.assert_unselected()
                     self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_non_program_launch_ignores_a_broken_selection(self):
+        self.marker.write_bytes(b'bad')
+        (command, env), = self.launch(nativeSyscalls=True, programLaunch=False)
+        self.assertNotIn('FEXDARWIN_FILE_BIND', env)
+        guest = [command[i + 1] for i, arg in enumerate(command) if arg == '--env']
+        self.assertFalse(any(v.partition('=')[0] in GUEST for v in guest))
+        self.assertFalse((self.session_request / 'proton-eac').exists())
+
+    def test_same_uuid_move_uses_only_the_local_anchor(self):
+        local_home = self.home.rename(self.anchor / 'home')
+        local_request = self.anchor / 'request-local'
+        local_request.mkdir()
+        self.prepare(self.anchor, local_request, local_home, PROGRAM, self.variables, self.file_bindings)
+        self.assert_snapshot(local_request)
+        local_home.rename(self.home)
+        self.assert_launch(GUEST)
+        self.assertFalse((self.state / self.marker.name).exists())
+        self.assertFalse((self.state / self.package.name).exists())
+        self.marker.rename(self.state / self.marker.name)
+        self.package.rename(self.state / self.package.name)
+        self.assert_launch({})
 
     def test_missing_marker_ignores_even_a_redirected_package(self):
         self.marker.unlink()
@@ -148,14 +177,14 @@ class ProtonRuntime(unittest.TestCase):
                 self.marker.chmod(mode)
                 self.assert_rejected()
 
-    def test_marker_must_belong_to_the_current_user(self):
-        # Simulate a foreign owner only for the marker, without requiring chown privileges.
-        marker = self.marker.stat()
+    def assert_owner_checked(self, entry):
+        # Simulate a foreign owner without requiring chown privileges.
+        original = entry.stat()
         real_stat = os.stat
 
         def foreign_owner(path, **kwargs):
             info = real_stat(path, **kwargs)
-            if not os.path.samestat(info, marker):
+            if not os.path.samestat(info, original):
                 return info
             fields = list(info)
             fields[stat.ST_UID] += 1
@@ -164,10 +193,22 @@ class ProtonRuntime(unittest.TestCase):
         with patch.object(os, 'stat', foreign_owner), patch.object(os, 'fstat', foreign_owner):
             self.assert_rejected()
 
+    def test_marker_must_belong_to_the_current_user(self):
+        self.assert_owner_checked(self.marker)
+
+    def test_every_source_directory_must_be_private_and_owned(self):
+        for path in (self.package, self.package / 'v2', self.package / 'v2/lib32', self.package / 'v2/lib64'):
+            with self.subTest(directory=path):
+                self.assert_owner_checked(path)
+                for mode in (0o750, 0o702, 0o720):
+                    path.chmod(mode)
+                    self.assert_rejected()
+                path.chmod(0o700)
+
     def test_marker_aliases_are_not_silent_opt_outs(self):
         self.marker.unlink()
         for name in ('Proton-EAC.Enabled', 'proton-eac.enabled. '):
-            alias = self.state / name
+            alias = self.anchor / name
             alias.write_bytes(BUILD)
             with self.subTest(alias=name):
                 self.assert_rejected()
@@ -191,12 +232,13 @@ class ProtonRuntime(unittest.TestCase):
         (self.home / self.marker.name).write_bytes(BUILD)
         self.assert_launch(GUEST)
         other = self.root / 'other-state'
+        self.anchor.with_name(other.name).mkdir(mode=0o700)
         request, home = other / 'request-test', other / 'home'
         request.mkdir(parents=True, mode=0o700)
         shutil.copytree(self.home, home)
         variables = BASE.copy()
         file_bindings = {}
-        self.prepare(other, request, home, {'nativeSyscalls': True}, variables, file_bindings)
+        self.prepare(other, request, home, PROGRAM, variables, file_bindings)
         self.assertEqual(file_bindings, {})
         self.assertEqual(variables, BASE)
         self.assertEqual(list(request.iterdir()), [])
@@ -253,8 +295,7 @@ class ProtonRuntime(unittest.TestCase):
     def test_cold_selection_creates_only_safe_mount_parents_in_home(self):
         prefix = self.home / 'prefix'
         shutil.rmtree(prefix)
-        self.assertIsNone(self.prepare(self.state, self.request, self.home, {'nativeSyscalls': True},
-                                       self.variables, self.file_bindings))
+        self.prepare(self.state, self.request, self.home, PROGRAM, self.variables, self.file_bindings)
         self.assertEqual(self.variables, {**BASE, **GUEST})
         self.assertEqual(self.file_bindings, dll_bindings(self.request))
         self.assert_snapshot(self.request)
