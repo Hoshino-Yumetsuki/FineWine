@@ -16,16 +16,28 @@
 
 #define CHECK(hr, what) do { if (FAILED(hr)) { printf("d3d12-clear: %s failed 0x%08lx\n", what, (unsigned long)(hr)); return 1; } } while (0)
 
-static int wait_for_gpu(ID3D12Device *device, ID3D12CommandQueue *queue)
+static HRESULT wait_for_gpu(ID3D12Device *device, ID3D12CommandQueue *queue)
 {
-    ID3D12Fence *fence = NULL;
-    HANDLE event = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (FAILED(ID3D12Device_CreateFence(device, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence))) return 0;
-    ID3D12CommandQueue_Signal(queue, fence, 1);
-    ID3D12Fence_SetEventOnCompletion(fence, 1, event);
-    DWORD w = WaitForSingleObject(event, 20000);
-    ID3D12Fence_Release(fence); CloseHandle(event);
-    return w == WAIT_OBJECT_0;
+    ID3D12Fence *fence;
+    HANDLE event;
+    HRESULT hr = ID3D12Device_CreateFence(device, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void **)&fence);
+    if (FAILED(hr)) return hr;
+    if (!(event = CreateEventW(NULL, FALSE, FALSE, NULL)))
+        hr = HRESULT_FROM_WIN32(GetLastError());
+    else
+    {
+        hr = ID3D12CommandQueue_Signal(queue, fence, 1);
+        if (SUCCEEDED(hr)) hr = ID3D12Fence_SetEventOnCompletion(fence, 1, event);
+        if (SUCCEEDED(hr))
+        {
+            DWORD wait = WaitForSingleObject(event, 20000);
+            if (wait == WAIT_FAILED) hr = HRESULT_FROM_WIN32(GetLastError());
+            else if (wait == WAIT_TIMEOUT) hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
+        CloseHandle(event);
+    }
+    ID3D12Fence_Release(fence);
+    return hr;
 }
 
 /* Clears the current back buffer of a swap chain on the GPU, the way a game renders a frame:
@@ -52,7 +64,7 @@ static HRESULT clear_back_buffer(ID3D12Device *device, ID3D12CommandQueue *queue
     {
         ID3D12CommandList *lists[1] = { (ID3D12CommandList *)list };
         ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
-        if (!wait_for_gpu(device, queue)) hr = E_FAIL;
+        hr = wait_for_gpu(device, queue);
     }
     ID3D12Resource_Release(buffer);   /* a held back buffer would make ResizeBuffers fail */
     return hr;
@@ -140,7 +152,7 @@ int main(int argc, char **argv)
     hr = ID3D12GraphicsCommandList_Close(list); CHECK(hr, "Close");
     ID3D12CommandList *lists[1] = { (ID3D12CommandList *)list };
     ID3D12CommandQueue_ExecuteCommandLists(queue, 1, lists);
-    if (!wait_for_gpu(device, queue)) { printf("d3d12-clear: the GPU did not finish\n"); return 1; }
+    hr = wait_for_gpu(device, queue); CHECK(hr, "wait for readback");
 
     unsigned char *data = NULL; D3D12_RANGE range = { 0, (SIZE_T)total };
     hr = ID3D12Resource_Map(readback, 0, &range, (void **)&data); CHECK(hr, "Map");
@@ -239,7 +251,8 @@ int main(int argc, char **argv)
     printf("resize: 320x200, back buffer index 0, cleared and presented\n");
 
     int plain_frames = rate ? count_presents(sc3, NULL) : 0;
-    wait_for_gpu(device, queue);
+    if (plain_frames < 0) { printf("d3d12-clear: plain present rate measurement failed\n"); return 1; }
+    hr = wait_for_gpu(device, queue); CHECK(hr, "wait for plain swap chain");
     IDXGISwapChain3_Release(sc3); IDXGISwapChain1_Release(swapchain);
 
     /* a swap chain with a frame latency waitable object, on a window of its own */
@@ -291,9 +304,10 @@ int main(int argc, char **argv)
         /* the wait above took this frame's turn; hand it back by presenting once */
         hr = IDXGISwapChain3_Present(waitable, 1, 0); CHECK(hr, "Present (before rate)");
         int waitable_frames = count_presents(waitable, latency_handle);
+        if (waitable_frames < 0) { printf("d3d12-clear: waitable present rate measurement failed\n"); return 1; }
         printf("present rate: %d frames in 2 s plain, %d frames in 2 s with the waitable object\n", plain_frames, waitable_frames);
     }
-    wait_for_gpu(device, queue);
+    hr = wait_for_gpu(device, queue); CHECK(hr, "wait for waitable swap chain");
     CloseHandle(latency_handle);
     IDXGISwapChain3_Release(waitable); IDXGISwapChain1_Release(waitable1);
     printf("d3d12-clear: ok\n");
