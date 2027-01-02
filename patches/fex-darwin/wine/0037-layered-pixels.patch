@@ -1,0 +1,81 @@
+wineobelisk: convert eight layered pixels per shape byte
+
+Clamp premultiplied channels to their own alpha and apply the shape
+mask in groups of eight pixels. A zero mask byte clears the group
+without reading the source. Use fixed-size copies for unaligned rows
+and keep the scalar conversion at cropped edges.
+
+Test: tests/winemac/run-obelisk-damage.sh <prepared Wine source>
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -419,18 +419,57 @@
+                               const BYTE *mask, BOOL per_pixel )
+ {
++    typedef UINT32 pixels8 __attribute__((vector_size(32)));
++    typedef BYTE bytes32 __attribute__((vector_size(32)));
++    const pixels8 lanes = {0x80, 0x40, 0x20, 0x10, 8, 4, 2, 1};
+     UINT x;
+
+-    for (x = 0; x < width; x++)
++    for (x = 0; x < width;)
+     {
+-        UINT32 pixel = src[x];
+-        if (mask && !(mask[(x0 + x) / 8] & (0x80 >> ((x0 + x) & 7)))) pixel = 0;
+-        else if (!per_pixel) pixel |= 0xff000000;
+-        else
++        /* Handle a cropped first byte and any short tail without reading past the row. */
++        if (width - x < 8 || (mask && ((x0 + x) & 7)))
+         {
+-            UINT a = pixel >> 24;
+-            pixel = (a << 24) | (min( (pixel >> 16) & 255, a ) << 16) |
+-                    (min( (pixel >> 8) & 255, a ) << 8) | min( pixel & 255, a );
++            UINT32 pixel = src[x];
++            if (mask && !(mask[(x0 + x) / 8] & (0x80 >> ((x0 + x) & 7)))) pixel = 0;
++            else if (!per_pixel) pixel |= 0xff000000;
++            else
++            {
++                UINT a = pixel >> 24;
++                pixel = (a << 24) | (min( (pixel >> 16) & 255, a ) << 16) |
++                        (min( (pixel >> 8) & 255, a ) << 8) | min( pixel & 255, a );
++            }
++            dst[x++] = pixel;
++            continue;
+         }
+-        dst[x] = pixel;
++
++        /* One mask byte covers eight consecutive pixels, MSB first. */
++        for (; width - x >= 8; x += 8)
++        {
++            UINT bits = mask ? mask[(x0 + x) / 8] : 0xff;
++            pixels8 pixels;
++
++            if (!bits)
++            {
++                memset( dst + x, 0, sizeof(pixels) );
++                continue;
++            }
++            /* The DIB and destination need not be vector-aligned. */
++            memcpy( &pixels, src + x, sizeof(pixels) );
++            if (per_pixel)
++            {
++                /* Clamp all four bytes to alpha, including alpha itself. */
++                pixels8 a = pixels & 0xff000000;
++                bytes32 color = (bytes32)pixels, alpha, less;
++
++                a |= a >> 8;
++                a |= a >> 16;
++                alpha = (bytes32)a;
++                less = (bytes32)(color < alpha);
++                pixels = (pixels8)((color & less) | (alpha & ~less));
++            }
++            else pixels |= 0xff000000;
++
++            if (bits != 0xff) pixels &= (pixels8)((lanes & bits) == lanes);
++            memcpy( dst + x, &pixels, sizeof(pixels) );
++        }
+     }
+ }

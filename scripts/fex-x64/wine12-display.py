@@ -38,7 +38,8 @@ PATCHES = ('wine/0001-child-surfaces.patch', 'wine/0002-work-area.patch',
            'wine/0028-native-controls.patch', 'wine/0029-frame-units.patch',
            'wine/0030-native-font-picker.patch', 'wine/0032-minimized-hide.patch',
            'wine/0033-native-shell.patch', 'wine/0034-display-gamma.patch',
-           'wine/0035-fullscreen-exit-frame.patch', 'wine/0036-fullscreen-present.patch')
+           'wine/0035-fullscreen-exit-frame.patch', 'wine/0036-fullscreen-present.patch',
+           'wine/0037-layered-pixels.patch')
 DRIVER_HEADERS = ('finewine-surface.h', 'finewine-menu.h', 'obelisk-menu.h', 'finewine-progress.h', 'finewine-alert.h',
                   'finewine-file.h', 'obelisk-file.h', 'finewine-picker.h', 'obelisk-picker.h',
                   'finewine-dock.h', 'obelisk-dock.h', 'finewine-tray.h', 'obelisk-tray.h',
