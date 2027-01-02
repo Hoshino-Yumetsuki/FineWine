@@ -6,7 +6,9 @@
  * whether MetalFX upscales it. The picture is four coloured quarters, so a screenshot shows
  * whether it reached the window whole.
  *
- * Usage: vulkan-upscale [seconds, default 4] [full]   ("full": a window the size of the screen)
+ * Usage: vulkan-upscale [seconds, default 4] [full|alias]
+ * "full": a window the size of the screen. "alias": draw through images bound
+ * to the swap chain by index, not through the handles returned by the driver.
  * Prints "vulkan-upscale: ready <width>x<height> pid <unix pid is not known here>" once the
  * first frame is presented and "vulkan-upscale: ok frames <n> extent <w>x<h> screen <w>x<h>"
  * at the end.
@@ -21,9 +23,43 @@
 typedef struct { VkStructureType sType; const void *pNext; VkFlags flags; HINSTANCE hinstance; HWND hwnd; } Win32SurfaceInfo;
 #define FAIL(what) do { printf("vulkan-upscale: %s failed\n", what); return 1; } while (0)
 
+static int bind_aliases(VkDevice dev, const VkSwapchainCreateInfoKHR *sci, VkSwapchainKHR chain,
+                        VkImage *images, uint32_t count, PFN_vkGetDeviceProcAddr get_proc)
+{
+    PFN_vkCreateImage create = (PFN_vkCreateImage)get_proc(dev, "vkCreateImage");
+    PFN_vkBindImageMemory2 bind = (PFN_vkBindImageMemory2)get_proc(dev, "vkBindImageMemory2");
+    VkImageSwapchainCreateInfoKHR source = {VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR};
+    VkImageCreateInfo image = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    VkBindImageMemorySwapchainInfoKHR slot = {VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR};
+    VkBindImageMemoryInfo info = {VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO};
+
+    if (!create || !bind) FAIL("Vulkan 1.1 image functions");
+    source.swapchain = slot.swapchain = chain;
+    image.pNext = &source;
+    image.imageType = VK_IMAGE_TYPE_2D;
+    image.format = sci->imageFormat;
+    image.extent = (VkExtent3D){sci->imageExtent.width, sci->imageExtent.height, 1};
+    image.mipLevels = image.arrayLayers = 1;
+    image.samples = VK_SAMPLE_COUNT_1_BIT;
+    image.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image.usage = sci->imageUsage;
+    info.pNext = &slot; /* The swapchain supplies the memory. info.memory must stay null. */
+    for (uint32_t i = 0; i < count; i++)
+    {
+        if (create(dev, &image, NULL, &images[i])) FAIL("vkCreateImage (swapchain)");
+        slot.imageIndex = i;
+        info.image = images[i];
+        if (bind(dev, 1, &info)) FAIL("vkBindImageMemory2 (swapchain)");
+    }
+    printf("vulkan-upscale: bound %u swapchain aliases\n", count);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int seconds = argc > 1 ? atoi(argv[1]) : 4;
+    int alias = argc > 2 && !strcmp(argv[2], "alias");
+    PFN_vkDestroyImage destroy_image = NULL;
     HMODULE vk = LoadLibraryA("vulkan-1.dll");
     WNDCLASSA wc = {0};
     HWND hwnd;
@@ -73,7 +109,15 @@ int main(int argc, char **argv)
     sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT; sci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR; sci.presentMode = VK_PRESENT_MODE_FIFO_KHR; sci.clipped = VK_TRUE;
     VkSwapchainKHR chain; if (vkCreateSwapchainKHR(dev, &sci, NULL, &chain)) FAIL("vkCreateSwapchainKHR");
-    VkImage images[8]; n = 8; vkGetSwapchainImagesKHR(dev, chain, &n, images);
+    VkImage images[8]; n = ARRAYSIZE(images);
+    if (vkGetSwapchainImagesKHR(dev, chain, &n, images) != VK_SUCCESS || !n) FAIL("vkGetSwapchainImagesKHR");
+    if (alias)
+    {
+        FN(vkGetDeviceProcAddr);
+        destroy_image = (PFN_vkDestroyImage)vkGetDeviceProcAddr(dev, "vkDestroyImage");
+        if (!destroy_image) FAIL("vkDestroyImage");
+        if (bind_aliases(dev, &sci, chain, images, n, vkGetDeviceProcAddr)) return 1;
+    }
 
     VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}; pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     VkCommandPool pool; vkCreateCommandPool(dev, &pi, NULL, &pool);
@@ -115,7 +159,9 @@ int main(int argc, char **argv)
           if (now - second_start >= 1000) { printf("vulkan-upscale: %.1f frames a second\n", in_second * 1000.0 / (now - second_start)); second_start = now; in_second = 0; } }
         while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageA(&msg);
     }
-    vkDeviceWaitIdle(dev);
+    if (vkDeviceWaitIdle(dev)) FAIL("vkDeviceWaitIdle");
+    if (alias)
+        for (uint32_t i = 0; i < n; i++) destroy_image(dev, images[i], NULL);
     printf("vulkan-upscale: ok frames %u extent %ux%u screen %dx%d\n", frames, sci.imageExtent.width, sci.imageExtent.height,
            GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     return 0;

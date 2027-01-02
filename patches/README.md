@@ -640,6 +640,7 @@ Doc numbers below refer to [`docs/project-information/`](../docs/project-informa
 | [`0282`](runtime/0282-winemac-share-screen-geometry.patch) | winemac and the native FEX presenter: use the same camera inset and full-screen frame | FineWine |
 | [`0283`](runtime/0283-ntoskrnl-process-open-system-threads.patch) | ntoskrnl: kernel process opens use Ob callbacks; system threads use System PID 4; AMD64 `PsGetContextThread` thunk (FEX x64) | FineWine, dw-proton `dac7007ad0ab` |
 | [`0294`](runtime/0294-ntdll-wow64-fixed-section-address.patch) | ntdll: let 32-bit programs map a file at a chosen address while enforcing guest address limits | FineWine |
+| [`0298`](runtime/0298-winevulkan-bind-swapchain-images.patch) | winevulkan: bind images to swapchain slots without dereferencing a null memory handle | FineWine |
 
 Not in the folder: `0089` (never used), `0104` and `0125` (upstream in Wine 12), `0105` (folded into `0015`).
 
@@ -1715,6 +1716,11 @@ input-method ones:
   shortcut. Regenerate protocol 1012 and rebuild wineserver and Unix ntdll
   together. `tests/runtime/file-read-completion.c` checks late binding,
   handle reuse and delivery with and without a completion port.
+- `0298-winevulkan-bind-swapchain-images.patch`: when a Vulkan program binds an
+  image to a swapchain slot, the driver gets the memory from the slot. Wine
+  now passes the required null memory handle through in both 32-bit and
+  64-bit calls. Run `vulkan-upscale.exe 1 alias` from `tests/runtime/vulkan-upscale.c`
+  to draw through the bound images and present the original swapchain.
 - `0283-ntoskrnl-process-open-system-threads.patch`: the FEX x64 shared Wine
   queue implements kernel `ZwOpenProcess` through `ObOpenObjectByPointer`, so
   process handle-create callbacks run on the requesting thread. System threads
