@@ -157,6 +157,27 @@ static void reveal(WsdWindow *w, Display *d)
     [w tick:nil];
 }
 
+/* After the ordinary retries, even a failed acquisition spends the reveal.
+ * Exercise both orders of the last presentation callback and the notification. */
+static void miss_reveal(WsdWindow *w, Display *d, BOOL late, id<MTLTexture> unavailable)
+{
+    if (late) reveal(w, d);
+    CHECK(!!d.report == late);
+    unsigned attempts = d.attempts, commits = d.commits;
+    id<MTLTexture> saved = d.texture;
+    d.texture = unavailable;
+    reveal(w, d);
+    if (late) {
+        CHECK(d.attempts == attempts);
+        [d finish:0];
+    }
+    for (int i = 0; i < 512; ++i) [w tick:nil];
+    d.texture = saved;
+    occlusion(w, NSWindowOcclusionStateVisible); /* duplicate, not another reveal */
+    [w tick:nil];
+    CHECK(d.attempts == attempts + 1 && d.commits == commits && !d.report);
+}
+
 static void check_reveal(uint32_t type)
 {
     Display *d = [Display new];
@@ -213,26 +234,32 @@ static void check_reveal(uint32_t type)
     [d finish:0]; /* A failed reveal must not restart the retry loop. */
     [w tick:nil];
     CHECK(d.attempts == failures + 1);
+    id<MTLTexture> small = image(32, MTLTextureUsageRenderTarget);
+    miss_reveal(w, d, NO, nil);
+    miss_reveal(w, d, NO, small);
+    miss_reveal(w, d, YES, nil);
+    miss_reveal(w, d, YES, small);
+    unsigned attempts = d.attempts, commits = d.commits;
     if (type == WSD_PRESENT_REGION) {
         REQUEST(c, WSD_BUFFER_DETACH, detach);
         reveal(w, d);
-        CHECK(d.attempts == failures + 1);
+        CHECK(d.attempts == attempts);
     } else {
         if (type == FW_WSD_CHILD) {
             child.op = FW_CHILD_LAYOUT; child.visible = 0;
             REQUEST(c, FW_WSD_CHILD, child); [w tick:nil];
-            CHECK(d.attempts == failures + 1);
+            CHECK(d.attempts == attempts);
             child.visible = 1;
             REQUEST(c, FW_WSD_CHILD, child); [w tick:nil];
         } else reveal(w, d);
-        CHECK(d.report && d.commits == failures + 2);
+        CHECK(d.report && d.commits == commits + 1);
         reveal(w, d); /* This attempt's zero result arrives after a second reveal. */
-        CHECK(d.commits == failures + 2);
+        CHECK(d.commits == commits + 1);
         [d finish:0]; [w tick:nil];
         CHECK(d.report && d.pixel == pixel);
         [d finish:1];
         reveal(w, d);
-        CHECK(w.shownNs && plane.nPresented == 1 && d.attempts == failures + 3);
+        CHECK(w.shownNs && plane.nPresented == 1 && d.attempts == attempts + 2);
 
         /* The second gamma refresh succeeds before the first reports a zero. */
         fw_refresh_gamma(c); [w tick:nil];
@@ -241,7 +268,7 @@ static void check_reveal(uint32_t type)
         fw_refresh_gamma(c); [w tick:nil]; [d finish:2];
         d.presentedTime = 0; stale((id)d); callbacks();
         reveal(w, d);
-        CHECK(d.attempts == failures + 5);
+        CHECK(d.attempts == attempts + 4);
     }
     CHECK(!d.report && !plane.pendingCommands && !plane.pendingDrawables);
     CHECK(c.releases == 1 && c.reports == 1 && !c.shown);
