@@ -50,12 +50,14 @@ def capture(smoke, fixture):
                 line, pending = pending.rstrip(b'\r\n'), b''
                 if line.startswith(b'ready '):
                     smoke.require('clock', start is None and line == b'ready ' + key, 'unexpected ready line')
-                    start = time.monotonic_ns(), time.time_ns()
+                    start = time.monotonic_ns(), time.time_ns(), time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
                     (fixture / f'{role}-{i}').touch(exist_ok=False)
                 elif line.startswith(b'sample '):
+                    boot = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
                     wall, mono = time.time_ns(), time.monotonic_ns()
                     smoke.require('clock', start and line.startswith(b'sample ' + key + b' '), 'unexpected sample')
-                    spans.append(dict(mono_lo=start[0], wall_lo=start[1], wall_hi=wall, mono_hi=mono))
+                    spans.append(dict(mono_lo=start[0], wall_lo=start[1], wall_hi=wall, mono_hi=mono,
+                                      boot_lo=start[2], boot_hi=boot))
                     break
     smoke.log('clock', 'host.json').write_text(json.dumps(spans, indent=2) + '\n')
     return spans
@@ -104,6 +106,10 @@ def verify(output, spans, zone):
 
     for (role, index), s, h in zip(KEYS, readings, spans):
         tag = f'{role} {index}'
+        # Linux CLOCK_BOOTTIME is Darwin CLOCK_MONOTONIC_RAW, including system sleep.
+        # Bound the absolute QPC read by the ready/file/sample handshake, in 100 ns ticks.
+        if not h['boot_lo'] // 100 <= s.qpc <= h['boot_hi'] // 100:
+            issues.append(f'{tag}: QPC outside host continuous clock window')
         lo, hi = h['wall_lo'], h['wall_hi']
         if not (0 <= hi - lo <= 50_000_000 and 0 < h['mono_hi'] - h['mono_lo'] <= 50_000_000):
             issues.append(f'{tag}: inconclusive host sample window')
@@ -121,9 +127,9 @@ def verify(output, spans, zone):
                 issues.append(f'{tag}: {api} outside host window')
 
     hz = readings[0].hz
-    if hz <= 0 or any(s.hz != hz for s in readings):
-        raise ValueError('invalid or changing QueryPerformanceFrequency')
-    # Compare deltas, never origins. Include the parent -> child handoff.
+    if hz != 10_000_000 or any(s.hz != hz for s in readings):
+        raise ValueError('expected constant 10 MHz QueryPerformanceFrequency')
+    # Also compare elapsed intervals, including the parent -> child handoff.
     for i, (a, b) in enumerate(zip(readings, readings[1:])):
         left, right = spans[i:i + 2]
         lo = (right['mono_lo'] - left['mono_hi']) / 1e6

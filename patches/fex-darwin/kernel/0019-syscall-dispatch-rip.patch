@@ -1,0 +1,111 @@
+core: read only the post-syscall RIP for syscall user dispatch
+
+A checked AMD64 Wine QPC loop crosses the Linux ABI for each BOOTTIME
+read. A zero-time event poll uses an ioctl instead, but both pay for
+get_regs (including reconstruction of guest EFLAGS) just to compare RIP
+against the syscall user dispatch interval. The same cost is visible in
+a small x86-64 ELF with dispatch enabled versus disabled.
+
+Append an optional engine callback for the single field, using exactly
+the access check and current frame of get_regs. Retain the full-register
+fallback for old engines and failed reads. Keep the selector, SIGSYS,
+ptrace, guest copy and pending-signal paths intact. No clock substitution,
+new switch, Wine change or dependency on a particular syscall number.
+
+Tests: tests/runtime/fex-x64-{cost.c,clock.py,ntsync-poll.c,sync.py},
+fex-x64-sud.c (AMD64 Linux boundary and SIGSYS checks).
+
+Generated-by: LLM
+
+diff --git a/fexdarwin/src/LkdGlue.cpp b/fexdarwin/src/LkdGlue.cpp
+--- a/fexdarwin/src/LkdGlue.cpp
++++ b/fexdarwin/src/LkdGlue.cpp
+@@ -57,10 +57,22 @@
+ }
+
+ // ---- registers ----
++GuestThread* ThreadForRegisterRead(lkd_task* t) {
++  auto* T = GT(t);
++  // A running task's registers are not in memory unless it is the caller.
++  return T && (T == CurrentGuestThread || T->Stopped.load()) ? T : nullptr;
++}
++
++int GetRip(lkd_task* t, uint64_t* Rip) {
++  auto* T = ThreadForRegisterRead(t);
++  if (!T) return -LX_ESRCH;
++  *Rip = T->State->CurrentFrame->State.rip;
++  return 0;
++}
++
+ int GetRegs(lkd_task* t, lkd_regs* R) {
+-  auto* T = GT(t);
++  auto* T = ThreadForRegisterRead(t);
+   if (!T) return -LX_ESRCH;
+-  if (T != CurrentGuestThread && !T->Stopped.load()) return -LX_ESRCH; // a running task's registers are not in memory
+   auto* Th = T->State;
+   const auto& St = Th->CurrentFrame->State;
+   R->r15 = St.gregs[X::REG_R15]; R->r14 = St.gregs[X::REG_R14]; R->r13 = St.gregs[X::REG_R13]; R->r12 = St.gregs[X::REG_R12];
+@@ -710,6 +722,7 @@
+   .fork_child = ForkChild,
+   .set_single_step = nullptr,
+   .sud_shortcut = SudShortcut,
++  .get_rip = GetRip,
+ };
+ } // namespace
+
+diff --git a/lkd/src/core/dispatch.c b/lkd/src/core/dispatch.c
+--- a/lkd/src/core/dispatch.c
++++ b/lkd/src/core/dispatch.c
+@@ -107,9 +107,14 @@
+ static int user_dispatch(lkd_task *t, uint64_t nr)
+ {
+     const lkd_engine_ops *ops = lkd_engine();
+-    lkd_regs r;
+-    if (!ops || !ops->get_regs || ops->get_regs(t, &r) < 0) return 0;
+-    if (r.rip - t->sud_offset < t->sud_len) return 0; /* the address after the syscall instruction */
++    uint64_t rip;
++    if (!ops || !ops->get_regs) return 0;
++    if (!ops->get_rip || ops->get_rip(t, &rip) < 0) {
++        lkd_regs r;
++        if (ops->get_regs(t, &r) < 0) return 0;
++        rip = r.rip;
++    }
++    if (rip - t->sud_offset < t->sud_len) return 0; /* the address after the syscall instruction */
+     if (t->sud_selector) {
+         uint8_t state;
+         if (lkd_user_read(t->sud_selector, &state, 1)) { lkd_sig_force_exit(t, LX_SIGSEGV); return 1; }
+@@ -117,7 +122,7 @@
+         if (state != 1) { lkd_sig_force_exit(t, LX_SIGSYS); return 1; }
+     }
+     if (ops->sud_shortcut && !(atomic_load(&t->ptrace.flags) & LKD_PT_TRACED) && ops->sud_shortcut(t, nr)) return 2;
+-    lkd_sig_user_dispatch(t, r.rip, (int)nr);
++    lkd_sig_user_dispatch(t, rip, (int)nr);
+     return 1;
+ }
+
+diff --git a/lkd/src/core/api.c b/lkd/src/core/api.c
+--- a/lkd/src/core/api.c
++++ b/lkd/src/core/api.c
+@@ -50,6 +50,8 @@
+     size_t n = ops->size < sizeof g_ops ? ops->size : sizeof g_ops;
+     memset(&g_ops, 0, sizeof g_ops);
+     memcpy(&g_ops, ops, n);
++    /* An older engine (or a partial trailing field) uses get_regs. */
++    if (n < offsetof(lkd_engine_ops, get_rip) + sizeof g_ops.get_rip) g_ops.get_rip = NULL;
+     g_ops.size = sizeof g_ops;
+     g_have_ops = 1;
+     if (g_inited) return 0; /* idempotent: ops replaced, modules stay initialized */
+diff --git a/lkd/include/lkd/lkd.h b/lkd/include/lkd/lkd.h
+--- a/lkd/include/lkd/lkd.h
++++ b/lkd/include/lkd/lkd.h
+@@ -169,6 +169,10 @@
+      * would (registers set, RIP left after the syscall instruction): no signal is sent and lkd_syscall
+      * returns LKD_CONTEXT_REPLACED. Return 0 to have SIGSYS sent. [owner] */
+     int (*sud_shortcut)(lkd_task *t, uint64_t nr);
++
++    /* Optional [owner]. Read the same post-syscall RIP as get_regs, with the
++     * same access rules. On failure (<0) user dispatch falls back to get_regs. */
++    int (*get_rip)(lkd_task *t, uint64_t *rip);
+ } lkd_engine_ops;
+
+ /* ---- 4. Setup --------------------------------------------------------------------------------- */

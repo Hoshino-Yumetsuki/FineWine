@@ -1931,6 +1931,18 @@ in both precision modes.
   addresses on faults. To measure the difference, compare the thread alert
   cases in `tests/runtime/bench.c sync-detail` with and without the pair.
 
+### Darwin x64 runner: Linux syscall dispatch
+
+[`fex-darwin/kernel/0019`](fex-darwin/kernel/0019-syscall-dispatch-rip.patch)
+lets LKD read just the post-syscall instruction pointer from the Darwin engine
+when checking the syscall user dispatch interval. Older engines still supply
+all registers. Neither Wine's clock source nor the wait operations change.
+Compare `tests/runtime/fex-x64-cost.c` on identical guest images; the headless
+`tests/runtime/fex-x64-clock.py` checks the shared 10 MHz time base against
+Darwin's continuous clock across threads and processes. The Linux guest test
+`tests/runtime/fex-x64-sud.c` covers range boundaries, selector faults and
+the blocked syscall's SIGSYS frame.
+
 ## `dxmt/` — Direct3D 10 and 11 on Metal
 
 Applied by `scripts/build-dxmt.sh` to DXMT at `DXMT_COMMIT` in `finewine-sources.lock`, in name

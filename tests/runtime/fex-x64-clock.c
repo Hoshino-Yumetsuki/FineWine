@@ -8,6 +8,7 @@
 #include <time.h>
 
 NTSYSAPI LONG NTAPI NtQuerySystemTime(LARGE_INTEGER *);
+NTSYSAPI LONG NTAPI NtQueryPerformanceCounter(LARGE_INTEGER *, LARGE_INTEGER *);
 #define CHECK(test) do { if (!(test)) { fprintf(stderr, "clock:%d: %s failed (error %lu)\n", \
                           __LINE__, #test, GetLastError()); exit(1); } } while (0)
 
@@ -82,6 +83,28 @@ static struct counters read_counters(void)
     return c;
 }
 
+static DWORD WINAPI thread_counter(void *arg)
+{
+    LARGE_INTEGER before, after, frequency, *value = arg;
+    CHECK(QueryPerformanceCounter(&before));
+    CHECK(!NtQueryPerformanceCounter(value, &frequency) && frequency.QuadPart == 10000000);
+    CHECK(QueryPerformanceCounter(&after));
+    CHECK(before.QuadPart <= value->QuadPart && value->QuadPart <= after.QuadPart);
+    return 0;
+}
+
+static void check_thread_counter(void)
+{
+    LARGE_INTEGER before, value, after;
+    DWORD code;
+    CHECK(QueryPerformanceCounter(&before));
+    HANDLE thread = CreateThread(NULL, 0, thread_counter, &value, 0, NULL);
+    CHECK(thread && WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+    CHECK(QueryPerformanceCounter(&after));
+    CHECK(GetExitCodeThread(thread, &code) && !code && CloseHandle(thread));
+    CHECK(before.QuadPart <= value.QuadPart && value.QuadPart <= after.QuadPart);
+}
+
 static __time64_t sample(const char *role, int index)
 {
     char path[80];
@@ -135,6 +158,7 @@ int main(int argc, char **argv)
     CHECK(argc == 1 || worker);
     CHECK(!inspect(worker ? L"child" : L"parent", GetCurrentProcess(), 0, NULL));
     environment(role);
+    check_thread_counter();
     __time64_t now = sample(role, 0);
     struct counters prev = read_counters();
     for (int i = 0; i < 100000; ++i)
