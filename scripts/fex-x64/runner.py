@@ -636,6 +636,7 @@ def options(command, args, settings, *, context=None, previous=None, existing=Fa
         raise Failure('runner', 'cannot prepare FineWineCore launch plan')
     result = json.loads(plan.stdout)
     key = args.app_key if command == 'launch' else None
+    result['programLaunch'] = context is not None
     result['probe'] = key in PROGRAMS
     result['graphics'] = command != 'prepare' and key not in ('architecture', 'driver') and not (
         command == 'launch' and args.path and args.path.casefold() in ((SYSTEM + 'cmd.exe').casefold(), (SYSTEM + 'reg.exe').casefold()))

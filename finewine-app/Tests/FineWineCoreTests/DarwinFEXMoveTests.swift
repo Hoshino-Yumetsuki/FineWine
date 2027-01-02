@@ -100,6 +100,32 @@ final class DarwinFEXMoveTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: returned.directory.appendingPathComponent("runner-icons/demo.png")), Data("icon".utf8))
     }
 
+    func testHostSelectionStaysAtOriginalAnchor() throws {
+        let prefix = try source()
+        let local = anchor(prefix)
+        let marker = "proton-eac.enabled", package = "proton-eac"
+        let content = package + "/v2/lib64/fixture"
+        box.write("selected", to: local.appendingPathComponent(marker))
+        box.write("private", to: local.appendingPathComponent(content))
+
+        func assertExcluded(_ directory: URL) throws {
+            XCTAssertFalse(fm.fileExists(atPath: directory.appendingPathComponent(marker).path))
+            XCTAssertFalse(fm.fileExists(atPath: directory.appendingPathComponent(package).path))
+            XCTAssertEqual(try Data(contentsOf: local.appendingPathComponent(marker)), Data("selected".utf8))
+            XCTAssertEqual(try Data(contentsOf: local.appendingPathComponent(content)), Data("private".utf8))
+        }
+
+        let snapshot = try store.takeSnapshot(of: prefix, on: .thisMac)
+        try assertExcluded(snapshot.directory.appendingPathComponent("FEX"))
+        let copy = try store.duplicateFEX(prefix, as: "Copy", using: DarwinFEXDuplicate(states: states))
+        try assertExcluded(anchor(copy))
+        let moved = try store.move(prefix, to: target)
+        try assertExcluded(Placement.resolve(id: moved.id, entry: moved.directory, root: states.root).url)
+        _ = try store.restore(snapshot, over: moved)
+        let returned = try store.move(moved, to: .thisMac)
+        try assertExcluded(Placement.resolve(id: returned.id, entry: returned.directory, root: states.root).url)
+    }
+
     func testReturnAcceptsOnlyPrivateEmptyRenderMarkersAtTheGuestRoot() throws {
         let moved = try store.move(source(), to: target)
         let guest = try Placement.resolve(id: moved.id, entry: moved.directory, root: states.root).url

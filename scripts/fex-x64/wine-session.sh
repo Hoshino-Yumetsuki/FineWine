@@ -55,22 +55,75 @@ bootstrap() {
     fi
     test -s "$WINEPREFIX/system.reg"
     test -f "$WINEPREFIX/drive_c/windows/system32/kernel32.dll"
-    touch "$ready"
 }
 
+import_registry() {
+    wine regedit.exe /S 'Z:\request\fonts.reg' >&2
+    wineserver -w
+}
+
+# The optional runtime belongs to the launch only. Keep it out of both
+# prefix setup families through their server waits.
+run_prefix_setup() {
+    if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then
+        (unset WINEDLLPATH PROTON_EAC_RUNTIME; "$@")
+    else
+        "$@"
+    fi
+}
+
+invalid_proton_path() {
+    echo "Missing or unsafe Proton runtime path: $1" >&2
+    exit 4
+}
+
+# A read-only leaf bind must expose the request file itself, not a copy
+# (even one with identical bytes) or a hard link in the writable prefix.
+proton_file_id() {
+    [ ! -L "$1" ] && [ -f "$1" ] && [ -s "$1" ] && stat -c '%h:%d:%i' "$1"
+}
+
+check_proton_dll() {
+    source_id=$(proton_file_id "$1") || invalid_proton_path "$1"
+    case $source_id in 1:*:*) ;; *) invalid_proton_path "$1";; esac
+    mounted_id=$(proton_file_id "$2") || invalid_proton_path "$2"
+    [ "$mounted_id" = "$source_id" ] || invalid_proton_path "$2"
+}
+
+check_proton_mounts() {
+    runtime=/request/proton-eac
+    [ "$PROTON_EAC_RUNTIME" = "$runtime" ] &&
+        [ "${WINEDLLPATH:-}" = "$runtime/v2/lib32:$runtime/v2/lib64" ] ||
+        invalid_proton_path "$runtime"
+    windows=$WINEPREFIX/drive_c/windows
+    for dir in /request "$runtime" "$runtime/v2" "$runtime/v2/lib32" "$runtime/v2/lib64" \
+               "$HOME" "$WINEPREFIX" "$WINEPREFIX/drive_c" "$windows" "$windows/system32" "$windows/syswow64"; do
+        [ ! -L "$dir" ] && [ -d "$dir" ] || invalid_proton_path "$dir"
+    done
+    check_proton_dll "$runtime/v2/lib64/easyanticheat.dll" "$windows/system32/easyanticheat.dll"
+    check_proton_dll "$runtime/v2/lib64/easyanticheat_x64.dll" "$windows/system32/easyanticheat_x64.dll"
+    check_proton_dll "$runtime/v2/lib32/easyanticheat_x86.dll" "$windows/syswow64/easyanticheat_x86.dll"
+}
+
+if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then check_proton_mounts; fi
 read_stamp
 if [ ! -f "$ready" ] || needs_update; then
     # wineboot writes the timestamp *before* installing. Invalidate the old
     # marker first so a failed upgrade is retried even if the stamp advanced.
     rm -f "$ready"
     if [ -f /request/prepare ] || [ "$recorded" = "$inf_time" ]; then
-        # Interrupted bootstrap: --update forces the skipped INF pass, and
-        # --restart avoids starting the user's startup programs under overrides.
-        bootstrap wineboot.exe --update --restart
+        # Explicit preparation and an interrupted bootstrap both need the INF
+        # pass. --restart avoids running startup programs under overrides.
+        set -- wineboot.exe --update --restart
     else
-        bootstrap cmd.exe /d /c exit 0
+        set -- cmd.exe /d /c exit 0
     fi
+    run_prefix_setup bootstrap "$@"
+    # Readiness records Wine's successful update, independent of the mounts.
+    touch "$ready"
+    if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then check_proton_mounts; fi
 fi
+
 cd "$WINEPREFIX/drive_c"
 [ "$(readlink ../dosdevices/c:)" = '../drive_c' ] && [ "$(readlink ../dosdevices/z:)" = / ] || exit 4
 # Make the same fonts available to file-based programs, GDI and DirectWrite.
@@ -85,8 +138,8 @@ if [ -f /request/fonts.list ]; then
             ln -s -- "$font" "$entry"
         fi
     done </request/fonts.list
-    wine regedit.exe /S 'Z:\request\fonts.reg' >&2
-    wineserver -w
+    run_prefix_setup import_registry
+    if [ -n "${PROTON_EAC_RUNTIME:-}" ]; then check_proton_mounts; fi
     if [ -f /request/registry-owner ]; then
         # Publish the managed names only AFTER the guest accepted the edits.
         # The stamp comes last; an interrupted import must be retried.
