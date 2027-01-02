@@ -49,6 +49,9 @@ static NTSTATUS prepare(void *args)
     unsigned int cpu = UINT_MAX;
     struct rlimit limits;
 
+#ifdef CHECK_LOW_ELF
+    if (((uintptr_t)callback >> 32) != 0x7001) return STATUS_CONFLICTING_ADDRESSES;
+#endif
     /* The thread may migrate, so check each CPU index independently. */
     if (getcpu(&cpu, NULL) || cpu > INT_MAX || getrlimit(RLIMIT_NOFILE, &limits) ||
         limits.rlim_cur > limits.rlim_max || pipe2(call->pipefd, O_NONBLOCK | O_CLOEXEC))

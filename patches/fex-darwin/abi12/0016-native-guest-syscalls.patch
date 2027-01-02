@@ -5,24 +5,25 @@ selector active. Use the syscall user dispatch range for guest ELF code
 when WINE_HACK_NATIVE_SYSCALLS=1, as in Valve Wine. Keep the signal
 restorer in range or fall back to the libc-only interval.
 
-Fit the Windows limit to the FEX guest window and keep a guard above
-Wine's randomized 8 GiB EXE interval. Exclude the upper range from fixed
-views, reservations and queries too. Preserve WoW64's native limit and
-ordinary Windows dispatch.
+Use Valve Wine's x64 ELF lower bound so libraries at the start of its
+callback range still use the Linux ABI. Leave a full allocation unit
+between Windows views and ELF code. Start top-down reservations below
+the EXE and DLL pools once the image type is known. Leave WoW64 alone.
 
 Generated-by: LLM
 
 diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
 --- a/dlls/ntdll/unix/unix_private.h
 +++ b/dlls/ntdll/unix/unix_private.h
-@@ -58,6 +58,13 @@
+@@ -58,6 +58,14 @@
  static const ULONG_PTR limit_2g = (ULONG_PTR)1 << 31;
  static const ULONG_PTR limit_4g = (ULONG_PTR)((ULONGLONG)1 << 32);
  
 +#if defined(__linux__) && defined(__x86_64__)
-+/* Leave the server's full 8 GiB randomized EXE range and one guard unit to Wine. */
-+#define NATIVE_SYSCALL_START 0x700200010000UL
++/* Valve Wine's x64 native callback interval, above both PE image pools. */
++#define NATIVE_SYSCALL_START 0x700100000000UL
 +#define NATIVE_SYSCALL_END   0x7fffffff0000UL
++#define PE64_EXE_START       0x5ffe00000000UL  /* assign_exe_map_address in server/mapping.c */
 +extern BOOL native_syscalls_requested;  /* sampled once, before the first Windows mapping */
 +#endif
 +
@@ -225,17 +226,6 @@ diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
          dos_space_start = min( dos_space_start, addr );
          if (addr < low_64k)
          {
-@@ -3595,8 +3631,8 @@
-         if (!is_win64) reserve_area( high_range.start, high_range.end );
-     }
- 
--    if (high_range.start > host_addr_space_limit)
--        high_range.start = high_range.end = ROUND_ADDR( host_addr_space_limit, limit_4g - 1 );
-+    if (high_range.start > reservation_limit)
-+        high_range.start = high_range.end = ROUND_ADDR( reservation_limit, limit_4g - 1 );
- 
- #ifdef _WIN64
-     pages_vprot_size = ((size_t)host_addr_space_limit >> page_shift >> pages_vprot_shift) + 1;
 @@ -3963,6 +3999,17 @@
  
      if (is_win64)
@@ -275,7 +265,7 @@ diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
 +    if (native_syscalls_requested)
 +    {
 +        const ULONG_PTR low = 2 * limit_4g;
-+        ULONG_PTR high = min( (ULONG_PTR)user_space_limit, 0x700000000000UL );
++        ULONG_PTR high = min( (ULONG_PTR)user_space_limit, PE64_EXE_START );
 +        UINT offset = 0;
 +
 +        /* The main image isn't mapped yet. Randomize the top-down search
@@ -302,7 +292,16 @@ diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
      VIRTUAL_DEBUG_DUMP_VIEW( view );
  
      thread_data = init_thread_data( view->base );
-@@ -5620,6 +5691,13 @@
+@@ -4107,3 +4178,8 @@
+     set_large_address_space();
++#ifdef NATIVE_SYSCALL_START
++    /* WoW64 has opted out. Keep top-down reservations below both PE image pools. */
++    if (native_syscalls_requested && high_range.start > (void *)PE64_EXE_START)
++        high_range.start = high_range.end = (void *)PE64_EXE_START;
++#endif
+     set_data_execution_prevention();
+     randomize_address_space();
+@@ -5620,6 +5696,13 @@
  }
  
  
@@ -316,7 +315,7 @@ diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
  static struct file_view *get_memory_region_size( char *base, char **region_start, char **region_end,
                                                   BOOL *fake_reserved )
  {
-@@ -5636,7 +5714,7 @@
+@@ -5636,7 +5719,7 @@
          view = WINE_RB_ENTRY_VALUE( ptr, struct file_view, entry );
          if ((char *)view->base > base)
          {
@@ -325,7 +324,7 @@ diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
              ptr = ptr->left;
          }
          else if ((char *)view->base + view->size <= base)
-@@ -5647,7 +5725,7 @@
+@@ -5647,7 +5730,7 @@
          else
          {
              *region_start = view->base;
@@ -334,7 +333,7 @@ diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
              return view;
          }
      }
-@@ -5771,7 +5849,7 @@
+@@ -5771,7 +5854,7 @@
          BYTE vprot;
  
          info->AllocationBase = alloc_base;
@@ -343,7 +342,7 @@ diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
          info->State = (vprot & VPROT_COMMITTED) ? MEM_COMMIT : MEM_RESERVE;
          info->Protect = (vprot & VPROT_COMMITTED) ? get_win32_prot( vprot, view->protect ) : 0;
          info->AllocationProtect = get_win32_prot( view->protect, view->protect );
-@@ -5862,7 +5940,7 @@
+@@ -5862,7 +5945,7 @@
          info->AllocationProtect = get_win32_prot( view->protect, view->protect );
          info->RegionType = 0; /* FIXME */
          if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, CommitSize))
@@ -352,7 +351,7 @@ diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
          if (len >= FIELD_OFFSET(MEMORY_REGION_INFORMATION, PartitionId))
          {
              base = region_start;
-@@ -5870,7 +5948,7 @@
+@@ -5870,7 +5953,7 @@
              vprot_mask = VPROT_COMMITTED;
              if (!is_view_valloc( view )) vprot_mask |= PAGE_WRITECOPY;
              while (base != region_end &&
