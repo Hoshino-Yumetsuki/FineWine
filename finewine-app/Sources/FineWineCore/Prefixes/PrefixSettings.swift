@@ -788,10 +788,14 @@ public struct PrefixSettings: Codable, Equatable, Sendable {
         // A prefix saved before the choice existed had DXVK on or off; an unknown choice (from a
         // newer FineWine) falls back to what the older key says.
         let onVulkan = try c.decodeIfPresent(Bool.self, forKey: .legacyDirect3DOnVulkan) ?? false
-        useDefaultD3D9 = try c.decodeIfPresent(Bool.self, forKey: .useDefaultD3D9) ?? d.useDefaultD3D9
-        direct3D9Backend = (try? c.decodeIfPresent(Direct3D9Backend.self, forKey: .direct3D9Backend))
-            ?? (onVulkan ? .dxvk : d.direct3D9Backend)
+        let d3d9 = try? c.decode(Direct3D9Backend.self, forKey: .direct3D9Backend)
+        direct3D9Backend = d3d9 ?? (onVulkan ? .dxvk : d.direct3D9Backend)
         legacyDirect3DOnVulkan = direct3D9Backend == .dxvk
+        // Older profiles wrote WineD3D even at its default. DXVK and mtld3d were
+        // explicit choices, but a missing/unknown backend must never opt in to Mesa.
+        let automatic = try c.decodeIfPresent(Bool.self, forKey: .useDefaultD3D9)
+            ?? (direct3D9Backend == .wined3d)
+        useDefaultD3D9 = automatic || (d3d9 == nil && !onVulkan)
         // Unknown choices (from a newer FineWine) fall back to MoltenVK and Wine's vkd3d.
         vulkanDriver = (try? c.decodeIfPresent(VulkanDriver.self, forKey: .vulkanDriver)) ?? d.vulkanDriver
         direct3D12Backend = (try? c.decodeIfPresent(Direct3D12Backend.self, forKey: .direct3D12Backend)) ?? d.direct3D12Backend

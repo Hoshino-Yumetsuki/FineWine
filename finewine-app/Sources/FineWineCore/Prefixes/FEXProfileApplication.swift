@@ -19,7 +19,14 @@ public struct FEXProfileApplication {
         if shared || prefix.settings.keepsFEXDownloadsPrivate { reviewed.settings.keepFEXDownloadsInPrefix = true }
         self.profile = reviewed
 
-        let partition = Partition(display: display, features: features)
+        // Compare the picker in one group across the saved, edited and proposed settings.
+        // Moving it between groups would also report an imaginary reset to Default.
+        let split = DarwinFEXGraphics.separateD3D9
+        let compareSplit = features.isSuperset(of: [.mesaGraphics, .splitD3D9])
+            && DarwinFEXGraphics.canSplitD3D9(reviewed.settings)
+            && (split(reviewed.settings) || split(prefix.settings) || edited.map(split) == true)
+        let partition = Partition(display: display, features: features,
+                                  splitTarget: compareSplit ? reviewed.settings.direct3D9Backend : nil)
         let before = partition.split(prefix.settings)
         let draft = edited.map(partition.split)
         let after = partition.split(reviewed.settings)
@@ -39,6 +46,7 @@ public struct FEXProfileApplication {
     private struct Partition {
         let display: Set<RunnerHello.FEXDisplayFeature>?
         let features: Set<RunnerHello.FEXSettingsFeature>
+        let splitTarget: Direct3D9Backend?
 
         /// Partition typed data, not localized summary strings. New fields default to stored-only.
         func split(_ source: PrefixSettings) -> (used: PrefixSettings, other: PrefixSettings) {
@@ -98,9 +106,12 @@ public struct FEXProfileApplication {
             let backend = DarwinFEXGraphics.effectiveBackend(for: source.graphicsBackend, mesaAvailable: mesa)
             if mesa && backend == source.graphicsBackend { take(\.graphicsBackend) }
             let split = mesa && features.contains(.splitD3D9) && DarwinFEXGraphics.separateD3D9(source)
-            if split {
-                take(\.direct3D9Backend)
-                take(\.useDefaultD3D9)
+            if let splitTarget {
+                // FEX can only switch between Default and WineD3D. Report a retained
+                // DXVK/mtld3d backend separately, never as the active renderer.
+                used.useDefaultD3D9 = source.useDefaultD3D9 || source.direct3D9Backend != .wined3d
+                other.useDefaultD3D9 = true
+                if splitTarget == .wined3d { other.direct3D9Backend = .wined3d }
             }
             if backend == .wined3d || split {
                 used.mesaShaderLimit = source.mesaShaderLimit

@@ -651,14 +651,22 @@ struct ConfigurationTab: View {
                 }
                 .disabled(lacks(.dlss) || lacks(.trustFineWineNVNGX))
             }
-            if runner.showsWineSettings || runner.showsSplitD3D9 {
+            if runner.showsWineSettings || (runner.showsSplitD3D9 && DarwinFEXGraphics.canSplitD3D9(draft)) {
                 if fex { Divider() }
                 Row(label: l10n.tr("config.d3d9_label"), detail: fex ? l10n.tr("config.fex_d3d9_desc") : draft.direct3D9Backend.summary) {
                     Picker(l10n.tr("config.d3d9_label"), selection: runner.d3d9Binding($draft)) {
-                        if fex { Text(l10n.tr("app.default")).tag(Direct3D9Backend?.none) }
-                        ForEach(Direct3D9Backend.allCases, id: \.self) { backend in
-                            Text(backend.displayName).tag(Optional(backend))
-                                .disabled(fex ? backend != .wined3d : selectedRuntime.map { !$0.offers(backend) } ?? false)
+                        if fex {
+                            Text(l10n.tr("app.default")).tag(Direct3D9Backend?.none)
+                            Text(Direct3D9Backend.wined3d.displayName).tag(Direct3D9Backend?.some(.wined3d))
+                            if let saved = draft.fexD3D9Selection, saved != .wined3d {
+                                Text(l10n.tr("runner.target_unavailable", l10n.tr("app.default"), saved.displayName))
+                                    .tag(Optional(saved)).disabled(true)
+                            }
+                        } else {
+                            ForEach(Direct3D9Backend.allCases, id: \.self) { backend in
+                                Text(backend.displayName).tag(Optional(backend))
+                                    .disabled(selectedRuntime.map { !$0.offers(backend) } ?? false)
+                            }
                         }
                     }
                     .labelsHidden().fixedSize()

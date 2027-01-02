@@ -290,6 +290,78 @@ final class FEXProfileApplicationTests: XCTestCase {
         XCTAssertFalse(String(decoding: output, as: UTF8.self).contains("private-test-value"))
     }
 
+    func testSharedSplitD3D9ProfileKeepsThePrimaryAndValidatesOnlyNegotiatedMesa() throws {
+        let sandbox = Sandbox()
+        let store = ProfileStore(paths: sandbox.paths)
+        var settings = PrefixSettings()
+        settings.graphicsBackend = .dxvk
+        settings.useDefaultD3D9 = false
+        settings.mesaShaderLimit.input = "5"
+        settings.environment = [.init(name: DarwinFEXGuestOptions.mesa, value: "256M")]
+        let file = sandbox.root.appendingPathComponent("split.finewine")
+        try store.export(SettingsProfile(name: "Mixed", settings: settings), to: file)
+        let imported = try store.importProfile(from: file)
+        let saved = try XCTUnwrap(store.profile(id: imported.id)).settings
+        XCTAssertEqual(saved, settings)
+
+        let features: Set<RunnerHello.FEXSettingsFeature> = [.mesaGraphics, .splitD3D9, .guestOptions]
+        var active = saved, inactive = PrefixSettings()
+        active.graphicsBackend = .dxmt
+        inactive.graphicsBackend = .dxvk
+        let review = try application(saved, features: features)
+        XCTAssertEqual(review.changes, SettingsChanges.summary(from: target.settings, to: active))
+        XCTAssertEqual(review.storedOnly, SettingsChanges.summary(from: target.settings, to: inactive))
+        XCTAssertEqual(review.profile.settings, settings)
+        XCTAssertNil(review.problem)
+        settings.environment[0].value = "invalid"
+        XCTAssertNotNil(try application(settings, features: features).problem)
+        for missing in [RunnerHello.FEXSettingsFeature.mesaGraphics, .splitD3D9] {
+            let old = try application(settings, features: features.subtracting([missing]))
+            XCTAssertTrue(old.changes.isEmpty)
+            XCTAssertNil(old.problem)
+            XCTAssertEqual(old.storedOnly, SettingsChanges.summary(from: target.settings, to: settings))
+        }
+    }
+
+    func testReplacingUnsupportedD3D9DoesNotAlsoReportAStoredReset() throws {
+        var prefix = target
+        prefix.settings.direct3D9Backend = .dxvk
+        prefix.settings.useDefaultD3D9 = false
+        var draft = prefix.settings
+        draft.direct3D9Backend = .mtld3d
+        var split = PrefixSettings()
+        split.useDefaultD3D9 = false
+        let features: Set<RunnerHello.FEXSettingsFeature> = [.mesaGraphics, .splitD3D9]
+        let result = try application(split, prefix: prefix, draft: draft, features: features)
+        XCTAssertEqual(result.changes, SettingsChanges.summary(from: target.settings, to: split))
+        XCTAssertTrue(result.storedOnly.isEmpty, "\(result.storedOnly)")
+
+        let reset = try application(PrefixSettings(), prefix: prefix, draft: split, features: features)
+        XCTAssertEqual(reset.changes, SettingsChanges.summary(from: split, to: PrefixSettings()))
+        XCTAssertTrue(reset.storedOnly.isEmpty, "\(reset.storedOnly)")
+
+        let unsupported = try application(draft, draft: split, features: features)
+        XCTAssertEqual(unsupported.changes, reset.changes)
+        XCTAssertEqual(unsupported.storedOnly, SettingsChanges.summary(from: target.settings, to: draft))
+        XCTAssertEqual(unsupported.profile.settings, draft)
+    }
+
+    func testChangingOnlyThePrimaryDoesNotInventAD3D9Change() throws {
+        let features: Set<RunnerHello.FEXSettingsFeature> = [.mesaGraphics, .splitD3D9]
+        var split = PrefixSettings()
+        split.useDefaultD3D9 = false
+        var software = split
+        software.graphicsBackend = .wined3d
+        for (from, to) in [(split, software), (software, split)] {
+            var prefix = target
+            prefix.settings = from
+            let result = try application(to, prefix: prefix, features: features)
+            XCTAssertEqual(result.changes, SettingsChanges.summary(from: from, to: to))
+            XCTAssertTrue(result.storedOnly.isEmpty, "\(result.storedOnly)")
+            XCTAssertEqual(result.profile.settings, to)
+        }
+    }
+
     func testGraphicsPreviewSeparatesUnsupportedBackendsAndInactiveBudgets() throws {
         let features: Set<RunnerHello.FEXSettingsFeature> = [.mesaGraphics, .pipelineArchive]
         var settings = PrefixSettings()

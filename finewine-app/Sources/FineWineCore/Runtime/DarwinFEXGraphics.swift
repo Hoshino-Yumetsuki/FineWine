@@ -51,8 +51,13 @@ public struct DarwinFEXGraphics: Encodable, Equatable, Sendable {
         return limit.unlimited ? 0 : gib * 1024
     }
 
+    /// With a split-capable runner, a stored DXVK primary also runs on DXMT.
+    public static func canSplitD3D9(_ settings: PrefixSettings) -> Bool {
+        effectiveBackend(for: settings.graphicsBackend, mesaAvailable: true) == .dxmt
+    }
+
     public static func separateD3D9(_ settings: PrefixSettings) -> Bool {
-        !settings.useDefaultD3D9 && settings.graphicsBackend == .dxmt && settings.direct3D9Backend == .wined3d
+        canSplitD3D9(settings) && !settings.useDefaultD3D9 && settings.direct3D9Backend == .wined3d
     }
 
     public init(settings: PrefixSettings, splitD3D9: Bool = false,
@@ -68,5 +73,18 @@ public struct DarwinFEXGraphics: Encodable, Equatable, Sendable {
         let archive = !software && settings.metalPipelineArchive
         logArchive = archive && settings.debugLogging
         pipelineArchiveMiB = archive ? try Self.budget(limits.archive, inherited: settings.useGlobalPipelineArchiveLimit ? globalArchiveGiB : nil) : nil
+    }
+}
+
+extension PrefixSettings {
+    /// Keep an unavailable choice distinct from Default so the picker can label it
+    /// and the user can explicitly reset it. Default leaves the Wine backend intact.
+    public var fexD3D9Selection: Direct3D9Backend? {
+        get { DarwinFEXGraphics.canSplitD3D9(self) && !useDefaultD3D9 ? direct3D9Backend : nil }
+        set {
+            guard DarwinFEXGraphics.canSplitD3D9(self), newValue == nil || newValue == .wined3d else { return }
+            if let newValue { direct3D9Backend = newValue }
+            useDefaultD3D9 = newValue == nil
+        }
     }
 }

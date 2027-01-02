@@ -8,6 +8,73 @@ final class DarwinFEXGraphicsTests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(graphics)) as? [String: Any])
     }
 
+    func testLegacyD3D9ChoicesSurviveSavingWithoutOptingIntoMesa() throws {
+        let cases: [(String, Direct3D9Backend, Bool)] = [
+            ("{}", .wined3d, true),
+            (#"{"direct3D9Backend":"wined3d"}"#, .wined3d, true),
+            (#"{"legacyDirect3DOnVulkan":true}"#, .dxvk, false),
+            (#"{"direct3D9Backend":"dxvk"}"#, .dxvk, false),
+            (#"{"direct3D9Backend":"mtld3d","legacyDirect3DOnVulkan":true}"#, .mtld3d, false),
+            (#"{"direct3D9Backend":"dxvk","useDefaultD3D9":true}"#, .dxvk, true),
+            (#"{"useDefaultD3D9":false}"#, .wined3d, true),
+            (#"{"direct3D9Backend":"future","useDefaultD3D9":false}"#, .wined3d, true)
+        ]
+        for (json, backend, automatic) in cases {
+            let settings = try JSONDecoder().decode(PrefixSettings.self, from: Data(json.utf8))
+            let saved = try JSONDecoder().decode(PrefixSettings.self, from: JSONEncoder().encode(settings))
+            XCTAssertEqual(saved.direct3D9Backend, backend, json)
+            XCTAssertEqual(saved.legacyDirect3DOnVulkan, backend == .dxvk, json)
+            XCTAssertEqual(saved.useDefaultD3D9, automatic, json)
+            XCTAssertNil(try DarwinFEXGraphics(settings: saved, splitD3D9: true, globalArchiveGiB: "3",
+                                               globalMesaGiB: "unused").wineD3D9, json)
+        }
+    }
+
+    func testD3D9PickerRetainsUnavailableValuesAndCanReselectWineD3D() throws {
+        var settings = try JSONDecoder().decode(PrefixSettings.self, from: Data(#"{"legacyDirect3DOnVulkan":true}"#.utf8))
+        XCTAssertEqual(settings.fexD3D9Selection, .dxvk)
+        XCTAssertFalse(DarwinFEXGraphics.separateD3D9(settings))
+        settings.fexD3D9Selection = .mtld3d
+        XCTAssertEqual(settings.fexD3D9Selection, .dxvk)
+        settings.fexD3D9Selection = nil
+        XCTAssertNil(settings.fexD3D9Selection)
+        XCTAssertEqual(settings.direct3D9Backend, .dxvk)
+        XCTAssertTrue(settings.legacyDirect3DOnVulkan)
+
+        settings.fexD3D9Selection = .wined3d
+        XCTAssertFalse(settings.legacyDirect3DOnVulkan)
+        XCTAssertTrue(DarwinFEXGraphics.separateD3D9(settings))
+        settings.graphicsBackend = .wined3d
+        XCTAssertNil(settings.fexD3D9Selection)
+        settings.fexD3D9Selection = nil
+        settings.graphicsBackend = .dxmt
+        XCTAssertEqual(settings.fexD3D9Selection, .wined3d)
+        settings.fexD3D9Selection = nil
+        XCTAssertFalse(DarwinFEXGraphics.separateD3D9(settings))
+        settings.fexD3D9Selection = .wined3d
+        let saved = try JSONDecoder().decode(PrefixSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertTrue(DarwinFEXGraphics.separateD3D9(saved))
+    }
+
+    func testExplicitD3D9UsesTheDXMTFallbackWithoutReplacingTheSavedPrimary() throws {
+        var settings = PrefixSettings()
+        settings.graphicsBackend = .dxvk
+        settings.useDefaultD3D9 = false
+        func plan(_ split: Bool) throws -> DarwinFEXGraphics {
+            try DarwinFEXGraphics(settings: settings, splitD3D9: split, globalArchiveGiB: "2", globalMesaGiB: "3")
+        }
+        XCTAssertNil(try plan(false).mesaShaderMiB)
+        let mixed = try plan(true)
+        XCTAssertEqual(mixed.wineD3D9, true)
+        XCTAssertNil(mixed.wineD3D)
+        XCTAssertEqual(mixed.mesaShaderMiB, 3072)
+        XCTAssertEqual(mixed.pipelineArchiveMiB, 2048)
+        XCTAssertEqual(settings.graphicsBackend, .dxvk)
+        settings.graphicsBackend = .wined3d
+        XCTAssertNil(try plan(true).wineD3D9)
+        XCTAssertEqual(try plan(true).wineD3D, true)
+    }
+
     func testGlobalAndManualBudgetsAreIndependentOfMesa() throws {
         var settings = try JSONDecoder().decode(PrefixSettings.self, from: Data("{}".utf8))
         settings.mesaShaderLimit.input = "not used by DXMT"

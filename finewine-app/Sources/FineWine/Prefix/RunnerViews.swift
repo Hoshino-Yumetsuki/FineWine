@@ -80,14 +80,8 @@ enum RunnerSettings: Equatable, Sendable {
     var showsDualSense: Bool { showsWineSettings || settingsFeatures.contains(.dualSense) }
     var showsSplitD3D9: Bool { settingsFeatures.contains(.splitD3D9) && showsMesaGraphics }
     func d3d9Binding(_ draft: Binding<PrefixSettings>) -> Binding<Direct3D9Backend?> {
-        Binding(get: {
-            if usesFEX && draft.wrappedValue.useDefaultD3D9 { return nil }
-            return draft.wrappedValue.direct3D9Backend
-        }, set: { selection in
-            if usesFEX {
-                guard showsSplitD3D9, selection == nil || selection == .wined3d else { return }
-                draft.wrappedValue.useDefaultD3D9 = selection == nil
-            }
+        guard showsWineSettings else { return showsSplitD3D9 ? draft.fexD3D9Selection : .constant(nil) }
+        return Binding(get: { draft.wrappedValue.direct3D9Backend }, set: { selection in
             if let selection { draft.wrappedValue.direct3D9Backend = selection }
         })
     }
