@@ -20,6 +20,10 @@ SESSION = r'''
 umask 077
 wine reg.exe add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d "$1" /f >&2
 shift
+if [ "$1" = --emulate-modeset ]; then
+    wine reg.exe add 'HKCU\Software\Wine\X11 Driver' /v EmulateModeset /t REG_SZ /d Y /f >&2
+    shift
+fi
 wineserver -w
 wineserver -p0
 rc=0
@@ -121,7 +125,8 @@ async def run(root, work, log, wire, guest):
         return log.with_suffix('.stdout').read_text()
 
 
-def main(script, description, executable, runs, request, verify, *, capabilities=None, libraries=()):
+def main(script, description, executable, runs, request, verify, *, capabilities=None, libraries=(),
+         emulate_modeset=False):
     source = Path(script).resolve()
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument('root', type=Path)
@@ -156,6 +161,8 @@ def main(script, description, executable, runs, request, verify, *, capabilities
                 wire = Wire(dpi, request, (capabilities or {}).get(dpi, 0))
                 try:
                     guest = [rf'Z:\opt\probe\{exe.name}', *argv]
+                    if emulate_modeset:
+                        guest.insert(0, '--emulate-modeset')
                     output = asyncio.run(run(root, work, work / label, wire, guest))
                     summary = verify(dpi, baseline, wire.cases, output)
                 except (ValueError, asyncio.TimeoutError) as exc:
