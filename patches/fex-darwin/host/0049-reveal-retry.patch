@@ -19,19 +19,17 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 +  BOOL _occluded, _retryOnReveal, _revealedSinceDraw;
  }
  /* Keep the logical relation while hidden. Adding a Cocoa child can show it,
-@@ -1641,4 +1642,11 @@
+@@ -1641,4 +1642,9 @@
    sync_cursor();
    [self sendFrame];
 +}
 +/* The last zero timestamp can arrive on either side of the reveal.
 + * Allow one more display-link attempt, not another full retry budget. */
 +- (void)planeRevealed {
-+  if (_pendingBuffer) return;
-+  if (_retryOnReveal) _redisplay = YES;
-+  else if (_pendingDrawables) _revealedSinceDraw = YES;
++  if (!_pendingBuffer && (_retryOnReveal || _pendingDrawables)) _revealedSinceDraw = YES;
  }
  - (void)windowDidChangeOcclusionState:(NSNotification *)n {
-@@ -1646,4 +1654,11 @@
+@@ -1646,4 +1652,11 @@
    sync_cursor();
    BOOL shown = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
 +  if (shown && _occluded) {
@@ -43,16 +41,30 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 +  _occluded = !shown;
    LOG("window %u %s", self.windowId, shown ? "shown by macOS" : "not shown by macOS: its frames wait");
  }
-@@ -1942,4 +1957,5 @@
+@@ -1942,4 +1955,5 @@
    if (self.lastBuffer != buffer) return;
    self.redisplay = NO;
-+  _retryOnReveal = NO;
++  _retryOnReveal = _revealedSinceDraw = NO;
    self.lastBuffer = nil;
    self.redisplayTexture = nil;
-@@ -1980,4 +1996,5 @@
+@@ -1954,5 +1968,6 @@
+   WsdBuffer *b = self.pendingBuffer;
+   BOOL redisplay = NO;
+-  if (!b && self.redisplay && self.redisplayTexture && !self.lastBuffer.detached) {
++  if (!b && (self.redisplay || (_retryOnReveal && _revealedSinceDraw)) &&
++      self.redisplayTexture && !self.lastBuffer.detached) {
+     b = self.lastBuffer;
+     redisplay = YES;
+@@ -1975,9 +1990,11 @@
+   CGSize want = redisplay ? CGSizeMake(source.width, source.height) : [self drawableForSource:source];
+   if (!CGSizeEqualToSize(self.layer.drawableSize, want)) self.layer.drawableSize = want;
++  _revealedSinceDraw = NO; /* A nil or wrong-size drawable also spends this reveal. */
+   id<CAMetalDrawable> d = [self.layer nextDrawable];
+   if (!d || d.texture.width != want.width || d.texture.height != want.height) return; /* keep it pending */
+   uint64_t acquired_ns = now_ns();
    self.pendingDrawables++;
    self.redisplay = NO;
-+  _retryOnReveal = _revealedSinceDraw = NO;
++  _retryOnReveal = NO;
    if (!redisplay) {
      self.pendingBuffer = nil;
 @@ -1986,7 +2003,7 @@
@@ -65,7 +77,7 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 +  uint64_t generation = ++self.frameGeneration;
 
    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
-@@ -2103,7 +2120,10 @@
+@@ -2103,7 +2120,9 @@
        /* A newer submission can reuse the same buffer before this callback. */
        if (!e2.presented_ns && !sw.pendingBuffer && sw.frameGeneration == generation &&
 -          sw.lastBuffer == b && !b.detached && sw.redisplayTexture && sw.redisplayTries < 240) {
@@ -75,11 +87,10 @@ diff --git a/wsd/wsd.m b/wsd/wsd.m
 +        if (sw.redisplayTries < 240) {
 +          sw.redisplayTries++;
 +          sw.redisplay = YES;
-+        } else if (sw->_revealedSinceDraw) sw.redisplay = YES;
-+        else sw->_retryOnReveal = YES;
++        } else sw->_retryOnReveal = YES;
        }
        if (!redisplay) [producer send:WSD_EV_PRESENTED payload:&e2 len:sizeof(e2) extra:nil];
-@@ -3330,4 +3350,5 @@
+@@ -3330,4 +3349,5 @@
        [CATransaction commit];
        o.availableTick = NO;
 +      if (m->visible) [o planeRevealed];
