@@ -1,0 +1,21 @@
+win32u: preserve the requested pixels in single-byte window regions
+
+A shape byte holds the leftmost pixel in its high bit. The right edge
+is exclusive: intersect the left mask with the complement of the bits
+at and beyond the right edge, just as the multi-byte path does.
+Otherwise [10,13) exposes [13,16), and [8,16) disappears entirely.
+
+Generated-by: LLM
+
+diff --git a/dlls/win32u/dce.c b/dlls/win32u/dce.c
+--- a/dlls/win32u/dce.c
++++ b/dlls/win32u/dce.c
+@@ -367,7 +367,7 @@
+     if (r_mask == 0xff) { r--; r_mask = 0; } /* avoid writing to the next byte */
+
+     if (rect->right - rect->left == 8 * stride) memset( begin, 0xff, end - begin );
+-    else if (l == r) for (bits = begin; bits < end; bits += stride) bits[l] |= l_mask & r_mask;
++    else if (l == r) for (bits = begin; bits < end; bits += stride) bits[l] |= l_mask & ~r_mask;
+     else if (l < r)
+     {
+         for (bits = begin; bits < end; bits += stride)
