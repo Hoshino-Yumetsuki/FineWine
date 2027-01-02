@@ -3,7 +3,8 @@
 
 Offline; never installs into a runtime or executes guest code. LLVM_MINGW and
 BISON_ROOT use the shared component defaults. ZIG is an executable, HOST_FREETYPE
-is the native FreeType prefix (default: /opt/homebrew/opt/freetype).
+is the native FreeType prefix (default: /opt/homebrew/opt/freetype). HOST_MSGFMT
+selects native GNU msgfmt (default: /opt/homebrew/opt/gettext/bin/msgfmt).
 """
 
 import argparse
@@ -54,15 +55,17 @@ def arguments(argv):
     args.bison = BUILD['bison']()
     args.zig = Path(os.getenv('ZIG') or LOCAL / PREP['ZIG'].path / 'zig')
     args.freetype = Path(os.getenv('HOST_FREETYPE') or '/opt/homebrew/opt/freetype')
+    args.msgfmt = Path(os.getenv('HOST_MSGFMT') or '/opt/homebrew/opt/gettext/bin/msgfmt')
     return args
 
 
 def inputs(args):
     args.output = args.output.parent.resolve() / args.output.name
     require(not os.path.lexists(args.output), f'output already exists: {args.output}')
-    for key in ('source', 'runtime', 'dev', 'llvm', 'zig', 'bison', 'freetype'):
+    for key in ('source', 'runtime', 'dev', 'llvm', 'zig', 'bison', 'freetype', 'msgfmt'):
         setattr(args, key, getattr(args, key).resolve(strict=True))
-    for root in (args.source, args.runtime, args.dev, args.llvm, args.zig.parent, args.bison.parent.parent, args.freetype):
+    for root in (args.source, args.runtime, args.dev, args.llvm, args.zig.parent, args.bison.parent.parent,
+                 args.freetype, args.msgfmt.parent):
         require(not args.output.is_relative_to(root), f'output inside input: {root}')
     if args.wdf_src is not None:
         # Resolve relative to the caller, not the temporary Linux build directory.
@@ -96,6 +99,7 @@ def tools(args):
         print(PREP['check_tool'](path, pin, PREP['archive_path'](path, pin)), flush=True)
     BUILD['check_compilers'](args.llvm / 'bin', ['llvm-' + name for name in (*BINUTILS, 'dlltool')])
     PREP['native'](args.bison)
+    PREP['native'](args.msgfmt)
     require((args.bison.parent.parent / 'share/bison/skeletons').is_dir(), 'missing Bison skeletons')
     require((args.freetype / 'include/freetype2/ft2build.h').is_file(), 'missing host FreeType headers')
     subprocess.run(['/usr/bin/lipo', '-verify_arch', 'arm64', args.freetype / 'lib/libfreetype.dylib'], check=True)
@@ -162,18 +166,21 @@ def compile_wine(work, args):
     common = ['../src/configure', '--build=aarch64-apple-darwin', '--disable-tests', '--with-freetype']
     common.extend('--without-' + dep for dep in (
         'x', 'wayland', 'fontconfig', 'vulkan', 'opengl', 'opencl', 'pulse', 'alsa', 'cups', 'sdl', 'dbus',
-        'udev', 'usb', 'v4l2', 'gphoto', 'sane', 'pcap', 'krb5', 'oss', 'capi', 'netapi', 'pcsclite', 'gettext', 'inotify'))
+        'udev', 'usb', 'v4l2', 'gphoto', 'sane', 'pcap', 'krb5', 'oss', 'capi', 'netapi', 'pcsclite', 'inotify'))
     # sfnt2fon runs on the Mac to generate .fon files for the target install.
     subprocess.run([*common, '--host=aarch64-apple-darwin', '--enable-archs=none', '--without-mingw',
-                    '--without-gnutls', '--without-gstreamer', 'CC=/usr/bin/clang -arch arm64',
+                    '--without-gettext', '--without-gnutls', '--without-gstreamer', 'CC=/usr/bin/clang -arch arm64',
                     'CXX=/usr/bin/clang++ -arch arm64', 'OBJC=/usr/bin/clang -arch arm64', 'CFLAGS=-O2',
                     'FREETYPE_CFLAGS=-I../host-ft/include/freetype2', 'FREETYPE_LIBS=-L../host-ft/lib -lfreetype'],
                    cwd=host, env=env, check=True)
     require('#define SONAME_LIBFREETYPE ' in (host / 'include/config.h').read_text(), 'host FreeType not enabled')
-    subprocess.run([*MAKE, *HOST_TOOLS], cwd=host, env=env, check=True)
+    # wrc and wmc resolve code pages relative to their own binary, not the
+    # target tree. Build the host NLS links before compiling translated resources.
+    subprocess.run([*MAKE, *HOST_TOOLS, 'nls/all'], cwd=host, env=env, check=True)
     for tool in HOST_TOOLS:
         PREP['native'](host / tool)
 
+    (work / 'bin/msgfmt').symlink_to(args.msgfmt)
     for name in ('gcc', 'g++', 'cpp', 'ld', *BINUTILS):
         (work / 'bin' / f'x86_64-linux-gnu-{name}').symlink_to(HERE / 'cross')
     env.update(PATH=f"{env['PATH']}:{args.llvm}/bin", LLVM_MINGW=str(args.llvm), ZIG=str(args.zig),
@@ -185,8 +192,8 @@ def compile_wine(work, args):
                 for flag in ('CFLAGS=-O2', 'LDFLAGS=-Wl,--no-insert-timestamp,--threads=1')]
     subprocess.run([*common, '--host=x86_64-linux-gnu', '--with-wine-tools=../host', f'--prefix=/{PREFIX}',
                     '--enable-win64', '--enable-archs=' + ','.join(archs), '--with-mingw=llvm-mingw', '--with-gnutls',
-                    '--with-gstreamer', 'CC=x86_64-linux-gnu-gcc', 'CXX=x86_64-linux-gnu-g++', 'CFLAGS=-O2',
-                    'CXXFLAGS=-O2', *pe_flags,
+                    '--with-gstreamer', '--with-gettext', 'CC=x86_64-linux-gnu-gcc', 'CXX=x86_64-linux-gnu-g++',
+                    'CFLAGS=-O2', 'CXXFLAGS=-O2', *pe_flags,
                     'LDFLAGS=-Wl,-z,max-page-size=16384', 'FREETYPE_CFLAGS=-I../headers/freetype2',
                     'FREETYPE_LIBS=-L../lib -lfreetype -Wl,--allow-shlib-undefined', 'GNUTLS_CFLAGS=-I../headers',
                     'GNUTLS_LIBS=-L../lib -lgnutls -Wl,--allow-shlib-undefined',
@@ -196,6 +203,10 @@ def compile_wine(work, args):
     for feature, soname in [('FREETYPE', 'libfreetype.so.6'), ('GNUTLS', 'libgnutls.so.30')]:
         require(f'#define SONAME_LIB{feature} "{soname}"' in config, f'Linux {feature} not enabled')
     require('ac_cv_func_gst_pad_new=yes' in (linux / 'config.log').read_text(), 'GStreamer check failed')
+    # Locale IDs alone do not localize Wine's dialogs or system messages.
+    # A missing or incompatible msgfmt must not silently yield English-only PEs.
+    rules = (linux / 'Makefile').read_text()
+    require('\nMSGFMT = msgfmt\n' in rules and '--po-dir=po' in rules, 'Wine translations not enabled')
     subprocess.run([*MAKE, 'all'], cwd=linux, env=env, check=True)
     # Wine emits unquoted $(DESTDIR) into shell recipes. Stay relative even
     # when the caller's staging parent contains spaces.

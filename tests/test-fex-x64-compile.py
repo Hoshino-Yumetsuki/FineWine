@@ -49,6 +49,7 @@ def mock_configure(cmd, cwd):
         put(cwd / 'include/config.h', b'#define SONAME_LIBFREETYPE "libfreetype.so.6"\n'
                                       b'#define SONAME_LIBGNUTLS "libgnutls.so.30"\n')
         put(cwd / 'config.log', b'ac_cv_func_gst_pad_new=yes\n')
+        put(cwd / 'Makefile', b'# Wine\nMSGFMT = msgfmt\n\twrc --po-dir=po\n')
 
 
 class CompileWine(unittest.TestCase):
@@ -79,8 +80,9 @@ class CompileWine(unittest.TestCase):
         self.zig = put(self.root / 'zig/zig')
         self.ft = self.root / 'host freetype'
         self.ft.mkdir()
+        self.msgfmt = put(self.root / 'host gettext/bin/msgfmt')
         self.env = dict(os.environ, LLVM_MINGW=str(self.llvm), BISON_ROOT=str(self.bison.parent.parent),
-                        ZIG=str(self.zig), HOST_FREETYPE=str(self.ft))
+                        ZIG=str(self.zig), HOST_FREETYPE=str(self.ft), HOST_MSGFMT=str(self.msgfmt))
         with patch.dict(os.environ, self.env, WDF_SRC='ignored without --driver-fixtures'):
             self.args = WINE['arguments'](self.argv)
         self.assertEqual((self.args.llvm, self.args.bison, self.args.zig, self.args.freetype),
@@ -151,6 +153,13 @@ class CompileWine(unittest.TestCase):
         host, tools, linux, build, install = [cmd for cmd, _, _ in calls]
         self.assertIn('--with-freetype', host)
         self.assertIn('--without-mingw', host)
+        self.assertIn('--without-gettext', host)
+        self.assertIn('nls/all', tools)
+        self.assertIn('--with-gettext', linux)
+        self.assertNotIn('--without-gettext', linux)
+        self.assertEqual((self.work / 'bin/msgfmt').resolve(strict=True), self.msgfmt)
+        self.assertEqual(calls[2][2]['PATH'].split(':')[0], str(self.work / 'bin'))
+        self.assertNotIn(str(self.msgfmt.parent), calls[2][2]['PATH'])
         self.assertIn('CC=/usr/bin/clang -arch arm64', host)
         self.assertIn('tools/sfnt2fon/sfnt2fon', tools)
         native.assert_any_call(self.work / 'host/tools/sfnt2fon/sfnt2fon')
@@ -266,6 +275,21 @@ class CompileWine(unittest.TestCase):
                 self.fixture_build(str(wdf), fail=step)
             self.assertFalse(self.output.exists())
             self.assertFalse(list(self.root.glob('.compile-wine-*')))
+
+    def test_translation_tools_and_resource_rules_are_both_required(self):
+        for i, rules in enumerate((b'# Wine\nMSGFMT = false\n\twrc --po-dir=po\n',
+                                   b'# Wine\nMSGFMT = msgfmt\n\twrc --nostdinc\n')):
+            def configure(cmd, *, cwd, **kwargs):
+                mock_configure(cmd, cwd)
+                if cwd.name == 'linux':
+                    self.assertEqual(cmd[0], '../src/configure')
+                    put(cwd / 'Makefile', rules)
+            work = self.work / str(i)
+            work.mkdir()
+            with self.subTest(rules=rules), patch.dict(WINE['PREP'], native=Mock()), \
+                 patch.object(subprocess, 'run', side_effect=configure):
+                with self.assertRaisesRegex(ValueError, 'translations not enabled'):
+                    WINE['compile_wine'](work, self.args)
 
     def test_missing_host_freetype_stops_before_make(self):
         def configure(cmd, *, cwd, **kwargs):

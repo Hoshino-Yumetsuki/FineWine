@@ -60,8 +60,12 @@ FEX submodules to avoid the host source download. `LLVM_MINGW` can name a
 native UCRT toolchain.
 Bison is taken from `build/fex-darwin/nt-build-lab/bison/bin/bison` if present,
 otherwise `/opt/homebrew/opt/bison/bin/bison`. Override with `BISON_ROOT` and
-`HOST_FREETYPE` for other native installations. The five pinned Debian
-header packages are build-only, never installed. The release cache is
+`HOST_FREETYPE` for other native installations. The build also needs native
+GNU `msgfmt` (`/opt/homebrew/opt/gettext/bin/msgfmt`, or set `HOST_MSGFMT`
+to the executable). The Mac tools compile Wine’s own PO catalogs into the
+Windows resources. This does not add a gettext dependency to the guest.
+The five pinned Debian header packages are build-only, never installed.
+The release cache is
 `build/fex-darwin/voile-cache` unless `--cache` selects a different directory.
 No build step installs software into `/Applications` or changes a prefix.
 
@@ -835,13 +839,22 @@ x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror tests/runtime/fex-x64-locale.c 
     -o "$probe" -ladvapi32
 env -u LANG -u LC_ALL "$RT/runner.py" run-file --prefix "$P" --target x64 \
     --file "$probe" --wait tree
+# Check actual resource selection, not only the language IDs:
+env -u LC_ALL LANG=zh_CN.UTF-8 "$RT/runner.py" run-file --prefix "$P" --target x64 \
+    --file "$probe" --arg --translations --wait tree
 # After choosing Japanese for non-Unicode programs in that same test prefix:
 LANG=fr_CA.UTF-8 LC_ALL=de_DE.UTF-8 "$RT/runner.py" run-file --prefix "$P" --target x64 \
     --file "$probe" --arg 0411 --arg 0411 --arg 0411 --arg 0c0c --arg 932 --wait tree
 ```
 
+`--translations` checks that Windows picks the Simplified Chinese resource
+blocks instead of English in six different installed Wine modules. When
+updating a bundle keep the new install’s `wine.inf` timestamp, even if the
+INF text did not change. Wine uses it to refresh builtins in existing prefixes.
+Do not copy DLLs into a user’s drive to perform the check.
+
 The five expected values are system and user LCIDs, system and user UI
-language IDs (hex), then ACP (decimal). The second run checks that manual
+language IDs (hex), then ACP (decimal). The last run checks that manual
 selection beats inherited `LC_ALL` without changing the French Canadian UI.
 The registry values are diagnostic only. On a Mac with Simplified Chinese
 and region China, the corresponding automatic result is `0804 0804 0804 0804 936`.
