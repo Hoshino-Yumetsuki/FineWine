@@ -936,7 +936,7 @@ class Inventory(unittest.TestCase):
             'ConfigurationTab': ['ShaderCacheCard(prefix: prefix, settings: $draft', 'model.clearShaderCaches(for: prefix'],
             'AppModel': ['DarwinFEXShaderCaches.entries(for: prefix)', 'guard !includingShared else',
                          'DarwinFEXShaderCaches.clear(for: prefix)'],
-            'DarwinFEXShaderCaches': ['"dxmt-cache", "dxmt-pipelines", "dxmt-recipes"', 'LOCK_EX', 'Self.verifyOwner('],
+            'DarwinFEXShaderCaches': ['"dxmt-cache"', '"dxmt-pipelines"', '"dxmt-recipes"', 'LOCK_EX', 'Self.verifyOwner('],
         })
         launch = self.code['Runner'].split('func startEnvironment(', 1)[1].split('\n    }', 1)[0]
         self.assertNotIn('ShaderPreparation.syncs', launch)

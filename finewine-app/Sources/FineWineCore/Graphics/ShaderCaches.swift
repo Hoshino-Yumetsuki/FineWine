@@ -123,6 +123,7 @@ public struct ShaderCaches {
     /// What keeps a cache, as the app shows it.
     public enum Kind: String, CaseIterable, Sendable {
         case kosmicKrispArchive, kosmicKrispShaders, vkd3dProton, dxvk, dxmt, mtld3d, glDirect, metal
+        case dxmtShaders, dxmtPipelines, dxmtRecipes, mesa
     }
 
     /// One cache on disk, for the app to show.

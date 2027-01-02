@@ -426,10 +426,42 @@ final class FEXConfigurationTests: XCTestCase {
         XCTAssertFalse(ConfigCategory.diagnostics.matches(tr("config.debug_footnote"), runner: .fex))
     }
 
+    func testBudgetEditorsFollowInstalledRenderersButLaunchOnlyUsesTheActiveOnes() throws {
+        let both = mode([darwin, "fex.pipeline-archive.v1", "fex.mesa-graphics.v1", "fex.d3d9-split.v1"])
+        let mesaOnly = mode([darwin, "fex.mesa-graphics.v1"])
+        let card = ConfigCategory.graphics
+        for key in ["shadercache.mesa_limit", "shadercache.inherit", "shadercache.clear", "shadercache.unlimited"] {
+            XCTAssertTrue(card.matches(tr(key), runner: mesaOnly))
+            XCTAssertTrue(card.matches(tr(key), runner: both))
+        }
+        XCTAssertFalse(card.matches(tr("shadercache.archive_limit"), runner: mesaOnly))
+        XCTAssertTrue(card.matches(tr("shadercache.fex_backends"), runner: both))
+        var settings = PrefixSettings()
+        settings.graphicsBackend = .dxmt
+        settings.pipelineArchiveLimit = .init(gib: 3)
+        settings.mesaShaderLimit = .init(gib: 7)
+        func check(_ archive: Bool, _ mesa: Bool) throws {
+            XCTAssertEqual(both.usesPipelineArchive(for: settings), archive)
+            XCTAssertEqual(both.usesMesaCache(for: settings), mesa)
+            let graphics = try DarwinFEXGraphics(settings: settings, splitD3D9: true)
+            XCTAssertEqual(graphics.pipelineArchiveMiB, archive ? 3072 : nil)
+            XCTAssertEqual(graphics.mesaShaderMiB, mesa ? 7168 : nil)
+        }
+        try check(true, false)
+        settings.fexD3D9Selection = .wined3d
+        try check(true, true)
+        settings.graphicsBackend = .wined3d
+        try check(false, true)
+        settings.graphicsBackend = .dxmt
+        settings.fexD3D9Selection = nil
+        settings.metalPipelineArchive = false
+        try check(false, false)
+    }
+
     func testArchiveManagementDoesNotRequireMetalFXOrEnableSharedCacheActions() {
         let archive = mode([darwin, "fex.pipeline-archive.v1"])
         XCTAssertFalse(archive.showsDisplay || archive.showsMetalFX || archive.showsShaderOverlay)
-        for key in ["shadercache.clear", "shadercache.kind.dxmt", "shadercache.archive_limit", "shadercache.inherit"] {
+        for key in ["shadercache.clear", "shadercache.kind.dxmtShaders", "shadercache.kind.dxmtPipelines", "shadercache.archive_limit", "shadercache.inherit"] {
             XCTAssertTrue(ConfigCategory.graphics.matches(tr(key), runner: archive), key)
             XCTAssertFalse(ConfigCategory.graphics.matches(tr(key), runner: .fex), key)
         }

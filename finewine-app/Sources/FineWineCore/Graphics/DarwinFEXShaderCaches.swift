@@ -118,7 +118,8 @@ public struct DarwinFEXShaderCaches: Sendable {
         guard FEXProgramDraft.supports(prefix.metadata) else { throw Failure.unsafeState }
         return try withState(id: prefix.id, directory: prefix.directory, exclusive: removing) { state, url, _, verify in
             let device = try Self.privateDirectory(state).st_dev
-            var caches: [(parent: Int32, node: Node, entry: ShaderCaches.Entry)] = []
+            var caches: [(parent: Int32, node: Node)] = []
+            var entries: [ShaderCaches.Entry] = []
             var ancestors: [(parent: Int32, name: String, inode: ino_t, fd: Int32)] = []
             defer { for dir in ancestors { close(dir.fd) } }
 
@@ -143,14 +144,27 @@ public struct DarwinFEXShaderCaches: Sendable {
                 }
                 guard let info = try directory(name, at: parent, requirePrivate: true) else { return }
                 let node = try Node(name, at: parent, info: info, device: device, depth: 0)
-                let entry = ShaderCaches.Entry(kind: kind, url: folder.appendingPathComponent(name, isDirectory: true),
-                                               bytes: node.bytes, shared: false)
-                caches.append((parent, node, entry))
+                // A renderer owns one directory tree, even when it contains several
+                // independently labelled caches. Only unlink each validated tree once.
+                caches.append((parent, node))
+                let location = folder.appendingPathComponent(name, isDirectory: true)
+                let metal = kind == .dxmtShaders ? (node.children ?? []).filter {
+                    $0.children != nil && ShaderCaches.metalFolders.contains($0.name)
+                }.sorted { $0.name < $1.name } : []
+                let bytes = node.bytes - metal.reduce(0) { $0 + $1.bytes }
+                if bytes > 0 || (removing && metal.isEmpty && !node.keepDirectory) {
+                    entries.append(.init(kind: kind, url: location, bytes: bytes, shared: false))
+                }
+                for child in metal {
+                    entries.append(.init(kind: .metal, url: location.appendingPathComponent(child.name, isDirectory: true),
+                                         bytes: child.bytes, shared: false))
+                }
             }
 
-            for name in ["dxmt-cache", "dxmt-pipelines", "dxmt-recipes"] { try collect(name, kind: .dxmt) }
-            // The existing Mesa disk-cache kind; the guest uses llvmpipe, not KosmicKrisp.
-            try collect("mesa", kind: .kosmicKrispShaders, under: ["home", ".cache"])
+            try collect("dxmt-cache", kind: .dxmtShaders)
+            try collect("dxmt-pipelines", kind: .dxmtPipelines)
+            try collect("dxmt-recipes", kind: .dxmtRecipes)
+            try collect("mesa", kind: .mesa, under: ["home", ".cache"])
             if removing {
                 // Preflight all trees and recheck ownership before the first unlink.
                 try verify()
@@ -163,7 +177,7 @@ public struct DarwinFEXShaderCaches: Sendable {
                 }
                 for cache in caches { try cache.node.remove(at: cache.parent, device: device) }
             }
-            return caches.map(\.entry)
+            return entries
         } ?? []
     }
 
@@ -227,6 +241,7 @@ public struct DarwinFEXShaderCaches: Sendable {
         let inode: ino_t
         let children: [Node]?
         let bytes: Int64
+        private(set) var keepDirectory = false
 
         init(_ name: String, at parent: Int32, info: stat, device: dev_t, depth: Int) throws {
             // DXMT's DB and chunks are flat. Allow Metal and Mesa subdirectories, but
@@ -261,6 +276,13 @@ public struct DarwinFEXShaderCaches: Sendable {
                 if file == "." || file == ".." { continue }
                 guard let child = try lookup(file, at: fd) else { continue } // A running renderer may prune a chunk.
                 let node = try Node(file, at: fd, info: child, device: device, depth: depth + 1)
+                // WSD stores crash recovery for the user's input source here. It is
+                // not a shader, and must survive a manual clear before the next run.
+                if depth == 0 && name == "dxmt-cache" && file == ".game-input-source.plist" {
+                    guard node.children == nil else { throw Failure.unsafeState }
+                    keepDirectory = true
+                    continue
+                }
                 guard node.bytes <= Int64.max - total else { throw Failure.unsafeState }
                 total += node.bytes
                 items.append(node)
@@ -286,6 +308,7 @@ public struct DarwinFEXShaderCaches: Sendable {
                 let fd = try Self.openDirectory(name, at: parent, inode: inode, device: device)
                 defer { close(fd) }
                 for child in children { try child.remove(at: fd, device: device) }
+                if keepDirectory { return }
             }
             guard let current = try lookup(name, at: parent), current.st_ino == inode, current.st_dev == device,
                   current.st_uid == getuid(), current.st_mode & 0o022 == 0,

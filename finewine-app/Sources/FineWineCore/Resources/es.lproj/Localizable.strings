@@ -1079,6 +1079,7 @@
 "shadercache.presets" = "Elegir un tamaño";
 "shadercache.unlimited" = "Sin límite";
 "shadercache.limits" = "Introduce un número entero o elige un tamaño. Cada límite se aplica por separado al reiniciar el programa. Sin límite, la caché puede llenar el disco.";
+"shadercache.fex_backends" = "DXMT usa el límite de archivos de Metal. WineD3D usa el límite de Mesa, aunque solo se elija para Direct3D 9.";
 "shadercache.legacy" = "Al elegir Sin límite, los motores antiguos siguen usando el último tamaño numérico.";
 "shadercache.shared_running" = "Cierra los programas de todos los prefijos antes de borrar las cachés compartidas.";
 "validation.shader_cache_limit" = "Introduce un número entero entre 1 y %@ GiB para cada caché de shaders.";
@@ -1098,6 +1099,9 @@
 "shadercache.kind.vkd3dProton" = "vkd3d-proton (Direct3D 12)";
 "shadercache.kind.dxvk" = "DXVK (Direct3D 9)";
 "shadercache.kind.dxmt" = "DXMT y Metal";
+"shadercache.kind.dxmtShaders" = "Traducciones de sombreadores de DXMT";
+"shadercache.kind.dxmtPipelines" = "Archivo de canalizaciones de DXMT";
+"shadercache.kind.dxmtRecipes" = "Recetas y bibliotecas locales de DXMT";
 "shadercache.kind.mtld3d" = "mtld3d (Direct3D 9)";
 "shadercache.kind.glDirect" = "GLDirect (OpenGL)";
 "shadercache.kind.metal" = "Metal";
@@ -1666,8 +1670,8 @@
 "config.health_collect_logs" = "Recopilar registros…";
 "config.health_open_last_log" = "Ver último registro";
 "config.health_footnote" = "Copia un resumen en Markdown sin tu nombre de usuario con hardware, pantallas, runtime, estado del prefijo y errores detectados, listo para pegar en un issue de GitHub.";
-"config.unreal_engine_videos_title" = "Unreal Engine videos (experimental)";
-"config.unreal_engine_videos_desc" = "Offers Unreal Engine Electra the system-memory NV12 video path needed by some macOS games. Per prefix, off by default; turn it off to restore the normal decoder path.";
+"config.unreal_engine_videos_title" = "Vídeos de Unreal Engine (experimental)";
+"config.unreal_engine_videos_desc" = "Ofrece a Electra de Unreal Engine la ruta de vídeo NV12 en memoria del sistema que algunos juegos necesitan en macOS. Se configura por prefijo y está desactivada de forma predeterminada. Desactívala para volver al decodificador habitual.";
 
 "gamefix.tag_on" = "Arreglos: sí";
 "gamefix.tag_off" = "Arreglos: no";

@@ -927,6 +927,7 @@
 "shadercache.presets" = "选择预设容量";
 "shadercache.unlimited" = "无限制";
 "shadercache.limits" = "输入整数或选择预设。两项上限独立计算，重启程序后生效。选择“无限制”可能占满磁盘。";
+"shadercache.fex_backends" = "DXMT 使用 Metal 管线归档上限。WineD3D 使用 Mesa 上限，即使只为 Direct3D 9 选择了 WineD3D。";
 "shadercache.legacy" = "选择“无限制”时，旧版图形后端仍使用上次设置的数值。";
 "shadercache.shared_running" = "请先退出所有容器中的程序，再清除共享缓存。";
 "validation.shader_cache_limit" = "请为每个着色器缓存输入 1 到 %@ 之间的整数（GiB）。";
@@ -946,6 +947,9 @@
 "shadercache.kind.vkd3dProton" = "vkd3d-proton（Direct3D 12）";
 "shadercache.kind.dxvk" = "DXVK（Direct3D 9）";
 "shadercache.kind.dxmt" = "DXMT 与 Metal";
+"shadercache.kind.dxmtShaders" = "DXMT 着色器翻译缓存";
+"shadercache.kind.dxmtPipelines" = "DXMT 管线归档";
+"shadercache.kind.dxmtRecipes" = "DXMT 本地配方和编译库";
 "shadercache.kind.mtld3d" = "mtld3d（Direct3D 9）";
 "shadercache.kind.glDirect" = "GLDirect（OpenGL）";
 "shadercache.kind.metal" = "Metal";
@@ -1667,8 +1671,8 @@
 "steam.err_runner_no_game" = "Steam 请求的 %@ 不在游戏文件夹内，因此无法向虚拟机公开。";
 "steam.err_runner_no_play" = "“%1$@”使用 %2$@ 运行程序，目前尚不支持运行 Steam 游戏。请更新 Seemless 后重试。";
 "steam.err_runner_no_vm_bridge" = "“%@”在虚拟机中运行程序，而当前 FineWine 的所有运行时都缺少适用于虚拟机的 Steam 桥接。请更新 FineWine 后重试。";
-"config.unreal_engine_videos_title" = "Unreal Engine videos (experimental)";
-"config.unreal_engine_videos_desc" = "Offers Unreal Engine Electra the system-memory NV12 video path needed by some macOS games. Per prefix, off by default; turn it off to restore the normal decoder path.";
+"config.unreal_engine_videos_title" = "虚幻引擎视频播放（实验性）";
+"config.unreal_engine_videos_desc" = "为虚幻引擎的 Electra 播放器提供部分游戏在 macOS 上所需的系统内存 NV12 视频通道。此选项按容器设置，默认关闭。关闭后恢复常规解码方式。";
 
 "gamefix.tag_on" = "游戏修正：开";
 "gamefix.tag_off" = "游戏修正：关";

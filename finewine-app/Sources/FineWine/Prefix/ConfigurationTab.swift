@@ -80,11 +80,15 @@ enum ConfigCategory: String, CaseIterable, Identifiable {
             if runner.showsRegistry {
                 visible += ["config.virtual_desktop_title", "config.virtual_desktop_desc", "config.width_label", "config.height_label"]
             }
+            if runner.showsPipelineArchive || runner.showsMesaGraphics {
+                visible += ["shadercache.card", "app.default", "shadercache.show", "shadercache.inherit",
+                            "shadercache.limits", "shadercache.presets", "shadercache.unlimited", "shadercache.total",
+                            "shadercache.none", "shadercache.clear", "shadercache.running", "shadercache.footnote", "runtime_dl.refresh"]
+            }
             if runner.showsPipelineArchive {
-                visible += ["config.pipeline_archive_title", "shadercache.card", "shadercache.archive_limit", "app.default",
-                            "shadercache.inherit", "shadercache.limits", "shadercache.presets", "shadercache.unlimited",
-                            "shadercache.kind.dxmt", "shadercache.total", "shadercache.none", "shadercache.clear",
-                            "shadercache.running", "shadercache.footnote", "runtime_dl.refresh"]
+                visible += ["config.pipeline_archive_title", "shadercache.archive_limit", "shadercache.kind.dxmtShaders",
+                            "shadercache.kind.dxmtPipelines", "shadercache.kind.dxmtRecipes", "shadercache.kind.metal"]
+                if runner.showsMesaGraphics { visible.append("shadercache.fex_backends") }
             }
             if !runner.fexGameFixKinds.isEmpty {
                 visible += ["config.game_fixes_title", "gamefix.choose_label", "app.default", "profile.off"]
@@ -695,7 +699,7 @@ struct ConfigurationTab: View {
                 }
                 if let problem = vkd3dProtonProblem { settingNote(problem) }
             }
-            if runner.showsPipelineArchive && !runner.usesMesa(for: draft) {
+            if runner.showsPipelineArchive {
                 if fex && (runner.showsDisplay || runner.showsRegistry) { Divider() }
                 Toggle(isOn: $draft.metalPipelineArchive) {
                     Text(l10n.tr("config.pipeline_archive_title"))
@@ -1407,11 +1411,6 @@ struct ShaderCacheCard: View {
     private var own: [ShaderCaches.Entry] { (entries ?? []).filter { !$0.shared } }
     private var shared: [ShaderCaches.Entry] { (entries ?? []).filter(\.shared) }
 
-    private func name(_ kind: ShaderCaches.Kind) -> String {
-        if runner.usesFEX && kind == .kosmicKrispShaders { return l10n.tr("shadercache.kind.mesa") }
-        return l10n.tr("shadercache.kind.\(kind.rawValue)")
-    }
-
     private func clear(includingShared: Bool) {
         busy = true
         Task {
@@ -1426,13 +1425,16 @@ struct ShaderCacheCard: View {
         let defaults = ShaderPreparation.cacheLimits(from: storedLimits)
         let limits = settings.shaderCacheLimits(defaults: defaults)
         let fex = runner.usesFEX
-        let mesa = fex ? runner.usesMesaCache(for: settings) : settings.vulkanDriver == .kosmickrisp
-        let dxmt = fex ? runner.showsPipelineArchive && !runner.usesMesa(for: settings)
+        // Budgets are editable for every installed backend. Only active backends
+        // validate and consume them, including WineD3D selected for D3D9 alone.
+        let mesa = fex ? runner.showsMesaGraphics : settings.vulkanDriver == .kosmickrisp
+        let dxmt = fex ? runner.showsPipelineArchive
             : (runtime?.effectiveGraphicsBackend(for: settings.graphicsBackend) ?? settings.graphicsBackend) == .dxmt
         let dxmtLimits = dxmt && (fex || runtime?.supportsDXMTArchiveLimits == true)
         let mesaLimits = mesa && (fex || runtime?.supportsShaderCacheLimits == true)
         let legacy = (dxmt && !dxmtLimits) || (mesa && !mesaLimits)
-        let invalid = fex ? (dxmt && settings.metalPipelineArchive && limits.archive.gib == nil) || (mesa && limits.mesa.gib == nil) : !limits.isValid
+        let invalid = fex ? (runner.usesPipelineArchive(for: settings) && limits.archive.gib == nil)
+                         || (runner.usesMesaCache(for: settings) && limits.mesa.gib == nil) : !limits.isValid
         Card(title: l10n.tr("shadercache.card"), symbol: "cpu", footnote: l10n.tr("shadercache.footnote")) {
             if dxmt || mesa || invalid {
                 if dxmt || (!fex && (mesa || limits.archive.gib == nil)) {
@@ -1449,6 +1451,10 @@ struct ShaderCacheCard: View {
                 if invalid {
                     Text(l10n.tr("validation.shader_cache_limit", String(ShaderCacheLimit.maximumGiB)))
                         .font(.footnote).foregroundStyle(.orange)
+                }
+                if fex && mesa && dxmt {
+                    Text(l10n.tr("shadercache.fex_backends"))
+                        .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 Text(l10n.tr("shadercache.inherit"))
                     .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -1523,7 +1529,7 @@ struct ShaderCacheCard: View {
     private func row(_ entry: ShaderCaches.Entry) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
-                Text(name(entry.kind))
+                Text(l10n.tr("shadercache.kind.\(entry.kind.rawValue)"))
                 Text(entry.url.lastPathComponent).font(.footnote).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
             Spacer()

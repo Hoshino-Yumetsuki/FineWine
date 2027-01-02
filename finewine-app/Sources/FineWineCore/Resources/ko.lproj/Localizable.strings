@@ -927,6 +927,7 @@
 "shadercache.presets" = "프리셋 선택";
 "shadercache.unlimited" = "무제한";
 "shadercache.limits" = "정수를 입력하거나 프리셋을 선택하세요. 프로그램을 다시 시작하면 한도가 각각 적용됩니다. 무제한으로 설정하면 디스크가 가득 찰 수 있습니다.";
+"shadercache.fex_backends" = "DXMT에는 Metal 아카이브 한도가 적용됩니다. WineD3D는 Direct3D 9에만 사용하더라도 Mesa 한도가 적용됩니다.";
 "shadercache.legacy" = "무제한을 선택해도 이전 버전의 백엔드는 마지막으로 지정한 용량을 사용합니다.";
 "shadercache.shared_running" = "공유 캐시를 지우려면 모든 프리픽스의 프로그램을 종료하세요.";
 "validation.shader_cache_limit" = "각 셰이더 캐시에 1~%@ GiB 사이의 정수를 입력하세요.";
@@ -946,6 +947,9 @@
 "shadercache.kind.vkd3dProton" = "vkd3d-proton (Direct3D 12)";
 "shadercache.kind.dxvk" = "DXVK (Direct3D 9)";
 "shadercache.kind.dxmt" = "DXMT 및 Metal";
+"shadercache.kind.dxmtShaders" = "DXMT 셰이더 변환 캐시";
+"shadercache.kind.dxmtPipelines" = "DXMT 파이프라인 아카이브";
+"shadercache.kind.dxmtRecipes" = "DXMT 로컬 레시피 및 라이브러리";
 "shadercache.kind.mtld3d" = "mtld3d (Direct3D 9)";
 "shadercache.kind.glDirect" = "GLDirect (OpenGL)";
 "shadercache.kind.metal" = "Metal";
@@ -1651,8 +1655,8 @@
 "steam.err_runner_no_game" = "Steam이 요청한 %@가 게임 폴더 밖에 있어 가상 머신에 노출할 수 없습니다.";
 "steam.err_runner_no_play" = "“%1$@”는 %2$@로 실행하지만 아직 Steam 게임을 실행할 수 없습니다. Seemless를 업데이트한 뒤 다시 시도하세요.";
 "steam.err_runner_no_vm_bridge" = "“%@”는 가상 머신에서 실행하지만 가상 머신용 Steam 브리지가 포함된 FineWine 런타임이 없습니다. FineWine을 업데이트한 뒤 다시 시도하세요.";
-"config.unreal_engine_videos_title" = "Unreal Engine videos (experimental)";
-"config.unreal_engine_videos_desc" = "Offers Unreal Engine Electra the system-memory NV12 video path needed by some macOS games. Per prefix, off by default; turn it off to restore the normal decoder path.";
+"config.unreal_engine_videos_title" = "언리얼 엔진 동영상 재생(실험적)";
+"config.unreal_engine_videos_desc" = "일부 게임이 macOS에서 필요로 하는 시스템 메모리 NV12 동영상 경로를 언리얼 엔진 Electra에 제공합니다. 프리픽스별 설정이며 기본값은 꺼짐입니다. 끄면 일반 디코딩 방식으로 돌아갑니다.";
 
 "gamefix.tag_on" = "게임 수정: 켬";
 "gamefix.tag_off" = "게임 수정: 끔";

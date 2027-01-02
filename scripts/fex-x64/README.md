@@ -241,8 +241,12 @@ DXMT is the default and the only D3D12 option. With `fex.mesa-graphics.v1`,
 WineD3D is a **software** fallback for D3D9/11 (Mesa llvmpipe), not DXVK.
 With `fex.d3d9-split.v1`, explicitly choosing WineD3D in the existing D3D9
 picker keeps D3D11/12 on DXMT. Leave D3D9 at **Default** to avoid loading Mesa
-for a DXMT-only game. Both paths reuse the shared cache controls. Only the
-private guest Mesa cache is cleared; live snapshots omit this regenerable cache.
+for a DXMT-only game. Both paths reuse the shared cache controls. A verified
+backend's budget can be edited before it is selected; only active backends use
+it. The cache card counts the DXMT translation database, nested private Metal
+caches, pipeline archives, local recordings and guest Mesa separately. Clearing
+these does not touch a shared Metal cache or input-source recovery. Live
+snapshots omit the regenerable Mesa cache.
 The existing environment editor supports `MESA_SHADER_CACHE_MAX_SIZE` in M/G
 or `unlimited`, plus `0` or `1` for `FINEWINE_MAC_DROPDOWNS`,
 `FINEWINE_AUDIO_FOLLOW_OUTPUT` and `FINEWINE_FORCE_ACTIVATION` with an

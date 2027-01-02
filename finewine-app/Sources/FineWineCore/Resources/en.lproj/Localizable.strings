@@ -1081,6 +1081,7 @@
 "shadercache.presets" = "Choose a preset";
 "shadercache.unlimited" = "Unlimited";
 "shadercache.limits" = "Enter a whole number or choose a preset. Each limit applies separately after restart. Unlimited allows the cache to fill the disk.";
+"shadercache.fex_backends" = "DXMT uses the Metal archive limit. WineD3D uses the Mesa limit, even when selected only for Direct3D 9.";
 "shadercache.legacy" = "Older backends use the last numeric size when Unlimited is selected.";
 "shadercache.shared_running" = "Quit programs in all prefixes before clearing shared caches.";
 "validation.shader_cache_limit" = "Enter a whole number from 1 to %@ GiB for each shader cache.";
@@ -1100,6 +1101,9 @@
 "shadercache.kind.vkd3dProton" = "vkd3d-proton (Direct3D 12)";
 "shadercache.kind.dxvk" = "DXVK (Direct3D 9)";
 "shadercache.kind.dxmt" = "DXMT and Metal";
+"shadercache.kind.dxmtShaders" = "DXMT shader translations";
+"shadercache.kind.dxmtPipelines" = "DXMT pipeline archive";
+"shadercache.kind.dxmtRecipes" = "Local DXMT recipes and libraries";
 "shadercache.kind.mtld3d" = "mtld3d (Direct3D 9)";
 "shadercache.kind.glDirect" = "GLDirect (OpenGL)";
 "shadercache.kind.metal" = "Metal";

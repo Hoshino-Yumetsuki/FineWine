@@ -86,10 +86,10 @@ final class DarwinFEXShaderCachesTests: XCTestCase {
             return Int64(DEV_BSIZE) * info.st_blocks
         }
         let entries = try caches.entries(for: prefix)
-        XCTAssertEqual(entries.map { $0.url.lastPathComponent }, ["dxmt-cache", "dxmt-pipelines", "mesa"])
-        XCTAssertEqual(entries.map(\.kind), [.dxmt, .dxmt, .kosmicKrispShaders])
+        XCTAssertEqual(entries.map { $0.url.lastPathComponent }, ["dxmt-cache", "com.apple.metal", "dxmt-pipelines", "mesa"])
+        XCTAssertEqual(entries.map(\.kind), [.dxmtShaders, .metal, .dxmtPipelines, .mesa])
         XCTAssertTrue(entries.allSatisfy { !$0.shared })
-        XCTAssertEqual(entries.map(\.bytes), [allocated(database) + allocated(nested), allocated(archive),
+        XCTAssertEqual(entries.map(\.bytes), [allocated(database), allocated(nested), allocated(archive),
                                              allocated(shader) + allocated(index)])
         XCTAssertEqual(try caches.clear(for: prefix), entries.map(\.url))
         XCTAssertTrue(try caches.entries(for: prefix).isEmpty)
@@ -97,6 +97,40 @@ final class DarwinFEXShaderCachesTests: XCTestCase {
         XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: sibling.path), prefix.directory.path)
         for url in kept + [metadata, owner] { XCTAssertTrue(fm.fileExists(atPath: url.path), url.path) }
         for url in entries.map(\.url) { XCTAssertFalse(fm.fileExists(atPath: url.path)) }
+    }
+
+    func testPrivateMetalSubtreesAndRecoveryAreNotPartOfTheTranslationDatabase() throws {
+        try claim()
+        let cache = database.deletingLastPathComponent()
+        let recovery = cache.appendingPathComponent(".game-input-source.plist")
+        let saved = Data(repeating: 9, count: 4096)
+        try write(recovery, data: saved)
+        XCTAssertTrue(try caches.entries(for: prefix).isEmpty)
+        XCTAssertTrue(try caches.clear(for: prefix).isEmpty)
+        for folder in ShaderCaches.metalFolders {
+            try write(cache.appendingPathComponent(folder + "/content"))
+        }
+        try write(state.appendingPathComponent("dxmt-recipes/test.metallib"))
+        var entries = try caches.entries(for: prefix)
+        XCTAssertEqual(entries.map(\.kind), [.metal, .metal, .metal, .dxmtRecipes])
+        XCTAssertEqual(entries.dropLast().map { $0.url.lastPathComponent }, ShaderCaches.metalFolders.sorted())
+        XCTAssertTrue(entries.allSatisfy { !$0.shared && $0.bytes > 0 })
+        try write(database)
+        entries = try caches.entries(for: prefix)
+        XCTAssertEqual(entries.first?.kind, .dxmtShaders)
+        XCTAssertEqual(entries.first?.bytes, entries.last?.bytes)
+        XCTAssertEqual(try caches.clear(for: prefix), entries.map(\.url))
+        XCTAssertFalse(fm.fileExists(atPath: database.path))
+        XCTAssertTrue(try caches.clear(for: prefix).isEmpty)
+        XCTAssertEqual(try Data(contentsOf: recovery), saved)
+    }
+
+    func testUnsafeNestedMetalFileFailsBeforeClearingOtherTrees() throws {
+        try seed()
+        let metal = state.appendingPathComponent("dxmt-cache/com.apple.metal")
+        try fm.createSymbolicLink(at: metal, withDestinationURL: temp)
+        refused()
+        XCTAssertTrue(fm.fileExists(atPath: archive.path))
     }
 
     func testMesaOnlyDoesNotCreateOrRemoveItsParents() throws {

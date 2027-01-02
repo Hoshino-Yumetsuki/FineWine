@@ -86,6 +86,10 @@ enum RunnerSettings: Equatable, Sendable {
         })
     }
 
+    func usesPipelineArchive(for settings: PrefixSettings) -> Bool {
+        showsPipelineArchive && !usesMesa(for: settings) && settings.metalPipelineArchive
+    }
+
     func usesMesaCache(for settings: PrefixSettings) -> Bool {
         usesMesa(for: settings) || (showsSplitD3D9 && DarwinFEXGraphics.separateD3D9(settings))
     }
@@ -184,7 +188,7 @@ enum RunnerSettings: Equatable, Sendable {
         if usesMesaCache(for: settings) && !settings.useGlobalMesaShaderLimit {
             visible.mesaShaderLimit = settings.mesaShaderLimit
         }
-        if !usesMesa(for: settings) && showsPipelineArchive && settings.metalPipelineArchive && !settings.useGlobalPipelineArchiveLimit {
+        if usesPipelineArchive(for: settings) && !settings.useGlobalPipelineArchiveLimit {
             visible.pipelineArchiveLimit = settings.pipelineArchiveLimit
         }
         var problems = visible.validationProblems()

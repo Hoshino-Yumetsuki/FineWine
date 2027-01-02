@@ -920,6 +920,7 @@
 "shadercache.presets" = "اختيار حجم جاهز";
 "shadercache.unlimited" = "بلا حد";
 "shadercache.limits" = "أدخل عددًا صحيحًا أو اختر حجمًا جاهزًا. يُطبّق كل حد على حدة بعد إعادة تشغيل البرنامج. قد يمتلئ القرص عند اختيار «بلا حد».";
+"shadercache.fex_backends" = "يستخدم DXMT حد أرشيف Metal. ويستخدم WineD3D حد Mesa حتى عند اختياره لـ Direct3D 9 فقط.";
 "shadercache.legacy" = "عند اختيار «بلا حدود»، تستخدم المحركات القديمة آخر حجم رقمي تم تحديده.";
 "shadercache.shared_running" = "أغلق البرامج في جميع الحاويات قبل مسح الذاكرة المؤقتة المشتركة.";
 "validation.shader_cache_limit" = "أدخل عددًا صحيحًا من 1 إلى %@ GiB لكل ذاكرة تخزين مؤقت للمظللات.";
@@ -939,6 +940,9 @@
 "shadercache.kind.vkd3dProton" = "vkd3d-proton (Direct3D 12)";
 "shadercache.kind.dxvk" = "DXVK (Direct3D 9)";
 "shadercache.kind.dxmt" = "DXMT وMetal";
+"shadercache.kind.dxmtShaders" = "ذاكرة ترجمة المظللات في DXMT";
+"shadercache.kind.dxmtPipelines" = "أرشيف خطوط المعالجة في DXMT";
+"shadercache.kind.dxmtRecipes" = "وصفات DXMT ومكتباته المحلية";
 "shadercache.kind.mtld3d" = "mtld3d (Direct3D 9)";
 "shadercache.kind.glDirect" = "GLDirect (OpenGL)";
 "shadercache.kind.metal" = "Metal";
@@ -1653,8 +1657,8 @@
 "steam.err_runner_no_game" = "طلب Steam الملف %@ وهو خارج مجلد اللعبة، لذا لا يمكن إظهاره للآلة الافتراضية.";
 "steam.err_runner_no_play" = "يشغّل «%1$@» برامجه عبر %2$@ الذي لا يدعم تشغيل ألعاب Steam بعد. حدّث Seemless ثم أعد المحاولة مرة أخرى.";
 "steam.err_runner_no_vm_bridge" = "يشغّل «%@» برامجه في آلة افتراضية، ولا تحتوي أي بيئة تشغيل في FineWine على جسر Steam للآلات الافتراضية (VM). حدّث FineWine ثم أعد المحاولة مرة أخرى.";
-"config.unreal_engine_videos_title" = "Unreal Engine videos (experimental)";
-"config.unreal_engine_videos_desc" = "Offers Unreal Engine Electra the system-memory NV12 video path needed by some macOS games. Per prefix, off by default; turn it off to restore the normal decoder path.";
+"config.unreal_engine_videos_title" = "فيديو Unreal Engine (تجريبي)";
+"config.unreal_engine_videos_desc" = "يتيح لمشغل Electra في Unreal Engine مسار فيديو NV12 في ذاكرة النظام الذي تحتاج إليه بعض الألعاب على macOS. يُضبط لكل بادئة ويكون معطلاً افتراضياً. عطّله لاستعادة طريقة فك الترميز المعتادة.";
 
 "gamefix.tag_on" = "إصلاحات اللعبة: مفعّلة";
 "gamefix.tag_off" = "إصلاحات اللعبة: متوقفة";

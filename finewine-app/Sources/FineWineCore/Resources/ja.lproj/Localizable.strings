@@ -927,6 +927,7 @@
 "shadercache.presets" = "プリセットを選択";
 "shadercache.unlimited" = "無制限";
 "shadercache.limits" = "整数を入力するかプリセットを選択します。上限はそれぞれプログラムの再起動後に適用されます。無制限にするとディスクの空き容量がなくなる場合があります。";
+"shadercache.fex_backends" = "DXMT には Metal アーカイブの上限が適用されます。WineD3D は、Direct3D 9 にのみ使用する場合でも Mesa の上限を使用します。";
 "shadercache.legacy" = "「無制限」を選んでも、古いバックエンドでは最後に指定した容量が使われます。";
 "shadercache.shared_running" = "共有キャッシュを消去するには、すべてのプレフィックスのプログラムを終了してください。";
 "validation.shader_cache_limit" = "各シェーダーキャッシュに 1〜%@ GiB の整数を入力してください。";
@@ -946,6 +947,9 @@
 "shadercache.kind.vkd3dProton" = "vkd3d-proton（Direct3D 12）";
 "shadercache.kind.dxvk" = "DXVK（Direct3D 9）";
 "shadercache.kind.dxmt" = "DXMT と Metal";
+"shadercache.kind.dxmtShaders" = "DXMT シェーダー変換キャッシュ";
+"shadercache.kind.dxmtPipelines" = "DXMT パイプラインアーカイブ";
+"shadercache.kind.dxmtRecipes" = "DXMT のローカルレシピとライブラリ";
 "shadercache.kind.mtld3d" = "mtld3d（Direct3D 9）";
 "shadercache.kind.glDirect" = "GLDirect（OpenGL）";
 "shadercache.kind.metal" = "Metal";
@@ -1651,8 +1655,8 @@
 "steam.err_runner_no_game" = "Steam が要求した %@ はゲームフォルダ外にあるため、仮想マシンに公開できません。";
 "steam.err_runner_no_play" = "「%1$@」は %2$@ で実行しますが、まだ Steam ゲームの起動に対応していません。Seemless を更新して再試行してください。";
 "steam.err_runner_no_vm_bridge" = "「%@」は仮想マシンで実行しますが、仮想マシン用 Steam ブリッジを備えた FineWine ランタイムがありません。FineWine を更新して再試行してください。";
-"config.unreal_engine_videos_title" = "Unreal Engine videos (experimental)";
-"config.unreal_engine_videos_desc" = "Offers Unreal Engine Electra the system-memory NV12 video path needed by some macOS games. Per prefix, off by default; turn it off to restore the normal decoder path.";
+"config.unreal_engine_videos_title" = "Unreal Engine の動画再生（実験的）";
+"config.unreal_engine_videos_desc" = "一部のゲームで macOS 上の再生に必要な、システムメモリ経由の NV12 動画パスを Unreal Engine の Electra に提供します。プレフィックスごとに設定でき、デフォルトはオフです。オフにすると通常のデコードに戻ります。";
 
 "gamefix.tag_on" = "ゲームの修正：オン";
 "gamefix.tag_off" = "ゲームの修正：オフ";
