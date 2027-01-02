@@ -919,6 +919,26 @@ linear, MINIMUM and MAXIMUM on each of static DXIL (mips 0–3), heap DXBC
 and static DXBC (both mip 0). A standalone `d3d12-minmax: ok` can hide a
 skipped DXIL path. The suite does not count a skip or duplicate as a pass.
 
+The DX12 suite also requests **FL11_1** explicitly for
+`fex-x64-d3d12-resize`. It reuses one device across three windows, six
+swapchains and six resizes, validating 42 frames, two opposite corner samples
+per frame, completion fences and WSD buffer attachments at both sizes. This
+is not a screen capture. Invoking the probe directly without `--fl11-1`
+requires FL12_0; it will not silently downgrade an unsupported request.
+
+For the separate, windowless event-order regression run:
+
+```sh
+python3 -IB tests/runtime/fex-x64-frame-order.py "$RT" --work "$(mktemp -d)/order"
+```
+
+An optional `--baseline` must be a pre-ordering runner. In an extended WSD
+session the window server returns the most recent SET_FRAME sequence on each
+native correction. Wine retains a newer move or size independently, including
+while a correction is queued on a window thread. It still accepts subsequent
+native edits. The sequence is not a frame counter for rendering, a timer or
+an acknowledgement fence; a legacy peer keeps its original message layout.
+
 ### Service dispatcher startup
 
 `python3 -IB tests/runtime/fex-x64-scm.py "$RT" --work "$(mktemp -d)/scm"`

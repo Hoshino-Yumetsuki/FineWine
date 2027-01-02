@@ -12,13 +12,7 @@
  * Arguments, for use by hand: "show" shows the two 256x256 windows without activating them
  * (the default leaves them hidden); "rate" also counts how many frames are presented in two
  * seconds at sync interval 1, without and with the waitable object, in shown windows. */
-#define COBJMACROS
-#define WIDL_C_INLINE_WRAPPERS   /* gives the C wrappers for methods that return a struct */
-#include <windows.h>
-#include <d3d12.h>
-#include <dxgi1_4.h>
-#include <stdio.h>
-#include <string.h>
+#include "d3d12-probe.h"
 
 #define CHECK(hr, what) do { if (FAILED(hr)) { printf("d3d12-clear: %s failed 0x%08lx\n", what, (unsigned long)(hr)); return 1; } } while (0)
 
@@ -32,12 +26,6 @@ static int wait_for_gpu(ID3D12Device *device, ID3D12CommandQueue *queue)
     DWORD w = WaitForSingleObject(event, 20000);
     ID3D12Fence_Release(fence); CloseHandle(event);
     return w == WAIT_OBJECT_0;
-}
-
-static void pump_messages(void)
-{
-    MSG msg;
-    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
 }
 
 /* Clears the current back buffer of a swap chain on the GPU, the way a game renders a frame:

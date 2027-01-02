@@ -84,6 +84,8 @@ D3D12 = {name: (('-ld3d12', '-ldxgi', '-ldxguid', '-luuid', '-ld3dcompiler_47'),
 D3D12['d3d12-guards'] = (('-ld3d12', '-ldxgi', '-ldxguid', '-luuid'),
                         rb'ok \([1-9]\d* monitor\(s\); node 1 refused with 0x[0-9a-f]+; '
                         rb'1_0_CORE device; destruction callback ran once\)')
+D3D12['fex-x64-d3d12-resize'] = (('-ld3d12', '-ldxgi', '-ldxguid', '-luuid', '-luser32'),
+                                 rb'PASS chains=6 resizes=6 frames=42 samples=84 drains=48')
 
 
 def build(smoke, home, probes):
@@ -274,6 +276,8 @@ def exercise(smoke, home, probes):
         # finish waits for the tree and checks both the CLI status and the
         # complete DWORD result. Only then may the next file use this prefix.
         args = ('--many',) if name == 'd3d12-timestamps' else ()
+        if name == 'fex-x64-d3d12-resize':
+            args = ('--fl11-1',)  # DXMT's actual maximum; no implied 12_0 support.
         if name == 'fex-x64-invalid-instruction':
             args = ('--all',)
         if name == 'fex-x64-window-edges':
@@ -293,6 +297,19 @@ def exercise(smoke, home, probes):
         elif marker is not None:
             smoke.require(name, re.fullmatch(re.escape(name.encode()) + rb': ' + marker, last),
                           f'missing success marker in stdout: {output[-512:]!r}')
+        if name == 'fex-x64-d3d12-resize':
+            # Success and GPU readback alone don't prove the display saw the chain.
+            # Look only at Neptune (high buffer IDs), never the GDI base image.
+            stderr = smoke.log(name, 'stderr').read_bytes()
+            mapped = re.findall(rb'buffer (\d+) (128x96|256x144) stride \d+ fmt 2 mapped ', stderr)
+            extents = {size for buffer, size in mapped if int(buffer) & 0x80000000}
+            smoke.require(name, extents == {b'128x96', b'256x144'} and b': overlay plane created' in stderr,
+                          'missing WSD D3D attachments before or after resize')
+            frames = [line for line in lines if line.startswith(name.encode() + b': frame=')]
+            smoke.require(name, len(frames) == 42, 'missing GPU samples')
+            for i, line in enumerate(frames, 1):
+                pixel = bytes((i * 37 % 256, (i * 73 + 17) % 256, (i * 109 + 41) % 256, 255)).hex()
+                smoke.require(name, line.endswith(f'rgba={pixel} p0={pixel} p1={pixel}'.encode()), 'wrong frame color')
         if name == 'd3d12-dxil-draw':
             for point in (b'draw, texture', b'draw, null', b'draw, constant', b'compute, int64'):
                 smoke.require(name, any(line.startswith(point + b' (') and line.endswith(b': ok') for line in lines),
@@ -321,7 +338,7 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--bridges', action='store_true', help='also exercise network, WASAPI, DXMT RGB32, D3D11 layouts and fences')
     group.add_argument('--only-d3d12', action='store_true',
-                       help='only D3D12 levels, SM6.0 draw/compute, indirect commands, timestamps and guards')
+                       help='only D3D12 levels, SM6.0 draw/compute, indirect commands, timestamps, swapchain resizing and guards')
     group.add_argument('--only-text', action='store_true', help='check font fallback and visible RichEdit child painting')
     group.add_argument('--only-windows', action='store_true', help='check Win32 popups, WSD composition and native parents')
     group.add_argument('--only-bridges', action='store_true', help='exercise only the platform probes')
