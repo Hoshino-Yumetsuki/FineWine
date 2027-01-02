@@ -68,11 +68,11 @@ class Wire:
                     if self.capabilities and data[8:] == struct.pack('<I', 0x46574331):
                         reply += (self.capabilities,)
                     send(EV_HELLO, f'{len(reply)}I', *reply)
-                elif kind == PRESENT:
-                    buf, serial = struct.unpack_from('<IQ', data, 4)
-                    send(EV_RELEASE, 'IIQ', buf, 0, serial)
                 else:
                     self.request(self.cases, slots, kind, data, send)
+                    if kind == PRESENT:
+                        buf, serial = struct.unpack_from('<IQ', data, 4)
+                        send(EV_RELEASE, 'IIQ', buf, 0, serial)
                 await writer.drain()
         except Exception as exc:
             self.errors.append(repr(exc))

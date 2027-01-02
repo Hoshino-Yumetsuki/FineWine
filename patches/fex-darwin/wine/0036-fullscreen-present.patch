@@ -1,0 +1,30 @@
+wineobelisk: present the visible fullscreen rectangle
+
+The last windowed width and height describe what the host restores on
+exit. Cropping a fullscreen DIB to that size can leave just the top
+left of the image. Use the current visible size while fullscreen and
+keep the windowed frame cache intact.
+
+Test: tests/runtime/fex-x64-fullscreen-frame.py
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -539,5 +539,13 @@
+     x0 = max( 0, -rect->left );
+     y0 = max( 0, -rect->top );
+-    width = min( win->width, surf_width - min( (UINT)x0, surf_width ));
+-    height = min( win->height, surf_height - min( (UINT)y0, surf_height ));
++    /* The cached frame stays windowed until fullscreen ends. */
++    width = win->width;
++    height = win->height;
++    if (win->fullscreen && win->shown)
++    {
++        width = win->visible.right - win->visible.left;
++        height = win->visible.bottom - win->visible.top;
++    }
++    width = min( width, surf_width - min( (UINT)x0, surf_width ));
++    height = min( height, surf_height - min( (UINT)y0, surf_height ));
+     if (!width || !height) goto skipped;

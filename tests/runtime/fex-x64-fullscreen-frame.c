@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
-/* Report USER32 rectangles for comparison with the socket-only WSD peer. */
+/* Compare USER32 rectangles and presented GDI buffers with the socket-only WSD peer. */
 #define _WIN32_WINNT 0x0a00
 #include <windows.h>
 #include <stdio.h>
@@ -20,8 +20,24 @@ static const struct frame {
 static void report(HWND hwnd, const char *title)
 {
     RECT rect;
+    HDC dc;
+    MSG msg;
     REQUIRE(IsWindowVisible(hwnd) && !IsIconic(hwnd) && GetActiveWindow() != hwnd);
     REQUIRE(GetWindowRect(hwnd, &rect));
+
+    /* Mark this draw separately from any repaint caused by changing size.
+     * An idle wait flushes Wine's dirty window surfaces, unlike GdiFlush. */
+    REQUIRE(SetWindowTextA(hwnd, "FWFullscreen:draw"));
+    REQUIRE((dc = GetDC(hwnd)) != NULL);
+    REQUIRE(PatBlt(dc, 0, 0, rect.right - rect.left, rect.bottom - rect.top, WHITENESS));
+    REQUIRE(ReleaseDC(hwnd, dc));
+    while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE))
+    {
+        REQUIRE(msg.message != WM_QUIT);
+        DispatchMessageA(&msg);
+    }
+    REQUIRE(MsgWaitForMultipleObjectsEx(0, NULL, 0, QS_ALLINPUT, MWMO_INPUTAVAILABLE) != WAIT_FAILED);
+    REQUIRE(SetWindowTextA(hwnd, "FWFullscreen:done"));
     printf("%s %ld %ld %ld %ld\n", title, rect.left, rect.top,
            rect.right - rect.left, rect.bottom - rect.top);
 }
