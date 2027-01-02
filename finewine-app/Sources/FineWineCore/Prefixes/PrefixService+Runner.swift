@@ -294,7 +294,7 @@ extension PrefixService {
         let policy: DarwinFEXLaunchPolicy.Invocation?
         if case .path = item {
             policy = try .init(runtime: setup.runtime, isCommand: program.isCommand, arguments: program.arguments,
-                               environment: environment)
+                               environment: environment, installed: setup.target == RuntimeStore.fexTarget ? (program, prefix) : nil)
         } else {
             policy = nil // FEX app keys are probes, not installed games.
         }

@@ -105,7 +105,8 @@ public struct SteamClient: Equatable, Sendable {
     /// own settings files; nothing is changed.
     public func launchOptionProblems(forTool tool: String) -> [LaunchOptionProblem] {
         guard let config = try? String(contentsOf: root.appendingPathComponent("config/config.vdf"), encoding: .utf8) else { return [] }
-        let mapped = Set(Self.blocks(in: config).filter { Self.value(of: "name", inACF: $0.body) == tool }.map(\.key))
+        let mapped = Set(Self.blocks(in: config, under: "CompatToolMapping")
+            .filter { Self.value(of: "name", inACF: $0.body) == tool }.map(\.key))
         guard !mapped.isEmpty else { return [] }
         return launchOptions(of: mapped).compactMap { appID, value -> LaunchOptionProblem? in
             guard Self.steamCannotStart(value) else { return nil }
@@ -125,7 +126,7 @@ public struct SteamClient: Equatable, Sendable {
         let users = (try? FileManager.default.contentsOfDirectory(at: root.appendingPathComponent("userdata"), includingPropertiesForKeys: nil)) ?? []
         for user in users {
             guard let text = try? String(contentsOf: user.appendingPathComponent("config/localconfig.vdf"), encoding: .utf8) else { continue }
-            for block in Self.blocks(in: text) where appIDs.contains(block.key) {
+            for block in Self.blocks(in: text, under: "apps") where appIDs.contains(block.key) {
                 if let value = Self.value(of: "LaunchOptions", inACF: block.body), !value.isEmpty { options[block.key] = value }
             }
         }
@@ -144,25 +145,28 @@ public struct SteamClient: Equatable, Sendable {
         return name.allSatisfy { $0 == "_" || $0.isLetter || $0.isNumber }
     }
 
-    /// Every `"<number>" { … }` block in a file of Valve's text format, at any depth, with the
-    /// lines directly inside it (not those of blocks inside it).
-    static func blocks(in text: String) -> [(key: String, body: String)] {
+    /// Only direct numbered children of the requested section. An unrelated numeric
+    /// block with the same ID must not select a tool or block a game's Play button.
+    private static func blocks(in text: String, under section: String) -> [(key: String, body: String)] {
         var found: [(String, String)] = []
         var stack: [(key: String?, lines: [String])] = []
         var pending: String?
-        for line in text.components(separatedBy: .newlines) {
+        for line in text.split(whereSeparator: \.isNewline) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed == "{" {
-                stack.append((pending.flatMap { $0.allSatisfy(\.isNumber) && !$0.isEmpty ? $0 : nil }, []))
+                stack.append((pending, []))
                 pending = nil
             } else if trimmed == "}" {
-                if let top = stack.popLast(), let key = top.key { found.append((key, top.lines.joined(separator: "\n"))) }
+                if let top = stack.popLast(), let key = top.key, !key.isEmpty, key.allSatisfy(\.isNumber),
+                   stack.last?.key?.caseInsensitiveCompare(section) == .orderedSame {
+                    found.append((key, top.lines.joined(separator: "\n")))
+                }
                 pending = nil
             } else {
                 let parts = trimmed.components(separatedBy: "\"")
                 // a lone "name" opens a block on the next line; "key" "value" is a value
                 if parts.count == 3, parts[0].isEmpty, parts[2].isEmpty { pending = parts[1] } else { pending = nil }
-                if !stack.isEmpty { stack[stack.count - 1].lines.append(line) }
+                if !stack.isEmpty { stack[stack.count - 1].lines.append(trimmed) }
             }
         }
         return found
@@ -446,6 +450,7 @@ final class LockedBox<Value>: @unchecked Sendable {
 extension WineRuntime {
     /// The runtime's bridge to the Mac's Steam (`scripts/build-steam-bridge.sh`), if it has one.
     public var steamBridge: URL? {
+        guard id != RuntimeStore.fexRunnerID else { return nil }
         let folder = root.appendingPathComponent("lib/steam-bridge", isDirectory: true)
         let fm = FileManager.default
         guard fm.fileExists(atPath: folder.appendingPathComponent("wine/lsteamclient.dll").path),
@@ -589,6 +594,17 @@ extension PrefixService {
         prefixes.list().first { $0.metadata.steamAppID == appID }
     }
 
+    private func macSteamPrefix(appID: String) throws -> Prefix? {
+        let matches = prefixes.list().filter { $0.metadata.steamAppID == appID }
+        // A local FEX binding is not a Mac compatibility-tool target, even if a
+        // second prefix sorts first or the selected FEX runtime is no longer present.
+        // Never mount a Mac game over it, pick a VM target or stage the Wine bridge.
+        if let existing = matches.first(where: \.isFEXMetadataPrefix) {
+            throw FineWineError(tr("runner.err_wine_only", existing.name, RuntimeStore.fexRunnerID))
+        }
+        return matches.first
+    }
+
     /// The runtime new Steam prefixes get: the first usable one that has the bridge.
     public func steamRuntime() -> WineRuntime? {
         runtimes.list().first { $0.problems().isEmpty && $0.steamBridge != nil }
@@ -598,7 +614,7 @@ extension PrefixService {
     public func prepareSteamPrefix(for run: SteamRun, client: SteamClient,
                                    progress: (@Sendable (String) -> Void)? = nil) throws -> (prefix: Prefix, program: Program) {
         var prefix: Prefix
-        if let existing = steamPrefix(appID: run.appID) {
+        if let existing = try macSteamPrefix(appID: run.appID) {
             prefix = existing
         } else {
             guard let runtime = steamRuntime() else { throw FineWineError(tr("steam.err_no_runtime")) }
@@ -629,7 +645,7 @@ extension PrefixService {
     /// before this listed each one under the game's name. Changes nothing in other prefixes.
     @discardableResult
     public func removeSteamHelperPrograms(from prefix: Prefix) throws -> Prefix {
-        guard prefix.isSteamPrefix else { return prefix }
+        guard prefix.isSteamPrefix, !prefix.isFEXMetadataPrefix else { return prefix }
         let helpers = prefix.metadata.programs.filter { !$0.isCommand && SteamRun.isListedSteamHelper($0, inPrefix: prefix.directory) }
         guard !helpers.isEmpty else { return prefix }
         var updated = prefix
@@ -647,7 +663,10 @@ extension PrefixService {
            program.windowsPath.lowercased().hasPrefix(SteamVM.guestGameFolder(appID: appID).lowercased() + "\\") {
             return SteamRun.steamLaunchURL(appID: appID)
         }
-        guard prefix.isSteamPrefix, let appID = prefix.metadata.steamAppID,
+        // The Wine path heuristic below treats a literal "steamapps" component as
+        // a Mac library. FEX's installed C: lives outside the metadata directory and
+        // must go through launch --path and the runner's locked installation check.
+        guard !prefix.isFEXMetadataPrefix, prefix.isSteamPrefix, let appID = prefix.metadata.steamAppID,
               !SteamRun.isListedSteamHelper(program, inPrefix: prefix.directory),
               let exe = WindowsPath.macURL(for: program.windowsPath, inPrefix: prefix.directory),
               exe.standardizedFileURL.pathComponents.contains(where: { $0.lowercased() == "steamapps" }) else { return nil }
@@ -657,6 +676,7 @@ extension PrefixService {
     /// Puts what the game needs to find Steam into the prefix's Steam folder: the bridge's
     /// Windows half (Wine only loads it from a file) with the helper, and Valve's client files.
     public func stageSteamBridge(from runtime: WineRuntime, valve: ValveClientFiles, in prefix: Prefix) throws {
+        try prefixes.requireDirectoryOperation(prefix)
         guard let bridge = runtime.steamBridge else { throw FineWineError(tr("steam.err_no_runtime")) }
         let fm = FileManager.default
         let folder = prefix.directory.appendingPathComponent(SteamRun.steamFolderInPrefix, isDirectory: true)
@@ -795,10 +815,11 @@ extension PrefixService {
     public func runForSteam(_ run: SteamRun, client: SteamClient = .standard(),
                             log: (@Sendable (String) -> Void)? = nil) throws -> Int32 {
         log?("app \(run.appID): \(run.executable.path)")
+        let existing = try macSteamPrefix(appID: run.appID)
         // FineWine's rows on the game's Steam page, in Steam's language as it is now.
         NotProtonSettingsPage(client: client).refresh()
         // A prefix on a runner: the game runs in the runner's VM (SteamPlay+Runner).
-        if let existing = steamPrefix(appID: run.appID), isOnRunner(existing) {
+        if let existing, isOnRunner(existing) {
             return try runForSteamOnRunner(run, prefix: existing, client: client, log: log)
         }
         let (stored, program) = try prepareSteamPrefix(for: run, client: client) { log?($0) }

@@ -280,6 +280,7 @@ public struct NotProtonSettingsPage: Sendable {
     public static let fileName = "50-finewine.conf"
     /// The first line, which marks the file as FineWine's.
     static let marker = "# Written by FineWine"
+    private static func header(for tool: String) -> String { "\(marker), for its Steam tool \"\(tool)\"," }
 
     /// NotProton's support folder.
     public let support: URL
@@ -310,10 +311,22 @@ public struct NotProtonSettingsPage: Sendable {
     public var state: State {
         guard FileManager.default.fileExists(atPath: support.path), let version = notProtonVersion else { return .noNotProton }
         guard Self.isSupported(version) else { return .notProtonTooOld(version) }
-        return isInstalled ? .on : .off
+        return ownedContents == nil ? .off : .on
     }
 
     public var isInstalled: Bool { FileManager.default.fileExists(atPath: file.path) }
+
+    // The name alone does not make a plugin ours. Use the same ownership check
+    // when refreshing on launch, installing again and removing the page.
+    private var ownedContents: String? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let size = attributes[.size] as? NSNumber, size.intValue <= 32 * 4096,
+              let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
+        let header = text.prefix { !$0.isNewline }
+        guard header == Self.marker || header.hasPrefix(Self.header(for: SteamTool.name)) else { return nil }
+        return text
+    }
 
     static func isSupported(_ version: String) -> Bool {
         let parts = version.split(separator: ".").map { Int($0.prefix { $0.isNumber }) ?? 0 }
@@ -328,7 +341,7 @@ public struct NotProtonSettingsPage: Sendable {
     /// `language`; a text that language lacks is in English.
     public static func contents(language: String, tool: String = SteamTool.name) -> String {
         var text = """
-        \(marker), for its Steam tool "\(tool)", in language "\(language)". It is removed with
+        \(header(for: tool)) in language "\(language)". It is removed with
         # the tool, from FineWine's settings (Steam); do not edit it: FineWine writes it again. Each row sets one FineWine setting for this
         # game, on top of the game's prefix; "Default" keeps the prefix's own setting.
 
@@ -362,8 +375,11 @@ public struct NotProtonSettingsPage: Sendable {
     }
 
     private func write() throws {
+        let current = ownedContents
+        let updated = Self.contents(language: language)
+        guard current != updated else { return }
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(Self.contents(language: language).utf8).write(to: file, options: .atomic)
+        try Data(updated.utf8).write(to: file, options: current == nil ? .withoutOverwriting : .atomic)
     }
 
     /// Writes the file when NotProton is one that suits it; does nothing otherwise. Part of
@@ -377,9 +393,7 @@ public struct NotProtonSettingsPage: Sendable {
 
     /// Removes the file, only when it is FineWine's.
     public func remove() throws {
-        guard isInstalled else { return }
-        let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
-        guard text.hasPrefix(Self.marker) else { return }
+        guard ownedContents != nil else { return }
         try FileManager.default.removeItem(at: file)
     }
 
@@ -389,7 +403,7 @@ public struct NotProtonSettingsPage: Sendable {
     public func refresh() {
         switch state {
         case .on, .off:
-            if (try? String(contentsOf: file, encoding: .utf8)) != Self.contents(language: language) { try? write() }
+            try? write()
         case .notProtonTooOld:
             try? remove()
         case .noNotProton:

@@ -85,6 +85,110 @@ final class DarwinFEXSteamTests: XCTestCase {
         let features = Set(RunnerHello.FEXSettingsFeature.allCases)
         for name in names { XCTAssertFalse(DarwinFEXLaunchPolicy.supportsEnvironmentVariable(name, features: features)) }
     }
+
+    func testLocalSteamLibraryUsesTheSavedFEXProgramNotAMacSteamURL() throws {
+        let box = Sandbox(), volumes = FakeVolumes()
+        let fake = FakeRunner(in: box, hello: #"{"protocol":1,"runner":"fex-darwin-x64","features":["fex.darwin.v1","fex.launch-policy.v1","fex.steam-app-id.v1"]}"#)
+        let capture = #"--launch-policy) /bin/cp "$2" "$DIR/request.json" || exit 126; shift 2;;"#
+        box.write(FakeRunner.script.replacingOccurrences(of: "--prefix)", with: capture + "\n--prefix)"), to: fake.executable)
+        fake.install(in: box, id: RuntimeStore.fexRunnerID)
+        let store = RuntimeStore(paths: box.paths, bundledRoot: nil, volumes: volumes)
+        let service = PrefixService(paths: box.paths, runner: RecordingRunner(), runtimes: store, volumes: volumes)
+        let game = Program(name: "Game", windowsPath: #"C:\Games\SteamApps\common\Game\Game.exe"#,
+                           arguments: ["-windowed"], environment: [.init(name: "GameFlag", value: "guest-only")])
+        var saved = PrefixMetadata(name: "Local", runtimeID: RuntimeStore.fexRunnerID, programs: [game])
+        saved.runnerTarget = RuntimeStore.fexTarget
+        saved.steamAppID = appID
+        saved.settings.fullScreenMode = .borderless
+        saved.settings.rawMouse = true
+        saved.settings.metalHUD = true
+        saved.settings.renderSizeEnabled = true
+        saved.settings.renderScale = 67
+        let file = box.paths.prefixes.appendingPathComponent("Local/\(PrefixStore.metadataName)")
+        let original = try PrefixStore.encoder.encode(saved)
+        box.write(original, to: file)
+        let prefix = try XCTUnwrap(service.steamPrefix(appID: appID))
+        XCTAssertNil(service.steamLaunchURL(for: game, in: prefix))
+
+        // AppModel continues to the normal program launch only when the URL is nil.
+        let status = LockedBox<Int32?>(nil)
+        try service.launch(programID: game.id, in: prefix, onExit: { status.set($0) })
+        XCTAssertTrue(waitUntil { status.get() != nil })
+        XCTAssertEqual(status.get(), 0)
+        let call = try XCTUnwrap(fake.calls("launch").first)
+        XCTAssertEqual(call.drop(while: { $0 != "--path" }).dropFirst().first, game.windowsPath)
+        XCTAssertTrue(call.contains("--launch-policy"))
+        XCTAssertFalse(call.contains("-windowed"))
+        XCTAssertNil(fake.environment(of: "launch")["GameFlag"])
+        XCTAssertTrue(fake.calls("play").isEmpty && fake.calls("channel").isEmpty && fake.calls("run-file").isEmpty)
+        let data = try Data(contentsOf: fake.root.appendingPathComponent("request.json"))
+        let request = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(request["arguments"] as? [String], game.arguments)
+        XCTAssertNil(request["steamAppID"])
+        let settings = try JSONSerialization.jsonObject(with: JSONEncoder().encode(prefix.metadata.settings))
+        let output = try plan(["settings": settings, "launch": ["executable": "Game.exe", "isCommand": false] as [String: Any]])
+        XCTAssertEqual(output["fullScreenMode"] as? String, "borderless")
+        XCTAssertEqual(output["metalHUD"] as? Bool, true)
+        XCTAssertEqual(output["renderPercent"] as? Int, 67)
+        XCTAssertEqual((output["input"] as? [String: Any])?["rawMouse"] as? Bool, true)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+    }
+
+    func testMacSteamRequestCannotRepurposeAFEXBindingOrFallBackToWine() throws {
+        let box = Sandbox(), volumes = FakeVolumes(), wine = RecordingRunner()
+        let store = RuntimeStore(paths: box.paths, bundledRoot: nil, volumes: volumes)
+        let service = PrefixService(paths: box.paths, runner: wine, runtimes: store, volumes: volumes)
+        let client = SteamClient(root: box.root.appendingPathComponent("Steam"), applicationSupport: box.root)
+        let page = NotProtonSettingsPage(client: client)
+        box.write("1.2.9", to: page.support.appendingPathComponent("dylib.version"))
+        let run = try XCTUnwrap(SteamRun.parse(arguments: ["run", client.root.appendingPathComponent("Game.exe").path,
+                                                           "FINEWINE_HUD=1", "FINEWINE_RENDER_SCALE=67"],
+                                               environment: ["SteamAppId": appID, "FINEWINE_RAW_MOUSE": "1"]))
+        var local = PrefixMetadata(name: "Z Local", runtimeID: RuntimeStore.fexRunnerID)
+        local.steamAppID = appID
+        local.runnerTarget = RuntimeStore.fexTarget
+        let file = box.paths.prefixes.appendingPathComponent("Z Local/\(PrefixStore.metadataName)")
+        let original = try PrefixStore.encoder.encode(local)
+        box.write(original, to: file)
+        for duplicate in [false, true] {
+            if duplicate {
+                // A second mapping earlier in the sort order must not silently select Wine.
+                var other = PrefixMetadata(name: "A Other")
+                other.steamAppID = appID
+                box.write(try PrefixStore.encoder.encode(other), to: box.paths.prefixes.appendingPathComponent("A Other/\(PrefixStore.metadataName)"))
+            }
+            XCTAssertThrowsError(try service.runForSteam(run, client: client)) { error in
+                XCTAssertEqual(error as? FineWineError, FineWineError(tr("runner.err_wine_only", local.name, RuntimeStore.fexRunnerID)))
+            }
+            XCTAssertThrowsError(try service.prepareSteamPrefix(for: run, client: client))
+            XCTAssertEqual(try Data(contentsOf: file), original)
+            XCTAssertFalse(page.isInstalled)
+            XCTAssertTrue(wine.started.isEmpty && wine.ran.isEmpty)
+        }
+    }
+
+    func testBridgeFilesCannotTurnTheFEXRuntimeOrMetadataFolderIntoAWineTarget() throws {
+        let box = Sandbox(), volumes = FakeVolumes()
+        let fake = FakeRunner(in: box)
+        let manifest = try JSONDecoder().decode(RuntimeManifest.self, from: Data(fake.manifestJSON(id: RuntimeStore.fexRunnerID).utf8))
+        let fex = WineRuntime(manifest: manifest, root: fake.root, kind: .external)
+        let wine = WineRuntime(manifest: RuntimeManifest(id: "wine", name: "Wine", version: "1", wineVersion: "11"),
+                               root: fake.root, kind: .managed)
+        for relative in ["wine/lsteamclient.dll", "wine/lsteamclient.so", "steam/steam.exe"] {
+            box.write("bridge", to: fake.root.appendingPathComponent("lib/steam-bridge/\(relative)"))
+        }
+        XCTAssertNotNil(wine.steamBridge)
+        XCTAssertNil(fex.steamBridge)
+        let service = PrefixService(paths: box.paths, runner: RecordingRunner(), volumes: volumes)
+        let folder = box.paths.prefixes.appendingPathComponent("Local")
+        var local = PrefixMetadata(name: "Local", runtimeID: RuntimeStore.fexRunnerID)
+        local.steamAppID = appID
+        box.write(try PrefixStore.encoder.encode(local), to: folder.appendingPathComponent(PrefixStore.metadataName))
+        let stale = Prefix(metadata: PrefixMetadata(name: "Local", runtimeID: wine.id), directory: folder)
+        let files = ValveClientFiles(directory: box.paths.valveClientFiles)
+        XCTAssertThrowsError(try service.stageSteamBridge(from: wine, valve: files, in: stale))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("drive_c").path))
+    }
 }
 
 /// Only a disposable state directory and header bytes. No client, Wine, launch or host library.
@@ -94,7 +198,8 @@ final class DarwinFEXSteamInstallationTests: XCTestCase {
     private let id = "500810"
     private let path = #"C:\Games\steamapps\common\Arcanum\Bin\Arcanum.exe"#
     private let uuid = UUID()
-    private var state: URL { box.root.appendingPathComponent(uuid.uuidString.lowercased()) }
+    private var root: URL { box.root.appendingPathComponent(DarwinFEXShaderCaches.statePath) }
+    private var state: URL { root.appendingPathComponent(uuid.uuidString.lowercased()) }
     private var owner: URL { state.appendingPathComponent("runner.owner") }
     private var drive: URL { state.appendingPathComponent("home/prefix/drive_c") }
     private var apps: URL { drive.appendingPathComponent("Games/steamapps") }
@@ -121,6 +226,7 @@ final class DarwinFEXSteamInstallationTests: XCTestCase {
     }
 
     override func setUpWithError() throws {
+        try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try fm.createDirectory(at: state, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         box.write(box.root.appendingPathComponent("Metadata").path, to: owner)
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: owner.path)
@@ -138,6 +244,121 @@ final class DarwinFEXSteamInstallationTests: XCTestCase {
     private func check(_ target: String? = nil, app: String? = nil, descriptor: Int32? = nil) throws -> String? {
         let request = ["windowsPath": target ?? path, "steamAppID": app ?? id]
         return try DarwinFEXSteam.verifiedAppID(input: JSONEncoder().encode(request), stateFD: descriptor ?? fd)
+    }
+
+    private func save(_ game: Program) throws -> Prefix {
+        var saved = PrefixMetadata(id: uuid, name: "Metadata", runtimeID: RuntimeStore.fexRunnerID, programs: [game])
+        saved.runnerTarget = RuntimeStore.fexTarget
+        saved.steamAppID = id
+        saved.settings.gameFixes = false
+        saved.settings.metalHUD = false
+        saved.settings.rawMouse = false
+        saved.settings.fullScreenMode = .space
+        saved.settings.renderSizeEnabled = false
+        saved.settings.metalFXUpscaling = true
+        let prefix = Prefix(metadata: saved, directory: box.root.appendingPathComponent("Metadata"))
+        box.write(try PrefixStore.encoder.encode(saved), to: prefix.directory.appendingPathComponent(PrefixStore.metadataName))
+        return prefix
+    }
+
+    func testSavedSteamOptionsRoundTripThroughPrivateInvocationAndRunnerContext() throws {
+        let flags = ["fex.darwin.v1", "fex.launch-policy.v1", "fex.steam-app-id.v1", "fex.display.v1",
+                     "fex.metal-hud.v1", "fex.fullscreen.v1", "fex.input.v1", "fex.metalfx.v1"]
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: flags)
+        let fake = FakeRunner(in: box, hello: String(decoding: try JSONEncoder().encode(hello), as: UTF8.self))
+        let runtime = WineRuntime(manifest: try JSONDecoder().decode(RuntimeManifest.self, from: Data(fake.manifestJSON(id: RuntimeStore.fexRunnerID).utf8)),
+                                  root: fake.root, kind: .external)
+        let ordinary = ["", "-arg", "two words", "FINEWINE_UNKNOWN=1", "FINEWINE_HUD=maybe", "FINEWINE_RENDER_SCALE=+67",
+                        "FINEWINE_SYNC=1", "SteamAppId=1", "-arg", "--", "FINEWINE_HUD=0"]
+        let options = ["FINEWINE_HUD=0", "FINEWINE_RAW_MOUSE=yes", "FINEWINE_FULLSCREEN=borderless",
+                       "FINEWINE_METALFX=off", "FINEWINE_RENDER_SCALE=73%", "FINEWINE_HUD=ON"]
+        let game = Program(name: "Game", windowsPath: path, arguments: options + ordinary,
+                           environment: [.init(name: "GameFlag", value: "child"), .init(name: "FINEWINE_HUD", value: "0")])
+        let prefix = try save(game)
+        let file = prefix.directory.appendingPathComponent(PrefixStore.metadataName)
+        let original = try Data(contentsOf: file)
+        let states = try DarwinFEXShaderCaches(environment: ["HOME": box.root.path], isolated: false)
+        func request() throws -> [String: Any] {
+            let invocation = try XCTUnwrap(DarwinFEXLaunchPolicy.Invocation(runtime: runtime, isCommand: false,
+                arguments: game.arguments, environment: game.environment, installed: (game, prefix), states: states))
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(invocation)) as? [String: Any])
+        }
+        // Busy, missing or stale state must leave even the recognized words in argv.
+        XCTAssertEqual(try request()["arguments"] as? [String], game.arguments)
+        XCTAssertEqual(flock(fd, LOCK_UN), 0)
+        box.write(acf(flags: "2"), to: manifest)
+        XCTAssertEqual(try request()["arguments"] as? [String], game.arguments)
+        box.write(acf(), to: manifest)
+        let record = try request()
+        // The app's read must have released the claim before runner.py can take it.
+        // Keep it here throughout plan decoding: the plan must not claim it again.
+        XCTAssertEqual(flock(fd, LOCK_EX | LOCK_NB), 0)
+        XCTAssertEqual(Set(record.keys), ["arguments", "environment", "isCommand"])
+        XCTAssertEqual(record["arguments"] as? [String], ordinary)
+        let rows = try XCTUnwrap(record["environment"] as? [[String: String]])
+        XCTAssertEqual(rows.compactMap { $0["value"] }, ["child", "1", "borderless", "0", "73", "1"])
+        let settings = try JSONSerialization.jsonObject(with: JSONEncoder().encode(prefix.metadata.settings))
+        // runner.py launch_context -> options: argv stays with the runner, not the plan.
+        func project(_ programID: String?, command: Bool = false, existing: Bool = true,
+                     using input: [[String: String]]) throws -> [String: Any] {
+            var context: [String: Any] = ["executable": "Arcanum.exe", "steamAppID": id, "isCommand": command, "environment": input]
+            context["steamProgramAppID"] = programID
+            let data = try JSONSerialization.data(withJSONObject: ["settings": settings, "launch": context,
+                                                                  "previousRegistry": NSNull(), "existingPrefix": existing])
+            let policy = try DarwinFEXLaunchPolicy(input: data, displayScale: 1)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(policy)) as? [String: Any])
+        }
+        let result = try project(id, using: rows)
+        XCTAssertEqual(result["steamAppID"] as? String, id)
+        XCTAssertEqual(result["fullScreenMode"] as? String, "borderless")
+        XCTAssertEqual(result["metalHUD"] as? Bool, true)
+        XCTAssertEqual(result["metalFXUpscaling"] as? Bool, false)
+        XCTAssertEqual(result["renderPercent"] as? Int, 73)
+        XCTAssertEqual((result["input"] as? [String: Any])?["rawMouse"] as? Bool, true)
+        XCTAssertEqual(result["windowsEnvironment"] as? [String: String], ["GameFlag": "child"])
+        XCTAssertEqual(result["guestEnvironment"] as? [String: String], [:])
+        let fx = try project(id, using: rows.filter { $0["name"] == "FINEWINE_METALFX" })
+        XCTAssertEqual(fx["metalFXUpscaling"] as? Bool, false)
+        for other in [try project(nil, using: rows), try project("553850", using: rows),
+                      try project(id, command: true, using: rows), try project(id, existing: false, using: rows),
+                      try project(id, using: [])] {
+            XCTAssertEqual(other["metalHUD"] as? Bool, false)
+            XCTAssertEqual(other["fullScreenMode"] as? String, "space")
+            XCTAssertEqual(other["renderPercent"] as? Int, 100)
+            XCTAssertEqual(other["metalFXUpscaling"] as? Bool, true)
+            XCTAssertEqual((other["input"] as? [String: Any])?["rawMouse"] as? Bool, false)
+        }
+        XCTAssertEqual(flock(fd, LOCK_UN), 0)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        var stale = prefix.metadata
+        stale.programs[0].arguments = []
+        box.write(try PrefixStore.encoder.encode(stale), to: file)
+        XCTAssertEqual(try request()["arguments"] as? [String], game.arguments)
+    }
+
+    func testSteamWordsRequireUniqueSavedProgramAndNegotiatedConsumer() throws {
+        let game = Program(name: "Game", windowsPath: path, arguments: ["FINEWINE_HUD=1", "FINEWINE_RAW_MOUSE=on", "-x"])
+        var prefix = try save(game)
+        let states = try DarwinFEXShaderCaches(environment: ["HOME": box.root.path], isolated: false)
+        XCTAssertEqual(flock(fd, LOCK_UN), 0)
+        let base = ["fex.darwin.v1", "fex.launch-policy.v1", "fex.display.v1"]
+        func arguments(_ program: Program, _ flags: [String]) -> [String]? {
+            let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: base + flags)
+            return DarwinFEXSteam.launchOptions(for: program, in: prefix, hello: hello, states: states)?.arguments
+        }
+        let hud = ["fex.steam-app-id.v1", "fex.metal-hud.v1"]
+        XCTAssertEqual(arguments(game, hud), ["FINEWINE_RAW_MOUSE=on", "-x"])
+        XCTAssertNil(arguments(game, ["fex.steam-app-id.v1"]))
+        XCTAssertNil(arguments(game, ["fex.metal-hud.v1"]))
+        var other = game
+        other.id = UUID()
+        XCTAssertNil(arguments(other, hud))
+        other.windowsPath = path.uppercased()
+        prefix.metadata.programs.append(other)
+        XCTAssertNil(arguments(game, hud))
+        prefix.metadata.programs = [game]
+        prefix.metadata.steamAppID = nil
+        XCTAssertNil(arguments(game, hud))
     }
 
     func testOnlyNamedManifestInTheSameLibraryConfirmsTheExecutable() throws {

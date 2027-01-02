@@ -63,7 +63,7 @@ public struct DarwinFEXLaunchPolicy: Encodable {
     public init(input: Data, displayScale: Double, initialAppearance: MacAppearance? = nil) throws {
         var request = try JSONDecoder().decode(Input.self, from: input)
         if let launch = request.launch {
-            projection = try Self.project(launch, settings: &request.settings)
+            projection = try Self.project(launch, settings: &request.settings, existingPrefix: request.existingPrefix)
         } else {
             projection = nil
         }
@@ -189,7 +189,7 @@ public struct DarwinFEXLaunchPolicy: Encodable {
         return result
     }
 
-    private static func project(_ launch: Launch, settings: inout PrefixSettings) throws -> Projection {
+    private static func project(_ launch: Launch, settings: inout PrefixSettings, existingPrefix: Bool) throws -> Projection {
         let exe = WindowsPath.lastComponent(launch.executable)
         guard exe.lowercased().hasSuffix(".exe"), exe.utf8.count > 4,
               !launch.executable.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) else {
@@ -204,6 +204,13 @@ public struct DarwinFEXLaunchPolicy: Encodable {
         var projection = try projectEnvironment(launch.environment ?? [], settings: &settings, fixes: fixes, arguments: arguments)
         projection.steamAppID = DarwinFEXSteam.appID(saved: launch.steamProgramAppID, lookup: launch.steamAppID,
                                                     executable: launch.executable, isCommand: launch.isCommand)
+        // runner.py forwards the private rows, not argv. Only its saved --path context
+        // qualifies; prefix rows and a game-fix lookup alone cannot opt in.
+        if existingPrefix, projection.steamAppID != nil {
+            for row in launch.environment ?? [] {
+                DarwinFEXSteam.applyOption(name: row.name, value: row.value, to: &settings)
+            }
+        }
         return projection
     }
 
@@ -360,11 +367,11 @@ extension DarwinFEXLaunchPolicy {
         let arguments: [String]
         private let environment: [Variable]
 
-        init?(runtime: WineRuntime, isCommand: Bool, arguments: [String], environment: [EnvironmentVariable]) throws {
+        init?(runtime: WineRuntime, isCommand: Bool, arguments: [String], environment: [EnvironmentVariable],
+              installed: (program: Program, prefix: Prefix)? = nil, states: DarwinFEXShaderCaches? = nil) throws {
             guard runtime.id == RuntimeStore.fexRunnerID, let hello = runtime.runnerHello,
                   hello.isDarwinFEX, hello.has("fex.launch-policy.v1") else { return nil }
             self.isCommand = isCommand
-            self.arguments = arguments
             // Preserve RunnerClient's control-character rejection even off argv. CreateProcessW
             // has room for at most 32,767 UTF-16 units, including separators and terminator.
             var remaining = 32767
@@ -385,7 +392,17 @@ extension DarwinFEXLaunchPolicy {
                     .map { "\($0.key)=\($0.value)" }.joined(separator: ";")
             }
             values.merge(windows) { _, value in value }
-            self.environment = values.sorted { $0.key < $1.key }.map { Variable(name: $0.key, value: $0.value) }
+            var rows = values.sorted { $0.key < $1.key }.map { Variable(name: $0.key, value: $0.value) }
+            // Keep the original argument checks above and the reserved-name filter on all
+            // editable environment rows. Only validated words can add these private controls.
+            if !isCommand, let installed, installed.program.arguments == arguments,
+               let options = DarwinFEXSteam.launchOptions(for: installed.program, in: installed.prefix, hello: hello, states: states) {
+                self.arguments = options.arguments
+                rows += options.values.map { Variable(name: $0.name, value: $0.value) }
+            } else {
+                self.arguments = arguments
+            }
+            self.environment = rows
         }
 
         func write() throws -> URL {

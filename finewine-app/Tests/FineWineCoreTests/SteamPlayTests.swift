@@ -165,6 +165,25 @@ final class SteamPlayTests: XCTestCase {
         }
     }
 
+    func testOnlyTheSelectedToolAndDirectAppOptionsCanBlockPlay() {
+        let box = Sandbox()
+        let client = client(box)
+        func section(_ key: String, _ id: String, _ body: String) -> String {
+            "\"\(key)\"\r\n{\r\n\"\(id)\"\r\n{\r\n\(body)\r\n}\r\n}\r\n"
+        }
+        let tool = "\"name\" \"\(SteamTool.name)\""
+        let config = section("apps", "1", tool) + section("CompatToolMapping", "2", tool)
+        let broken = #""LaunchOptions" "BROKEN=1 %command%""#
+        let valid = #""LaunchOptions" "%command% FINEWINE_HUD=1""#
+        let local = section("apps", "1", broken) + section("Apps", "2", valid + "\n" + section("other", "2", broken))
+            + section("unrelated", "2", broken)
+        box.write(config, to: client.root.appendingPathComponent("config/config.vdf"))
+        box.write(local, to: client.root.appendingPathComponent("userdata/1/config/localconfig.vdf"))
+        XCTAssertEqual(client.launchOptionProblem(appID: "1")?.options, "BROKEN=1 %command%")
+        XCTAssertNil(client.launchOptionProblem(appID: "2"))
+        XCTAssertTrue(client.launchOptionProblems(forTool: SteamTool.name).isEmpty)
+    }
+
     func testTheGameIsShutDownWhenSteamEndsTheLauncher() throws {
         let sandbox = Sandbox()
         // stands in for wineserver: writes down that it was asked to shut the prefix down
@@ -709,6 +728,33 @@ extension SteamPlayTests {
         sandbox.write("[NOTPROTON_ENV_SOMEONE]\nlabel = x\n", to: page.file)
         try page.remove()
         XCTAssertTrue(page.isInstalled)
+    }
+
+    func testSteamPageRefreshAndInstallPreserveUnownedPlugins() throws {
+        let box = Sandbox()
+        let page = NotProtonSettingsPage(client: client(box), fallbackLanguage: "en")
+        let version = page.support.appendingPathComponent("dylib.version")
+        box.write("1.2.9", to: version)
+        for foreign in ["[NOTPROTON_ENV_OTHER]", NotProtonSettingsPage.marker + "Extra\n",
+                        NotProtonSettingsPage.contents(language: "en", tool: "another-tool")] {
+            box.write(foreign, to: page.file)
+            XCTAssertEqual(page.state, .off)
+            page.refresh()
+            page.installIfSupported()
+            XCTAssertThrowsError(try page.install())
+            try page.remove()
+            XCTAssertEqual(try Data(contentsOf: page.file), Data(foreign.utf8))
+        }
+        let target = box.root.appendingPathComponent("other.conf")
+        let contents = NotProtonSettingsPage.marker + "\nstale"
+        box.write(contents, to: target)
+        try FileManager.default.removeItem(at: page.file)
+        try FileManager.default.createSymbolicLink(at: page.file, withDestinationURL: target)
+        page.refresh()
+        box.write("1.2.8", to: version)
+        page.refresh()
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: page.file.path), target.path)
+        XCTAssertEqual(try Data(contentsOf: target), Data(contents.utf8))
     }
 
     func testTheSteamPageIsWrittenInSteamsLanguageFromTheStringsFiles() throws {

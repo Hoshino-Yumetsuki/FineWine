@@ -36,8 +36,14 @@ public enum DarwinFEXSteam {
     /// a shortcut, a host library or a path read out of runner.owner. Failure is an ordinary launch.
     public static func verifiedAppID(input: Data, stateFD: Int32) throws -> String? {
         guard input.count <= 32 << 10, let request = try? JSONDecoder().decode([String: String].self, from: input),
-              request.count == 2, let path = request["windowsPath"], let id = request["steamAppID"],
-              SteamClient.isCanonicalGameAppID(id), path.utf8.count <= 4096,
+              request.count == 2, let path = request["windowsPath"], let id = request["steamAppID"] else { return nil }
+        return verifiedAppID(id: id, path: path) {
+            try DarwinFEXLaunchLookup(stateFD: stateFD, limit: 32_768, requireBootstrap: false)
+        }
+    }
+
+    private static func verifiedAppID(id: String, path: String, open: () throws -> DarwinFEXLaunchLookup) -> String? {
+        guard SteamClient.isCanonicalGameAppID(id), path.utf8.count <= 4096,
               path.hasPrefix(#"C:\"#) || path.hasPrefix(#"c:\"#),
               FEXProgramDraft.guestPath(path, directory: false) == "C:\\" + path.dropFirst(3) else { return nil }
         let parts = String(path.dropFirst(3)).components(separatedBy: "\\")
@@ -46,10 +52,90 @@ public enum DarwinFEXSteam {
               let apps = lower.firstIndex(of: "steamapps"), lower.lastIndex(of: "steamapps") == apps,
               apps + 3 < parts.count, lower[apps + 1] == "common",
               !lower.contains(where: { excludedFolders.contains($0) || $0.hasSuffix(".lnk") || $0.hasSuffix(".url") }),
-              let exe = parts.last, isProgram(exe),
-              var lookup = try? DarwinFEXLaunchLookup(stateFD: stateFD, limit: 32_768, requireBootstrap: false) else { return nil }
+              let exe = parts.last, isProgram(exe), var lookup = try? open() else { return nil }
 
         return (try? lookup.matchesSteamProgram(parts, apps: apps, id: id)) == true ? id : nil
+    }
+
+    /// Only switches with existing per-launch WSD consumers. This is not a list of
+    /// environment variables a prefix or program may set.
+    private enum Option: String {
+        case hud = "FINEWINE_HUD", fullscreen = "FINEWINE_FULLSCREEN", rawMouse = "FINEWINE_RAW_MOUSE"
+        case renderScale = "FINEWINE_RENDER_SCALE", metalFX = "FINEWINE_METALFX"
+
+        func supported(by hello: RunnerHello) -> Bool {
+            guard let display = hello.fexDisplayFeatures else { return false }
+            switch self {
+            case .hud: return display.contains(.metalHUD)
+            case .fullscreen: return display.contains(.fullScreenModes)
+            case .rawMouse: return hello.fexSettingsFeatures?.contains(.input) == true
+            case .renderScale: return true // --render-percent is part of the base display contract.
+            case .metalFX: return display.contains(.metalFX)
+            }
+        }
+    }
+
+    /// Unlike Mac Steam's collect(), never eat an unknown, malformed or unsupported game
+    /// argument. Check the saved invocation and installation before consuming even one word.
+    static func launchOptions(for program: Program, in prefix: Prefix, hello: RunnerHello,
+                              states: DarwinFEXShaderCaches? = nil)
+        -> (arguments: [String], values: [(name: String, value: String)])? {
+        guard hello.has("fex.steam-app-id.v1"), FEXProgramDraft.supports(prefix.metadata),
+              !program.isCommand, program.runnerKey == nil, let id = prefix.metadata.steamAppID,
+              SteamClient.isCanonicalGameAppID(id) else { return nil }
+        var values: [(name: String, value: String)] = []
+        var arguments: [String] = []
+        let end = program.arguments.firstIndex(of: "--") ?? program.arguments.endIndex
+        for word in program.arguments[..<end] {
+            guard let (name, raw) = SteamGameSettings.assignment(word), let option = Option(rawValue: name),
+                  option.supported(by: hello), let setting = SteamGameSettings.setting(named: name),
+                  let value = SteamGameSettings.normalized(setting, raw),
+                  option != .renderScale || setting.normalized(raw) != nil || raw == value || raw == value + "%" else {
+                arguments.append(word)
+                continue
+            }
+            values.removeAll { $0.name == name }
+            values.append((name, value))
+        }
+        guard !values.isEmpty else { return nil }
+        arguments.append(contentsOf: program.arguments[end...])
+
+        func matches(_ metadata: PrefixMetadata) -> Bool {
+            metadata.steamAppID == id && metadata.programs.filter {
+                !$0.isCommand && ($0.runnerKey ?? "").isEmpty &&
+                    $0.windowsPath.caseInsensitiveCompare(program.windowsPath) == .orderedSame
+            } == [program]
+        }
+        guard matches(prefix.metadata), let store = states ?? (try? DarwinFEXShaderCaches()) else { return nil }
+        // One nonblocking app-side claim. The library lookup borrows this descriptor;
+        // the runner makes its own independent claim only after Invocation returns.
+        let installed: Bool? = try? store.withState(id: prefix.id, directory: prefix.directory, exclusive: true) {
+            fd, url, data, verify -> Bool in
+            let saved = try PrefixStore.decoder.decode(PrefixMetadata.self, from: data)
+            guard matches(saved) else { return false }
+            // withState already authenticated the owner and took LOCK_EX. Use its locked
+            // drive, not the inherited-FD lock probe used by --check-steam-program.
+            let checked = verifiedAppID(id: id, path: program.windowsPath) {
+                let (state, drive) = try DarwinFEXDrive.openLocked(stateFD: fd, url: url)
+                var volume = statfs()
+                guard fstatfs(fd, &volume) == 0,
+                      volume.f_flags & UInt32(MNT_LOCAL | MNT_IGNORE_OWNERSHIP | MNT_EXPORTED) == UInt32(MNT_LOCAL),
+                      try url.resourceValues(forKeys: [.volumeIsInternalKey]).volumeIsInternal == true,
+                      try !state.exists(DarwinFEXPlacement.journal) else { throw DarwinFEXShaderCaches.Failure.unsafeState }
+                return DarwinFEXLaunchLookup(drive: drive, limit: 32_768)
+            }
+            guard checked == id else { return false }
+            try verify()
+            return true
+        }
+        guard installed == true else { return nil }
+        return (arguments: arguments, values: values)
+    }
+
+    static func applyOption(name: String, value: String, to settings: inout PrefixSettings) {
+        guard Option(rawValue: name) != nil, let setting = SteamGameSettings.setting(named: name),
+              SteamGameSettings.normalized(setting, value) == value else { return }
+        setting.apply(&settings, value)
     }
 }
 
