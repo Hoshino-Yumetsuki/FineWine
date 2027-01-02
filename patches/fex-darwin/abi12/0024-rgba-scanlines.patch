@@ -1,0 +1,122 @@
+win32u: convert RGBA to BGRX with fixed shifts
+
+A common BI_BITFIELDS input has red in the low byte and blue in byte
+two. Calling the existing COLORREF conversion on that layout lets the
+compiler vectorize the row without shifting by three run-time counts
+for every pixel. The reserved byte is still cleared, not copied.
+
+Address the 32-bit source in bytes: a caller of StretchDIBits can pass
+an unaligned pointer. Keep the native-layout copy, other bitfields,
+signed row pitch and destination padding.
+
+Test: tests/runtime/fex-x64-rgba-scanlines.c
+
+Generated-by: LLM
+
+diff --git a/dlls/win32u/dibdrv/primitives.c b/dlls/win32u/dibdrv/primitives.c
+--- a/dlls/win32u/dibdrv/primitives.c
++++ b/dlls/win32u/dibdrv/primitives.c
+@@ -73,9 +73,14 @@
+     { 255, 127, 223,  95, 247, 119, 215,  87, 253, 125, 221,  93, 245, 117, 213,  85 },
+ };
+
++static inline BYTE *get_pixel_ptr_32_bytes(const dib_info *dib, int x, int y)
++{
++    return (BYTE *)dib->bits.ptr + (dib->rect.top + y) * dib->stride + (dib->rect.left + x) * 4;
++}
++
+ static inline DWORD *get_pixel_ptr_32(const dib_info *dib, int x, int y)
+ {
+-    return (DWORD *)((BYTE*)dib->bits.ptr + (dib->rect.top + y) * dib->stride + (dib->rect.left + x) * 4);
++    return (DWORD *)get_pixel_ptr_32_bytes( dib, x, y );
+ }
+
+ static inline DWORD *get_pixel_ptr_24_dword(const dib_info *dib, int x, int y)
+@@ -2228,7 +2233,9 @@
+     {
+     case 32:
+     {
+-        DWORD *src_start = get_pixel_ptr_32(src, src_rect->left, src_rect->top), *src_pixel;
++        const BYTE *src_start = get_pixel_ptr_32_bytes( src, src_rect->left, src_rect->top );
++        int width = src_rect->right - src_rect->left;
++
+         if(src->funcs == &funcs_8888)
+         {
+             if (src->stride > 0 && src->stride == dst->stride && !pad_size)
+@@ -2237,47 +2244,56 @@
+             {
+                 for(y = src_rect->top; y < src_rect->bottom; y++)
+                 {
+-                    memcpy(dst_start, src_start, (src_rect->right - src_rect->left) * 4);
+-                    if(pad_size) memset(dst_start + (src_rect->right - src_rect->left), 0, pad_size);
++                    memcpy(dst_start, src_start, width * 4);
++                    if(pad_size) memset(dst_start + width, 0, pad_size);
+                     dst_start += dst->stride / 4;
+-                    src_start += src->stride / 4;
++                    src_start += src->stride;
+                 }
+             }
+         }
+         else if(src->red_len == 8 && src->green_len == 8 && src->blue_len == 8)
+         {
++            BOOL swap_rb = !src->red_shift && src->green_shift == 8 && src->blue_shift == 16;
++
+             for(y = src_rect->top; y < src_rect->bottom; y++)
+             {
+-                dst_pixel = dst_start;
+-                src_pixel = src_start;
+-                for(x = src_rect->left; x < src_rect->right; x++)
++                if (swap_rb)
+                 {
+-                    src_val = *src_pixel++;
+-                    *dst_pixel++ = (((src_val >> src->red_shift)   & 0xff) << 16) |
+-                                   (((src_val >> src->green_shift) & 0xff) <<  8) |
+-                                    ((src_val >> src->blue_shift)  & 0xff);
+-                }
+-                if(pad_size) memset(dst_pixel, 0, pad_size);
++                    for (x = 0; x < width; x++)
++                    {
++                        memcpy( &src_val, src_start + x * sizeof(src_val), sizeof(src_val) );
++                        dst_start[x] = colorref_to_pixel_888( dst, src_val );
++                    }
++                }
++                else
++                {
++                    for (x = 0; x < width; x++)
++                    {
++                        memcpy( &src_val, src_start + x * sizeof(src_val), sizeof(src_val) );
++                        dst_start[x] = (((src_val >> src->red_shift)   & 0xff) << 16) |
++                                       (((src_val >> src->green_shift) & 0xff) <<  8) |
++                                        ((src_val >> src->blue_shift)  & 0xff);
++                    }
++                }
++                if(pad_size) memset(dst_start + width, 0, pad_size);
+                 dst_start += dst->stride / 4;
+-                src_start += src->stride / 4;
++                src_start += src->stride;
+             }
+         }
+         else
+         {
+             for(y = src_rect->top; y < src_rect->bottom; y++)
+             {
+-                dst_pixel = dst_start;
+-                src_pixel = src_start;
+-                for(x = src_rect->left; x < src_rect->right; x++)
++                for (x = 0; x < width; x++)
+                 {
+-                    src_val = *src_pixel++;
+-                    *dst_pixel++ = (get_field( src_val, src->red_shift, src->red_len ) << 16 |
++                    memcpy( &src_val, src_start + x * sizeof(src_val), sizeof(src_val) );
++                    dst_start[x] = (get_field( src_val, src->red_shift, src->red_len ) << 16 |
+                                     get_field( src_val, src->green_shift, src->green_len ) << 8 |
+                                     get_field( src_val, src->blue_shift, src->blue_len ));
+                 }
+-                if(pad_size) memset(dst_pixel, 0, pad_size);
++                if(pad_size) memset(dst_start + width, 0, pad_size);
+                 dst_start += dst->stride / 4;
+-                src_start += src->stride / 4;
++                src_start += src->stride;
+             }
+         }
+         break;
