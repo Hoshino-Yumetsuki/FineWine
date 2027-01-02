@@ -1,0 +1,44 @@
+wineobelisk: avoid full-window copies for crossing GDI strips
+
+When a returned slot missed a thin horizontal update, a new vertical
+update can intersect it in a few pixels. Copy both strips from the
+current DIB instead of expanding them into a full window. Keep dense
+updates together: a single contiguous copy can be much cheaper than
+two row loops even when it moves slightly more data.
+
+Test: tests/winemac/run-obelisk-damage.sh
+
+Generated-by: LLM
+
+diff --git a/dlls/wineobelisk.drv/obelisk.c b/dlls/wineobelisk.drv/obelisk.c
+--- a/dlls/wineobelisk.drv/obelisk.c
++++ b/dlls/wineobelisk.drv/obelisk.c
+@@ -546,13 +546,25 @@ static void update_gdi_buffer( struct obelisk_damage *damage, struct obelisk_buffer *buf,
+     /* A new allocation, or a different surface using the same HWND, has
+      * no matching image. Always read missing pixels from the current DIB. */
+     if (!buf->serial || buf->serial != damage->serial[index]) area = *view;
++    else if (IsRectEmpty( &area )) area = *missed;
+     else if (!IsRectEmpty( missed ))
+     {
+-        if (area.left < missed->right && area.right > missed->left &&
+-            area.top < missed->bottom && area.bottom > missed->top)
+-            add_damage( &area, missed );
++        RECT bounds = area;
++        size_t width, pixels;
++
++        /* Both copies read the current DIB, even in the overlap. Allow
++         * some overdraw only if the merge avoids the per-row copies. */
++        add_damage( &bounds, missed );
++        width = bounds.right - bounds.left;
++        pixels = (size_t)(area.right - area.left) * (area.bottom - area.top) +
++                 (size_t)(missed->right - missed->left) * (missed->bottom - missed->top);
++        if (width == pitch && width * sizeof(*bits) == buf->stride &&
++            area.left < missed->right && area.right > missed->left &&
++            area.top < missed->bottom && area.bottom > missed->top)
++            pixels += pixels / 2;
++        if (width * (bounds.bottom - bounds.top) <= pixels) area = bounds;
+         else copy_opaque_rect( buf, view, missed, bits, pitch );
+     }
+     if (!IsRectEmpty( &area )) copy_opaque_rect( buf, view, &area, bits, pitch );
+     SetRectEmpty( missed );
+     damage->serial[index] = buf->serial = serial;
