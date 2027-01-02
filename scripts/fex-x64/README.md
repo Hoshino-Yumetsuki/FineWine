@@ -227,10 +227,15 @@ for a prefix will provision the framework at its next Wine setup/update.
 
 **Run Command** (including saved commands) can also open a single existing
 `.txt` or `.ini` on this prefix's private C: drive when the runner advertises
-`fex.command-open.v1`. Quote paths containing spaces. No arguments, working
-directory, host document, Downloads mount, URL or shell expansion are accepted.
+`fex.command-open.v1`. Enter the path directly or use `notepad "C:\Docs\Read me.txt"`.
+Run, Edit and launch recheck the current private Downloads preference. The
+private document request accepts no extra arguments, working
+directory, host document, Downloads mount, URL or shell expansion.
 The locked lookup rechecks the selected file and the packaged Notepad handler.
 This does not make documents executable or change Finder file associations.
+The same sheet dispatches `notepad`, `regedit`, `taskmgr`, `control`, `winecfg`
+and `uninstaller` without arguments as existing tool requests. They are not
+saved aliases and never resolve arbitrary executable names through PATH.
 
 `fex.steam-app-id.v1` is a child environment contract, **not** Steam Play or a
 replacement for the Steam client. A private launch of a unique saved program
@@ -263,6 +268,12 @@ probes are left alone. Recovery after a crash uses the same prefix's private
 host cache, not the guest's `/tmp`. With `fex.display-resync.v1` WSD checks
 for a missed display change on activation. `FINEWINE_DISPLAY_RESYNC=always`
 also repeats the current screen information if unchanged.
+With `fex.activation-fixes.v1`, WSD can restore Win32 focus to an already-key
+fullscreen game after reactivation or a Space transition. Eligibility depends
+on a presented game plane, not a window title. Dialogs, inactive Spaces and
+retired planes are excluded; normal clicks and frame delivery are not repeated
+focus requests. `FINEWINE_ACTIVATION_FIXES=0` disables that recovery separately
+from `FINEWINE_FORCE_ACTIVATION=0` (startup activation).
 For local DXMT recipe import, enable background shader preparation, then
 choose `.dxmtrecipe` descriptors on the existing preparation card. Review the
 eligible count and confirm before anything is installed. This reads only
@@ -273,11 +284,16 @@ cache also withdraws an outstanding local offer.
 
 `FINEWINE_GAME_PRESENCE=0` suppresses FineWine's activity for the launch;
 it neither launches a stand-in nor changes third-party detection settings.
- **Start
-Wine ahead** prepares Wine and its registry on an idle, non-Steam prefix;
-it does not keep a second server resident. **Winetricks** offers only four
-offline font smoothing modes and, with a verified WineD3D consumer, the
-CSMT on/off settings. **Import CrossOver Bottle** copies selected portable
+
+**Start Wine ahead** prepares Wine and its registry on an idle, non-Steam
+prefix. A completed upgrade or downgrade runs one INF installation. Repair
+of an interrupted setup forces an update and drains queued file replacements
+before marking the guest ready. No extra server stays resident.
+
+**Winetricks** uses the shared catalog for four offline smoothing modes and,
+with a verified guest WineD3D consumer, CSMT, float constants, three shader
+model limits, renderer and video memory. These are fixed registry operations,
+not permission to run arbitrary verbs. **Import CrossOver Bottle** copies selected portable
 AMD64 program directories, eligible save/settings folders and compatible
 preferences into a new prefix. It does not transfer the donor's Windows
 installation, registry, services or Mac permissions.
@@ -565,7 +581,9 @@ and guest images. Rebuild both sides, not just the Swift app or `wsd`.
   a real clip or fullscreen request; hiding alone is not confinement.
 
 - `fex.native-alerts.v1` and `fex.native-files.v1` use shared Wine 0103
-  and 0056 for supported messages and file requests. The AppKit file panel
+  and 0056 for supported messages and file requests. A matching Wine build
+  also adapts 0132–0136 for shell operations, About, add-on requests, crash
+  reports and shutdown. Decisions still come from the user. The AppKit file panel
   is confined to the active C: drive and any explicitly shared Downloads.
   It cannot authorize new host folders. Text and filters come from the
   application and Wine's translated resources, not title matching.
@@ -590,8 +608,8 @@ and guest images. Rebuild both sides, not just the Swift app or `wsd`.
   It is not a claim of tray notifications or arbitrary icon overlays.
 
 These are independent, built-in bridges, not troubleshooting switches. They
-are not proof of native Mono/Gecko prompts, arbitrary custom
-controls or full IME support.
+do not imply that every older guest has the extended dialog call sites,
+that custom controls are native or that every IME is supported.
 
 The **Command Prompt** tool starts Wine's bundled x64 GUI console with
 `C:\windows\system32\cmd.exe /d` in `C:\`. It accepts keyboard input in a
