@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later
- * Check the desktop reported to Wine while a game owns a fullscreen Space.
+ * Check the desktop reported to Wine and the lifetime of a fullscreen Space.
  * Supply AppKit geometry and callbacks without starting an application. */
 #import <Cocoa/Cocoa.h>
 
@@ -43,11 +43,13 @@ static void set_screen(CGDirectDisplayID number, NSRect visible)
 + (NSArray<NSNumber *> *)fwAreaWindowNumbers:(NSUInteger)options { return @[]; }
 @end
 @interface AreaApp : NSObject
-@property(weak) NSWindow *keyWindow;
+@property(weak) NSWindow *keyWindow, *mainWindow;
 @property NSApplicationPresentationOptions presentationOptions;
 @end
 @implementation AreaApp
 - (BOOL)isActive { return self.keyWindow != nil; }
+- (NSMenu *)mainMenu { return nil; }
+- (NSWindow *)windowWithWindowNumber:(NSInteger)number { return nil; }
 @end
 static AreaApp *areaApp;
 
@@ -64,17 +66,24 @@ static void pump(NSTimeInterval seconds) __attribute__((unused));
 #undef screens
 #undef NSApp
 
-/* A visible borderless root. WSD must request each native transition. */
+/* Visibility, focus and AppKit transition completion are independent. */
 @interface AreaWindow : NSObject
 @property NSRect frame;
 @property NSSize clientFrameSize;
 @property NSWindowStyleMask styleMask;
 @property NSWindowCollectionBehavior collectionBehavior;
 @property NSWindowLevel level;
+@property NSWindowAnimationBehavior animationBehavior;
+@property(weak) NSWindow *parentWindow;
 @property(weak) id<NSWindowDelegate> delegate;
 @property(strong) WsdView *contentView;
 @property(strong) NSColor *backgroundColor;
-@property BOOL opaque, hasShadow;
+@property(getter=isOpaque) BOOL opaque;
+@property BOOL hasShadow;
+@property BOOL noActivate, clientRestore;
+@property(getter=isVisible) BOOL visible;
+@property(getter=isMiniaturized) BOOL miniaturized;
+@property CGFloat alphaValue;
 @property(getter=isOnActiveSpace) BOOL onActiveSpace;
 @property unsigned toggles;
 @end
@@ -82,18 +91,19 @@ static void pump(NSTimeInterval seconds) __attribute__((unused));
 - (NSScreen *)screen { return (id)areaScreen; }
 - (CGFloat)backingScaleFactor { return areaScreen.backingScaleFactor; }
 - (NSInteger)windowNumber { return 1; }
-- (NSWindow *)parentWindow { return nil; }
-- (BOOL)isMiniaturized { return NO; }
-- (BOOL)isVisible { return areaApp.keyWindow == (id)self; }
-- (BOOL)isKeyWindow { return self.isVisible; }
-- (BOOL)canBecomeMainWindow { return YES; }
-- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)isKeyWindow { return areaApp.keyWindow == (id)self; }
+- (BOOL)canBecomeMainWindow { return self.canBecomeKeyWindow && !self.parentWindow; }
+- (BOOL)canBecomeKeyWindow { return !self.noActivate && !self.clientRestore; }
 - (NSWindowOcclusionState)occlusionState { return NSWindowOcclusionStateVisible; }
-- (CGFloat)alphaValue { return 1; }
+- (BOOL)ignoresMouseEvents { return NO; }
+- (NSWindow *)sheetParent { return nil; }
+- (NSWindow *)attachedSheet { return nil; }
 - (NSRect)contentRectForFrameRect:(NSRect)frame { return frame; }
 - (NSRect)frameRectForContentRect:(NSRect)content { return content; }
 - (NSRect)convertRectFromScreen:(NSRect)rect { return NSOffsetRect(rect, -NSMinX(_frame), -NSMinY(_frame)); }
 - (NSArray *)childWindows { return @[]; }
+- (void)addChildWindow:(AreaWindow *)child ordered:(NSWindowOrderingMode)mode { child.parentWindow = (id)self; }
+- (void)removeChildWindow:(AreaWindow *)child { child.parentWindow = nil; }
 - (void)setFrame:(NSRect)frame display:(BOOL)display
 {
     _frame = frame;
@@ -101,7 +111,9 @@ static void pump(NSTimeInterval seconds) __attribute__((unused));
 }
 - (BOOL)makeFirstResponder:(NSResponder *)responder { return responder == _contentView; }
 - (void)toggleFullScreen:(id)sender { ++_toggles; }
-- (void)orderOut:(id)sender { areaApp.keyWindow = nil; }
+- (void)orderOut:(id)sender { self.visible = NO; if (self.isKeyWindow) areaApp.keyWindow = nil; }
+- (void)orderFrontRegardless { self.visible = YES; }
+- (void)makeKeyAndOrderFront:(id)sender { self.visible = YES; areaApp.keyWindow = (id)self; }
 - (void)close { self.contentView = nil; }
 @end
 
@@ -238,20 +250,28 @@ static void toggle(AreaWindow *host, BOOL enter)
     expect_displays(0);
 }
 
-static WsdWindow *enter_space(void)
+static WsdWindow *make_root(AreaClient *client, uint32_t slot)
 {
     AreaWindow *host = [AreaWindow new];
     host.frame = NSMakeRect(100, 100, 200, 150);
     host.onActiveSpace = YES;
+    host.alphaValue = 1;
+    host.visible = YES;
     areaApp.keyWindow = (id)host;
     WsdWindow *w = [WsdWindow new];
-    w.client = game;
-    w.windowId = 1;
+    w.client = client;
+    w.windowId = slot;
     w.window = (id)host;
     host.delegate = w;
     w.view = host.contentView = [[WsdView alloc] initWithFrame:(NSRect){.size = host.frame.size}];
-    game.windows[@1] = w;
+    client.windows[@(slot)] = w;
+    return w;
+}
 
+static WsdWindow *enter_space(void)
+{
+    WsdWindow *w = make_root(game, 1);
+    AreaWindow *host = (id)w.window;
     phase = "request Space";
     toggle(host, YES);
     areaScreen.visibleFrame = hidden.visible;
@@ -340,6 +360,331 @@ static void cycle(const Desktop *desktop, const Desktop *next, BOOL destroy)
     if (!destroy) destroy_window();
 }
 
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "%s:%d: %s\n", phase, __LINE__, #x); exit(1); } } while (0)
+static const uint32_t plain = WSD_STYLE_BORDERLESS | FW_WSD_APPWINDOW;
+static const uint32_t layered = WSD_STYLE_BORDERLESS | FW_WSD_APPWINDOW | FW_WSD_LAYERED | FW_WSD_ALPHA_MASK;
+
+static AreaWindow *host(WsdWindow *w) { return (id)w.window; }
+
+static void flag(WsdWindow *w, uint32_t type, uint32_t value)
+{
+    struct wsd_window_flag request = {w.windowId, value};
+    REQUEST(w.client, type, request);
+}
+
+static void remove_root(WsdWindow *w)
+{
+    struct wsd_window request = {w.windowId};
+    REQUEST(w.client, WSD_WINDOW_DESTROY, request);
+    CHECK(!w.window && g_space_window != w);
+}
+
+static void did_enter(WsdWindow *w)
+{
+    CHECK(g_space_window == w && w.spaceEntering && !w.spaceExiting);
+    CHECK(w.window.collectionBehavior & NSWindowCollectionBehaviorFullScreenPrimary);
+    host(w).styleMask |= NSWindowStyleMaskFullScreen;
+    [w windowDidEnterFullScreen:[NSNotification notificationWithName:NSWindowDidEnterFullScreenNotification object:w.window]];
+    CHECK(!w.spaceEntering);
+}
+
+static void did_exit(WsdWindow *w)
+{
+    CHECK(g_space_window == w && w.spaceExiting && !w.spaceEntering);
+    [w windowWillExitFullScreen:[NSNotification notificationWithName:NSWindowWillExitFullScreenNotification object:w.window]];
+    host(w).styleMask &= ~NSWindowStyleMaskFullScreen;
+    [w windowDidExitFullScreen:[NSNotification notificationWithName:NSWindowDidExitFullScreenNotification object:w.window]];
+    CHECK(!w.spaceExiting);
+}
+
+static void composition(void)
+{
+    phase = "layered CREATE, SHOW, FULLSCREEN, then source alpha before frame one";
+    WsdWindow *a = make_root(peer, 1);
+    host(a).visible = NO;
+    [a applyComposition:layered]; /* the same composition path as CREATE */
+    flag(a, WSD_WINDOW_SHOW, 2);
+    flag(a, WSD_WINDOW_FULLSCREEN, 1);
+    CHECK(!g_space_window && !host(a).toggles && a.fullscreen && a.restorePending);
+    flag(a, WSD_WINDOW_SET_STYLE, layered | FW_WSD_SRC_ALPHA);
+    [a frameShownAt:1];
+    CHECK(!g_space_window && !host(a).toggles && a.sourceAlpha);
+    flag(a, WSD_WINDOW_SHOW, 0);
+    [a hideNow]; /* expire the delay without running AppKit */
+    WsdWindow *b = make_root(game, 1); /* same slot, different connection */
+    flag(b, WSD_WINDOW_FULLSCREEN, 1);
+    CHECK(host(b).toggles == 1 && !a.shown);
+    did_enter(b);
+    flag(a, WSD_WINDOW_SHOW, 2);
+    CHECK(g_space_window == b && !host(a).toggles && host(b).toggles == 1);
+    remove_root(b);
+    CHECK(!g_space_window);
+    remove_root(a);
+
+    phase = "opaque layered root, restyle during entry, deferred handoff";
+    a = make_root(peer, 1);
+    [a applyComposition:layered];
+    flag(a, WSD_WINDOW_FULLSCREEN, 1);
+    CHECK(!g_space_window && !host(a).toggles);
+    [a frameShownAt:1];
+    [a frameShownAt:2];
+    CHECK(g_space_window == a && a.spaceEntering && host(a).toggles == 1);
+    flag(a, WSD_WINDOW_SET_STYLE, layered | FW_WSD_SRC_ALPHA);
+    b = make_root(game, 1);
+    flag(b, WSD_WINDOW_FULLSCREEN, 1);
+    CHECK(!host(b).toggles && host(a).toggles == 1);
+    did_enter(a);
+    CHECK(a.spaceExiting && host(a).toggles == 2 && !host(b).toggles);
+    flag(a, WSD_WINDOW_SET_STYLE, layered | FW_WSD_COLOR_KEY);
+    CHECK(host(a).toggles == 2 && g_space_window == a);
+    did_exit(a);
+    CHECK(host(b).toggles == 1 && a.fullscreen && a.restorePending);
+    did_enter(b);
+    remove_root(b);
+    CHECK(!g_space_window && !a.spaceSuppressed);
+    flag(a, WSD_WINDOW_SET_STYLE, FW_WSD_LAYERED | (127u << FW_WSD_ALPHA_SHIFT));
+    CHECK(!g_space_window);
+    flag(a, WSD_WINDOW_SET_STYLE, plain | WSD_STYLE_NOACTIVATE);
+    CHECK(!g_space_window);
+    flag(a, WSD_WINDOW_SET_STYLE, plain);
+    did_enter(a);
+    flag(a, WSD_WINDOW_SET_STYLE, layered | FW_WSD_SRC_ALPHA);
+    CHECK(a.spaceExiting && host(a).toggles == 4);
+    did_exit(a);
+    CHECK(!g_space_window && a.fullscreen && !a.spaceSuppressed);
+    flag(a, WSD_WINDOW_FULLSCREEN, 0);
+    CHECK(!a.restorePending && NSEqualRects(a.window.frame, NSMakeRect(100, 100, 200, 150)));
+    remove_root(a);
+}
+
+static void handoff(void)
+{
+    phase = "cancelled hide, committed hide and AppKit reordering on exit";
+    WsdWindow *a = make_root(peer, 1);
+    flag(a, WSD_WINDOW_FULLSCREEN, 1);
+    did_enter(a);
+    flag(a, WSD_WINDOW_SHOW, 0);
+    flag(a, WSD_WINDOW_SET_STYLE, plain);
+    flag(a, WSD_WINDOW_SHOW, 2);
+    flag(a, WSD_WINDOW_SET_STYLE, layered); /* already primary, still opaque */
+    flag(a, WSD_WINDOW_SET_STYLE, plain);
+    CHECK(host(a).toggles == 1 && !a.spaceExiting);
+    WsdWindow *b = make_root(game, 1);
+    flag(b, WSD_WINDOW_FULLSCREEN, 1);
+    CHECK(!host(b).toggles && !a.spaceExiting); /* no stealing */
+    flag(a, WSD_WINDOW_SHOW, 0);
+    [a hideNow];
+    CHECK(!a.shown && a.spaceExiting && !host(b).toggles);
+    WsdWindow *c = make_root(game, 2);
+    flag(c, WSD_WINDOW_FULLSCREEN, 1);
+    areaApp.keyWindow = b.window; /* not the last request */
+    areaApp.mainWindow = c.window;
+    host(a).visible = YES;
+    did_exit(a);
+    CHECK(!a.shown && !host(c).toggles && host(b).toggles == 1);
+    areaApp.mainWindow = nil;
+    did_enter(b);
+
+    phase = "minimize and restore, owner destroyed while leaving";
+    flag(b, WSD_WINDOW_MINIMIZE, 1);
+    CHECK(b.minimizedOut && b.spaceExiting && !host(c).toggles);
+    host(b).visible = YES;
+    did_exit(b);
+    CHECK(!b.shown && host(c).toggles == 1);
+    did_enter(c);
+    CHECK(unminimize_largest(YES)); /* native Dock restore, not a second guest request */
+    CHECK(b.shown && !c.spaceExiting);
+    flag(c, WSD_WINDOW_FULLSCREEN, 0);
+    CHECK(c.spaceExiting && g_space_window == c);
+    NSWindow *old = c.window;
+    remove_root(c);
+    CHECK(g_space_window == b && host(b).toggles == 3);
+    [c windowDidExitFullScreen:[NSNotification notificationWithName:NSWindowDidExitFullScreenNotification object:old]];
+    CHECK(g_space_window == b && host(b).toggles == 3);
+    did_enter(b);
+    remove_root(a);
+    remove_root(b);
+
+    phase = "guest minimize and restore while AppKit is leaving";
+    a = make_root(peer, 1);
+    flag(a, WSD_WINDOW_FULLSCREEN, 1);
+    did_enter(a);
+    flag(a, WSD_WINDOW_MINIMIZE, 1);
+    flag(a, WSD_WINDOW_MINIMIZE, 0);
+    CHECK(a.shown && a.spaceExiting && host(a).toggles == 2);
+    did_exit(a);
+    CHECK(a.shown && host(a).toggles == 3);
+    did_enter(a);
+    remove_root(a);
+
+    phase = "candidate withdrawn, replaced in the same slot, manual exit";
+    a = make_root(peer, 1);
+    flag(a, WSD_WINDOW_FULLSCREEN, 1);
+    did_enter(a);
+    b = make_root(game, 1);
+    flag(b, WSD_WINDOW_FULLSCREEN, 1);
+    [a windowWillExitFullScreen:[NSNotification notificationWithName:NSWindowWillExitFullScreenNotification object:a.window]];
+    CHECK(a.spaceSuppressed);
+    remove_root(b);
+    b = make_root(game, 1);
+    did_exit(a);
+    CHECK(!g_space_window && !host(b).toggles && a.spaceSuppressed);
+    flag(a, WSD_WINDOW_SET_STYLE, plain);
+    flag(a, WSD_WINDOW_SHOW, 2);
+    CHECK(!g_space_window);
+    flag(a, WSD_WINDOW_FULLSCREEN, 0);
+    flag(a, WSD_WINDOW_FULLSCREEN, 1);
+    CHECK(g_space_window == a && !a.spaceSuppressed);
+    flag(b, WSD_WINDOW_FULLSCREEN, 1);
+    [a windowDidFailToEnterFullScreen:a.window];
+    CHECK(a.spaceSuppressed && host(b).toggles == 1);
+    did_enter(b);
+    remove_root(b);
+    CHECK(!g_space_window);
+    remove_root(a);
+}
+
+static void ownership(void)
+{
+    phase = "logical owner before EXPORT; detach after native exit";
+    WsdWindow *a = make_root(peer, 1), *b = make_root(game, 1);
+    struct fw_surface surface = {.cookie = 37, .root = 123, .slot = 1};
+    struct fw_owner owner = {.window_id = 1, .target = surface};
+    flag(b, WSD_WINDOW_FULLSCREEN, 1);
+    did_enter(b);
+    REQUEST(game, FW_WSD_OWNER, owner);
+    CHECK(b.spaceExiting && !b.popupOwner && host(b).toggles == 2);
+    REQUEST(peer, FW_WSD_EXPORT, surface);
+    CHECK(b.popupOwner == a && !b.window.parentWindow);
+    did_exit(b);
+    CHECK(!g_space_window && b.window.parentWindow == a.window);
+    CHECK(b.window.collectionBehavior & NSWindowCollectionBehaviorFullScreenAuxiliary);
+    owner.target = (struct fw_surface){0};
+    REQUEST(game, FW_WSD_OWNER, owner);
+    CHECK(!b.window.parentWindow && host(b).toggles == 3);
+    did_enter(b);
+    flag(b, WSD_WINDOW_SET_STYLE, plain | WSD_STYLE_NOACTIVATE);
+    CHECK(b.spaceExiting);
+    host(b).styleMask &= ~NSWindowStyleMaskFullScreen;
+    [b windowDidFailToExitFullScreen:b.window];
+    CHECK(!g_space_window && !b.spaceExiting);
+    remove_root(b);
+    remove_root(a);
+
+    phase = "non-Space modes do not acquire a native primary";
+    const FWMacFullScreenMode modes[] = {FWMacFullScreenBorderless, FWMacFullScreenExclusive};
+    for (unsigned i = 0; i < 2; ++i) {
+        g_fullscreen_mode = modes[i];
+        a = make_root(peer, 1);
+        flag(a, WSD_WINDOW_FULLSCREEN, 1);
+        flag(a, WSD_WINDOW_SET_STYLE, layered);
+        [a frameShownAt:1];
+        CHECK(a.fullscreen && !host(a).toggles && !g_space_window);
+        flag(a, WSD_WINDOW_FULLSCREEN, 0);
+        CHECK(!a.restorePending);
+        remove_root(a);
+    }
+    g_fullscreen_mode = FWMacFullScreenSpace;
+}
+
+/* Drain already-enqueued main-queue work, never a real application event loop. */
+static void next_turn(void)
+{
+    __block BOOL done = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ done = YES; });
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 1;
+    while (!done && CFAbsoluteTimeGetCurrent() < deadline) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, true);
+    CHECK(done && !NSApp);
+}
+
+static void interrupted_transitions(void)
+{
+    phase = "withdraw entry, defer windowed pixels and retry a refused exit once";
+    WsdWindow *a = make_root(peer, 1);
+    areaApp.keyWindow = nil; /* non-key games can still enter */
+    flag(a, WSD_WINDOW_FULLSCREEN, 1);
+    flag(a, WSD_WINDOW_FULLSCREEN, 0);
+    struct { struct wsd_window_frame frame; struct fw_frame_order order; } resize = {
+        {1, WSD_FRAME_MOVE | WSD_FRAME_SIZE, 160, 120, 400, 300}, {17}
+    };
+    REQUEST(peer, WSD_WINDOW_SET_FRAME, resize);
+    CHECK(a.spaceEntering && a.restorePending && host(a).toggles == 1);
+    did_enter(a);
+    WsdWindow *b = make_root(game, 1);
+    flag(b, WSD_WINDOW_FULLSCREEN, 1);
+    CHECK(a.spaceExiting && host(a).toggles == 2 && !host(b).toggles);
+    [a windowDidFailToExitFullScreen:a.window];
+    CHECK(!a.spaceExiting && g_space_window == a && host(a).toggles == 2);
+    next_turn();
+    CHECK(a.spaceExiting && host(a).toggles == 3 && !host(b).toggles);
+    [a windowDidFailToExitFullScreen:a.window];
+    next_turn();
+    CHECK(!a.spaceExiting && g_space_window == a && host(a).toggles == 3 && !host(b).toggles);
+    host(a).styleMask &= ~NSWindowStyleMaskFullScreen;
+    flag(b, WSD_WINDOW_SET_STYLE, plain); /* native bit gone, no animation left */
+    CHECK(!a.restorePending && NSEqualRects(a.window.frame, NSMakeRect(80, 739, 200, 150)));
+    CHECK(a.clientFrameSerial == 17 && host(b).toggles == 1);
+    did_enter(b);
+    remove_root(a);
+    remove_root(b);
+
+    phase = "AppKit reverses entry; SHOW supersedes hide before exit completes";
+    a = make_root(peer, 1);
+    flag(a, WSD_WINDOW_FULLSCREEN, 1);
+    flag(a, WSD_WINDOW_SHOW, 0);
+    [a hideNow];
+    CHECK(a.spaceEntering && !a.shown && host(a).toggles == 1);
+    [a windowWillExitFullScreen:[NSNotification notificationWithName:NSWindowWillExitFullScreenNotification object:a.window]];
+    flag(a, WSD_WINDOW_SHOW, 2);
+    CHECK(a.shown && !a.spaceSuppressed && !a.spaceEntering && a.spaceExiting);
+    did_exit(a);
+    CHECK(host(a).toggles == 2);
+    did_enter(a);
+
+    phase = "late completion from a previous cycle must not retire the new Space";
+    [a windowDidExitFullScreen:[NSNotification notificationWithName:NSWindowDidExitFullScreenNotification object:a.window]];
+    CHECK(g_space_window == a && host(a).toggles == 2);
+
+    phase = "native Dock minimize and main window behind a panel";
+    b = make_root(game, 1);
+    flag(b, WSD_WINDOW_FULLSCREEN, 1);
+    WsdWindow *c = make_root(game, 2);
+    flag(c, WSD_WINDOW_FULLSCREEN, 1);
+    areaApp.mainWindow = b.window;
+    areaApp.keyWindow = nil;
+    [a windowWillMiniaturize:[NSNotification notificationWithName:NSWindowWillMiniaturizeNotification object:a.window]];
+    host(a).miniaturized = YES;
+    [a windowDidMiniaturize:[NSNotification notificationWithName:NSWindowDidMiniaturizeNotification object:a.window]];
+    CHECK(a.spaceExiting && !host(b).toggles && !host(c).toggles);
+    did_exit(a);
+    did_enter(b);
+    areaApp.mainWindow = nil;
+    host(a).miniaturized = NO;
+    [a windowDidDeminiaturize:[NSNotification notificationWithName:NSWindowDidDeminiaturizeNotification object:a.window]];
+    CHECK(g_space_window == b && !b.spaceExiting);
+    remove_root(c);
+    remove_root(b);
+    did_enter(a);
+
+    phase = "disconnect while fullscreen; select newest live request without a key";
+    b = make_root(game, 1);
+    flag(b, WSD_WINDOW_FULLSCREEN, 1);
+    c = make_root(game, 2);
+    flag(c, WSD_WINDOW_FULLSCREEN, 1);
+    WsdWindow *d = make_root(peer, 2);
+    flag(d, WSD_WINDOW_FULLSCREEN, 1);
+    AreaWindow *discarded = host(d);
+    areaApp.keyWindow = nil;
+    [peer close];
+    CHECK(!discarded.toggles && !host(b).toggles && host(c).toggles == 1);
+    flag(b, WSD_WINDOW_SHOW, 0); /* a pending hide vetoes a new primary */
+    remove_root(c);
+    CHECK(!g_space_window && !host(b).toggles);
+    flag(b, WSD_WINDOW_SHOW, 2);
+    did_enter(b);
+    remove_root(b);
+}
+
 int main(void)
 {
     @autoreleasepool {
@@ -354,7 +699,15 @@ int main(void)
         change_layout();
         cycle(&bottom, &left, NO);
         cycle(&left, &hidden, YES);
-        [peer close];
+        composition();
+        handoff();
+        ownership();
+        interrupted_transitions();
+        CHECK(!g_space_window && !game.windows.count && !peer.windows.count);
+        expect_displays(0);
+        [game close];
+        CHECK(!NSApp && !g_clients.count);
+        printf("space lifecycle: PASS\n");
         printf("work-area: %u errors\n", errors);
         return errors != 0;
     }

@@ -1,0 +1,329 @@
+wsd: hand off native fullscreen when the primary stops qualifying
+
+A layered CREATE can look opaque until the first composition update.
+Wait for its first displayed frame without delaying ordinary roots or
+changing the Wine fullscreen request. Recheck eligibility on restyle,
+owner changes, hide and minimize. Reserve the primary through AppKit's
+transition, then select a live successor even across client connections.
+
+Test: tests/winemac/run-fex-work-area.sh on a staged WSD (no real Space).
+
+Generated-by: LLM
+
+diff --git a/wsd/wsd.m b/wsd/wsd.m
+--- a/wsd/wsd.m
++++ b/wsd/wsd.m
+@@ -308,6 +308,8 @@
+ @property uint64_t hideAfterDock; /* expired hide generation waiting for restore */
+ /* fullscreen is the Win32 request. AppKit completes a Space asynchronously. */
+ @property BOOL spaceEntering, spaceExiting, spaceSuppressed, restorePending;
++@property BOOL layered, clientHidden, spaceExitRetried;
++@property uint64_t spaceRequest;
+ /* Windowed content in guest pixels and the corresponding top-left and
+  * size in points. Flags track explicit overrides until they are applied. */
+ @property NSRect savedContent;
+@@ -355,6 +357,7 @@
+ @end
+
+ static __weak WsdWindow *g_space_window; /* only one primary per display host */
++static uint64_t g_space_request;
+ static __weak WsdWindow *g_last_popup; /* key owned window when switching apps */
+ static __weak WsdWindow *g_focus_wanted; /* WINDOW_FOCUS while wsd was not active: made key once it is */
+
+@@ -1389,7 +1392,8 @@
+  * so attach only when both ends have actually been ordered in. */
+ - (void)syncParent {
+   NSWindow *window = self.window;
+-  NSWindow *parent = self.shown && self.popupOwner.shown ? self.popupOwner.window : nil;
++  /* AppKit must finish retiring a primary before it can become a child. */
++  NSWindow *parent = g_space_window != self && self.shown && self.popupOwner.shown ? self.popupOwner.window : nil;
+   if (window.parentWindow != parent) {
+     [window.parentWindow removeChildWindow:window];
+     if (parent) [parent addChildWindow:window ordered:NSWindowAbove];
+@@ -1399,7 +1403,7 @@
+   NSWindowCollectionBehavior behavior = NSWindowCollectionBehaviorFullScreenNone;
+   if (g_fullscreen_mode == FWMacFullScreenSpace && (g_space_window == self || self.popupOwner))
+     behavior = FWMacSpaceBehavior(behavior, g_space_window == self);
+-  if (self.popupOwner && !self.appWindow)
++  if (g_space_window != self && self.popupOwner && !self.appWindow)
+     behavior |= NSWindowCollectionBehaviorTransient | NSWindowCollectionBehaviorIgnoresCycle;
+   if (window.collectionBehavior != behavior) window.collectionBehavior = behavior;
+ }
+@@ -1418,13 +1422,15 @@
+     break;
+   }
+   if (self.ownerTarget.cookie) ((WsdNSWindow *)self.window).clientFrameSize = NSZeroSize;
+-  if (owner == self.popupOwner) return;
++  /* A cookie alone disqualifies the root, even before the other socket's EXPORT. */
++  if (owner == self.popupOwner) { [self updateSpace]; return; }
+   self.popupOwner = owner;
+   fw_update_menu_bar();
+   [self updateAppearance];
+   [self syncParent];
+   LOG("client %d: popup %u owner %u client %d", self.client.pid, self.windowId, owner.windowId, owner.client.pid);
+   if (self.shown) adjust_levels(NSApp.active);
++  [self updateSpace];
+ }
+ - (void)sendEvent:(uint32_t)type payload:(const void *)p len:(uint32_t)n extra:(NSData *)extra {
+   [self.client send:type payload:p len:n extra:extra];
+@@ -1596,8 +1602,9 @@
+       (now - self.shownNs) / 1e9);
+ }
+ - (void)frameShownAt:(uint64_t)ns {
+-  uint64_t gap = ns - self.shownNs;
++  uint64_t previous = self.shownNs, gap = ns - previous;
+   self.shownNs = ns;
++  if (!previous && self.layered && self.fullscreen) [self updateSpace];
+   if (!self.stalled) return;
+   self.stalled = NO;
+   sync_cursor();
+@@ -1695,8 +1702,10 @@
+   if (self.clientMiniaturizing) {
+     self.clientMiniaturizing = NO;
+     if (!self.clientMinimized || self.pendingHide) [self minimize:NO];
++    else [self updateSpace];
+     return;
+   }
++  [self updateSpace];
+   struct wsd_window_flag f = {self.windowId, 1};
+   [self sendEvent:WSD_EV_MINIMIZE payload:&f len:sizeof(f) extra:nil];
+ }
+@@ -1744,6 +1753,7 @@
+   if (activate) g_focus_wanted = nil;
+   NSWindow *front = [NSApp windowWithWindowNumber:[NSWindow windowNumbersWithOptions:0].firstObject.integerValue];
+   NSWindow *window = self.window;
++  self.clientHidden = NO;
+   /* SHOW can precede FULLSCREEN. A zoom here repeatedly exposes the launcher underneath. */
+   BOOL instant = !window.visible && window.opaque && !(window.styleMask & NSWindowStyleMaskTitled) &&
+                  !self.ownerTarget.cookie && NSEqualRects(window.frame, (window.screen ?: primary_screen()).frame);
+@@ -1790,6 +1800,7 @@
+   unsigned alpha = layered ? (style & FW_WSD_ALPHA_MASK) >> FW_WSD_ALPHA_SHIFT : 255;
+   [CATransaction begin];
+   [CATransaction setDisableActions:YES];
++  self.layered = layered;
+   self.sourceAlpha = source;
+   self.keyed = keyed;
+   [self.layer applyWindowAlpha:source || keyed];
+@@ -1827,7 +1838,11 @@
+     self.topmost = !self.topmost;
+     adjust_levels(NSApp.active);
+   }
+-  if (self.fullscreen || g_space_window == self) { self.savedStyle = mask; return; } /* applied when fullscreen ends */
++  if (self.fullscreen || g_space_window == self) {
++    self.savedStyle = mask; /* only the frame style waits for windowed mode */
++    [self updateSpace];
++    return;
++  }
+   if (w.styleMask == mask) return;
+   _reportedSize = NSZeroSize; /* restyling can reframe the content with resize notifications suppressed */
+   NSRect content = [w contentRectForFrameRect:w.frame];
+@@ -1863,11 +1878,12 @@
+   if (!self.clientDockPending && self.window.miniaturized) [self minimize:NO];
+ }
+ - (void)hideNow {
++  self.clientHidden = YES;
+   [self syncFamily]; /* detach before orderOut can hide a still-visible owned window */
++  [self updateSpace];
+   [self.window orderOut:nil];
+   self.pendingHide = 0;
+   sync_cursor();
+-  [self updateSpace];
+   adjust_levels(NSApp.active);
+ }
+ /* A window whose hide waits is still on screen, but already hidden for a focus request and for bringing a window
+@@ -1895,6 +1911,7 @@
+       self.minimizedOut = YES;
+       self.minimizedFromScreen = visible;
+       sync_cursor();
++      [self updateSpace];
+       [w orderOut:nil];
+       adjust_levels(NSApp.active);
+     }
+@@ -2352,29 +2369,71 @@
+   [self applyWindowedFrameAtScale:now top:top];
+ }
+
+-/* Only a visible, independent root may own a Space. A launcher, game
+- * and modal shade can all have overlapping lifetimes on the same socket. */
++/* CREATE may describe an opaque layered window until UpdateLayeredWindow
++ * supplies its actual composition. Wait for the first displayed frame only
++ * for layered roots. Ordinary games need no frame, key status or D3D plane. */
++- (BOOL)wantsSpace {
++  NSWindow *window = self.window;
++  /* A native Dock restore need not be followed by a client MINIMIZE(0).
++   * Check the operation in flight, not the client's last destination. */
++  return self.fullscreen && !self.clientHidden && !self.minimizedOut && !self.clientMiniaturizing &&
++         !self.miniaturizing && !window.miniaturized && window.visible && window.canBecomeMainWindow &&
++         !self.popupOwner && !self.ownerTarget.cookie && !self.sourceAlpha && !self.keyed &&
++         (!self.layered || window.alphaValue == 1);
++}
++- (BOOL)canStartSpace {
++  /* A debounced hide blocks new entry, but does not evict the current game. */
++  return !self.pendingHide && !self.spaceSuppressed && (!self.layered || self.shownNs) &&
++         [self wantsSpace] && !self.client.dead &&
++         self.client.windows[@(self.windowId)] == self && FWMacCanEnterSpace(self.window);
++}
++/* Requests can outlive another root's animation. Prefer the key root, then
++ * the main root behind a panel, then the newest request. Revalidate live
++ * objects on release: a socket's numeric window slot may have been reused. */
+++ (void)resumeSpace {
++  if (g_space_window || g_fullscreen_mode != FWMacFullScreenSpace) return;
++  WsdWindow *next = nil;
++  NSWindow *key = NSApp.keyWindow, *main = NSApp.mainWindow;
++  int priority = -1;
++  for (WsdClient *client in g_clients)
++    for (WsdWindow *w in client.windows.allValues) {
++      if (![w canStartSpace]) continue;
++      int rank = w.window == key ? 2 : w.window == main ? 1 : 0;
++      if (rank > priority || (rank == priority && w.spaceRequest > next.spaceRequest)) {
++        next = w;
++        priority = rank;
++      }
++    }
++  [next updateSpace];
++}
+ - (void)updateSpace {
+-  if (g_fullscreen_mode != FWMacFullScreenSpace || self.spaceEntering || self.spaceExiting) return;
++  if (g_fullscreen_mode != FWMacFullScreenSpace) return;
++  WsdWindow *owner = g_space_window;
++  if (owner) {
++    if (owner.spaceEntering || owner.spaceExiting) return;
++    if (owner != self && ![self canStartSpace]) return;
++    if ([owner wantsSpace]) { owner.spaceExitRetried = NO; return; }
++    if (owner.window.styleMask & NSWindowStyleMaskFullScreen) {
++      owner.spaceExiting = YES;
++      [owner.window toggleFullScreen:nil];
++    } else if (owner != self) {
++      /* No transition and no native Space remain to block a waiting root. */
++      [owner finishSpace];
++    }
++    return;
++  }
++  if (![self canStartSpace]) return;
+   NSWindow *window = self.window;
+-  BOOL wants = self.fullscreen && self.shown && !self.popupOwner && !self.ownerTarget.cookie &&
+-               !self.sourceAlpha && !self.keyed && window.canBecomeMainWindow;
+-  if (g_space_window == self) {
+-    if (!wants && (window.styleMask & NSWindowStyleMaskFullScreen)) {
+-      self.spaceExiting = YES;
+-      [window toggleFullScreen:nil];
+-    }
+-    return;
+-  }
+-  if (!wants || g_space_window || self.spaceSuppressed || !FWMacCanEnterSpace(window)) return;
+   remember_desktop(window);
+   g_space_window = self;
+   self.spaceEntering = YES;
++  self.spaceExitRetried = NO;
+   [self syncFamily];
+   window.level = NSNormalWindowLevel;
+   [window toggleFullScreen:nil];
+ }
+ - (void)windowDidEnterFullScreen:(NSNotification *)notification {
++  if (g_space_window != self || self.spaceExiting) return;
+   fw_schedule_native_modes();
+   self.spaceEntering = NO;
+   [self syncFamily];
+@@ -2383,35 +2442,53 @@
+   [self updateSpace];
+ }
+ - (void)windowWillExitFullScreen:(NSNotification *)notification {
++  if (g_space_window != self) return;
+   fw_schedule_native_modes();
++  self.spaceEntering = NO; /* AppKit may reverse entry before didEnter. */
+   /* The user may leave the Space from Mission Control while Wine still
+    * wants a full-size window. Do not automatically push it back in. */
+-  if (!self.spaceExiting) self.spaceSuppressed = YES;
++  if (!self.spaceExiting && [self wantsSpace]) self.spaceSuppressed = YES;
+   self.spaceExiting = YES;
+ }
+ - (void)finishSpace {
+-  if (g_space_window == self) {
+-    g_space_window = nil;
+-    update_display(nil, NO); /* the desktop may have changed before didExit */
+-  }
++  /* AppKit can order a hidden or minimized root back in during exit. A
++   * later SHOW/restore clears the intent before we get here. */
++  if ((self.clientHidden || self.minimizedOut) && self.window.visible) [self.window orderOut:nil];
++  if (g_space_window != self) return;
++  g_space_window = nil;
+   self.spaceEntering = self.spaceExiting = NO;
+-  /* AppKit can order the window back in while leaving its Space. A
+-   * minimize during the transition still stands unless the client restored it. */
+-  if (self.minimizedOut && self.window.visible) [self.window orderOut:nil];
+-  [self syncFamily];
+-  [self applyWindowMode];
+-  [self logState:"space-ended"];
+-  if (self.fullscreen && !self.spaceSuppressed) [self updateSpace];
+-}
+-- (void)windowDidExitFullScreen:(NSNotification *)notification { [self finishSpace]; }
++  update_display(nil, NO); /* the desktop may have changed before didExit */
++  if (self.window) {
++    [self syncFamily];
++    [self applyWindowMode];
++    [self logState:"space-ended"];
++  }
++  [WsdWindow resumeSpace];
++}
++- (void)windowDidExitFullScreen:(NSNotification *)notification {
++  if (self.spaceEntering || (!self.spaceExiting && (self.window.styleMask & NSWindowStyleMaskFullScreen))) return;
++  [self finishSpace];
++}
+ - (void)windowDidFailToEnterFullScreen:(NSWindow *)window {
++  if (g_space_window != self || !self.spaceEntering) return;
+   self.spaceSuppressed = YES;
+   [self finishSpace];
+ }
+ - (void)windowDidFailToExitFullScreen:(NSWindow *)window {
++  if (g_space_window != self || !self.spaceExiting) return;
+   self.spaceExiting = NO;
+-  if (!(window.styleMask & NSWindowStyleMaskFullScreen)) [self finishSpace];
+-  else [self alignSpaceView];
++  if (!(window.styleMask & NSWindowStyleMaskFullScreen)) { [self finishSpace]; return; }
++  [self alignSpaceView];
++  /* A failed toggle is not a release. Retry a withdrawn request once,
++   * outside the delegate callback, only if this root still owns the Space. */
++  if (![self wantsSpace] && !self.spaceExitRetried) {
++    self.spaceExitRetried = YES;
++    __weak WsdWindow *weak = self;
++    dispatch_async(dispatch_get_main_queue(), ^{
++      WsdWindow *w = weak;
++      if (g_space_window == w && w.spaceExitRetried) [w updateSpace];
++    });
++  }
+ }
+ - (void)applyWindowMode {
+   NSWindow *window = self.window;
+@@ -2438,6 +2515,7 @@
+     self.restorePending = YES;
+   }
+   self.fullscreen = on;
++  if (on) self.spaceRequest = ++g_space_request;
+   self.spaceSuppressed = NO;
+   if (g_space_window != self) [self applyWindowMode];
+   [self updateSpace];
+@@ -2517,7 +2595,11 @@
+   [self.menus invalidate];
+   self.menus = nil;
+   [self logState:"destroy"];
+-  if (g_space_window == self) g_space_window = nil;
++  /* Hold the slot until close. Removing owner links can wake other roots. */
++  if (g_space_window == self) {
++    self.spaceEntering = NO;
++    self.spaceExiting = YES;
++  }
+   [self.window.parentWindow removeChildWindow:self.window];
+   self.popupOwner = nil;
+   self.ownerTarget = (struct fw_surface){0};
+@@ -2538,6 +2620,11 @@
+   [self.window orderOut:nil];
+   [self.window close];
+   self.window = nil;
++  if (g_space_window == self) {
++    g_space_window = nil;
++    self.spaceEntering = self.spaceExiting = NO;
++    [WsdWindow resumeSpace];
++  }
+   adjust_levels(NSApp.active);
+   sync_cursor();
+ }
