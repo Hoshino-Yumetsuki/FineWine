@@ -307,6 +307,10 @@ def installer(command, args):
     return command == 'run-file' and args.file.suffix.lower() == '.msi'
 
 
+def document_command(command, args):
+    return command == 'launch' and args.path is not None and args.path.lower().endswith(('.txt', '.ini'))
+
+
 def program(command, args):
     if command == 'prepare':
         return 'Wine', [], ''  # Bootstrap only. No path or argument can come from metadata.
@@ -333,6 +337,12 @@ def program(command, args):
         return args.file.name, [r'C:\FineWineInput\input.exe', *args.arg], ''
     if args.path is not None:
         path = guest_path(args.path)
+        if document_command(command, args):
+            if not args.launch_policy or args.arg or args.cwd:
+                raise Failure('refused', 'a document requires a command without arguments or a working directory')
+            # The document is one literal argument, not shell text. The locked
+            # helper checks both it and the installed copy of the fixed handler.
+            return 'notepad.exe', [TOOLS['notepad'], path], ''
         if not path.lower().endswith('.exe'):
             raise Failure('refused', 'launch requires a guest .exe path')
         name, argv = PureWindowsPath(path).name, [path]
@@ -598,9 +608,16 @@ def launch_context(command, args, metadata):
                 or sum(len(v.encode('utf-16le')) // 2 + 1 for v in argv) > 32767):
             raise ValueError('invalid launch arguments')
         args.arg = argv
+        if document_command(command, args) and (not record['isCommand'] or argv):
+            raise ValueError('invalid document command')
         context.update(isCommand=record['isCommand'], environment=record['environment'])
     except (KeyError, OSError, ValueError, RecursionError) as exc:
         raise Failure('refused', 'invalid private program request') from exc
+    # The default context, run-file staging and a lookup marker do not
+    # identify an installed program. Require the private app invocation.
+    if (command == 'launch' and not context['isCommand'] and 'steamAppID' in context
+            and saved_program(metadata, args.path) is not None):
+        context['steamProgramAppID'] = app_id
     return context
 
 
@@ -643,7 +660,7 @@ def options(command, args, settings, *, context=None, previous=None, existing=Fa
     return result
 
 
-def saved_display_name(metadata, path):
+def saved_program(metadata, path):
     # Only an unambiguous installed program can name a process. Never use
     # a command, arguments or a document title as its native identity.
     programs = metadata.get('programs')
@@ -651,7 +668,12 @@ def saved_display_name(metadata, path):
         return None
     matches = [p for p in programs if isinstance(p, dict) and not p.get('runnerKey') and not p.get('isCommand')
                and isinstance(p.get('windowsPath'), str) and p['windowsPath'].casefold() == path.casefold()]
-    name = matches[0].get('name') if len(matches) == 1 else None
+    return matches[0] if len(matches) == 1 else None
+
+
+def saved_display_name(metadata, path):
+    program = saved_program(metadata, path)
+    name = program.get('name') if program else None
     if (isinstance(name, str) and 0 < len(name) <= 128 and name.strip() and name.isprintable()
             and not any(c in name for c in ('/', '\\', ':'))):
         return name.strip()
@@ -704,6 +726,8 @@ def run(command, args, prefix, state, metadata):
                 raise Failure('refused', 'private runner files cannot be staged as installers')
         context = launch_context(command, args, metadata)
         previous = previous_registry(state) if check_owner(state, prefix) else None
+        if document_command(command, args) and 'fex.command-open.v1' not in display_features():
+            raise Failure('refused', 'missing guest document support')
         if installer(command, args) and 'fex.msi.v1' not in display_features():
             raise Failure('refused', 'missing Windows Installer support')
         # No receipt does not mean a new prefix. Never adopt an untracked
@@ -724,6 +748,12 @@ def run(command, args, prefix, state, metadata):
             for feature in ('fex.guest-options.v1', 'fex.display-resync.v1'):
                 config.pop(SEALED_SETTINGS[feature][0], None)
                 requested.pop(feature, None)
+        if 'steamAppID' in config:
+            if (not context or context.get('steamProgramAppID') != config['steamAppID'] or context['isCommand']
+                    or not existing or not config['graphics'] or config.get('probe')):
+                del config['steamAppID']
+            else:
+                requested['fex.steam-app-id.v1'] = 'steamAppID'
         dxmt = config.get('dxmt', {})
         if {'wineD3D', 'wineD3D9', 'mesaShaderMiB'}.intersection(dxmt):
             if config.get('probe') or not config['graphics']:
@@ -760,7 +790,7 @@ def run(command, args, prefix, state, metadata):
             config['shareDownloads'] = True
         if context is not None and not context['isCommand'] and config['graphics']:
             config['gameCandidate'] = True
-        if config['graphics'] and command == 'launch' and args.path:
+        if config['graphics'] and command == 'launch' and args.path and not document_command(command, args):
             label = saved_display_name(metadata, args.path)
             if label:
                 config['programName'] = label
@@ -813,7 +843,8 @@ def stage_windows_environment(request, variables):
     for key, value in variables.items():
         if (not re.fullmatch('[a-zA-Z_][a-zA-Z0-9_]{0,63}', key) or not isinstance(value, str)
                 or key.upper() in ('FINEWINE_FEX_LAUNCH_ID', 'FINEWINE_FEX_SUPERVISED_LAUNCH', 'FINEWINE_CHROMIUM_FLAGS',
-                                   'WINE_DISABLE_SFN', 'WINE_RAM_REPORTING_BIAS')
+                                   'WINE_DISABLE_SFN', 'WINE_RAM_REPORTING_BIAS', 'STEAMAPPID', 'STEAMGAMEID',
+                                   'STEAMOVERLAYGAMEID')
                 or re.search(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]', value) or len(value.encode()) > 4096):
             raise Failure('refused', 'invalid Windows variable')
         records.extend(f'{key}={value}\0'.encode())
@@ -822,22 +853,28 @@ def stage_windows_environment(request, variables):
     (request / 'windows.env').write_bytes(records)
 
 
+def locked_plan(lock, mode, payload, description):
+    # The supervisor holds the UUID lock. Only the inherited descriptor may
+    # select a prefix, never a path from the launch policy or environment.
+    try:
+        result = subprocess.run([ROOT / 'bin/FineWineRunnerPlan', mode, str(lock)], cwd=ROOT, input=payload,
+                                env={}, pass_fds=(lock,), capture_output=True, timeout=10)
+    except subprocess.TimeoutExpired as exc:
+        raise Failure('runner', description + ' timed out') from exc
+    if result.returncode:
+        raise Failure('refused', 'could not safely ' + description)
+    return result.stdout
+
+
 def apply_unreal(lock, path, context, policy):
     if path.casefold().startswith('c:\\windows\\'):
         return
     request = dict(windowsPath=path, unreal=policy, steamAppID=context.get('steamAppID'))
-    try:
-        result = subprocess.run([ROOT / 'bin/FineWineRunnerPlan', '--apply-unreal', str(lock)],
-                                cwd=ROOT, input=json.dumps(request, ensure_ascii=False).encode(),
-                                env={}, pass_fds=(lock,), capture_output=True, timeout=10)
-    except subprocess.TimeoutExpired as exc:
-        raise Failure('runner', 'Unreal Engine settings timed out') from exc
-    if result.returncode:
-        raise Failure('refused', 'could not safely apply Unreal Engine settings')
-    if result.stdout:
-        if not re.fullmatch(rb'[1-9][0-9]{0,11}', result.stdout):
+    output = locked_plan(lock, '--apply-unreal', json.dumps(request, ensure_ascii=False).encode(), 'apply Unreal Engine settings')
+    if output:
+        if not re.fullmatch(rb'[1-9][0-9]{0,11}', output):
             raise Failure('runner', 'invalid installed game identifier')
-        return result.stdout.decode('ascii')
+        return output.decode('ascii')
 
 
 def launch(command, args, prefix, state, waiters, config, previous, context, existing, settings):
@@ -845,6 +882,8 @@ def launch(command, args, prefix, state, waiters, config, previous, context, exi
     defaults = config.pop('prependArguments', [])
     if not isinstance(defaults, list) or any(not isinstance(a, str) or '\0' in a for a in defaults):
         raise Failure('runner', 'invalid launch defaults')
+    if document_command(command, args) and (not context or not context['isCommand'] or defaults or not existing):
+        raise Failure('refused', 'expected a document in an initialized guest')
     argv[1:1] = [a for a in defaults if a not in argv[1:]]
     # Give Cocoa a display name, not the executable path, command line or
     # the text of a document window. Do not rename the signed app bundle.
@@ -868,6 +907,19 @@ def launch(command, args, prefix, state, waiters, config, previous, context, exi
         # against under the UUID lock so an intervening run cannot lose removals.
         if os.path.lexists(state / 'home/prefix') != existing or previous_registry(state) != previous:
             raise Failure('refused', 'registry settings changed during launch; retry')
+        app_id = config.pop('steamAppID', None)
+        if app_id is not None:
+            # Only a matching FullyInstalled appmanifest and a checked AMD64
+            # image in its library can carry this ID. Never use a marker file.
+            payload = json.dumps(dict(windowsPath=argv[0], steamAppID=app_id)).encode()
+            verified = locked_plan(lock, '--check-steam-program', payload, 'check the installed program')
+            if not verified:
+                app_id = None
+            elif not re.fullmatch(rb'[1-9][0-9]{0,9}', verified) or verified.decode() != app_id or int(verified) > 0xffffffff:
+                raise Failure('runner', 'invalid application metadata response')
+        if document_command(command, args):
+            if locked_plan(lock, '--check-document', argv[1].encode(), 'open guest document'):
+                raise Failure('runner', 'unexpected document check response')
         if command == 'launch' and args.path and config.get('gameCandidate') and 'unreal' in config:
             detected = apply_unreal(lock, argv[0], context, config['unreal'])
             if detected and 'steamAppID' not in context and settings.get('gameFixes') is not False:
@@ -887,6 +939,10 @@ def launch(command, args, prefix, state, waiters, config, previous, context, exi
             config.pop('streamlineLog', None)
             if context is not None:
                 stage_windows_environment(request, windows)
+            if app_id is not None:
+                # Read by the guest shell only after bootstrap and registry
+                # imports. This is not a general environment variable path.
+                (request / 'steam-app-id').write_bytes(app_id.encode('ascii') + b'\n')
             if command == 'prepare':
                 (request / 'prepare').touch(exist_ok=False)
             (request / 'argv').write_bytes(b''.join(arg.encode('utf-8') + b'\0' for arg in argv))
@@ -1019,6 +1075,13 @@ SETTINGS_CONSUMERS = {
 INSTALLER_CONSUMERS = ('msi.py', WINE_LIB + 'x86_64-windows/msiexec.exe', WINE_LIB + 'x86_64-windows/msi.dll')
 
 
+# Extensions of the private launch policy, not new settings or general
+# Windows associations. A package without an extension remains usable.
+DOCUMENT_HANDLER = WINE_LIB + 'x86_64-windows/notepad.exe'
+LAUNCH_MODES = {'fex.command-open.v1': ('commandOpen', (DOCUMENT_HANDLER,)),
+                'fex.steam-app-id.v1': ('steamAppID', ())}
+
+
 def live_metalfx_digest(config):
     # Bind the four fixed-width digests as a set. An older component swapped
     # together with its own valid receipt must not inherit the live marker.
@@ -1029,7 +1092,10 @@ def live_metalfx_digest(config):
 
 def settings_digest(record, feature):
     # A newly sealed legacy consumer or relay cannot reuse a marker from a different set.
-    paths = (*SETTINGS_COMMON, *SETTINGS_CONSUMERS[feature])
+    if feature in LAUNCH_MODES:
+        paths = (*SETTINGS_COMMON, *SETTINGS_CONSUMERS['fex.launch-policy.v1'], *LAUNCH_MODES[feature][1])
+    else:
+        paths = (*SETTINGS_COMMON, *SETTINGS_CONSUMERS[feature])
     parts = [feature, record['plan'], *(record['settings'][p] for p in paths)]
     return hashlib.sha256(''.join(parts).encode('ascii')).hexdigest()
 
@@ -1093,7 +1159,15 @@ def presentation_features(record, *, settings_only=None):
     def matches(path):
         return isinstance(receipt, dict) and component_matches(path, receipt.get(path), executable=False)
 
-    features = settings_features(receipt, matches, settings_only)
+    wanted = settings_only
+    if wanted is not None and not LAUNCH_MODES.keys().isdisjoint(wanted):
+        wanted = {*wanted, 'fex.launch-policy.v1'}
+    features = settings_features(receipt, matches, wanted)
+    if 'fex.launch-policy.v1' in features:
+        for name, (marker, extra) in LAUNCH_MODES.items():
+            if (marker in record and (wanted is None or name in wanted) and all(matches(p) for p in extra)
+                    and record[marker] == settings_digest(record, name)):
+                features.append(name)
     if record.get('compatibilityOptions') is not True and 'fex.compatibility-options.v1' in features:
         features.remove('fex.compatibility-options.v1')
     for feature, (_, marker) in SEALED_SETTINGS.items():

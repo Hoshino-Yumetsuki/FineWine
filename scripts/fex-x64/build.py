@@ -112,6 +112,18 @@ def graphics_manifest(output, d3d12, *, neptune=None, signed_display=None, shade
             # staged legacy runner or relay must not grant live controls.
             current_relay = all(config['presentation']['settings'][p] == hashlib.sha256((HERE / p).read_bytes()).hexdigest()
                                 for p in runner['LAUNCH_RELAY'])
+            handler = runner['DOCUMENT_HANDLER']
+            if current_relay and b'--check-document' in plan and (output / handler).is_file():
+                image = (output / handler).read_bytes()
+                if image.startswith(b'MZ') and b'Wine builtin DLL\0' in image[:128]:
+                    digests[handler] = hashlib.sha256(image).hexdigest()
+                    config['presentation']['commandOpen'] = runner['settings_digest'](
+                        config['presentation'], 'fex.command-open.v1')
+            if (current_relay and b'--check-steam-program' in plan and b'steamProgramAppID' in plan
+                    and b'FineWine.SteamAppID.PE.v1\0' in (output / 'probes/fex-x64-launch.exe').read_bytes()
+                    and (output / 'probes/wine-session.sh').read_bytes() == (HERE / 'wine-session.sh').read_bytes()):
+                config['presentation']['steamAppID'] = runner['settings_digest'](
+                    config['presentation'], 'fex.steam-app-id.v1')
             if current_relay and b'FineWine.LiveMetalFX.WSD.v1\0' in host and b'metalFXUpscaling' in plan:
                 config['presentation']['liveMetalFX'] = runner['live_metalfx_digest'](config)
             # KnownVariables already includes the name in old Swift binaries. Require the typed field

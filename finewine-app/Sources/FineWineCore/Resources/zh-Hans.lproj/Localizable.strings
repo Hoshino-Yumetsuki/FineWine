@@ -373,6 +373,7 @@
 "command.title" = "运行";
 "command.detail" = "使用容器已应用的设置打开程序、文件夹、文档或网址。";
 "command.fex_detail" = "请输入以 C:\\ 开头的 Windows .exe 绝对路径，或 Mac 上的 .exe 文件路径。支持 MSI 的运行时还可安装本地 MSI 文件。";
+"command.fex_documents" = "可用记事本打开容器 C: 盘内已有的 .txt 或 .ini 文件。请勿附加参数。";
 "command.fex_placeholder" = "C:\\windows\\system32\\notepad.exe";
 "command.line" = "打开";
 "command.browse" = "浏览…";

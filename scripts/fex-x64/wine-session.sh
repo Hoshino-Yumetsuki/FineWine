@@ -216,6 +216,14 @@ find_image() {
 wineserver -p0
 set -- 'Z:\request\argv' 'Z:\request\cwd' 'Z:\result\exit-code'
 if [ -f /request/windows.env ]; then set -- "$@" 'Z:\request\windows.env'; fi
+# The checked application ID is not exported. Only the child launcher
+# receives a typed argument, never the server or bootstrap commands.
+if [ -f /request/steam-app-id ]; then
+    IFS= read -r app_id </request/steam-app-id || exit 4
+    case "$app_id" in ''|0*|*[!0-9]*|228980) exit 4;; esac
+    [ "${#app_id}" -le 10 ] && [ "$app_id" -le 4294967295 ] || exit 4
+    set -- "$@" --steam-app-id "$app_id"
+fi
 wine 'C:\windows\system32\fex-x64-launch.exe' "$@" &
 app=$!
 if [ -f /request/architecture ]; then

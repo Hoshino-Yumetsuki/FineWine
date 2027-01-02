@@ -233,6 +233,12 @@ extension SteamClient {
     /// Steam's own runtime pieces, which are installed like games but are not games.
     static let notGames: Set<String> = ["228980"]
 
+    /// An AppID, not a 64-bit GameID. Never repair a malformed metadata key into a different one.
+    static func isCanonicalGameAppID(_ id: String) -> Bool {
+        guard id.utf8.count <= 10, let number = UInt32(id), number > 0 else { return false }
+        return String(number) == id && !notGames.contains(id)
+    }
+
     /// Steam's `steamapps` folders: this one and the others in `libraryfolders.vdf`.
     public var libraries: [URL] {
         var libraries = [root.appendingPathComponent("steamapps")]

@@ -36,6 +36,27 @@ final class RunCommandLogTests: XCTestCase {
         }
     }
 
+    func testDocumentCommandsUseTheSamePickerParserAndLogAsTheExecutable() throws {
+        let x64 = prefix()
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                features: ["fex.darwin.v1", "fex.launch-policy.v1", "fex.command-open.v1"])
+        let runner = RunnerSettings(fexHello: hello)
+        let exe = try Program.command(#"C:\sample.exe --old"#, in: x64, onRunner: true)
+        let path = #"C:\My Files\配置 & 测试.ini"#
+        let line = RunCommandTarget.pickedLine(path, replacing: exe, fex: true)
+        var target = RunCommandTarget(prefixID: x64.id)
+        target.logging = true
+        let item = try XCTUnwrap(target.fexCommand(line, in: x64, hello: hello))
+        XCTAssertEqual(item.program.windowsPath, path)
+        XCTAssertTrue(item.program.arguments.isEmpty)
+        XCTAssertTrue(item.allowsOptions)
+        XCTAssertNil(target.commandLog(for: item.program, in: x64, runner: runner, onRunner: true, defaultFile: fallback))
+        XCTAssertEqual(target.commandLog(for: item.program, in: x64, runner: runner, onRunner: true,
+                                         hello: hello, defaultFile: fallback)?.file, fallback)
+        XCTAssertNil(target.fexCommand(line + " --bad", in: x64, hello: hello))
+        XCTAssertNil(target.fexCommand(line, in: x64, hello: nil))
+    }
+
     func testMSIAndNonEXECommandsNeverReceiveAnEnabledEXELog() throws {
         let x64 = prefix()
         let runner = mode(["fex.darwin.v1", "fex.display.v1", "fex.launch-policy.v1", "fex.msi.v1"])

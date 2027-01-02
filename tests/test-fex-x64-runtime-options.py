@@ -314,6 +314,137 @@ class NegotiatedOptions(unittest.TestCase):
         self.assertCountEqual(self.capture(True, env={'sl_log_path': 'other', 'Custom': 'yes'}),
                               [b'sl_log_path=other', b'Custom=yes', b''])
 
+    def test_checked_document_and_verified_install_are_independent_launch_modes(self):
+        case = self.case
+        root = case.root
+        runner = self.run_program.__globals__
+        plan = root / 'bin/FineWineRunnerPlan'
+        plan.write_bytes(b'--check-document --check-steam-program steamProgramAppID')
+        pe = root / runner['DOCUMENT_HANDLER']
+        pe.write_bytes(b'MZ' + bytes(62) + b'Wine builtin DLL\0')
+        helper = root / 'probes/fex-x64-launch.exe'
+        helper.write_bytes(b'FineWine.SteamAppID.PE.v1\0')
+        session = root / 'probes/wine-session.sh'
+        shutil.copy(SCRIPTS / 'wine-session.sh', session)
+        seal = runpy.run_path(str(SCRIPTS / 'build.py'))['graphics_manifest']
+        seal(root, False, signed_display=self.display, settings=True)
+        document, identity = 'fex.command-open.v1', 'fex.steam-app-id.v1'
+        self.assertTrue({document, identity} <= set(self.features()))
+        for path, missing in [(helper, {document, identity}), (session, {document, identity}),
+                              (pe, {document}), (plan, {document, identity})]:
+            original = path.read_bytes()
+            path.write_bytes(b'old')
+            self.assertEqual({document, identity} - set(self.features()), missing)
+            path.write_bytes(original)
+        plan.write_bytes(b'steamAppID')
+        seal(root, False, signed_display=self.display, settings=True)
+        self.assertFalse({document, identity} & set(self.features()))
+
+    def test_document_command_uses_only_a_checked_literal_and_the_builtin(self):
+        case = self.case
+        runner = self.run_program.__globals__
+        case.state.mkdir(parents=True)
+        (case.state / 'runner.owner').write_bytes(os.fsencode(case.prefix))
+        (case.state / 'home/prefix').mkdir(parents=True)
+        policy = case.base / 'finewine-fex-launch-00000000-0000-0000-0000-000000000001.json'
+        policy.touch(mode=0o600)
+        args = SimpleNamespace(path=r'C:\测试 Folder\A & B.txt', app_key=None, cwd='', launch_policy=policy,
+                               arg=[], share_downloads=False)
+        def invoke(*, command=True, arguments=()):
+            args.arg = []
+            policy.write_text(json.dumps(dict(isCommand=command, arguments=arguments, environment=[])))
+            return self.run_program('launch', args, case.prefix, case.state, case.metadata)
+
+        def project(cmd, arg, settings, **kw):
+            self.assertEqual(kw['context']['executable'], 'notepad.exe')
+            return dict(graphics=True, probe=False, windowsEnvironment={'CHECK': 'ok'})
+
+        def capture(listener, state, request, *args, **kw):
+            self.assertEqual((request / 'cwd').read_bytes(), b'')
+            self.assertEqual((request / 'windows.env').read_bytes(), b'CHECK=ok\0')
+            return (request / 'argv').read_text(), json.loads((request / 'options').read_bytes())
+
+        hello = Mock(return_value=['fex.command-open.v1'])
+        checked = Mock(return_value=b'')
+        with patch.dict(runner, STATE_ROOT=case.state_root, options=project, supervise=capture,
+                        display_features=hello, locked_plan=checked), patch('tempfile.tempdir', str(case.base)):
+            for ext in ('txt', 'INI'):
+                args.path = args.path[:-3] + ext
+                argv, opts = invoke()
+                self.assertEqual(argv, runner['TOOLS']['notepad'] + '\0' + args.path + '\0')
+                self.assertEqual(opts['programName'], 'notepad')
+                self.assertEqual(opts['programIdentity'], runner['TOOLS']['notepad'])
+                self.assertNotIn('gameCandidate', opts)
+                self.assertEqual(checked.call_args.args[1:3], ('--check-document', args.path.encode()))
+            checked.reset_mock()
+            for change in [dict(command=False), dict(arguments=['/p'])]:
+                with self.assertRaises(runner['Failure']):
+                    invoke(**change)
+            for attr, invalid in [('cwd', r'C:\Other'), ('path', r'C:\other.lnk'), ('launch_policy', None)]:
+                with patch.object(args, attr, invalid), self.assertRaises(runner['Failure']):
+                    invoke()
+            hello.return_value = ['fex.launch-policy.v1']
+            with self.assertRaisesRegex(runner['Failure'], 'missing guest document support'):
+                invoke()
+            checked.assert_not_called()
+            hello.return_value = ['fex.command-open.v1']
+            checked.side_effect = runner['Failure']('refused', 'unsafe document')
+            with self.assertRaisesRegex(runner['Failure'], 'unsafe document'):
+                invoke()
+
+    def test_saved_application_id_needs_the_private_context_receipt_and_current_disk_proof(self):
+        case = self.case
+        runner = self.run_program.__globals__
+        case.state.mkdir(parents=True)
+        (case.state / 'runner.owner').write_bytes(os.fsencode(case.prefix))
+        (case.state / 'home/prefix').mkdir(parents=True)
+        policy = case.base / 'finewine-fex-launch-00000000-0000-0000-0000-000000000002.json'
+        policy.touch(mode=0o600)
+        path = r'C:\Steam\steamapps\common\Foo\Foo.exe'
+        args = SimpleNamespace(path=path, app_key=None, cwd='', launch_policy=policy, arg=[], share_downloads=False)
+        app = dict(windowsPath=path, name='Foo', isCommand=False)
+        def invoke(*, command=False, saved=None):
+            policy.write_text(json.dumps(dict(isCommand=command, arguments=[], environment=[])))
+            meta = dict(case.metadata, programs=[app] if saved is None else saved, steamAppID='123')
+            return self.run_program('launch', args, case.prefix, case.state, meta)
+
+        def project(cmd, arg, settings, **kw):
+            self.assertEqual(kw['context']['steamAppID'], '123')  # existing fix lookup
+            return dict(graphics=True, probe=False, steamAppID='123')  # simulate even a stale helper
+
+        def capture(listener, state, request, *args, **kw):
+            self.assertNotIn(b'123', (request / 'argv').read_bytes())
+            self.assertNotIn('steamAppID', json.loads((request / 'options').read_bytes()))
+            self.assertFalse((request / 'windows.env').exists())
+            marker = request / 'steam-app-id'
+            return marker.read_bytes() if marker.exists() else None
+
+        check = Mock(return_value=b'123')
+        features = Mock(return_value=['fex.steam-app-id.v1'])
+        with patch.dict(runner, STATE_ROOT=case.state_root, options=project, supervise=capture,
+                        presentation_features=features, locked_plan=check), patch('tempfile.tempdir', str(case.base)):
+            self.assertEqual(invoke(), b'123\n')
+            self.assertEqual(check.call_args.args[1], '--check-steam-program')
+            self.assertEqual(json.loads(check.call_args.args[2]), {'windowsPath': path, 'steamAppID': '123'})
+            check.reset_mock()
+            self.assertIsNone(invoke(command=True))
+            for saved in ([], [app, app], [dict(app, isCommand=True)], [dict(app, runnerKey='driver')]):
+                self.assertIsNone(invoke(saved=saved))
+            with patch.object(args, 'launch_policy', None):
+                self.assertIsNone(invoke())
+            features.return_value = ['fex.launch-policy.v1']
+            self.assertIsNone(invoke())
+            check.assert_not_called()
+            features.return_value = ['fex.steam-app-id.v1']
+            check.return_value = b''
+            self.assertIsNone(invoke())
+            check.return_value = b'125'
+            with self.assertRaises(runner['Failure']):
+                invoke()
+        for key in ('steamAppID', 'SteamGameID', 'SteamOverlayGameID'):
+            with self.assertRaises(runner['Failure']):
+                runner['stage_windows_environment'](case.state, {key: '123'})
+
     def test_resync_is_not_granted_by_native_mode_or_input(self):
         root = self.case.root
         feature = 'fex.display-resync.v1'

@@ -2,7 +2,8 @@
  * Guest-side launcher for self-built AMD64 tests. The argv file contains
  * UTF-8 records separated by NUL. One final NUL terminates the last record;
  * use two final NULs for a trailing empty argument. Empty cwd means inherit.
- * An optional last file contains NUL-terminated UTF-8 NAME=VALUE records.
+ * An optional file contains NUL-terminated UTF-8 NAME=VALUE records. Only the
+ * trusted session may append --steam-app-id ID, never the target argv file.
  * Launcher success means the unsigned child exit code was published.
  */
 #define WIN32_LEAN_AND_MEAN
@@ -17,6 +18,8 @@
 #endif
 
 enum { LIMIT = 32767 }; /* CreateProcessW includes the terminating NUL. */
+
+static const char steam_marker[] __attribute__((used)) = "FineWine.SteamAppID.PE.v1";
 
 static BOOL error(const char *step, DWORD code)
 {
@@ -92,13 +95,19 @@ static BOOL environment_key(const char *name, size_t length, char *key)
     return TRUE;
 }
 
-/* Validate the entire file before changing the launcher. No shell, Wine bootstrap,
- * service or native helper receives these values. Never log names or contents. */
-static BOOL apply_environment(const char *bytes, size_t length)
+/* Keep the two trusted entries outside the user's 64-record budget. */
+enum { MAX_USER_ROWS = 64 };
+struct overrides
+{
+    const WCHAR *rows[MAX_USER_ROWS + 2];
+    size_t count;
+};
+
+static BOOL parse_environment(const char *bytes, size_t length, struct overrides *env)
 {
     static WCHAR text[LIMIT];
-    char keys[64][65];
-    WCHAR *names[64], *values[64], *out = text;
+    char keys[MAX_USER_ROWS][65];
+    WCHAR *out = text;
     const char *p = bytes;
     size_t count = 0, i;
 
@@ -113,20 +122,130 @@ static BOOL apply_environment(const char *bytes, size_t length)
         if (strlen(eq + 1) > 4096) goto invalid;
         n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, (int)size, out, (int)(text + LIMIT - out));
         if (!n) goto invalid;
-        names[count] = out;
-        out[eq - p] = 0; /* ASCII name: byte offset equals UTF-16 offset. */
-        values[count] = out + (eq - p) + 1;
-        for (const WCHAR *v = values[count]; *v; ++v)
+        env->rows[count] = out;
+        /* ASCII name: byte offset equals UTF-16 offset. Keep the '=' in the block. */
+        for (const WCHAR *v = out + (eq - p) + 1; *v; ++v)
             if (*v < 0x20 || (*v >= 0x7f && *v <= 0x9f) || *v == 0x2028 || *v == 0x2029) goto invalid;
         out += n;
         p += size;
         ++count;
     }
-    for (i = 0; i < count; ++i)
-        if (!SetEnvironmentVariableW(names[i], values[i])) return error("set child environment", GetLastError());
+    env->count = count;
     return TRUE;
 invalid:
     return error("invalid child environment", ERROR_INVALID_DATA);
+}
+
+static BOOL launch_options(int argc, WCHAR **argv, const WCHAR **file, const WCHAR **app_id)
+{
+    *file = *app_id = NULL;
+    if (argc == 6 || argc == 7)
+    {
+        const WCHAR *id = argv[argc - 1];
+        unsigned long long value = 0;
+        if (wcscmp(argv[argc - 2], L"--steam-app-id") || *id < L'1' || *id > L'9') return FALSE;
+        for (const WCHAR *p = id; *p; ++p)
+        {
+            if (*p < L'0' || *p > L'9') return FALSE;
+            value = value * 10 + (*p - L'0');
+            if (value > MAXDWORD) return FALSE;
+        }
+        if (value == 228980) return FALSE;
+        *app_id = id;
+        argc -= 2;
+    }
+    if (argc != 4 && argc != 5) return FALSE;
+    for (int i = 1; i < argc; ++i)
+        if (!*argv[i] || !wcsncmp(argv[i], L"--", 2)) return FALSE;
+    if (argc == 5) *file = argv[4];
+    return TRUE;
+}
+
+/* Installation and identity are checked upstream. Reject misrouted session
+ * arguments for system tools, staged files, probes and Steam helpers here too. */
+static BOOL steam_target(const WCHAR *exe)
+{
+    static const WCHAR *const helpers[] = {
+        L"steam.exe", L"fwsteam.exe", L"steamservice.exe", L"steamwebhelper.exe", L"iscriptevaluator.exe",
+        L"cmd.exe", L"reg.exe", L"regedit.exe", L"wineboot.exe", L"wineconsole.exe", L"services.exe",
+        L"winedevice.exe", L"explorer.exe", L"winecfg.exe", L"control.exe", L"taskmgr.exe", L"winefile.exe",
+        L"notepad.exe", L"msiexec.exe", L"setup.exe", L"install.exe"
+    };
+    const WCHAR *name = exe + 3, *end;
+    if (wcspbrk(name, L"/:*?<>|") || !_wcsnicmp(name, L"windows\\", 8) ||
+        !_wcsnicmp(name, L"FineWineInput\\", 14)) return FALSE;
+    while ((end = wcschr(name, L'\\')))
+    {
+        if (end == name || end[-1] == L'.' || end[-1] == L' ') return FALSE;
+        name = end + 1;
+    }
+    size_t length = wcslen(name);
+    if (length <= 4 || _wcsicmp(name + length - 4, L".exe") || !_wcsnicmp(name, L"fex-x64-", 8)) return FALSE;
+    for (size_t i = 0; i < ARRAYSIZE(helpers); ++i) if (!_wcsicmp(name, helpers[i])) return FALSE;
+    for (; *name; ++name) if (!_wcsnicmp(name, L"uninst", 6) || !_wcsnicmp(name, L"unins0", 6)) return FALSE;
+    return TRUE;
+}
+
+/* Compare names, not values. An inherited drive entry starts with '=' (e.g. =C:=C:\). */
+static int environment_order(const WCHAR *a, const WCHAR *b)
+{
+    const WCHAR *left = wcschr(a + 1, L'='), *right = wcschr(b + 1, L'=');
+    return CompareStringOrdinal(a, left ? (int)(left - a) : -1, b, right ? (int)(right - b) : -1, TRUE);
+}
+
+/* Build a private Unicode block. Never set variables on the launcher, even
+ * temporarily. Replace all inherited case variants and retain drive entries. */
+static BOOL child_environment(struct overrides env, const WCHAR *app_id, WCHAR **result)
+{
+    WCHAR app[32], game[32], *inherited, *block, *out;
+    const WCHAR *p;
+    size_t capacity, i;
+    *result = NULL;
+    if (app_id)
+    {
+        if (swprintf(app, ARRAYSIZE(app), L"SteamAppId=%ls", app_id) < 0 ||
+            swprintf(game, ARRAYSIZE(game), L"SteamGameId=%ls", app_id) < 0)
+            return error("format child environment", ERROR_INVALID_DATA);
+        env.rows[env.count++] = app;
+        env.rows[env.count++] = game;
+    }
+    if (!env.count) return TRUE;
+    inherited = GetEnvironmentStringsW();
+    if (!inherited) return error("read child environment", GetLastError());
+    for (p = inherited; *p; p += wcslen(p) + 1) {}
+    capacity = p - inherited + 1;
+    for (i = 0; i < env.count; ++i) capacity += wcslen(env.rows[i]) + 1;
+    block = malloc(capacity * sizeof(*block));
+    if (!block)
+    {
+        FreeEnvironmentStringsW(inherited);
+        return error("allocate child environment", ERROR_OUTOFMEMORY);
+    }
+    out = block;
+    for (p = inherited; *p; p += wcslen(p) + 1)
+    {
+        for (i = 0; i < env.count; ++i)
+            if (environment_order(p, env.rows[i]) == CSTR_EQUAL) break;
+        if (i == env.count)
+        {
+            size_t n = wcslen(p) + 1;
+            wmemcpy(out, p, n);
+            out += n;
+        }
+    }
+    FreeEnvironmentStringsW(inherited);
+    for (i = 0; i < env.count; ++i)
+    {
+        WCHAR *pos = block;
+        size_t n = wcslen(env.rows[i]) + 1;
+        while (pos < out && environment_order(pos, env.rows[i]) == CSTR_LESS_THAN) pos += wcslen(pos) + 1;
+        wmemmove(pos + n, pos, out - pos);
+        wmemcpy(pos, env.rows[i], n);
+        out += n;
+    }
+    *out = 0;
+    *result = block;
+    return TRUE;
 }
 
 static BOOL command_line(const WCHAR *args, int length, WCHAR *line)
@@ -171,7 +290,7 @@ static BOOL command_line(const WCHAR *args, int length, WCHAR *line)
     return TRUE;
 }
 
-static BOOL run(const WCHAR *exe, WCHAR *line, const WCHAR *cwd, DWORD *code)
+static BOOL run(const WCHAR *exe, WCHAR *line, const WCHAR *cwd, WCHAR *environment, DWORD *code)
 {
     static const DWORD ids[] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
     HANDLE handles[3] = {0}, self = GetCurrentProcess();
@@ -215,8 +334,9 @@ static BOOL run(const WCHAR *exe, WCHAR *line, const WCHAR *cwd, DWORD *code)
         error("prepare handle list", GetLastError());
         goto done;
     }
-    if (!CreateProcessW(exe, line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT,
-                        NULL, *cwd ? cwd : NULL, &si.StartupInfo, &pi))
+    if (!CreateProcessW(exe, line, NULL, NULL, TRUE,
+                        EXTENDED_STARTUPINFO_PRESENT | (environment ? CREATE_UNICODE_ENVIRONMENT : 0),
+                        environment, *cwd ? cwd : NULL, &si.StartupInfo, &pi))
     {
         error("CreateProcessW", GetLastError());
         goto done;
@@ -261,11 +381,15 @@ static BOOL publish(const WCHAR *path, DWORD code)
 int wmain(int argc, WCHAR **argv)
 {
     static WCHAR args[LIMIT], cwd[LIMIT], line[LIMIT];
+    struct overrides env = {0};
+    const WCHAR *env_file, *app_id;
+    WCHAR *environment;
+    BOOL ok;
     int length, cwd_length;
     DWORD code, type;
-    if ((argc != 4 && argc != 5) || !*argv[3] || (argc == 5 && !*argv[4]))
+    if (!launch_options(argc, argv, &env_file, &app_id))
     {
-        fputs("usage: fex-x64-launch.exe ARGV_FILE CWD_FILE RESULT_FILE [ENV_FILE]\n", stderr);
+        fputs("usage: fex-x64-launch.exe ARGV_FILE CWD_FILE RESULT_FILE [ENV_FILE] [--steam-app-id ID]\n", stderr);
         return 2;
     }
     if (!read_utf8(argv[1], args, &length) || !read_utf8(argv[2], cwd, &cwd_length)) return 1;
@@ -280,6 +404,7 @@ int wmain(int argc, WCHAR **argv)
         fputs("fex-x64-launch: embedded NUL in cwd\n", stderr);
         return 2;
     }
+    if (app_id && !steam_target(args)) return 2;
     if (!command_line(args, length, line))
     {
         fputs("fex-x64-launch: command line too long\n", stderr);
@@ -292,11 +417,14 @@ int wmain(int argc, WCHAR **argv)
         fputs("fex-x64-launch: expected a 64-bit Windows executable\n", stderr);
         return 2;
     }
-    if (argc == 5)
+    if (env_file)
     {
         static char bytes[LIMIT - 1];
         DWORD count;
-        if (!read_input(argv[4], bytes, sizeof(bytes), &count) || !apply_environment(bytes, count)) return 1;
+        if (!read_input(env_file, bytes, sizeof(bytes), &count) || !parse_environment(bytes, count, &env)) return 1;
     }
-    return run(args, line, cwd, &code) && publish(argv[3], code) ? 0 : 1;
+    if (!child_environment(env, app_id, &environment)) return 1;
+    ok = run(args, line, cwd, environment, &code);
+    free(environment);
+    return ok && publish(argv[3], code) ? 0 : 1;
 }

@@ -5,6 +5,12 @@ import XCTest
 final class FEXCommandTargetTests: XCTestCase {
     private let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID, features: ["fex.darwin.v1", "fex.msi.v1"])
 
+    private var openHello: RunnerHello {
+        var receipt = hello
+        receipt.features += ["fex.launch-policy.v1", "fex.command-open.v1"]
+        return receipt
+    }
+
     private func command(_ path: String, _ arguments: [String] = []) -> Program {
         var program = Program(name: "Command", windowsPath: path, arguments: arguments)
         program.isCommand = true
@@ -37,6 +43,63 @@ final class FEXCommandTargetTests: XCTestCase {
         XCTAssertNil(FEXCommandTarget.parsedArguments("two\u{2028}words"))
         XCTAssertNil(FEXCommandTarget.parsedArguments(#"--name "not closed"#))
         XCTAssertNil(FEXCommandTarget.parsedArguments(#""C:\A Folder\""#))
+    }
+
+    func testDocumentOpenRequiresBothReceiptsAndAnUnkeyedCommand() {
+        for path in [#"C:\Notes.txt"#, #"c:\游戏 目录\设置.InI"#] {
+            var item = command(path)
+            XCTAssertEqual(FEXCommandTarget(item, hello: openHello), .guestDocument)
+            for feature in ["fex.command-open.v1", "fex.launch-policy.v1", "fex.darwin.v1"] {
+                var old = openHello
+                old.features.removeAll { $0 == feature }
+                old.features.append(feature + "0")
+                XCTAssertNil(FEXCommandTarget(item, hello: old))
+            }
+            item.runnerKey = "architecture"
+            XCTAssertNil(FEXCommandTarget(item, hello: openHello))
+            item.runnerKey = nil
+            item.isCommand = false
+            XCTAssertNil(FEXCommandTarget(item, hello: openHello))
+            var installed = FEXProgramDraft()
+            installed.executable = path
+            XCTAssertTrue(installed.suggestedName.isEmpty)
+        }
+    }
+
+    func testDocumentIsOneLiteralGuestFileNotAShellOrAnInstaller() {
+        for path in ["notepad", "readme.txt", "/tmp/info.txt", "file:///tmp/info.ini", "https://example.invalid/info.txt",
+                     #"\\host\share\info.txt"#, #"\\?\C:\info.ini"#, #"Z:\info.txt"#, #"C:info.txt"#, "C:/info.ini",
+                     #"C:\..\info.txt"#, #"C:\.\info.ini"#, #"C:\a.\info.txt"#, #"C:\a \info.txt"#, #"C:\a\\info.ini"#,
+                     "C:\\..\\\u{301}info.txt", #"C:\.txt"#, #"C:\.ini"#, #"C:\info.txt "#, #""C:\info.txt""#,
+                     #"C:\x.exe:stream.txt"#, #"C:\%TEMP%\info.txt"#, "C:\\a\u{2028}b.ini", "C:\\a\0b.txt",
+                     #"C:\Users\USER\DownLoads\note.txt"#, #"C:\nul.txt"#, #"C:\Com1 .backup.ini"#, #"C:\conout$.txt"#,
+                     #"C:\LPT1\file.ini"#, #"C:\LPT².txt"#, #"C:\CLOCK$.txt"#, #"C:\PROGRA~1\a.txt"#, #"C:\LONG~XYZ.ini"#,
+                     #"C:\file?.txt"#, #"C:\folder\*.ini"#, #"C:\a|b.txt"#, #"C:\a"b.txt"#,
+                     #"C:\a.bat"#, #"C:\a.cmd"#, #"C:\a.ps1"#, #"C:\a.vbs"#, #"C:\a.reg"#, #"C:\a.lnk"#, #"C:\a.url"#,
+                     #"C:\a.html"#, #"C:\a.pdf"#, #"C:\a.msi"#, #"C:\a.txt.exe "#, #"C:\a.txt\"#] {
+            XCTAssertNil(FEXCommandTarget(command(path), hello: openHello), path.debugDescription)
+        }
+        for args in [[""], ["/p"], ["/quiet"], ["&", "cmd.exe"], [#"C:\another.txt"#]] {
+            XCTAssertNil(FEXCommandTarget(command(#"C:\note.txt"#, args), hello: openHello))
+        }
+        var item = command(#"C:\note.txt"#)
+        item.workingDirectory = #"C:\Data"#
+        XCTAssertNil(FEXCommandTarget(item, hello: openHello))
+        XCTAssertEqual(FEXCommandTarget(command(#"C:\note.txt.exe"#, ["--flag"]), hello: openHello), .guestEXE)
+        XCTAssertNil(FEXCommandTarget(command("/example/note.txt.msi", ["--flag"]), hello: openHello))
+    }
+
+    func testDocumentFitsWineNotepadAndTheRunnerDirectoryWalk() {
+        let base = #"C:\Documents\📝"#
+        let stem = base + String(repeating: "x", count: 259 - base.utf16.count - 4)
+        XCTAssertEqual(FEXCommandTarget(command(stem + ".txt"), hello: openHello), .guestDocument)
+        XCTAssertNil(FEXCommandTarget(command(stem + "x.txt"), hello: openHello))
+        let deep = #"C:\"# + String(repeating: #"a\"#, count: 63)
+        XCTAssertEqual(FEXCommandTarget(command(deep + "a.ini"), hello: openHello), .guestDocument)
+        XCTAssertNil(FEXCommandTarget(command(deep + #"a\a.ini"#), hello: openHello))
+        let wide = #"C:\"# + String(repeating: "文", count: 83) + "ab"
+        XCTAssertEqual(FEXCommandTarget(command(wide + ".txt"), hello: openHello), .guestDocument)
+        XCTAssertNil(FEXCommandTarget(command(wide + "x.txt"), hello: openHello))
     }
 
     func testCommandWorkingDirectoryIsASeparateGuestPathOnly() {
@@ -150,8 +213,7 @@ final class FEXCommandTargetTests: XCTestCase {
 
     func testImmediateAndReloadedCommandsUseTheSameRunnerRequestWithoutMergingByPath() throws {
         let sandbox = Sandbox()
-        var receipt = hello
-        receipt.features.append("fex.launch-policy.v1")
+        let receipt = openHello
         let fake = FakeRunner(in: sandbox, hello: String(decoding: try JSONEncoder().encode(receipt), as: UTF8.self))
         let capture = #"--launch-policy) /bin/cp "$2" "$DIR/request.json" || exit 126; shift 2;;"#
         sandbox.write(FakeRunner.script.replacingOccurrences(of: "--prefix)", with: capture + "\n--prefix)"), to: fake.executable)
@@ -162,6 +224,7 @@ final class FEXCommandTargetTests: XCTestCase {
         let runtime = try XCTUnwrap(store.runtime(id: receipt.runner))
         var prefix = try service.createPrefix(name: "Commands", runtime: runtime, runnerTarget: RuntimeStore.fexTarget)
         let guest = #"C:\Games\测试 工具\Endfield.exe"#
+        let document = #"c:\Games\测试 工具\Notes & Tips.TXT"#
         let installed = Program(name: "Game", windowsPath: guest, shortcutPath: "/example/Game.app")
         prefix = try service.addProgram(installed, to: prefix)
         let local = sandbox.root.appendingPathComponent("Local Tool.exe")
@@ -170,11 +233,12 @@ final class FEXCommandTargetTests: XCTestCase {
         let arguments = ["--result", "two words", "", #"C:\End With\"#, #"a\"b"#]
         let environment = [EnvironmentVariable(name: "GameFlag", value: "guest-only")]
         var commands = [Program]()
-        for (path, argv) in [(guest, arguments), (guest, ["--other"]), (local.path, arguments), (package.path, ["/quiet"])] {
+        for (path, argv) in [(guest, arguments), (guest, ["--other"]), (document, []),
+                             (local.path, arguments), (package.path, ["/quiet"])] {
             let msi = path == package.path
             let line = ([path] + argv).map(ProgramScanner.quotedArgument).joined(separator: " ")
             let item = try Program.command(line, in: prefix, onRunner: true, environment: msi ? [] : environment)
-            let verb = path == guest ? "launch" : "run-file"
+            let verb = path.hasPrefix("/") ? "run-file" : "launch"
             for saved in [false, true] {
                 let status = LockedBox<Int32?>(nil)
                 let before = fake.calls(verb).count
@@ -191,7 +255,7 @@ final class FEXCommandTargetTests: XCTestCase {
                 XCTAssertEqual(status.get(), 0)
                 XCTAssertEqual(fake.calls(verb).count, before + 1)
                 let call = try XCTUnwrap(fake.calls(verb).last)
-                let selector = try XCTUnwrap(call.firstIndex(of: path == guest ? "--path" : "--file"))
+                let selector = try XCTUnwrap(call.firstIndex(of: verb == "launch" ? "--path" : "--file"))
                 XCTAssertEqual(call[selector + 1], path)
                 XCTAssertFalse(call.contains("--cwd"))
                 XCTAssertNil(fake.environment(of: verb)["GameFlag"])

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
+import Darwin
 import XCTest
 @testable import FineWineCore
 
@@ -123,12 +124,31 @@ final class DarwinFEXCommandTests: XCTestCase {
         XCTAssertThrowsError(try DarwinFEXCommand.environment(for: invalid, settings: settings, log: log("+pid")))
     }
 
+    func testDocumentLogPreservesCommandRowsButDoesNotTurnTheFileIntoAnExecutable() throws {
+        let settings = defaults()
+        let flag = EnvironmentVariable(name: "AppFlag", value: "guest-only")
+        let item = command(#"C:\My Docs\private.ini"#, environment: [flag])
+        let rows = try DarwinFEXCommand.environment(for: item, settings: settings, log: log("+pid"))
+        XCTAssertEqual(item.environment, [flag])
+        XCTAssertEqual(rows.map(\.name), ["AppFlag", "WINEDEBUG"])
+        XCTAssertEqual(rows.map(\.value), ["guest-only", "-all,+pid"])
+        // The runner supplies the executable of the association to Plan, never the document.
+        XCTAssertThrowsError(try plan(item, settings, rows))
+        let output = try plan(command(#"C:\windows\system32\notepad.exe"#), settings, rows)
+        XCTAssertEqual(output["windowsEnvironment"] as? [String: String], ["AppFlag": "guest-only"])
+        XCTAssertEqual(output["prependArguments"] as? [String], [])
+        XCTAssertEqual(output["debugChannels"] as? String, "-all,+pid")
+    }
+
     func testRejectsSavedProgramsInstallersAndAppKeysEvenForFileOnlyLogging() {
         var saved = command()
         saved.isCommand = false
         var probe = command()
         probe.runnerKey = "architecture"
+        var withArguments = command(#"C:\notes.txt"#)
+        withArguments.arguments = ["/p"]
         for var program in [saved, probe, command("/unused/package.MsI"), command(#"C:\Setup.msi"#),
+                            withArguments, command("/unused/notes.txt"), command(#"C:\..\notes.ini"#),
                             command("other.bat"), command(".exe")] {
             program.environment = [.init(name: "GameFlag", value: "private")]
             for extra in ["", "+pid"] {
@@ -137,5 +157,163 @@ final class DarwinFEXCommandTests: XCTestCase {
                 }
             }
         }
+    }
+}
+
+/// An initialized disposable guest and a separate package. No host Wine, GUI or real prefix.
+final class DarwinFEXDocumentTests: XCTestCase {
+    private let sandbox = Sandbox()
+    private let fm = FileManager.default
+    private let id = UUID()
+    private var state: URL { sandbox.root.appendingPathComponent(DarwinFEXShaderCaches.statePath + "/" + id.uuidString.lowercased()) }
+    private var wine: URL { state.appendingPathComponent("home/prefix") }
+    private var drive: URL { wine.appendingPathComponent("drive_c") }
+    private var document: URL { drive.appendingPathComponent("Docs/Notes & 测试.txt") }
+    private var editor: URL { drive.appendingPathComponent("windows/system32/notepad.exe") }
+    private var package: URL { sandbox.root.appendingPathComponent("runtime") }
+    private var reference: URL { package.appendingPathComponent("opt/wine-devel/lib/wine/x86_64-windows/notepad.exe") }
+    private let raw = Data(#"c:\DOCS\notes & 测试.TXT"#.utf8)
+    private var lock: Int32 = -1
+
+    override func setUpWithError() throws {
+        try fm.createDirectory(at: state, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try DarwinFEXLocalDirectory(state).create("runner.owner", data: Data(sandbox.root.appendingPathComponent("prefix").path.utf8))
+        sandbox.write("", to: wine.appendingPathComponent(".finewine-ready"))
+        sandbox.write("1", to: wine.appendingPathComponent(".update-timestamp"))
+        sandbox.write("REGEDIT4", to: wine.appendingPathComponent("system.reg"))
+        sandbox.write("MZ", to: drive.appendingPathComponent("windows/system32/kernel32.dll"))
+        let devices = wine.appendingPathComponent("dosdevices")
+        try fm.createDirectory(at: devices, withIntermediateDirectories: false)
+        try fm.createSymbolicLink(atPath: devices.appendingPathComponent("c:").path, withDestinationPath: "../drive_c")
+        try fm.createSymbolicLink(atPath: devices.appendingPathComponent("z:").path, withDestinationPath: "/")
+        sandbox.write("", to: document)
+        var image = PEBuilder.make(images: [])
+        let marker = "Wine builtin DLL\0".utf8
+        image.replaceSubrange(0x40..<(0x40 + marker.count), with: marker)
+        image.replaceSubrange(0x84..<0x86, with: Bytes.le16(0x8664))
+        image.replaceSubrange(0x96..<0x98, with: Bytes.le16(2))
+        image.replaceSubrange(0xd4..<0xd8, with: Bytes.le32(0x400))
+        sandbox.write(image, to: editor)
+        sandbox.write(image, to: reference)
+        lock = open(state.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        XCTAssertGreaterThanOrEqual(lock, 3)
+        XCTAssertEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
+    }
+
+    override func tearDownWithError() throws {
+        if lock >= 0 { close(lock) }
+    }
+
+    private func check(_ input: Data? = nil, fd: Int32? = nil) throws {
+        try DarwinFEXDocument.check(input: input ?? raw, stateFD: fd ?? lock, package: SnapshotDirectory(package))
+    }
+
+    func testRawUTF8AndTheInheritedExclusiveLockAreRequired() throws {
+        let other = try DarwinFEXLocalDirectory(state)
+        let inherited = dup(lock)
+        defer { close(inherited) }
+        try check(fd: inherited)
+        try check()
+        XCTAssertThrowsError(try check(fd: other.fd))
+        XCTAssertThrowsError(try check(fd: -1))
+        XCTAssertNotEqual(flock(other.fd, LOCK_SH | LOCK_NB), 0, "checking must not release the supervisor's claim")
+        XCTAssertEqual(flock(lock, LOCK_UN), 0)
+        XCTAssertThrowsError(try check())
+        XCTAssertEqual(flock(lock, LOCK_SH | LOCK_NB), 0)
+        XCTAssertThrowsError(try check())
+        XCTAssertEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
+        for invalid in [Data(), Data([0xff]), raw + Data([0]), raw + Data([10]), Data([0xef, 0xbb, 0xbf]) + raw,
+                        Data(document.path.utf8), Data(#"C:\Docs\..\Docs\Notes & 测试.txt"#.utf8)] {
+            XCTAssertThrowsError(try check(invalid), invalid.debugDescription)
+        }
+        let ini = drive.appendingPathComponent("Settings.ini")
+        let path = Data(#"C:\settings.INI"#.utf8)
+        XCTAssertThrowsError(try check(path))
+        XCTAssertFalse(fm.fileExists(atPath: ini.path))
+        sandbox.write("[options]", to: ini)
+        try check(path)
+        XCTAssertEqual(try Data(contentsOf: document), Data())
+    }
+
+    func testNeitherAliasesNorUntrustedGuestFilesAreAccepted() throws {
+        let outside = sandbox.root.appendingPathComponent("Outside.txt")
+        sandbox.write("private", to: outside)
+        try fm.removeItem(at: document)
+        try fm.createSymbolicLink(at: document, withDestinationURL: outside)
+        XCTAssertThrowsError(try check())
+        try fm.removeItem(at: document)
+        try fm.linkItem(at: outside, to: document)
+        XCTAssertThrowsError(try check())
+        try fm.removeItem(at: document)
+        XCTAssertEqual(mkfifo(document.path, 0o600), 0)
+        XCTAssertThrowsError(try check())
+        try fm.removeItem(at: document)
+        try fm.createDirectory(at: document, withIntermediateDirectories: false)
+        XCTAssertThrowsError(try check())
+        try fm.removeItem(at: document)
+        sandbox.write("data", to: document)
+        for mode in [0o666, 0o4600, 0o200] {
+            try fm.setAttributes([.posixPermissions: mode], ofItemAtPath: document.path)
+            XCTAssertThrowsError(try check())
+        }
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: document.path)
+        try check()
+        let folder = document.deletingLastPathComponent()
+        let moved = sandbox.root.appendingPathComponent("elsewhere")
+        try fm.moveItem(at: folder, to: moved)
+        try fm.createSymbolicLink(at: folder, withDestinationURL: moved)
+        XCTAssertThrowsError(try check())
+        XCTAssertEqual(try Data(contentsOf: outside), Data("private".utf8))
+    }
+
+    func testRefusesAmbiguousWindowsNamesEvenWhenTheExactNameExists() throws {
+        for alias in ["Docs/NOTES & 测试.TXT.", "DOCS ", "windows/system32/notepad.EXE.", "WINDOWS."] {
+            let sibling = drive.appendingPathComponent(alias)
+            sandbox.write("shadow", to: sibling)
+            XCTAssertThrowsError(try check(), alias)
+            try fm.removeItem(at: sibling)
+        }
+        // A case-sensitive test volume can also represent two plain spellings.
+        let upper = drive.appendingPathComponent("Docs/NOTES & 测试.TXT")
+        if !fm.fileExists(atPath: upper.path) {
+            sandbox.write("shadow", to: upper)
+            XCTAssertThrowsError(try check())
+            try fm.removeItem(at: upper)
+        }
+        sandbox.write("not the requested file", to: drive.appendingPathComponent("Straße.txt"))
+        XCTAssertThrowsError(try check(Data(#"C:\Strasse.txt"#.utf8)))
+        try check()
+    }
+
+    func testHandlerMustBeTheUnmodifiedPackagedBuiltin() throws {
+        var image = try Data(contentsOf: reference)
+        image[image.count - 1] ^= 1 // DOS stub and PE headers still match.
+        try image.write(to: editor)
+        XCTAssertThrowsError(try check())
+        try fm.removeItem(at: editor)
+        XCTAssertThrowsError(try check())
+        try fm.createSymbolicLink(at: editor, withDestinationURL: reference)
+        XCTAssertThrowsError(try check())
+        try fm.removeItem(at: editor)
+        try fm.linkItem(at: reference, to: editor)
+        XCTAssertThrowsError(try check())
+        try fm.removeItem(at: editor)
+        image[0x84] = 0
+        for file in [editor, reference] { try image.write(to: file) }
+        XCTAssertThrowsError(try check(), "matching invalid PE files do not make an AMD64 handler")
+    }
+
+    func testRefusesUnownedIncompleteOrRemappedDrive() throws {
+        for file in [state.appendingPathComponent("runner.owner"), wine.appendingPathComponent(".finewine-ready")] {
+            let saved = try Data(contentsOf: file)
+            try fm.removeItem(at: file)
+            XCTAssertThrowsError(try check())
+            try DarwinFEXLocalDirectory(file.deletingLastPathComponent()).create(file.lastPathComponent, data: saved)
+        }
+        try check()
+        let link = wine.appendingPathComponent("dosdevices/c:")
+        try fm.removeItem(at: link)
+        try fm.createSymbolicLink(at: link, withDestinationURL: drive)
+        XCTAssertThrowsError(try check(), "only the fixed relative c: mapping is valid")
     }
 }

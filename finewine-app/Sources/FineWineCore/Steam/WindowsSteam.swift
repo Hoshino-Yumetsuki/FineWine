@@ -44,12 +44,9 @@ enum WindowsSteam {
             let file = withUnsafeBytes(of: &entry.pointee.d_name) { String(decoding: $0.prefix(length), as: UTF8.self) }
             guard file.hasPrefix("appmanifest_"), file.hasSuffix(".acf") else { continue }
             let id = String(file.dropFirst("appmanifest_".count).dropLast(".acf".count))
-            guard let number = UInt32(id), number > 0, String(number) == id, !SteamClient.notGames.contains(id),
-                  let state = appState(file, in: apps), state["appid"] == id,
-                  let flags = decimal(state["stateflags"]), flags & 4 != 0, // FullyInstalled, possibly with an update pending
+            guard SteamClient.isCanonicalGameAppID(id), let state = appState(file, in: apps),
+                  let folder = installedFolder(in: state, appID: id),
                   let name = state["name"]?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
-                  let folder = state["installdir"], !folder.isEmpty, !folder.hasSuffix("."), !folder.hasSuffix(" "),
-                  folder.rangeOfCharacter(from: invalidFolderCharacters) == nil,
                   fstatat(common, folder, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFDIR else { continue }
             programs.append(DiscoveredProgram(name: name, windowsPath: SteamRun.helperWindowsPath,
                                                arguments: "-applaunch \(id)", workingDirectory: workingDirectory))
@@ -58,6 +55,15 @@ enum WindowsSteam {
     }
 
     private static let invalidFolderCharacters = CharacterSet(charactersIn: #"\/:*?"<>|"#).union(.controlCharacters)
+    static let manifestLimit = 1 << 20
+
+    static func installedFolder(in state: [String: String], appID: String) -> String? {
+        guard state["appid"] == appID,
+              let flags = decimal(state["stateflags"]), flags & 4 != 0, // FullyInstalled, possibly with an update pending
+              let folder = state["installdir"], !folder.isEmpty, !folder.hasSuffix("."), !folder.hasSuffix(" "),
+              folder.rangeOfCharacter(from: invalidFolderCharacters) == nil else { return nil }
+        return folder
+    }
 
     private static func decimal(_ value: String?) -> UInt32? {
         guard let value, value.first?.isNumber == true else { return nil } // UInt32 also accepts a leading +
@@ -69,9 +75,15 @@ enum WindowsSteam {
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         var info = stat()
-        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0, info.st_size <= 1 << 20,
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0, info.st_size <= manifestLimit,
               let data = try? FileHandle(fileDescriptor: fd).read(upToCount: Int(info.st_size) + 1),
-              data.count == info.st_size, let text = String(data: data, encoding: .utf8) else { return nil }
+              data.count == info.st_size else { return nil }
+        return appState(data)
+    }
+
+    /// FEX supplies bytes read through its own locked, no-follow directory descriptors.
+    static func appState(_ data: Data) -> [String: String]? {
+        guard data.count <= manifestLimit, let text = String(data: data, encoding: .utf8) else { return nil }
 
         // Only direct values in AppState count. In particular, a depot or user setting
         // with the same key must not make an incomplete download look installed.
@@ -96,16 +108,15 @@ enum WindowsSteam {
         }
         guard quoted()?.lowercased() == "appstate", take("{") else { return nil }
         var fields: [String: String] = [:]
+        var keys = Set<String>()
         var depth = 1
         while depth > 0 {
             if take("}") { depth -= 1; continue }
             guard let key = quoted(), !key.isEmpty else { return nil }
+            if depth == 1, !keys.insert(key.lowercased()).inserted { return nil }
             if take("{") { depth += 1; continue }
             guard let value = quoted() else { return nil }
-            if depth == 1 {
-                let key = key.lowercased()
-                guard fields.updateValue(value, forKey: key) == nil else { return nil }
-            }
+            if depth == 1 { fields[key.lowercased()] = value }
         }
         return rest.allSatisfy(\.isWhitespace) ? fields : nil
     }

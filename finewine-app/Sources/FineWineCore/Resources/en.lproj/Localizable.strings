@@ -389,6 +389,7 @@
 "command.title" = "Run";
 "command.detail" = "Open a program, folder, document or URL with the prefix’s applied settings.";
 "command.fex_detail" = "Enter an .exe path: an absolute Windows path starting with C:\\ or a path on your Mac. Supported runtimes can also install local MSI files.";
+"command.fex_documents" = "Open an existing .txt or .ini file on this prefix’s C: drive in Notepad, without arguments.";
 "command.fex_placeholder" = "C:\\windows\\system32\\notepad.exe";
 "command.line" = "Open";
 "command.browse" = "Browse…";

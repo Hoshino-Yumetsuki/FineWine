@@ -221,6 +221,21 @@ for a prefix will provision the framework at its next Wine setup/update.
    a compatible Wine runtime; **Ask** can target a verified x64 prefix.
    Choosing an icon imports a private copy; it does not bind its folder.
 
+**Run Command** (including saved commands) can also open a single existing
+`.txt` or `.ini` on this prefix's private C: drive when the runner advertises
+`fex.command-open.v1`. Quote paths containing spaces. No arguments, working
+directory, host document, Downloads mount, URL or shell expansion are accepted.
+The locked lookup rechecks the selected file and the packaged Notepad handler.
+This does not make documents executable or change Finder file associations.
+
+`fex.steam-app-id.v1` is a child environment contract, **not** Steam Play or a
+replacement for the Steam client. A private launch of a unique saved program
+must match a fully installed `appmanifest_<id>.acf` and an AMD64 file under
+that library's `steamapps/common` on the private drive. An ordinary command,
+tool, installer, probe, marker or environment row cannot assign this metadata.
+The two numeric variables belong to the application's Unicode environment,
+not to Wine setup or the native host. Children can inherit them as usual.
+
 The shared settings cards show only controls supported by the selected runtime.
 DXMT is the default and the only D3D12 option. With `fex.mesa-graphics.v1`,
 WineD3D is a **software** fallback for D3D9/11 (Mesa llvmpipe), not DXVK.

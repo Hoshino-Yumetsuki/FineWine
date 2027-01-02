@@ -373,6 +373,7 @@
 "command.title" = "執行";
 "command.detail" = "使用容器已套用的設定開啟程式、資料夾、文件或網址。";
 "command.fex_detail" = "請輸入以 C:\\ 開頭的 Windows .exe 絕對路徑，或 Mac 上的 .exe 檔案路徑。支援 MSI 的執行環境也可安裝本機 MSI 檔案。";
+"command.fex_documents" = "可用記事本開啟容器 C: 磁碟中已有的 .txt 或 .ini 檔案。請勿附加參數。";
 "command.fex_placeholder" = "C:\\windows\\system32\\notepad.exe";
 "command.line" = "開啟";
 "command.browse" = "瀏覽…";

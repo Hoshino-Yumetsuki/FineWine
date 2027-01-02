@@ -85,6 +85,19 @@ int wmain(int argc, WCHAR **argv)
     SYSTEM_INFO system;
     WCHAR value[128];
     BOOL custom, shared;
+    if (argc == 2 && (!wcscmp(argv[1], L"linked") || !wcscmp(argv[1], L"unlinked")))
+    {
+        const WCHAR *names[] = {L"SteamAppId", L"SteamGameId"};
+        for (size_t i = 0; i < ARRAYSIZE(names); ++i)
+        {
+            DWORD n = GetEnvironmentVariableW(names[i], value, ARRAYSIZE(value));
+            if (!wcscmp(argv[1], L"linked")) REQUIRE(n == 2 && !wcscmp(value, L"42"));
+            else REQUIRE(!n && GetLastError() == ERROR_ENVVAR_NOT_FOUND);
+        }
+        REQUIRE(GetEnvironmentVariableW(L"APP_FIXTURE", value, ARRAYSIZE(value)) == 8 && !wcscmp(value, L"user=one"));
+        puts("installed metadata: PASS");
+        return 0;
+    }
     if (argc == 2 && !wcscmp(argv[1], L"topology"))
     {
         GetSystemInfo(&system);

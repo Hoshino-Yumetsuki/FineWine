@@ -49,6 +49,7 @@ case "$1" in
         if [ "$MODE" = detach-regedit ]; then detach_dll; fi
         ;;
     'C:\windows\system32\fex-x64-launch.exe')
+        printf '%s\n' "$@" > "$HOME/launch-arguments"
         record app ;;
     *) exit 99 ;;
 esac
@@ -155,6 +156,23 @@ exec /usr/bin/stat {flags} "$HOME/wine.inf"\n'''
     update = [f'wineboot.exe --update --restart|{BOOT}', f'server -w|{NORMAL}']
     registry_import = [fr'regedit.exe /S Z:\request\fonts.reg|{NORMAL}', f'server -w|{NORMAL}']
     launch = [f'server -p0|{NORMAL}', f'app|{NORMAL}', f'server -w|{NORMAL}']
+
+    def test_checked_app_id_is_an_argument_only_after_the_last_bootstrap(self):
+        app = self.home / 'request/steam-app-id'
+        app.parent.mkdir(exist_ok=True)
+        args = self.home / 'launch-arguments'
+        app.write_text('42\n')
+        calls = self.session()
+        self.assertTrue(all('42' not in line for line in calls))
+        self.assertEqual(args.read_text().splitlines()[-2:], ['--steam-app-id', '42'])
+        app.unlink()
+        self.session()
+        self.assertNotIn('--steam-app-id', args.read_text())
+        for value in ('00', '0', '4294967296', '228980', '99999999999999999999999999', '123 --bad'):
+            app.write_text(value + '\n')
+            args.unlink(missing_ok=True)
+            self.session(status=4)
+            self.assertFalse(args.exists())
 
     def test_prepare_avoids_double_install_and_drains_the_registry_before_exit(self):
         self.request_registry()

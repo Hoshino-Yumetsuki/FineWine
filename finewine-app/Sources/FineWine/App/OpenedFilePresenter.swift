@@ -111,16 +111,22 @@ import UniformTypeIdentifiers
     static func browseCommand(in prefix: Prefix, model: AppModel, installedOnly: Bool = false,
                               missingDrive: ((Prefix) -> Void)? = nil) async -> String? {
         let revision = model.restoreRevisions[prefix.id, default: 0], runtimes = model.runtimes
+        let documents = !installedOnly && prefix.isFEXMetadataPrefix
         guard let file = await browse(in: prefix, model: model, installedOnly: installedOnly,
-                                      missingDrive: missingDrive) else { return nil }
-        let choice = await Task.detached(priority: .userInitiated) {
-            launchChoice(for: file, in: prefix, runtimes: runtimes)
+                                      commandDocuments: documents, missingDrive: missingDrive) else { return nil }
+        let path = await Task.detached(priority: .userInitiated) {
+            if documents && DarwinFEXDocument.extensions.contains(file.pathExtension.lowercased()) {
+                let runtime = runtimes.runtime(forPrefixRuntimeID: prefix.metadata.runtimeID)
+                return DarwinFEXDocument.commandPath(for: file, in: prefix, hello: runtime?.runnerHello)
+            }
+            let choice = launchChoice(for: file, in: prefix, runtimes: runtimes)
+            return editorPath(for: file, choice: choice, installedOnly: installedOnly)
         }.value
         guard !Task.isCancelled, model.restoreRevisions[prefix.id, default: 0] == revision,
               let current = currentPrefix(prefix, in: model),
               !prefix.isFEXMetadataPrefix || current.metadata.settings.keepsFEXDownloadsPrivate == prefix.metadata.settings.keepsFEXDownloadsPrivate,
               model.runtime(for: current) == runtimes.runtime(forPrefixRuntimeID: prefix.metadata.runtimeID),
-              let path = editorPath(for: file, choice: choice, installedOnly: installedOnly) else {
+              let path else {
             report(file.lastPathComponent, unsupported: true, in: model)
             return nil
         }
@@ -136,12 +142,14 @@ import UniformTypeIdentifiers
     }
 
     private static func browse(in prefix: Prefix, model: AppModel, installedOnly: Bool = false,
-                               missingDrive: ((Prefix) -> Void)? = nil) async -> URL? {
+                               commandDocuments: Bool = false, missingDrive: ((Prefix) -> Void)? = nil) async -> URL? {
         let runtimes = model.runtimes
-        let (support, drive) = await Task.detached(priority: .userInitiated) {
+        let (support, drive, documents) = await Task.detached(priority: .userInitiated) {
             let support = OpenedFileSupport.resolve(for: prefix, runtimes: runtimes)
             let drive = support != nil && prefix.isFEXMetadataPrefix ? DarwinFEXDrive.url(for: prefix) : nil
-            return (support, drive)
+            let documents = commandDocuments && drive != nil && DarwinFEXDocument.supported(
+                by: runtimes.runtime(forPrefixRuntimeID: prefix.metadata.runtimeID)?.runnerHello)
+            return (support, drive, documents)
         }.value
         guard !Task.isCancelled else { return nil }
         guard let support, let current = currentPrefix(prefix, in: model),
@@ -159,12 +167,17 @@ import UniformTypeIdentifiers
         let panel = NSOpenPanel()
         panel.message = installedOnly ? tr("dialog.choose_program_in_prefix") : tr("dialog.choose_executable", prefix.name)
         if case let .fex(msi) = support { panel.message += msi && !installedOnly ? " · AMD64 .exe / .msi" : " · AMD64 .exe" }
-        panel.allowedContentTypes = (installedOnly ? ["exe"] : support.fileExtensions).compactMap { UTType(filenameExtension: $0) }
+        var types = installedOnly ? ["exe"] : support.fileExtensions
+        if documents {
+            panel.message += "\n" + tr("command.fex_documents")
+            types += DarwinFEXDocument.extensions
+        }
+        panel.allowedContentTypes = types.compactMap { UTType(filenameExtension: $0) }
         panel.allowsOtherFileTypes = false
         panel.canChooseDirectories = false
         panel.resolvesAliases = false
-        if installedOnly { panel.directoryURL = drive }
-        let filter = OpenedFilePanelFilter(support, drive: drive, installedOnly: installedOnly)
+        if installedOnly || documents { panel.directoryURL = drive }
+        let filter = OpenedFilePanelFilter(support, drive: drive, installedOnly: installedOnly, documents: documents)
         panel.delegate = filter
         defer { panel.delegate = nil }
         guard withExtendedLifetime(filter, { panel.runModal() }) == .OK, let file = panel.url else { return nil }
@@ -189,7 +202,10 @@ import UniformTypeIdentifiers
     let drive: URL?
     let installedOnly: Bool
 
-    init(_ support: OpenedFileSupport, drive: URL?, installedOnly: Bool) {
+    let documents: Bool
+
+    init(_ support: OpenedFileSupport, drive: URL?, installedOnly: Bool, documents: Bool) {
+        self.documents = documents
         self.support = support
         self.drive = drive
         self.installedOnly = installedOnly
@@ -198,7 +214,10 @@ import UniformTypeIdentifiers
     func accepts(_ url: URL) -> Bool {
         // This is a row filter, not authorization. launchChoice does the descriptor
         // and ownership checks again after the modal event loop has returned.
-        if let drive, url.path.hasPrefix(drive.path + "/") { return url.pathExtension.lowercased() == "exe" }
+        if let drive, url.path.hasPrefix(drive.path + "/") {
+            let ext = url.pathExtension.lowercased()
+            return ext == "exe" || (documents && DarwinFEXDocument.extensions.contains(ext))
+        }
         return !installedOnly && support.accepts(url)
     }
 

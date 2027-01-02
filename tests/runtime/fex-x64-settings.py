@@ -70,6 +70,8 @@ def exercise(smoke, home):
         smoke.require(tag, marker.read_bytes() == (b'marker' if tag == 'private' else b'marker!'),
                       'incorrect scoped Downloads binding')
         smoke.require(tag, not (guest / 'drive_c/users/user/Downloads').is_symlink(), 'persistent Downloads link')
+    if 'fex.steam-app-id.v1' in features:
+        installed_metadata(smoke, guest, exe, meta, data, policy)
     if 'fex.unreal-settings.v1' in features:
         installed_fixes(smoke, guest, exe, meta, data)
     if 'fex.appearance.v1' in features:
@@ -95,6 +97,38 @@ def exercise(smoke, home):
             if tag == 'palette-repeat':
                 smoke.require(tag, stamp == previous, 'palette removal repeated')
             previous = stamp
+
+
+def installed_metadata(smoke, guest, exe, meta, data, policy):
+    """Synthetic library, local test EXE only. No Steam client or real game files."""
+    library = guest / 'drive_c/Library/steamapps'
+    dest = library / 'common/Sample/Sample.exe'
+    dest.parent.mkdir(parents=True)
+    shutil.copyfile(exe, dest)
+    path = r'C:\Library\steamapps\common\Sample\Sample.exe'
+    marker = dest.parent / 'steam_appid.txt'
+    marker.write_bytes(b'42')
+    manifest = library / 'appmanifest_42.acf'
+    entry = dict(name='Sample', windowsPath=path, isCommand=False)
+    original = meta.read_bytes()
+    try:
+        for tag, installed, saved, command in [('marker', False, True, False), ('installed', True, True, False),
+                                                ('command', True, True, True), ('unsaved', True, False, False),
+                                                ('removed', False, True, False)]:
+            if installed:
+                manifest.write_text('"AppState" { "appid" "42" "StateFlags" "4" "installdir" "Sample" }')
+            else:
+                manifest.unlink(missing_ok=True)
+            meta.write_text(json.dumps(dict(data, programs=[entry] if saved else [], steamAppID='42')))
+            mode = 'linked' if installed and saved and not command else 'unlinked'
+            policy.write_text(json.dumps(dict(arguments=[mode], isCommand=command,
+                                              environment=[dict(name='APP_FIXTURE', value='user=one')])))
+            policy.chmod(0o600)
+            smoke.start(tag, 'launch', 'A', '--path', path, '--launch-policy', policy)
+            smoke.require(tag, b'installed metadata: PASS' in smoke.finish(tag), 'wrong child metadata')
+            print(f'[{tag}] application metadata: {mode}', flush=True)
+    finally:
+        meta.write_bytes(original)
 
 
 def installed_fixes(smoke, guest, exe, meta, data):

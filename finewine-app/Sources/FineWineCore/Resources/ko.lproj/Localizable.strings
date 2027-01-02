@@ -373,6 +373,7 @@
 "command.title" = "실행";
 "command.detail" = "프리픽스에 적용된 설정으로 프로그램, 폴더, 문서 또는 URL을 엽니다.";
 "command.fex_detail" = "C:\\로 시작하는 Windows .exe 파일의 절대 경로나 Mac에 있는 .exe 파일의 경로를 입력하세요. 지원되는 런타임에서는 로컬 MSI 파일도 설치할 수 있습니다.";
+"command.fex_documents" = "이 컨테이너의 C: 드라이브에 있는 .txt 또는 .ini 파일을 메모장으로 열 수 있습니다. 인수는 추가하지 마세요.";
 "command.fex_placeholder" = "C:\\windows\\system32\\notepad.exe";
 "command.line" = "열기";
 "command.browse" = "찾아보기…";

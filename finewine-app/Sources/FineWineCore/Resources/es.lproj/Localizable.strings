@@ -389,6 +389,7 @@
 "command.title" = "Ejecutar";
 "command.detail" = "Abre un programa, carpeta, documento o URL con los ajustes aplicados al prefijo.";
 "command.fex_detail" = "Introduce la ruta absoluta de un .exe en Windows (debe empezar por C:\\) o la ruta de un .exe en el Mac. Los entornos compatibles también permiten instalar archivos MSI locales.";
+"command.fex_documents" = "Abre en el Bloc de notas un archivo .txt o .ini existente en la unidad C: del entorno, sin argumentos.";
 "command.fex_placeholder" = "C:\\windows\\system32\\notepad.exe";
 "command.line" = "Abrir";
 "command.browse" = "Explorar…";

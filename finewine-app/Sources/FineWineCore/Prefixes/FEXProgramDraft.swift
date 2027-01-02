@@ -79,7 +79,9 @@ public struct FEXProgramDraft: Equatable, Sendable {
         if directory && tail.isEmpty { return "C:\\" }
         if directory && tail.last == "\\" { tail.removeLast() }
         guard tail.rangeOfCharacter(from: CharacterSet(charactersIn: "/:*?\"<>|")) == nil else { return nil }
-        for part in tail.split(separator: "\\", omittingEmptySubsequences: false) {
+        // A combining mark may join a backslash into one Swift Character. Wine
+        // still treats that backslash as a separator, including after `..`.
+        for part in tail.unicodeScalars.split(separator: "\\", omittingEmptySubsequences: false) {
             // Trailing dots/spaces alias other names on Windows, including . and .. .
             guard !part.isEmpty, part.last != ".", part.last != " " else { return nil }
         }

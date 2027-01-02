@@ -14,6 +14,7 @@ public struct DarwinFEXLaunchPolicy: Encodable {
         let executable: String
         let isCommand: Bool
         let steamAppID: String?
+        let steamProgramAppID: String? // Only on a verified installed launch, never a fix lookup alone.
         let environment: [Variable]?
     }
 
@@ -46,6 +47,7 @@ public struct DarwinFEXLaunchPolicy: Encodable {
 
     private struct Projection: Encodable {
         let prependArguments: [String]
+        var steamAppID: String?
         let guestEnvironment: [String: String]
         let dllOverrides: [String: String]
         // Private /request/windows.env only. Never pass these to FEX, Wine bootstrap or helpers.
@@ -199,7 +201,10 @@ public struct DarwinFEXLaunchPolicy: Encodable {
         let fixes = apply ? known.changed(by: changes) : GameFixes()
         // The runner removes exact duplicates against the user's argv without sending it here.
         let arguments = apply && !changes.off.contains(.launchArguments) ? GameFixes.launchArguments(forWindowsPath: exe) : []
-        return try projectEnvironment(launch.environment ?? [], settings: &settings, fixes: fixes, arguments: arguments)
+        var projection = try projectEnvironment(launch.environment ?? [], settings: &settings, fixes: fixes, arguments: arguments)
+        projection.steamAppID = DarwinFEXSteam.appID(saved: launch.steamProgramAppID, lookup: launch.steamAppID,
+                                                    executable: launch.executable, isCommand: launch.isCommand)
+        return projection
     }
 
     private static func projectEnvironment(_ environment: [Variable], settings: inout PrefixSettings,

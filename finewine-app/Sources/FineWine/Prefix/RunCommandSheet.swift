@@ -18,8 +18,8 @@ struct RunCommandTarget {
     /// EXE arguments can follow a different EXE. Installer switches belong
     /// only to the selected package, in both Run and the saved command editor.
     static func pickedLine(_ path: String, replacing current: Program?, fex: Bool) -> String {
-        let installer = fex && (path.lowercased().hasSuffix(".msi") || current?.windowsPath.lowercased().hasSuffix(".msi") == true)
-        return line(path, arguments: installer ? [] : current?.arguments ?? [], fex: fex)
+        let carryArguments = !fex || (path.lowercased().hasSuffix(".exe") && current?.windowsPath.lowercased().hasSuffix(".exe") == true)
+        return line(path, arguments: carryArguments ? current?.arguments ?? [] : [], fex: fex)
     }
 
     static func line(_ path: String, arguments: [String], fex: Bool) -> String {
@@ -76,9 +76,9 @@ struct RunCommandTarget {
     }
 
     func commandLog(for program: Program, in prefix: Prefix, runner: RunnerSettings,
-                    onRunner: Bool, defaultFile: @autoclosure () -> URL) -> CommandLog? {
+                    onRunner: Bool, hello: RunnerHello? = nil, defaultFile: @autoclosure () -> URL) -> CommandLog? {
         guard logging, prefix.id == prefixID,
-              runner.allowsCommandLog(for: program, in: prefix.metadata, onRunner: onRunner) else { return nil }
+              runner.allowsCommandLog(for: program, in: prefix.metadata, onRunner: onRunner, hello: hello) else { return nil }
         return CommandLog(file: logFile ?? defaultFile(), extraChannels: channels)
     }
 }
@@ -141,8 +141,11 @@ struct RunCommandSheet: View {
                         .fwButton().fixedSize().disabled(browsing || !canRun)
                 }
                 if fex {
-                    Text(l10n.tr("command.fex_detail")).font(.callout).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(l10n.tr("command.fex_detail"))
+                        if DarwinFEXDocument.supported(by: fexHello) { Text(l10n.tr("command.fex_documents")) }
+                    }
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 if showsOptions {
                     Divider()
@@ -286,7 +289,7 @@ struct RunCommandSheet: View {
                 model.replace(try model.service.addProgram(program, to: current))
             } else {
                 let log = target.commandLog(for: program, in: prefix, runner: runner, onRunner: onRunner,
-                                            defaultFile: defaultLogFile(prefix))
+                                            hello: hello, defaultFile: defaultLogFile(prefix))
                 model.runCommand(program, in: prefix, log: log)
             }
             dismiss()

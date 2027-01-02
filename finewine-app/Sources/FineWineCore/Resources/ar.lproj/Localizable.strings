@@ -372,6 +372,7 @@
 "command.title" = "تشغيل";
 "command.detail" = "افتح برنامجًا أو مجلدًا أو مستندًا أو عنوان URL بإعدادات الحاوية المطبّقة.";
 "command.fex_detail" = "أدخل مسارًا مطلقًا لملف \U2066.exe\U2069 في Windows يبدأ بـ \U2066C:\\\U2069 أو مسار ملف \U2066.exe\U2069 على Mac. تتيح بيئات التشغيل المتوافقة أيضًا تثبيت ملفات MSI المحلية.";
+"command.fex_documents" = "يمكن فتح ملف \U2066.txt\U2069 أو \U2066.ini\U2069 موجود على محرك \U2066C:\U2069 في هذه الحاوية باستخدام المفكرة، من دون وسائط.";
 "command.fex_placeholder" = "C:\\windows\\system32\\notepad.exe";
 "command.line" = "فتح";
 "command.browse" = "تصفح…";

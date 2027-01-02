@@ -93,6 +93,29 @@ final class DarwinFEXDriveTests: XCTestCase {
         }
     }
 
+    func testDocumentPickerIsConfinedToTheSelectedDriveAndCannotStageAnything() throws {
+        try seed()
+        let hello = RunnerHello(protocol: 1, runner: RuntimeStore.fexRunnerID,
+                                features: ["fex.darwin.v1", "fex.launch-policy.v1", "fex.command-open.v1"])
+        let doc = c.appendingPathComponent("Notes/命令 & readme.txt")
+        let alias = c.appendingPathComponent("Notes/alias.ini")
+        let outside = sandbox.root.appendingPathComponent("outer.txt")
+        let downloads = c.appendingPathComponent("users/user/Downloads/private.txt")
+        for url in [doc, outside, downloads] { try write(url, Data()) }
+        try fm.createSymbolicLink(at: alias, withDestinationURL: outside)
+        func picked(_ file: URL) -> String? {
+            DarwinFEXDocument.commandPath(for: file, in: prefix, hello: hello, drive: drive)
+        }
+        XCTAssertEqual(picked(doc), #"C:\Notes\命令 & readme.txt"#)
+        XCTAssertNil(DarwinFEXDocument.commandPath(for: doc, in: prefix, hello: nil, drive: drive))
+        XCTAssertNil(drive.windowsPath(for: doc, in: prefix))
+        for denied in [outside, alias, exe, downloads, c.appendingPathComponent("missing.txt")] {
+            XCTAssertNil(picked(denied))
+        }
+        try fm.removeItem(at: owner)
+        XCTAssertNil(picked(doc))
+    }
+
     func testShowExecutableUsesOnlyTheVerifiedGuestDrive() throws {
         try seed()
         var program = Program(name: "Example", windowsPath: #"c:\Program Files\示例\Run Me.EXE"#)
